@@ -3079,6 +3079,182 @@ pub fn main() -> i32 { 0i32 }
     });
 }
 
+#[test]
+fn comptime_type_param_parity_positive_and_rejections() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.mem.{Allocator, ArenaAllocator, DefaultAllocator, Layout};
+use std.collections.Vec;
+use meta.Object;
+use meta.enums;
+
+-- 1. Neutral NF type expression (`meta.structs.FieldType(T, field)`) passed to regular `comptime U: Type`
+pub struct Point {
+    x: u32,
+    y: u64,
+}
+
+unsafe fn read_col_slot(addr: usize, comptime field: Symbol) -> meta.structs.FieldType(T, field)
+where
+    T: Type,
+    requires Type.predicates.is_struct(T),
+{
+    let ptr = builtin.mem.raw_ptr(meta.structs.FieldType(T, field), addr);
+    builtin.mem.read(ptr)
+}
+
+-- 1b. Comptime `const fty = enums.VariantFieldType(...)` passed to regular `comptime T: Type`
+pub enum Shape {
+    circle(u32),
+    rect(u64, bool),
+}
+
+pure comptime fn read_object_val(obj: Object, comptime T: Type) -> ?T {
+    obj.get(.a, T)
+}
+
+pure comptime fn check_comptime_nf_arg(comptime E: Type) -> bool {
+    const fty = enums.VariantFieldType(E, 0usize, 0usize);
+    var obj: Object = {};
+    obj = obj.append(7u32, .key = .a);
+    read_object_val(obj, fty) match {
+        fv? => {
+            let cloned = fv.as(ComptimeClone).clone();
+            let _ = cloned;
+            true
+        },
+        null => false,
+    }
+}
+
+-- 2. Runtime-dependent type passed to regular `comptime T: Type` (env + drop_ty hole propagation)
+pub struct BoxedList
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    items: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+pub trait MakeEmpty {
+    fn make_empty() -> Self;
+}
+
+impl MakeEmpty for BoxedList<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    fn make_empty() -> Self {
+        BoxedList<.A = A, .allocator = allocator> {
+            items: Vec<u32, .A = A, .allocator = allocator>.new(),
+        }
+    }
+}
+
+pub fn make_via_comptime(comptime T: Type) -> T
+where
+    requires T :- MakeEmpty,
+{
+    let v = T.make_empty();
+    v
+}
+
+-- 3. `where requires A :- Trait` constraining regular `comptime A: Type`
+fn alloc_with(comptime A: Type, raw_alloc: usize, layout: Layout) -> bool
+where
+    requires A :- Allocator,
+{
+    let alloc = unsafe { builtin.mem.raw_ptr(A, raw_alloc) };
+    let blk = alloc.as(Allocator).allocate(layout)! {
+        _ => return false,
+    };
+    unsafe { alloc.as(Allocator).deallocate(blk) };
+    true
+}
+
+-- 4. Mixing regular `comptime T: Type` with `where W` (and runtime-dependent `W` carrier)
+fn encode_fast(comptime T: Type, base: usize, len: usize, out: *W) -> !W.as(builtin.fmt.ByteWriter).Err usize
+where
+    W :- builtin.fmt.ByteWriter,
+{
+    out.as(builtin.fmt.ByteWriter).write_byte(91u8)!;
+    base.wrapping_add(len.wrapping_mul(Type.size_of(T)))
+}
+
+pub fn main() -> i32 {
+    -- Check 1
+    var px: u32 = 42u32;
+    let paddr = unsafe { builtin.mem.ptr_addr(px.ref) };
+    let pv = unsafe { read_col_slot<Point>(paddr, .x) };
+    if pv != 42u32 { return 1i32; }
+
+    -- Check 1b
+    const ct_ok: bool = check_comptime_nf_arg(Shape);
+    if not ct_ok { return 2i32; }
+
+    -- Check 2
+    var arena = ArenaAllocator.new();
+    let b = make_via_comptime(BoxedList<.A = ArenaAllocator, .allocator = arena.ref>);
+    if b.items.ref.len() != 0usize { return 3i32; }
+
+    -- Check 3
+    let raw = unsafe { builtin.mem.ptr_addr(DefaultAllocator.default) };
+    let layout = Layout.of(u64) match {
+        l? => l,
+        null => return 4i32,
+    };
+    if not alloc_with(DefaultAllocator, raw, layout) { return 5i32; }
+
+    -- Check 4 (both `encode_fast` and `builtin.mem.ptr_cast` with runtime-dependent `Vec`)
+    var v = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    let enc = encode_fast(u64, 10usize, 3usize, v.ref)! {
+        _ => 0usize,
+    };
+    if enc != 34usize or v.ref.len() != 1usize { return 6i32; }
+    let p_u8 = unsafe { builtin.mem.ptr_cast(v.ref, u8) };
+    let _ = unsafe { builtin.mem.ptr_addr(p_u8) };
+
+    0i32
+}
+"#;
+    build_and_run_ok("comptime_type_param_parity_pos", positive_source);
+
+    with_reject_batch("comptime_type_param_parity_rej", || {
+        assert_rejects_semantic(
+            "comptime_type_param_requires_unsatisfied",
+            r#"
+use std.prelude.*;
+use std.mem.{Allocator, Layout, DefaultAllocator};
+
+fn alloc_with(comptime A: Type, raw_alloc: usize, layout: Layout) -> bool
+where
+    requires A :- Allocator,
+{
+    let alloc = unsafe { builtin.mem.raw_ptr(A, raw_alloc) };
+    let blk = alloc.as(Allocator).allocate(layout)! {
+        _ => return false,
+    };
+    unsafe { alloc.as(Allocator).deallocate(blk) };
+    true
+}
+
+pub fn main() -> i32 {
+    let raw = unsafe { builtin.mem.ptr_addr(DefaultAllocator.default) };
+    let layout = Layout.of(u64) match {
+        l? => l,
+        null => return 2i32,
+    };
+    if alloc_with(u32, raw, layout) { 0i32 } else { 1i32 }
+}
+"#,
+            &["E2237", "Allocator"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

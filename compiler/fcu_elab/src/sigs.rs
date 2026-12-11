@@ -689,7 +689,7 @@ fn elaborate_fn_sig_data(
         file,
         decl,
         &fn_sig.clause_params,
-        &fn_sig.clause_constraints,
+        &[],
         scope,
     )?;
     let mut type_params: SmallVec<[ParamDecl; 4]> =
@@ -859,6 +859,46 @@ fn elaborate_fn_sig_data(
         fn_scope
             .params
             .push((p.name.clone(), None, param_term, pty, sort));
+    }
+
+    // Extract type-level `requires` clauses (`T :- Trait`, `A :- Allocator`, `T == U`, `T != U`)
+    // AFTER ordinary parameters are elaborated so `where requires A :- Trait` can constrain
+    // regular `comptime A: Type` parameters in addition to `where` clause parameters.
+    // Clause params occupy indices `0..type_params.len()` at `depth = 0`, and regular `comptime`
+    // parameters occupy sequential indices `type_params.len() + k` at `depth = 0` — matching
+    // `UnitElab::clause_scope` in both unspecialized and specialized bodies!
+    if !fn_sig.clause_constraints.is_empty() {
+        let mut constraint_scope = scope.clone();
+        let mut ct_ord_idx: u32 = 0;
+        for (idx, p) in fn_sig.params.iter().enumerate() {
+            if p.ty.is_comptime() {
+                let ps = param_specs
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ParamSpec {
+                        ty: TermId::ANY_TYPE,
+                        sort: Sort::ComptimeValue,
+                    });
+                let bound_idx = type_params.len() as u32 + ct_ord_idx;
+                ct_ord_idx += 1;
+                let ct_bound = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: bound_idx,
+                        sort: ps.sort,
+                    },
+                );
+                constraint_scope
+                    .params
+                    .push((p.name.clone(), None, ct_bound, ps.ty, ps.sort));
+            }
+        }
+        for c in &fn_sig.clause_constraints {
+            if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
+                extract_type_clauses(exec, pt, file, expr_id, &constraint_scope, &mut capabilities)?;
+            }
+        }
     }
 
     let result_ty = match fn_sig.return_ty {

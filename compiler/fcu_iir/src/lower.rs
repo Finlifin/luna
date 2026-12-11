@@ -3096,14 +3096,11 @@ impl<'a> UnitLowerer<'a> {
                 env_arguments,
                 ..
             } => {
-                let raw_args: SmallVec<[ExprId; 8]> = arguments
-                    .iter()
-                    .filter(|a| {
-                        let a_ty = self.subst_term_concrete(self.body.ty(a.value).core);
-                        !self.is_comptime_erased_type(a_ty)
-                    })
-                    .map(|a| a.value)
-                    .collect();
+                // Keep positional alignment with `callee_param_staging`'s `ct_mask`:
+                // `lower_call_common` strips `comptime` parameters and extracts their
+                // concrete specialization values in exact formal-parameter order.
+                let raw_args: SmallVec<[ExprId; 8]> =
+                    arguments.iter().map(|a| a.value).collect();
                 let raw_envs: SmallVec<[ExprId; 2]> = env_arguments.iter().collect();
                 self.lower_call_common(expr_id, callee, &raw_args, &raw_envs, ty, span)
             }
@@ -4456,6 +4453,12 @@ impl<'a> UnitLowerer<'a> {
                 ct_arg_vals.push(ct_term);
                 continue;
             }
+            if callee_decl_opt.is_none() {
+                let a_ty = self.subst_term_concrete(self.body.ty(a).core);
+                if self.is_comptime_erased_type(a_ty) {
+                    continue;
+                }
+            }
             let arg_iir = self.lower_expr(a)?;
             if dep_ty_mask.get(i).copied().unwrap_or(false) {
                 ct_arg_vals.push(self.unit.tys[arg_iir.index()].core);
@@ -4510,6 +4513,9 @@ impl<'a> UnitLowerer<'a> {
                         &mut subst_args,
                     );
                 }
+                if !ct_arg_vals.is_empty() {
+                    subst_args.extend_from_slice(&ct_arg_vals);
+                }
                 // If all runtime (`quote`) arguments (including nested inside nominal type args
                 // such as `UserRecord<ArenaAllocator, Hole(0, Runtime)>`) are `DefaultAllocator`
                 // with no runtime `Hole`, the callee takes zero physical env pointer args!
@@ -4530,9 +4536,6 @@ impl<'a> UnitLowerer<'a> {
                 let has_runtime_hole = subst_args.iter().any(|&a| self.term_has_runtime_hole(a, 0));
                 if has_default_alloc && !has_runtime_hole {
                     callee_env_shape = RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
-                }
-                if !ct_arg_vals.is_empty() {
-                    subst_args.extend_from_slice(&ct_arg_vals);
                 }
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &subst_args);
                 Some(MonoKey::new(declaration, arg_slice, callee_env_shape))

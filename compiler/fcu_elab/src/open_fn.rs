@@ -319,87 +319,6 @@ pub fn elaborate_open_instance(
     inst_ret = crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_ret);
     elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret));
 
-    // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities.
-    if !sig_data.capabilities.is_empty() {
-        let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
-        for cap in caps {
-            match cap {
-                fcu_tyres::ClauseItem::TypeEq {
-                    left: lhs,
-                    right: rhs,
-                } => {
-                    let l = if decl_inputs.is_empty() {
-                        lhs
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), lhs, 0, &decl_inputs)
-                    };
-                    let r = if decl_inputs.is_empty() {
-                        rhs
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), rhs, 0, &decl_inputs)
-                    };
-                    elab.ptc.assume(fcu_ptc::Formula::type_eq(
-                        TypeRef::from_closed(l),
-                        TypeRef::from_closed(r),
-                    ));
-                }
-                fcu_tyres::ClauseItem::TypeNeq {
-                    left: lhs,
-                    right: rhs,
-                } => {
-                    let l = if decl_inputs.is_empty() {
-                        lhs
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), lhs, 0, &decl_inputs)
-                    };
-                    let r = if decl_inputs.is_empty() {
-                        rhs
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), rhs, 0, &decl_inputs)
-                    };
-                    elab.ptc.assume(fcu_ptc::Formula::type_neq(
-                        TypeRef::from_closed(l),
-                        TypeRef::from_closed(r),
-                    ));
-                }
-                fcu_tyres::ClauseItem::TraitBound {
-                    subject,
-                    trait_id,
-                    trait_args,
-                } => {
-                    let s = if decl_inputs.is_empty() {
-                        subject
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), subject, 0, &decl_inputs)
-                    };
-                    let targs: SmallVec<[TermId; 4]> = trait_args
-                        .into_iter()
-                        .map(|a| {
-                            if decl_inputs.is_empty() {
-                                a
-                            } else {
-                                subst_term(elab.pool(), elab.tid(), a, 0, &decl_inputs)
-                            }
-                        })
-                        .collect();
-                    let qphase =
-                        if matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
-                            fcu_tyres::QueryPhase::Comptime
-                        } else {
-                            fcu_tyres::QueryPhase::Runtime
-                        };
-                    elab.capabilities.push(fcu_tyres::TraitGoal::new(
-                        TypeRef::from_closed(s),
-                        trait_id,
-                        targs,
-                        qphase,
-                    ));
-                }
-                _ => {}
-            }
-        }
-    }
-
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
     if !body_id.is_none() {
         let owned_body = file.body(body_id);
@@ -441,6 +360,7 @@ pub fn elaborate_open_instance(
                     },
                 );
                 elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
+                elab.clause_scope.push((name_sym, None, dep_rigid, pty_subst));
                 dep_param_rigids.push(dep_rigid);
                 has_dep_rigid = true;
             } else {
@@ -462,6 +382,90 @@ pub fn elaborate_open_instance(
                 let ret_norm =
                     crate::sigs::normalize_deferred_error_result(exec, elab.pt, ret_subst);
                 elab.expected_return_ty = Some(TypeRef::new(ret_norm, exp_ret.env));
+            }
+        }
+    }
+
+    // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities
+    // and `elab.capabilities` with `requires T :- Trait` / `requires A :- Trait` bounds
+    // (covering both `where` clause params and regular `comptime` params via `clause_scope`).
+    if !sig_data.capabilities.is_empty() {
+        let cap_inputs: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+        let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
+        for cap in caps {
+            match cap {
+                fcu_tyres::ClauseItem::TypeEq {
+                    left: lhs,
+                    right: rhs,
+                } => {
+                    let l = if cap_inputs.is_empty() {
+                        lhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), lhs, 0, &cap_inputs)
+                    };
+                    let r = if cap_inputs.is_empty() {
+                        rhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), rhs, 0, &cap_inputs)
+                    };
+                    elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                        TypeRef::from_closed(l),
+                        TypeRef::from_closed(r),
+                    ));
+                }
+                fcu_tyres::ClauseItem::TypeNeq {
+                    left: lhs,
+                    right: rhs,
+                } => {
+                    let l = if cap_inputs.is_empty() {
+                        lhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), lhs, 0, &cap_inputs)
+                    };
+                    let r = if cap_inputs.is_empty() {
+                        rhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), rhs, 0, &cap_inputs)
+                    };
+                    elab.ptc.assume(fcu_ptc::Formula::type_neq(
+                        TypeRef::from_closed(l),
+                        TypeRef::from_closed(r),
+                    ));
+                }
+                fcu_tyres::ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    let s = if cap_inputs.is_empty() {
+                        subject
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), subject, 0, &cap_inputs)
+                    };
+                    let targs: SmallVec<[TermId; 4]> = trait_args
+                        .into_iter()
+                        .map(|a| {
+                            if cap_inputs.is_empty() {
+                                a
+                            } else {
+                                subst_term(elab.pool(), elab.tid(), a, 0, &cap_inputs)
+                            }
+                        })
+                        .collect();
+                    let qphase =
+                        if matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
+                            fcu_tyres::QueryPhase::Comptime
+                        } else {
+                            fcu_tyres::QueryPhase::Runtime
+                        };
+                    elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                        TypeRef::from_closed(s),
+                        trait_id,
+                        targs,
+                        qphase,
+                    ));
+                }
+                _ => {}
             }
         }
     }

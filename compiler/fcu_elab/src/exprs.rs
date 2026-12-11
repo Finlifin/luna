@@ -605,7 +605,13 @@ fn elaborate_expr_guarded(
                         .clause_scope
                         .iter()
                         .rev()
-                        .find(|&&(csym, _, _, _)| csym == sym)
+                        .find(|&&(csym, _, term, _)| {
+                            csym == sym
+                                && !matches!(
+                                    elab.pool().view(term),
+                                    TermData::Rigid { .. } | TermData::Bound { .. }
+                                )
+                        })
                     {
                         let ty = TypeRef::from_closed(dom);
                         let e = if dom == TermId::TYPE {
@@ -1079,6 +1085,20 @@ fn elaborate_expr_guarded(
                         elab.locals.extra_mut(local).comptime_const_val = Some(cv_term);
                         if bind_ty.core == TermId::TYPE {
                             elab.clause_scope.push((sym, None, cv_term, TermId::TYPE));
+                        }
+                    } else if decl.comptime && bind_ty.core == TermId::TYPE {
+                        if let Some(init_id) = decl.init {
+                            let scope = current_type_scope(elab);
+                            if let Ok(sym_ty) =
+                                eval_type_expr(exec, elab.pt, file, init_id, &scope)
+                                && sym_ty != TermId::ANY_TYPE
+                            {
+                                // Record as symbolic `dep_rigid` (not `comptime_const_val`) so
+                                // type checking & `extract_dep_param_term` see the symbolic NF
+                                // type while `BodyIr` keeps `Local(local)` for live `ComptimeVm`
+                                // evaluation!
+                                elab.locals.extra_mut(local).dep_rigid = Some(sym_ty);
+                            }
                         }
                     } else if elab.in_comptime_block
                         && !elab.control.iter().any(|c| c.is_loop)
@@ -10611,6 +10631,29 @@ fn finish_decl_call_full(
         })
     };
 
+    // Extract callee parameter sorts once so `elaborate_one_pos` and staging enforcement share them.
+    let callee_param_sorts: SmallVec<[Sort; 8]> = {
+        let mut sig_inner = sig_data.sig;
+        for _ in 0..4 {
+            match elab.pool().view(sig_inner) {
+                TermData::PureFunction(i)
+                | TermData::UnsafeFunction(i)
+                | TermData::ComptimeFunction(i)
+                | TermData::NormalFormFunction { inner: i, .. } => sig_inner = i,
+                _ => break,
+            }
+        }
+        match elab.pool().view(sig_inner) {
+            TermData::Function { params, .. } => params.iter().map(|p| p.sort).collect(),
+            _ => SmallVec::new(),
+        }
+    };
+    let caller_is_comptime_ctx = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        );
+
     // Helper: elaborate one positional argument and unify against its callee parameter template,
     // notifying `UnitElab::norm_cont` of any newly bound `MetaId`s!
     let elaborate_one_pos = |elab: &mut UnitElab<'_, '_, '_>,
@@ -10664,10 +10707,33 @@ fn finish_decl_call_full(
             elab.active_call_context = prev_call_ctx;
         }
         let (raw_ir_a, raw_a_ty) = arg_res?;
-        let (ir_a, a_ty) = coerce_to_expected_wrapper(elab, raw_ir_a, raw_a_ty, param_exp, range);
+        let (mut ir_a, a_ty) =
+            coerce_to_expected_wrapper(elab, raw_ir_a, raw_a_ty, param_exp, range);
         if param_idx < dep_vals.len() {
+            let p_sort = callee_param_sorts
+                .get(param_idx)
+                .copied()
+                .unwrap_or(Sort::Runtime);
             if let Some(dt) = extract_dep_param_term(elab, ir_a) {
                 dep_vals[param_idx] = dt;
+                *has_dep = true;
+            } else if p_sort == Sort::Type || param_exp.is_some_and(|e| e.core == TermId::TYPE) {
+                // Preserve symbolic/neutral NF type expressions (e.g. `meta.structs.FieldType(T, field)`,
+                // `enums.VariantFieldType(Self, v, f)`) for regular `comptime U: Type` parameters,
+                // and always mark `has_dep = true` so callee `Bound(0, param_idx)` never leaks!
+                let scope = current_type_scope(elab);
+                if let Ok(sym_ty) = eval_type_expr(exec, elab.pt, file, arg_expr, &scope)
+                    && sym_ty != TermId::ANY_TYPE
+                {
+                    dep_vals[param_idx] = sym_ty;
+                    if !caller_is_comptime_ctx {
+                        ir_a = elab
+                            .body
+                            .emit_type_value(TypeRef::from_closed(sym_ty), a_ty, range);
+                    }
+                }
+                *has_dep = true;
+            } else if p_sort != Sort::Runtime {
                 *has_dep = true;
             }
         }
@@ -11937,15 +12003,35 @@ fn finish_decl_call_full(
     }
 
     // Enforce callee `where T :- Trait`, `requires T == U`, `requires T != U`, and
-    // `requires not (T :- Trait)` clauses against instantiated arguments.
+    // `requires not (T :- Trait)` clauses against instantiated arguments (covering both
+    // `where` clause arguments and regular `comptime` parameters).
     if !sig_data.capabilities.is_empty() && !elab.undo.in_speculative_probe() {
-        enforce_instantiated_capabilities(
-            exec,
-            elab,
-            sig_data.capabilities,
-            &frozen_core_inputs,
-            span,
-        )?;
+        let mut cap_args: SmallVec<[TermId; 8]> = frozen_core_inputs.clone();
+        if has_dep_param_val {
+            let mut cur_sig = sig_data.sig;
+            for _ in 0..4 {
+                match elab.pool().view(cur_sig) {
+                    TermData::PureFunction(i)
+                    | TermData::UnsafeFunction(i)
+                    | TermData::ComptimeFunction(i)
+                    | TermData::NormalFormFunction { inner: i, .. } => cur_sig = i,
+                    _ => break,
+                }
+            }
+            if let TermData::Function { params, .. } = elab.pool().view(cur_sig) {
+                for (p_idx, p) in params.iter().enumerate() {
+                    if p.sort != Sort::Runtime {
+                        cap_args.push(
+                            dep_param_vals
+                                .get(p_idx)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE),
+                        );
+                    }
+                }
+            }
+        }
+        enforce_instantiated_capabilities(exec, elab, sig_data.capabilities, &cap_args, span)?;
     }
 
     // Soundness boundary between `Linear` and default-affine (`Once`) generics:
@@ -12452,18 +12538,47 @@ fn finish_decl_call_full(
                 || mono_args
                     .first()
                     .is_some_and(|&a| term_contains_hole(elab.pool(), a, 0))));
+    let mut effective_carried_env_hir: SmallVec<[OwnedExprId; 4]> =
+        carried_env_hir.iter().copied().collect();
+    for (i, &arg_expr) in positional_hir.iter().enumerate() {
+        let param_idx = base_offset + i;
+        if callee_param_sorts.get(param_idx) == Some(&Sort::Type) {
+            collect_type_expr_runtime_args(
+                exec,
+                elab,
+                file,
+                arg_expr,
+                &mut effective_carried_env_hir,
+                0,
+            );
+        }
+    }
+    for &(_name, expr_id) in &named_args {
+        collect_type_expr_runtime_args(
+            exec,
+            elab,
+            file,
+            expr_id,
+            &mut effective_carried_env_hir,
+            0,
+        );
+    }
     let mut final_ret = final_ret;
     let need_carried = self_subj_has_hole
         || (env_arg_exprs.is_empty()
-            && (!carried_env_hir.is_empty()
+            && (!effective_carried_env_hir.is_empty()
                 || mono_args
                     .iter()
-                    .any(|&a| term_contains_hole(elab.pool(), a, 0))));
+                    .any(|&a| term_contains_hole(elab.pool(), a, 0))
+                || (has_dep_param_val
+                    && dep_param_vals
+                        .iter()
+                        .any(|&a| term_contains_hole(elab.pool(), a, 0)))));
     if need_carried {
         let mut carried_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
-        if !carried_env_hir.is_empty() {
+        if !effective_carried_env_hir.is_empty() {
             let mut carried_ret_env = fcu::RuntimeEnvId::EMPTY;
-            for &ce_id in carried_env_hir {
+            for &ce_id in &effective_carried_env_hir {
                 let (val_e, val_ty) = elaborate_expr(exec, elab, file, ce_id, None)?;
                 let dep_tr = extract_runtime_identity_of_expr(elab, file, ce_id, val_e, val_ty);
                 if !crate::open_fn::is_default_allocator_term(elab.pt.fcu, dep_tr.core) {
@@ -19144,7 +19259,10 @@ pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
             continue;
         };
         let loc = LocalIdx(idx as u32);
-        let ct_val = elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val);
+        let ct_val = elab
+            .locals
+            .extra(loc)
+            .and_then(|ex| ex.comptime_const_val.or(ex.dep_rigid));
         if let Some(val) = ct_val {
             let name = elab.pool().sym_str(sym).to_string();
             let sort = elab.pool().sort(val);

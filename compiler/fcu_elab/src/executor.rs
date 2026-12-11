@@ -977,6 +977,7 @@ impl FcuElabExecutor {
                     },
                 );
                 elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
+                elab.clause_scope.push((name_sym, None, dep_rigid, pty));
                 dep_param_rigids.push(dep_rigid);
                 has_dep_rigid = true;
             } else {
@@ -1154,8 +1155,11 @@ impl FcuElabExecutor {
         }
 
         // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities
-        // (e.g. `flatten` with `requires T == !E Inner`, `copied` with `requires T == *Inner`)!
+        // and `elab.capabilities` with `requires T :- Trait` / `requires A :- Trait` bounds
+        // (covering both `where` clause params and regular `comptime` params via `clause_scope`).
         if !sig_data.capabilities.is_empty() {
+            let cap_rigids: smallvec::SmallVec<[TermId; 8]> =
+                elab.clause_scope.iter().map(|c| c.2).collect();
             let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
             for cap in caps {
                 match cap {
@@ -1163,15 +1167,15 @@ impl FcuElabExecutor {
                         left: lhs,
                         right: rhs,
                     } => {
-                        let l = if rigid_terms.is_empty() {
+                        let l = if cap_rigids.is_empty() {
                             lhs
                         } else {
-                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &rigid_terms)
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &cap_rigids)
                         };
-                        let r = if rigid_terms.is_empty() {
+                        let r = if cap_rigids.is_empty() {
                             rhs
                         } else {
-                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &rigid_terms)
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &cap_rigids)
                         };
                         elab.ptc.assume(fcu_ptc::Formula::type_eq(
                             TypeRef::from_closed(l),
@@ -1182,15 +1186,15 @@ impl FcuElabExecutor {
                         left: lhs,
                         right: rhs,
                     } => {
-                        let l = if rigid_terms.is_empty() {
+                        let l = if cap_rigids.is_empty() {
                             lhs
                         } else {
-                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &rigid_terms)
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &cap_rigids)
                         };
-                        let r = if rigid_terms.is_empty() {
+                        let r = if cap_rigids.is_empty() {
                             rhs
                         } else {
-                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &rigid_terms)
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &cap_rigids)
                         };
                         elab.ptc.assume(fcu_ptc::Formula::type_neq(
                             TypeRef::from_closed(l),
@@ -1202,7 +1206,7 @@ impl FcuElabExecutor {
                         trait_id,
                         trait_args,
                     } => {
-                        let s = if rigid_terms.is_empty() {
+                        let s = if cap_rigids.is_empty() {
                             subject
                         } else {
                             semantic_pool::subst_term(
@@ -1210,13 +1214,13 @@ impl FcuElabExecutor {
                                 elab.tid(),
                                 subject,
                                 0,
-                                &rigid_terms,
+                                &cap_rigids,
                             )
                         };
                         let targs: smallvec::SmallVec<[TermId; 4]> = trait_args
                             .into_iter()
                             .map(|a| {
-                                if rigid_terms.is_empty() {
+                                if cap_rigids.is_empty() {
                                     a
                                 } else {
                                     semantic_pool::subst_term(
@@ -1224,7 +1228,7 @@ impl FcuElabExecutor {
                                         elab.tid(),
                                         a,
                                         0,
-                                        &rigid_terms,
+                                        &cap_rigids,
                                     )
                                 }
                             })
@@ -2181,9 +2185,9 @@ impl FcuElabExecutor {
             concrete_clauses.push(bound_term);
         }
 
-        // If `concrete_clauses` carries a nominal type containing a non-default runtime `Hole`
-        // (e.g. `from_json_str<BorrowedOrder<ArenaAllocator, Hole(0, Runtime)>>` or
-        // `UserRecord<ArenaAllocator, Hole(0, Runtime)>.as(Deserialize<.json>).deserialize(...)`),
+        // If `concrete_clauses` OR regular `comptime T: Type` arguments (in `type_args` after
+        // clause parameters) carry a nominal type containing a non-default runtime `Hole`
+        // (e.g. `from_json_str(BorrowedOrder<ArenaAllocator, Hole(0, Runtime)>, ...)`),
         // synthesize a hidden physical `ENV_PARAM` slot so the live runtime allocator pointer
         // flows seamlessly down to nested methods (`decode_json_raw` -> `Vec.with_capacity` -> `allocate`)!
         for (ci, &ct) in concrete_clauses.iter().enumerate() {
@@ -2193,10 +2197,16 @@ impl FcuElabExecutor {
                 own_env_clause_indices.push(ci as u32);
             }
         }
+        let ct_tail_start = type_arg_offset + parent_clauses.len() + fn_sig.clause_params.len();
         if !runtime_env_holes.iter().any(|(_, _, _, _, is_def)| !is_def) {
             let mut carried: Vec<(u32, TermId)> = Vec::new();
             for &ct in &concrete_clauses {
                 collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), ct, &mut carried, 0);
+            }
+            if ct_tail_start < type_args.len() {
+                for &ct in &type_args[ct_tail_start..] {
+                    collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), ct, &mut carried, 0);
+                }
             }
             for (hid, carrier) in carried {
                 let sym = elab.intern_sym("__carried_env");
@@ -2222,8 +2232,8 @@ impl FcuElabExecutor {
             elab.intern_runtime_env(&ret_env_atoms)
         };
         let mut dep_param_vals: Vec<TermId> = vec![TermId::ANY_TYPE; owned_body.params.len()];
-        let mut comptime_arg_cursor =
-            type_arg_offset + parent_clauses.len() + fn_sig.clause_params.len();
+        let mut own_env_dep_indices: Vec<u32> = Vec::new();
+        let mut comptime_arg_cursor = ct_tail_start;
         for (idx, bp) in owned_body.params.iter().enumerate() {
             let is_ct_param = fn_sig.params.get(idx).is_some_and(|fp| fp.ty.is_comptime());
             let is_variadic_param = fn_sig.params.get(idx).is_some_and(|fp| {
@@ -2261,7 +2271,19 @@ impl FcuElabExecutor {
             }
             let name_sym = elab.intern_sym(&bp.name);
             let param_env = if fn_env != fcu::RuntimeEnvId::EMPTY
-                && term_mentions_clause_indices(elab.pool(), raw_pty, 1, &own_env_clause_indices, 0)
+                && (term_mentions_clause_indices(
+                    elab.pool(),
+                    raw_pty,
+                    1,
+                    &own_env_clause_indices,
+                    0,
+                ) || term_mentions_clause_indices(
+                    elab.pool(),
+                    raw_pty,
+                    0,
+                    &own_env_dep_indices,
+                    0,
+                ))
                 && crate::exprs::term_contains_hole(elab.pool(), pty, 0)
             {
                 fn_env
@@ -2281,6 +2303,9 @@ impl FcuElabExecutor {
                 if let Some(&ct_val) = type_args.get(comptime_arg_cursor) {
                     comptime_arg_cursor += 1;
                     dep_param_vals[idx] = ct_val;
+                    if crate::exprs::term_contains_hole(elab.pool(), ct_val, 0) {
+                        own_env_dep_indices.push(idx as u32);
+                    }
                     elab.locals.extra_mut(loc).comptime_const_val = Some(ct_val);
                     // Also bind in clause_scope so `ResolvedClauseParam` / comptime lookup sees it!
                     elab.clause_scope.push((name_sym, None, ct_val, pty));
@@ -2475,7 +2500,8 @@ impl FcuElabExecutor {
         }
         inst_ret_ty = crate::sigs::normalize_deferred_error_result(self, elab.pt, inst_ret_ty);
         let ret_env = if fn_env != fcu::RuntimeEnvId::EMPTY
-            && term_mentions_clause_indices(elab.pool(), ret_ty, 1, &own_env_clause_indices, 0)
+            && (term_mentions_clause_indices(elab.pool(), ret_ty, 1, &own_env_clause_indices, 0)
+                || term_mentions_clause_indices(elab.pool(), ret_ty, 0, &own_env_dep_indices, 0))
             && crate::exprs::term_contains_hole(elab.pool(), inst_ret_ty, 0)
         {
             fn_env
