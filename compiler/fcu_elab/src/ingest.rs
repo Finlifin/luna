@@ -1160,6 +1160,67 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
         ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
         ("builtin", "Linear", DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
+        ("builtin", "OptionCase", DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
+        ("builtin", "VariadicCollector", DeclKind::Trait) => {
+            fcu.protocols.variadic_collector_trait = Some(decl);
+        }
+        ("builtin", "ExtendedVariadicCollector", DeclKind::Trait) => {
+            fcu.protocols.extended_variadic_collector_trait = Some(decl);
+        }
+        ("builtin", "TryVariadicCollector", DeclKind::Trait) => {
+            fcu.protocols.try_variadic_collector_trait = Some(decl);
+        }
+        ("builtin", "ImplicitPassing", DeclKind::Trait) => {
+            fcu.protocols.implicit_passing_trait = Some(decl);
+        }
+        ("builtin", "Context", DeclKind::Struct) => {
+            fcu.protocols.call_context_type = Some(decl);
+        }
+        ("builtin", "CallDescription", DeclKind::Struct) => {
+            fcu.protocols.call_description_type = Some(decl);
+        }
+        ("builtin", "ListPatternView", DeclKind::Trait) => {
+            fcu.protocols.list_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableListPatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_list_pattern_trait = Some(decl);
+        }
+        ("builtin", "ListPatternViewEndless", DeclKind::Trait) => {
+            fcu.protocols.list_pattern_endless_trait = Some(decl);
+        }
+        ("builtin", "StableListPatternViewEndless", DeclKind::Trait) => {
+            fcu.protocols.stable_list_pattern_endless_trait = Some(decl);
+        }
+        ("builtin", "RangeEnd", DeclKind::Enum) => {
+            fcu.protocols.range_end_type = Some(decl);
+        }
+        ("builtin", "RangePatternView", DeclKind::Trait) => {
+            fcu.protocols.range_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableRangePatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_range_pattern_trait = Some(decl);
+        }
+        ("builtin", "ConcatPatternView", DeclKind::Trait) => {
+            fcu.protocols.concat_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableConcatPatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_concat_pattern_trait = Some(decl);
+        }
+        ("builtin", "MapPatternView", DeclKind::Trait) => {
+            fcu.protocols.map_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableMapPatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_map_pattern_trait = Some(decl);
+        }
+        ("builtin", "StructPatternView", DeclKind::Trait) => {
+            fcu.protocols.struct_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableStructPatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_struct_pattern_trait = Some(decl);
+        }
+        ("meta", "TypePatternView", DeclKind::Trait) => {
+            fcu.protocols.type_pattern_trait = Some(decl);
+        }
         ("builtin", "runtime_abort", DeclKind::Function) => {
             fcu.protocols.runtime_abort_fn = Some(decl);
         }

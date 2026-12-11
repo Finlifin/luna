@@ -181,6 +181,19 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
         self.host.normal_form_role(head)
     }
 
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.host.has_option_case_impl(ty)
+    }
+
+    fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
+        if is_staged_decl(decl) {
+            return false;
+        }
+        self.host
+            .ensure_decl_meta(decl)
+            .is_ok_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+    }
+
     fn declaration_alignment(&mut self, decl: DeclId) -> Option<u64> {
         if is_staged_decl(decl) {
             let a = self.staged.lookup_nominal(decl)?.align_override;

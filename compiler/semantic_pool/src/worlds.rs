@@ -179,6 +179,12 @@ pub trait LayoutWorld {
         false
     }
 
+    /// Returns `true` when `ty` implements the zero-overhead `builtin.OptionCase`
+    /// niche protocol so `?ty` elides its outer discriminant tag (`size_of(?ty) == size_of(ty)`).
+    fn has_option_case_impl(&mut self, _ty: TermId) -> bool {
+        false
+    }
+
     fn drop_trait(&mut self) -> Option<DeclId> {
         None
     }

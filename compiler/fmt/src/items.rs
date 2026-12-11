@@ -326,7 +326,10 @@ impl<'a> Formatter<'a> {
                 (self.format_derive_def(inner_node, kind, inner_slot), false)
             }
             NodeKind::DeriverDef => (self.format_deriver_def(inner_node, inner_slot), true),
-            NodeKind::CaseDef => (self.format_case_def(inner_node, inner_slot), true),
+            NodeKind::CaseDef => {
+                let has_body = self.parsed.ast.get_children(inner_node)[4] != 0;
+                (self.format_case_def(inner_node, inner_slot), has_body)
+            }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => {
                 self.format_typealias_or_newtype(inner_node, kind, inner_slot)
             }
@@ -1527,6 +1530,17 @@ impl<'a> Formatter<'a> {
         } else {
             Doc::Nil
         };
+
+        if block == 0 {
+            let where_doc = self.format_where_clauses(clauses, cursor, slot.last, false);
+            return Doc::concat([
+                Doc::str("case "),
+                Doc::text(id_str),
+                params_doc,
+                ret_doc,
+                where_doc,
+            ]);
+        }
 
         let open_brace = self
             .parsed

@@ -40,7 +40,8 @@ pub use dep_graph::{
 };
 pub use diagnostics::{DiagNote, Diagnostic, DiagnosticStore, Severity, write_escaped_sexpr_str};
 pub use fcu::{
-    Fcu, FcuConfig, FcuTargetSpec, PatternEnumFieldSpec, PatternEnumLayout, PatternEnumVariantSpec,
+    Fcu, FcuConfig, FcuTargetSpec, OptionCaseResolution, PatternEnumFieldSpec, PatternEnumLayout,
+    PatternEnumVariantSpec,
 };
 pub use flimg::{
     BlanketEntryPod, BodySlicePod, CsrDepView, DISK_IMPORT_BIT, DISK_INDEX_MASK, DeclEntryPod,

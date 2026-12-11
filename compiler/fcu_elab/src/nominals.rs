@@ -1062,6 +1062,10 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
             .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
     }
 
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.pt.fcu.has_option_case_impl(ty)
+    }
+
     fn drop_trait(&mut self) -> Option<DeclId> {
         self.pt.fcu.protocols.drop_trait
     }

@@ -742,6 +742,9 @@ fn lower_term_with_subst(
         TermData::Lift(inner) => lower_term_with_subst(fcu, inner, cur_env, depth + 1),
         TermData::Optional(inner) => {
             let inner_phys = lower_term_with_subst(fcu, inner, cur_env, depth + 1);
+            if fcu.has_option_case_impl(inner) {
+                return inner_phys;
+            }
             PhysicalLlvmType::Struct {
                 fields: vec![PhysicalLlvmType::Int(1), inner_phys],
                 packed: false,
@@ -2827,7 +2830,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         };
 
         match view {
-            IirInstView::Unit | IirInstView::OptionalAbsent => Ok(self.sink.const_null(inst_ty)),
+            IirInstView::Unit => Ok(self.sink.const_null(inst_ty)),
+            IirInstView::OptionalAbsent => {
+                if let TermData::Optional(inner) = self.fcu.pool.view(inst_ty_term)
+                    && self.fcu.has_option_case_impl(inner)
+                {
+                    return self.emit_option_case_null(ctx, inner, inst_ty);
+                }
+                Ok(self.sink.const_null(inst_ty))
+            }
             IirInstView::LitBool(b) => Ok(self.sink.const_int(inst_ty, b as u64, false)),
             IirInstView::LitChar(c) => Ok(self.sink.const_int(inst_ty, c as u64, false)),
             IirInstView::LitF16(bits) | IirInstView::LitBf16(bits) => {
@@ -4431,6 +4442,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::OptionalPresent(inner) => {
                 let v = self.emit_inst(ctx, inner)?;
+                if let TermData::Optional(inner_t) = self.fcu.pool.view(inst_ty_term)
+                    && self.fcu.has_option_case_impl(inner_t)
+                {
+                    return Ok(v);
+                }
                 let i1 = self.sink.define_type(LlvmTypeDesc::Int(1));
                 let tag = self.sink.const_int(i1, 1, false);
                 let agg = self.sink.const_undef(inst_ty);
@@ -5365,6 +5381,83 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn find_option_case_callee_idx(
+        &self,
+        unit: &IirUnit,
+        target_decl: DeclId,
+        expected_args: &[TermId],
+    ) -> Option<usize> {
+        unit.callees.iter().position(|k| {
+            k.decl == target_decl
+                && k.env_shape == crate::mono::RuntimeEnvShapeId::EMPTY
+                && self.fcu.pool.term_slice(k.type_args).as_slice() == expected_args
+        })
+    }
+
+    fn emit_option_case_null(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        inner_ty: TermId,
+        inner_llvm_ty: LlvmTypeId,
+    ) -> Result<LlvmValId, EmitError> {
+        if let Some(oc) = self.fcu.resolve_option_case_impl(inner_ty)
+            && let Some(callee_idx) =
+                self.find_option_case_callee_idx(ctx.unit, oc.null_decl, &oc.type_args)
+        {
+            let sym = format!("callee_{callee_idx}");
+            let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+                f
+            } else {
+                let f = self.sink.declare_external_fn(
+                    &sym,
+                    CallConv::FlurryFast,
+                    &[],
+                    inner_llvm_ty,
+                );
+                self.fn_cache.insert(sym, f);
+                f
+            };
+            return Ok(self.sink.build_call(fid, &[], inner_llvm_ty, "opt_niche_null"));
+        }
+        Ok(self.sink.const_null(inner_llvm_ty))
+    }
+
+    fn emit_option_case_is_some(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        scrut_val: LlvmValId,
+        inner_ty: TermId,
+        inner_llvm_ty: LlvmTypeId,
+    ) -> Result<LlvmValId, EmitError> {
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        if let Some(oc) = self.fcu.resolve_option_case_impl(inner_ty)
+            && let Some(callee_idx) =
+                self.find_option_case_callee_idx(ctx.unit, oc.is_some_decl, &oc.type_args)
+        {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            let tmp_slot = self.sink.build_alloca(inner_llvm_ty, "opt_niche_tmp");
+            self.sink.build_store(scrut_val, tmp_slot);
+            let sym = format!("callee_{callee_idx}");
+            let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+                f
+            } else {
+                let f = self.sink.declare_external_fn(
+                    &sym,
+                    CallConv::FlurryFast,
+                    &[ptr_ty],
+                    i1_ty,
+                );
+                self.fn_cache.insert(sym, f);
+                f
+            };
+            return Ok(self
+                .sink
+                .build_call(fid, &[tmp_slot], i1_ty, "opt_niche_is_some"));
+        }
+        // Fallback: shouldn't happen once `lower.rs` registers callees.
+        Ok(self.sink.const_int(i1_ty, 0, false))
+    }
+
     fn emit_term_eq(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -5379,8 +5472,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         match self.fcu.pool.view(ty_term) {
             TermData::Primitive(Primitive::Str) => Ok(self.sink.build_str_eq(l, r, "streq")),
             TermData::Optional(inner_t) => {
-                let l_tag = self.sink.build_extract_value(l, 0, "opt_lt");
-                let r_tag = self.sink.build_extract_value(r, 0, "opt_rt");
+                let is_niche = self.fcu.has_option_case_impl(inner_t);
+                let (l_tag, r_tag) = if is_niche {
+                    let inner_llvm = self.lower_type(inner_t);
+                    (
+                        self.emit_option_case_is_some(ctx, l, inner_t, inner_llvm)?,
+                        self.emit_option_case_is_some(ctx, r, inner_t, inner_llvm)?,
+                    )
+                } else {
+                    (
+                        self.sink.build_extract_value(l, 0, "opt_lt"),
+                        self.sink.build_extract_value(r, 0, "opt_rt"),
+                    )
+                };
                 let tags_eq = self
                     .sink
                     .build_icmp(LlvmCmpPred::Eq, l_tag, r_tag, "opt_teq");
@@ -5397,8 +5501,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                 self.sink.position_at_end(pay_bb);
                 ctx.current_bb = pay_bb;
-                let l_pay = self.sink.build_extract_value(l, 1, "opt_lp");
-                let r_pay = self.sink.build_extract_value(r, 1, "opt_rp");
+                let (l_pay, r_pay) = if is_niche {
+                    (l, r)
+                } else {
+                    (
+                        self.sink.build_extract_value(l, 1, "opt_lp"),
+                        self.sink.build_extract_value(r, 1, "opt_rp"),
+                    )
+                };
                 let pay_eq = self.emit_term_eq(ctx, l_pay, r_pay, inner_t)?;
                 let pay_end_bb = ctx.current_bb;
                 self.sink.build_br(merge_bb);
@@ -5603,10 +5713,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             TermData::ValOptional { ty: opt_ty, value } => match value {
                 None => Ok(self.sink.const_null(expected_ty)),
                 Some(inner_v) => {
+                    let inner_term = match self.fcu.pool.view(opt_ty) {
+                        TermData::Optional(it) => Some(it),
+                        _ => None,
+                    };
+                    if inner_term.is_some_and(|it| self.fcu.has_option_case_impl(it)) {
+                        return self.emit_const_term_val(inner_v, expected_ty);
+                    }
                     let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
-                    let inner_ty = match self.fcu.pool.view(opt_ty) {
-                        TermData::Optional(it) => self.lower_type(it),
-                        _ => self.infer_const_val_type(inner_v),
+                    let inner_ty = match inner_term {
+                        Some(it) => self.lower_type(it),
+                        None => self.infer_const_val_type(inner_v),
                     };
                     let iv = self.emit_const_term_val(inner_v, inner_ty)?;
                     let agg = self.sink.const_undef(expected_ty);
@@ -6151,7 +6268,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::OptionalAbsent => {
-                let tag = self.sink.build_extract_value(scrut_val, 0, "opt_tag");
+                let tag = if let TermData::Optional(inner_t) = self.fcu.pool.view(scrut_ty_term)
+                    && self.fcu.has_option_case_impl(inner_t)
+                {
+                    let inner_llvm = self.lower_type(inner_t);
+                    self.emit_option_case_is_some(ctx, scrut_val, inner_t, inner_llvm)?
+                } else {
+                    self.sink.build_extract_value(scrut_val, 0, "opt_tag")
+                };
                 let ok_lbl = self.fresh_label("opt_none_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 *used_fail = true;
@@ -6161,7 +6285,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::OptionalPresent(inner) => {
-                let tag = self.sink.build_extract_value(scrut_val, 0, "opt_tag");
+                let inner_term = match self.fcu.pool.view(scrut_ty_term) {
+                    TermData::Optional(it) => it,
+                    _ => scrut_ty_term,
+                };
+                let is_niche = self.fcu.has_option_case_impl(inner_term);
+                let tag = if is_niche {
+                    let inner_llvm = self.lower_type(inner_term);
+                    self.emit_option_case_is_some(ctx, scrut_val, inner_term, inner_llvm)?
+                } else {
+                    self.sink.build_extract_value(scrut_val, 0, "opt_tag")
+                };
                 let ok_lbl = self.fresh_label("opt_some_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 *used_fail = true;
@@ -6169,10 +6303,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(ok_bb);
                 ctx.current_bb = ok_bb;
                 if inner.is_some() {
-                    let payload = self.sink.build_extract_value(scrut_val, 1, "opt_pay");
-                    let inner_term = match self.fcu.pool.view(scrut_ty_term) {
-                        TermData::Optional(it) => it,
-                        _ => scrut_ty_term,
+                    let payload = if is_niche {
+                        scrut_val
+                    } else {
+                        self.sink.build_extract_value(scrut_val, 1, "opt_pay")
                     };
                     self.emit_pattern_match(ctx, inner, payload, inner_term, fail_bb, used_fail)?;
                 }

@@ -1353,6 +1353,10 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.normal_form_role(head)
     }
 
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.inner.has_option_case_impl(ty)
+    }
+
     fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
         self.inner.decl_attr_object(decl)
     }

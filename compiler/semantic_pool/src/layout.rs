@@ -504,6 +504,9 @@ pub fn compute_has_niche(
     ty: TermId,
     fuel: &mut usize,
 ) -> Result<bool, LayoutError> {
+    if world.has_option_case_impl(ty) {
+        return Ok(true);
+    }
     Ok(compute_layout_and_niche(world, ty, fuel)?.niche.is_some())
 }
 
@@ -869,6 +872,12 @@ fn layout_with_niche_at(
                 return Ok(no_niche(TypeLayout { size: 0, align: 1 }));
             }
             let inner_l = layout_with_niche_at(world, inner, depth + 1, visiting, fuel)?;
+            if world.has_option_case_impl(inner) {
+                return Ok(LayoutWithNiche {
+                    layout: inner_l.layout,
+                    niche: None,
+                });
+            }
             if let Some(mut niche) = inner_l.niche
                 && niche.count >= 1
             {

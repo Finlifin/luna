@@ -459,6 +459,41 @@ impl<'a> UnitLowerer<'a> {
             self.unit.return_ty = TypeRef::from_closed(TermId::VOID);
         }
 
+        // 6a. Register `builtin.OptionCase` niche helper callees (`option_case_null` and
+        // `option_case_is_some`) for every `?T` where `T :- OptionCase` referenced in this unit.
+        {
+            let mut seen_opt_inners: SmallVec<[TermId; 8]> = SmallVec::new();
+            let mut collect_opt = |ty: TermId| {
+                if let TermData::Optional(inner) = self.fcu.pool.view(ty)
+                    && !seen_opt_inners.contains(&inner)
+                {
+                    seen_opt_inners.push(inner);
+                }
+            };
+            for &tr in &self.unit.tys {
+                collect_opt(tr.core);
+            }
+            for loc in &self.unit.locals {
+                collect_opt(loc.ty.core);
+            }
+            collect_opt(self.unit.return_ty.core);
+            for inner in seen_opt_inners {
+                if let Some(oc) = self.fcu.resolve_option_case_impl(inner) {
+                    let args_slice = if oc.type_args.is_empty() {
+                        ExtraSlice::EMPTY
+                    } else {
+                        self.fcu.pool.alloc_term_slice(self.tid, &oc.type_args)
+                    };
+                    for mdecl in [oc.null_decl, oc.is_some_decl] {
+                        let mkey = MonoKey::new(mdecl, args_slice, RuntimeEnvShapeId::EMPTY);
+                        if !self.unit.callees.contains(&mkey) {
+                            self.unit.callees.push(mkey);
+                        }
+                    }
+                }
+            }
+        }
+
         // 6b. Register any explicit `DropGlue(TermId)` roots published by `fcu_verify`.
         let roots = std::mem::take(&mut self.declared_drop_roots);
         for raw_ty in roots {
@@ -3204,14 +3239,15 @@ impl<'a> UnitLowerer<'a> {
                             }
                             106 => return Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
                             107 => {
-                                let has_niche = matches!(
-                                    self.fcu.pool.view(target_ty),
-                                    TermData::Pointer(_)
-                                        | TermData::Primitive(
-                                            semantic_pool::Primitive::Bool
-                                                | semantic_pool::Primitive::Char
-                                        )
-                                );
+                                let has_niche = self.fcu.has_option_case_impl(target_ty)
+                                    || matches!(
+                                        self.fcu.pool.view(target_ty),
+                                        TermData::Pointer(_)
+                                            | TermData::Primitive(
+                                                semantic_pool::Primitive::Bool
+                                                    | semantic_pool::Primitive::Char
+                                            )
+                                    );
                                 return Ok(self.unit.push_inst(
                                     IirOp::LitBool,
                                     has_niche as u64,
@@ -4062,10 +4098,15 @@ impl<'a> UnitLowerer<'a> {
                         Ok(self.unit.push_inst(IirOp::LitU64, size * 8, ty, span))
                     }
                     body_ir::TypeLayoutQuery::HasNiche => {
-                        let has_niche = matches!(
-                            self.fcu.pool.view(subj),
-                            TermData::Primitive(semantic_pool::Primitive::Bool | semantic_pool::Primitive::Char)
-                        );
+                        let has_niche = self.fcu.has_option_case_impl(subj)
+                            || matches!(
+                                self.fcu.pool.view(subj),
+                                TermData::Pointer(_)
+                                    | TermData::Primitive(
+                                        semantic_pool::Primitive::Bool
+                                            | semantic_pool::Primitive::Char
+                                    )
+                            );
                         Ok(self
                             .unit
                             .push_inst(IirOp::LitBool, has_niche as u64, ty, span))

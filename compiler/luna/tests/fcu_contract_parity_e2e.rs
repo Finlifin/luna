@@ -3841,6 +3841,134 @@ pub fn main() -> i32 {
     build_and_run_ok("issue_0009_static_and_dynamic_link_pos", positive_source);
 }
 
+#[test]
+fn issue_0010_option_case_niche_and_trait_case_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.ffi.c;
+use builtin.mem.NonNull;
+
+-- 1. Custom non-zero sentinel OptionCase (`0xFFFF_FFFFu32` is null; `0u32` is valid some!)
+struct Handle {
+    id: u32,
+}
+
+derive Clone, Copy, Eq for Handle;
+
+impl OptionCase for Handle {
+    fn option_case_is_some(*self) -> bool {
+        self.id.* != 0xFFFF_FFFFu32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Handle { id: 0xFFFF_FFFFu32 }
+    }
+}
+
+-- 2. Default derived `OptionCase` (`all_zero_null`)
+struct StrId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, OptionCase for StrId;
+
+-- 3. Abstract `case` member declaration inside a `trait` body
+trait TaggedView {
+    case some(x: u32) -> ?Self;
+}
+
+struct BoxedU32 {
+    v: u32,
+}
+
+impl TaggedView for BoxedU32 {
+    case some(x: u32) -> ?Self {
+        return null while x == 0u32;
+        BoxedU32 { v: x }
+    }
+}
+
+-- 4. Direct C-ABI nullable pointer return (`?c.ConstPtr<u8>` is 8 bytes, matches `const char*`)
+mod libc_direct {
+    use std.ffi.c;
+
+    ^attrs.abi(.c)
+    pub fn getenv(name: c.ConstPtr<u8>) -> ?c.ConstPtr<u8>;
+}
+
+pub fn main() -> i32 {
+    -- Zero-overhead niche layout sizes & alignments
+    if Type.size_of(?c.Ptr<u8>) != 8usize { return 1i32; }
+    if Type.align_of(?c.Ptr<u8>) != 8usize { return 2i32; }
+    if Type.size_of(?c.ConstPtr<u8>) != 8usize { return 3i32; }
+    if Type.size_of(?NonNull<u8>) != 8usize { return 4i32; }
+    if Type.size_of(?Handle) != 4usize { return 5i32; }
+    if Type.size_of(?StrId) != 4usize { return 6i32; }
+    if not Type.has_niche(c.Ptr<u8>) { return 7i32; }
+    if not Type.has_niche(Handle) { return 8i32; }
+
+    -- Custom non-zero sentinel OptionCase (`0` is some, `null` is 0xFFFF_FFFF)
+    let h_none: ?Handle = null;
+    let h_zero: ?Handle = Handle { id: 0u32 };
+    let h_seven: ?Handle = Handle { id: 7u32 };
+    if h_none != null { return 9i32; }
+    if h_zero == null { return 10i32; }
+    if h_zero == h_seven { return 11i32; }
+    let z_id = h_zero match {
+        h? => h.id,
+        null => return 12i32,
+    };
+    if z_id != 0u32 { return 13i32; }
+    let none_ok = h_none match {
+        _? => false,
+        null => true,
+    };
+    if not none_ok { return 14i32; }
+
+    -- Derived `all_zero_null` OptionCase (`StrId`)
+    let s_none: ?StrId = null;
+    let s_val: ?StrId = StrId { raw: 42u32 };
+    if s_none != null { return 15i32; }
+    let raw_got = s_val match {
+        v? => v.raw,
+        null => return 16i32,
+    };
+    if raw_got != 42u32 { return 17i32; }
+
+    -- Direct C-ABI 8-byte `?c.ConstPtr<u8>` interop with `libc::getenv`
+    let missing_name = "__FLURRY_OPTION_CASE_MISSING_999__\0";
+    let missing_p = unsafe {
+        c.ConstPtr<u8>.from_raw_unchecked(builtin.text.str_data_addr(missing_name))
+    };
+    let res_miss = unsafe { libc_direct.getenv(missing_p) };
+    if res_miss != null { return 18i32; }
+
+    let path_name = "PATH\0";
+    let path_p = unsafe {
+        c.ConstPtr<u8>.from_raw_unchecked(builtin.text.str_data_addr(path_name))
+    };
+    let res_path = unsafe { libc_direct.getenv(path_p) };
+    let got_path = res_path match {
+        p? => p,
+        null => return 19i32,
+    };
+    if got_path.addr() == 0usize { return 20i32; }
+
+    -- Abstract trait `case` implementation
+    let b0 = BoxedU32.some(0u32);
+    if b0 != null { return 21i32; }
+    let b9 = BoxedU32.some(9u32) match {
+        b? => b.v,
+        null => return 22i32,
+    };
+    if b9 != 9u32 { return 23i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0010_option_case_niche_pos", positive_source);
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

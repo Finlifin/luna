@@ -3070,30 +3070,65 @@ fn synthesize_drop_glue_unit(
         }
         TermData::Optional(inner) => {
             if term_needs_drop_shallow(fcu, inner) {
-                let tag_ptr_ty = fcu
-                    .pool
-                    .intern_term(pt.tid, &TermKey::Pointer(TermId::BOOL));
                 let inner_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(inner));
-                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                let tag_ptr = unit.push_inst(
-                    IirOp::PtrAnonField,
-                    body_ir::pack2(base_ptr.0, 0),
-                    TypeRef::from_closed(tag_ptr_ty),
-                    SourceRange::DUMMY,
-                );
-                let tag_val = unit.push_inst(
-                    IirOp::ReadPtr,
-                    tag_ptr.0 as u64,
-                    TypeRef::from_closed(TermId::BOOL),
-                    SourceRange::DUMMY,
-                );
-                let bptr2 = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                let pay_ptr = unit.push_inst(
-                    IirOp::PtrAnonField,
-                    body_ir::pack2(bptr2.0, 1),
-                    TypeRef::from_closed(inner_ptr_ty),
-                    SourceRange::DUMMY,
-                );
+                let (tag_val, pay_ptr) = if let Some(oc) = fcu.resolve_option_case_impl(inner) {
+                    let args_slice = if oc.type_args.is_empty() {
+                        fcu::ExtraSlice::EMPTY
+                    } else {
+                        fcu.pool.alloc_term_slice(pt.tid, &oc.type_args)
+                    };
+                    let is_some_key =
+                        MonoKey::new(oc.is_some_decl, args_slice, RuntimeEnvShapeId::EMPTY);
+                    let callee_idx = unit.callees.len() as u32;
+                    unit.callees.push(is_some_key);
+                    extra_callees.push(is_some_key);
+                    let base_ptr = unit.push_inst(
+                        IirOp::Local,
+                        0,
+                        TypeRef::from_closed(inner_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    let extra_idx = unit.extra.len() as u32;
+                    unit.extra.extend_from_slice(&[1, 0, u32::MAX, base_ptr.0]);
+                    let tag = unit.push_inst(
+                        IirOp::CallDirect,
+                        body_ir::pack2(callee_idx, extra_idx),
+                        TypeRef::from_closed(TermId::BOOL),
+                        SourceRange::DUMMY,
+                    );
+                    let pay = unit.push_inst(
+                        IirOp::Local,
+                        0,
+                        TypeRef::from_closed(inner_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    (tag, pay)
+                } else {
+                    let tag_ptr_ty = fcu
+                        .pool
+                        .intern_term(pt.tid, &TermKey::Pointer(TermId::BOOL));
+                    let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let tag_ptr = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(base_ptr.0, 0),
+                        TypeRef::from_closed(tag_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    let tag = unit.push_inst(
+                        IirOp::ReadPtr,
+                        tag_ptr.0 as u64,
+                        TypeRef::from_closed(TermId::BOOL),
+                        SourceRange::DUMMY,
+                    );
+                    let bptr2 = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let pay = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(bptr2.0, 1),
+                        TypeRef::from_closed(inner_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    (tag, pay)
+                };
                 let drop_inner = push_drop_ptr(&mut unit, &mut extra_drops, pay_ptr, inner);
                 let nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
                 let if_extra = unit.extra.len() as u32;

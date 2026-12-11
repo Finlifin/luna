@@ -101,6 +101,10 @@ pub trait ComptimeHost {
         None
     }
 
+    fn has_option_case_impl(&mut self, _ty: TermId) -> bool {
+        false
+    }
+
     fn decl_attr_object(&self, _decl: DeclId) -> Option<TermId> {
         None
     }
@@ -522,6 +526,10 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
         self.services.and_then(|s| s.normal_form_role(head))
+    }
+
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.pt.fcu.has_option_case_impl(ty)
     }
 
     fn read_build_config(&mut self, pkg: PackageId, key: SymId) -> Option<SymId> {

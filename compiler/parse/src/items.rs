@@ -2357,9 +2357,17 @@ impl Parser<'_> {
                     .add_multiple_children(clauses)
                     .add_single_child(block)
                     .build(&mut p.ast))
+            } else if p.peek(TokenKind::Semi.as_ref()) {
+                Ok(NodeBuilder::new(NodeKind::CaseDef, p.current_span())
+                    .add_single_child(id)
+                    .add_multiple_children(params)
+                    .add_single_child(return_type)
+                    .add_multiple_children(clauses)
+                    .add_single_child(0)
+                    .build(&mut p.ast))
             } else {
                 Err(ParseError::invalid_syntax(
-                    "Expected `=` followed by an expression or a block after case declaration"
+                    "Expected `=` followed by an expression, a block, or `;` after case declaration"
                         .to_string(),
                     p.peek_next_token().kind,
                     p.next_token_span(),

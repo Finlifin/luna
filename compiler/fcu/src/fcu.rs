@@ -6,12 +6,12 @@ use std::fmt;
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
-use semantic_pool::SemanticPool;
+use semantic_pool::{DeclId, SemanticPool, TermId};
 
 use crate::decl_table::DenseDeclTable;
 use crate::dep_graph::DepGraph;
 use crate::diagnostics::DiagnosticStore;
-use crate::handles::{MAX_THREADS, ThreadId};
+use crate::handles::{MAX_THREADS, ThreadId, TypeHeadKey};
 use crate::per_thread::{PerThread, UnitExecutor};
 use crate::scheduler::{WeightedUnit, WorkStealingPool};
 use crate::scratch::{ThreadScratch, ThreadStats};
@@ -400,6 +400,104 @@ impl Fcu {
         }
     }
 
+    /// Resolve the `builtin.OptionCase` implementation for concrete type `ty`, returning
+    /// the impl declaration, `option_case_is_some` / `option_case_null` method declarations,
+    /// and the monomorphization type arguments for calling those methods.
+    pub fn resolve_option_case_impl(&self, ty: TermId) -> Option<OptionCaseResolution> {
+        let opt_tr = self.protocols.option_case_trait?;
+        if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
+            return None;
+        }
+        let head = match self.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
+            semantic_pool::TermData::Primitive(p) => TypeHeadKey::primitive(p.fixed_id()?),
+            _ => return None,
+        };
+        let bucket = self.impl_index.lookup_bucket(opt_tr, head);
+        if bucket.is_empty() {
+            return None;
+        }
+        for impl_decl in bucket {
+            let Some(hdr) = self.decls.impls.get(impl_decl.0) else {
+                continue;
+            };
+            let mut subst = smallvec::SmallVec::<[TermId; 4]>::new();
+            if !match_option_case_subject(&self.pool, hdr.subject, ty, &mut subst) {
+                continue;
+            }
+            let method_words = self.pool.extra_slice(hdr.methods);
+            let mut is_some_decl = None;
+            let mut null_decl = None;
+            for &raw_m in method_words {
+                let m = DeclId(raw_m);
+                if let Some(mm) = self.decls.meta(m) {
+                    match self.pool.sym_str(mm.name) {
+                        "option_case_is_some" => is_some_decl = Some(m),
+                        "option_case_null" => null_decl = Some(m),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(is_some), Some(null_fn)) = (is_some_decl, null_decl) {
+                let is_derived = self
+                    .decls
+                    .meta(is_some)
+                    .and_then(|m| m.parent.get())
+                    .and_then(|p| self.decls.meta(p))
+                    .is_some_and(|pm| pm.kind == crate::decl_table::DeclKind::CodeGenerator);
+                let mut type_args = smallvec::SmallVec::<[TermId; 4]>::new();
+                if is_derived {
+                    type_args.push(ty);
+                }
+                type_args.extend_from_slice(&subst);
+                return Some(OptionCaseResolution {
+                    impl_decl,
+                    is_some_decl: is_some,
+                    null_decl: null_fn,
+                    type_args,
+                });
+            }
+        }
+        None
+    }
+
+    /// Fast query for layout/codegen: returns `true` iff concrete type `ty` implements
+    /// `builtin.OptionCase`, authorizing zero-overhead `?ty` niche layout (`size_of(?ty) == size_of(ty)`).
+    pub fn has_option_case_impl(&self, ty: TermId) -> bool {
+        let Some(opt_tr) = self.protocols.option_case_trait else {
+            return false;
+        };
+        if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
+            return false;
+        }
+        let head = match self.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
+            semantic_pool::TermData::Primitive(p) => {
+                let Some(fid) = p.fixed_id() else {
+                    return false;
+                };
+                TypeHeadKey::primitive(fid)
+            }
+            _ => return false,
+        };
+        let bucket = self.impl_index.lookup_bucket(opt_tr, head);
+        if bucket.is_empty() {
+            return false;
+        }
+        for impl_decl in bucket {
+            if let Some(hdr) = self.decls.impls.get(impl_decl.0) {
+                let mut subst = smallvec::SmallVec::<[TermId; 4]>::new();
+                if match_option_case_subject(&self.pool, hdr.subject, ty, &mut subst) {
+                    return true;
+                }
+            } else {
+                // Impl header not yet published during early phase-1 layout: conservative head match.
+                return true;
+            }
+        }
+        false
+    }
+
     #[inline]
     pub fn is_target_unix(&self) -> bool {
         matches!(
@@ -504,6 +602,89 @@ impl Fcu {
         }
 
         pt.stats
+    }
+}
+
+/// Resolved `builtin.OptionCase` implementation methods for a concrete type `T`,
+/// authorizing zero-overhead `?T` niche representation (`size_of(?T) == size_of(T)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionCaseResolution {
+    pub impl_decl: DeclId,
+    pub is_some_decl: DeclId,
+    pub null_decl: DeclId,
+    pub type_args: smallvec::SmallVec<[TermId; 4]>,
+}
+
+fn term_has_symbolic_binder_shallow(pool: &SemanticPool, ty: TermId, depth: usize) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    match pool.view(ty) {
+        semantic_pool::TermData::Bound { .. }
+        | semantic_pool::TermData::Rigid { .. }
+        | semantic_pool::TermData::Hole { .. }
+        | semantic_pool::TermData::DomainMarker(_) => true,
+        semantic_pool::TermData::Nominal { args, .. }
+        | semantic_pool::TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| term_has_symbolic_binder_shallow(pool, a, depth + 1)),
+        semantic_pool::TermData::Pointer(i)
+        | semantic_pool::TermData::Optional(i)
+        | semantic_pool::TermData::Lift(i) => {
+            term_has_symbolic_binder_shallow(pool, i, depth + 1)
+        }
+        semantic_pool::TermData::Tuple(es) => es
+            .into_iter()
+            .any(|e| term_has_symbolic_binder_shallow(pool, e, depth + 1)),
+        _ => false,
+    }
+}
+
+fn match_option_case_subject(
+    pool: &SemanticPool,
+    pattern: TermId,
+    concrete: TermId,
+    subst: &mut smallvec::SmallVec<[TermId; 4]>,
+) -> bool {
+    if pattern == concrete {
+        return true;
+    }
+    match (pool.view(pattern), pool.view(concrete)) {
+        (semantic_pool::TermData::Bound { index, .. }, _) => {
+            let idx = index as usize;
+            if subst.len() <= idx {
+                subst.resize(idx + 1, TermId::ANY_TYPE);
+            }
+            if subst[idx] == TermId::ANY_TYPE {
+                subst[idx] = concrete;
+                true
+            } else {
+                subst[idx] == concrete
+            }
+        }
+        (
+            semantic_pool::TermData::Nominal {
+                decl: pd,
+                args: pargs,
+            },
+            semantic_pool::TermData::Nominal {
+                decl: cd,
+                args: cargs,
+            },
+        ) => {
+            if pd != cd {
+                return false;
+            }
+            let pv: smallvec::SmallVec<[TermId; 4]> = pargs.into_iter().collect();
+            let cv: smallvec::SmallVec<[TermId; 4]> = cargs.into_iter().collect();
+            if pv.len() != cv.len() {
+                return false;
+            }
+            pv.iter()
+                .zip(cv.iter())
+                .all(|(&p, &c)| match_option_case_subject(pool, p, c, subst))
+        }
+        _ => false,
     }
 }
 
