@@ -1,17 +1,17 @@
 # Issue 0007: 常规 `comptime T: Type` 参数在泛型 NF、运行时依赖类型、Trait 约束与混用 `where` 时的编译器缺陷
 
-- **日期**：2026-12-11
-- **基线提交**：`e75181aa`（`dev`）
+- **日期**：2026-12-11（同日已在 `505d92c4` 修复并完成库/包收尾落地）
+- **基线提交**：`e75181aa` → `505d92c4` → `391d119b`（`dev`）
 - **背景**：在将 sysroot（`builtin`、`meta`、`std`）及 `fast_num` / `json_kit` / `soa_kit` 中总是显式传入、无法从实参推导的 `where T: Type` 子句参数提升为常规 `comptime T: Type` 参数时，发现常规 `comptime T: Type` 参数与 `where T: Type` 在 elaboration、IIR 单态化及 LLVM codegen 之间仍存在 4 处能力不对等缺陷。
 
-### 缺陷摘要
+### 缺陷摘要（均已在 `505d92c4` 修复）
 
-| # | 简述 | 触发阶段 | 当前受阻的库/包 API |
-|---:|---|---|---|
-| 1 | 传入依赖外层泛型的中性 NF 类型表达式时，返回类型中的 `U` 未完成符号替换 | `fcu_elab` | `meta.Object.value<T>`、`soa_kit` 列访问辅助（被迫保留 `where F` 包装） |
-| 2 | 传入运行时依赖类型（带 runtime hole）时，返回值的 `drop_ty` 残留未解洞 | `fcu_iir` / LLVM verify | `json_kit.from_json_str<T>`、`from_json_slice<T>` |
-| 3 | `where requires A :- Trait` 约束常规 `comptime A: Type` 参数时，函数体未注册该 trait bound | `fcu_elab` (`[E2237]`) | `json_kit/src/writer.fl` 的 `grow_vec_with_alloc<A>` |
-| 4 | 同一函数混用常规 `comptime T: Type` 参数与 `where W` 子句参数导致参数数不匹配 | `fcu_iir` / LLVM verify | `builtin.mem.ptr_cast`、`json_kit` 的 `encode_vec_numeric_fast<T, W>` |
+| # | 简述 | 触发阶段 | 状态 | 落地验证 |
+|---:|---|---|---|---|
+| 1 | 传入依赖外层泛型的中性 NF 类型表达式时，返回类型中的 `U` 未完成符号替换 | `fcu_elab` | **已修复** | `meta.Object.value(idx, T)` / `soa_kit` 直接调用 `raw_ptr(FieldType(T, field), slot)` |
+| 2 | 传入运行时依赖类型（带 runtime hole）时，返回值的 `drop_ty` 残留未解洞 | `fcu_iir` / LLVM verify | **已修复** | `json_kit.from_json_str(T, s)` / `from_json_slice(T, sl)` 含 `BorrowedOrder<...>` 全通 |
+| 3 | `where requires A :- Trait` 约束常规 `comptime A: Type` 参数时，函数体未注册该 trait bound | `fcu_elab` (`[E2237]`) | **已修复** | `json_kit/src/writer.fl` `grow_vec_with_alloc(A, ...)` 正常编译通过 |
+| 4 | 同一函数混用常规 `comptime T: Type` 参数与 `where W` 子句参数导致参数数不匹配 | `fcu_iir` / LLVM verify | **已修复** | `json_kit/src/codec.fl` `encode_vec_numeric_fast(T, ...)` 与 `soa_kit` `dealloc_soa_block(T, ...)` 全通 |
 
 ---
 

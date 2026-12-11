@@ -83,14 +83,14 @@ fn is_de_err(res: !DeserializeErr T) -> bool where T {
 fn assert_all_three_reject_num(input: str) {
     expect(is_dom_err(parse_json(input)));
     expect(is_borrowed_err(parse_json_borrowed(input)));
-    expect(is_de_err(from_json_str<f64>(input)));
+    expect(is_de_err(from_json_str(f64, input)));
 }
 
 fn assert_all_three_reject_str(input: str) {
     expect(is_dom_err(parse_json(input)));
     expect(is_borrowed_err(parse_json_borrowed(input)));
-    expect(is_de_err(from_json_str<String>(input)));
-    expect(is_de_err(from_json_str<JsonStr>(input)));
+    expect(is_de_err(from_json_str(String, input)));
+    expect(is_de_err(from_json_str(JsonStr, input)));
     var sc = JsonScanner.new(input);
     let tok_bad = sc.ref.next_token_span() match {
         sp! => {
@@ -113,7 +113,7 @@ fn assert_all_three_reject_struct(input: str) {
     expect(is_borrowed_err(parse_json_borrowed(input)));
     let bytes = str_to_bytes(input);
     expect(is_de_err(JsonDoc.as(Deserialize<.json>).deserialize(bytes.ref.as_slice())));
-    expect(is_de_err(from_json_str<SmallStruct>(input)));
+    expect(is_de_err(from_json_str(SmallStruct, input)));
 }
 
 struct SmallStruct {
@@ -213,42 +213,42 @@ test rfc8259_reject_malformed_numbers_all_parsers {
         "[{\"a\":01,\"p\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
     expect(is_dom_err(parse_json(padded_lead_zero)));
     expect(is_borrowed_err(parse_json_borrowed(padded_lead_zero)));
-    expect(is_de_err(from_json_str<Vec<SmallStruct>>(padded_lead_zero)));
+    expect(is_de_err(from_json_str(Vec<SmallStruct>, padded_lead_zero)));
 
     let padded_arr_lz =
         "[{\"nums\":[1,02,3],\"pad\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
     expect(is_dom_err(parse_json(padded_arr_lz)));
     expect(is_borrowed_err(parse_json_borrowed(padded_arr_lz)));
-    expect(is_de_err(from_json_str<Vec<VecI64Wrap>>(padded_arr_lz)));
+    expect(is_de_err(from_json_str(Vec<VecI64Wrap>, padded_arr_lz)));
 
     let padded_arr_minus =
         "[{\"nums\":[1,-,3],\"pad\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
     expect(is_dom_err(parse_json(padded_arr_minus)));
     expect(is_borrowed_err(parse_json_borrowed(padded_arr_minus)));
-    expect(is_de_err(from_json_str<Vec<VecI64Wrap>>(padded_arr_minus)));
+    expect(is_de_err(from_json_str(Vec<VecI64Wrap>, padded_arr_minus)));
     let _ = pad;
 
     -- Typed integer overflow and range rejections
-    expect(from_json_str<i64>("9223372036854775808").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i64>("-9223372036854775809").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i64>("99999999999999999999").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u64>("18446744073709551616").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u64>("-1").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u64>("-0").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u8>("256").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u8>("-1").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i8>("128").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i8>("-129").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u16>("65536").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i16>("32768").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<u32>("4294967296").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<i32>("2147483648").contains_err(DeserializeErr.NumericOverflow));
-    expect(from_json_str<f64>("1e309").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i64, "9223372036854775808").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i64, "-9223372036854775809").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i64, "99999999999999999999").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u64, "18446744073709551616").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u64, "-1").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u64, "-0").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u8, "256").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u8, "-1").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i8, "128").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i8, "-129").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u16, "65536").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i16, "32768").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(u32, "4294967296").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(i32, "2147483648").contains_err(DeserializeErr.NumericOverflow));
+    expect(from_json_str(f64, "1e309").contains_err(DeserializeErr.NumericOverflow));
 
     -- Float syntax into integer types must reject with TypeMismatch
-    expect(from_json_str<i64>("1.0").contains_err(DeserializeErr.TypeMismatch));
-    expect(from_json_str<i64>("1e2").contains_err(DeserializeErr.TypeMismatch));
-    expect(from_json_str<u64>("0.5").contains_err(DeserializeErr.TypeMismatch));
+    expect(from_json_str(i64, "1.0").contains_err(DeserializeErr.TypeMismatch));
+    expect(from_json_str(i64, "1e2").contains_err(DeserializeErr.TypeMismatch));
+    expect(from_json_str(u64, "0.5").contains_err(DeserializeErr.TypeMismatch));
 }
 
 -- ============================================================================
@@ -373,10 +373,10 @@ test rfc8259_reject_malformed_strings_surrogates_and_controls {
     -- Invalid surrogates inside skipped unknown fields AND escaped keys of derived structs!
     expect(is_dom_err(parse_json("{\"unknown\":\"\\uD800\",\"a\":1}")));
     expect(is_borrowed_err(parse_json_borrowed("{\"unknown\":\"\\uD800\",\"a\":1}")));
-    expect(from_json_str<SmallStruct>("{\"unknown\":\"\\uD800\",\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
-    expect(from_json_str<SmallStruct>("{\"unknown\":\"\\uDC00\\uD800\",\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
-    expect(from_json_str<SmallStruct>("{\"\\uD800\":9,\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
-    expect(from_json_str<SmallStruct>("{\"\\uD800\\u0041\":9,\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_str(SmallStruct, "{\"unknown\":\"\\uD800\",\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_str(SmallStruct, "{\"unknown\":\"\\uDC00\\uD800\",\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_str(SmallStruct, "{\"\\uD800\":9,\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_str(SmallStruct, "{\"\\uD800\\u0041\":9,\"a\":1}").contains_err(DeserializeErr.InvalidUtf8));
 }
 
 -- ============================================================================
@@ -405,8 +405,8 @@ fn assert_invalid_utf8_rejected(raw_inner: Slice<u8>) {
     }
     var sl = payload.ref.as_slice();
     expect(JsonDoc.as(Deserialize<.json>).deserialize(sl).contains_err(DeserializeErr.InvalidUtf8));
-    expect(from_json_slice<String>(sl).contains_err(DeserializeErr.InvalidUtf8));
-    expect(from_json_slice<JsonStr>(sl).contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_slice(String, sl).contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_slice(JsonStr, sl).contains_err(DeserializeErr.InvalidUtf8));
     expect(JsonScanner.from_bytes(sl.ref).contains_err(JsonErr.InvalidUtf8));
 }
 
@@ -606,8 +606,8 @@ test rfc8259_reject_malformed_structure_and_depth_limits {
     expect(not is_borrowed_err(parse_json_borrowed(deep_arr, .max_depth = 5usize)));
     expect(parse_json(deep_arr, .max_depth = 4usize).contains_err(JsonErr.DepthLimitExceeded));
     expect(parse_json_borrowed(deep_arr, .max_depth = 4usize).contains_err(JsonErr.DepthLimitExceeded));
-    expect(from_json_str<Vec<Vec<Vec<i64>>>>("[[[1]]]", .max_depth = 2usize).contains_err(DeserializeErr.DepthLimitExceeded));
-    expect(not is_de_err(from_json_str<Vec<Vec<Vec<i64>>>>("[[[1]]]", .max_depth = 3usize)));
+    expect(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 2usize).contains_err(DeserializeErr.DepthLimitExceeded));
+    expect(not is_de_err(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)));
 
     -- Depth limits: nested objects (including inner empty `{}` and >140B padded fast-path!)
     let deep_obj = "{\"a\":{\"b\":{\"c\":{\"d\":{}}}}}";
@@ -624,7 +624,7 @@ test rfc8259_reject_malformed_structure_and_depth_limits {
     expect(parse_json_borrowed(deep_obj_padded, .max_depth = 3usize).contains_err(JsonErr.DepthLimitExceeded));
 
     -- Depth limit on skipped unknown nested structure inside derived struct
-    expect(from_json_str<SmallStruct>("{\"a\":1,\"skip\":[[[[1]]]]}", .max_depth = 4usize).contains_err(DeserializeErr.DepthLimitExceeded));
+    expect(from_json_str(SmallStruct, "{\"a\":1,\"skip\":[[[[1]]]]}", .max_depth = 4usize).contains_err(DeserializeErr.DepthLimitExceeded));
 }
 
 -- ============================================================================
@@ -733,11 +733,11 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
     }
 
     -- 3. Typed String & JsonStr
-    let ts = from_json_str<String>(json_s)! {
+    let ts = from_json_str(String, json_s)! {
         _ => fail(),
     }
     expect(ts.ref.equals_str(expected));
-    let js = from_json_str<JsonStr>(json_s)! {
+    let js = from_json_str(JsonStr, json_s)! {
         _ => fail(),
     }
     expect(js.ref.equals_str(expected));
@@ -860,12 +860,12 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
     );
     expect(bdoc.ref.unescape_slab_len() > 0usize);
 
-    let ts = from_json_str<String>(raw_s)! {
+    let ts = from_json_str(String, raw_s)! {
         _ => fail(),
     }
     expect(ts.ref.equals_str(exp_s));
 
-    let js = from_json_str<JsonStr>(raw_s)! {
+    let js = from_json_str(JsonStr, raw_s)! {
         _ => fail(),
     }
     expect(js.ref.equals_str(exp_s));
@@ -875,7 +875,7 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
     let re_s = to_json_string(ts.ref)! {
         _ => fail(),
     }
-    let re_back = from_json_str<String>(re_s.ref.as_str())! {
+    let re_back = from_json_str(String, re_s.ref.as_str())! {
         _ => fail(),
     }
     expect(re_back.ref.equals_str(exp_s));
@@ -994,14 +994,14 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
                 == c,
         );
 
-        let ts = from_json_str<String>(js)! {
+        let ts = from_json_str(String, js)! {
             _ => fail(),
         }
         expect(ts.ref.len() == 1usize);
         let re = to_json_string(ts.ref)! {
             _ => fail(),
         }
-        let ts2 = from_json_str<String>(re.ref.as_str())! {
+        let ts2 = from_json_str(String, re.ref.as_str())! {
             _ => fail(),
         }
         expect(ts2.ref.as_str() == ts.ref.as_str());
@@ -1019,7 +1019,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     }
     let s_uni_d? = d_uni.ref.as_str(d_uni.ref.root_id()) else { fail() }
     let s_uni_b? = b_uni.ref.as_str(b_uni.ref.root_id()) else { fail() }
-    let s_uni_t = from_json_str<String>(uni_json)! {
+    let s_uni_t = from_json_str(String, uni_json)! {
         _ => fail(),
     }
     expect(s_uni_d == s_uni_b);
@@ -1091,7 +1091,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let ek_b = parse_json_borrowed(ekey_json)! {
         _ => fail(),
     }
-    let ek_t = from_json_str<EscapedKeyModel>(ekey_json)! {
+    let ek_t = from_json_str(EscapedKeyModel, ekey_json)! {
         _ => fail(),
     }
 
@@ -1129,7 +1129,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let ek_out = to_json_string(ek_t.ref)! {
         _ => fail(),
     }
-    let ek_t2 = from_json_str<EscapedKeyModel>(ek_out.ref.as_str())! {
+    let ek_t2 = from_json_str(EscapedKeyModel, ek_out.ref.as_str())! {
         _ => fail(),
     }
     expect(ek_t2.alpha == 42i64);
@@ -1148,7 +1148,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let dup_bv? = dup_b.ref.get_field(dup_b.ref.root_id(), "a") else { fail() }
     expect(dup_d.ref.as_i64(dup_dv) matches 2i64?);
     expect(dup_b.ref.as_i64(dup_bv) matches 2i64?);
-    expect(from_json_str<SmallStruct>(dup_json).contains_err(DeserializeErr.DuplicateField));
+    expect(from_json_str(SmallStruct, dup_json).contains_err(DeserializeErr.DuplicateField));
 
     -- Borrowed DOM RFC 6901 pointer validates invalid `~` escapes even after missing segment
     expect(dup_b.ref.pointer("/missing/bad~2").contains_err(JsonErr.InvalidPointer));
@@ -1230,7 +1230,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
         let s = to_json_string(v.ref)! {
             _ => fail(),
         }
-        let parsed_t = from_json_str<f64>(s.ref.as_str())! {
+        let parsed_t = from_json_str(f64, s.ref.as_str())! {
             _ => fail(),
         }
         expect(parsed_t.to_bits() == want_bits);
@@ -1270,7 +1270,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     let arr_json = to_json_string(vals.ref)! {
         _ => fail(),
     }
-    let arr_t = from_json_str<Vec<f64>>(arr_json.ref.as_str())! {
+    let arr_t = from_json_str(Vec<f64>, arr_json.ref.as_str())! {
         _ => fail(),
     }
     let arr_d = parse_json(arr_json.ref.as_str())! {
@@ -1327,7 +1327,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     let boxes_json = to_json_string(boxes.ref)! {
         _ => fail(),
     }
-    let boxes_t = from_json_str<Vec<FloatBox>>(boxes_json.ref.as_str())! {
+    let boxes_t = from_json_str(Vec<FloatBox>, boxes_json.ref.as_str())! {
         _ => fail(),
     }
     let boxes_d = parse_json(boxes_json.ref.as_str())! {
@@ -1386,19 +1386,19 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     expect(s_imax.ref.equals_str("9223372036854775807"));
     expect(s_umax.ref.equals_str("18446744073709551615"));
     expect(
-        from_json_str<i64>(s_imin.ref.as_str())! {
+        from_json_str(i64, s_imin.ref.as_str())! {
             _ => fail(),
         }
             == imin,
     );
     expect(
-        from_json_str<i64>(s_imax.ref.as_str())! {
+        from_json_str(i64, s_imax.ref.as_str())! {
             _ => fail(),
         }
             == imax,
     );
     expect(
-        from_json_str<u64>(s_umax.ref.as_str())! {
+        from_json_str(u64, s_umax.ref.as_str())! {
             _ => fail(),
         }
             == umax,
@@ -1574,7 +1574,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let pretty_5lvl =
         "{\n  \"unknown_top\": {\n    \"deep\": [\n      {\"ignored\": \"\\uD83D\\uDE80\", \"nums\": [1, 2.5, true, null]}\n    ]\n  },\n  \"depts\": [\n    {\n      \"extra_dept\": [true, false],\n      \"squads\": [\n        {\n          \"agents\": [\n            {\n              \"metric\": {\n                \"samples\": [-10, 0, 42],\n                \"extra_m\": \"skip\\nme\",\n                \"weight\": 0.125,\n                \"lab\\u0065l\": \"p99\\t🚀\"\n              },\n              \"note\": null,\n              \"active\": true,\n              \"handle\": \"alice_中文\",\n              \"\\u0069d\": 101\n            },\n            {\n              \"\\u0069d\": 202,\n              \"handle\": \"bob\\\"quote\",\n              \"active\": false,\n              \"note\": \"present\\nline2\",\n              \"metric\": {\n                \"label\": \"p50\",\n                \"weight\": -3.5,\n                \"samples\": [7]\n              }\n            }\n          ],\n          \"code\": \"core-1\"\n        }\n      ],\n      \"dept_name\": \"Systems\"\n    }\n  ],\n  \"revision\": 9,\n  \"o\\u0072g\": \"FlurryLabs\"\n}\n";
 
-    let parsed = from_json_str<OrgEnvelope>(pretty_5lvl)! {
+    let parsed = from_json_str(OrgEnvelope, pretty_5lvl)! {
         _ => fail(),
     }
     expect(parsed.org.ref.equals_str("FlurryLabs"));
@@ -1648,7 +1648,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let compact = to_json_string(parsed.ref)! {
         _ => fail(),
     }
-    let parsed2 = from_json_str<OrgEnvelope>(compact.ref.as_str())! {
+    let parsed2 = from_json_str(OrgEnvelope, compact.ref.as_str())! {
         _ => fail(),
     }
     let compact2 = to_json_string(parsed2.ref)! {
@@ -1657,7 +1657,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     expect(compact.ref.as_str() == compact2.ref.as_str());
 
     -- Untagged enum full Serialize + Deserialize round-trip + rejection
-    let u0 = from_json_str<PolyUntagged>("null")! {
+    let u0 = from_json_str(PolyUntagged, "null")! {
         _ => fail(),
     }
     let u0_s = to_json_string(u0.ref)! {
@@ -1666,7 +1666,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     expect(u0_s.ref.equals_str("null"));
     expect(u0 matches PolyUntagged.nil_val);
 
-    let u1 = from_json_str<PolyUntagged>("-77")! {
+    let u1 = from_json_str(PolyUntagged, "-77")! {
         _ => fail(),
     }
     let u1_s = to_json_string(u1.ref)! {
@@ -1678,7 +1678,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
         _ => fail(),
     }
 
-    let u2 = from_json_str<PolyUntagged>("[5, true]")! {
+    let u2 = from_json_str(PolyUntagged, "[5, true]")! {
         _ => fail(),
     }
     let u2_s = to_json_string(u2.ref)! {
@@ -1692,7 +1692,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
         _ => fail(),
     }
 
-    let u3 = from_json_str<PolyUntagged>("{\"extra\":1,\"tag_s\":\"hi\"}")! {
+    let u3 = from_json_str(PolyUntagged, "{\"extra\":1,\"tag_s\":\"hi\"}")! {
         _ => fail(),
     }
     let u3_s = to_json_string(u3.ref)! {
@@ -1703,9 +1703,9 @@ test complex_5_level_nested_schema_enums_and_allocators {
         .named_val { tag_s } => expect(tag_s.ref.equals_str("hi")),
         _ => fail(),
     }
-    expect(from_json_str<PolyUntagged>("\"no_match\"").contains_err(DeserializeErr.TypeMismatch));
-    expect(from_json_str<PolyUntagged>("01").contains_err(DeserializeErr.SyntaxError));
-    expect(from_json_str<PolyUntagged>("\"\\uD800\"").contains_err(DeserializeErr.InvalidUtf8));
+    expect(from_json_str(PolyUntagged, "\"no_match\"").contains_err(DeserializeErr.TypeMismatch));
+    expect(from_json_str(PolyUntagged, "01").contains_err(DeserializeErr.SyntaxError));
+    expect(from_json_str(PolyUntagged, "\"\\uD800\"").contains_err(DeserializeErr.InvalidUtf8));
 
     -- Custom ArenaAllocator on 5-level nested OrgEnvelope
     var arena = ArenaAllocator.new();
@@ -1825,7 +1825,7 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
     let b_clean = parse_json_borrowed(clean_payload)! {
         _ => fail(),
     }
-    let t_clean = from_json_str<OrgEnvelope>(clean_payload)! {
+    let t_clean = from_json_str(OrgEnvelope, clean_payload)! {
         _ => fail(),
     }
 
@@ -1854,7 +1854,7 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
     let b_esc = parse_json_borrowed(esc_payload)! {
         _ => fail(),
     }
-    let t_esc = from_json_str<OrgEnvelope>(esc_payload)! {
+    let t_esc = from_json_str(OrgEnvelope, esc_payload)! {
         _ => fail(),
     }
 

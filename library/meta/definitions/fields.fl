@@ -23,7 +23,7 @@ impl FieldDescription {
                 name? => name,
                 null => return null,
             }
-            let field_type = fields.value<Type>(index) match {
+            let field_type = fields.value(index, Type) match {
                 T? => T,
                 null => return null,
             }

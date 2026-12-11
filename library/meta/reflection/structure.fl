@@ -170,31 +170,31 @@ impl AttributeInfo {
     }
 
     pub pure comptime fn as_bool(self) -> ?bool {
-        self.raw_entry.value<bool>(0)
+        self.raw_entry.value(0, bool)
     }
 
     pub pure comptime fn as_int(self) -> ?Integer {
-        self.raw_entry.value<Integer>(0)
+        self.raw_entry.value(0, Integer)
     }
 
     pub pure comptime fn as_str(self) -> ?str {
-        self.raw_entry.value<str>(0)
+        self.raw_entry.value(0, str)
     }
 
     pub pure comptime fn as_symbol(self) -> ?Symbol {
-        self.raw_entry.value<Symbol>(0)
+        self.raw_entry.value(0, Symbol)
     }
 
     pub pure comptime fn as_type(self) -> ?Type {
-        self.raw_entry.value<Type>(0)
+        self.raw_entry.value(0, Type)
     }
 
     pub pure comptime fn as_usize(self) -> ?usize {
-        self.raw_entry.value<usize>(0)
+        self.raw_entry.value(0, usize)
     }
 
     pub pure comptime fn as_object(self) -> ?Object {
-        self.raw_entry.value<Object>(0)
+        self.raw_entry.value(0, Object)
     }
 }
 

@@ -510,9 +510,8 @@ struct RawVecHeader {
 }
 
 ^cold
-fn grow_vec_with_alloc(sink: *JsonRawSink, additional: usize) -> u8
+fn grow_vec_with_alloc(comptime A: Type, sink: *JsonRawSink, additional: usize) -> u8
 where
-    A: Type,
     requires A :- Allocator,
 {
     let alloc = unsafe { builtin.mem.raw_ptr(A, sink.alloc_ptr.*) }
@@ -615,12 +614,12 @@ impl JsonRawSink {
     ^cold
     fn grow_slow(*self, additional: usize) -> u8 {
         let kind = self.alloc_kind.*;
-        return grow_vec_with_alloc<DefaultAllocator>(self, additional) while kind == 0;
-        return grow_vec_with_alloc<ArenaAllocator<>>(self, additional) while kind == 1;
-        return grow_vec_with_alloc<FixedBufferAllocator>(self, additional) while kind == 2;
-        return grow_vec_with_alloc<MimAllocator>(self, additional) while kind == 3;
-        return grow_vec_with_alloc<PageAllocator>(self, additional) while kind == 4;
-        return grow_vec_with_alloc<ScratchAllocator>(self, additional) while kind == 5;
+        return grow_vec_with_alloc(DefaultAllocator, self, additional) while kind == 0;
+        return grow_vec_with_alloc(ArenaAllocator<>, self, additional) while kind == 1;
+        return grow_vec_with_alloc(FixedBufferAllocator, self, additional) while kind == 2;
+        return grow_vec_with_alloc(MimAllocator, self, additional) while kind == 3;
+        return grow_vec_with_alloc(PageAllocator, self, additional) while kind == 4;
+        return grow_vec_with_alloc(ScratchAllocator, self, additional) while kind == 5;
         2
     }
 

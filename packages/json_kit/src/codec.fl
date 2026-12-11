@@ -396,7 +396,7 @@ where
     }
 }
 
-fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool where T: Type, W :- ByteWriter {
+fn encode_vec_numeric_fast(comptime T: Type, base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool where W :- ByteWriter {
     let max_per_elem: usize = inline if T is do {
         'i64 or 'u64 => 22usize,
         'i32 or 'u32 => 12usize,
@@ -460,7 +460,7 @@ where
             sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
             return;
         }
-        let fast_done = encode_vec_numeric_fast<T, W>(self.as_addr(), len, out)!;
+        let fast_done = encode_vec_numeric_fast(T, self.as_addr(), len, out)!;
         return while fast_done;
         let stride = elem_stride_for(T);
         if sink_is_raw(W) and len >= 4usize and len <= 16777216usize {
@@ -1925,9 +1925,8 @@ where
     unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
-pub fn from_json_str(input: str, .max_depth: usize = 64usize) -> !DeserializeErr T
+pub fn from_json_str(comptime T: Type, input: str, .max_depth: usize = 64usize) -> !DeserializeErr T
 where
-    T: Type,
     requires T :- JsonDecode,
 {
     var reader = JsonRawReader.from_str(input);
@@ -1936,9 +1935,8 @@ where
     value
 }
 
-pub fn from_json_slice(input: Slice<u8>, .max_depth: usize = 64usize) -> !DeserializeErr T
+pub fn from_json_slice(comptime T: Type, input: Slice<u8>, .max_depth: usize = 64usize) -> !DeserializeErr T
 where
-    T: Type,
     requires T :- JsonDecode,
 {
     var reader = JsonRawReader.from_validated_slice(input)!;

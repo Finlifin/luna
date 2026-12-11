@@ -84,7 +84,7 @@ where
                                     .concat(f_name'tag_name)
                                     .as(ComptimeTextBytes)
                                     .concat(": ");
-                                fvals.value<fty>(f) match {
+                                fvals.value(f, fty) match {
                                     fv? => {
                                         out = out
                                             .as(ComptimeTextBytes)
@@ -102,7 +102,7 @@ where
                                 if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
-                                fvals.value<fty>(f) match {
+                                fvals.value(f, fty) match {
                                     fv? => {
                                         out = out
                                             .as(ComptimeTextBytes)

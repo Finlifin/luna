@@ -191,11 +191,11 @@ impl Object {
         CompilerObjectEntryType(self, index)
     }
 
-    pub pure comptime fn value(self, index: Integer) -> ?T where T {
+    pub pure comptime fn value(self, index: Integer, comptime T: Type) -> ?T {
         compiler_object_value(T, self, index)
     }
 
-    pub pure comptime fn value_at(self, index: Integer) -> ?T where T {
+    pub pure comptime fn value_at(self, index: Integer, comptime T: Type) -> ?T {
         compiler_object_value(T, self, index)
     }
 

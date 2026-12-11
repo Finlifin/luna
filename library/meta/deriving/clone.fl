@@ -37,7 +37,7 @@ where
                         for f in 0..field_count {
                             const f_usize: usize = f.as(usize);
                             const fty = enums.VariantFieldType(Self, v_usize, f_usize);
-                            fvals.value<fty>(f) match {
+                            fvals.value(f, fty) match {
                                 fv? => {
                                     acc = acc.append<fty>(fv.as(ComptimeClone).clone());
                                 },

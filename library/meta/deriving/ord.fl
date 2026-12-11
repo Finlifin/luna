@@ -48,9 +48,9 @@ where
                         for f in 0..field_count {
                             const f_usize: usize = f.as(usize);
                             const fty = enums.VariantFieldType(Self, v_usize, f_usize);
-                            lvals.value<fty>(f) match {
+                            lvals.value(f, fty) match {
                                 l? =>
-                                    rvals.value<fty>(f) match {
+                                    rvals.value(f, fty) match {
                                         r? => {
                                             let ord = l.as(ComptimeOrd).cmp(r);
                                             ord match {

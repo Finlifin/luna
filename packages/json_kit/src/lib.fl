@@ -519,15 +519,15 @@ test json_derive_struct_attrs_roundtrip_and_allocator {
         _ => fail(),
     }
     expect(nick_json.ref.equals_str("{\"user_id\":1,\"nickname\":\"G\",\"label\":\"Grace\",\"scores\":[]}"));
-    let nick_back = from_json_str<UserRecord>(nick_json.ref.as_str())! {
+    let nick_back = from_json_str(UserRecord, nick_json.ref.as_str())! {
         _ => fail(),
     }
     let nick_val? = nick_back.nickname else { fail() }
     expect(nick_val.ref.equals_str("G"));
 
     -- Missing required field & duplicate field rejections
-    expect(from_json_str<UserRecord>("{\"user_id\":1,\"scores\":[]}").contains_err(DeserializeErr.MissingField));
-    expect(from_json_str<UserRecord>("{\"user_id\":1,\"user_id\":2,\"label\":\"x\",\"scores\":[]}").contains_err(DeserializeErr.DuplicateField));
+    expect(from_json_str(UserRecord, "{\"user_id\":1,\"scores\":[]}").contains_err(DeserializeErr.MissingField));
+    expect(from_json_str(UserRecord, "{\"user_id\":1,\"user_id\":2,\"label\":\"x\",\"scores\":[]}").contains_err(DeserializeErr.DuplicateField));
 
     -- Runtime-dependent ArenaAllocator on UserRecord<.A = ArenaAllocator, .allocator = arena.ref>
     var arena = ArenaAllocator.new();
@@ -589,7 +589,7 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
     expect(s_ping.ref.equals_str("\"ping_cmd\""));
-    let d_ping = from_json_str<Command>(s_ping.ref.as_str())! {
+    let d_ping = from_json_str(Command, s_ping.ref.as_str())! {
         _ => fail(),
     }
     expect(d_ping matches Command.ping);
@@ -599,7 +599,7 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
     expect(s_id.ref.equals_str("{\"set_id\":55}"));
-    let d_id = from_json_str<Command>(s_id.ref.as_str())! {
+    let d_id = from_json_str(Command, s_id.ref.as_str())! {
         _ => fail(),
     }
     d_id match {
@@ -612,7 +612,7 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
     expect(s_mv.ref.equals_str("{\"move_to\":[-3,9]}"));
-    let d_mv = from_json_str<Command>(s_mv.ref.as_str())! {
+    let d_mv = from_json_str(Command, s_mv.ref.as_str())! {
         _ => fail(),
     }
     d_mv match {
@@ -633,7 +633,7 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
     expect(s_ren.ref.equals_str("{\"rename\":{\"target\":\"main\",\"force\":true}}"));
-    let d_ren = from_json_str<Command>(s_ren.ref.as_str())! {
+    let d_ren = from_json_str(Command, s_ren.ref.as_str())! {
         _ => fail(),
     }
     d_ren match {
@@ -651,7 +651,7 @@ test json_derive_enums_external_internal_and_adjacent {
     }
     expect(ev1_s.ref.equals_str("{\"kind\":\"ready\"}"));
     expect(
-        from_json_str<InternalEvent>(ev1_s.ref.as_str())! {
+        from_json_str(InternalEvent, ev1_s.ref.as_str())! {
             _ => fail(),
         }
             matches InternalEvent.ready,
@@ -669,7 +669,7 @@ test json_derive_enums_external_internal_and_adjacent {
     expect(ev2_s.ref.equals_str("{\"kind\":\"login\",\"user\":\"root\",\"level\":7}"));
 
     -- Out-of-order: `kind` appears AFTER payload fields!
-    let ev2_d = from_json_str<InternalEvent>("{\"level\":7,\"user\":\"root\",\"kind\":\"login\"}")! {
+    let ev2_d = from_json_str(InternalEvent, "{\"level\":7,\"user\":\"root\",\"kind\":\"login\"}")! {
         _ => fail(),
     }
     ev2_d match {
@@ -688,7 +688,7 @@ test json_derive_enums_external_internal_and_adjacent {
     expect(adj1_s.ref.equals_str("{\"t\":\"pair\",\"c\":[12,false]}"));
 
     -- Content before tag!
-    let adj1_d = from_json_str<AdjacentMsg>("{\"c\":[12,false],\"t\":\"pair\"}")! {
+    let adj1_d = from_json_str(AdjacentMsg, "{\"c\":[12,false],\"t\":\"pair\"}")! {
         _ => fail(),
     }
     adj1_d match {
@@ -708,7 +708,7 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
     expect(adj2_s.ref.equals_str("{\"t\":\"meta\",\"c\":{\"key\":\"v1\"}}"));
-    let adj2_d = from_json_str<AdjacentMsg>(adj2_s.ref.as_str())! {
+    let adj2_d = from_json_str(AdjacentMsg, adj2_s.ref.as_str())! {
         _ => fail(),
     }
     adj2_d match {
@@ -746,7 +746,7 @@ test json_derive_schema_and_top_level_collections {
     expect(fields_ok);
 
     -- Top-level Vec<Address> encode/decode directly via JsonEncode/JsonDecode
-    let addrs = from_json_str<Vec<Address>>("[{\"city\":\"Tokyo\",\"zip\":100},{\"city\":\"Paris\",\"zip\":75001}]")! {
+    let addrs = from_json_str(Vec<Address>, "[{\"city\":\"Tokyo\",\"zip\":100},{\"city\":\"Paris\",\"zip\":75001}]")! {
         _ => fail(),
     }
     expect(addrs.ref.len() == 2usize);
@@ -792,7 +792,7 @@ test json_derive_untagged_generic_and_comptime_block {
         _ => fail(),
     }
     expect(gp_s.ref.equals_str("{\"left\":10,\"right\":20}"));
-    let gp_d = from_json_str<GenericPair<i64>>("{\"right\":99,\"left\":-4}")! {
+    let gp_d = from_json_str(GenericPair<i64>, "{\"right\":99,\"left\":-4}")! {
         _ => fail(),
     }
     expect(gp_d.left == -4i64);
@@ -822,13 +822,13 @@ test json_turbo_fast_num_and_buffer_reuse {
         _ => fail(),
     }
     expect(geo_s.ref.equals_str("{\"lat\":37.7749,\"lng\":-122.4194}"));
-    let geo_d = from_json_str<FastGeo>(geo_s.ref.as_str())! {
+    let geo_d = from_json_str(FastGeo, geo_s.ref.as_str())! {
         _ => fail(),
     }
     expect(geo_d.lat == 37.7749 and geo_d.lng == -122.4194);
 
     -- Out-of-order fallback still works seamlessly
-    let geo_rev = from_json_str<FastGeo>("{\"lng\": -122.4194, \"lat\": 37.7749}")! {
+    let geo_rev = from_json_str(FastGeo, "{\"lng\": -122.4194, \"lat\": 37.7749}")! {
         _ => fail(),
     }
     expect(geo_rev.lat == 37.7749 and geo_rev.lng == -122.4194);
@@ -857,7 +857,7 @@ test json_turbo_fast_num_and_buffer_reuse {
     expect(s2 == "{\"lat\":98.625,\"lng\":0.0}");
 
     -- i64 extreme values + u64 max roundtrip
-    let extremes = from_json_str<Vec<i64>>("[-9223372036854775808,0,9223372036854775807,-4096,100500]")! {
+    let extremes = from_json_str(Vec<i64>, "[-9223372036854775808,0,9223372036854775807,-4096,100500]")! {
         _ => fail(),
     }
     let ext_s = to_json_string(extremes.ref)! {
@@ -885,7 +885,7 @@ test json_zero_copy_borrowed_json_str {
     -- Unescaped strings borrow directly with zero allocations!
     var arena = ArenaAllocator.new();
     let clean_json = "{\"id\":42,\"symbol\":\"AAPL-2026\",\"note\":\"order processed cleanly\"}";
-    let clean = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(clean_json)! {
+    let clean = from_json_str(BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>, clean_json)! {
         _ => fail(),
     }
     expect(clean.id == 42u64);
@@ -903,7 +903,7 @@ test json_zero_copy_borrowed_json_str {
 
     -- Escaped strings seamlessly decode into allocator as owned JsonStr
     let esc_json = "{\"note\":\"line1\\nline2 \\u0041\",\"symbol\":\"GOOG\",\"id\":99}";
-    let esc = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(esc_json)! {
+    let esc = from_json_str(BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>, esc_json)! {
         _ => fail(),
     }
     expect(esc.id == 99u64);
@@ -1025,7 +1025,7 @@ test json_borrowed_dom_zero_copy_and_escapes {
     let fjson = to_json_string(fvec.ref)! {
         _ => fail(),
     }
-    let fback = from_json_str<Vec<f64>>(fjson.ref.as_str())! {
+    let fback = from_json_str(Vec<f64>, fjson.ref.as_str())! {
         _ => fail(),
     }
     expect(fback.ref.len() == fvec.ref.len());

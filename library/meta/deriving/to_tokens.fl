@@ -77,7 +77,7 @@ where
                                     Token.ident(f_name'tag_name).with_spacing(.joint),
                                     Token.punct(.colon, ":"),
                                 ]));
-                                fvals.value<fty>(f) match {
+                                fvals.value(f, fty) match {
                                     fv? => {
                                         parts.append(fv.as(ToTokens).to_tokens());
                                     },
@@ -93,7 +93,7 @@ where
                                 if f > 0 {
                                     parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
                                 }
-                                fvals.value<fty>(f) match {
+                                fvals.value(f, fty) match {
                                     fv? => {
                                         parts.append(fv.as(ToTokens).to_tokens());
                                     },
