@@ -5,6 +5,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.memory.{AsCell, ptr_from_addr}
+use protocols.patterns.OptionCase;
 use protocols.resources.{Clone, Copy}
 
 {-
@@ -21,6 +22,16 @@ where
 impl AsCell for NonNull<T> where T {
     spec fn as_cell(self) -> MemoryView {
         ptr_from_addr<T>(self.addr)'refcell
+    }
+}
+
+impl OptionCase for NonNull<T> where T {
+    fn option_case_is_some(*self) -> bool {
+        self.addr.* != 0usize
+    }
+
+    unsafe fn option_case_null() -> Self {
+        NonNull<T> { addr: 0usize }
     }
 }
 

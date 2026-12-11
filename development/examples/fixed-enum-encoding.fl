@@ -4,10 +4,10 @@
 typealias Word = .u32'builtin;
 typealias RegisterBits = .BitVec'builtin<5>;
 
+^attrs.layout.base_type(Word)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
 enum ArithmeticInstruction {
-    .base_type Word,
-    .width 32,
-    .discrete_tag true,
 
     add: 0b0000000 (rs2: RegisterBits) (rs1: RegisterBits) 000 (rd: RegisterBits) 0110011,
     sub: 0b0100000 (rs2: RegisterBits) (rs1: RegisterBits) 000 (rd: RegisterBits) 0110011,

@@ -3261,12 +3261,11 @@ fn issue_0008_pattern_enum_and_ptr_enum_match_e2e() {
 use std.prelude.*;
 use std.text.utf8.{Utf8Byte, utf8_byte, utf8_len, decode_hex_digit, parse_hex4_bytes};
 
--- #3: constant-only `.discrete_tag true` enum (no `0b...` variants)
+-- #3: constant-only `^attrs.layout.discrete_tag` enum (no `0b...` variants)
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8usize)
+^attrs.layout.discrete_tag
 enum DelimByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
-
     tab = 0x09,
     lf = 0x0A,
     space = 0x20,
@@ -3274,10 +3273,10 @@ enum DelimByte {
 }
 
 -- #4: grouped variants containing bit-pattern variants (exhaustive 16-bit)
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16usize)
+^attrs.layout.discrete_tag
 enum GroupedUtf16 {
-    .base_type u16,
-    .width 16,
-    .discrete_tag true,
 
     surrogate.{
         high: 0b110110 (payload: BitVec<10>),
@@ -3539,10 +3538,10 @@ fn issue_0008_dst_pattern_enum_e2e() {
     let positive_source = r#"
 use std.prelude.*;
 
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum Utf8CodePoint {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
 
     one: 0b0 (ascii: BitVec<7>),
     two: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
@@ -3614,10 +3613,10 @@ pub fn main() -> i32 {
         assert_rejects_semantic(
             "dst_pattern_enum_non_multiple_width",
             r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum BadWidthDst {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
 
     ok: 0b0 (a: BitVec<7>),
     bad: 0b10 (x: BitVec<8>),
@@ -3629,10 +3628,10 @@ pub fn main() -> i32 { 0i32 }
         assert_rejects_semantic(
             "dst_pattern_enum_overlapping_prefix",
             r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum BadPrefixDst {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
 
     short: 0b11 (a: BitVec<6>),
     long: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),

@@ -188,54 +188,45 @@ pub fn elaborate_nominal_header(
             let mut variants = Vec::with_capacity(e.variants.len());
             let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
 
-            // Parse enum configurations (`.base_type`, `.width`, `.discrete_tag`, `.dst`).
+            // Parse enum representation attributes (`__flurry_enum_base_type`,
+            // `__flurry_enum_width`, `__flurry_enum_discrete_tag`, `__flurry_enum_dst`)
+            // via standard `^attrs.layout.*` attributes. Bare `configuration` entries
+            // (`.key expr`) inside enum bodies are reserved for user-defined keys.
             let mut base_ty_opt: Option<TermId> = None;
             let mut explicit_width: Option<u32> = None;
             let mut has_discrete_tag = false;
             let mut has_dst = false;
-            for (cname, cexpr, _cspan) in &e.configurations {
-                match cname.as_str() {
-                    "base_type" => {
-                        if let Ok(bt) = eval_type_expr(exec, pt, &file, *cexpr, &scope) {
-                            base_ty_opt = Some(bt);
+            if let Some(attrs) = file.item_attrs.get(&item_idx)
+                && !attrs.is_empty()
+                && let Ok(obj) = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)
+                && let TermData::ValRecord(entries) = pt.fcu.pool.view(obj)
+            {
+                let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
+                for (ksym, vterm) in pairs {
+                    match pt.fcu.pool.sym_str(ksym) {
+                        "__flurry_enum_base_type" => {
+                            base_ty_opt = Some(vterm);
                         }
-                    }
-                    "width" => {
-                        let eff = match &file.expr(*cexpr).kind {
-                            crate::hir_repr::OwnedExprKind::LiteralConversion {
-                                literal, ..
-                            } => *literal,
-                            _ => *cexpr,
-                        };
-                        if let crate::hir_repr::OwnedExprKind::Lit(
-                            crate::hir_repr::OwnedLit::Integer(s),
-                        ) = &file.expr(eff).kind
-                            && let Some(w) = crate::patterns::parse_uint_pattern_literal(s)
-                        {
-                            explicit_width = Some(w as u32);
+                        "__flurry_enum_width" => {
+                            if let TermData::ValInt(big) = pt.fcu.pool.view(vterm)
+                                && let Some(w) = big.to_i32()
+                                && w > 0
+                            {
+                                explicit_width = Some(w as u32);
+                            }
                         }
-                    }
-                    "discrete_tag" => {
-                        if matches!(
-                            &file.expr(*cexpr).kind,
-                            crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(
-                                true
-                            ))
-                        ) {
-                            has_discrete_tag = true;
+                        "__flurry_enum_discrete_tag" => {
+                            if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                                has_discrete_tag = true;
+                            }
                         }
-                    }
-                    "dst" => {
-                        if matches!(
-                            &file.expr(*cexpr).kind,
-                            crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(
-                                true
-                            ))
-                        ) {
-                            has_dst = true;
+                        "__flurry_enum_dst" => {
+                            if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                                has_dst = true;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 

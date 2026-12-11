@@ -35,10 +35,10 @@ derive Clone, Copy, Eq, Debug for JsonErr;
     Top-level RFC 8259 lexical byte classification.
     Grouped variants (`ws`, `digit_nz`, `exp`) lower directly to range/bitmask checks.
 -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum JsonByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     ws.{
         tab = 0x09,
@@ -96,10 +96,10 @@ pub enum JsonByte {
     - unescaped control characters 0x00..=0x1F (`0b0000xxxx` | `0b0001xxxx`)
     - non-ASCII UTF-8 bytes 0x80..=0xFF (`0b1xxxxxxx`)
 -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum JsonStringByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     dquote = 0x22,
     backslash = 0x5C,
@@ -109,10 +109,10 @@ pub enum JsonStringByte {
 }
 
 {- RFC 8259 escape specifier byte following `\`. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum JsonEscapeByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     dquote = 0x22,
     backslash = 0x5C,
@@ -127,10 +127,10 @@ pub enum JsonEscapeByte {
 }
 
 {- RFC 8259 4-byte little-endian keyword words (`"true"`, `"null"`, `"alse"`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
 pub enum JsonKeyword4 {
-    .base_type u32,
-    .width 32,
-    .discrete_tag true,
 
     kw_true = 0x65757274,
     kw_null = 0x6C6C756E,
@@ -139,10 +139,10 @@ pub enum JsonKeyword4 {
 }
 
 {- Scalar value terminators in JSON arrays, objects, and top-level values. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum JsonDelimByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     ws.{
         tab = 0x09,

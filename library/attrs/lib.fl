@@ -9,11 +9,11 @@ pub mod macros;
 pub mod mem;
 pub mod purity;
 pub mod quote_fn_template;
-pub mod stability;
+pub mod version;
 
 pub use calling_convention.constructors.abi;
 pub use mem.volatile;
-pub use stability.{experimental, stable_since};
+pub use version.{deprecated, experimental, stable, stable_since};
 pub use staging.phase.comptime_phase;
 
 pub pure comptime fn metadata(data: Object) -> Object {
@@ -32,7 +32,9 @@ pub mod pattern {
 pub mod prelude {
     pub use .abi;
     pub use .comptime_phase;
+    pub use .deprecated;
     pub use .experimental;
     pub use .metadata;
+    pub use .stable;
     pub use .stable_since;
 }

@@ -137,6 +137,7 @@ pub use patterns.{
     StableListPatternViewEndless,
     StableMapPatternView,
     StableRangePatternView,
+    OptionCase,
     StableStructPatternView,
     StructPatternView,
 }
@@ -221,6 +222,10 @@ pub mod deriving {
     pub mod hash {
         pub use ..deriving_impl.hash.by_fields;
     }
+    pub mod option_case {
+        pub use ..deriving_impl.option_case.all_zero_null;
+    }
+
     pub mod ord {
         pub use ..deriving_impl.ord.by_fields;
     }
@@ -738,6 +743,7 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         ListPatternView,
         ListPatternViewEndless,
         MapPatternView,
+        OptionCase,
         RangeEnd,
         RangePatternView,
         StableConcatPatternView,
