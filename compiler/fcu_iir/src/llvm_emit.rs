@@ -1579,6 +1579,33 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
 
+                // Unpack Evidence Passing ABI hidden `ptr` parameters for effectful closures.
+                let cl_ev_slots = crate::unit::collect_evidence_slots(self.fcu, cl.effect_row);
+                let mut cl_active_evidence: FxHashMap<(DeclId, u64), ActiveEvidence> =
+                    FxHashMap::default();
+                let mut cl_direct_evidence_envs: Vec<LlvmValId> = Vec::new();
+                let mut cl_ev_param_idx = (param_offset + cl.params.len()) as u32;
+                for slot in &cl_ev_slots {
+                    let key = (slot.op_decl, slot.op_args_hash);
+                    match slot.abi {
+                        EffectAbi::DirectPassing => {
+                            let val_ptr = self.sink.fn_param(cl_fn, cl_ev_param_idx);
+                            cl_ev_param_idx += 1;
+                            cl_active_evidence
+                                .insert(key, ActiveEvidence::DirectPassing { val_ptr });
+                        }
+                        EffectAbi::Direct => {
+                            let fn_ptr = self.sink.fn_param(cl_fn, cl_ev_param_idx);
+                            let env_ptr = self.sink.fn_param(cl_fn, cl_ev_param_idx + 1);
+                            cl_ev_param_idx += 2;
+                            cl_active_evidence
+                                .insert(key, ActiveEvidence::Direct { fn_ptr, env_ptr });
+                            cl_direct_evidence_envs.push(env_ptr);
+                        }
+                        _ => {}
+                    }
+                }
+
                 let cl_is_void = self.is_void_term(cl.ret_term);
                 let mut cl_ctx = FnEmitCtx {
                     func: cl_fn,
@@ -1592,8 +1619,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     in_capturing_body: false,
                     may_abort_unwind,
                     may_direct_abort_unwind,
-                    active_evidence: FxHashMap::default(),
-                    direct_evidence_envs: Vec::new(),
+                    active_evidence: cl_active_evidence,
+                    direct_evidence_envs: cl_direct_evidence_envs,
                     early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
@@ -2843,6 +2870,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.sink.build_load(dst_ty, dst_slot, "emb_ok_val")
     }
 
+    fn callable_effect_row(&self, mut ty: TermId) -> TermId {
+        for _ in 0..8 {
+            match self.fcu.pool.view(ty) {
+                TermData::Function { result, .. } => {
+                    return match self.fcu.pool.view(result) {
+                        TermData::Computation { .. } => result,
+                        _ => TermId::EMPTY_ROW,
+                    };
+                }
+                TermData::PureFunction(inner)
+                | TermData::UnsafeFunction(inner)
+                | TermData::Lift(inner)
+                | TermData::AbiFunction { inner, .. } => ty = inner,
+                TermData::Closure { signature, .. }
+                | TermData::ContextualClosure { signature, .. } => ty = signature,
+                _ => return TermId::EMPTY_ROW,
+            }
+        }
+        TermId::EMPTY_ROW
+    }
+
     fn is_void_term(&self, term: TermId) -> bool {
         match self.fcu.pool.view(term) {
             TermData::Primitive(Primitive::Void | Primitive::Unit | Primitive::Never) => true,
@@ -3639,6 +3687,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 for e in env_args {
                     call_vals.push(self.emit_inst(ctx, e)?);
                 }
+                // Thread Evidence Passing ABI hidden `ptr` arguments for effectful indirect calls
+                // (function pointers `fn(T) -> #[eff] U` and effectful closures `%c fn(T) -> #[eff] U`).
+                let indirect_eff_row = self.callable_effect_row(callee_ty);
+                let indirect_ev_slots =
+                    crate::unit::collect_evidence_slots(self.fcu, indirect_eff_row);
+                if !indirect_ev_slots.is_empty() {
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    for slot in &indirect_ev_slots {
+                        let key = (slot.op_decl, slot.op_args_hash);
+                        match (slot.abi, ctx.active_evidence.get(&key).copied()) {
+                            (
+                                EffectAbi::DirectPassing,
+                                Some(ActiveEvidence::DirectPassing { val_ptr }),
+                            ) => {
+                                call_vals.push(val_ptr);
+                            }
+                            (
+                                EffectAbi::Direct,
+                                Some(ActiveEvidence::Direct { fn_ptr, env_ptr }),
+                            ) => {
+                                call_vals.push(fn_ptr);
+                                call_vals.push(env_ptr);
+                            }
+                            (EffectAbi::DirectPassing, _) => {
+                                let (_, env_glob_name) = self
+                                    .effect_global_names_hashed(slot.op_decl, slot.op_args_hash);
+                                let env_glob =
+                                    self.sink.define_tls_zeroed_global(&env_glob_name, ptr_ty);
+                                call_vals.push(self.sink.build_load(ptr_ty, env_glob, "ev_tls_dp"));
+                            }
+                            (EffectAbi::Direct, _) => {
+                                let (fn_glob_name, env_glob_name) = self
+                                    .effect_global_names_hashed(slot.op_decl, slot.op_args_hash);
+                                let fn_glob =
+                                    self.sink.define_tls_zeroed_global(&fn_glob_name, ptr_ty);
+                                let env_glob =
+                                    self.sink.define_tls_zeroed_global(&env_glob_name, ptr_ty);
+                                call_vals.push(self.sink.build_load(ptr_ty, fn_glob, "ev_tls_fn"));
+                                call_vals.push(self.sink.build_load(
+                                    ptr_ty,
+                                    env_glob,
+                                    "ev_tls_env",
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let call_ret_ty = if self.is_void_term(inst_ty_term) {
                     self.sink.define_type(LlvmTypeDesc::Void)
                 } else {
@@ -4086,6 +4182,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .map_or(TermId::U64, |l| l.ty.core);
                     cl_param_tys.push(self.lower_type(p_term));
                 }
+                let cl_eff_row = self.callable_effect_row(inst_ty_term);
+                let cl_ev_slots = crate::unit::collect_evidence_slots(self.fcu, cl_eff_row);
+                for slot in &cl_ev_slots {
+                    for _ in 0..slot.param_count() {
+                        cl_param_tys.push(ptr_ty);
+                    }
+                }
                 let ret_term = ctx
                     .unit
                     .tys
@@ -4111,6 +4214,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         param_tys: cl_param_tys,
                         ret_ty: cl_ret_ty,
                         ret_term,
+                        effect_row: cl_eff_row,
                         closure_struct_ty: inst_ty,
                         body,
                         params: params.to_vec(),
@@ -4143,6 +4247,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     param_tys: cl_param_tys,
                     ret_ty: cl_ret_ty,
                     ret_term,
+                    effect_row: cl_eff_row,
                     closure_struct_ty: inst_ty,
                     body,
                     params: params.to_vec(),
@@ -7928,6 +8033,7 @@ struct PendingClosure {
     param_tys: Vec<LlvmTypeId>,
     ret_ty: LlvmTypeId,
     ret_term: TermId,
+    effect_row: TermId,
     closure_struct_ty: LlvmTypeId,
     body: IirId,
     params: Vec<LocalIdx>,

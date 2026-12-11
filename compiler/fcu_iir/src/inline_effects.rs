@@ -119,6 +119,8 @@ pub fn optimize_inline_effects(fcu: &Fcu, units: &mut [IirUnit]) -> InlineEffect
                 mono_to_unit: &mono_to_unit,
                 stats: &mut stats,
                 changed: &mut changed,
+                active_outer_drops: Vec::new(),
+                active_callee_drops: Vec::new(),
             };
             let new_root = ctx.rewrite_tree(root, &[], &mut vec![unit_idx]);
             ctx.unit.root = new_root;
@@ -222,6 +224,8 @@ struct RewriteCtx<'a> {
     mono_to_unit: &'a FxHashMap<MonoLookupKey, usize>,
     stats: &'a mut InlineEffectsStats,
     changed: &'a mut bool,
+    active_outer_drops: Vec<SmallVec<[IirId; 4]>>,
+    active_callee_drops: Vec<SmallVec<[IirId; 4]>>,
 }
 
 impl<'a> RewriteCtx<'a> {
@@ -292,6 +296,24 @@ impl<'a> RewriteCtx<'a> {
         let span = self.unit.spans[id.index()];
 
         match view {
+            IirInstView::CleanupScope { body, drops } => {
+                self.active_outer_drops.push(drops.clone());
+                let new_body = self.rewrite_tree(body, active_inline_ops, inline_stack);
+                self.active_outer_drops.pop();
+                let new_drops: SmallVec<[IirId; 4]> = drops
+                    .into_iter()
+                    .map(|d| self.rewrite_tree(d, active_inline_ops, inline_stack))
+                    .collect();
+                push_inst_view(
+                    self.unit,
+                    IirInstView::CleanupScope {
+                        body: new_body,
+                        drops: new_drops,
+                    },
+                    ty,
+                    span,
+                )
+            }
             IirInstView::EffectHandle {
                 computation,
                 handlers,
@@ -634,6 +656,11 @@ impl<'a> RewriteCtx<'a> {
             mp_base,
             return_target: ret_label.map(|lbl| (lbl, ret_slot)),
             resume_target: None,
+            arm_drops: Vec::new(),
+            callee_drops: &[],
+            outer_drops: &[],
+            in_handler_arm: false,
+            pending_callee_drops_for_break: false,
         };
         let cloned_body = cloner.clone_inst(callee.root);
 
@@ -717,6 +744,24 @@ impl<'a> RewriteCtx<'a> {
         let span = self.unit.spans[root.index()];
 
         match view {
+            IirInstView::CleanupScope { body, drops } => {
+                self.active_callee_drops.push(drops.clone());
+                let new_body = self.eliminate_handler_requests(body, hd);
+                self.active_callee_drops.pop();
+                let new_drops: SmallVec<[IirId; 4]> = drops
+                    .into_iter()
+                    .map(|d| self.eliminate_handler_requests(d, hd))
+                    .collect();
+                push_inst_view(
+                    self.unit,
+                    IirInstView::CleanupScope {
+                        body: new_body,
+                        drops: new_drops,
+                    },
+                    ty,
+                    span,
+                )
+            }
             IirInstView::EffectRequest {
                 op_decl,
                 op_args,
@@ -732,7 +777,13 @@ impl<'a> RewriteCtx<'a> {
 
                 if op_decl == hd.op_decl && op_args_equal(self.fcu, op_args, hd.op_args) {
                     self.stats.requests_eliminated += 1;
-                    return self.inline_request_with_handler(&new_args, hd, ty, span);
+                    return self.inline_request_with_handler(
+                        &new_args,
+                        hd,
+                        (op_decl, op_args, abi, allowed_index, signature),
+                        ty,
+                        span,
+                    );
                 }
 
                 push_inst_view(
@@ -792,29 +843,70 @@ impl<'a> RewriteCtx<'a> {
         &mut self,
         args: &[IirId],
         hd: &IirEffectHandler,
+        req_meta: (DeclId, ExtraSlice, EffectAbi, u32, TypeRef),
         req_ty: TypeRef,
         req_span: SourceRange,
     ) -> IirId {
+        let is_exhaustive = hd
+            .arms
+            .iter()
+            .any(|arm| arm.guard.is_none() && pat_is_irrefutable(&self.unit.patterns, arm.pattern));
+
+        // When the handler is partial, bind each request argument to a fresh local once so
+        // both the `Match` scrutinee and the fallback `EffectRequest` reuse the evaluated args.
+        let mut prefix_stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+        let mut eval_args: SmallVec<[IirId; 4]> = SmallVec::with_capacity(args.len());
+        if !is_exhaustive {
+            for &a in args {
+                let a_ty = self.unit.tys[a.index()];
+                let loc = self.fresh_local(a_ty, false);
+                let let_inst = push_inst_view(
+                    self.unit,
+                    IirInstView::Let {
+                        binding: loc,
+                        value: a,
+                    },
+                    TypeRef::from_closed(TermId::VOID),
+                    req_span,
+                );
+                prefix_stmts.push(let_inst);
+                eval_args.push(push_inst_view(
+                    self.unit,
+                    IirInstView::Local(loc),
+                    a_ty,
+                    req_span,
+                ));
+            }
+        } else {
+            eval_args.extend_from_slice(args);
+        }
+
         // Build scrutinee value from evaluated request arguments (each evaluated once).
-        let scrutinee = if args.is_empty() {
+        let scrutinee = if eval_args.is_empty() {
             push_inst_view(
                 self.unit,
                 IirInstView::Unit,
                 TypeRef::from_closed(TermId::VOID),
                 req_span,
             )
-        } else if args.len() == 1 {
-            args[0]
+        } else if eval_args.len() == 1 {
+            eval_args[0]
         } else {
-            let elem_terms: SmallVec<[TermId; 4]> =
-                args.iter().map(|a| self.unit.tys[a.index()].core).collect();
+            let elem_terms: SmallVec<[TermId; 4]> = eval_args
+                .iter()
+                .map(|a| self.unit.tys[a.index()].core)
+                .collect();
             let tuple_core = self.fcu.pool.intern_term(
                 fcu::ThreadId(0),
                 &semantic_pool::TermKey::Tuple(&elem_terms),
             );
             let tuple_ty = TypeRef::from_closed(tuple_core);
-            let tup_args: SmallVec<[IirId; 4]> = args.iter().copied().collect();
-            push_inst_view(self.unit, IirInstView::Tuple(tup_args), tuple_ty, req_span)
+            push_inst_view(
+                self.unit,
+                IirInstView::Tuple(eval_args.clone()),
+                tuple_ty,
+                req_span,
+            )
         };
 
         // Check if any arm contains `EffectResume`.
@@ -871,7 +963,10 @@ impl<'a> RewriteCtx<'a> {
             label_remap.insert(lbl, self.fresh_label());
         }
 
-        let mut cloned_arms: Vec<IirMatchArm> = Vec::with_capacity(hd.arms.len());
+        let mut cloned_arms: Vec<IirMatchArm> =
+            Vec::with_capacity(hd.arms.len() + usize::from(!is_exhaustive));
+        let callee_drops_snap = self.active_callee_drops.clone();
+        let outer_drops_snap = self.active_outer_drops.clone();
         {
             let mut cloner = UnitCloner {
                 src: &src_snapshot,
@@ -885,6 +980,11 @@ impl<'a> RewriteCtx<'a> {
                 mp_base: 0,
                 return_target: None,
                 resume_target: resume_label.map(|lbl| (lbl, resume_slot)),
+                arm_drops: Vec::new(),
+                callee_drops: &callee_drops_snap,
+                outer_drops: &outer_drops_snap,
+                in_handler_arm: true,
+                pending_callee_drops_for_break: false,
             };
             for arm in &hd.arms {
                 let new_pat = cloner.clone_pat(arm.pattern);
@@ -898,6 +998,45 @@ impl<'a> RewriteCtx<'a> {
             }
         }
 
+        // Partial inline handler: forward unmatched requests to any enclosing outer handler.
+        if !is_exhaustive {
+            let (op_decl, op_args, abi, allowed_index, signature) = req_meta;
+            let fwd_args: SmallVec<[IirId; 4]> = eval_args
+                .iter()
+                .map(|&a| {
+                    if let Some(IirInstView::Local(loc)) = self.unit.inst_view(a) {
+                        push_inst_view(
+                            self.unit,
+                            IirInstView::Local(loc),
+                            self.unit.tys[a.index()],
+                            req_span,
+                        )
+                    } else {
+                        a
+                    }
+                })
+                .collect();
+            let fwd_req = push_inst_view(
+                self.unit,
+                IirInstView::EffectRequest {
+                    op_decl,
+                    op_args,
+                    abi,
+                    allowed_index,
+                    signature,
+                    args: fwd_args,
+                },
+                req_ty,
+                req_span,
+            );
+            let wild_pat = self.unit.patterns.push_wild();
+            cloned_arms.push(IirMatchArm {
+                pattern: wild_pat,
+                guard: IirId::NONE,
+                body: fwd_req,
+            });
+        }
+
         let match_id = push_inst_view(
             self.unit,
             IirInstView::Match {
@@ -909,7 +1048,7 @@ impl<'a> RewriteCtx<'a> {
             req_span,
         );
 
-        if let Some(lbl) = resume_label {
+        let body_id = if let Some(lbl) = resume_label {
             let mut loop_stmts: SmallVec<[IirId; 8]> = SmallVec::new();
             if let Some(slot) = resume_slot {
                 let store = push_inst_view(
@@ -965,6 +1104,20 @@ impl<'a> RewriteCtx<'a> {
             )
         } else {
             match_id
+        };
+
+        if prefix_stmts.is_empty() {
+            body_id
+        } else {
+            push_inst_view(
+                self.unit,
+                IirInstView::Block {
+                    stmts: prefix_stmts,
+                    result: body_id,
+                },
+                req_ty,
+                req_span,
+            )
         }
     }
 
@@ -2131,9 +2284,31 @@ struct UnitCloner<'a> {
     mp_base: u32,
     return_target: Option<(LocalIdx, Option<LocalIdx>)>,
     resume_target: Option<(LocalIdx, Option<LocalIdx>)>,
+    arm_drops: Vec<SmallVec<[IirId; 4]>>,
+    callee_drops: &'a [SmallVec<[IirId; 4]>],
+    outer_drops: &'a [SmallVec<[IirId; 4]>],
+    in_handler_arm: bool,
+    pending_callee_drops_for_break: bool,
 }
 
 impl<'a> UnitCloner<'a> {
+    fn push_dst_drops_lifo(
+        &mut self,
+        scopes: &[SmallVec<[IirId; 4]>],
+        out: &mut SmallVec<[IirId; 8]>,
+    ) {
+        for scope in scopes.iter().rev() {
+            for &d in scope {
+                // `d` already refers to locals in `self.dst`; duplicate the drop instruction directly.
+                if let Some(view) = self.dst.inst_view(d) {
+                    let ty = self.dst.tys[d.index()];
+                    let sp = self.dst.spans[d.index()];
+                    out.push(push_inst_view(self.dst, view, ty, sp));
+                }
+            }
+        }
+    }
+
     fn map_local(&self, l: LocalIdx) -> LocalIdx {
         self.local_remap.get(&l).copied().unwrap_or(l)
     }
@@ -2314,10 +2489,46 @@ impl<'a> UnitCloner<'a> {
                 decl,
                 value: self.clone_inst(value),
             },
-            IirInstView::Block { stmts, result } => IirInstView::Block {
-                stmts: stmts.into_iter().map(|s| self.clone_inst(s)).collect(),
-                result: self.clone_inst(result),
-            },
+            IirInstView::Block { stmts, result } => {
+                // If this handler-arm block ends in an outer `Break(lbl)` (jumping out of an
+                // enclosing loop outside the inlined handler) and the inlined callee has live
+                // `CleanupScope` drops, splice `callee_drops` in LIFO order right between
+                // arm-local drops and outer-loop drops so destruction order is strictly LIFO.
+                let is_outer_break = self.in_handler_arm
+                    && !self.callee_drops.is_empty()
+                    && !self.pending_callee_drops_for_break
+                    && matches!(
+                        self.src.inst_view(result),
+                        Some(IirInstView::Break(l)) if !self.label_remap.contains_key(&l)
+                    );
+                if is_outer_break {
+                    self.pending_callee_drops_for_break = true;
+                    let mut new_stmts: SmallVec<[IirId; 8]> =
+                        stmts.into_iter().map(|s| self.clone_inst(s)).collect();
+                    if self.pending_callee_drops_for_break {
+                        self.pending_callee_drops_for_break = false;
+                        self.push_dst_drops_lifo(self.callee_drops, &mut new_stmts);
+                    }
+                    let mapped_brk = match self.src.inst_view(result) {
+                        Some(IirInstView::Break(l)) => push_inst_view(
+                            self.dst,
+                            IirInstView::Break(self.map_label(l)),
+                            TypeRef::from_closed(TermId::NEVER),
+                            span,
+                        ),
+                        _ => self.clone_inst(result),
+                    };
+                    IirInstView::Block {
+                        stmts: new_stmts,
+                        result: mapped_brk,
+                    }
+                } else {
+                    IirInstView::Block {
+                        stmts: stmts.into_iter().map(|s| self.clone_inst(s)).collect(),
+                        result: self.clone_inst(result),
+                    }
+                }
+            }
             IirInstView::Let { binding, value } => IirInstView::Let {
                 binding: self.map_local(binding),
                 value: self.clone_inst(value),
@@ -2391,7 +2602,28 @@ impl<'a> UnitCloner<'a> {
                 label: self.map_label(label),
                 body: self.clone_inst(body),
             },
-            IirInstView::Break(l) => IirInstView::Break(self.map_label(l)),
+            IirInstView::Break(l) => {
+                if self.in_handler_arm
+                    && !self.callee_drops.is_empty()
+                    && !self.label_remap.contains_key(&l)
+                {
+                    let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+                    self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
+                    let brk = push_inst_view(
+                        self.dst,
+                        IirInstView::Break(self.map_label(l)),
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                    return push_inst_view(
+                        self.dst,
+                        IirInstView::Block { stmts, result: brk },
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                }
+                IirInstView::Break(self.map_label(l))
+            }
             IirInstView::Continue(l) => IirInstView::Continue(self.map_label(l)),
             IirInstView::Return(v) => {
                 let nv = self.clone_inst(v);
@@ -2423,6 +2655,51 @@ impl<'a> UnitCloner<'a> {
                         span,
                     );
                 }
+                if self.in_handler_arm
+                    && (!self.callee_drops.is_empty() || !self.outer_drops.is_empty())
+                {
+                    let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+                    let ret_val =
+                        if nv.is_some() && !is_void_term(self.fcu, self.dst.tys[nv.index()].core) {
+                            let v_ty = self.dst.tys[nv.index()];
+                            let tmp = LocalIdx(self.dst.locals.len() as u32);
+                            self.dst.locals.push(IirLocalMeta {
+                                name: semantic_pool::OptSymId::NONE,
+                                ty: v_ty,
+                                flags: body_ir::LocalFlags::empty(),
+                                scope_depth: 0,
+                            });
+                            stmts.push(push_inst_view(
+                                self.dst,
+                                IirInstView::Let {
+                                    binding: tmp,
+                                    value: nv,
+                                },
+                                TypeRef::from_closed(TermId::VOID),
+                                span,
+                            ));
+                            push_inst_view(self.dst, IirInstView::Local(tmp), v_ty, span)
+                        } else {
+                            if nv.is_some() {
+                                stmts.push(nv);
+                            }
+                            IirId::NONE
+                        };
+                    self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
+                    self.push_dst_drops_lifo(self.outer_drops, &mut stmts);
+                    let ret = push_inst_view(
+                        self.dst,
+                        IirInstView::Return(ret_val),
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                    return push_inst_view(
+                        self.dst,
+                        IirInstView::Block { stmts, result: ret },
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                }
                 IirInstView::Return(nv)
             }
             IirInstView::EffectResume(v) => {
@@ -2441,6 +2718,13 @@ impl<'a> UnitCloner<'a> {
                         ));
                     } else if nv.is_some() {
                         stmts.push(nv);
+                    }
+                    // Run handler-arm-local `CleanupScope` drops in LIFO order before resuming.
+                    let arm_drops_copy = self.arm_drops.clone();
+                    for scope in arm_drops_copy.iter().rev() {
+                        for &d in scope {
+                            stmts.push(self.clone_inst(d));
+                        }
                     }
                     let brk = push_inst_view(
                         self.dst,
@@ -2752,21 +3036,57 @@ impl<'a> UnitCloner<'a> {
                     outer,
                 }
             }
-            IirInstView::CleanupScope { body, drops } => IirInstView::CleanupScope {
-                body: self.clone_inst(body),
-                drops: drops.into_iter().map(|d| self.clone_inst(d)).collect(),
-            },
+            IirInstView::CleanupScope { body, drops } => {
+                if self.in_handler_arm {
+                    self.arm_drops.push(drops.clone());
+                }
+                let new_body = self.clone_inst(body);
+                if self.in_handler_arm {
+                    self.arm_drops.pop();
+                }
+                IirInstView::CleanupScope {
+                    body: new_body,
+                    drops: drops.into_iter().map(|d| self.clone_inst(d)).collect(),
+                }
+            }
             IirInstView::DropCall {
                 local,
                 action,
                 drop_ty,
                 drop_glue_idx,
-            } => IirInstView::DropCall {
-                local: self.map_local(local),
-                action,
-                drop_ty,
-                drop_glue_idx: self.map_drop(drop_glue_idx),
-            },
+            } => {
+                if self.pending_callee_drops_for_break && !self.local_remap.contains_key(&local) {
+                    self.pending_callee_drops_for_break = false;
+                    let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+                    self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
+                    let drop_self = push_inst_view(
+                        self.dst,
+                        IirInstView::DropCall {
+                            local: self.map_local(local),
+                            action,
+                            drop_ty,
+                            drop_glue_idx: self.map_drop(drop_glue_idx),
+                        },
+                        ty,
+                        span,
+                    );
+                    return push_inst_view(
+                        self.dst,
+                        IirInstView::Block {
+                            stmts,
+                            result: drop_self,
+                        },
+                        ty,
+                        span,
+                    );
+                }
+                IirInstView::DropCall {
+                    local: self.map_local(local),
+                    action,
+                    drop_ty,
+                    drop_glue_idx: self.map_drop(drop_glue_idx),
+                }
+            }
             IirInstView::DropCallPtr {
                 ptr,
                 action,
@@ -2836,6 +3156,20 @@ fn inst_tree_contains_resume(unit: &IirUnit, root: IirId) -> bool {
             });
             found
         }
+    }
+}
+
+fn pat_is_irrefutable(store: &PatternStore, pat: PatId) -> bool {
+    if !pat.is_some() {
+        return true;
+    }
+    match store.view(pat) {
+        PatView::Wild => true,
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            !inner.is_some() || pat_is_irrefutable(store, inner)
+        }
+        PatView::Tuple(elems) => elems.iter().all(|p| pat_is_irrefutable(store, p)),
+        _ => false,
     }
 }
 

@@ -5692,6 +5692,161 @@ fn is_effect_handler_group_exhaustive(
     false
 }
 
+fn collect_body_unhandled_effects(
+    body: &body_ir::BodyIrBuilder,
+    pool: &semantic_pool::SemanticPool,
+    root: ExprId,
+    out: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+) {
+    if root.is_none() {
+        return;
+    }
+    let mut stack: SmallVec<[ExprId; 32]> = SmallVec::new();
+    stack.push(root);
+    while let Some(e) = stack.pop() {
+        if e.is_none() || e.index() >= body.expr_count() {
+            continue;
+        }
+        match body.expr_view(e) {
+            body_ir::ExprView::EffectRequest {
+                operation,
+                arguments,
+                ..
+            } => {
+                let op_args: SmallVec<[TermId; 4]> = pool
+                    .extra_slice(operation.arguments)
+                    .iter()
+                    .map(|&w| TermId(w))
+                    .collect();
+                if !out
+                    .iter()
+                    .any(|(d, a)| *d == operation.declaration && a.as_slice() == op_args.as_slice())
+                {
+                    out.push((operation.declaration, op_args));
+                }
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            body_ir::ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                let mut inner_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> =
+                    SmallVec::new();
+                collect_body_unhandled_effects(body, pool, computation, &mut inner_effs);
+                let handled_decls: SmallVec<[DeclId; 4]> =
+                    handlers.iter().map(|h| h.operation.declaration).collect();
+                for (d, a) in inner_effs {
+                    if !handled_decls.contains(&d)
+                        && !out
+                            .iter()
+                            .any(|(od, oa)| *od == d && oa.as_slice() == a.as_slice())
+                    {
+                        out.push((d, a));
+                    }
+                }
+                for h in handlers.iter() {
+                    for arm in h.arms() {
+                        stack.push(arm.guard);
+                        stack.push(arm.body);
+                    }
+                }
+            }
+            body_ir::ExprView::Block { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
+            }
+            body_ir::ExprView::Let { value: init, .. }
+            | body_ir::ExprView::AssignLocal { value: init, .. }
+            | body_ir::ExprView::AssignPlace { value: init, .. }
+            | body_ir::ExprView::Discard(init)
+            | body_ir::ExprView::UnsafeScope(init)
+            | body_ir::ExprView::Return(init)
+            | body_ir::ExprView::EffectResume(init)
+            | body_ir::ExprView::AddressOf(init)
+            | body_ir::ExprView::ReadPtr(init)
+            | body_ir::ExprView::IntNeg(init)
+            | body_ir::ExprView::FloatNeg(init)
+            | body_ir::ExprView::Not(init)
+            | body_ir::ExprView::UnaryConv { operand: init, .. }
+            | body_ir::ExprView::DynCast { value: init, .. }
+            | body_ir::ExprView::Field { value: init, .. }
+            | body_ir::ExprView::AnonField { value: init, .. }
+            | body_ir::ExprView::PtrField { pointer: init, .. }
+            | body_ir::ExprView::PtrAnonField { pointer: init, .. } => {
+                stack.push(init);
+            }
+            body_ir::ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            body_ir::ExprView::Loop { body: b, .. } => {
+                stack.push(b);
+            }
+            body_ir::ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                stack.push(value);
+                for arm in body_ir::ExprView::match_arms(arms_raw) {
+                    stack.push(arm.guard);
+                    stack.push(arm.body);
+                }
+            }
+            body_ir::ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+                for a in env_arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            body_ir::ExprView::IntBinary { left, right, .. }
+            | body_ir::ExprView::FloatBinary { left, right, .. }
+            | body_ir::ExprView::ScalarEq(left, right)
+            | body_ir::ExprView::ScalarLt(left, right)
+            | body_ir::ExprView::ScalarLe(left, right)
+            | body_ir::ExprView::ScalarGt(left, right)
+            | body_ir::ExprView::ScalarGe(left, right)
+            | body_ir::ExprView::And(left, right)
+            | body_ir::ExprView::Or(left, right)
+            | body_ir::ExprView::WritePtr {
+                pointer: left,
+                value: right,
+            } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            body_ir::ExprView::Tuple(items) | body_ir::ExprView::Array(items) => {
+                for it in items.iter() {
+                    stack.push(it);
+                }
+            }
+            body_ir::ExprView::Record { fields, .. }
+            | body_ir::ExprView::Variant { fields, .. } => {
+                for f in fields.iter() {
+                    stack.push(f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_effect_handle_expr(
     exec: &FcuElabExecutor,
@@ -5739,24 +5894,32 @@ fn elaborate_effect_handle_expr(
                 return Err(ElabError::Failed(diag));
             }
             _ => {
-                if !arms.is_empty()
-                    && comp_ty.core != TermId::ANY_TYPE
-                    && !matches!(
-                        elab.pool().view(comp_ty.core),
-                        TermData::Bound { .. } | TermData::Rigid { .. }
-                    )
-                {
-                    let got_str = elab.format_type_ref(comp_ty);
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2240),
-                        format!(
-                            "effect handler `# {{ ... }}` requires an effectful computation operand, found `{got_str}`"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
+                // Handle direct `do { ... op()# ... }` or parenthesized computation blocks whose
+                // value type is `T` while containing unhandled `EffectRequest`s in their body.
+                let mut body_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+                collect_body_unhandled_effects(&elab.body, elab.pool(), comp_e, &mut body_effs);
+                if !body_effs.is_empty() {
+                    (comp_ty, body_effs)
+                } else {
+                    if !arms.is_empty()
+                        && comp_ty.core != TermId::ANY_TYPE
+                        && !matches!(
+                            elab.pool().view(comp_ty.core),
+                            TermData::Bound { .. } | TermData::Rigid { .. }
+                        )
+                    {
+                        let got_str = elab.format_type_ref(comp_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2240),
+                            format!(
+                                "effect handler `# {{ ... }}` requires an effectful computation operand, found `{got_str}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    (comp_ty, SmallVec::new())
                 }
-                (comp_ty, SmallVec::new())
             }
         };
 
@@ -15076,11 +15239,36 @@ fn elaborate_closure_expr(
         env_tys.push(cap_ty.core);
     }
 
+    let sig_result = match ret_exp {
+        Some(exp) if matches!(elab.pool().view(exp.core), TermData::Computation { .. }) => exp.core,
+        _ => {
+            let mut body_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+            collect_body_unhandled_effects(&elab.body, elab.pool(), body_e, &mut body_effs);
+            if !body_effs.is_empty() {
+                let eff_ops: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = body_effs
+                    .iter()
+                    .map(|(decl, args)| semantic_pool::EffectOpRef {
+                        decl: *decl,
+                        args: args.as_slice(),
+                    })
+                    .collect();
+                elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Computation {
+                        effects: &eff_ops,
+                        result: body_ty.core,
+                    },
+                )
+            } else {
+                body_ty.core
+            }
+        }
+    };
     let sig_core = elab.pool().intern_term(
         elab.tid(),
         &TermKey::Function {
             params: &param_specs,
-            result: body_ty.core,
+            result: sig_result,
         },
     );
     let clos_core = elab.pool().intern_term(
