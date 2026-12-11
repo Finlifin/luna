@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, Layout, RawBlock, ReallocErr};
+use std.mem.{AllocErr, Allocator, Layout, RawBlock};
 
 {-
     Contiguous `{len, cap}` header, shared zero-allocation empty sentinel, and
@@ -124,11 +124,8 @@ pub fn write_header(header_addr: usize, hdr: ThinHeader) {
     }
 }
 
-pub fn map_realloc_err(err: ReallocErr) -> AllocErr {
-    err match {
-        .OutOfMemory => AllocErr.OutOfMemory,
-        .InvalidLayout => AllocErr.InvalidLayout,
-    }
+pub fn map_realloc_err(err: AllocErr) -> AllocErr {
+    err
 }
 
 pub fn retire_value(value: T) where T {}

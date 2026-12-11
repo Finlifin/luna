@@ -1,5 +1,5 @@
 use meta;
-use std.mem.{AllocErr, Layout, ReallocErr};
+use std.mem.{AllocErr, Layout};
 
 {-
     Low-level single-block multi-column SoA layout math, stride/alignment
@@ -88,11 +88,8 @@ pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
     target
 }
 
-pub fn map_realloc_err(err: ReallocErr) -> AllocErr {
-    err match {
-        .OutOfMemory => AllocErr.OutOfMemory,
-        .InvalidLayout => AllocErr.InvalidLayout,
-    }
+pub fn map_realloc_err(err: AllocErr) -> AllocErr {
+    err
 }
 
 pub fn retire_value(value: T) where T {}

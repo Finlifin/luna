@@ -157,7 +157,7 @@ use fs_impl.{file, metadata as fs_metadata}
 use hash_impl.{rapid as hash_rapid, sip}
 use hint_impl.hint as hint_mod;
 use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
-use mem_impl.{allocator, arena, boxed, cursor, layout, page, pool, scratch, slab}
+use mem_impl.{allocator, arc as arc_mod, arena, boxed, cursor, layout, page, pool, rc as rc_mod, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
 use path_impl.path as path_mod;
 use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_impl}
@@ -850,13 +850,14 @@ pub mod mem {
         DefaultAllocator,
         Id,
         RawBlock,
-        ReallocErr,
         SystemAllocator,
         deliver_alloc,
         is_default_allocator,
     }
+    pub use arc_mod.Arc;
     pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
     pub use boxed.Box;
+    pub use rc_mod.Rc;
     pub use builtin_mem.{
         Align,
         ManuallyDrop,
@@ -1057,6 +1058,7 @@ pub mod sync {
         TryLockErr,
         WaitTimeoutResult,
     }
+    pub use arc_mod.Arc;
     pub use sync_marker.{Send, Sync}
 
     pub use sync_atomics.{
@@ -1250,6 +1252,10 @@ pub mod runtime {
     }
 }
 
+pub mod rc {
+    pub use rc_mod.Rc;
+}
+
 pub mod net {
     pub use net_addr.{AddrParseErr, IpAddr, Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs}
     pub use net_socket.{Incoming, NetIoWait, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream}
@@ -1266,6 +1272,7 @@ pub mod prelude {
     pub use process_mod.abort;
     pub use slice_mod.{Slice, SliceBounds}
     pub use string_mod.String;
+    pub use arc_mod.Arc;
     pub use sync_marker.{Send, Sync}
     pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;

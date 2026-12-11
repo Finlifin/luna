@@ -1,5 +1,5 @@
 use asm_impl.x86.X86;
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, ReallocErr}
+use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
 
 {-
@@ -390,35 +390,35 @@ where
         self.dealloc_raw(block);
     }
 
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         let new_size = new_layout.byte_size_usize() match {
             v? => v,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         };
         let new_align = new_layout.byte_alignment_usize() match {
             v? => v,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         };
         if new_align == 0 or builtin.math.bit_and<usize>(new_align, new_align - 1) != 0 {
-            return error ReallocErr.InvalidLayout;
+            return error AllocErr.InvalidLayout;
         }
         if new_size == 0 {
             self.dealloc_raw(block);
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,
-                null => error ReallocErr.InvalidLayout,
+                null => error AllocErr.InvalidLayout,
             };
         }
         if new_size > pool_slot_size<T>() or new_align > pool_slot_align<T>() {
-            return error ReallocErr.InvalidLayout;
+            return error AllocErr.InvalidLayout;
         }
         if block.byte_size() == 0 {
             return self.alloc_raw(new_layout) match {
                 fresh! => fresh,
                 error err =>
                     err match {
-                        .OutOfMemory => error ReallocErr.OutOfMemory,
-                        .InvalidLayout => error ReallocErr.InvalidLayout,
+                        .OutOfMemory => error AllocErr.OutOfMemory,
+                        .InvalidLayout => error AllocErr.InvalidLayout,
                     },
             };
         }

@@ -2,7 +2,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, stride_of as elem_stride_fast}
 use builtin.text.str_data_addr;
 use collections_impl.slice.{Slice, SliceBounds};
-use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, ReallocErr, deliver_alloc}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem_impl.layout.Layout;
 
 {-
@@ -73,11 +73,8 @@ where
     }
 }
 
-fn map_realloc_error(err: ReallocErr) -> AllocErr {
-    err match {
-        .OutOfMemory => AllocErr.OutOfMemory,
-        .InvalidLayout => AllocErr.InvalidLayout,
-    }
+fn map_realloc_error(err: AllocErr) -> AllocErr {
+    err
 }
 
 impl Drop for Vec<T, .A = A, .allocator = alloc>

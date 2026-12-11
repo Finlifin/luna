@@ -9,7 +9,7 @@ use io_impl.buffered.{BufReader, BufWriter}
 use io_impl.errors.IoErr;
 use io_impl.reader.{Cursor, Reader, Stdin}
 use io_impl.writer.{Write, Writer}
-use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr, SystemAllocator}
+use mem_impl.allocator.{AllocErr, Allocator, RawBlock, SystemAllocator}
 use mem_impl.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem_impl.boxed.Box;
 use mem_impl.layout.Layout;
@@ -139,9 +139,6 @@ where
 
 impl Send for AllocErr {}
 impl Sync for AllocErr {}
-
-impl Send for ReallocErr {}
-impl Sync for ReallocErr {}
 
 impl Send for RawBlock {}
 

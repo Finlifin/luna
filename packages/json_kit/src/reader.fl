@@ -6,7 +6,7 @@ use parser.{json_raw_str_equals, push_utf8_codepoint}
 use scanner.decode_hex4_digit;
 use serialization.DeserializeErr;
 use simd;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock, ReallocErr}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
@@ -115,11 +115,11 @@ impl Allocator for JsonCursorAlloc {
         outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
     {}
 
-    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !ReallocErr RawBlock
+    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock
     where
         outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
     {
-        error ReallocErr.OutOfMemory
+        error AllocErr.OutOfMemory
     }
 }
 

@@ -1,4 +1,4 @@
-use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, ReallocErr, deliver_alloc}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem_impl.layout.Layout;
 
 {-
@@ -50,11 +50,8 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
 }
 
 ^attrs.compilation.inline_always
-fn alloc_err_to_realloc_err(err: AllocErr) -> ReallocErr {
-    err match {
-        .OutOfMemory => ReallocErr.OutOfMemory,
-        .InvalidLayout => ReallocErr.InvalidLayout,
-    }
+fn alloc_err_to_realloc_err(err: AllocErr) -> AllocErr {
+    err
 }
 
 -- ── FixedBufferAllocator ─────────────────────────────────────────────────────
@@ -215,20 +212,20 @@ impl Allocator for FixedBufferAllocator {
         self.dealloc_raw(block);
     }
 
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         let (new_size, new_align) = layout_parts_usize(new_layout) match {
             parts? => parts,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         }
         let (old_size, _) = layout_parts_usize(block.layout()) match {
             parts? => parts,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         }
         if new_size == 0 {
             self.dealloc_raw(block);
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,
-                null => error ReallocErr.InvalidLayout,
+                null => error AllocErr.InvalidLayout,
             }
         }
         if old_size == 0 {
@@ -929,20 +926,20 @@ where
         self.tail_reclaim(block);
     }
 
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         let (new_size, new_align) = layout_parts_usize(new_layout) match {
             parts? => parts,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         }
         let (old_size, _) = layout_parts_usize(block.layout()) match {
             parts? => parts,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         }
         if new_size == 0 {
             self.tail_reclaim(block);
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,
-                null => error ReallocErr.InvalidLayout,
+                null => error AllocErr.InvalidLayout,
             }
         }
         if old_size == 0 {
@@ -951,9 +948,9 @@ where
                 return RawBlock.from_raw_parts(addr, new_layout);
             }
             if addr == 0 {
-                return error ReallocErr.OutOfMemory;
+                return error AllocErr.OutOfMemory;
             }
-            return error ReallocErr.InvalidLayout;
+            return error AllocErr.InvalidLayout;
         }
         let addr = block.address();
         let cursor = self.raw_cursor.*;
@@ -978,9 +975,9 @@ where
         let fresh_addr = self.bump_alloc_addr(new_size, new_align);
         if fresh_addr <= 1 {
             if fresh_addr == 0 {
-                return error ReallocErr.OutOfMemory;
+                return error AllocErr.OutOfMemory;
             }
-            return error ReallocErr.InvalidLayout;
+            return error AllocErr.InvalidLayout;
         }
         let copy_count = if old_size < new_size {
             old_size

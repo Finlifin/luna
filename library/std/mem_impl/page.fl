@@ -1,4 +1,4 @@
-use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr}
+use mem_impl.allocator.{AllocErr, Allocator, RawBlock}
 use mem_impl.layout.Layout;
 use std.os.linux;
 use sys;
@@ -189,20 +189,20 @@ pub unsafe fn page_deallocate(block: RawBlock) {
     unmap_pages(addr, mapped);
 }
 
-pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
     let (new_size, new_align) = page_layout_parts(new_layout) match {
         parts? => parts,
-        null => return error ReallocErr.InvalidLayout,
+        null => return error AllocErr.InvalidLayout,
     };
     let (old_size, _) = page_layout_parts(block.layout()) match {
         parts? => parts,
-        null => return error ReallocErr.InvalidLayout,
+        null => return error AllocErr.InvalidLayout,
     };
     if new_size == 0 {
         page_deallocate(block);
         return RawBlock.dangling(new_layout) match {
             empty? => empty,
-            null => error ReallocErr.InvalidLayout,
+            null => error AllocErr.InvalidLayout,
         };
     }
     if old_size == 0 {
@@ -210,18 +210,18 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocEr
             fresh! => fresh,
             error reason =>
                 reason match {
-                    .OutOfMemory => error ReallocErr.OutOfMemory,
-                    .InvalidLayout => error ReallocErr.InvalidLayout,
+                    .OutOfMemory => error AllocErr.OutOfMemory,
+                    .InvalidLayout => error AllocErr.InvalidLayout,
                 },
         };
     }
     let old_mapped = align_up_page(old_size) match {
         v? => v,
-        null => return error ReallocErr.InvalidLayout,
+        null => return error AllocErr.InvalidLayout,
     };
     let new_mapped = align_up_page(new_size) match {
         v? => v,
-        null => return error ReallocErr.InvalidLayout,
+        null => return error AllocErr.InvalidLayout,
     };
     let old_addr = block.address();
     if old_mapped == new_mapped and is_aligned_usize(old_addr, new_align) {
@@ -242,8 +242,8 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocEr
         allocated! => allocated,
         error reason =>
             return reason match {
-                .OutOfMemory => error ReallocErr.OutOfMemory,
-                .InvalidLayout => error ReallocErr.InvalidLayout,
+                .OutOfMemory => error AllocErr.OutOfMemory,
+                .InvalidLayout => error AllocErr.InvalidLayout,
             },
     };
     let copy_count = if old_size < new_size { old_size } else { new_size };
@@ -286,7 +286,7 @@ impl Allocator for PageAllocator {
         page_deallocate(block);
     }
 
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         page_reallocate(block, new_layout)
     }
 }

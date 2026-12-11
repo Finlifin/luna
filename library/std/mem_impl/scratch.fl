@@ -1,4 +1,4 @@
-use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr}
+use mem_impl.allocator.{AllocErr, Allocator, RawBlock}
 use mem_impl.layout.Layout;
 
 {-
@@ -137,26 +137,26 @@ impl Allocator for ScratchAllocator {
         -- Bump-only scratchpad: reclaimed wholesale via `rewind()` or `reset()`.
     }
 
-    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         let new_size = new_layout.byte_size_usize() match {
             v? => v,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         };
         let new_align = new_layout.byte_alignment_usize() match {
             v? => v,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         };
         if new_align == 0 or builtin.math.bit_and<usize>(new_align, new_align - 1) != 0 {
-            return error ReallocErr.InvalidLayout;
+            return error AllocErr.InvalidLayout;
         }
         let old_size = block.layout().byte_size_usize() match {
             v? => v,
-            null => return error ReallocErr.InvalidLayout,
+            null => return error AllocErr.InvalidLayout,
         };
         if new_size == 0 {
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,
-                null => error ReallocErr.InvalidLayout,
+                null => error AllocErr.InvalidLayout,
             };
         }
         if old_size == 0 {
@@ -164,8 +164,8 @@ impl Allocator for ScratchAllocator {
                 fresh! => fresh,
                 error err =>
                     err match {
-                        .OutOfMemory => error ReallocErr.OutOfMemory,
-                        .InvalidLayout => error ReallocErr.InvalidLayout,
+                        .OutOfMemory => error AllocErr.OutOfMemory,
+                        .InvalidLayout => error AllocErr.InvalidLayout,
                     },
             };
         }
@@ -186,8 +186,8 @@ impl Allocator for ScratchAllocator {
             allocated! => allocated,
             error err =>
                 return err match {
-                    .OutOfMemory => error ReallocErr.OutOfMemory,
-                    .InvalidLayout => error ReallocErr.InvalidLayout,
+                    .OutOfMemory => error AllocErr.OutOfMemory,
+                    .InvalidLayout => error AllocErr.InvalidLayout,
                 },
         };
         let copy_count = if old_size < new_size { old_size } else { new_size };

@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, Layout, RawBlock, ReallocErr};
+use std.mem.{AllocErr, Allocator, Layout, RawBlock};
 
 {-
     Low-level raw buffer, stride, alignment, and drop helpers for `SmallVec`.
@@ -48,11 +48,8 @@ pub fn buffer_layout(cap: usize) -> ?Layout where T {
     layout
 }
 
-pub fn map_realloc_err(err: ReallocErr) -> AllocErr {
-    err match {
-        .OutOfMemory => AllocErr.OutOfMemory,
-        .InvalidLayout => AllocErr.InvalidLayout,
-    }
+pub fn map_realloc_err(err: AllocErr) -> AllocErr {
+    err
 }
 
 pub fn retire_value(value: T) where T {}

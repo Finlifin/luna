@@ -1531,7 +1531,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    Box<T, .A = A, .allocator = alloc>.new(inner) match {
+    Box<T, .A = A, .allocator = alloc>.try_new(inner) match {
         b! => b,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
