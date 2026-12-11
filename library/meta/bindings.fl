@@ -407,6 +407,52 @@ where
     .construct_struct'builtin(S, fields)
 }
 
+pub pure comptime fn runtime_encode_flat(value: T) -> List<u8>
+where
+    T: Type,
+{
+    .meta_runtime_encode_flat'builtin(value)
+}
+
+pub pure comptime fn runtime_decode_flat(comptime T: Type, bytes: List<u8>) -> ?T {
+    .meta_runtime_decode_flat'builtin(T, bytes)
+}
+
+pub pure comptime fn runtime_cache_key(target_name: str, input_bytes: List<u8>) -> str {
+    .meta_runtime_cache_key'builtin(target_name, input_bytes)
+}
+
+pub comptime fn runtime_invoke_command(
+    program: str,
+    args: List<str>,
+    allow_process: bool,
+    allow_env: bool,
+    max_output_bytes: Integer,
+    timeout_ms: Integer,
+) -> builtin.Tuple<i32, isize, str, str>
+{
+    .meta_runtime_invoke_command'builtin(
+        program,
+        args,
+        allow_process,
+        allow_env,
+        max_output_bytes,
+        timeout_ms,
+    )
+}
+
+pub comptime fn runtime_invoke_fn(
+    target_fn: F,
+    input: In,
+    max_fuel: Integer,
+) -> builtin.Tuple<i32, List<u8>, str>
+where
+    F: Type,
+    In: Type,
+{
+    .meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel)
+}
+
 pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S
 where
     F: Type,

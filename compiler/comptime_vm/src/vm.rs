@@ -779,7 +779,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             };
             (resolved_body, local_def.captures)
         } else {
-            let spec_body_opt = if let Some((call_decl, top_tys)) = self.call_type_args.last().cloned()
+            let spec_body_opt = if let Some((call_decl, top_tys)) =
+                self.call_type_args.last().cloned()
                 && call_decl == decl
                 && !top_tys.is_empty()
                 && top_tys
@@ -3333,12 +3334,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 0,
             ));
             let val_e = emit_term_into_builder(&mut builder, self.pool(), term, cap_ty, span);
-            let let_e = builder.emit_let(
-                fresh_loc,
-                val_e,
-                TypeRef::from_closed(TermId::VOID),
-                span,
-            );
+            let let_e =
+                builder.emit_let(fresh_loc, val_e, TypeRef::from_closed(TermId::VOID), span);
             preamble.push(let_e);
             extra_ports.push(body_ir::FragmentPortEntry {
                 name: sym,
@@ -4094,9 +4091,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | TermData::Bound { .. }
             | TermData::Hole { .. }
             | TermData::DomainMarker(_) => true,
-            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
-                args.into_iter().any(|a| self.term_has_symbolic_type_param(a))
-            }
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+                .into_iter()
+                .any(|a| self.term_has_symbolic_type_param(a)),
             TermData::Optional(i) | TermData::Pointer(i) => self.term_has_symbolic_type_param(i),
             TermData::Tuple(es) => es.into_iter().any(|e| self.term_has_symbolic_type_param(e)),
             TermData::Record(fs) => fs
@@ -6453,7 +6450,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 );
                 if is_unsafe {
-                    inner = self.pool().intern_term(tid, &TermKey::UnsafeFunction(inner));
+                    inner = self
+                        .pool()
+                        .intern_term(tid, &TermKey::UnsafeFunction(inner));
                 }
                 Ok(self.pool().intern_term(
                     tid,
@@ -6690,9 +6689,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 value: Some(payload),
                                 ..
                             } => match self.pool().view(payload) {
-                                TermData::ValString(s) => {
-                                    Some(self.pool().sym_str(s).to_string())
-                                }
+                                TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
                                 _ => None,
                             },
                             TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
@@ -6749,8 +6746,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     });
                 }
                 let max_synth = self.budget.max_synth_defs;
-                self.staged_synth
-                    .stage_impl(self.host.pool(), target_ty, staged_methods, max_synth)?;
+                self.staged_synth.stage_impl(
+                    self.host.pool(),
+                    target_ty,
+                    staged_methods,
+                    max_synth,
+                )?;
                 Ok(TermId::VAL_TRUE)
             }
             "build_enum_paths" => {
@@ -6879,6 +6880,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
+            "meta_runtime_encode_flat" => self.eval_meta_runtime_encode_flat(args),
+            "meta_runtime_decode_flat" => self.eval_meta_runtime_decode_flat(args),
+            "meta_runtime_cache_key" => self.eval_meta_runtime_cache_key(args),
+            "meta_runtime_invoke_command" => self.eval_meta_runtime_invoke_command(args),
+            "meta_runtime_invoke_fn" => self.eval_meta_runtime_invoke_fn(args),
             "type_name" => {
                 let s = args
                     .first()
@@ -7765,9 +7771,7 @@ fn pat_contains_guard_or_then(body: &BodyIr, pat: body_ir::PatId) -> bool {
         | body_ir::PatView::Observe { inner, .. }
         | body_ir::PatView::OptionalPresent(inner)
         | body_ir::PatView::ErrorResult { inner, .. }
-        | body_ir::PatView::Remap { pattern: inner, .. } => {
-            pat_contains_guard_or_then(body, inner)
-        }
+        | body_ir::PatView::Remap { pattern: inner, .. } => pat_contains_guard_or_then(body, inner),
         body_ir::PatView::Tuple(fs)
         | body_ir::PatView::TypeTuple(fs)
         | body_ir::PatView::Variant { fields: fs, .. }

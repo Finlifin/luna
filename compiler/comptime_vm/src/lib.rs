@@ -25,6 +25,7 @@ pub mod jit;
 pub mod memo;
 pub mod ops_kernel;
 pub mod reflection;
+pub mod runtime_invoke;
 pub mod slots;
 pub mod synth;
 pub mod val_ops;

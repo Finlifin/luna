@@ -1,0 +1,303 @@
+//! Proposal 0002: `meta.runtime.invoke` layered trust model, content-addressed
+//! invocation cache, and capability-gated host command execution.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use flurry_hash::Sha256;
+
+/// Execution trust tier per Proposal 0002 §2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecutionTier {
+    /// Tier 0: pure declarative comptime evaluation (zero external execution).
+    Tier0Declarative,
+    /// Tier 1: default deterministic sandbox (fuel-bounded, zero I/O, flat-value ABI).
+    Tier1Sandbox,
+    /// Tier 2: explicit capability-authorized host subprocess (isolated env, timeout & output caps).
+    Tier2TrustedHost,
+}
+
+/// Capability bits matching `meta.runtime.HostCapability`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostCapabilityKind {
+    Filesystem,
+    Network,
+    Process,
+    Environment,
+    Clock,
+}
+
+/// Default-deny invocation policy matching `meta.runtime.HostInvocationPolicy`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostInvokePolicy {
+    pub allowed: Vec<HostCapabilityKind>,
+    pub max_output_bytes: usize,
+    pub timeout_ms: u64,
+}
+
+impl Default for HostInvokePolicy {
+    fn default() -> Self {
+        Self {
+            allowed: Vec::new(),
+            max_output_bytes: 1_048_576,
+            timeout_ms: 30_000,
+        }
+    }
+}
+
+impl HostInvokePolicy {
+    pub fn permits(&self, cap: HostCapabilityKind) -> bool {
+        self.allowed.contains(&cap)
+    }
+
+    pub fn policy_hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"FLURRY-INVOKE-POLICY-V1:");
+        for cap in [
+            HostCapabilityKind::Filesystem,
+            HostCapabilityKind::Network,
+            HostCapabilityKind::Process,
+            HostCapabilityKind::Environment,
+            HostCapabilityKind::Clock,
+        ] {
+            h.update(&[u8::from(self.permits(cap))]);
+        }
+        h.update(&(self.max_output_bytes as u64).to_le_bytes());
+        h.update(&self.timeout_ms.to_le_bytes());
+        h.finalize()
+    }
+}
+
+/// Content-addressed invocation cache key (Proposal 0002 §3.4 Early Cutoff):
+/// `SHA-256(target_fn_code_hash || input_snapshot_hash || policy_hash)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InvokeCacheKey(pub [u8; 32]);
+
+impl InvokeCacheKey {
+    pub fn compute(
+        tier: ExecutionTier,
+        target_code_hash: &[u8; 32],
+        input_flv1_bytes: &[u8],
+        policy_hash: &[u8; 32],
+    ) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"FLURRY-META-RUNTIME-INVOKE-V1:");
+        h.update(&[match tier {
+            ExecutionTier::Tier0Declarative => 0u8,
+            ExecutionTier::Tier1Sandbox => 1u8,
+            ExecutionTier::Tier2TrustedHost => 2u8,
+        }]);
+        h.update(target_code_hash);
+        h.update(&(input_flv1_bytes.len() as u64).to_le_bytes());
+        h.update(input_flv1_bytes);
+        h.update(policy_hash);
+        Self(h.finalize())
+    }
+
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+}
+
+/// Process-wide deterministic early-cutoff cache for `meta.runtime.invoke`.
+static GLOBAL_INVOKE_CACHE: OnceLock<Mutex<HashMap<InvokeCacheKey, Vec<u8>>>> = OnceLock::new();
+
+fn cache_map() -> &'static Mutex<HashMap<InvokeCacheKey, Vec<u8>>> {
+    GLOBAL_INVOKE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn invoke_cache_get(key: InvokeCacheKey) -> Option<Vec<u8>> {
+    cache_map().lock().ok()?.get(&key).cloned()
+}
+
+pub fn invoke_cache_put(key: InvokeCacheKey, flv1_output: Vec<u8>) {
+    if let Ok(mut guard) = cache_map().lock() {
+        // Bound in-memory cache to 4096 entries to prevent unbounded growth.
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(key, flv1_output);
+    }
+}
+
+/// Captured output from a Tier 2 capability-gated host command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostCommandError {
+    CapabilityDenied,
+    InvalidArtifact,
+    ProcessSpawnFailed(String),
+    OutputTooLarge,
+    TimeoutExceeded,
+    IoError(String),
+}
+
+/// Execute an external host command under Proposal 0002 Tier 2 isolation:
+/// - Enforces default-deny `HostInvokePolicy` (`required` capability must be granted).
+/// - Clears inherited environment unless `HostCapabilityKind::Environment` is granted.
+/// - Closes stdin (`Stdio::null()`), enforces `timeout_ms` and `max_output_bytes`.
+pub fn run_host_command_sandboxed(
+    program: &str,
+    args: &[String],
+    policy: &HostInvokePolicy,
+    required: HostCapabilityKind,
+) -> Result<HostCommandOutput, HostCommandError> {
+    if !policy.permits(required) {
+        return Err(HostCommandError::CapabilityDenied);
+    }
+    if program.is_empty() {
+        return Err(HostCommandError::InvalidArtifact);
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !policy.permits(HostCapabilityKind::Environment) {
+        cmd.env_clear();
+        // Preserve minimal PATH only so standard system binaries resolve cleanly.
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| HostCommandError::ProcessSpawnFailed(e.to_string()))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let max_bytes = policy.max_output_bytes;
+
+    let stdout_thread = std::thread::spawn(move || read_bounded(stdout_pipe.take(), max_bytes));
+    let stderr_thread = std::thread::spawn(move || read_bounded(stderr_pipe.take(), max_bytes));
+
+    let deadline = Instant::now() + Duration::from_millis(policy.timeout_ms.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(HostCommandError::TimeoutExceeded);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(HostCommandError::IoError(e.to_string()));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_thread
+        .join()
+        .map_err(|_| HostCommandError::IoError("stdout reader panicked".into()))??;
+    let stderr_bytes = stderr_thread
+        .join()
+        .map_err(|_| HostCommandError::IoError("stderr reader panicked".into()))??;
+
+    if stdout_bytes.len().saturating_add(stderr_bytes.len()) > max_bytes {
+        return Err(HostCommandError::OutputTooLarge);
+    }
+
+    Ok(HostCommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
+}
+
+fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Result<Vec<u8>, HostCommandError> {
+    let Some(mut reader) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| HostCommandError::IoError(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(HostCommandError::OutputTooLarge);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_deny_policy_rejects_host_command() {
+        let policy = HostInvokePolicy::default();
+        let err = run_host_command_sandboxed(
+            "echo",
+            &["hi".into()],
+            &policy,
+            HostCapabilityKind::Process,
+        );
+        assert_eq!(err, Err(HostCommandError::CapabilityDenied));
+    }
+
+    #[test]
+    fn allowed_process_command_captures_stdout_and_enforces_limits() {
+        let mut policy = HostInvokePolicy::default();
+        policy.allowed.push(HostCapabilityKind::Process);
+        let out = run_host_command_sandboxed(
+            "echo",
+            &["flurry-invoke".into()],
+            &policy,
+            HostCapabilityKind::Process,
+        )
+        .expect("echo should succeed");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.trim(), "flurry-invoke");
+
+        // Enforce max_output_bytes limit
+        let mut tiny_policy = policy.clone();
+        tiny_policy.max_output_bytes = 4;
+        let err = run_host_command_sandboxed(
+            "echo",
+            &["exceeds-four-bytes".into()],
+            &tiny_policy,
+            HostCapabilityKind::Process,
+        );
+        assert_eq!(err, Err(HostCommandError::OutputTooLarge));
+    }
+
+    #[test]
+    fn cache_key_is_deterministic_and_sensitive_to_inputs() {
+        let fn_hash = [1u8; 32];
+        let pol_hash = HostInvokePolicy::default().policy_hash();
+        let k1 = InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, b"abc", &pol_hash);
+        let k2 = InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, b"abc", &pol_hash);
+        let k3 = InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, b"abd", &pol_hash);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
+}

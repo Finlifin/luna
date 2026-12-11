@@ -59,6 +59,21 @@ pub trait ComptimeHost {
 
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>>;
 
+    /// Enable or disable the Proposal 0002 Tier-1 sandbox mode permitting
+    /// `meta.runtime.invoke_fn` to load runtime function bodies under fuel limits.
+    fn set_runtime_invoke_sandbox(&mut self, _enabled: bool) {}
+
+    /// Content hash of a declaration's source/body for `meta.runtime.invoke` Early Cutoff caching.
+    fn decl_code_hash(&mut self, decl: DeclId) -> [u8; 32] {
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"FLURRY-DECL-HASH:");
+        h.update(&decl.0.to_le_bytes());
+        if let Some(p) = self.decl_path(decl) {
+            h.update(p.as_bytes());
+        }
+        h.finalize()
+    }
+
     fn ensure_specialized_comptime_body(
         &mut self,
         _decl: DeclId,
@@ -303,6 +318,7 @@ pub struct FcuComptimeHost<'pt, 'fcu, E: UnitExecutor> {
     /// Optional local dependency tap used by [`crate::vm::ComptimeVm`] when recording
     /// transitive `Dependee`s of a pure memoized call.
     pub(crate) memo_dep_tap: Option<Vec<Dependee>>,
+    pub(crate) allow_runtime_invoke: bool,
 }
 
 impl<'pt, 'fcu, E: UnitExecutor> FcuComptimeHost<'pt, 'fcu, E> {
@@ -312,6 +328,7 @@ impl<'pt, 'fcu, E: UnitExecutor> FcuComptimeHost<'pt, 'fcu, E> {
             exec,
             services: None,
             memo_dep_tap: None,
+            allow_runtime_invoke: false,
         }
     }
 
@@ -325,6 +342,7 @@ impl<'pt, 'fcu, E: UnitExecutor> FcuComptimeHost<'pt, 'fcu, E> {
             exec,
             services: Some(services),
             memo_dep_tap: None,
+            allow_runtime_invoke: false,
         }
     }
 
@@ -382,12 +400,42 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
         Ok(self.pt.ensure_decl_attrs(decl, self.exec)?)
     }
 
+    fn set_runtime_invoke_sandbox(&mut self, enabled: bool) {
+        self.allow_runtime_invoke = enabled;
+    }
+
+    fn decl_code_hash(&mut self, decl: DeclId) -> [u8; 32] {
+        self.tap_dep(Dependee::SrcBodyHash(decl));
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"FLURRY-DECL-CODE-V1:");
+        if let Some(p) = self.decl_path(decl) {
+            h.update(p.as_bytes());
+        } else {
+            h.update(&decl.0.to_le_bytes());
+        }
+        if let Ok(handle) = self.pt.ensure_comptime_body(decl, self.exec)
+            && let Some(body) = self.pt.fcu.body_store.get(handle)
+        {
+            h.update(&(body.ops.len() as u64).to_le_bytes());
+            h.update(&(body.locals.len() as u64).to_le_bytes());
+            h.update(&body.root.0.to_le_bytes());
+            for (&op, &d) in body.ops.iter().zip(body.data.iter()) {
+                h.update(&op.0.to_le_bytes());
+                h.update(&d.to_le_bytes());
+            }
+        }
+        h.finalize()
+    }
+
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>> {
         self.tap_dep(Dependee::SrcBodyHash(decl));
         // Enforce phase boundary deterministically before loading any `BodyIr` so the
         // comptime VM can never execute an ordinary runtime function or race with
-        // `FnVerify` dropping runtime bodies on parallel worker threads.
-        if let Some(meta) = self.pt.fcu.decls.meta(decl).copied() {
+        // `FnVerify` dropping runtime bodies on parallel worker threads — unless explicitly
+        // authorized inside a Proposal 0002 `meta.runtime.invoke_fn` Tier-1 sandbox.
+        if !self.allow_runtime_invoke
+            && let Some(meta) = self.pt.fcu.decls.meta(decl).copied()
+        {
             let is_fn_like = matches!(meta.kind, fcu::DeclKind::Function | fcu::DeclKind::Method);
             if is_fn_like && !meta.flags.contains(fcu::DeclFlags::IS_COMPTIME) {
                 let mut is_ct_sig = false;
@@ -428,7 +476,9 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
             .body_store
             .get(handle)
             .ok_or(VmError::UnresolvedDecl(decl))?;
-        if body.header.phase() == Some(body_ir::FunctionPhase::Runtime) {
+        if !self.allow_runtime_invoke
+            && body.header.phase() == Some(body_ir::FunctionPhase::Runtime)
+        {
             return Err(VmError::PhaseMismatch {
                 op: "call",
                 detail: "cannot call runtime function from comptime context",

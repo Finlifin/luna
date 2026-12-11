@@ -139,6 +139,60 @@ pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bindings.bounded_stack_bytes(entry_fn)
 }
 
+{- Execution trust tier per Proposal 0002 (`meta.runtime.invoke`). -}
+pub enum ExecutionTier {
+    tier0_declarative,
+    tier1_sandbox,
+    tier2_trusted_host,
+}
+
+{- Encode any frozen comptime value into the Proposal 0002 `FLV1` flat binary wire format. -}
+pub pure comptime fn encode_flat(value: T) -> List<u8>
+where
+    T: Type,
+{
+    bindings.runtime_encode_flat(value)
+}
+
+{- Decode a versioned `FLV1` flat binary buffer into `T`, returning `InvalidArtifact` on corruption. -}
+pub pure comptime fn decode_flat(comptime T: Type, bytes: List<u8>) -> !HostInvokeErr T {
+    bindings.runtime_decode_flat(T, bytes) match {
+        val? => val,
+        null => error HostInvokeErr.InvalidArtifact,
+    }
+}
+
+{- Compute the deterministic SHA-256 content-addressed cache key for an `FLV1` input snapshot. -}
+pub pure comptime fn cache_key(target_name: str, input_bytes: List<u8>) -> str {
+    bindings.runtime_cache_key(target_name, input_bytes)
+}
+
+{- Invoke a Flurry function across the Proposal 0002 Tier-1 deterministic flat-value boundary.
+   Freezes `input` into `FLV1`, checks the SHA-256 Early Cutoff cache, executes under a strict
+   fuel budget, and decodes the `FLV1` result into `Out`. -}
+pub comptime fn invoke_fn(
+    target_fn: F,
+    input: In,
+    comptime Out: Type,
+    .max_fuel: Integer = 1000000,
+) -> !HostInvokeErr Out
+where
+    F: Type,
+    In: Type,
+{
+    let (status, out_bytes, msg) = bindings.runtime_invoke_fn(target_fn, input, max_fuel);
+    if status == 2i32 {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    if status == 5i32 {
+        return error HostInvokeErr.TimeoutExceeded;
+    }
+    if status != 0i32 {
+        return error HostInvokeErr.Diagnostic(Diagnostic.err(msg));
+    }
+    decode_flat(Out, out_bytes)
+}
+
 {- Validate a frozen IIR function handle and its verified `IIR.AccessToken` before handing off
    to the host pipeline execution bridge. Rejects unfrozen IR or mismatched tokens with a
    structured `HostInvokeErr`, and reports `Unavailable` while the host JIT bridge is unwired. -}
@@ -154,9 +208,8 @@ pub comptime fn invoke(ir: IIR.Func, access: IIR.AccessToken) -> !HostInvokeErr 
     error HostInvokeErr.Unavailable
 }
 
-{- Invoke an external host command under an explicit default-deny `HostInvocationPolicy`.
-   Denies missing capabilities before attempting execution and reports `Unavailable` while
-   sandboxed comptime subprocess execution is not enabled by the host compiler. -}
+{- Invoke an external host command under an explicit default-deny `HostInvocationPolicy`
+   (Proposal 0002 Tier 2 trusted host subprocess with env clearing, timeout, and output cap). -}
 pub comptime fn invoke_host_command(
     program: str,
     args: List<str>,
@@ -169,6 +222,31 @@ pub comptime fn invoke_host_command(
     if program == "" {
         return error HostInvokeErr.InvalidArtifact;
     }
-    let _ = args;
-    error HostInvokeErr.Unavailable
+    let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_command(
+        program,
+        args,
+        policy.permits(HostCapability.process),
+        policy.permits(HostCapability.environment),
+        policy.max_output_bytes(),
+        policy.timeout_ms(),
+    );
+    if status == 0i32 {
+        return HostOutput.new(exit_code, stdout, stderr);
+    }
+    if status == 1i32 {
+        return error HostInvokeErr.CapabilityDenied;
+    }
+    if status == 2i32 {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    if status == 3i32 {
+        return error HostInvokeErr.ProcessSpawnFailed;
+    }
+    if status == 4i32 {
+        return error HostInvokeErr.OutputTooLarge;
+    }
+    if status == 5i32 {
+        return error HostInvokeErr.TimeoutExceeded;
+    }
+    error HostInvokeErr.IoError
 }
