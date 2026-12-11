@@ -1,0 +1,25 @@
+{-
+    `async_rt`: Cooperative structured-concurrency async runtime for Flurry.
+
+    Built directly on Flurry's algebraic effects (`async effect`,
+    `builtin.AsyncRuntimeOps`), pooled-stack delimited continuations
+    (`builtin.Continuation`), and protocol-driven `.await` / `.use(runtime)`.
+-}
+pub mod combinators;
+pub mod runtime;
+pub mod sync;
+mod tests;
+
+pub use combinators.{Ready, join2, join3, ready, sleep, sleep_ns, yield_now};
+pub use runtime.LocalRuntime;
+pub use sync.{
+    AsyncMutex,
+    AsyncMutexGuard,
+    ChannelErr,
+    OneshotReceiver,
+    OneshotSender,
+    Receiver,
+    Sender,
+    channel,
+    oneshot,
+};

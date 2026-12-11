@@ -3351,6 +3351,9 @@ fn elaborate_expr_guarded(
             let expr_out = elab.body.emit_tuple(&items, tup_ty, range);
             Ok((expr_out, tup_ty))
         }
+        OwnedExprKind::Await(inner) => {
+            elaborate_await_expr(exec, elab, file, *inner, expected, span)
+        }
         OwnedExprKind::HandlerApplication(comp_expr, handler_expr) => {
             elaborate_handler_application_expr(
                 exec,
@@ -5230,12 +5233,17 @@ fn resolve_effect_pat_op(
     Option<DeclId>,
     SmallVec<[TermId; 4]>,
     SmallVec<[OwnedPatId; 4]>,
+    bool,
 ) {
-    let (head_id, sub_pats): (OwnedPatId, SmallVec<[OwnedPatId; 4]>) = match &file.pat(pat_id).kind
-    {
-        OwnedPatternKind::AppTuple(head, subs) => (*head, subs.iter().copied().collect()),
-        _ => (pat_id, SmallVec::new()),
+    let (arm_is_async, unwrapped_pat_id) = match &file.pat(pat_id).kind {
+        OwnedPatternKind::Async(inner) => (true, *inner),
+        _ => (false, pat_id),
     };
+    let (head_id, sub_pats): (OwnedPatId, SmallVec<[OwnedPatId; 4]>) =
+        match &file.pat(unwrapped_pat_id).kind {
+            OwnedPatternKind::AppTuple(head, subs) => (*head, subs.iter().copied().collect()),
+            _ => (unwrapped_pat_id, SmallVec::new()),
+        };
 
     let (decl, targs) =
         match &file.pat(head_id).kind {
@@ -5391,7 +5399,238 @@ fn resolve_effect_pat_op(
             _ => (None, SmallVec::new()),
         };
 
-    (decl, targs, sub_pats)
+    (decl, targs, sub_pats, arm_is_async)
+}
+
+fn wrap_async_handle_ty(elab: &UnitElab<'_, '_, '_>, y_ty: TypeRef) -> TypeRef {
+    if let Some(handle_decl) = elab.pt.fcu.protocols.async_handle_type {
+        let core = elab.pool().intern_term(
+            elab.tid(),
+            &TermKey::Nominal {
+                decl: handle_decl,
+                args: &[y_ty.core],
+            },
+        );
+        TypeRef::new(core, y_ty.env)
+    } else {
+        y_ty
+    }
+}
+
+fn wrap_async_sig_return(
+    elab: &UnitElab<'_, '_, '_>,
+    sig_term: TermId,
+    handle_ty: TermId,
+) -> TermId {
+    match elab.pool().view(sig_term) {
+        TermData::Function { params, .. } => {
+            let p_specs: SmallVec<[semantic_pool::ParamSpec; 8]> = params.into_iter().collect();
+            elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Function {
+                    params: &p_specs,
+                    result: handle_ty,
+                },
+            )
+        }
+        TermData::PureFunction(inner) => {
+            let ni = wrap_async_sig_return(elab, inner, handle_ty);
+            elab.pool()
+                .intern_term(elab.tid(), &TermKey::PureFunction(ni))
+        }
+        TermData::UnsafeFunction(inner) => {
+            let ni = wrap_async_sig_return(elab, inner, handle_ty);
+            elab.pool()
+                .intern_term(elab.tid(), &TermKey::UnsafeFunction(ni))
+        }
+        TermData::NormalFormFunction { inner, .. } => wrap_async_sig_return(elab, inner, handle_ty),
+        _ => sig_term,
+    }
+}
+
+fn wrap_async_runtime_comp_ty(elab: &UnitElab<'_, '_, '_>, res_ty: TypeRef) -> TypeRef {
+    if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+        let mut child_ops: SmallVec<[DeclId; 8]> = SmallVec::new();
+        for idx in 0..elab.pt.fcu.decls.decl_count() {
+            let cd = DeclId(idx);
+            if elab
+                .pt
+                .fcu
+                .decls
+                .meta(cd)
+                .is_some_and(|m| m.parent.get() == Some(ops_decl) && m.kind == DeclKind::EffectOp)
+            {
+                child_ops.push(cd);
+            }
+        }
+        let eff_ops: SmallVec<[semantic_pool::EffectOpRef<'_>; 8]> = if child_ops.is_empty() {
+            smallvec::smallvec![semantic_pool::EffectOpRef {
+                decl: ops_decl,
+                args: &[],
+            }]
+        } else {
+            child_ops
+                .iter()
+                .map(|&d| semantic_pool::EffectOpRef { decl: d, args: &[] })
+                .collect()
+        };
+        let comp_core = elab.pool().intern_term(
+            elab.tid(),
+            &TermKey::Computation {
+                effects: &eff_ops,
+                result: res_ty.core,
+            },
+        );
+        TypeRef::new(comp_core, res_ty.env)
+    } else {
+        res_ty
+    }
+}
+
+fn elaborate_as_async_thunk(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    body_expr_id: OwnedExprId,
+    expected_ret: Option<TypeRef>,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef, TypeRef)> {
+    let outer_cutoff = elab.body.local_count();
+    elab.captures.push(CaptureFrame {
+        outer_local_cutoff: outer_cutoff,
+        captured_locals: Vec::new(),
+    });
+    elab.locals.push_scope();
+    let prev_handled_len = elab.handled_effect_ops.len();
+    if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+        elab.handled_effect_ops.push(ops_decl);
+    }
+    let inner_expected = expected_ret.map(|t| unwrap_computation(elab.pool(), t));
+    let thunk_ret_exp = inner_expected.map(|t| wrap_async_runtime_comp_ty(elab, t));
+    let saved_expected_return = std::mem::replace(&mut elab.expected_return_ty, thunk_ret_exp);
+    let body_res = elaborate_expr(exec, elab, file, body_expr_id, inner_expected);
+    elab.expected_return_ty = saved_expected_return;
+    elab.handled_effect_ops.truncate(prev_handled_len);
+    elab.locals.pop_scope();
+    let frame = elab.captures.pop().unwrap_or(CaptureFrame {
+        outer_local_cutoff: outer_cutoff,
+        captured_locals: Vec::new(),
+    });
+    let (raw_body_e, raw_body_ty) = body_res?;
+    let (body_e, coerced_ty) = if let Some(exp) = inner_expected {
+        let (ce, ct) = coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(exp), range);
+        if ct.core != TermId::NEVER && (ct.core != TermId::VOID || exp.core == TermId::VOID) {
+            unify_expected(elab, ct, exp, file.expr(body_expr_id).span)?;
+        }
+        (ce, ct)
+    } else {
+        (raw_body_e, raw_body_ty)
+    };
+    let val_ty = unwrap_computation(elab.pool(), coerced_ty);
+    let mut cap_specs = SmallVec::<[CaptureSpec; 4]>::with_capacity(frame.captured_locals.len());
+    let mut env_tys = SmallVec::<[TermId; 4]>::with_capacity(frame.captured_locals.len());
+    for &(outer_local, cap_local, cap_ty) in &frame.captured_locals {
+        let init_e = elab.body.emit_local(outer_local, cap_ty, range);
+        cap_specs.push(CaptureSpec {
+            binding: cap_local,
+            ty: cap_ty,
+            initializer: init_e,
+        });
+        env_tys.push(cap_ty.core);
+    }
+    let sig_result = wrap_async_runtime_comp_ty(elab, val_ty).core;
+    let sig_core = elab.pool().intern_term(
+        elab.tid(),
+        &TermKey::Function {
+            params: &[],
+            result: sig_result,
+        },
+    );
+    let clos_core = elab.pool().intern_term(
+        elab.tid(),
+        &TermKey::Closure {
+            environment: &env_tys,
+            signature: sig_core,
+        },
+    );
+    let clos_ty = TypeRef::from_closed(clos_core);
+    let clos_e = elab
+        .body
+        .emit_closure(&[], &cap_specs, body_e, clos_ty, range);
+    Ok((clos_e, clos_ty, val_ty))
+}
+
+fn elaborate_await_expr(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inner_id: OwnedExprId,
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let range = UnitElab::to_range(span);
+    let (inner_e, inner_ty) = elaborate_expr(exec, elab, file, inner_id, None)?;
+    let method_sym = elab.intern_sym("await_value");
+    let mut search_ty = inner_ty.core;
+    let mut await_method = None;
+    for _ in 0..4 {
+        let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
+        let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, method_sym);
+        if let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty) {
+            await_method = Some(m);
+            break;
+        }
+        if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, method_sym) {
+            await_method = Some(m);
+            break;
+        }
+        match elab.pool().view(search_ty) {
+            TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
+            _ => break,
+        }
+    }
+    let Some(method_decl) = await_method else {
+        let got_str = elab.format_type_ref(inner_ty);
+        let diag = elab.emit_error(
+            span,
+            Some(2245),
+            format!(
+                "cannot `.await` value of type `{got_str}`: type does not implement `builtin.Await`"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    };
+    elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
+    if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+        check_effect_decls_allowed(elab, &[ops_decl], span)?;
+    }
+    let (adapted_recv, adapted_recv_ty) =
+        adapt_method_receiver(exec, elab, method_decl, inner_e, inner_ty, range);
+    let subject_clauses = crate::sigs::extract_subject_clause_args(elab.pool(), search_ty);
+    let (call_e, call_ty) = finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        method_decl,
+        vec![(adapted_recv, adapted_recv_ty)],
+        &subject_clauses,
+        &[],
+        &subject_clauses,
+        &[],
+        &[],
+        expected,
+        Some(search_ty),
+        span,
+    )?;
+    let raw_out = unwrap_computation(elab.pool(), call_ty);
+    let norm_core = crate::sigs::normalize_assoc_field_type(exec, elab.pt, raw_out.core);
+    let out_ty = TypeRef::new(norm_core, raw_out.env);
+    let final_e = if matches!(elab.pool().view(call_ty.core), TermData::Computation { .. }) {
+        elab.body.emit_effect_run(call_e, &[], out_ty, range)
+    } else {
+        call_e
+    };
+    Ok((final_e, out_ty))
 }
 
 fn extract_effect_op_sig(
@@ -5442,6 +5681,15 @@ fn effect_op_abi(
     op_decl: DeclId,
     sig_term: TermId,
 ) -> body_ir::EffectAbi {
+    if elab
+        .pt
+        .fcu
+        .decls
+        .meta(op_decl)
+        .is_some_and(|m| m.flags.contains(DeclFlags::IS_ASYNC_EFFECT))
+    {
+        return body_ir::EffectAbi::Async;
+    }
     let mut is_direct_passing = false;
     if let Some((op_file, op_item)) = exec.load_decl_hir(elab.pt.fcu, op_decl) {
         if let crate::hir_repr::OwnedItemKind::Effect(fn_sig, mods) = &op_item.kind {
@@ -5594,6 +5842,46 @@ fn check_effect_decls_allowed(
                 }
             }
             if has_children && all_children_allowed {
+                is_allowed = true;
+            }
+        }
+        if !is_allowed
+            && let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect
+            && (req == ops_decl
+                || elab.pt.fcu.decls.meta(req).and_then(|m| m.parent.get()) == Some(ops_decl))
+        {
+            // Any function whose allowed effect row includes an `async effect` runs inside an
+            // enclosing `.use(runtime)` boundary, so `AsyncRuntimeOps` is dynamically installed.
+            let has_async_allowed = allowed_decls.iter().any(|&ad| {
+                if elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(ad)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_ASYNC_EFFECT))
+                {
+                    return true;
+                }
+                if elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(ad)
+                    .is_some_and(|m| m.kind == DeclKind::Effect)
+                {
+                    for idx in 0..elab.pt.fcu.decls.decl_count() {
+                        let cd = DeclId(idx);
+                        if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
+                            m.parent.get() == Some(ad)
+                                && m.flags.contains(DeclFlags::IS_ASYNC_EFFECT)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if has_async_allowed {
                 is_allowed = true;
             }
         }
@@ -5767,6 +6055,9 @@ fn collect_body_unhandled_effects(
             | body_ir::ExprView::UnsafeScope(init)
             | body_ir::ExprView::Return(init)
             | body_ir::ExprView::EffectResume(init)
+            | body_ir::ExprView::EffectRun {
+                computation: init, ..
+            }
             | body_ir::ExprView::AddressOf(init)
             | body_ir::ExprView::ReadPtr(init)
             | body_ir::ExprView::IntNeg(init)
@@ -5799,6 +6090,12 @@ fn collect_body_unhandled_effects(
                 for arm in body_ir::ExprView::match_arms(arms_raw) {
                     stack.push(arm.guard);
                     stack.push(arm.body);
+                }
+            }
+            body_ir::ExprView::CallSimple { callee, arguments } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a);
                 }
             }
             body_ir::ExprView::Call {
@@ -5859,9 +6156,23 @@ fn elaborate_effect_handle_expr(
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
     let prev_handled_len = elab.handled_effect_ops.len();
+    let mut has_async_arm = false;
     for arm in arms {
-        let (op_decl_opt, _, _) = resolve_effect_pat_op(exec, elab, file, arm.pat, &[]);
+        let (op_decl_opt, _, _, arm_is_async) =
+            resolve_effect_pat_op(exec, elab, file, arm.pat, &[]);
+        if arm_is_async {
+            has_async_arm = true;
+        }
         if let Some(d) = op_decl_opt {
+            if elab
+                .pt
+                .fcu
+                .decls
+                .meta(d)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_ASYNC_EFFECT))
+            {
+                has_async_arm = true;
+            }
             elab.handled_effect_ops.push(d);
         }
     }
@@ -5934,10 +6245,20 @@ fn elaborate_effect_handle_expr(
         arms: SmallVec<[MatchArmRef; 4]>,
     }
     let mut groups: Vec<HandlerGroup> = Vec::new();
+    let async_scope_id_loc = if has_async_arm {
+        Some(elab.alloc_local(
+            TypeRef::from_closed(TermId::USIZE),
+            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+            u32::MAX,
+            OptSymId::NONE,
+        ))
+    } else {
+        None
+    };
 
     for arm in arms {
         let arm_range = UnitElab::to_range(file.pat(arm.pat).span);
-        let (op_decl_opt, pat_targs, sub_pats) =
+        let (op_decl_opt, pat_targs, sub_pats, arm_is_async) =
             resolve_effect_pat_op(exec, elab, file, arm.pat, &comp_effects);
         let op_decl = match op_decl_opt.or_else(|| comp_effects.first().map(|(d, _)| *d)) {
             Some(d) => d,
@@ -5965,6 +6286,22 @@ fn elaborate_effect_handle_expr(
         };
         let op_abi = effect_op_abi(exec, elab, op_decl, inst_sig);
         let op_is_inline = effect_op_is_inline(exec, elab, op_decl);
+        if op_abi == body_ir::EffectAbi::Async && !arm_is_async {
+            let diag = elab.emit_error(
+                file.pat(arm.pat).span,
+                Some(2246),
+                "async effect operation requires an `async` handler arm",
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        if op_abi != body_ir::EffectAbi::Async && arm_is_async {
+            let diag = elab.emit_error(
+                file.pat(arm.pat).span,
+                Some(2247),
+                "`async` handler arm is only valid for an `async effect` operation",
+            );
+            return Err(ElabError::Failed(diag));
+        }
 
         elab.locals.push_scope();
         let pat_id = if sub_pats.is_empty() {
@@ -6004,41 +6341,108 @@ fn elaborate_effect_handle_expr(
             }
             None => ExprId::NONE,
         };
-        let arm_expected = if op_abi == body_ir::EffectAbi::Capturing {
-            handled_res_ty
+        let (body_e, group_sig_term) = if op_abi == body_ir::EffectAbi::Async {
+            let (thunk_e, thunk_ty, _) = match elaborate_as_async_thunk(
+                exec,
+                elab,
+                file,
+                arm.body,
+                Some(op_ret_ty),
+                arm_range,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    elab.locals.pop_scope();
+                    return Err(e);
+                }
+            };
+            let handle_ty = wrap_async_handle_ty(elab, op_ret_ty);
+            let async_sig = wrap_async_sig_return(elab, inst_sig, handle_ty.core);
+            let spawn_e = if let (Some(spawn_decl), Some(sid_loc)) = (
+                elab.pt.fcu.protocols.async_spawn_task_fn,
+                async_scope_id_loc,
+            ) {
+                let sid_e =
+                    elab.body
+                        .emit_local(sid_loc, TypeRef::from_closed(TermId::USIZE), arm_range);
+                let prev_h = elab.handled_effect_ops.len();
+                if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+                    elab.handled_effect_ops.push(ops_decl);
+                }
+                let call_res = finish_decl_call_full(
+                    exec,
+                    elab,
+                    file,
+                    spawn_decl,
+                    vec![
+                        (sid_e, TypeRef::from_closed(TermId::USIZE)),
+                        (thunk_e, thunk_ty),
+                    ],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    Some(handle_ty),
+                    None,
+                    file.expr(arm.body).span,
+                );
+                elab.handled_effect_ops.truncate(prev_h);
+                match call_res {
+                    Ok((ce, _)) => ce,
+                    Err(e) => {
+                        elab.locals.pop_scope();
+                        return Err(e);
+                    }
+                }
+            } else {
+                thunk_e
+            };
+            (spawn_e, async_sig)
         } else {
-            op_ret_ty
-        };
-        elab.effects.push(crate::unit_elab::EffectFrame {
-            op_decl,
-            resume_input_ty: op_ret_ty,
-            resume_output_ty: if op_abi == body_ir::EffectAbi::Capturing {
-                TypeRef::from_closed(TermId::NEVER)
+            let arm_expected = if op_abi == body_ir::EffectAbi::Capturing {
+                handled_res_ty
             } else {
                 op_ret_ty
-            },
-            preserve_handler: op_abi == body_ir::EffectAbi::Capturing,
-        });
-        let body_res = elaborate_expr(exec, elab, file, arm.body, Some(arm_expected));
-        elab.effects.pop();
-        let (raw_body_e, body_ty) = match body_res {
-            Ok(v) => v,
-            Err(e) => {
-                elab.locals.pop_scope();
-                return Err(e);
-            }
-        };
-        let (body_e, coerced_ty) =
-            coerce_to_expected_wrapper(elab, raw_body_e, body_ty, Some(arm_expected), arm_range);
-        if coerced_ty.core != TermId::NEVER
-            && (coerced_ty.core != TermId::VOID || arm_expected.core == TermId::VOID)
-        {
-            if let Err(e) = unify_expected(elab, coerced_ty, arm_expected, file.expr(arm.body).span)
+            };
+            elab.effects.push(crate::unit_elab::EffectFrame {
+                op_decl,
+                resume_input_ty: op_ret_ty,
+                resume_output_ty: if op_abi == body_ir::EffectAbi::Capturing {
+                    TypeRef::from_closed(TermId::NEVER)
+                } else {
+                    op_ret_ty
+                },
+                preserve_handler: op_abi == body_ir::EffectAbi::Capturing,
+            });
+            let body_res = elaborate_expr(exec, elab, file, arm.body, Some(arm_expected));
+            elab.effects.pop();
+            let (raw_body_e, body_ty) = match body_res {
+                Ok(v) => v,
+                Err(e) => {
+                    elab.locals.pop_scope();
+                    return Err(e);
+                }
+            };
+            let (coerced_e, coerced_ty) = coerce_to_expected_wrapper(
+                elab,
+                raw_body_e,
+                body_ty,
+                Some(arm_expected),
+                arm_range,
+            );
+            if coerced_ty.core != TermId::NEVER
+                && (coerced_ty.core != TermId::VOID || arm_expected.core == TermId::VOID)
             {
-                elab.locals.pop_scope();
-                return Err(e);
+                if let Err(e) =
+                    unify_expected(elab, coerced_ty, arm_expected, file.expr(arm.body).span)
+                {
+                    elab.locals.pop_scope();
+                    return Err(e);
+                }
             }
-        }
+            (coerced_e, inst_sig)
+        };
         elab.locals.pop_scope();
 
         let arm_ref = MatchArmRef {
@@ -6060,7 +6464,7 @@ fn elaborate_effect_handle_expr(
                 op_param_tys,
                 abi: op_abi,
                 is_inline: op_is_inline,
-                sig_term: inst_sig,
+                sig_term: group_sig_term,
                 arms: v,
             });
         }
@@ -6175,6 +6579,120 @@ fn elaborate_effect_handle_expr(
     let e = elab
         .body
         .emit_effect_handle(comp_e, &handler_inputs, &[], final_ty, range);
+    if let (Some(sid_loc), Some(guard_decl)) = (
+        async_scope_id_loc,
+        elab.pt.fcu.protocols.async_scope_guard_type,
+    ) && groups.iter().any(|g| g.abi == body_ir::EffectAbi::Async)
+    {
+        if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+            check_effect_decls_allowed(elab, &[ops_decl], span)?;
+        }
+        let guard_ty = TypeRef::from_closed(elab.pool().intern_term(
+            elab.tid(),
+            &TermKey::Nominal {
+                decl: guard_decl,
+                args: &[],
+            },
+        ));
+        let guard_inf = elab.inf.frozen(guard_ty);
+        let enter_sym = elab.intern_sym("enter");
+        let id_sym = elab.intern_sym("id");
+        let finish_sym = elab.intern_sym("finish");
+        let enter_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, enter_sym)
+            .into_iter()
+            .next();
+        let id_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, id_sym)
+            .into_iter()
+            .next();
+        let finish_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, finish_sym)
+            .into_iter()
+            .next();
+        if let (Some(enter_decl), Some(id_decl), Some(finish_decl)) = (enter_m, id_m, finish_m) {
+            let void_ty = TypeRef::from_closed(TermId::VOID);
+            let prev_h = elab.handled_effect_ops.len();
+            if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
+                elab.handled_effect_ops.push(ops_decl);
+            }
+            let (enter_call, _) = finish_decl_call_full(
+                exec,
+                elab,
+                file,
+                enter_decl,
+                vec![],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(guard_ty),
+                None,
+                span,
+            )?;
+            let guard_loc = elab.alloc_local(
+                guard_ty,
+                LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let let_guard = elab.body.emit_let(guard_loc, enter_call, void_ty, range);
+
+            let guard_val_for_id = elab.body.emit_local(guard_loc, guard_ty, range);
+            let (adapted_g_id, adapted_g_id_ty) =
+                adapt_method_receiver(exec, elab, id_decl, guard_val_for_id, guard_ty, range);
+            let (id_call, _) = finish_decl_call_full(
+                exec,
+                elab,
+                file,
+                id_decl,
+                vec![(adapted_g_id, adapted_g_id_ty)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(TypeRef::from_closed(TermId::USIZE)),
+                None,
+                span,
+            )?;
+            let let_sid = elab.body.emit_let(sid_loc, id_call, void_ty, range);
+
+            let res_loc = elab.alloc_local(
+                final_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let let_res = elab.body.emit_let(res_loc, e, void_ty, range);
+
+            let guard_val_for_fin = elab.body.emit_local(guard_loc, guard_ty, range);
+            let (adapted_g_fin, adapted_g_fin_ty) =
+                adapt_method_receiver(exec, elab, finish_decl, guard_val_for_fin, guard_ty, range);
+            let (fin_call, _) = finish_decl_call_full(
+                exec,
+                elab,
+                file,
+                finish_decl,
+                vec![(adapted_g_fin, adapted_g_fin_ty)],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(void_ty),
+                None,
+                span,
+            )?;
+            elab.handled_effect_ops.truncate(prev_h);
+            let res_read = elab.body.emit_local(res_loc, final_ty, range);
+            let blk = elab.body.emit_block(
+                &[let_guard, let_sid, let_res, fin_call],
+                res_read,
+                final_ty,
+                range,
+            );
+            return Ok((blk, final_ty));
+        }
+    }
     Ok((e, final_ty))
 }
 
@@ -7308,8 +7826,59 @@ fn elaborate_handler_application_expr(
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
-    let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, None)?;
     let (handler_e, handler_ty) = elaborate_expr(exec, elab, file, handler_expr, None)?;
+
+    // Check if `handler_ty` implements `builtin.AsyncRuntime` (`run_async`).
+    // Must check BEFORE elaborating `comp_expr` so `comp_expr` is elaborated inside the
+    // runtime's `#AsyncRuntimeOps` thunk rather than eagerly evaluated in the outer scope.
+    let run_async_sym = elab.intern_sym("run_async");
+    let mut rt_search_ty = handler_ty.core;
+    let mut run_async_method = None;
+    for _ in 0..4 {
+        let search_inf = elab.inf.frozen(TypeRef::from_closed(rt_search_ty));
+        let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, run_async_sym);
+        if let Some(m) = select_inherent_member(exec, elab, &inherent, rt_search_ty) {
+            run_async_method = Some(m);
+            break;
+        }
+        if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, run_async_sym) {
+            run_async_method = Some(m);
+            break;
+        }
+        match elab.pool().view(rt_search_ty) {
+            TermData::Pointer(inner) | TermData::Lift(inner) => rt_search_ty = inner,
+            _ => break,
+        }
+    }
+    if let Some(run_decl) = run_async_method {
+        let (thunk_e, thunk_ty, res_ty) =
+            elaborate_as_async_thunk(exec, elab, file, comp_expr, expected, range)?;
+        let (adapted_h, adapted_h_ty) =
+            adapt_method_receiver(exec, elab, run_decl, handler_e, handler_ty, range);
+        let (call_e, call_ty) = finish_decl_call_full(
+            exec,
+            elab,
+            file,
+            run_decl,
+            vec![(adapted_h, adapted_h_ty), (thunk_e, thunk_ty)],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(res_ty),
+            None,
+            span,
+        )?;
+        let out_ty = if call_ty.core != TermId::ANY_TYPE {
+            call_ty
+        } else {
+            res_ty
+        };
+        return Ok((call_e, out_ty));
+    }
+
+    let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, None)?;
 
     let (mut errors, result_ty): (SmallVec<[TermId; 4]>, TermId) =
         match elab.pool().view(comp_ty.core) {
@@ -13388,6 +13957,13 @@ pub(crate) fn finish_decl_call_full(
             )
         };
         let op_abi = effect_op_abi(exec, elab, decl, inst_sig);
+        let (req_sig, req_ret) = if op_abi == body_ir::EffectAbi::Async {
+            let h_ret = wrap_async_handle_ty(elab, eff_ret);
+            let h_sig = wrap_async_sig_return(elab, inst_sig, h_ret.core);
+            (h_sig, h_ret)
+        } else {
+            (inst_sig, eff_ret)
+        };
         let e = elab.body.emit_effect_request(
             body_ir::EffectOp {
                 declaration: decl,
@@ -13395,12 +13971,12 @@ pub(crate) fn finish_decl_call_full(
             },
             op_abi,
             0,
-            TypeRef::from_closed(inst_sig),
+            TypeRef::from_closed(req_sig),
             &arg_exprs,
-            eff_ret,
+            req_ret,
             range,
         );
-        return Ok((e, eff_ret));
+        return Ok((e, req_ret));
     }
 
     // Clause arguments belong on `FunctionInstance`; `comptime` ordinary parameter values and

@@ -1,0 +1,436 @@
+use builtin.atomics.{atomic_fetch_sub, atomic_load, atomic_store, atomic_swap};
+use builtin.mem.{MaybeUninit, align_of, raw_ptr, raw_read, raw_write, size_of};
+use builtin.{
+    ASYNC_SLOT_CANCELLED,
+    ASYNC_SLOT_COMPLETED,
+    ASYNC_SLOT_PENDING,
+    ASYNC_SLOT_TAKEN,
+    ASYNC_WAITER_DONE,
+    AsyncRuntimeOps,
+    AsyncSlot,
+    AsyncSlotHeader,
+    Await,
+    async_slot_alloc,
+    async_slot_complete,
+};
+use combinators.yield_now;
+use std.collections.VecDeque;
+use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
+use std.prelude.*;
+
+const ORDER_ACQUIRE: u8 = 1u8;
+const ORDER_RELEASE: u8 = 2u8;
+const ORDER_ACQ_REL: u8 = 3u8;
+
+{-
+    Error variants for cooperative async channels and oneshot handoffs.
+-}
+pub enum ChannelErr {
+    Closed,
+    Full,
+    Empty,
+}
+
+derive Clone, Copy, Eq, Debug for ChannelErr;
+
+-- ── Oneshot<T> ───────────────────────────────────────────────────────────────
+
+fn free_oneshot_slot(slot_addr: usize) {
+    let hdr = unsafe { raw_ptr(AsyncSlotHeader, slot_addr) };
+    let free_fn = hdr.free_fn.*;
+    let sz = hdr.slot_size.*;
+    let al = hdr.slot_align.*;
+    free_fn(slot_addr, sz, al);
+}
+
+pub struct OneshotSender
+where
+    T,
+{
+    slot_addr: usize,
+}
+
+pub struct OneshotReceiver
+where
+    T,
+{
+    slot_addr: usize,
+}
+
+pub fn oneshot() -> #AsyncRuntimeOps Tuple<OneshotSender<T>, OneshotReceiver<T>>
+where
+    T,
+{
+    let slot_addr = async_slot_alloc<T>()#;
+    (
+        OneshotSender<T> { slot_addr: slot_addr },
+        OneshotReceiver<T> { slot_addr: slot_addr },
+    )
+}
+
+impl OneshotSender<T>
+where
+    T,
+{
+    pub fn send(self, value: T) -> !ChannelErr void {
+        let addr = self.slot_addr;
+        builtin.mem.forget(self);
+        let hdr = unsafe { raw_ptr(AsyncSlotHeader, addr) };
+        let refs = unsafe { atomic_load(hdr.refs_ptr(), ORDER_ACQUIRE) };
+        if refs <= 1 {
+            -- Receiver already dropped: drop `value` and release the slot.
+            let _ = value;
+            let prev = unsafe { atomic_fetch_sub(hdr.refs_ptr(), 1usize, ORDER_ACQ_REL) };
+            if prev == 1 {
+                free_oneshot_slot(addr);
+            }
+            return error ChannelErr.Closed;
+        }
+        async_slot_complete<T>(addr, value);
+    }
+}
+
+impl Drop for OneshotSender<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let addr = self.slot_addr.*;
+        if addr == 0 {
+            return;
+        }
+        self.slot_addr.* = 0;
+        let hdr = unsafe { raw_ptr(AsyncSlotHeader, addr) };
+        unsafe {
+            atomic_store(hdr.state_ptr(), ASYNC_SLOT_CANCELLED, ORDER_RELEASE);
+        }
+        let waiter =
+            unsafe { atomic_swap(hdr.waiter_ptr(), ASYNC_WAITER_DONE, ORDER_ACQ_REL) };
+        if waiter != 0 and waiter != ASYNC_WAITER_DONE {
+            let wake = hdr.wake_fn.*;
+            let wake_ctx = hdr.wake_ctx.*;
+            wake(wake_ctx, waiter);
+        }
+        let prev = unsafe { atomic_fetch_sub(hdr.refs_ptr(), 1usize, ORDER_ACQ_REL) };
+        if prev == 1 {
+            free_oneshot_slot(addr);
+        }
+    }
+}
+
+impl OneshotReceiver<T>
+where
+    T,
+{
+    pub fn recv(self) -> #AsyncRuntimeOps !ChannelErr T {
+        let addr = self.slot_addr;
+        builtin.mem.forget(self);
+        let hdr = unsafe { raw_ptr(AsyncSlotHeader, addr) };
+        while hdr.load_state() == ASYNC_SLOT_PENDING {
+            AsyncRuntimeOps.park(addr)#;
+        }
+        let slot = unsafe { raw_ptr(AsyncSlot<T>, addr) };
+        let st = unsafe { atomic_swap(hdr.state_ptr(), ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) };
+        let res: !ChannelErr T = if st == ASYNC_SLOT_COMPLETED {
+            unsafe { slot.result.assume_init_read() }
+        } else {
+            error ChannelErr.Closed
+        };
+        let prev = unsafe { atomic_fetch_sub(hdr.refs_ptr(), 1usize, ORDER_ACQ_REL) };
+        if prev == 1 {
+            free_oneshot_slot(addr);
+        }
+        res
+    }
+}
+
+impl Await for OneshotReceiver<T>
+where
+    T,
+{
+    assoc Output: Type = !ChannelErr T;
+
+    fn await_value(self) -> #AsyncRuntimeOps !ChannelErr T {
+        self.recv()#
+    }
+}
+
+impl Drop for OneshotReceiver<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let addr = self.slot_addr.*;
+        if addr == 0 {
+            return;
+        }
+        self.slot_addr.* = 0;
+        let slot = unsafe { raw_ptr(AsyncSlot<T>, addr) };
+        let prev = unsafe { atomic_fetch_sub(slot.header.refs_ptr(), 1usize, ORDER_ACQ_REL) };
+        if prev == 1 {
+            let st =
+                unsafe { atomic_swap(slot.header.state_ptr(), ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) };
+            if st == ASYNC_SLOT_COMPLETED {
+                unsafe {
+                    slot.result.assume_init_drop();
+                }
+            }
+            free_oneshot_slot(addr);
+        }
+    }
+}
+
+-- ── Bounded Cooperative Channel<T> ───────────────────────────────────────────
+
+struct ChannelState
+where
+    T,
+{
+    buf: VecDeque<T>,
+    capacity: usize,
+    senders: usize,
+    receiver_alive: bool,
+}
+
+fn alloc_box(val: T) -> usize
+where
+    T,
+{
+    let sz = size_of(T);
+    let al = align_of(T);
+    let eff_sz = if sz == 0 { 1usize } else { sz };
+    let eff_al = if al == 0 { 1usize } else { al };
+    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
+        l? => l,
+        null => builtin.control.runtime_abort(),
+    };
+    let block = SystemAllocator.default.allocate(layout)! {
+        _ => builtin.control.runtime_abort(),
+    };
+    let addr = block.address();
+    unsafe {
+        raw_write(addr, val);
+    }
+    addr
+}
+
+fn free_box(comptime T: Type, addr: usize) {
+    if addr == 0 {
+        return;
+    }
+    let val = unsafe { raw_read(T, addr) };
+    let _ = val;
+    let sz = size_of(T);
+    let al = align_of(T);
+    let eff_sz = if sz == 0 { 1usize } else { sz };
+    let eff_al = if al == 0 { 1usize } else { al };
+    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
+        l? => l,
+        null => return,
+    };
+    unsafe {
+        SystemAllocator
+            .default
+            .deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
+
+pub struct Sender
+where
+    T,
+{
+    state_addr: usize,
+}
+
+pub struct Receiver
+where
+    T,
+{
+    state_addr: usize,
+}
+
+pub fn channel(capacity: usize) -> Tuple<Sender<T>, Receiver<T>>
+where
+    T,
+{
+    let cap = if capacity == 0 { 1usize } else { capacity };
+    let st = ChannelState<T> {
+        buf: VecDeque<T>.new(),
+        capacity: cap,
+        senders: 1,
+        receiver_alive: true,
+    };
+    let addr = alloc_box<ChannelState<T>>(st);
+    (Sender<T> { state_addr: addr }, Receiver<T> { state_addr: addr })
+}
+
+impl Sender<T>
+where
+    T,
+{
+    pub fn clone_sender(*self) -> Self {
+        let addr = self.state_addr.*;
+        let st = unsafe { raw_ptr(ChannelState<T>, addr) };
+        st.senders.* += 1;
+        Sender<T> { state_addr: addr }
+    }
+
+    pub fn try_send(*self, value: T) -> !ChannelErr void {
+        let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        if not st.receiver_alive.* {
+            let _ = value;
+            return error ChannelErr.Closed;
+        }
+        if st.buf.len() >= st.capacity.* {
+            let _ = value;
+            return error ChannelErr.Full;
+        }
+        st.buf.push_back(value)! {
+            _ => builtin.control.runtime_abort(),
+        };
+    }
+
+    pub fn send(*self, value: T) -> #AsyncRuntimeOps !ChannelErr void {
+        let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        while st.receiver_alive.* and st.buf.len() >= st.capacity.* {
+            yield_now()#;
+        }
+        if not st.receiver_alive.* {
+            let _ = value;
+            return error ChannelErr.Closed;
+        }
+        st.buf.push_back(value)! {
+            _ => builtin.control.runtime_abort(),
+        };
+    }
+}
+
+impl Drop for Sender<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let addr = self.state_addr.*;
+        if addr == 0 {
+            return;
+        }
+        self.state_addr.* = 0;
+        let st = unsafe { raw_ptr(ChannelState<T>, addr) };
+        if st.senders.* > 0 {
+            st.senders.* -= 1;
+        }
+        if st.senders.* == 0 and not st.receiver_alive.* {
+            free_box(ChannelState<T>, addr);
+        }
+    }
+}
+
+impl Receiver<T>
+where
+    T,
+{
+    pub fn try_recv(*self) -> !ChannelErr T {
+        let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        st.buf.pop_front() match {
+            v? => v,
+            null => {
+                if st.senders.* == 0 {
+                    error ChannelErr.Closed
+                } else {
+                    error ChannelErr.Empty
+                }
+            },
+        }
+    }
+
+    pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T {
+        let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        while true {
+            st.buf.pop_front() match {
+                v? => return v,
+                null => {
+                    if st.senders.* == 0 {
+                        return error ChannelErr.Closed;
+                    }
+                    yield_now()#;
+                },
+            }
+        }
+        error ChannelErr.Closed
+    }
+}
+
+impl Drop for Receiver<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let addr = self.state_addr.*;
+        if addr == 0 {
+            return;
+        }
+        self.state_addr.* = 0;
+        let st = unsafe { raw_ptr(ChannelState<T>, addr) };
+        st.receiver_alive.* = false;
+        if st.senders.* == 0 {
+            free_box(ChannelState<T>, addr);
+        }
+    }
+}
+
+-- ── Cooperative AsyncMutex<T> ────────────────────────────────────────────────
+
+pub struct AsyncMutex
+where
+    T,
+{
+    locked: bool,
+    value: T,
+}
+
+pub struct AsyncMutexGuard
+where
+    T,
+{
+    mutex_ptr: *AsyncMutex<T>,
+}
+
+impl AsyncMutex<T>
+where
+    T,
+{
+    pub fn new(value: T) -> Self {
+        AsyncMutex<T> {
+            locked: false,
+            value: value,
+        }
+    }
+
+    pub fn lock(*self) -> #AsyncRuntimeOps &self AsyncMutexGuard<T> {
+        while self.locked.* {
+            yield_now()#;
+        }
+        self.locked.* = true;
+        AsyncMutexGuard<T> { mutex_ptr: self }
+    }
+}
+
+impl AsyncMutexGuard<T>
+where
+    T,
+{
+    pub fn get(*self) -> &self.* *T {
+        let m = self.mutex_ptr.*;
+        m.value
+    }
+}
+
+impl Drop for AsyncMutexGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let m = self.mutex_ptr.*;
+        m.locked.* = false;
+    }
+}

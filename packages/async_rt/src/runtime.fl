@@ -1,0 +1,496 @@
+use builtin.atomics.atomic_cmpxchg;
+use builtin.mem.{MaybeUninit, align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of};
+use builtin.{
+    ASYNC_SLOT_PENDING,
+    AsyncRuntime,
+    AsyncRuntimeOps,
+    AsyncScopeGuard,
+    AsyncSlotHeader,
+    Continuation,
+};
+use std.collections.{Vec, VecDeque};
+use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
+use std.prelude.*;
+
+const ORDER_ACQUIRE: u8 = 1u8;
+const ORDER_ACQ_REL: u8 = 3u8;
+
+{-
+    Heap-boxed parked continuation stored in an `AsyncSlotHeader.waiter` slot
+    or on the runtime's ready/timer queues.
+-}
+struct WaiterCell {
+    k: MaybeUninit<Continuation>,
+}
+
+struct SpawnedJob {
+    scope_id: usize,
+    entry_fn: fn(usize) -> #AsyncRuntimeOps void,
+    ctx_addr: usize,
+}
+
+struct TimerEntry {
+    deadline_ns: u64,
+    waiter_addr: usize,
+}
+
+struct ScopeEntry {
+    active_children: usize,
+    cancelled: bool,
+}
+
+{-
+    Stateless capturing-boundary outcome returned by both initial task entry
+    and `k.resume_raw(0, out_addr)`. Because the capturing arms capture zero
+    stack variables from the launcher frame, a continuation may suspend and
+    resume arbitrarily many times without referencing any popped stack frame.
+-}
+enum StepOutcome {
+    done,
+    parked(usize, Continuation),
+    yielded(Continuation),
+    slept(u64, Continuation),
+}
+
+struct RuntimeState {
+    ready_jobs: VecDeque<SpawnedJob>,
+    ready_waiters: VecDeque<usize>,
+    timers: Vec<TimerEntry>,
+    scopes: Vec<ScopeEntry>,
+    now_ns: u64,
+    virtual_clock: bool,
+    tasks_spawned: u64,
+    tasks_completed: u64,
+    yields_count: u64,
+}
+
+fn default_alloc_raw(size: usize, align: usize) -> Tuple<usize, fn(usize, usize, usize) -> void> {
+    let eff_size = if size == 0 { 1usize } else { size };
+    let eff_align = if align == 0 { 1usize } else { align };
+    let layout = Layout.new(eff_size.as(u64), eff_align.as(u64)) match {
+        l? => l,
+        null => builtin.control.runtime_abort(),
+    };
+    let block = SystemAllocator.default.allocate(layout)! {
+        _ => builtin.control.runtime_abort(),
+    };
+    (block.address(), default_free_raw)
+}
+
+fn default_free_raw(addr: usize, size: usize, align: usize) {
+    if addr == 0 {
+        return;
+    }
+    let eff_size = if size == 0 { 1usize } else { size };
+    let eff_align = if align == 0 { 1usize } else { align };
+    let layout = Layout.new(eff_size.as(u64), eff_align.as(u64)) match {
+        l? => l,
+        null => return,
+    };
+    unsafe {
+        SystemAllocator
+            .default
+            .deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
+
+fn alloc_waiter_cell(k: Continuation) -> usize {
+    let sz = size_of(WaiterCell);
+    let al = align_of(WaiterCell);
+    let (addr, _) = default_alloc_raw(sz, al);
+    let cell = WaiterCell {
+        k: MaybeUninit<Continuation>.new(k),
+    };
+    unsafe {
+        raw_write(addr, cell);
+    }
+    addr
+}
+
+fn take_waiter_cell(cell_addr: usize) -> Continuation {
+    let cell = unsafe { raw_read(WaiterCell, cell_addr) };
+    let k = unsafe { cell.k.assume_init() };
+    default_free_raw(cell_addr, size_of(WaiterCell), align_of(WaiterCell));
+    k
+}
+
+fn push_waiter(state: *RuntimeState, waiter_addr: usize) {
+    state.ready_waiters.push_back(waiter_addr)! {
+        _ => builtin.control.runtime_abort(),
+    };
+}
+
+fn push_job(state: *RuntimeState, job: SpawnedJob) {
+    state.ready_jobs.push_back(job)! {
+        _ => builtin.control.runtime_abort(),
+    };
+}
+
+fn wake_waiter_on_state(rt_ctx: usize, waiter_addr: usize) {
+    if rt_ctx == 0 or waiter_addr == 0 {
+        return;
+    }
+    let state = unsafe { raw_ptr(RuntimeState, rt_ctx) };
+    push_waiter(state, waiter_addr);
+}
+
+fn handle_step_outcome(state: *RuntimeState, outcome: StepOutcome) {
+    outcome match {
+        StepOutcome.done => {},
+        StepOutcome.parked(slot_addr, k) => {
+            let hdr = unsafe { raw_ptr(AsyncSlotHeader, slot_addr) };
+            let cell_addr = alloc_waiter_cell(k);
+            var expected: usize = 0;
+            let registered = unsafe {
+                atomic_cmpxchg(
+                    hdr.waiter_ptr(),
+                    expected.ref,
+                    cell_addr,
+                    ORDER_ACQ_REL,
+                    ORDER_ACQUIRE,
+                )
+            };
+            if registered {
+                if hdr.load_state() != ASYNC_SLOT_PENDING {
+                    var reclaim_exp: usize = cell_addr;
+                    let reclaimed = unsafe {
+                        atomic_cmpxchg(
+                            hdr.waiter_ptr(),
+                            reclaim_exp.ref,
+                            0,
+                            ORDER_ACQ_REL,
+                            ORDER_ACQUIRE,
+                        )
+                    };
+                    if reclaimed {
+                        push_waiter(state, cell_addr);
+                    }
+                }
+            } else {
+                push_waiter(state, cell_addr);
+            }
+        },
+        StepOutcome.yielded(k) => {
+            state.yields_count.* += 1u64;
+            let cell_addr = alloc_waiter_cell(k);
+            push_waiter(state, cell_addr);
+        },
+        StepOutcome.slept(nanos, k) => {
+            let cell_addr = alloc_waiter_cell(k);
+            if nanos == 0u64 {
+                push_waiter(state, cell_addr);
+            } else {
+                let deadline = state.now_ns.* + nanos;
+                state.timers.push(TimerEntry {
+                    deadline_ns: deadline,
+                    waiter_addr: cell_addr,
+                });
+            }
+        },
+    }
+}
+
+fn run_entry_outcome(entry: %c fn() -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps StepOutcome
+where
+    c: Type.vars.Closure,
+{
+    let local_entry = entry;
+    local_entry()#;
+    StepOutcome.done
+}
+
+fn launch_task(state: *RuntimeState, entry: %c fn() -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void
+where
+    c: Type.vars.Closure,
+{
+    let outcome = run_entry_outcome(entry)# {
+        AsyncRuntimeOps.park(slot_addr, k) => StepOutcome.parked(slot_addr, k),
+        AsyncRuntimeOps.yield_now(k) => StepOutcome.yielded(k),
+        AsyncRuntimeOps.sleep_ns(nanos, k) => StepOutcome.slept(nanos, k),
+    };
+    handle_step_outcome(state, outcome);
+}
+
+fn resume_raw_outcome(k: Continuation) -> #AsyncRuntimeOps StepOutcome {
+    var inner_out = StepOutcome.done;
+    let _ = unsafe { k.resume_raw(0, ptr_addr(inner_out.ref)) };
+    inner_out
+}
+
+fn resume_waiter(state: *RuntimeState, cell_addr: usize) -> #AsyncRuntimeOps void {
+    let k = take_waiter_cell(cell_addr);
+    let outcome = resume_raw_outcome(k)# {
+        AsyncRuntimeOps.park(slot_addr, k2) => StepOutcome.parked(slot_addr, k2),
+        AsyncRuntimeOps.yield_now(k2) => StepOutcome.yielded(k2),
+        AsyncRuntimeOps.sleep_ns(nanos, k2) => StepOutcome.slept(nanos, k2),
+    };
+    handle_step_outcome(state, outcome);
+}
+
+fn fire_due_timers(state: *RuntimeState) -> bool {
+    if state.timers.is_empty() {
+        return false;
+    }
+    var min_deadline = state.timers[0].deadline_ns.*;
+    var i: usize = 1;
+    while i < state.timers.len() {
+        let d = state.timers[i].deadline_ns.*;
+        if d < min_deadline {
+            min_deadline = d;
+        }
+        i += 1;
+    }
+    if min_deadline > state.now_ns.* {
+        state.now_ns.* = min_deadline;
+    }
+    let now = state.now_ns.*;
+    var fired = false;
+    var idx: usize = 0;
+    while idx < state.timers.len() {
+        if state.timers[idx].deadline_ns.* <= now {
+            state.timers.swap_remove(idx) match {
+                entry? => {
+                    push_waiter(state, entry.waiter_addr);
+                    fired = true;
+                },
+                null => {
+                    idx += 1;
+                },
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    fired
+}
+
+fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
+    state.ready_jobs.pop_front() match {
+        job? => {
+            let sid = job.scope_id;
+            let entry_fn = job.entry_fn;
+            let ctx_addr = job.ctx_addr;
+            launch_task(state, || -> #AsyncRuntimeOps void {
+                entry_fn(ctx_addr)#;
+                if sid < state.scopes.len() and state.scopes[sid].active_children.* > 0 {
+                    state.scopes[sid].active_children.* -= 1;
+                }
+                state.tasks_completed.* += 1u64;
+            });
+            return true;
+        },
+        null => {},
+    }
+    state.ready_waiters.pop_front() match {
+        cell_addr? => {
+            resume_waiter(state, cell_addr)#;
+            return true;
+        },
+        null => {},
+    }
+    fire_due_timers(state)
+}
+
+fn pump_until_scope_done(state: *RuntimeState, scope_id: usize) -> #AsyncRuntimeOps void {
+    while scope_id < state.scopes.len() and state.scopes[scope_id].active_children.* > 0 {
+        let progressed = step_scheduler_once(state)#;
+        if not progressed {
+            break;
+        }
+    }
+}
+
+fn pump_all(state: *RuntimeState) -> #AsyncRuntimeOps void {
+    while true {
+        let progressed = step_scheduler_once(state)#;
+        if not progressed {
+            break;
+        }
+    }
+}
+
+fn cancel_scope_on_state(rt_ctx: usize, scope_id: usize) {
+    if rt_ctx == 0 {
+        return;
+    }
+    let state = unsafe { raw_ptr(RuntimeState, rt_ctx) };
+    if scope_id < state.scopes.len() {
+        state.scopes[scope_id].cancelled.* = true;
+    }
+    run_direct_ops(state, || -> #AsyncRuntimeOps void {
+        pump_until_scope_done(state, scope_id);
+    });
+}
+
+fn run_direct_ops(state: *RuntimeState, body: %c fn() -> #AsyncRuntimeOps void)
+where
+    c: Type.vars.Closure,
+{
+    let rt_ctx = unsafe { ptr_addr(state) };
+    body()# {
+        AsyncRuntimeOps.scope_enter() => {
+            let sid = state.scopes.len();
+            state.scopes.push(ScopeEntry {
+                active_children: 0,
+                cancelled: false,
+            });
+            AsyncScopeGuard.from_parts(sid, rt_ctx, cancel_scope_on_state)
+        },
+        AsyncRuntimeOps.scope_spawn(scope_id, entry_fn, ctx_addr) => {
+            if scope_id < state.scopes.len() {
+                state.scopes[scope_id].active_children.* += 1;
+            }
+            state.tasks_spawned.* += 1u64;
+            push_job(
+                state,
+                SpawnedJob {
+                    scope_id: scope_id,
+                    entry_fn: entry_fn,
+                    ctx_addr: ctx_addr,
+                },
+            );
+        },
+        AsyncRuntimeOps.scope_drain(scope_id) => {
+            run_direct_ops(state, || -> #AsyncRuntimeOps void {
+                pump_until_scope_done(state, scope_id)#;
+            });
+        },
+        AsyncRuntimeOps.alloc_raw(size, align) => default_alloc_raw(size, align),
+        AsyncRuntimeOps.slot_init_wake(slot_addr) => {
+            let hdr = unsafe { raw_ptr(AsyncSlotHeader, slot_addr) };
+            hdr.set_waker(wake_waiter_on_state, rt_ctx);
+        },
+        AsyncRuntimeOps.park(slot_addr, k) => {
+            handle_step_outcome(state, StepOutcome.parked(slot_addr, k));
+        },
+        AsyncRuntimeOps.yield_now(k) => {
+            handle_step_outcome(state, StepOutcome.yielded(k));
+        },
+        AsyncRuntimeOps.sleep_ns(nanos, k) => {
+            handle_step_outcome(state, StepOutcome.slept(nanos, k));
+        },
+    };
+}
+
+{-
+    Single-threaded cooperative async runtime with structured scopes, FIFO task
+    scheduling, lock-free continuation waking, and deterministic timer support.
+
+    Install on any async computation via `(do { ... }# { async ... }).use(rt)`.
+-}
+pub struct LocalRuntime {
+    state_addr: usize,
+    virtual_clock: bool,
+}
+
+impl LocalRuntime {
+    pub fn new() -> Self {
+        Self.create_internal(false)
+    }
+
+    pub fn new_virtual() -> Self {
+        Self.create_internal(true)
+    }
+
+    fn create_internal(virtual_clock: bool) -> Self {
+        let sz = size_of(RuntimeState);
+        let al = align_of(RuntimeState);
+        let (addr, _) = default_alloc_raw(sz, al);
+        let st = RuntimeState {
+            ready_jobs: VecDeque<SpawnedJob>.new(),
+            ready_waiters: VecDeque<usize>.new(),
+            timers: Vec<TimerEntry>.new(),
+            scopes: Vec<ScopeEntry>.new(),
+            now_ns: 0u64,
+            virtual_clock: virtual_clock,
+            tasks_spawned: 0u64,
+            tasks_completed: 0u64,
+            yields_count: 0u64,
+        };
+        unsafe {
+            raw_write(addr, st);
+        }
+        LocalRuntime {
+            state_addr: addr,
+            virtual_clock: virtual_clock,
+        }
+    }
+
+    pub fn now_ns(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.now_ns.*
+    }
+
+    pub fn tasks_spawned(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_spawned.*
+    }
+
+    pub fn tasks_completed(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_completed.*
+    }
+
+    pub fn yields_count(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.yields_count.*
+    }
+
+    pub fn block_on(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        var out_slot: MaybeUninit<R> = unsafe { MaybeUninit<R>.uninit() };
+        var completed = false;
+        let out_ptr = out_slot.ref;
+        let done_ptr = completed.ref;
+        run_direct_ops(state, || -> #AsyncRuntimeOps void {
+            launch_task(state, || -> #AsyncRuntimeOps void {
+                let val = body();
+                unsafe {
+                    let _ = out_ptr.write(val);
+                }
+                done_ptr.* = true;
+            });
+            while not done_ptr.* {
+                let progressed = step_scheduler_once(state)#;
+                if not progressed {
+                    break;
+                }
+            }
+            pump_all(state)#;
+        });
+        unsafe { out_slot.assume_init() }
+    }
+}
+
+impl AsyncRuntime for LocalRuntime {
+    fn run_async(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        self.block_on(body)
+    }
+}
+
+impl Drop for LocalRuntime {
+    fn drop(*self) {
+        let addr = self.state_addr.*;
+        if addr == 0 {
+            return;
+        }
+        self.state_addr.* = 0;
+        let state = unsafe { raw_read(RuntimeState, addr) };
+        let _ = state;
+        default_free_raw(addr, size_of(RuntimeState), align_of(RuntimeState));
+    }
+}

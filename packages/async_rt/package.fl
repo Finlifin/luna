@@ -1,0 +1,20 @@
+{-
+    Package manifest for `lang.flurry.packages.async_rt`.
+    Cooperative structured-concurrency async runtime built directly on Flurry's
+    algebraic effects (`async effect`, `AsyncRuntimeOps`), pooled-stack
+    delimited continuations (`builtin.Continuation`), and runtime-dependent
+    allocators.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "async_rt",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Cooperative structured-concurrency async runtime, timers, channels, mutexes, and combinators for Flurry async algebraic effects",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

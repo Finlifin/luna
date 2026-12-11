@@ -1337,6 +1337,12 @@ pub struct Protocols {
     pub type_pattern_trait: Option<DeclId>,
     pub default_allocator_decl: Option<DeclId>,
     pub runtime_abort_fn: Option<DeclId>,
+    pub await_trait: Option<DeclId>,
+    pub async_runtime_trait: Option<DeclId>,
+    pub async_handle_type: Option<DeclId>,
+    pub async_scope_guard_type: Option<DeclId>,
+    pub async_runtime_ops_effect: Option<DeclId>,
+    pub async_spawn_task_fn: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,
 }
 

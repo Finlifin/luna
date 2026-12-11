@@ -1,0 +1,340 @@
+use combinators.{join2, join3, ready, sleep_ns, yield_now};
+use runtime.LocalRuntime;
+use std.collections.Vec;
+use std.prelude.*;
+use sync.{AsyncMutex, ChannelErr, OneshotSender, Sender, channel, oneshot};
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_eq_u32(actual: u32, expected: u32) {
+    if actual != expected {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_eq_u64(actual: u64, expected: u64) {
+    if actual != expected {
+        builtin.control.runtime_abort();
+    }
+}
+
+async effect double(value: u32) -> u32;
+
+enum DivideErr {
+    Zero,
+}
+
+async effect divide(numerator: u32, denominator: u32) -> !DivideErr u32;
+
+async effect report(value: u32);
+
+async effect ping_pong(id: u32, rounds: u32);
+
+async effect delayed_tag(delay_ns: u64, tag: u32);
+
+async effect fetch_one(id: u32) -> u32;
+
+async effect fetch_pair(a: u32, b: u32) -> u32;
+
+struct DropProbe {
+    id: u32,
+    drops_ptr: *u32,
+}
+
+impl Drop for DropProbe {
+    fn drop(*self) {
+        self.drops_ptr.*.* += 1u32;
+    }
+}
+
+async effect make_probe(id: u32) -> DropProbe;
+
+async effect run_job(id: u32);
+
+async effect produce_oneshot(tx: OneshotSender<u32>);
+
+async effect produce_channel(tx: Sender<u32>);
+
+test async_effect_double_concurrent_submit_then_await {
+    var rt = LocalRuntime.new();
+    var submitted = false;
+    var ran_count: u32 = 0u32;
+    let submitted_ptr = submitted.ref;
+    let ran_ptr = ran_count.ref;
+    let total = (do {
+        let first = double(20u32)#;
+        let second = double(1u32)#;
+        submitted_ptr.* = true;
+        check_eq_u32(ran_ptr.*, 0u32);
+        let left = first.await;
+        let right = second.await;
+        left + right
+    }# {
+        async double(value) => {
+            check(submitted_ptr.*);
+            ran_ptr.* += 1u32;
+            value * 2u32
+        },
+    }).use(rt);
+    check_eq_u32(total, 42u32);
+    check_eq_u32(ran_count, 2u32);
+    check_eq_u64(rt.tasks_spawned(), 2u64);
+    check_eq_u64(rt.tasks_completed(), 2u64);
+}
+
+test async_effect_error_row_preserved {
+    var rt = LocalRuntime.new();
+    let value = (do {
+        let pending = divide(12u32, 0u32)#;
+        let completed = pending.await;
+        completed! {
+            .Zero => 0u32,
+        }
+    }# {
+        async divide(numerator, denominator) => {
+            if denominator == 0u32 {
+                error DivideErr.Zero
+            } else {
+                numerator / denominator
+            }
+        },
+    }).use(rt);
+    check_eq_u32(value, 0u32);
+}
+
+test async_effect_unawaited_handle_drains_at_scope_exit {
+    var rt = LocalRuntime.new();
+    var observed: u32 = 0u32;
+    let obs_ptr = observed.ref;
+    (do {
+        let _pending = report(7u32)#;
+        check_eq_u32(obs_ptr.*, 0u32);
+    }# {
+        async report(value) => {
+            obs_ptr.* = value;
+        },
+    }).use(rt);
+    check_eq_u32(observed, 7u32);
+}
+
+test cooperative_yield_interleaving_across_three_tasks {
+    var rt = LocalRuntime.new();
+    var log = Vec<u32>.new();
+    let log_ptr = log.ref;
+    (do {
+        let a = ping_pong(1u32, 3u32)#;
+        let b = ping_pong(2u32, 3u32)#;
+        let c = ping_pong(3u32, 3u32)#;
+        let _ = join3(a, b, c)#;
+    }# {
+        async ping_pong(id, rounds) => {
+            var r: u32 = 0u32;
+            while r < rounds {
+                log_ptr.push(id);
+                yield_now()#;
+                r += 1u32;
+            }
+        },
+    }).use(rt);
+    check_eq_u64(log.len().as(u64), 9u64);
+    -- Round-robin interleaving: 1,2,3, 1,2,3, 1,2,3
+    check_eq_u32(log[0].*, 1u32);
+    check_eq_u32(log[1].*, 2u32);
+    check_eq_u32(log[2].*, 3u32);
+    check_eq_u32(log[3].*, 1u32);
+    check_eq_u32(log[4].*, 2u32);
+    check_eq_u32(log[5].*, 3u32);
+    check_eq_u32(log[6].*, 1u32);
+    check_eq_u32(log[7].*, 2u32);
+    check_eq_u32(log[8].*, 3u32);
+    check(rt.yields_count() >= 9u64);
+}
+
+test virtual_clock_sleep_deterministic_ordering {
+    var rt = LocalRuntime.new_virtual();
+    var order = Vec<u32>.new();
+    let order_ptr = order.ref;
+    (do {
+        let slow = delayed_tag(30_000_000u64, 30u32)#;
+        let fast = delayed_tag(10_000_000u64, 10u32)#;
+        let mid = delayed_tag(20_000_000u64, 20u32)#;
+        let _ = join3(slow, fast, mid)#;
+    }# {
+        async delayed_tag(delay_ns, tag) => {
+            sleep_ns(delay_ns)#;
+            order_ptr.push(tag);
+        },
+    }).use(rt);
+    check_eq_u64(order.len().as(u64), 3u64);
+    check_eq_u32(order[0].*, 10u32);
+    check_eq_u32(order[1].*, 20u32);
+    check_eq_u32(order[2].*, 30u32);
+    check_eq_u64(rt.now_ns(), 30_000_000u64);
+}
+
+test affine_drop_probes_across_await_and_unawaited_handles {
+    var rt = LocalRuntime.new();
+    var drops: u32 = 0u32;
+    let drops_ptr = drops.ref;
+    let sum = (do {
+        let h1 = make_probe(10u32)#;
+        let h2 = make_probe(20u32)#;
+        let _unawaited = make_probe(99u32)#;
+        let p1 = h1.await;
+        let p2 = h2.await;
+        p1.id + p2.id
+    }# {
+        async make_probe(id) => {
+            yield_now()#;
+            DropProbe {
+                id: id,
+                drops_ptr: drops_ptr,
+            }
+        },
+    }).use(rt);
+    check_eq_u32(sum, 30u32);
+    -- All 3 DropProbes (p1, p2, and the unawaited probe) must be dropped exactly once.
+    check_eq_u32(drops, 3u32);
+}
+
+fn early_return_helper(rt: *LocalRuntime, done_ptr: *u32) -> u32 {
+    (do {
+        let _bg = report(1u32)#;
+        if true {
+            return 77u32;
+        }
+        0u32
+    }# {
+        async report(v) => {
+            yield_now()#;
+            done_ptr.* += v;
+        },
+    }).use(rt)
+}
+
+test early_return_drains_structured_scope_before_exit {
+    var rt = LocalRuntime.new();
+    var done: u32 = 0u32;
+    let ret = early_return_helper(rt.ref, done.ref);
+    check_eq_u32(ret, 77u32);
+    check_eq_u32(done, 1u32);
+}
+
+test ready_and_join2_and_multi_scope_reuse {
+    var rt = LocalRuntime.new();
+    let v1 = (do {
+        let r = ready(15u32);
+        r.await + 5u32
+    }).use(rt);
+    check_eq_u32(v1, 20u32);
+
+    let (a, b) = (do {
+        let f1 = double(6u32)#;
+        let f2 = double(9u32)#;
+        join2(f1, f2)#
+    }# {
+        async double(x) => x * 2u32,
+    }).use(rt);
+    check_eq_u32(a, 12u32);
+    check_eq_u32(b, 18u32);
+}
+
+test oneshot_send_and_closed_semantics {
+    var rt = LocalRuntime.new();
+    let res = (do {
+        let (tx, rx) = oneshot<u32>()#;
+        let _producer = produce_oneshot(tx)#;
+        let r1 = rx.await;
+        let val = r1! {
+            .Closed => 0u32,
+        };
+        -- Also test dropped sender -> ChannelErr.Closed
+        let (tx2, rx2) = oneshot<u32>()#;
+        let _ = tx2;
+        let r2 = rx2.await;
+        let closed_val = r2! {
+            .Closed => 99u32,
+            _ => 0u32,
+        };
+        check_eq_u32(closed_val, 99u32);
+        val
+    }# {
+        async produce_oneshot(tx) => {
+            yield_now()#;
+            tx.send(123u32)! {
+                _ => builtin.control.runtime_abort(),
+            };
+        },
+    }).use(rt);
+    check_eq_u32(res, 123u32);
+}
+
+test bounded_channel_backpressure_and_fifo {
+    var rt = LocalRuntime.new();
+    var sum: u32 = 0u32;
+    let sum_ptr = sum.ref;
+    (do {
+        let (tx, rx) = channel<u32>(2usize);
+        let prod = produce_channel(tx)#;
+        var count: u32 = 0u32;
+        while true {
+            rx.recv()# match {
+                v! => {
+                    check_eq_u32(v, count);
+                    sum_ptr.* += v;
+                    count += 1u32;
+                },
+                error .Closed => break,
+                error _ => break,
+            }
+        }
+        prod.await;
+        check_eq_u32(count, 8u32);
+    }# {
+        async produce_channel(tx) => {
+            var i: u32 = 0u32;
+            while i < 8u32 {
+                tx.send(i)#! {
+                    _ => {},
+                };
+                i += 1u32;
+            }
+            let _ = tx;
+        },
+    }).use(rt);
+    -- 0 + 1 + 2 + 3 + 4 + 5 + 6 + 7 = 28
+    check_eq_u32(sum, 28u32);
+}
+
+test async_mutex_contention_across_yields {
+    var rt = LocalRuntime.new();
+    var mu = AsyncMutex<u32>.new(0u32);
+    let mu_ptr = mu.ref;
+    (do {
+        let a = run_job(1u32)#;
+        let b = run_job(2u32)#;
+        let c = run_job(3u32)#;
+        let _ = join3(a, b, c)#;
+    }# {
+        async run_job(_) => {
+            var i: u32 = 0u32;
+            while i < 4u32 {
+                let guard = mu_ptr.lock()#;
+                let cur = guard.get().*;
+                yield_now()#;
+                guard.get().* = cur + 1u32;
+                let _ = guard;
+                i += 1u32;
+            }
+        },
+    }).use(rt);
+    let final_val = (do {
+        let g = mu_ptr.lock()#;
+        g.get().*
+    }).use(rt);
+    check_eq_u32(final_val, 12u32);
+}

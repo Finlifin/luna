@@ -1009,6 +1009,76 @@ fn unify_frozen(
         }),
 
         (
+            TermData::ContextualClosure {
+                context: c1,
+                signature: s1,
+            },
+            TermData::Closure {
+                environment: env2,
+                signature: s2,
+            },
+        ) => {
+            let ctx2 = pool.intern_term(tid, &TermKey::ClosureContextValue(&env2));
+            unify_frozen(
+                pool,
+                tid,
+                TypeRef::new(*c1, tr1.env),
+                TypeRef::new(ctx2, tr2.env),
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+            .and_then(|()| {
+                unify_frozen(
+                    pool,
+                    tid,
+                    TypeRef::new(*s1, tr1.env),
+                    TypeRef::new(*s2, tr2.env),
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )
+            })
+        }
+
+        (
+            TermData::Closure {
+                environment: env1,
+                signature: s1,
+            },
+            TermData::ContextualClosure {
+                context: c2,
+                signature: s2,
+            },
+        ) => {
+            let ctx1 = pool.intern_term(tid, &TermKey::ClosureContextValue(&env1));
+            unify_frozen(
+                pool,
+                tid,
+                TypeRef::new(ctx1, tr1.env),
+                TypeRef::new(*c2, tr2.env),
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+            .and_then(|()| {
+                unify_frozen(
+                    pool,
+                    tid,
+                    TypeRef::new(*s1, tr1.env),
+                    TypeRef::new(*s2, tr2.env),
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )
+            })
+        }
+
+        (
             TermData::ErrorResult {
                 errors: e1,
                 result: r1,
@@ -1629,6 +1699,47 @@ fn unify_template_vs_frozen<'bump>(
                 tmpl_env,
                 args,
                 TypeRef::new(*ac, actual.env),
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )?;
+            unify_template_vs_frozen(
+                arena,
+                pool,
+                tid,
+                *ts,
+                tmpl_env,
+                args,
+                TypeRef::new(*asig, actual.env),
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
+
+        (
+            TermData::ContextualClosure {
+                context: tc,
+                signature: ts,
+            },
+            TermData::Closure {
+                environment: aenv,
+                signature: asig,
+            },
+        ) => {
+            let actx = pool.intern_term(tid, &TermKey::ClosureContextValue(&aenv));
+            unify_template_vs_frozen(
+                arena,
+                pool,
+                tid,
+                *tc,
+                tmpl_env,
+                args,
+                TypeRef::new(actx, actual.env),
                 nesting,
                 depth + 1,
                 ptc,

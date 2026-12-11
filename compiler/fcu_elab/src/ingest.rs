@@ -1241,6 +1241,24 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "runtime_abort", DeclKind::Function) => {
             fcu.protocols.runtime_abort_fn = Some(decl);
         }
+        ("builtin", "Await", DeclKind::Trait) => {
+            fcu.protocols.await_trait = Some(decl);
+        }
+        ("builtin", "AsyncRuntime", DeclKind::Trait) => {
+            fcu.protocols.async_runtime_trait = Some(decl);
+        }
+        ("builtin", "AsyncHandle", DeclKind::Struct) => {
+            fcu.protocols.async_handle_type = Some(decl);
+        }
+        ("builtin", "AsyncScopeGuard", DeclKind::Struct) => {
+            fcu.protocols.async_scope_guard_type = Some(decl);
+        }
+        ("builtin", "AsyncRuntimeOps", DeclKind::Effect) => {
+            fcu.protocols.async_runtime_ops_effect = Some(decl);
+        }
+        ("builtin", "async_spawn_task", DeclKind::Function) => {
+            fcu.protocols.async_spawn_task_fn = Some(decl);
+        }
         ("std", "DefaultAllocator", _) => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }

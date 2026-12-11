@@ -31,7 +31,22 @@ pub mod control;
 pub mod mem;
 pub mod text;
 
-pub use capability_effects.{HandleCapturingEffect, HandleEffect};
+pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect};
+pub use runtime_continuation.{
+    ASYNC_SLOT_CANCELLED,
+    ASYNC_SLOT_COMPLETED,
+    ASYNC_SLOT_PENDING,
+    ASYNC_SLOT_TAKEN,
+    ASYNC_WAITER_DONE,
+    AsyncHandle,
+    AsyncRuntimeOps,
+    AsyncScopeGuard,
+    AsyncSlot,
+    AsyncSlotHeader,
+    async_slot_alloc,
+    async_slot_complete,
+    async_spawn_task,
+};
 pub use capability_errors.HandleError;
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
 pub use iterator_impl.{
@@ -685,7 +700,8 @@ pub mod capabilities {
 
 pub mod prelude {
     pub use .math;
-    pub use capability_effects.{HandleCapturingEffect, HandleEffect};
+    pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect};
+    pub use runtime_continuation.{AsyncHandle, AsyncRuntimeOps};
     pub use capability_errors.HandleError;
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
     pub use debug.Debug;

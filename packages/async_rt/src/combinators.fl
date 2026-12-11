@@ -1,0 +1,96 @@
+use builtin.{AsyncHandle, AsyncRuntimeOps, Await};
+use std.time.Duration;
+
+{-
+    Cooperatively yield execution of the current task to the back of the
+    runtime's ready queue, allowing peer tasks to make progress.
+-}
+pub fn yield_now() -> #AsyncRuntimeOps void {
+    AsyncRuntimeOps.yield_now()#;
+}
+
+{-
+    Suspend the current task for `nanos` nanoseconds according to the active
+    runtime's clock (monotonic wall clock or deterministic virtual clock).
+-}
+pub fn sleep_ns(nanos: u64) -> #AsyncRuntimeOps void {
+    AsyncRuntimeOps.sleep_ns(nanos)#;
+}
+
+{-
+    Suspend the current task for `dur`.
+-}
+pub fn sleep(dur: Duration) -> #AsyncRuntimeOps void {
+    let total_ns = dur.as_secs() * 1_000_000_000u64 + dur.subsec_nanos().as(u64);
+    AsyncRuntimeOps.sleep_ns(total_ns)#;
+}
+
+{-
+    Immediately-ready `Await` value requiring zero heap allocation and zero
+    continuation suspension.
+-}
+pub struct Ready
+where
+    T,
+{
+    value: T,
+}
+
+impl Ready<T>
+where
+    T,
+{
+    pub fn new(value: T) -> Self {
+        Ready<T> { value: value }
+    }
+}
+
+impl Await for Ready<T>
+where
+    T,
+{
+    assoc Output: Type = T;
+
+    fn await_value(self) -> #AsyncRuntimeOps T {
+        self.value
+    }
+}
+
+pub fn ready(value: T) -> Ready<T>
+where
+    T,
+{
+    Ready<T>.new(value)
+}
+
+{-
+    Await two concurrent `AsyncHandle`s and return both results as a tuple.
+-}
+pub fn join2(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Tuple<A, B>
+where
+    A,
+    B,
+{
+    let va = a.await;
+    let vb = b.await;
+    (va, vb)
+}
+
+{-
+    Await three concurrent `AsyncHandle`s and return all three results.
+-}
+pub fn join3(
+    a: AsyncHandle<A>,
+    b: AsyncHandle<B>,
+    c: AsyncHandle<C>,
+) -> #AsyncRuntimeOps Tuple<A, B, C>
+where
+    A,
+    B,
+    C,
+{
+    let va = a.await;
+    let vb = b.await;
+    let vc = c.await;
+    (va, vb, vc)
+}

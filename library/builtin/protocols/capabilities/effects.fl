@@ -1,4 +1,5 @@
-use primitives.Continuation;
+use primitives.{Continuation, Type};
+use runtime.continuation.{AsyncHandle, AsyncRuntimeOps};
 
 {-
     Direct algebraic-effect capability trait.
@@ -29,4 +30,42 @@ where
         args: Args,
         continuation: Continuation,
     ) -> BodyOutput;
+}
+
+{-
+    Awaitable completion protocol backing postfix `expr.await`.
+    `AsyncHandle<T>` implements `Await` with `Output = T`; custom futures
+    (timers, channels, I/O handles, `std.runtime.Future<T>`) implement `Await`
+    to plug seamlessly into `.await`.
+-}
+pub trait Await {
+    assoc Output: Type;
+
+    fn await_value(self) -> #AsyncRuntimeOps Self.Output;
+}
+
+impl Await for AsyncHandle<T>
+where
+    T,
+{
+    assoc Output: Type = T;
+
+    fn await_value(self) -> #AsyncRuntimeOps T {
+        self.await_value()
+    }
+}
+
+{-
+    Cooperative async runtime capability trait backing `(expr).use(runtime)`.
+    An `AsyncRuntime` installs handlers for `AsyncRuntimeOps` around `body`
+    and drives its cooperative scheduler until `body` completes.
+-}
+pub trait AsyncRuntime {
+    fn run_async(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure;
 }

@@ -379,7 +379,18 @@ impl<'a> UnitLowerer<'a> {
             };
         }
         self.unit.error_row = self.apply_alloc_err_policy(raw_error_row);
-        self.unit.effect_row = self.subst_term_concrete(self.summary.effect_row);
+        let shifted_eff = if self.type_args.is_empty() {
+            self.summary.effect_row
+        } else {
+            subst_term(
+                &self.fcu.pool,
+                self.tid,
+                self.summary.effect_row,
+                1,
+                &self.type_args,
+            )
+        };
+        self.unit.effect_row = self.subst_term_concrete(shifted_eff);
 
         // 5. Lower patterns & match_plans (substituting concrete types).
         self.lower_patterns_and_match_plans();
