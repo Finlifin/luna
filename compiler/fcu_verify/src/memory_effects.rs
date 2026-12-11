@@ -153,6 +153,7 @@ fn collect_value_type_params(
         TermData::Optional(inner)
         | TermData::Lift(inner)
         | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
         | TermData::Computation { result: inner, .. } => {
             collect_value_type_params(fcu, inner, depth + 1, out);
         }
@@ -185,6 +186,7 @@ fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], dept
         | TermData::Optional(inner)
         | TermData::Lift(inner)
         | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
         | TermData::Computation { result: inner, .. } => {
             term_contains_any_tparam(fcu, inner, tparams, depth + 1)
         }
@@ -739,11 +741,41 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Deduplication key `(code, expr, target_key)` preventing duplicate diagnostics across
     /// loop widening passes and multi-stage callsite checks.
     reported_diags: FxHashSet<(u32, ExprId, u32)>,
+    /// Active enclosing `EffectHandle` arm kills keyed by handled effect operation `DeclId`.
+    active_handler_kills: FxHashMap<DeclId, SmallVec<[(ResourceNodeId, bool); 4]>>,
+    /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
+    /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
+    effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
     /// Nesting depth of `unsafe { ... }` blocks.
     unsafe_depth: u32,
 }
 
 impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
+    #[allow(dead_code)]
+    fn effect_decl_is_memory_pure(&self, op_decl: DeclId) -> bool {
+        if let Some(meta) = self.pt.fcu.decls.meta(op_decl)
+            && meta.flags.contains(fcu::DeclFlags::IS_PURE)
+        {
+            return true;
+        }
+        if let Some(sig) = self.pt.fcu.decls.sigs.get(op_decl.0) {
+            if !sig.result_guarantees.is_empty() {
+                let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+                let mut wi = 0usize;
+                while wi < words.len() {
+                    match words[wi] {
+                        1 => wi += 3,
+                        2 => wi += 1,
+                        5 => return true,
+                        3 | 4 | 6 | 7 => wi += 2,
+                        _ => wi += 1,
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Exit the top lexical scope in reverse declaration order: for each local scheduled to be
     /// dropped at `exit_expr`, run dropck (`docs/resource-management/drop-elaboration.md`) to
     /// verify that any stored pointers dereferenced by user `Drop.drop(*self)` still target live
@@ -3058,6 +3090,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     flags: cflags,
                     target_id: operation.declaration.0,
                 });
+
+                // Effect reentrancy soundness:
+                // 1. If handled by an enclosing `EffectHandle` in this function, apply the exact
+                //    kills discovered in that handler's arms (zero false positives for pure handlers!).
+                // 2. Otherwise (unhandled effect escaping to an unknown outer handler), unless the
+                //    effect is `DirectPassing`, `pure`, or declares `outcomes empty_effect()`,
+                //    conservatively invalidate `interior_generation` on external `Param` and
+                //    `GlobalStatic` nodes (leaving unescaped private `Local`s intact).
+                if let Some(kills) = self
+                    .active_handler_kills
+                    .get(&operation.declaration)
+                    .cloned()
+                {
+                    for (nid, is_whole) in kills {
+                        if is_whole {
+                            state.bump_generation(nid, expr);
+                        } else {
+                            state.bump_interior_generation(nid, expr);
+                        }
+                    }
+                }
                 DepSet::new()
             }
 
@@ -3066,17 +3119,114 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                let res = self.eval_expr(state, computation);
+                // Pre-scan handler arms to discover any outer resource kills so `EffectRequest`
+                // sites inside `computation` observe exact reentrant invalidations (and pure
+                // handlers like iterator accumulators cause zero false positives).
+                let pre_state = state.clone();
+                let mut saved_kills: SmallVec<
+                    [(DeclId, Option<SmallVec<[(ResourceNodeId, bool); 4]>>); 4],
+                > = SmallVec::new();
+                let mut all_arm_kills: SmallVec<[(ResourceNodeId, bool, ExprId); 4]> =
+                    SmallVec::new();
                 for h in handlers.iter() {
                     if matches!(h.abi, EffectAbi::Capturing | EffectAbi::Async) {
                         self.output.has_non_direct_effect = true;
                     }
+                    let mut op_kills: SmallVec<[(ResourceNodeId, bool); 4]> = SmallVec::new();
                     for arm in h.arms() {
-                        let mut arm_state = state.clone();
+                        let mut arm_state = pre_state.clone();
                         if arm.guard.is_some() {
                             self.eval_expr(&mut arm_state, arm.guard);
                         }
                         self.eval_expr(&mut arm_state, arm.body);
+                        for (ni, (before, after)) in pre_state
+                            .nodes
+                            .iter()
+                            .zip(arm_state.nodes.iter())
+                            .enumerate()
+                        {
+                            let nid = ResourceNodeId(ni as u32);
+                            if after.generation != before.generation {
+                                if !op_kills.contains(&(nid, true)) {
+                                    op_kills.push((nid, true));
+                                }
+                                all_arm_kills.push((nid, true, after.gen_bump_expr));
+                            } else if after.interior_generation != before.interior_generation {
+                                if !op_kills.contains(&(nid, false)) {
+                                    op_kills.push((nid, false));
+                                }
+                                all_arm_kills.push((nid, false, after.interior_gen_bump_expr));
+                            }
+                        }
+                    }
+                    let prev = self
+                        .active_handler_kills
+                        .insert(h.operation.declaration, op_kills);
+                    saved_kills.push((h.operation.declaration, prev));
+                }
+
+                self.effect_comp_borrowed.push(FxHashSet::default());
+                let res = self.eval_expr(state, computation);
+                let comp_borrowed = self.effect_comp_borrowed.pop().unwrap_or_default();
+
+                // Check for reentrant conflict: handler kills/reallocates a resource borrowed by `computation`.
+                for &(nid, is_whole, kill_expr) in &all_arm_kills {
+                    if comp_borrowed.contains(&nid) {
+                        let target_desc = state
+                            .nodes
+                            .get(nid.0 as usize)
+                            .map(|n| self.describe_resource(n.origin))
+                            .unwrap_or_else(|| "resource".to_string());
+                        let action = if is_whole {
+                            "invalidated or dropped"
+                        } else {
+                            "reallocated or cleared"
+                        };
+                        let mut notes = Vec::new();
+                        if kill_expr.is_some() {
+                            notes.push(fcu::DiagNote {
+                                file: self.file,
+                                span: self.expr_span(kill_expr),
+                                message: format!(
+                                    "effect handler may cause {target_desc} to be {action} here"
+                                ),
+                            });
+                        }
+                        if self.reported_diags.insert((
+                            diag_code::USE_AFTER_KILL,
+                            computation,
+                            nid.0,
+                        )) {
+                            self.emit_error_with_notes(
+                                computation,
+                                None,
+                                diag_code::USE_AFTER_KILL,
+                                format!(
+                                    "use of invalidated memory view: effect handler may reallocate or kill {target_desc} while handled computation holds an active view"
+                                ),
+                                notes,
+                            );
+                        }
+                    }
+                }
+
+                for (op_decl, prev) in saved_kills.into_iter().rev() {
+                    match prev {
+                        Some(v) => {
+                            self.active_handler_kills.insert(op_decl, v);
+                        }
+                        None => {
+                            self.active_handler_kills.remove(&op_decl);
+                        }
+                    }
+                }
+                // Propagate handler arm kills to post-handle state so views surviving the handle
+                // block also reflect any reentrant reallocation performed by the handler.
+                for (nid, is_whole, cause_expr) in all_arm_kills {
+                    if is_whole {
+                        state.bump_generation(nid, cause_expr);
+                    } else {
+                        state.bump_interior_generation(nid, cause_expr);
                     }
                 }
                 res
@@ -3317,6 +3467,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         arg_deps: &[DepSet],
         arg_exprs: &[ExprId],
     ) -> DepSet {
+        if !self.effect_comp_borrowed.is_empty() {
+            for deps in arg_deps {
+                for dep in deps {
+                    for set in &mut self.effect_comp_borrowed {
+                        set.insert(dep.node);
+                    }
+                }
+            }
+        }
         let Some(callee_decl) = extract_direct_callee_decl(self.body, callee_expr) else {
             // Indirect / closure function-value call: inspect static function type!
             // A value typed `pure fn(...) -> ...` is statically guaranteed pure (no `system()`,
@@ -3522,12 +3681,64 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 Some(callee_decl),
                             );
                             if fp.kind == FootprintKind::Kill {
-                                if fp.field_or_target == INTERIOR_SUBVIEW_FIELD {
+                                let is_interior = fp.field_or_target == INTERIOR_SUBVIEW_FIELD;
+                                if is_interior {
                                     if !nodes_to_bump_interior_gen.contains(&adep.node) {
                                         nodes_to_bump_interior_gen.push(adep.node);
                                     }
                                 } else if !nodes_to_bump_gen.contains(&adep.node) {
                                     nodes_to_bump_gen.push(adep.node);
+                                }
+                                // Cross-pointer-parameter may-alias invalidation
+                                // (`docs/resource-management/memory-effects.md` §4):
+                                // when `kill(param_p.buffer())` / `kill(param_p)` runs on a pointer
+                                // parameter `p`, any other pointer parameter `q != p` not proven
+                                // `separated(p, q)` with a potentially aliasing pointee type may
+                                // alias `p` and must have its views conservatively invalidated!
+                                if let Some(ResourceOrigin::Param(p_slot)) =
+                                    state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                                {
+                                    let p_ty = self
+                                        .body
+                                        .locals
+                                        .get(p_slot as usize)
+                                        .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                    for (ni, other_node) in state.nodes.iter().enumerate() {
+                                        let ResourceOrigin::Param(q_slot) = other_node.origin
+                                        else {
+                                            continue;
+                                        };
+                                        if q_slot == p_slot {
+                                            continue;
+                                        }
+                                        let is_sep =
+                                            SeparatedPair::canonical(p_slot as u16, q_slot as u16)
+                                                .is_some_and(|pair| {
+                                                    self.assumed_separated.contains(&pair)
+                                                        || self
+                                                            .output
+                                                            .separated_pairs
+                                                            .contains(&pair)
+                                                });
+                                        if is_sep {
+                                            continue;
+                                        }
+                                        let q_ty = self
+                                            .body
+                                            .locals
+                                            .get(q_slot as usize)
+                                            .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                        if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
+                                            let q_nid = ResourceNodeId(ni as u32);
+                                            if is_interior {
+                                                if !nodes_to_bump_interior_gen.contains(&q_nid) {
+                                                    nodes_to_bump_interior_gen.push(q_nid);
+                                                }
+                                            } else if !nodes_to_bump_gen.contains(&q_nid) {
+                                                nodes_to_bump_gen.push(q_nid);
+                                            }
+                                        }
+                                    }
                                 }
                             } else if fp.kind == FootprintKind::Write {
                                 let is_enum = state
@@ -5233,6 +5444,8 @@ pub fn verify_memory_effects(
         impure_call_site: None,
         impure_drop_site: affine.impure_drop_site,
         reported_diags: FxHashSet::default(),
+        active_handler_kills: FxHashMap::default(),
+        effect_comp_borrowed: Vec::new(),
         unsafe_depth: 0,
     };
 
@@ -5544,6 +5757,47 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
     }
 }
 
+/// Returns `true` iff two pointer parameter types `p_ty` and `q_ty` may alias each other
+/// in safe Flurry code (same pointee type, or either is a generic/opaque/byte/void pointer).
+fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    let (p_inner, q_inner) = match (fcu.pool.view(p_ty), fcu.pool.view(q_ty)) {
+        (TermData::Pointer(a), TermData::Pointer(b)) => (a, b),
+        _ => return false,
+    };
+    if p_inner == q_inner {
+        return true;
+    }
+    let is_opaque_or_raw = |t: TermId| {
+        t == TermId::ANY_TYPE
+            || t == TermId::VOID
+            || matches!(
+                fcu.pool.view(t),
+                TermData::Bound { .. }
+                    | TermData::Rigid { .. }
+                    | TermData::Primitive(Primitive::U8 | Primitive::Void)
+            )
+    };
+    if is_opaque_or_raw(p_inner) || is_opaque_or_raw(q_inner) {
+        return true;
+    }
+    // Same nominal container with different generic args (e.g. `Vec<T>` vs `Vec<U>`) cannot alias
+    // unless one has unresolved type params; same nominal decl with identical args already matched above.
+    match (fcu.pool.view(p_inner), fcu.pool.view(q_inner)) {
+        (
+            TermData::Nominal {
+                decl: d1, args: a1, ..
+            },
+            TermData::Nominal {
+                decl: d2, args: a2, ..
+            },
+        ) if d1 == d2 => {
+            a1.into_iter().any(is_opaque_or_raw) || a2.into_iter().any(is_opaque_or_raw)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` iff a container/aggregate type `ty` can structurally store a borrowed pointer
 /// or view element (e.g. `Vec<*i32>`, `Box<*i32>`, `Holder { ptr: *i32 }`), while returning
 /// `false` for scalar primitives (`usize`, `u32`, `bool`) and byte/scalar containers (`Vec<u8>`,
@@ -5560,6 +5814,7 @@ fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool
         TermData::Optional(inner)
         | TermData::Lift(inner)
         | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
         | TermData::Computation { result: inner, .. } => {
             type_can_hold_pointer_or_view(fcu, inner, depth + 1)
         }

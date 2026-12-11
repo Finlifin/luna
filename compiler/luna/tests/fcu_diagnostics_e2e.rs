@@ -1667,5 +1667,141 @@ pub fn main() -> void {
     );
     assert!(out.contains("[E7302]"), "{out}");
 
+    // 11. Box<str>.new (!DecideAllocErr DeferredErrorResult) parametric provenance
+    let (n, out) = run_case(
+        "box_str_new_e7302",
+        r#"use std.prelude.*;
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    let b = Box<str>.new(s.as_str())! { _ => std.process.abort() };
+    s.push_str(" world")! { _ => std.process.abort() };
+    let _ = b.get().len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for Box<str>.new after s.push_str:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    // 12. Cross-pointer-parameter may-alias invalidation on kill
+    let (n, out) = run_case(
+        "alias_kill_without_separated_e7302",
+        r#"use std.prelude.*;
+pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize {
+    let sl = a.as_slice();
+    b.push(99i32)! { _ => std.process.abort() };
+    sl.len()
+}
+"#,
+    );
+    assert_eq!(n, 1, "expected E7302 for unseparated alias_kill:\n{out}");
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "alias_kill_with_separated_e7307",
+        r#"use std.prelude.*;
+pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize
+where
+    requires:disjoint separated(a, b)
+{
+    let sl = a.as_slice();
+    b.push(99i32)! { _ => std.process.abort() };
+    sl.len()
+}
+pub fn main() {
+    var v = Vec<i32>.new();
+    v.push(1i32)! { _ => std.process.abort() };
+    let _ = alias_kill(v.ref, v.ref);
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7307 when calling separated alias_kill with (v.ref, v.ref):\n{out}"
+    );
+    assert!(out.contains("[E7307]"), "{out}");
+
+    // 13. Algebraic effect handler reentrancy invalidation (E7302 on conflict, ok when disjoint)
+    let (n, out) = run_case(
+        "effect_reentrancy_e7302",
+        r#"use std.prelude.*;
+effect ping() -> void;
+fn use_view_across_effect(s: *String) -> #ping usize {
+    let v = s.as_str();
+    ping()#;
+    v.len()
+}
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    let _ = use_view_across_effect(s.ref)# {
+        ping() => {
+            s.push_str(" reentrant boom!")! { _ => std.process.abort() };
+            resume ();
+        }
+    };
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for effect handler reentrantly mutating s:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "effect_reentrancy_disjoint_ok",
+        r#"use std.prelude.*;
+effect ping() -> void;
+fn use_view_across_effect(s: *String) -> #ping usize {
+    let v = s.as_str();
+    ping()#;
+    v.len()
+}
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    var out = Vec<u32>.new();
+    let _ = use_view_across_effect(s.ref)# {
+        ping() => {
+            out.push(42u32)! { _ => std.process.abort() };
+            resume ();
+        }
+    };
+}
+"#,
+    );
+    assert_eq!(
+        n, 0,
+        "disjoint effect handler must not produce false positive:\n{out}"
+    );
+
+    // 14. E7401 / E7406 use source variable names rather than internal `%1` / `e28`
+    let (n, out) = run_case(
+        "e7401_e7406_human_names",
+        r#"use std.prelude.*;
+fn consume(x: String) {}
+pub fn bad_moves(cond: bool) {
+    let my_str = String.from_str("hi")! { _ => std.process.abort() };
+    if cond { consume(my_str); }
+    consume(my_str);
+
+    let loop_str = String.from_str("lo")! { _ => std.process.abort() };
+    var i: usize = 0usize;
+    while i < 2usize {
+        consume(loop_str);
+        i = i + 1usize;
+    }
+}
+"#,
+    );
+    assert_eq!(n, 2, "expected E7401 + E7406, got {n}:\n{out}");
+    assert!(out.contains("[E7401]") && out.contains("`my_str`"), "{out}");
+    assert!(
+        out.contains("[E7406]") && out.contains("`loop_str`"),
+        "{out}"
+    );
+    assert!(!out.contains("%1") && !out.contains("(e"), "{out}");
+
     let _ = fs::remove_dir_all(&dir);
 }

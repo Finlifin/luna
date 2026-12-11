@@ -266,6 +266,51 @@ struct AffineChecker<'a, 'fcu> {
 }
 
 impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
+    fn local_label(&self, local: LocalIdx) -> String {
+        if let Some(meta) = self.body.locals.get(local.index())
+            && let Some(sym) = meta.name.get()
+        {
+            return format!("`{}`", self.pt.fcu.pool.sym_str(sym));
+        }
+        format!("local #{}", local.0)
+    }
+
+    fn emit_move_error(
+        &mut self,
+        expr: ExprId,
+        secondary_expr: ExprId,
+        code: u32,
+        message: impl Into<String>,
+        secondary_label: impl Into<String>,
+    ) -> DiagId {
+        let span = self.expr_span(expr);
+        let id = if self.oracle.suppress_diagnostics() {
+            DiagId(u32::MAX - 1)
+        } else {
+            let mut notes = Vec::new();
+            if secondary_expr.is_some() && secondary_expr != expr {
+                notes.push(fcu::DiagNote {
+                    file: self.file,
+                    span: self.expr_span(secondary_expr),
+                    message: secondary_label.into(),
+                });
+            }
+            self.pt.fcu.diags.emit_with_notes(
+                self.unit,
+                self.file,
+                span,
+                Severity::Error,
+                Some(code),
+                message,
+                notes,
+            )
+        };
+        if self.first_error.is_none() {
+            self.first_error = Some(id);
+        }
+        id
+    }
+
     fn emit_error(&mut self, expr: ExprId, code: u32, message: impl Into<String>) -> DiagId {
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
@@ -1794,10 +1839,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
         match &state.locals[idx].state {
             InitState::Uninitialized => {
+                let name = self.local_label(local);
                 self.emit_error(
                     expr,
                     diag_code::USE_BEFORE_INIT,
-                    format!("use of uninitialized local %{}", local.0),
+                    format!("use of uninitialized local {name}"),
                 );
                 return None;
             }
@@ -1807,35 +1853,35 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 } else {
                     diag_code::DOUBLE_MOVE
                 };
-                self.emit_error(
+                let name = self.local_label(local);
+                self.emit_move_error(
                     expr,
+                    *move_expr,
                     code,
-                    format!(
-                        "use of moved affine local %{} (previously moved at e{})",
-                        local.0, move_expr.0
-                    ),
+                    format!("use of moved affine local {name}"),
+                    "value moved here",
                 );
                 return None;
             }
             InitState::MaybeMoved { move_expr } => {
-                self.emit_error(
+                let name = self.local_label(local);
+                self.emit_move_error(
                     expr,
+                    *move_expr,
                     diag_code::USE_AFTER_MOVE,
-                    format!(
-                        "use of conditionally moved local %{} (moved on some path at e{})",
-                        local.0, move_expr.0
-                    ),
+                    format!("use of conditionally moved local {name}"),
+                    "value may be moved on this path",
                 );
                 return None;
             }
             InitState::PartialMoved { first_move, .. } => {
-                self.emit_error(
+                let name = self.local_label(local);
+                self.emit_move_error(
                     expr,
+                    *first_move,
                     diag_code::PARTIAL_MOVE_USE,
-                    format!(
-                        "use of partially moved local %{} (field moved at e{})",
-                        local.0, first_move.0
-                    ),
+                    format!("use of partially moved local {name}"),
+                    "field moved here",
                 );
                 return None;
             }
@@ -2244,13 +2290,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         first_move: move_expr,
                         ..
                     } => {
-                        self.emit_error(
+                        let name = self.local_label(LocalIdx(i as u32));
+                        self.emit_move_error(
                             *move_expr,
+                            loop_expr,
                             diag_code::LOOP_MOVE_VIOLATION,
                             format!(
-                                "affine local %{} moved inside loop (e{}) without reinitialization before next iteration",
-                                i, loop_expr.0
+                                "affine local {name} moved inside loop without reinitialization before next iteration"
                             ),
+                            "inside this loop",
                         );
                     }
                     InitState::Live | InitState::Uninitialized => {}
