@@ -5396,9 +5396,26 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             | OwnedExprKind::Deref(base)
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::TakeCell(base)
-            | OwnedExprKind::TakeRefCell { target: base, .. }
-            | OwnedExprKind::Application(base, _) => {
+            | OwnedExprKind::TakeRefCell { target: base, .. } => {
                 expr = *base;
+            }
+            OwnedExprKind::Application(base, args) => {
+                if let Some(slot) = sig_expr_root_param(file, *base, params) {
+                    return Some(slot);
+                }
+                for a in args {
+                    let ae = match a {
+                        crate::hir_repr::OwnedArg::Positional(e)
+                        | crate::hir_repr::OwnedArg::Named(_, e)
+                        | crate::hir_repr::OwnedArg::Implicit(e)
+                        | crate::hir_repr::OwnedArg::Expand(e)
+                        | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+                    };
+                    if let Some(slot) = sig_expr_root_param(file, ae, params) {
+                        return Some(slot);
+                    }
+                }
+                return None;
             }
             _ => return None,
         }

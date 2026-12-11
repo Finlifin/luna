@@ -1407,14 +1407,14 @@ impl Index<usize> for Slice<T> where T {
         self.*
     }
 
-    fn index(*self, idx: usize) -> *T {
+    fn index(*self, idx: usize) -> &self.* *T {
         assumes idx < self.len();
         unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
     }
 }
 
 impl IndexMut<usize> for Slice<T> where T {
-    fn index_mut(*self, idx: usize) -> *T {
+    fn index_mut(*self, idx: usize) -> &self.* *T {
         assumes idx < self.len();
         unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
     }
@@ -1428,7 +1428,7 @@ impl SpaceApply for Slice<T> where T {
         self.*
     }
 
-    fn space_apply(*self, index: SliceBounds) -> Slice<T> {
+    fn space_apply(*self, index: SliceBounds) -> &self.* Slice<T> {
         let start = index.start;
         let end = index.end;
         assumes start <= end and end <= self.len();

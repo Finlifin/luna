@@ -1648,8 +1648,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::ScalarGt(left, right)
             | ExprView::ScalarGe(left, right)
             | ExprView::BitEq(left, right)
-            | ExprView::And(left, right)
-            | ExprView::Or(left, right)
             | ExprView::BitConcat(left, right)
             | ExprView::TypeEqual(left, right)
             | ExprView::ListConcat(left, right)
@@ -1798,6 +1796,18 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             } => {
                 for a in arguments.iter() {
                     self.check_expr(state, a);
+                }
+                None
+            }
+
+            ExprView::And(left, right) | ExprView::Or(left, right) => {
+                self.check_expr(state, left);
+                if !state.diverged {
+                    let mut rhs_state = state.clone();
+                    self.check_expr(&mut rhs_state, right);
+                    if !rhs_state.diverged {
+                        self.join_flow_states(state, &rhs_state, expr);
+                    }
                 }
                 None
             }
@@ -2468,6 +2478,29 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             .unwrap_or(0);
         let scopes = state.scopes.clone();
         let start = min_depth.min(scopes.len());
+        // Even inside a direct effect handler arm (where outer `Drop` cleanup is handled by the
+        // outer frame), returning from the enclosing function abandons any live outer `Linear`
+        // locals, so we MUST still enforce `E7409` on `scopes[..start]`.
+        for frame in scopes[..start].iter().rev() {
+            for &local in frame.locals.iter().rev() {
+                let idx = local.index();
+                if idx >= state.locals.len() {
+                    continue;
+                }
+                let ty = self.body.locals[idx].ty.core;
+                let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
+                if is_lin {
+                    let st_clone = state.locals[idx].state.clone();
+                    self.check_linear_local_consumed(
+                        local,
+                        ty,
+                        &st_clone,
+                        return_expr,
+                        "before returning",
+                    );
+                }
+            }
+        }
         for frame in scopes[start..].iter().rev() {
             for &local in frame.locals.iter().rev() {
                 state.release_borrow_held_by(local);
@@ -2558,15 +2591,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         site_expr: ExprId,
         context: &str,
     ) {
+        let name = self.local_label(local);
         match st {
             InitState::Live => {
                 self.emit_error(
                     site_expr,
                     diag_code::LINEAR_NOT_CONSUMED,
-                    format!(
-                        "`Linear` local %{} must be consumed exactly once ({context})",
-                        local.0
-                    ),
+                    format!("`Linear` local {name} must be consumed exactly once ({context})"),
                 );
             }
             InitState::MaybeMoved { .. } => {
@@ -2574,8 +2605,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     site_expr,
                     diag_code::LINEAR_NOT_CONSUMED,
                     format!(
-                        "`Linear` local %{} is only consumed on some control-flow paths; every path must consume it ({context})",
-                        local.0
+                        "`Linear` local {name} is only consumed on some control-flow paths; every path must consume it ({context})"
                     ),
                 );
             }
@@ -2585,8 +2615,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         site_expr,
                         diag_code::LINEAR_NOT_CONSUMED,
                         format!(
-                            "`Linear` local %{} still has unconsumed linear field(s) ({context})",
-                            local.0
+                            "`Linear` local {name} still has unconsumed linear field(s) ({context})"
                         ),
                     );
                 }
