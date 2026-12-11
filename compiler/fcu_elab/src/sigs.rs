@@ -2804,6 +2804,12 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                     }
                 }
                 if let TermData::Function { params, .. } = pool.view(inner) {
+                    if args.is_empty() && !params.is_empty() {
+                        return Ok(pool.intern_term(
+                            tid,
+                            &TermKey::ValFunction { decl, args: &[] },
+                        ));
+                    }
                     let active_file = pt
                         .fcu
                         .decls

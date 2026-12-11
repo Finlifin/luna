@@ -783,6 +783,22 @@ pub fn elaborate_pattern(
             let vname = extract_pat_head_name(file, *head);
             let (enum_decl, vidx_opt, ordered_fields) =
                 resolve_enum_variant_named_fields(exec, elab, scrutinee_ty.core, &vname);
+            if enum_decl.is_none() {
+                if let Some(res) = try_elaborate_struct_or_map_pattern_view(
+                    exec,
+                    elab,
+                    file,
+                    pat_id,
+                    scrutinee_ty,
+                    fields,
+                    false,
+                    mutable,
+                    pat.span,
+                    span,
+                )? {
+                    return Ok(res);
+                }
+            }
             let vidx = if let Some(d) = enum_decl {
                 let vi = match vidx_opt {
                     Some(vi) => vi,
@@ -864,6 +880,30 @@ pub fn elaborate_pattern(
             let vname = extract_pat_head_name(file, *head);
             let (is_enum, enum_decl, vidx_opt, ordered_fields) =
                 resolve_struct_or_variant_fields(exec, elab, scrutinee_ty.core, &vname);
+            if !is_enum {
+                let all_physical = !ordered_fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|fp| ordered_fields.iter().any(|(n, _)| n == &fp.name));
+                let prefer_view = !all_physical
+                    || has_struct_or_map_pattern_view_impl(exec, elab, scrutinee_ty.core);
+                if prefer_view {
+                    if let Some(res) = try_elaborate_struct_or_map_pattern_view(
+                        exec,
+                        elab,
+                        file,
+                        pat_id,
+                        scrutinee_ty,
+                        fields,
+                        matches!(file.pat(*head).kind, OwnedPatternKind::Wild),
+                        mutable,
+                        pat.span,
+                        span,
+                    )? {
+                        return Ok(res);
+                    }
+                }
+            }
             let vidx = if is_enum {
                 match vidx_opt {
                     Some(vi) => vi,
@@ -1000,6 +1040,20 @@ pub fn elaborate_pattern(
             }
         }
         OwnedPatternKind::List { elems, rest } => {
+            if let Some(res) = try_elaborate_list_pattern_view(
+                exec,
+                elab,
+                file,
+                pat_id,
+                scrutinee_ty,
+                elems,
+                *rest,
+                mutable,
+                pat.span,
+                span,
+            )? {
+                return Ok(res);
+            }
             let mut body_elems = SmallVec::<[PatId; 4]>::with_capacity(elems.len());
             let mut pa_elems = Vec::with_capacity(elems.len());
             for &ep in elems {
@@ -1029,11 +1083,58 @@ pub fn elaborate_pattern(
                 },
             })
         }
+        OwnedPatternKind::Concat(lhs_id, rhs_id) => elaborate_concat_pattern_view(
+            exec,
+            elab,
+            file,
+            pat_id,
+            scrutinee_ty,
+            *lhs_id,
+            *rhs_id,
+            mutable,
+            pat.span,
+            span,
+        ),
         OwnedPatternKind::Range {
             start,
             end,
             inclusive,
         } => {
+            let is_builtin_scalar_range = matches!(
+                elab.pool().view(scrutinee_ty.core),
+                TermData::Primitive(
+                    Primitive::I8
+                        | Primitive::I16
+                        | Primitive::I32
+                        | Primitive::I64
+                        | Primitive::I128
+                        | Primitive::Isize
+                        | Primitive::U8
+                        | Primitive::U16
+                        | Primitive::U32
+                        | Primitive::U64
+                        | Primitive::U128
+                        | Primitive::Usize
+                        | Primitive::Integer
+                        | Primitive::Char
+                )
+            );
+            if !is_builtin_scalar_range {
+                if let Some(res) = try_elaborate_range_pattern_view(
+                    exec,
+                    elab,
+                    file,
+                    pat_id,
+                    scrutinee_ty,
+                    *start,
+                    *end,
+                    *inclusive,
+                    pat.span,
+                    span,
+                )? {
+                    return Ok(res);
+                }
+            }
             let parse_int = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<i128> {
                 let eid = opt_e?;
                 let eff = match &file.expr(eid).kind {
@@ -1709,6 +1810,20 @@ pub fn elaborate_pattern(
                 );
                 return Err(ElabError::Failed(diag));
             };
+            if let Some(res) = try_elaborate_type_pattern_view(
+                exec,
+                elab,
+                file,
+                pat_id,
+                head_decl,
+                args,
+                scrutinee_ty,
+                mutable,
+                pat.span,
+                span,
+            )? {
+                return Ok(res);
+            }
             // Extract expected argument domains from `head_decl`'s type_params or function signature.
             let mut arg_domains: SmallVec<[(Option<String>, TermId); 4]> = SmallVec::new();
             if let Ok(sig) = elab.pt.ensure_decl_sig(head_decl, exec).copied() {
@@ -2470,4 +2585,1303 @@ pub(crate) fn parse_float_pattern_literal(raw: &str) -> Option<f64> {
 
 pub(crate) fn parse_int_pattern_literal(raw: &str) -> Option<i128> {
     parse_uint_pattern_literal(raw).and_then(|v| i128::try_from(v).ok())
+}
+
+// ============================================================================
+// Pattern Protocol Traits (List / ListEndless / Range / Concat / Map / Struct / Type)
+// ============================================================================
+
+fn in_comptime_pattern_ctx(elab: &UnitElab<'_, '_, '_>) -> bool {
+    elab.modal.contains(crate::undo::UnitModalFlags::IN_COMPTIME)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        )
+}
+
+fn find_impl_method(
+    elab: &UnitElab<'_, '_, '_>,
+    impl_hdr: &fcu::ImplHeaderData,
+    method_name: &str,
+) -> Option<DeclId> {
+    let sym = elab.intern_sym(method_name);
+    fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.methods)
+        .into_iter()
+        .find(|&m| {
+            elab.pt
+                .fcu
+                .decls
+                .meta(m)
+                .is_some_and(|meta| meta.name == sym)
+        })
+}
+
+fn find_protocol_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    trait_decl: DeclId,
+    target_ty: TermId,
+    want_comptime: bool,
+    required_method: &str,
+) -> Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> {
+    if target_ty == TermId::ANY_TYPE
+        || matches!(
+            elab.pool().view(target_ty),
+            TermData::Bound { .. } | TermData::Rigid { .. }
+        )
+    {
+        return None;
+    }
+    let subj_core = match elab.pool().view(target_ty) {
+        TermData::Pointer(inner) => inner,
+        _ => target_ty,
+    };
+    let head = fcu_tyres::type_head_key_of_term(elab.pool(), subj_core);
+    let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_decl, head);
+    for b in elab.pt.fcu.impl_index.lookup_blankets(trait_decl) {
+        if !cands.contains(&b) {
+            cands.push(b);
+        }
+    }
+    let mut fallback: Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> = None;
+    for impl_decl in cands {
+        let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
+            continue;
+        };
+        let phase_ok = if want_comptime {
+            matches!(hdr.phase, fcu::ImplPhase::Comptime | fcu::ImplPhase::Both)
+        } else {
+            matches!(hdr.phase, fcu::ImplPhase::Runtime | fcu::ImplPhase::Both)
+        };
+        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+        let subj_ok = hdr.subject == subj_core
+            || crate::sigs::match_impl_subject_pattern_sigs(
+                elab.pool(),
+                hdr.subject,
+                subj_core,
+                &mut matched,
+            );
+        if !subj_ok {
+            continue;
+        }
+        let Some(m_decl) = find_impl_method(elab, &hdr, required_method) else {
+            continue;
+        };
+        if phase_ok {
+            return Some((impl_decl, hdr, matched, m_decl));
+        }
+        if fallback.is_none() {
+            fallback = Some((impl_decl, hdr, matched, m_decl));
+        }
+    }
+    fallback
+}
+
+fn has_marker_trait_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    marker_trait: Option<DeclId>,
+    target_ty: TermId,
+) -> bool {
+    let Some(tr) = marker_trait else {
+        return false;
+    };
+    let subj_core = match elab.pool().view(target_ty) {
+        TermData::Pointer(inner) => inner,
+        _ => target_ty,
+    };
+    let head = fcu_tyres::type_head_key_of_term(elab.pool(), subj_core);
+    let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr, head);
+    cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr));
+    for impl_decl in cands {
+        let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
+            continue;
+        };
+        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+        if hdr.subject == subj_core
+            || crate::sigs::match_impl_subject_pattern_sigs(
+                elab.pool(),
+                hdr.subject,
+                subj_core,
+                &mut matched,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_impl_assoc_type(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    impl_hdr: &fcu::ImplHeaderData,
+    matched_args: &[TermId],
+    scrutinee_ty: TypeRef,
+    primary_name: &str,
+    fallback_name: Option<&str>,
+    default_ty: TermId,
+) -> TermId {
+    let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
+    let names = [Some(primary_name), fallback_name];
+    for name_opt in names {
+        let Some(name) = name_opt else { continue };
+        let sym = elab.intern_sym(name);
+        for &ad in &assoc_decls {
+            if elab
+                .pt
+                .fcu
+                .decls
+                .meta(ad)
+                .is_some_and(|m| m.name == sym)
+            {
+                if let Ok(recipe) = elab.pt.ensure_trait_assoc(ad, exec) {
+                    if let Some(mut eq) = recipe.equation_term.get() {
+                        if !matched_args.is_empty() {
+                            eq = semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                eq,
+                                0,
+                                matched_args,
+                            );
+                        }
+                        if eq != TermId::ANY_TYPE {
+                            return eq;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let subj_core = match elab.pool().view(scrutinee_ty.core) {
+        TermData::Pointer(inner) => inner,
+        _ => scrutinee_ty.core,
+    };
+    if default_ty == TermId::ANY_TYPE {
+        subj_core
+    } else {
+        default_ty
+    }
+}
+
+fn build_pattern_recv(
+    elab: &mut UnitElab<'_, '_, '_>,
+    s_loc: body_ir::LocalIdx,
+    scrutinee_ty: TypeRef,
+    is_value_self: bool,
+    span: SourceRange,
+) -> (body_ir::ExprId, TypeRef) {
+    let loc_e = elab.body.emit_local(s_loc, scrutinee_ty, span);
+    if is_value_self {
+        (loc_e, scrutinee_ty)
+    } else if matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)) {
+        (loc_e, scrutinee_ty)
+    } else {
+        let ptr_core = elab
+            .pool()
+            .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(scrutinee_ty.core));
+        let ptr_ty = TypeRef::new(ptr_core, scrutinee_ty.env);
+        let addr_e = elab.body.emit_address_of(loc_e, ptr_ty, span);
+        (addr_e, ptr_ty)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_pattern_view_field_type(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    impl_decl: DeclId,
+    impl_hdr: &fcu::ImplHeaderData,
+    matched_args: &[TermId],
+    scrutinee_ty: TypeRef,
+    field_sym: fcu::SymId,
+    is_comptime: bool,
+) -> ElabResult<Option<TermId>> {
+    let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
+    let target_names: [&str; 2] = if is_comptime {
+        ["FieldTypeComptime", "FieldType"]
+    } else {
+        ["FieldType", "FieldTypeComptime"]
+    };
+    let mut found_assoc: Option<DeclId> = None;
+    'outer: for name in target_names {
+        let sym = elab.intern_sym(name);
+        for &ad in &assoc_decls {
+            if elab.pt.fcu.decls.meta(ad).is_some_and(|m| m.name == sym) {
+                found_assoc = Some(ad);
+                break 'outer;
+            }
+        }
+    }
+    let Some(assoc_decl) = found_assoc else {
+        return Ok(None);
+    };
+    let Some((a_file, a_item)) = exec.load_decl_hir(elab.pt.fcu, assoc_decl) else {
+        return Ok(None);
+    };
+    let crate::hir_repr::OwnedItemKind::Associated(assoc_def) = &a_item.kind else {
+        return Ok(None);
+    };
+    let Some(def_e) = assoc_def.default else {
+        return Ok(None);
+    };
+
+    let subj_core = match elab.pool().view(scrutinee_ty.core) {
+        TermData::Pointer(inner) => inner,
+        _ => scrutinee_ty.core,
+    };
+    let mut impl_scope = crate::sigs::TypeEvalScope::new();
+    impl_scope.self_ty = Some(subj_core);
+    let tparams = fcu_tyres::decode_param_decls(elab.pool(), impl_hdr.type_params);
+    if let Some((_, pitem)) = exec.load_decl_hir(elab.pt.fcu, impl_decl) {
+        if let crate::hir_repr::OwnedItemKind::Impl(imp_def) = &pitem.kind {
+            for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+                let pd = tparams
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(fcu_tyres::ParamDecl::ty());
+                if let Some(&arg_t) = matched_args.get(idx) {
+                    impl_scope
+                        .params
+                        .push((cp.name.clone(), cp.def_id, arg_t, pd.domain, pd.sort));
+                }
+            }
+        }
+    }
+
+    let field_val_term = elab
+        .pool()
+        .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(field_sym));
+
+    // Case A: `assoc FieldType = fn_name<Args...>` or `fn_name`
+    let fn_ref_and_args: Option<(DeclId, SmallVec<[TermId; 4]>)> = match &a_file.expr(def_e).kind {
+        OwnedExprKind::ResolvedDef { def_id, .. } => a_file
+            .resolve_def(def_id.0, def_id.1)
+            .map(|d| (d, SmallVec::new())),
+        OwnedExprKind::Path { segments, res } => {
+            let mut fn_args: SmallVec<[TermId; 4]> = SmallVec::new();
+            for seg in segments {
+                for a in &seg.args {
+                    if let crate::hir_repr::OwnedArg::Positional(ae)
+                    | crate::hir_repr::OwnedArg::Named(_, ae) = a
+                    {
+                        if let Ok(t) =
+                            crate::sigs::eval_type_expr(exec, elab.pt, &a_file, *ae, &impl_scope)
+                        {
+                            fn_args.push(t);
+                        }
+                    }
+                }
+            }
+            res.and_then(|(p, i)| a_file.resolve_def(p, i))
+                .or_else(|| crate::sigs::resolve_path_in_fcu(elab.pt, &a_file, segments))
+                .map(|d| (d, fn_args))
+        }
+        OwnedExprKind::NFApplication(head, args) => {
+            let mut fn_args: SmallVec<[TermId; 4]> = SmallVec::new();
+            for a in args {
+                if let crate::hir_repr::OwnedArg::Positional(ae)
+                | crate::hir_repr::OwnedArg::Named(_, ae) = a
+                {
+                    if let Ok(t) =
+                        crate::sigs::eval_type_expr(exec, elab.pt, &a_file, *ae, &impl_scope)
+                    {
+                        fn_args.push(t);
+                    }
+                }
+            }
+            crate::sigs::resolve_expr_to_decl(elab.pt, &a_file, *head).map(|d| (d, fn_args))
+        }
+        _ => None,
+    };
+
+    if let Some((fn_decl, fn_type_args)) = fn_ref_and_args {
+        let body_opt = if fn_type_args.is_empty() {
+            elab.pt
+                .ensure_fn_body(fn_decl, exec)
+                .ok()
+                .and_then(|h| elab.pt.fcu.body_store.get(h))
+        } else {
+            exec.elaborate_specialized_fn_body(elab.pt, fn_decl, &fn_type_args, false)
+                .ok()
+                .flatten()
+        };
+        if let Some(fn_body) = body_opt {
+            let mut vm_diags = Vec::new();
+            let mut host =
+                comptime_vm::FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
+            let mut vm = comptime_vm::ComptimeVm::new(
+                &mut host,
+                elab.unit,
+                comptime_vm::VmBudget::default(),
+                &mut elab.staged_synth,
+                &mut vm_diags,
+            );
+            if let Ok(res_term) =
+                vm.eval_body(&fn_body, &[comptime_vm::VmVal::term(field_val_term)])
+            {
+                return Ok(Some(res_term));
+            }
+        }
+    }
+
+    // Case B: `assoc FieldType = |field: Symbol| -> Type { ... }`
+    if let OwnedExprKind::Closure { params, body, .. } = &a_file.expr(def_e).kind {
+        if let Some(simple) = crate::sigs::eval_assoc_type_closure_app(
+            exec,
+            elab.pt,
+            assoc_decl,
+            &[field_val_term],
+            Some(subj_core),
+        )? {
+            return Ok(Some(simple));
+        }
+        // Full comptime evaluation of arbitrary closure body (`field match { .x => i32, _ => NoReturn }`).
+        let body_hir = a_file.body(*body);
+        let owner_id = body_ir::AnalUnitId(elab.unit.pack_u64());
+        let span = UnitElab::to_range(a_item.span);
+        let mut c_builder = body_ir::BodyIrBuilder::new(
+            owner_id,
+            assoc_decl,
+            body_ir::FunctionPhase::Comptime,
+            body_ir::SafetyLevel::Safe,
+            body_ir::ContractBoundary::Private,
+            span,
+        );
+        let mut c_locals = crate::locals::LocalTable::new();
+        let sym_ty = TypeRef::from_closed(TermId::SYMBOL);
+        for (idx, cp) in params.iter().enumerate() {
+            let pname = match &a_file.pat(cp.pat).kind {
+                OwnedPatternKind::Binding { name, .. } => name.as_str(),
+                _ => "_",
+            };
+            let psym = elab.intern_sym(pname);
+            let p_hir_local = body_hir
+                .params
+                .get(idx)
+                .map_or(cp.local_id, |bp| bp.local_id);
+            let b_idx = c_builder.push_param(sym_ty, OptSymId::some(psym), false);
+            let t_idx = c_locals.push_slot(crate::locals::LocalSlot::new(
+                sym_ty,
+                LocalSlotFlags::PARAM | LocalSlotFlags::IMMUTABLE,
+                p_hir_local,
+                OptSymId::some(psym),
+            ));
+            debug_assert_eq!(b_idx, t_idx);
+        }
+        let prev_modal = elab.modal;
+        let prev_exp = elab.expected_return_ty;
+        let prev_ct = elab.in_comptime_block;
+        let prev_clause_len = elab.clause_scope.len();
+        for (name, did, term, dom, _) in &impl_scope.params {
+            let s = elab.intern_sym(name);
+            elab.clause_scope.push((s, *did, *term, *dom));
+        }
+        elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
+        elab.in_comptime_block = true;
+        elab.expected_return_ty = Some(TypeRef::from_closed(TermId::TYPE));
+        std::mem::swap(&mut elab.body, &mut c_builder);
+        std::mem::swap(&mut elab.locals, &mut c_locals);
+        let c_res = elaborate_expr(
+            exec,
+            elab,
+            &a_file,
+            body_hir.value,
+            Some(TypeRef::from_closed(TermId::TYPE)),
+        );
+        std::mem::swap(&mut elab.locals, &mut c_locals);
+        std::mem::swap(&mut elab.body, &mut c_builder);
+        elab.clause_scope.truncate(prev_clause_len);
+        elab.expected_return_ty = prev_exp;
+        elab.in_comptime_block = prev_ct;
+        elab.modal = prev_modal;
+        if let Ok((root_e, _)) = c_res {
+            let fn_body = std::sync::Arc::new(c_builder.finish(root_e));
+            let mut vm_diags = Vec::new();
+            let mut host =
+                comptime_vm::FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
+            let mut vm = comptime_vm::ComptimeVm::new(
+                &mut host,
+                elab.unit,
+                comptime_vm::VmBudget::default(),
+                &mut elab.staged_synth,
+                &mut vm_diags,
+            );
+            if let Ok(res_term) =
+                vm.eval_body(&fn_body, &[comptime_vm::VmVal::term(field_val_term)])
+            {
+                return Ok(Some(res_term));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_list_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    elems: &[OwnedPatId],
+    rest: Option<OwnedPatId>,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    if scrutinee_ty.core == TermId::ANY_TYPE {
+        return Ok(None);
+    }
+    let in_ct = in_comptime_pattern_ctx(elab);
+
+    // 1. Check finite `ListPatternView` (or comptime `ComptimeListPatternView` for `meta.List<T>`).
+    let mut finite_match: Option<(
+        fcu::ImplHeaderData,
+        SmallVec<[TermId; 8]>,
+        DeclId,
+        DeclId,
+        Option<DeclId>,
+        bool,
+        bool,
+    )> = None;
+
+    if let Some(lp_trait) = elab.pt.fcu.protocols.list_pattern_trait {
+        let (len_name, elem_name, rest_name) = if in_ct {
+            (
+                "list_pattern_view_get_len_comptime",
+                "list_pattern_view_get_element_comptime",
+                "list_pattern_view_rest_comptime",
+            )
+        } else {
+            (
+                "list_pattern_view_get_len",
+                "list_pattern_view_get_element",
+                "list_pattern_view_rest",
+            )
+        };
+        if let Some((_imp_d, hdr, matched, len_m)) =
+            find_protocol_impl(exec, elab, lp_trait, scrutinee_ty.core, in_ct, len_name)
+        {
+            if let Some(elem_m) = find_impl_method(elab, &hdr, elem_name) {
+                let rest_m = find_impl_method(elab, &hdr, rest_name);
+                let is_stable = has_marker_trait_impl(
+                    exec,
+                    elab,
+                    elab.pt.fcu.protocols.stable_list_pattern_trait,
+                    scrutinee_ty.core,
+                );
+                finite_match = Some((hdr, matched, len_m, elem_m, rest_m, in_ct, is_stable));
+            }
+        }
+    }
+
+    // Comptime fallback: `meta.ComptimeListPatternView` (e.g. `meta.List<T>`) uses value-self
+    // `list_pattern_view_get_len` / `list_pattern_view_get_element` / `list_pattern_view_rest`.
+    if finite_match.is_none() && in_ct {
+        let len_sym = elab.intern_sym("list_pattern_view_get_len");
+        let target_inf = elab.inf.frozen(scrutinee_ty);
+        if let Some(len_m) =
+            crate::exprs::find_trait_method_for_receiver(exec, elab, target_inf, len_sym)
+        {
+            if let Some(imp_d) = elab
+                .pt
+                .fcu
+                .decls
+                .meta(len_m)
+                .and_then(|m| m.parent.get())
+                && let Ok(hdr) = elab.pt.ensure_impl_header(imp_d, exec).copied()
+            {
+                let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+                let subj_core = match elab.pool().view(scrutinee_ty.core) {
+                    TermData::Pointer(inner) => inner,
+                    _ => scrutinee_ty.core,
+                };
+                let _ = crate::sigs::match_impl_subject_pattern_sigs(
+                    elab.pool(),
+                    hdr.subject,
+                    subj_core,
+                    &mut matched,
+                );
+                if let Some(elem_m) = find_impl_method(elab, &hdr, "list_pattern_view_get_element")
+                {
+                    let rest_m = find_impl_method(elab, &hdr, "list_pattern_view_rest");
+                    finite_match = Some((hdr, matched, len_m, elem_m, rest_m, true, true));
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise check `ListPatternViewEndless`.
+    let mut endless_match: Option<(
+        fcu::ImplHeaderData,
+        SmallVec<[TermId; 8]>,
+        DeclId,
+        Option<DeclId>,
+        bool,
+        bool,
+    )> = None;
+    if finite_match.is_none()
+        && let Some(endless_trait) = elab.pt.fcu.protocols.list_pattern_endless_trait
+    {
+        let (elem_name, rest_name) = if in_ct {
+            (
+                "list_pattern_view_get_element_comptime",
+                "list_pattern_view_rest_comptime",
+            )
+        } else {
+            ("list_pattern_view_get_element", "list_pattern_view_rest")
+        };
+        if let Some((_imp_d, hdr, matched, elem_m)) =
+            find_protocol_impl(exec, elab, endless_trait, scrutinee_ty.core, in_ct, elem_name)
+        {
+            let rest_m = find_impl_method(elab, &hdr, rest_name);
+            let is_stable = has_marker_trait_impl(
+                exec,
+                elab,
+                elab.pt.fcu.protocols.stable_list_pattern_endless_trait,
+                scrutinee_ty.core,
+            );
+            endless_match = Some((hdr, matched, elem_m, rest_m, in_ct, is_stable));
+        }
+    }
+
+    if finite_match.is_none() && endless_match.is_none() {
+        return Ok(None);
+    }
+
+    let (hdr, matched, len_m_opt, elem_m, rest_m_opt, is_value_self, is_stable) =
+        if let Some((h, m, lm, em, rm, ivs, st)) = finite_match {
+            (h, m, Some(lm), em, rm, ivs, st)
+        } else if let Some((h, m, em, rm, ivs, st)) = endless_match {
+            if rest.is_none() {
+                if !elab.undo.in_speculative_probe() {
+                    let ty_str = elab.format_type_ref(scrutinee_ty);
+                    let diag = elab.emit_error(
+                        pat_span,
+                        Some(2202),
+                        format!(
+                            "endless list pattern on `{ty_str}` (`ListPatternViewEndless`) requires a trailing `..._` or `...rest` pattern"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Err(ElabError::TransitiveFail);
+            }
+            (h, m, None, em, rm, ivs, st)
+        } else {
+            return Ok(None);
+        };
+
+    let elem_ty_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if is_value_self { "ElementComptime" } else { "Element" },
+        Some("Element"),
+        TermId::ANY_TYPE,
+    );
+    let rest_ty_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if is_value_self { "RestComptime" } else { "Rest" },
+        Some("Rest"),
+        TermId::ANY_TYPE,
+    );
+
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let mut cur_pat = elab.body.pat_observe(s_loc, wild, span);
+
+    let usize_ty = TypeRef::from_closed(TermId::USIZE);
+    let bool_ty = TypeRef::from_closed(TermId::BOOL);
+    if let Some(len_m) = len_m_opt {
+        let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
+        let (len_e, _) = crate::exprs::finish_decl_call_full(
+            exec,
+            elab,
+            file,
+            len_m,
+            vec![recv],
+            &matched,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(usize_ty),
+            None,
+            pat_span,
+        )?;
+        let expected_len_e = elab.body.emit_lit_u64(elems.len() as u64, usize_ty, span);
+        let cmp_op = if rest.is_some() {
+            body_ir::IntegerOp::GreaterEqual
+        } else {
+            body_ir::IntegerOp::Equal
+        };
+        let cond_e = elab
+            .body
+            .emit_int_binary(cmp_op, len_e, expected_len_e, bool_ty, span);
+        cur_pat = elab.body.pat_guard(cur_pat, cond_e, span);
+    }
+
+    let mut pa_elems = Vec::with_capacity(elems.len());
+    for (i, &ep) in elems.iter().enumerate() {
+        let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
+        let idx_e = elab.body.emit_lit_u64(i as u64, usize_ty, span);
+        let (elem_e, elem_ret_ty) = crate::exprs::finish_decl_call_full(
+            exec,
+            elab,
+            file,
+            elem_m,
+            vec![recv, (idx_e, usize_ty)],
+            &matched,
+            &[],
+            &[],
+            &[],
+            &[],
+            (elem_ty_core != TermId::ANY_TYPE).then_some(TypeRef::new(elem_ty_core, scrutinee_ty.env)),
+            None,
+            pat_span,
+        )?;
+        let eff_elem_ty = if elem_ret_ty.core != TermId::ANY_TYPE {
+            elem_ret_ty
+        } else {
+            TypeRef::new(elem_ty_core, scrutinee_ty.env)
+        };
+        let el = elaborate_pattern(exec, elab, file, ep, eff_elem_ty, mutable)?;
+        pa_elems.push(el.pa_pat);
+        cur_pat = elab.body.pat_then(cur_pat, elem_e, el.pat_id, span);
+    }
+
+    let pa_rest = if let Some(rp) = rest {
+        if matches!(file.pat(rp).kind, OwnedPatternKind::Wild) {
+            Some(Box::new(PaPattern::Wild))
+        } else if let Some(rest_m) = rest_m_opt {
+            let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
+            let start_e = elab.body.emit_lit_u64(elems.len() as u64, usize_ty, span);
+            let (rest_e, rest_ret_ty) = crate::exprs::finish_decl_call_full(
+                exec,
+                elab,
+                file,
+                rest_m,
+                vec![recv, (start_e, usize_ty)],
+                &matched,
+                &[],
+                &[],
+                &[],
+                &[],
+                (rest_ty_core != TermId::ANY_TYPE)
+                    .then_some(TypeRef::new(rest_ty_core, scrutinee_ty.env)),
+                None,
+                pat_span,
+            )?;
+            let eff_rest_ty = if rest_ret_ty.core != TermId::ANY_TYPE {
+                rest_ret_ty
+            } else {
+                TypeRef::new(rest_ty_core, scrutinee_ty.env)
+            };
+            let el = elaborate_pattern(exec, elab, file, rp, eff_rest_ty, mutable)?;
+            cur_pat = elab.body.pat_then(cur_pat, rest_e, el.pat_id, span);
+            Some(Box::new(el.pa_pat))
+        } else {
+            let el = elaborate_pattern(exec, elab, file, rp, scrutinee_ty, mutable)?;
+            Some(Box::new(el.pa_pat))
+        }
+    } else {
+        None
+    };
+
+    let pa_pat = if is_stable && len_m_opt.is_some() {
+        PaPattern::List {
+            prefix: pa_elems,
+            rest: pa_rest,
+        }
+    } else {
+        PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("list_view:{}", pat_id.0)),
+            payload: VariantPayloadPattern::Unit,
+        }
+    };
+    Ok(Some(ElabPattern {
+        pat_id: cur_pat,
+        pa_pat,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_range_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    start: Option<crate::hir_repr::OwnedExprId>,
+    end: Option<crate::hir_repr::OwnedExprId>,
+    inclusive: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    let Some(range_trait) = elab.pt.fcu.protocols.range_pattern_trait else {
+        return Ok(None);
+    };
+    let Some(range_end_decl) = elab.pt.fcu.protocols.range_end_type else {
+        return Ok(None);
+    };
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let m_name = if in_ct {
+        "range_pattern_view_contains_comptime"
+    } else {
+        "range_pattern_view_contains"
+    };
+    let Some((_imp_d, hdr, matched, contains_m)) =
+        find_protocol_impl(exec, elab, range_trait, scrutinee_ty.core, in_ct, m_name)
+    else {
+        return Ok(None);
+    };
+
+    let bound_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if in_ct { "BoundComptime" } else { "Bound" },
+        Some("Bound"),
+        TermId::ANY_TYPE,
+    );
+    let bound_ty = TypeRef::new(bound_core, scrutinee_ty.env);
+    let range_end_core = elab.pool().intern_term(
+        elab.tid(),
+        &semantic_pool::TermKey::Nominal {
+            decl: range_end_decl,
+            args: &[bound_core],
+        },
+    );
+    let range_end_ty = TypeRef::new(range_end_core, scrutinee_ty.env);
+
+    // `RangeEnd` variants: 0 = unbounded, 1 = inclusive(T), 2 = exclusive(T)
+    let start_e = match start {
+        Some(se) => {
+            let (v, _) = elaborate_expr(exec, elab, file, se, Some(bound_ty))?;
+            elab.body
+                .emit_variant(range_end_decl, 1, &[v], range_end_ty, span)
+        }
+        None => elab
+            .body
+            .emit_variant(range_end_decl, 0, &[], range_end_ty, span),
+    };
+    let end_e = match end {
+        Some(ee) => {
+            let (v, _) = elaborate_expr(exec, elab, file, ee, Some(bound_ty))?;
+            let vidx = if inclusive { 1 } else { 2 };
+            elab.body
+                .emit_variant(range_end_decl, vidx, &[v], range_end_ty, span)
+        }
+        None => elab
+            .body
+            .emit_variant(range_end_decl, 0, &[], range_end_ty, span),
+    };
+
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let obs = elab.body.pat_observe(s_loc, wild, span);
+    let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, in_ct, span);
+    let bool_ty = TypeRef::from_closed(TermId::BOOL);
+    let (cond_e, _) = crate::exprs::finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        contains_m,
+        vec![recv, (start_e, range_end_ty), (end_e, range_end_ty)],
+        &matched,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(bool_ty),
+        None,
+        pat_span,
+    )?;
+    let pat_ir = elab.body.pat_guard(obs, cond_e, span);
+    Ok(Some(ElabPattern {
+        pat_id: pat_ir,
+        pa_pat: PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("range_view:{}", pat_id.0)),
+            payload: VariantPayloadPattern::Unit,
+        },
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_concat_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    lhs_id: OwnedPatId,
+    rhs_id: OwnedPatId,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<ElabPattern> {
+    let Some(concat_trait) = elab.pt.fcu.protocols.concat_pattern_trait else {
+        let diag = elab.emit_error(
+            pat_span,
+            Some(2202),
+            "`ConcatPatternView` protocol is not available in this compilation unit".to_string(),
+        );
+        return Err(ElabError::Failed(diag));
+    };
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let (prefix_name, suffix_name) = if in_ct {
+        (
+            "concat_pattern_view_strip_prefix_comptime",
+            "concat_pattern_view_strip_suffix_comptime",
+        )
+    } else {
+        (
+            "concat_pattern_view_strip_prefix",
+            "concat_pattern_view_strip_suffix",
+        )
+    };
+    let Some((_imp_d, hdr, matched, prefix_m)) =
+        find_protocol_impl(exec, elab, concat_trait, scrutinee_ty.core, in_ct, prefix_name)
+    else {
+        if !elab.undo.in_speculative_probe() {
+            let ty_str = elab.format_type_ref(scrutinee_ty);
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2202),
+                format!("type `{ty_str}` does not implement `ConcatPatternView` for `++` pattern"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    };
+    let suffix_m = find_impl_method(elab, &hdr, suffix_name).unwrap_or(prefix_m);
+    let part_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if in_ct { "PartComptime" } else { "Part" },
+        Some("Part"),
+        TermId::ANY_TYPE,
+    );
+    let rest_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if in_ct { "RestComptime" } else { "Rest" },
+        Some("Rest"),
+        TermId::ANY_TYPE,
+    );
+    let part_ty = TypeRef::new(part_core, scrutinee_ty.env);
+    let rest_ty = TypeRef::new(rest_core, scrutinee_ty.env);
+
+    // Determine whether the left side or right side is a concrete part expression.
+    let extract_part_expr = |pid: OwnedPatId| -> Option<crate::hir_repr::OwnedExprId> {
+        match &file.pat(pid).kind {
+            OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => Some(*e),
+            _ => None,
+        }
+    };
+    let (strip_m, part_expr_id, rest_pat_id) = if let Some(pe) = extract_part_expr(lhs_id) {
+        (prefix_m, pe, rhs_id)
+    } else if let Some(pe) = extract_part_expr(rhs_id) {
+        (suffix_m, pe, lhs_id)
+    } else {
+        if !elab.undo.in_speculative_probe() {
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2202),
+                "concat pattern (`++`) requires a concrete prefix or suffix value expression"
+                    .to_string(),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    };
+
+    let (part_e, part_actual_ty) = elaborate_expr(exec, elab, file, part_expr_id, Some(part_ty))?;
+    let opt_rest_core = elab
+        .pool()
+        .intern_term(elab.tid(), &semantic_pool::TermKey::Optional(rest_core));
+    let opt_rest_ty = TypeRef::new(opt_rest_core, scrutinee_ty.env);
+
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let obs = elab.body.pat_observe(s_loc, wild, span);
+    let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, in_ct, span);
+    let (strip_e, strip_ret_ty) = crate::exprs::finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        strip_m,
+        vec![recv, (part_e, part_actual_ty)],
+        &matched,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(opt_rest_ty),
+        None,
+        pat_span,
+    )?;
+    let eff_rest_ty = match elab.pool().view(strip_ret_ty.core) {
+        TermData::Optional(inner) if inner != TermId::ANY_TYPE => {
+            TypeRef::new(inner, strip_ret_ty.env)
+        }
+        _ => rest_ty,
+    };
+    let rest_elab = elaborate_pattern(exec, elab, file, rest_pat_id, eff_rest_ty, mutable)?;
+    let opt_present = elab.body.pat_optional_present(rest_elab.pat_id, span);
+    let pat_ir = elab.body.pat_then(obs, strip_e, opt_present, span);
+    Ok(ElabPattern {
+        pat_id: pat_ir,
+        pa_pat: PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("concat_view:{}", pat_id.0)),
+            payload: VariantPayloadPattern::Unit,
+        },
+    })
+}
+
+fn has_struct_or_map_pattern_view_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    target_ty: TermId,
+) -> bool {
+    let in_ct = in_comptime_pattern_ctx(elab);
+    if let Some(st) = elab.pt.fcu.protocols.struct_pattern_trait {
+        let m_name = if in_ct {
+            "struct_pattern_view_get_comptime"
+        } else {
+            "struct_pattern_view_get"
+        };
+        if find_protocol_impl(exec, elab, st, target_ty, in_ct, m_name).is_some() {
+            return true;
+        }
+    }
+    if let Some(mt) = elab.pt.fcu.protocols.map_pattern_trait {
+        let m_name = if in_ct {
+            "map_pattern_view_get_comptime"
+        } else {
+            "map_pattern_view_get"
+        };
+        if find_protocol_impl(exec, elab, mt, target_ty, in_ct, m_name).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_struct_or_map_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    fields: &[crate::hir_repr::OwnedFieldPat],
+    _is_anon_head: bool,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    if scrutinee_ty.core == TermId::ANY_TYPE {
+        return Ok(None);
+    }
+    let in_ct = in_comptime_pattern_ctx(elab);
+
+    // Check `StructPatternView` first, then `MapPatternView`.
+    let resolved: Option<(bool, DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> =
+        if let Some(st) = elab.pt.fcu.protocols.struct_pattern_trait {
+            let m_name = if in_ct {
+                "struct_pattern_view_get_comptime"
+            } else {
+                "struct_pattern_view_get"
+            };
+            find_protocol_impl(exec, elab, st, scrutinee_ty.core, in_ct, m_name)
+                .map(|(id, h, m, md)| (false, id, h, m, md))
+        } else {
+            None
+        }
+        .or_else(|| {
+            let mt = elab.pt.fcu.protocols.map_pattern_trait?;
+            let m_name = if in_ct {
+                "map_pattern_view_get_comptime"
+            } else {
+                "map_pattern_view_get"
+            };
+            find_protocol_impl(exec, elab, mt, scrutinee_ty.core, in_ct, m_name)
+                .map(|(id, h, m, md)| (true, id, h, m, md))
+        });
+
+    let Some((is_map_view, impl_decl, hdr, matched, get_m)) = resolved else {
+        return Ok(None);
+    };
+
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let mut cur_pat = elab.body.pat_observe(s_loc, wild, span);
+    let sym_ty = TypeRef::from_closed(TermId::SYMBOL);
+
+    for fp in fields {
+        let field_sym = elab.intern_sym(&fp.name);
+        let field_ty_opt = eval_pattern_view_field_type(
+            exec,
+            elab,
+            impl_decl,
+            &hdr,
+            &matched,
+            scrutinee_ty,
+            field_sym,
+            in_ct,
+        )?;
+        if let Some(ft) = field_ty_opt {
+            if ft == TermId::NEVER {
+                if !elab.undo.in_speculative_probe() {
+                    let ty_str = elab.format_type_ref(scrutinee_ty);
+                    let proto_name = if is_map_view {
+                        "MapPatternView"
+                    } else {
+                        "StructPatternView"
+                    };
+                    let diag = elab.emit_error(
+                        fp.span,
+                        Some(2201),
+                        format!(
+                            "`{ty_str}` ({proto_name}) has no field `{}` (`FieldType` evaluated to `NoReturn`)",
+                            fp.name
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Err(ElabError::TransitiveFail);
+            }
+        }
+        let field_ty_core = field_ty_opt.unwrap_or(TermId::ANY_TYPE);
+        let field_ty = TypeRef::new(field_ty_core, scrutinee_ty.env);
+        let expected_ret_ty = if field_ty_core != TermId::ANY_TYPE {
+            if is_map_view {
+                let opt_core = elab
+                    .pool()
+                    .intern_term(elab.tid(), &semantic_pool::TermKey::Optional(field_ty_core));
+                Some(TypeRef::new(opt_core, scrutinee_ty.env))
+            } else {
+                Some(field_ty)
+            }
+        } else {
+            None
+        };
+
+        let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, in_ct, span);
+        let sym_e = elab.body.emit_lit_sym(field_sym, sym_ty, span);
+        let (get_e, get_ret_ty) = crate::exprs::finish_decl_call_full(
+            exec,
+            elab,
+            file,
+            get_m,
+            vec![recv, (sym_e, sym_ty)],
+            &matched,
+            &[],
+            &[],
+            &[],
+            &[],
+            expected_ret_ty,
+            None,
+            fp.span,
+        )?;
+        let eff_field_ty = if field_ty_core != TermId::ANY_TYPE {
+            field_ty
+        } else if is_map_view {
+            match elab.pool().view(get_ret_ty.core) {
+                TermData::Optional(inner) => TypeRef::new(inner, get_ret_ty.env),
+                _ => get_ret_ty,
+            }
+        } else {
+            get_ret_ty
+        };
+        let sub_el = elaborate_pattern(exec, elab, file, fp.pat, eff_field_ty, mutable)?;
+        let next_pat = if is_map_view {
+            elab.body.pat_optional_present(sub_el.pat_id, span)
+        } else {
+            sub_el.pat_id
+        };
+        cur_pat = elab.body.pat_then(cur_pat, get_e, next_pat, span);
+    }
+
+    let _ = pat_span;
+    let tag_prefix = if is_map_view {
+        "map_view"
+    } else {
+        "struct_view"
+    };
+    Ok(Some(ElabPattern {
+        pat_id: cur_pat,
+        pa_pat: PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("{tag_prefix}:{}", pat_id.0)),
+            payload: VariantPayloadPattern::Unit,
+        },
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_type_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    head_decl: DeclId,
+    args: &[(Option<String>, OwnedPatId)],
+    scrutinee_ty: TypeRef,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    let Some(tpv_trait) = elab.pt.fcu.protocols.type_pattern_trait else {
+        return Ok(None);
+    };
+    let head_ty = elab.pool().intern_term(
+        elab.tid(),
+        &semantic_pool::TermKey::Nominal {
+            decl: head_decl,
+            args: &[],
+        },
+    );
+    let Some((_imp_d, hdr, matched, destr_m)) = find_protocol_impl(
+        exec,
+        elab,
+        tpv_trait,
+        head_ty,
+        true,
+        "type_pattern_view_destructure",
+    ) else {
+        return Ok(None);
+    };
+
+    let args_ty_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        TypeRef::from_closed(head_ty),
+        "Args",
+        None,
+        TermId::ANY_TYPE,
+    );
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let obs = elab.body.pat_observe(s_loc, wild, span);
+    let scrut_e = elab.body.emit_local(s_loc, scrutinee_ty, span);
+    let opt_args_ty = (args_ty_core != TermId::ANY_TYPE).then(|| {
+        let opt_c = elab
+            .pool()
+            .intern_term(elab.tid(), &semantic_pool::TermKey::Optional(args_ty_core));
+        TypeRef::from_closed(opt_c)
+    });
+    let (destr_e, destr_ret_ty) = crate::exprs::finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        destr_m,
+        vec![(scrut_e, scrutinee_ty)],
+        &matched,
+        &[],
+        &[],
+        &[],
+        &[],
+        opt_args_ty,
+        None,
+        pat_span,
+    )?;
+    let eff_args_core = if args_ty_core != TermId::ANY_TYPE {
+        args_ty_core
+    } else {
+        match elab.pool().view(destr_ret_ty.core) {
+            TermData::Optional(inner) => inner,
+            _ => TermId::ANY_TYPE,
+        }
+    };
+    let tuple_elems: SmallVec<[TermId; 8]> = match elab.pool().view(eff_args_core) {
+        TermData::Tuple(ts) => ts.into_iter().collect(),
+        TermData::NormalForm { head, .. }
+            if exec.comptime_services.normal_form_role(head)
+                == Some(semantic_pool::NormalFormRole::Tuple) =>
+        {
+            crate::sigs::extract_subject_clause_args(elab.pool(), eff_args_core)
+        }
+        _ => SmallVec::new(),
+    };
+    let inner_pat = if args.len() == 1 && tuple_elems.is_empty() {
+        let el = elaborate_pattern(
+            exec,
+            elab,
+            file,
+            args[0].1,
+            TypeRef::from_closed(eff_args_core),
+            mutable,
+        )?;
+        el.pat_id
+    } else {
+        let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+        for (i, &(_, arg_pid)) in args.iter().enumerate() {
+            let elem_t = tuple_elems.get(i).copied().unwrap_or(TermId::TYPE);
+            let el = elaborate_pattern(
+                exec,
+                elab,
+                file,
+                arg_pid,
+                TypeRef::from_closed(elem_t),
+                mutable,
+            )?;
+            sub_pats.push(el.pat_id);
+        }
+        elab.body.pat_tuple(&sub_pats, span)
+    };
+    let opt_present = elab.body.pat_optional_present(inner_pat, span);
+    let pat_ir = elab.body.pat_then(obs, destr_e, opt_present, span);
+    Ok(Some(ElabPattern {
+        pat_id: pat_ir,
+        pa_pat: PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("type_view:{}:{}", head_decl.0, pat_id.0)),
+            payload: VariantPayloadPattern::Unit,
+        },
+    }))
 }

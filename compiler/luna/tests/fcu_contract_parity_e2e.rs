@@ -4178,6 +4178,329 @@ pub fn main() -> i32 {
     );
 }
 
+#[test]
+fn issue_0010_pattern_protocols_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.collections.HashMap;
+use meta.patterns.TypePatternView;
+
+-- 1. `ListPatternViewEndless` + `StableListPatternViewEndless`
+struct CounterStream {
+    start: i32,
+}
+
+impl ListPatternViewEndless for CounterStream {
+    assoc Element: Type = i32;
+    assoc Rest: Type = CounterStream;
+
+    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+        self.start.* + index.as(i32)
+    }
+
+    fn list_pattern_view_rest(*self, comptime start: usize) -> CounterStream {
+        CounterStream { start: self.start.* + start.as(i32) }
+    }
+}
+
+impl StableListPatternViewEndless for CounterStream {}
+
+-- 2. `RangePatternView` + `StableRangePatternView`
+struct Score {
+    val: i32,
+}
+
+derive Clone, Copy, Eq for Score;
+
+impl RangePatternView for Score {
+    assoc Bound: Type = i32;
+
+    fn range_pattern_view_contains(*self, start: RangeEnd<i32>, end: RangeEnd<i32>) -> bool {
+        let v = self.val.*;
+        let lo_ok = start match {
+            .unbounded => true,
+            .inclusive(lo) => v >= lo,
+            .exclusive(lo) => v > lo,
+        };
+        let hi_ok = end match {
+            .unbounded => true,
+            .inclusive(hi) => v <= hi,
+            .exclusive(hi) => v < hi,
+        };
+        lo_ok and hi_ok
+    }
+}
+
+impl StableRangePatternView for Score {}
+
+fn classify_score(s: Score) -> i32 {
+    s match {
+        ..10i32 => 1i32,
+        10i32..=20i32 => 2i32,
+        21i32..30i32 => 3i32,
+        30i32..=40i32 => 4i32,
+        41i32.. => 5i32,
+        _ => 0i32,
+    }
+}
+
+-- 3. `StructPatternView` + `StableStructPatternView`
+struct PackedPair {
+    bits: u64,
+}
+
+pure comptime fn packed_pair_field_type(field: Symbol) -> Type {
+    field match {
+        .lo => u32,
+        .hi => u32,
+        _ => NoReturn,
+    }
+}
+
+impl StructPatternView for PackedPair {
+    assoc FieldType: pure comptime fn(Symbol) -> Type = packed_pair_field_type;
+
+    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {
+        inline if field == .lo {
+            (self.bits.* % 10000u64).as(u32)
+        } else {
+            inline if field == .hi {
+                (self.bits.* / 10000u64).as(u32)
+            } else {
+                assumes false;
+                builtin.control.runtime_abort()
+            }
+        }
+    }
+}
+
+impl StableStructPatternView for PackedPair {}
+
+-- 4. Comptime `ConcatPatternView` on `str`, `ComptimeListPatternView` on `meta.List`,
+--    `MapPatternView` on `meta.Map<Symbol, Integer>`, and `TypePatternView`
+pure comptime fn comptime_concat_test(s: str) -> str {
+    s match {
+        "pre_" ++ rest => rest,
+        stem ++ "_suf" => stem,
+        _ => "none",
+    }
+}
+
+pure comptime fn comptime_list_test(xs: meta.List<Integer>) -> Integer {
+    xs match {
+        [a, b, ...rest] => a * 100 + b * 10 + rest.len(),
+        [only] => only,
+        [] => 0,
+        _ => -1,
+    }
+}
+
+pure comptime fn comptime_map_test() -> Integer {
+    var m = meta.Map<Symbol, Integer>.empty();
+    let _ = m.insert(.alpha, 7);
+    let _ = m.insert(.beta, 13);
+    let r1 = m match {
+        { missing: v, ... } => v,
+        { alpha: a, beta: b, ... } => a + b,
+        _ => -1,
+    };
+    r1
+}
+
+struct BoxedPairView {}
+
+comptime impl TypePatternView for BoxedPairView {
+    assoc Args: Type = Tuple<Type, Type>;
+
+    pure comptime fn type_pattern_view_destructure(target: Type) -> ?Tuple<Type, Type> {
+        if target == Tuple<i32, bool> {
+            (i32, bool)
+        } else if target == Tuple<u64, str> {
+            (u64, str)
+        } else {
+            null
+        }
+    }
+}
+
+pure comptime fn comptime_type_view_size(target: Type) -> usize {
+    target match {
+        BoxedPairView<A, B> => Type.size_of(A) + Type.size_of(B),
+        _ => 999usize,
+    }
+}
+
+pub fn main() -> i32 {
+    -- 1. Runtime `ListPatternView` on `Vec<i32>` & `Slice<i32>`
+    var v = Vec<i32>.new();
+    v.push(10i32);
+    v.push(20i32);
+    v.push(30i32);
+    v.push(40i32);
+    let list_r = v.ref match {
+        [a, b] => a + b,
+        [a, b, ...rest] => a + b + rest.len().as(i32),
+        _ => return 1i32,
+    };
+    if list_r != 32i32 { return 2i32; }
+
+    let sl = v.as_slice();
+    let sl_r = sl match {
+        [x0, x1, x2, x3] => x0 + x1 + x2 + x3,
+        _ => return 3i32,
+    };
+    if sl_r != 100i32 { return 4i32; }
+
+    -- 2. Runtime `ListPatternViewEndless`
+    let stream = CounterStream { start: 5i32 };
+    let (sa, sb, snext) = stream match {
+        [a, b, ...tail] => (a, b, tail.start),
+    };
+    if sa != 5i32 or sb != 6i32 or snext != 7i32 { return 5i32; }
+
+    -- 3. Runtime `RangePatternView` across all 5 range forms
+    if classify_score(Score { val: 5i32 }) != 1i32 { return 6i32; }
+    if classify_score(Score { val: 10i32 }) != 2i32 { return 7i32; }
+    if classify_score(Score { val: 20i32 }) != 2i32 { return 8i32; }
+    if classify_score(Score { val: 25i32 }) != 3i32 { return 9i32; }
+    if classify_score(Score { val: 30i32 }) != 4i32 { return 10i32; }
+    if classify_score(Score { val: 40i32 }) != 4i32 { return 11i32; }
+    if classify_score(Score { val: 99i32 }) != 5i32 { return 12i32; }
+
+    -- 4. Runtime `ConcatPatternView` on `str` (prefix, suffix, chained)
+    let c1 = "hello_world" match {
+        "hello_" ++ rest => rest,
+        _ => return 13i32,
+    };
+    if c1 != "world" { return 14i32; }
+
+    let c2 = "demo.fl" match {
+        stem ++ ".fl" => stem,
+        _ => return 15i32,
+    };
+    if c2 != "demo" { return 16i32; }
+
+    let c3 = "[core]" match {
+        "[" ++ inner ++ "]" => inner,
+        _ => return 17i32,
+    };
+    if c3 != "core" { return 18i32; }
+
+    -- 5. Runtime `MapPatternView` on `HashMap<str, i32>`
+    var hm = HashMap<str, i32>.new();
+    let _ = hm.insert("alpha", 11i32);
+    let _ = hm.insert("beta", 22i32);
+    let hm_r = hm.ref match {
+        { nope: x, ... } => x,
+        { alpha: a, beta: b, ... } => a + b,
+        _ => return 19i32,
+    };
+    if hm_r != 33i32 { return 20i32; }
+
+    -- 6. Runtime `StructPatternView` on `PackedPair`
+    let pp = PackedPair { bits: 99u64 * 10000u64 + 42u64 };
+    let (plo, phi) = pp match {
+        { lo: a, hi: b } => (a, b),
+    };
+    if plo != 42u32 or phi != 99u32 { return 21i32; }
+
+    -- 7. Comptime `ConcatPatternView`, `ComptimeListPatternView`, `MapPatternView`, `TypePatternView`
+    if comptime { comptime_concat_test("pre_abc") } != "abc" { return 22i32; }
+    if comptime { comptime_concat_test("xyz_suf") } != "xyz" { return 23i32; }
+    if comptime { comptime_list_test([2, 3, 4, 5]) }.as(i32) != 232i32 { return 24i32; }
+    if comptime { comptime_map_test() }.as(i32) != 20i32 { return 25i32; }
+    if comptime { comptime_type_view_size(Tuple<i32, bool>) } != 5usize { return 26i32; }
+    if comptime { comptime_type_view_size(u64) } != 999usize { return 27i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0010_pattern_protocols_pos", positive_source);
+
+    // Negative 1: `ListPatternViewEndless` MUST reject fixed-length list patterns without `...`
+    let endless_no_rest_source = r#"
+struct InfSeq {
+    base: i32,
+}
+
+impl ListPatternViewEndless for InfSeq {
+    assoc Element: Type = i32;
+    assoc Rest: Type = InfSeq;
+
+    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+        self.base.* + index.as(i32)
+    }
+
+    fn list_pattern_view_rest(*self, comptime start: usize) -> InfSeq {
+        InfSeq { base: self.base.* + start.as(i32) }
+    }
+}
+
+pub fn main() -> i32 {
+    let s = InfSeq { base: 0i32 };
+    s match {
+        [a, b] => a + b,
+    }
+}
+"#;
+    let neg1 = TempCase::new("issue_0010_endless_no_rest_neg");
+    let neg1_entry = neg1.write("main.fl", endless_no_rest_source);
+    let err1 = collect_check_err(
+        "issue_0010_endless_no_rest_neg",
+        &neg1_entry,
+        endless_no_rest_source,
+    );
+    assert!(
+        err1.contains("ListPatternViewEndless"),
+        "expected ListPatternViewEndless error, got:\n{err1}"
+    );
+
+    // Negative 2: `StructPatternView` MUST reject unknown field where `FieldType` returns `NoReturn`
+    let bad_struct_field_source = r#"
+struct VirtRec {
+    raw: u32,
+}
+
+pure comptime fn virt_rec_field_type(field: Symbol) -> Type {
+    field match {
+        .ok => u32,
+        _ => NoReturn,
+    }
+}
+
+impl StructPatternView for VirtRec {
+    assoc FieldType: pure comptime fn(Symbol) -> Type = virt_rec_field_type;
+
+    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {
+        inline if field == .ok {
+            self.raw.*
+        } else {
+            assumes false;
+            builtin.control.runtime_abort()
+        }
+    }
+}
+
+pub fn main() -> i32 {
+    let r = VirtRec { raw: 1u32 };
+    r match {
+        { bogus: x } => 0i32,
+    }
+}
+"#;
+    let neg2 = TempCase::new("issue_0010_bad_struct_view_field_neg");
+    let neg2_entry = neg2.write("main.fl", bad_struct_field_source);
+    let err2 = collect_check_err(
+        "issue_0010_bad_struct_view_field_neg",
+        &neg2_entry,
+        bad_struct_field_source,
+    );
+    assert!(
+        err2.contains("StructPatternView") && err2.contains("bogus"),
+        "expected StructPatternView unknown field error, got:\n{err2}"
+    );
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

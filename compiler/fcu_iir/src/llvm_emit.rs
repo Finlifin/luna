@@ -4460,7 +4460,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(self.emit_error_coerce(v, val_term, inst_ty_term));
                 }
                 let err_tag_info = match self.fcu.pool.view(inst_ty_term) {
-                    TermData::ErrorResult { errors, .. } if !errors.is_empty() => {
+                    TermData::ErrorResult { errors, result } if !errors.is_empty() => {
                         let tag_repr = self.error_tag_repr(&errors);
                         let canon_errs = self.canonical_error_order(errors);
                         let (tag_idx, err_term) = match conversion {
@@ -4472,11 +4472,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                             ErrorConversion::Embed | ErrorConversion::Product => (0u64, None),
                         };
-                        Some((tag_repr, tag_idx, err_term))
+                        Some((tag_repr, tag_idx, err_term, result))
                     }
                     _ => None,
                 };
-                let Some((tag_repr, err_tag_idx, err_term)) = err_tag_info else {
+                let Some((tag_repr, err_tag_idx, err_term, ok_result_term)) = err_tag_info else {
                     return Ok(v);
                 };
                 let slot = self.sink.build_alloca(inst_ty, "err_tmp");
@@ -4484,8 +4484,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.build_store(zero, slot);
                 self.emit_store_error_tag(tag_repr, inst_ty, slot, err_tag_idx, err_term);
                 if !self.is_void_term(val_term) {
+                    let pay_val = if conversion == ErrorConversion::Success
+                        && matches!(ctx.unit.inst_view(value), Some(IirInstView::OptionalAbsent))
+                        && val_term != ok_result_term
+                        && matches!(self.fcu.pool.view(ok_result_term), TermData::Optional(_))
+                    {
+                        let ok_ll_ty = self.lower_type(ok_result_term);
+                        if let TermData::Optional(inner) = self.fcu.pool.view(ok_result_term)
+                            && self.fcu.has_option_case_impl(inner)
+                        {
+                            self.emit_option_case_null(ctx, inner, ok_ll_ty)?
+                        } else {
+                            self.sink.const_null(ok_ll_ty)
+                        }
+                    } else {
+                        v
+                    };
                     let pay_ptr = self.sink.build_struct_gep(inst_ty, slot, 1, "err_pay_ptr");
-                    self.sink.build_store(v, pay_ptr);
+                    self.sink.build_store(pay_val, pay_ptr);
                 }
                 Ok(self.sink.build_load(inst_ty, slot, "err_val"))
             }

@@ -1983,9 +1983,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             | PatView::Or(fields) => fields.iter().any(|f| self.pat_binds_non_copy(f)),
             PatView::AnonRecord(fields) => fields.iter().any(|(_, p)| self.pat_binds_non_copy(p)),
-            PatView::Then { first, next, .. } => {
-                self.pat_binds_non_copy(first) || self.pat_binds_non_copy(next)
-            }
+            PatView::Then { first, .. } => self.pat_binds_non_copy(first),
             _ => false,
         }
     }
@@ -2023,7 +2021,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::Observe { local, inner } => {
-                state.declare_in_scope(local);
+                // `Observe` is a non-owning alias of the scrutinee: mark it live for
+                // reads/borrows inside pattern guards/`Then` expressions, but do NOT
+                // register it in scope cleanup (the scrutinee retains ownership and drop).
                 if let Some(track) = state.locals.get_mut(local.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(site);

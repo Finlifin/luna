@@ -6923,7 +6923,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                 }
 
-                let has_guards = arms.iter().any(|a| !a.guard.is_none());
+                let has_guards = arms
+                    .iter()
+                    .any(|a| !a.guard.is_none() || pat_contains_guard_or_then(body, a.pattern));
                 if !has_guards {
                     let outcome = eval_match_plan_dag(
                         self.host.pool(),
@@ -7750,6 +7752,33 @@ fn emit_term_into_builder(
             }
         }
         _ => builder.emit_lit_term(term, ty, span),
+    }
+}
+
+fn pat_contains_guard_or_then(body: &BodyIr, pat: body_ir::PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.patterns.view(pat) {
+        body_ir::PatView::Guard { .. } | body_ir::PatView::Then { .. } => true,
+        body_ir::PatView::Binding { inner, .. }
+        | body_ir::PatView::Observe { inner, .. }
+        | body_ir::PatView::OptionalPresent(inner)
+        | body_ir::PatView::ErrorResult { inner, .. }
+        | body_ir::PatView::Remap { pattern: inner, .. } => {
+            pat_contains_guard_or_then(body, inner)
+        }
+        body_ir::PatView::Tuple(fs)
+        | body_ir::PatView::TypeTuple(fs)
+        | body_ir::PatView::Variant { fields: fs, .. }
+        | body_ir::PatView::Record { fields: fs, .. }
+        | body_ir::PatView::NominalType { fields: fs, .. }
+        | body_ir::PatView::NormalForm { arguments: fs, .. }
+        | body_ir::PatView::Or(fs) => fs.iter().any(|p| pat_contains_guard_or_then(body, p)),
+        body_ir::PatView::AnonRecord(fs) => {
+            fs.iter().any(|(_, p)| pat_contains_guard_or_then(body, p))
+        }
+        _ => false,
     }
 }
 

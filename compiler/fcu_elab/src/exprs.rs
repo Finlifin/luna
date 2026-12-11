@@ -376,7 +376,21 @@ fn elaborate_expr_guarded(
         OwnedExprKind::Null => {
             let ty = match expected {
                 Some(exp) if matches!(elab.pool().view(exp.core), TermData::Optional(_)) => exp,
-                _ => {
+                Some(exp) => match elab.pool().view(exp.core) {
+                    TermData::ErrorResult { result, .. }
+                        if matches!(elab.pool().view(result), TermData::Optional(_)) =>
+                    {
+                        TypeRef::new(result, exp.env)
+                    }
+                    _ => {
+                        let inner = TermId::ANY_TYPE;
+                        TypeRef::from_closed(
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Optional(inner)),
+                        )
+                    }
+                },
+                None => {
                     let inner = TermId::ANY_TYPE;
                     TypeRef::from_closed(
                         elab.pool()
@@ -10335,7 +10349,7 @@ fn finish_decl_call_with_self(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_decl_call_full(
+pub(crate) fn finish_decl_call_full(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -20342,7 +20356,7 @@ fn build_lexical_capability_env(
     caps
 }
 
-fn find_trait_method_for_receiver(
+pub(crate) fn find_trait_method_for_receiver(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     recv_inf: semantic_pool::InferTermId,

@@ -928,6 +928,7 @@ pub enum OwnedPatternKind {
     Ref(OwnedPatId),
     Async(OwnedPatId),
     Not(OwnedPatId),
+    Concat(OwnedPatId, OwnedPatId),
     Invalid,
 }
 
@@ -2011,6 +2012,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::PatternKind::Ref(inner) => OwnedPatternKind::Ref(self.lower_pat(inner)),
             hir::PatternKind::Async(inner) => OwnedPatternKind::Async(self.lower_pat(inner)),
             hir::PatternKind::Not(inner) => OwnedPatternKind::Not(self.lower_pat(inner)),
+            hir::PatternKind::Concat(lhs, rhs) => {
+                OwnedPatternKind::Concat(self.lower_pat(lhs), self.lower_pat(rhs))
+            }
             _ => OwnedPatternKind::Invalid,
         };
         let id = OwnedPatId(self.out.pats.len() as u32);
@@ -5137,6 +5141,11 @@ fn enc_pat(e: &mut Enc, p: &OwnedPattern) {
             e.u8(25);
             e.u32(p.0);
         }
+        OwnedPatternKind::Concat(lhs, rhs) => {
+            e.u8(26);
+            e.u32(lhs.0);
+            e.u32(rhs.0);
+        }
         OwnedPatternKind::Invalid => e.u8(22),
     }
 }
@@ -5256,6 +5265,7 @@ fn dec_pat(d: &mut Dec<'_>) -> Result<OwnedPattern, String> {
         23 => OwnedPatternKind::Ref(OwnedPatId(d.u32()?)),
         24 => OwnedPatternKind::Async(OwnedPatId(d.u32()?)),
         25 => OwnedPatternKind::Not(OwnedPatId(d.u32()?)),
+        26 => OwnedPatternKind::Concat(OwnedPatId(d.u32()?), OwnedPatId(d.u32()?)),
         _ => return Err(format!("invalid pat tag {tag}")),
     };
     Ok(OwnedPattern {
