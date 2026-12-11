@@ -584,6 +584,13 @@ mod imp {
         get_enum_attribute_kind_for_name: unsafe extern "C" fn(*const c_char, usize) -> c_uint,
         create_enum_attribute:
             unsafe extern "C" fn(LLVMContextRef, c_uint, u64) -> LLVMAttributeRef,
+        create_string_attribute: unsafe extern "C" fn(
+            LLVMContextRef,
+            *const c_char,
+            c_uint,
+            *const c_char,
+            c_uint,
+        ) -> LLVMAttributeRef,
         add_attribute_at_index:
             unsafe extern "C" fn(LLVMValueRef, LLVMAttributeIndex, LLVMAttributeRef),
 
@@ -1202,6 +1209,7 @@ mod imp {
 
             get_enum_attribute_kind_for_name: sym!(c"LLVMGetEnumAttributeKindForName"),
             create_enum_attribute: sym!(c"LLVMCreateEnumAttribute"),
+            create_string_attribute: sym!(c"LLVMCreateStringAttribute"),
             add_attribute_at_index: sym!(c"LLVMAddAttributeAtIndex"),
 
             const_int: sym!(c"LLVMConstInt"),
@@ -2623,6 +2631,56 @@ mod imp {
                     ret_is_void,
                     call_conv: self.call_conv_code(eff_abi),
                 });
+
+            // Stamp `"target-cpu"` and `"target-features"` string attributes onto every
+            // defined function so ThinLTO `.flbc` bitcode preserves full native ISA features
+            // (AVX2 / AVX-512 / BMI2 / PCLMUL / NEON) during `ld.lld` LTO backend codegen!
+            if !info.value.is_null()
+                && let Some(active) = &self.active
+            {
+                let sym = &self.engine.sym;
+                if let Some(ref cpu) = self.options.cpu
+                    && !cpu.is_empty()
+                    && cpu != "native"
+                {
+                    let k = b"target-cpu";
+                    let v = cpu.as_bytes();
+                    unsafe {
+                        let attr = (sym.create_string_attribute)(
+                            active.context,
+                            k.as_ptr().cast(),
+                            k.len() as c_uint,
+                            v.as_ptr().cast(),
+                            v.len() as c_uint,
+                        );
+                        (sym.add_attribute_at_index)(
+                            info.value,
+                            LLVM_ATTRIBUTE_FUNCTION_INDEX,
+                            attr,
+                        );
+                    }
+                }
+                if let Some(ref attrs) = self.options.attrs
+                    && !attrs.is_empty()
+                {
+                    let k = b"target-features";
+                    let v = attrs.as_bytes();
+                    unsafe {
+                        let attr = (sym.create_string_attribute)(
+                            active.context,
+                            k.as_ptr().cast(),
+                            k.len() as c_uint,
+                            v.as_ptr().cast(),
+                            v.len() as c_uint,
+                        );
+                        (sym.add_attribute_at_index)(
+                            info.value,
+                            LLVM_ATTRIBUTE_FUNCTION_INDEX,
+                            attr,
+                        );
+                    }
+                }
+            }
 
             let id = LlvmFnId(self.functions.len() as u32);
             self.functions.push(FnEntry::Concrete(info));

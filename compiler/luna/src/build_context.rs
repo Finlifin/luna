@@ -67,6 +67,10 @@ impl TargetOptions {
     }
 
     pub fn effective_fcu_target(&self) -> fcu::FcuTargetSpec {
+        let is_native_host = self.target_triple.is_none()
+            && self.target_arch.is_none()
+            && self.target_os.is_none()
+            && self.target_pointer_bits.is_none();
         let mut spec = if let Some(ref triple) = self.target_triple {
             fcu::FcuTargetSpec::from_triple(triple)
         } else {
@@ -81,11 +85,18 @@ impl TargetOptions {
         if let Some(bits) = self.target_pointer_bits {
             spec.pointer_bits = bits;
         }
-        spec.features = self
-            .target_features
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
+        let mut merged_features = std::collections::BTreeMap::<String, bool>::new();
+        if is_native_host && matches!(self.target_cpu.as_deref(), None | Some("native")) {
+            let mut tc = crate::host::Toolchain::default();
+            tc.target_cpu = self.target_cpu.clone();
+            if let Ok(nbt) = tc.native_build_target() {
+                merged_features.extend(nbt.features);
+            }
+        }
+        for (k, v) in &self.target_features {
+            merged_features.insert(k.clone(), *v);
+        }
+        spec.features = merged_features.into_iter().collect();
         spec
     }
 

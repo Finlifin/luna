@@ -98,6 +98,7 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
 -- Scans `addr[0..len]` for the first byte needing JSON escaping or closing a
 -- JSON string: `b < 0x20 || b == '"' (0x22) || b == '\\' (0x5C)`.
 -- Returns the offset of the first such byte, or `len` if all bytes are clean.
+^attrs.compilation.inline_never
 pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
     var i: usize = 0usize;
 
@@ -182,6 +183,7 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
 -- speculative stores while checking `b < 0x20 || b == '"' || b == '\\'`.
 -- Returns the offset `k <= len` of the first byte needing escape (or `len` if all clean);
 -- bytes `dst[0..k]` are already written and valid, and all stores stay within `dst[0..len]`.
+^attrs.compilation.inline_never
 pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usize {
     var i: usize = 0usize;
 

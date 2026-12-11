@@ -151,7 +151,15 @@ impl FcuBuildOptions {
         } else if let Some(ref triple) = self.target_triple {
             FcuTargetSpec::from_triple(triple)
         } else {
-            FcuTargetSpec::host()
+            let mut spec = FcuTargetSpec::host();
+            if matches!(self.target_cpu.as_deref(), None | Some("native")) {
+                let mut tc = crate::host::Toolchain::default();
+                tc.target_cpu = self.target_cpu.clone();
+                if let Ok(nbt) = tc.native_build_target() {
+                    spec.features = nbt.features.into_iter().collect();
+                }
+            }
+            spec
         }
     }
 }
@@ -4129,14 +4137,24 @@ fn compute_package_merkle_keys(
     let mut keys = vec![[0u8; 32]; n];
 
     // Joint input hash for `{builtin, meta, attrs}` core SCC so mutual dependencies stay acyclic.
+    let mut sorted_features = target.features.clone();
+    sorted_features.sort_by(|a, b| a.0.cmp(&b.0));
+    let hash_target_features = |h: &mut Sha256| {
+        h.update(&(sorted_features.len() as u32).to_le_bytes());
+        for (k, v) in &sorted_features {
+            h.update(k.as_bytes());
+            h.update(&[u8::from(*v)]);
+        }
+    };
     let mut scc_hasher = Sha256::new();
-    scc_hasher.update(b"flurry-fcu-core-scc-v2:");
+    scc_hasher.update(b"flurry-fcu-core-scc-v3:");
     scc_hasher.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
     scc_hasher.update(&target.pointer_bits.to_le_bytes());
     scc_hasher.update(target.arch.as_bytes());
     scc_hasher.update(&[0u8]);
     scc_hasher.update(target.os.as_bytes());
     scc_hasher.update(&[0u8]);
+    hash_target_features(&mut scc_hasher);
     for (idx, pkg) in graph.packages.iter().enumerate() {
         if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
             scc_hasher.update(pkg.name.as_bytes());
@@ -4149,13 +4167,14 @@ fn compute_package_merkle_keys(
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v2:");
+        h.update(b"flurry-fcu-pkg-merkle-v3:");
         h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
         h.update(&target.pointer_bits.to_le_bytes());
         h.update(target.arch.as_bytes());
         h.update(&[0u8]);
         h.update(target.os.as_bytes());
         h.update(&[0u8]);
+        hash_target_features(&mut h);
         h.update(&pkg.resolution_id.to_le_bytes());
         h.update(pkg.name.as_bytes());
         h.update(&[0u8]);

@@ -1716,7 +1716,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 };
 
-                let canon_name = if binding.is_some() {
+                let is_type_layout_query =
+                    family == DeclId(0) && (101..=108).contains(&variant);
+                let canon_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
                     self.pt
                         .fcu
                         .pool
@@ -1744,6 +1746,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "mmap"
                             | "munmap"
                             | "mprotect"
+                            | "resume_raw"
+                            | "abort_raw"
+                            | "crosses_c_frame"
+                            | "origin_thread_id"
                     );
                 let is_alloc_by_name =
                     matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
@@ -1752,38 +1758,239 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     || op_short.starts_with("atomic_")
                     || matches!(
                         op_short,
-                        "fence" | "cmpxchg" | "volatile_read" | "volatile_write"
+                        "fence"
+                            | "compiler_fence"
+                            | "cmpxchg"
+                            | "cmpxchg_weak"
+                            | "volatile_read"
+                            | "volatile_write"
+                            | "pause"
+                            | "rdtsc"
+                            | "lfence"
+                            | "sfence"
+                            | "mfence"
                     );
                 let is_abort_by_name = canon_name.contains("Control.")
                     || matches!(
                         op_short,
                         "abort" | "panic" | "trap" | "runtime_abort" | "unreachable"
                     );
-                let is_mem_write = matches!(
-                    op_short,
-                    "raw_write"
-                        | "ptr_write"
-                        | "volatile_write"
-                        | "write_unaligned"
-                        | "copy"
-                        | "copy_nonoverlapping"
-                        | "set_bytes"
-                );
-                let is_mem_read = matches!(
-                    op_short,
-                    "raw_read"
-                        | "ptr_read"
-                        | "volatile_read"
-                        | "read_unaligned"
-                        | "compare_bytes"
-                        | "enum_variant_index"
-                );
+                let is_mem_write = op_short.starts_with("storeu_")
+                    || op_short.starts_with("storea_")
+                    || op_short.starts_with("prefetch")
+                    || matches!(
+                        op_short,
+                        "raw_write"
+                            | "ptr_write"
+                            | "volatile_write"
+                            | "write_unaligned"
+                            | "copy"
+                            | "copy_nonoverlapping"
+                            | "set_bytes"
+                    );
+                let is_mem_read = op_short.starts_with("loadu_")
+                    || op_short.starts_with("loada_")
+                    || matches!(
+                        op_short,
+                        "raw_read"
+                            | "ptr_read"
+                            | "volatile_read"
+                            | "read_unaligned"
+                            | "compare_bytes"
+                            | "enum_variant_index"
+                            | "str_byte"
+                            | "symbol_byte"
+                    );
                 let is_ptr_escape = matches!(
                     op_short,
                     "ptr_addr" | "raw_ptr" | "ptr_cast" | "borrow_str" | "enum_variant_field_ptr"
                 );
+                let is_known_pure_value_op = is_type_layout_query
+                    || matches!(
+                        op_short,
+                        // Pointer arithmetic / aggregate / string view / conversion ops
+                        "raw_ptr"
+                            | "ptr_addr"
+                            | "ptr_cast"
+                            | "borrow_str"
+                            | "uninit"
+                            | "zeroed"
+                            | "manually_drop_wrap"
+                            | "manually_drop_unwrap"
+                            | "str_byte_length"
+                            | "symbol_byte_length"
+                            | "str_slice"
+                            | "integer_representation"
+                            | "try_integer_convert"
+                            | "char_from_u32"
+                            | "char_to_u32"
+                            | "field_ptr"
+                            | "field_value"
+                            | "tuple_append"
+                            | "construct_struct"
+                            | "construct_enum"
+                            | "enum_variant_field_ptr"
+                            // Integer / bit / float math ops
+                            | "wrapping_add"
+                            | "wrapping_sub"
+                            | "wrapping_mul"
+                            | "bit_and"
+                            | "bit_or"
+                            | "bit_xor"
+                            | "wrapping_shl"
+                            | "shl"
+                            | "wrapping_shr"
+                            | "shr"
+                            | "ctlz"
+                            | "cttz"
+                            | "ctpop"
+                            | "bswap"
+                            | "bitreverse"
+                            | "fshl"
+                            | "fshr"
+                            | "add_sat"
+                            | "sub_sat"
+                            | "add_overflow"
+                            | "sub_overflow"
+                            | "mul_overflow"
+                            | "mul_high"
+                            | "min"
+                            | "max"
+                            | "abs"
+                            | "sqrt"
+                            | "floor"
+                            | "ceil"
+                            | "trunc"
+                            | "round"
+                            | "roundeven"
+                            | "rint"
+                            | "nearbyint"
+                            | "sin"
+                            | "cos"
+                            | "exp"
+                            | "exp2"
+                            | "log"
+                            | "log2"
+                            | "log10"
+                            | "fma"
+                            | "copysign"
+                            | "pow"
+                            | "minimum"
+                            | "maximum"
+                            | "minimumnum"
+                            | "maximumnum"
+                            | "isnan"
+                            | "isfinite"
+                            | "isinf"
+                            | "signbit"
+                            | "isnormal"
+                            | "issubnormal"
+                            | "powi"
+                            | "ldexp"
+                            | "tan"
+                            | "asin"
+                            | "acos"
+                            | "atan"
+                            | "sinh"
+                            | "cosh"
+                            | "tanh"
+                            | "asinh"
+                            | "acosh"
+                            | "atanh"
+                            | "cbrt"
+                            | "expm1"
+                            | "log1p"
+                            | "erf"
+                            | "erfc"
+                            | "tgamma"
+                            | "lgamma"
+                            | "atan2"
+                            | "hypot"
+                            | "fdim"
+                            | "nextafter"
+                            | "lgamma_sign"
+                            | "remquo_rem"
+                            | "remquo_quo"
+                            // Pure BMI / PCLMUL / SIMD register-only lane ops
+                            | "tzcnt64"
+                            | "blsr64"
+                            | "blsi64"
+                            | "pext64"
+                            | "pdep64"
+                            | "clmul_prefix_xor"
+                            | "pclmulqdq"
+                            | "splat_epi8"
+                            | "splat_epi8_256"
+                            | "splat_epi32"
+                            | "splat_epi64"
+                            | "vmovb2m"
+                            | "vpcmpeqb_mask"
+                            | "vpcmpltu8_mask"
+                            | "vpcmpgtu8_mask"
+                            | "vpcmpgtb_mask"
+                            | "pcmpeqb"
+                            | "pcmpeqb_256"
+                            | "vpcmpeqb"
+                            | "pcmpgtb"
+                            | "pcmpgtb_256"
+                            | "vpcmpgtb"
+                            | "pcmpltu8"
+                            | "pcmpltu8_256"
+                            | "vpcmpltu8"
+                            | "pand"
+                            | "pand_256"
+                            | "vpand"
+                            | "vpandq"
+                            | "por"
+                            | "por_256"
+                            | "vpor"
+                            | "vporq"
+                            | "pxor"
+                            | "pxor_256"
+                            | "vpxor"
+                            | "vpxorq"
+                            | "pandn"
+                            | "pandn_256"
+                            | "vpandn"
+                            | "paddb"
+                            | "paddb_256"
+                            | "vpaddb"
+                            | "psubb"
+                            | "psubb_256"
+                            | "vpsubb"
+                            | "pminub"
+                            | "vpminub"
+                            | "pmaxub"
+                            | "vpmaxub"
+                            | "pmovmskb"
+                            | "pmovmskb_256"
+                            | "vpmovmskb"
+                            | "pshufb"
+                            | "pshufb_256"
+                            | "vpshufb"
+                            | "psrl_nibble"
+                            | "psrl_nibble_256"
+                            | "vpsrl_nibble"
+                            | "paddd"
+                            | "vpaddd"
+                            | "psubd"
+                            | "vpsubd"
+                            | "addpd"
+                            | "vaddpd"
+                            | "subpd"
+                            | "vsubpd"
+                            | "mulpd"
+                            | "vmulpd"
+                            | "divpd"
+                            | "vdivpd"
+                    );
 
+                let mut classified = false;
                 if self.provider.is_system_intrinsic(family, variant, binding) {
+                    classified = true;
+                    mark_inputs_captured(&mut self.param_captured);
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.clears_no_sync = true;
                     self.record_footprint_guarded(
                         FootprintEntry {
                             kind: FootprintKind::System,
@@ -1795,11 +2002,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                 }
                 if is_system_by_name {
+                    classified = true;
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.memory_effect = MemoryEffect::Unknown;
                     self.output.clears_no_sync = true;
                 }
                 if self.provider.is_alloc_intrinsic(family, variant, binding) {
+                    self.output.memory_effect = MemoryEffect::Unknown;
                     let heap_id = state.alloc_heap_node(expr);
                     self.record_footprint_guarded(
                         FootprintEntry {
@@ -1826,15 +2035,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     return out;
                 }
                 if is_alloc_by_name {
+                    classified = true;
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
                 }
                 if self.provider.is_free_intrinsic(family, variant, binding) || is_free_by_name {
+                    classified = true;
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.clears_no_free = true;
                     self.output.memory_effect = MemoryEffect::Unknown;
                 }
                 if self.provider.is_sync_intrinsic(family, variant, binding) || is_sync_by_name {
+                    classified = true;
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.clears_no_sync = true;
                     self.output.memory_effect = MemoryEffect::Unknown;
@@ -1844,21 +2056,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .is_abort_or_trap_intrinsic(family, variant, binding)
                     || is_abort_by_name
                 {
+                    classified = true;
                     self.output.clears_no_trap = true;
                     self.output.memory_effect = MemoryEffect::Unknown;
                 }
                 if is_mem_write {
+                    classified = true;
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.memory_effect = MemoryEffect::Unknown;
                 } else if op_short == "enum_variant_index" {
+                    classified = true;
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
                 } else if is_mem_read {
+                    classified = true;
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                 }
                 if is_ptr_escape {
                     mark_inputs_captured(&mut self.param_captured);
+                }
+                // Soundness default: never assume an unrecognized intrinsic is memory-free.
+                if !classified && !is_known_pure_value_op {
+                    mark_inputs_captured(&mut self.param_captured);
+                    self.output.memory_effect = MemoryEffect::Unknown;
                 }
                 DepSet::new()
             }

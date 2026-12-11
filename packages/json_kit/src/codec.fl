@@ -104,6 +104,8 @@ where
     }
 }
 
+^attrs.compilation.cold
+^attrs.compilation.inline_never
 fn decode_custom_deserialize_fallback(comptime T: Type, reader: *JsonRawReader, saved_pos: usize, depth: usize, max_depth: usize) -> !DeserializeErr T
 where
     requires not Type.predicates.is_pointer(T),

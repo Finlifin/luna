@@ -1012,6 +1012,8 @@ impl JsonRawReader {
         json_raw_str_equals(raw_str, expected).use(json_err_to_deserialize_err)
     }
 
+    ^cold
+    ^attrs.compilation.inline_never
     pub fn key_equals(*self, key: RawKeySpan, expected: str) -> !DeserializeErr bool {
         if not key.has_escape {
             let exp_len = expected.len();
@@ -1154,14 +1156,19 @@ impl JsonRawReader {
         out
     }
 
+    ^cold
+    ^attrs.compilation.inline_never
     pub fn first_object_key_after_lbrace(*self) -> !DeserializeErr ?RawKeySpan {
         self.object_key_impl(false)
     }
 
+    ^cold
+    ^attrs.compilation.inline_never
     pub fn next_object_key(*self) -> !DeserializeErr ?RawKeySpan {
         self.object_key_impl(true)
     }
 
+    ^attrs.compilation.inline_never
     pub fn skip_value(*self, depth: usize, max_depth: usize) -> !DeserializeErr void {
         let e = self.end.*;
         var stack_bits: u64 = 0;
