@@ -1271,6 +1271,7 @@ pub fn term_contains_symbolic_binder(pool: &SemanticPool, term: TermId, depth: u
         | TermData::ComptimeFunction(inner)
         | TermData::UnsafeFunction(inner)
         | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. }
         | TermData::NormalFormFunction { inner, .. } => {
             term_contains_symbolic_binder(pool, inner, depth + 1)
         }

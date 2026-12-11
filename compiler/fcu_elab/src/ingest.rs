@@ -232,6 +232,9 @@ pub fn ingest_packages_into(
 
                     let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut system_abi_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut stdcall_abi_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut win64_abi_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut sysv64_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
                     for attr in &file_in.hir.definition_attributes {
                         if let hir::AttributeTarget::Definition(def_ow) = attr.target {
@@ -249,6 +252,15 @@ pub fn ingest_packages_into(
                                 c_abi_owners.insert(def_ow.def_id.raw());
                                 if s.contains(".system") {
                                     system_abi_owners.insert(def_ow.def_id.raw());
+                                }
+                                if s.contains(".stdcall") {
+                                    stdcall_abi_owners.insert(def_ow.def_id.raw());
+                                }
+                                if s.contains(".win64") {
+                                    win64_abi_owners.insert(def_ow.def_id.raw());
+                                }
+                                if s.contains(".sysv64") {
+                                    sysv64_abi_owners.insert(def_ow.def_id.raw());
                                 }
                             }
                             if s.contains("volatile") {
@@ -282,6 +294,24 @@ pub fn ingest_packages_into(
                         }
                         if system_abi_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::SYSTEM_ABI;
+                        }
+                        if stdcall_abi_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::STDCALL_ABI;
+                        }
+                        if win64_abi_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::WIN64_ABI;
+                        }
+                        if sysv64_abi_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::SYSV64_ABI;
+                        }
+                        if flags.contains(DeclFlags::C_ABI)
+                            && let hir::ItemKind::FnDeclaration(fn_sig) = &item.kind
+                            && fn_sig
+                                .params
+                                .last()
+                                .is_some_and(|p| matches!(p.ty.kind, hir::common::TyParamKind::Varadic(..)))
+                        {
+                            flags |= DeclFlags::C_VARIADIC;
                         }
                         if volatile_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::VOLATILE;

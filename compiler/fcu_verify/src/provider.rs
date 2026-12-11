@@ -684,6 +684,7 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::Function { .. }
         | TermData::PureFunction(_)
         | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
         | TermData::ComptimeFunction(_)
         | TermData::DomainMarker(_)
         | TermData::ValUnit
@@ -1049,7 +1050,9 @@ pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
     for _ in 0..8 {
         match fcu.pool.view(sig) {
             TermData::ComptimeFunction(_) | TermData::NormalFormFunction { .. } => return true,
-            TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => sig = inner,
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::AbiFunction { inner, .. } => sig = inner,
             _ => return false,
         }
     }
@@ -1075,7 +1078,8 @@ pub fn inspect_fn_signature(
             TermData::ComptimeFunction(inner) => {
                 sig = inner;
             }
-            TermData::NormalFormFunction { inner, .. } => {
+            TermData::NormalFormFunction { inner, .. }
+            | TermData::AbiFunction { inner, .. } => {
                 sig = inner;
             }
             _ => break,
@@ -1156,6 +1160,7 @@ fn estimate_type_size_rec(fcu: &Fcu, ty: TermId, depth: u32) -> Option<u32> {
         | TermData::Function { .. }
         | TermData::PureFunction(_)
         | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
         | TermData::ComptimeFunction(_) => Some(ptr_bytes),
         TermData::TraitObject { .. } => Some(ptr_bytes * 2),
         TermData::Optional(inner) => {

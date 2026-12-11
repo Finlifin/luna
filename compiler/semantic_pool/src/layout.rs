@@ -843,7 +843,9 @@ fn layout_with_niche_at(
                 }),
             })
         }
-        TermData::UnsafeFunction(inner) | TermData::PureFunction(inner) => {
+        TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. } => {
             layout_with_niche_at(world, inner, depth + 1, visiting, fuel)
         }
         TermData::Function { params, .. } => {
@@ -1203,7 +1205,9 @@ fn bit_width_at(
                 .ok_or(LayoutError::TargetRequired)?
                 .pointer_bits(),
         )),
-        TermData::UnsafeFunction(inner) | TermData::PureFunction(inner) => {
+        TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. } => {
             bit_width_at(world, inner, depth + 1, visiting, fuel)
         }
         TermData::Function { params, .. } => {
@@ -1378,7 +1382,8 @@ fn needs_drop_at(
         | TermData::Pointer(_)
         | TermData::Function { .. }
         | TermData::UnsafeFunction(_)
-        | TermData::PureFunction(_) => Ok(false),
+        | TermData::PureFunction(_)
+        | TermData::AbiFunction { .. } => Ok(false),
 
         TermData::TraitObject { .. } => Ok(true),
         TermData::Optional(inner) => {

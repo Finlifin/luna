@@ -280,7 +280,9 @@ fn validate_object_safe_method_sig(
     sig: TermId,
 ) -> Result<(), ObjectSafetyError> {
     let fn_core = match pool.view(sig) {
-        TermData::PureFunction(i) | TermData::UnsafeFunction(i) => i,
+        TermData::PureFunction(i)
+        | TermData::UnsafeFunction(i)
+        | TermData::AbiFunction { inner: i, .. } => i,
         _ => sig,
     };
     let TermData::Function { params, result } = pool.view(fn_core) else {

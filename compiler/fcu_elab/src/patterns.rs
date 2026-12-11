@@ -1725,6 +1725,7 @@ pub fn elaborate_pattern(
                             TermData::ComptimeFunction(inner)
                             | TermData::PureFunction(inner)
                             | TermData::UnsafeFunction(inner)
+                            | TermData::AbiFunction { inner, .. }
                             | TermData::NormalFormFunction { inner, .. } => cur = inner,
                             TermData::Function { params, .. } => {
                                 for p in params {
@@ -2107,6 +2108,7 @@ fn try_elaborate_case_view_pattern(
                 TermData::PureFunction(i)
                 | TermData::UnsafeFunction(i)
                 | TermData::ComptimeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
                 | TermData::NormalFormFunction { inner: i, .. } => cur = i,
                 _ => break,
             }

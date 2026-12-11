@@ -64,6 +64,10 @@ pub enum HeadKey {
     ComptimeFunction,
     UnsafeFunction,
     PureFunction,
+    AbiFunction {
+        abi: semantic_pool::AbiKind,
+        variadic: bool,
+    },
     NormalFormFunction(Option<u32>),
     Nominal {
         decl: DeclId,
@@ -145,6 +149,7 @@ impl HeadKey {
             | Self::ComptimeFunction
             | Self::UnsafeFunction
             | Self::PureFunction
+            | Self::AbiFunction { .. }
             | Self::NormalFormFunction(_)
             | Self::Nominal { .. }
             | Self::TraitObject { .. }
@@ -188,6 +193,7 @@ impl HeadKey {
             | Self::ComptimeFunction
             | Self::UnsafeFunction
             | Self::PureFunction
+            | Self::AbiFunction { .. }
             | Self::NormalFormFunction(_)
             | Self::Nominal { .. }
             | Self::TraitObject { .. }
@@ -708,6 +714,24 @@ impl EGraph {
                     depth + 1,
                 )?);
                 Some(HeadKey::PureFunction)
+            }
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => {
+                let cenv = child_env_for(world.pool(), inner);
+                children.push(self.intern_type_ref_inner(
+                    world,
+                    stack,
+                    TypeRef {
+                        core: inner,
+                        env: cenv,
+                    },
+                    budget,
+                    depth + 1,
+                )?);
+                Some(HeadKey::AbiFunction { abi, variadic })
             }
             TermData::NormalFormFunction {
                 inner,
@@ -1454,6 +1478,7 @@ fn collect_referenced_runtime_holes(pool: &SemanticPool, root: TermId) -> FxHash
             | TermData::ComptimeFunction(x)
             | TermData::UnsafeFunction(x)
             | TermData::PureFunction(x)
+            | TermData::AbiFunction { inner: x, .. }
             | TermData::NormalFormFunction { inner: x, .. }
             | TermData::RuntimeField { base: x, .. } => stack.push(x),
             TermData::Nominal { args, .. }
@@ -1530,6 +1555,7 @@ fn term_has_bound(pool: &SemanticPool, root: TermId) -> bool {
             | TermData::ComptimeFunction(x)
             | TermData::UnsafeFunction(x)
             | TermData::PureFunction(x)
+            | TermData::AbiFunction { inner: x, .. }
             | TermData::NormalFormFunction { inner: x, .. } => stack.push(x),
             TermData::Nominal { args, .. }
             | TermData::TraitObject { args, .. }

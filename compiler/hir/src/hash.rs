@@ -172,6 +172,9 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::TypeOf(inner)
         | ExprKind::MultiDeref(inner)
         | ExprKind::DstDeref(inner) => expr_contains_placeholder(inner),
+        ExprKind::Attributed(attr, target) => {
+            expr_contains_placeholder(attr) || expr_contains_placeholder(target)
+        }
         ExprKind::TyClosure(a, b)
         | ExprKind::TyFnArrow(a, b)
         | ExprKind::ErrorQualifiedType(a, b)
@@ -1985,6 +1988,11 @@ impl<'a> HashCtx<'a> {
             ExprKind::DstDeref(e) => {
                 self.tag(b"e:dst-deref");
                 self.hash_expr(e);
+            }
+            ExprKind::Attributed(attr, target) => {
+                self.tag(b"e:attributed");
+                self.hash_expr(attr);
+                self.hash_expr(target);
             }
             ExprKind::Invalid => self.tag(b"e:invalid"),
         }

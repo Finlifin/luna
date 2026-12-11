@@ -273,6 +273,8 @@ pub enum ExprKind<'hir> {
     TypeOf(&'hir Expr<'hir>),
     MultiDeref(&'hir Expr<'hir>),
     DstDeref(&'hir Expr<'hir>),
+    /// Attribute prefix on a type/expression (e.g. `^attrs.abi(.c) unsafe fn(...) -> ...`).
+    Attributed(&'hir Expr<'hir>, &'hir Expr<'hir>),
 
     Invalid,
 }

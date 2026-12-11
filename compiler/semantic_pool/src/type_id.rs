@@ -432,6 +432,18 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 d.digest32(&id);
                 Ok(d.finish())
             }
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => {
+                let mut d = CanonicalDigest::new(b"abi-fn");
+                d.u8(abi as u8);
+                d.u8(u8::from(variadic));
+                let id = self.type_digest(inner, depth + 1)?;
+                d.digest32(&id);
+                Ok(d.finish())
+            }
             TermData::Closure {
                 environment,
                 signature,

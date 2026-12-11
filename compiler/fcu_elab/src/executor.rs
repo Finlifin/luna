@@ -2840,6 +2840,7 @@ fn unpack_fn_sig_types(pool: &semantic_pool::SemanticPool, sig: TermId) -> (Vec<
             TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
             TermData::Function { params, result } => {
                 return (params.iter().map(|p| p.ty).collect(), result);
@@ -3034,6 +3035,7 @@ fn term_mentions_clause_indices(
         | TermData::PureFunction(t)
         | TermData::UnsafeFunction(t)
         | TermData::ComptimeFunction(t)
+        | TermData::AbiFunction { inner: t, .. }
         | TermData::NormalFormFunction { inner: t, .. } => {
             term_mentions_clause_indices(pool, t, target_depth, indices, rec_depth + 1)
         }

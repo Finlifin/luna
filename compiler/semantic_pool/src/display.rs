@@ -108,6 +108,27 @@ impl fmt::Display for TermDisplay<'_> {
             TermData::PureFunction(inner) => {
                 write!(f, "(pure-function {})", TermDisplay(pool, inner))
             }
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => {
+                if variadic {
+                    write!(
+                        f,
+                        "(abi-function {} variadic {})",
+                        abi.sym_str(),
+                        TermDisplay(pool, inner)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "(abi-function {} {})",
+                        abi.sym_str(),
+                        TermDisplay(pool, inner)
+                    )
+                }
+            }
             TermData::NormalFormFunction {
                 inner,
                 collector_index: None,

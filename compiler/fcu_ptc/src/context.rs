@@ -582,6 +582,7 @@ pub fn type_head_key(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
         | TermData::ComptimeFunction(_)
         | TermData::UnsafeFunction(_)
         | TermData::PureFunction(_)
+        | TermData::AbiFunction { .. }
         | TermData::NormalFormFunction { .. } => TypeHeadKey::new(TypeHeadKind::Function, 0),
         TermData::Closure { .. } | TermData::ContextualClosure { .. } => {
             TypeHeadKey::new(TypeHeadKind::Closure, 0)

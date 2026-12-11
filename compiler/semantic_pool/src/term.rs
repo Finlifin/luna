@@ -373,6 +373,54 @@ pub struct BitVecData {
     pub words: SmallVec<[u32; 2]>,
 }
 
+/// Foreign calling convention attached to a function pointer type (`^attrs.abi(...) fn(...)`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AbiKind {
+    C = 0,
+    System = 1,
+    Stdcall = 2,
+    Win64 = 3,
+    Sysv64 = 4,
+}
+
+impl AbiKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::C),
+            1 => Some(Self::System),
+            2 => Some(Self::Stdcall),
+            3 => Some(Self::Win64),
+            4 => Some(Self::Sysv64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_sym_str(s: &str) -> Option<Self> {
+        match s {
+            "c" => Some(Self::C),
+            "system" => Some(Self::System),
+            "stdcall" => Some(Self::Stdcall),
+            "win64" => Some(Self::Win64),
+            "sysv64" => Some(Self::Sysv64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn sym_str(self) -> &'static str {
+        match self {
+            Self::C => "c",
+            Self::System => "system",
+            Self::Stdcall => "stdcall",
+            Self::Win64 => "win64",
+            Self::Sysv64 => "sysv64",
+        }
+    }
+}
+
 /// Borrowed input key for zero-allocation term interning into [`crate::SemanticPool`].
 #[derive(Clone, Debug)]
 pub enum TermKey<'a> {
@@ -384,6 +432,11 @@ pub enum TermKey<'a> {
     ComptimeFunction(TermId),
     UnsafeFunction(TermId),
     PureFunction(TermId),
+    AbiFunction {
+        abi: AbiKind,
+        variadic: bool,
+        inner: TermId,
+    },
     NormalFormFunction {
         inner: TermId,
         collector_index: Option<u32>,
@@ -586,6 +639,11 @@ pub enum TermData {
     ComptimeFunction(TermId),
     UnsafeFunction(TermId),
     PureFunction(TermId),
+    AbiFunction {
+        abi: AbiKind,
+        variadic: bool,
+        inner: TermId,
+    },
     NormalFormFunction {
         inner: TermId,
         collector_index: Option<u32>,

@@ -882,8 +882,10 @@ impl RawTag {
 
     pub const REFINED_TRAIT: Self = Self(72);
 
+    pub const ABI_FUNCTION: Self = Self(73);
+
     /// Highest currently assigned tag value.
-    pub const MAX_KNOWN: u8 = 72;
+    pub const MAX_KNOWN: u8 = 73;
 
     #[inline(always)]
     pub const fn is_known(self) -> bool {
@@ -938,6 +940,8 @@ impl RawTag {
                 | 69
                 | 70
                 | 71
+                | 72
+                | 73
         )
     }
 }

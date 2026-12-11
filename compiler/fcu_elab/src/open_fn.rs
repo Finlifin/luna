@@ -558,6 +558,7 @@ fn extract_fn_sig_parts(
             TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
             TermData::Function { params, result } => {
                 let ps = params.iter().map(|p| p.ty).collect();

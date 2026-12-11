@@ -121,6 +121,8 @@ pub struct ResolvedCalleeSpec {
     /// `None` for external C/FFI declarations whose parameter types are inferred at the callsite.
     pub param_tys: Option<Vec<ResolvedLlvmType>>,
     pub ret_ty: Option<ResolvedLlvmType>,
+    pub is_variadic: bool,
+    pub is_weak: bool,
 }
 
 /// Maps per-caller `callee_idx` slots and cross-CGU `external_decls` to their exact
@@ -160,6 +162,8 @@ impl CguSymbolResolver {
                     abi: u.link_attrs.abi,
                     param_tys: Some(param_tys),
                     ret_ty: Some(ret_ty),
+                    is_variadic: u.link_attrs.is_variadic,
+                    is_weak: u.link_attrs.is_weak,
                 });
         }
 
@@ -234,6 +238,10 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         .unwrap_or_else(DeclAttrBits::empty);
 
     let is_c = flags.contains(DeclFlags::C_ABI)
+        || flags.contains(DeclFlags::SYSTEM_ABI)
+        || flags.contains(DeclFlags::STDCALL_ABI)
+        || flags.contains(DeclFlags::WIN64_ABI)
+        || flags.contains(DeclFlags::SYSV64_ABI)
         || attrs.contains(DeclAttrBits::EXPORT_C)
         || attrs.contains(DeclAttrBits::NO_MANGLE);
 
@@ -281,6 +289,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                         TermData::PureFunction(inner)
                         | TermData::UnsafeFunction(inner)
                         | TermData::ComptimeFunction(inner)
+                        | TermData::AbiFunction { inner, .. }
                         | TermData::NormalFormFunction { inner, .. } => cur = inner,
                         _ => break,
                     }
@@ -294,7 +303,13 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
     ResolvedCalleeSpec {
         symbol,
-        abi: if flags.contains(DeclFlags::SYSTEM_ABI) {
+        abi: if flags.contains(DeclFlags::STDCALL_ABI) {
+            CallConv::Stdcall
+        } else if flags.contains(DeclFlags::WIN64_ABI) {
+            CallConv::Win64
+        } else if flags.contains(DeclFlags::SYSV64_ABI) {
+            CallConv::Sysv64
+        } else if flags.contains(DeclFlags::SYSTEM_ABI) {
             CallConv::System
         } else if is_c {
             CallConv::C
@@ -303,6 +318,8 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         },
         param_tys,
         ret_ty,
+        is_variadic: flags.contains(DeclFlags::C_VARIADIC),
+        is_weak: flags.contains(DeclFlags::WEAK_LINKAGE),
     }
 }
 
@@ -452,6 +469,8 @@ mod imp {
 
     const LLVM_C_CALL_CONV: c_uint = 0;
     const LLVM_X86_STDCALL_CALL_CONV: c_uint = 64;
+    const LLVM_X86_64_SYSV_CALL_CONV: c_uint = 78;
+    const LLVM_WIN64_CALL_CONV: c_uint = 79;
 
     const LLVM_FAST_CALL_CONV: c_uint = 8;
 
@@ -462,6 +481,8 @@ mod imp {
     const LLVM_INTERNAL_LINKAGE: c_int = 8;
 
     const LLVM_PRIVATE_LINKAGE: c_int = 9;
+
+    const LLVM_EXTERNAL_WEAK_LINKAGE: c_int = 12;
 
     const LLVM_ATTRIBUTE_FUNCTION_INDEX: LLVMAttributeIndex = u32::MAX;
 
@@ -2007,6 +2028,9 @@ mod imp {
                         LLVM_C_CALL_CONV
                     }
                 }
+                CallConv::Stdcall => LLVM_X86_STDCALL_CALL_CONV,
+                CallConv::Win64 => LLVM_WIN64_CALL_CONV,
+                CallConv::Sysv64 => LLVM_X86_64_SYSV_CALL_CONV,
                 CallConv::FlurryFast => LLVM_FAST_CALL_CONV,
             }
         }
@@ -2095,6 +2119,28 @@ mod imp {
             ret_llvm_ty: LLVMTypeRef,
             ret_is_void: bool,
         ) -> Option<ConcreteFnInfo> {
+            self.get_or_declare_concrete_fn_ext(
+                symbol,
+                abi,
+                param_llvm_tys,
+                ret_llvm_ty,
+                ret_is_void,
+                false,
+                false,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn get_or_declare_concrete_fn_ext(
+            &mut self,
+            symbol: &str,
+            abi: CallConv,
+            param_llvm_tys: &[LLVMTypeRef],
+            ret_llvm_ty: LLVMTypeRef,
+            ret_is_void: bool,
+            is_variadic: bool,
+            is_weak: bool,
+        ) -> Option<ConcreteFnInfo> {
             if let Some(existing) = self.resolved_fn_cache.get(symbol) {
                 return Some(existing.clone());
             }
@@ -2111,7 +2157,7 @@ mod imp {
                         params.as_mut_ptr()
                     },
                     params.len() as c_uint,
-                    0,
+                    c_int::from(is_variadic),
                 )
             };
             let existing = unsafe { (sym.get_named_function)(active.module, c_sym.as_ptr()) };
@@ -2121,9 +2167,14 @@ mod imp {
                 unsafe { (sym.add_function)(active.module, c_sym.as_ptr(), fn_ty) }
             };
             let cc = self.call_conv_code(abi);
+            let linkage = if is_weak {
+                LLVM_EXTERNAL_WEAK_LINKAGE
+            } else {
+                LLVM_EXTERNAL_LINKAGE
+            };
             unsafe {
                 (sym.set_function_call_conv)(fn_val, cc);
-                (sym.set_linkage)(fn_val, LLVM_EXTERNAL_LINKAGE);
+                (sym.set_linkage)(fn_val, linkage);
             }
             let actual_fn_ty = unsafe { (sym.global_get_value_type)(fn_val) };
             let info = ConcreteFnInfo {
@@ -2537,7 +2588,7 @@ mod imp {
                 .and_then(|r| r.resolve_symbol(symbol))
                 .cloned();
 
-            let (eff_abi, eff_params, eff_ret_ty, eff_ret_is_void) =
+            let (eff_abi, eff_params, eff_ret_ty, eff_ret_is_void, eff_vararg, eff_weak) =
                 if let Some(spec) = resolved_spec {
                     if let (Some(ptys), Some(rty)) = (spec.param_tys, spec.ret_ty) {
                         let param_ids: Vec<LlvmTypeId> =
@@ -2550,6 +2601,8 @@ mod imp {
                             p_llvm,
                             self.get_raw_type(ret_id),
                             self.is_void_type(ret_id),
+                            spec.is_variadic,
+                            spec.is_weak,
                         )
                     } else {
                         let p_llvm: Vec<LLVMTypeRef> =
@@ -2559,6 +2612,8 @@ mod imp {
                             p_llvm,
                             self.get_raw_type(ret_ty),
                             self.is_void_type(ret_ty),
+                            spec.is_variadic,
+                            spec.is_weak,
                         )
                     }
                 } else {
@@ -2569,16 +2624,20 @@ mod imp {
                         p_llvm,
                         self.get_raw_type(ret_ty),
                         self.is_void_type(ret_ty),
+                        false,
+                        false,
                     )
                 };
 
             let info = self
-                .get_or_declare_concrete_fn(
+                .get_or_declare_concrete_fn_ext(
                     symbol,
                     eff_abi,
                     &eff_params,
                     eff_ret_ty,
                     eff_ret_is_void,
+                    eff_vararg,
+                    eff_weak,
                 )
                 .unwrap_or(ConcreteFnInfo {
                     value: null_mut(),
@@ -2968,9 +3027,15 @@ mod imp {
                         (Vec::new(), self.get_raw_type(void_id), true)
                     }
                 };
-                if let Some(info) =
-                    self.get_or_declare_concrete_fn(&spec.symbol, spec.abi, &p_llvm, r_llvm, r_void)
-                {
+                if let Some(info) = self.get_or_declare_concrete_fn_ext(
+                    &spec.symbol,
+                    spec.abi,
+                    &p_llvm,
+                    r_llvm,
+                    r_void,
+                    spec.is_variadic,
+                    spec.is_weak,
+                ) {
                     return self.push_val(info.value);
                 }
             }
@@ -4177,12 +4242,14 @@ mod imp {
                             let _ = fallback_ret_ty;
                             (self.get_raw_type(ret_ty), self.is_void_type(ret_ty))
                         };
-                        self.get_or_declare_concrete_fn(
+                        self.get_or_declare_concrete_fn_ext(
                             &spec.symbol,
                             spec.abi,
                             &p_llvm,
                             r_llvm,
                             r_void,
+                            spec.is_variadic,
+                            spec.is_weak,
                         )
                     } else {
                         let sym = &self.engine.sym;
@@ -4286,6 +4353,68 @@ mod imp {
                     },
                     arg_tys.len() as c_uint,
                     0,
+                )
+            };
+            let c_name = if ret_is_void {
+                CString::new("").unwrap()
+            } else {
+                Self::to_cstring(name)
+            };
+            let call_inst = unsafe {
+                (sym.build_call2)(
+                    active.builder,
+                    fn_ty,
+                    callee_val,
+                    if arg_vals.is_empty() {
+                        null_mut()
+                    } else {
+                        arg_vals.as_mut_ptr()
+                    },
+                    arg_vals.len() as c_uint,
+                    c_name.as_ptr(),
+                )
+            };
+            let cc = self.call_conv_code(abi);
+            unsafe { (sym.set_instruction_call_conv)(call_inst, cc) };
+            if ret_is_void {
+                self.const_null(ret_ty)
+            } else {
+                self.push_val(call_inst)
+            }
+        }
+
+        fn build_indirect_variadic_call_with_cc(
+            &mut self,
+            fn_ptr: LlvmValId,
+            abi: CallConv,
+            fixed_arg_count: usize,
+            args: &[LlvmValId],
+            ret_ty: LlvmTypeId,
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let callee_val = self.get_val(fn_ptr);
+            let mut arg_vals: Vec<LLVMValueRef> = args.iter().map(|&a| self.get_val(a)).collect();
+            let fixed_n = fixed_arg_count.min(arg_vals.len());
+            let mut fixed_tys: Vec<LLVMTypeRef> = arg_vals[..fixed_n]
+                .iter()
+                .map(|&v| unsafe { (sym.type_of)(v) })
+                .collect();
+            let ret_llvm = self.get_raw_type(ret_ty);
+            let ret_is_void = self.is_void_type(ret_ty);
+            let fn_ty = unsafe {
+                (sym.function_type)(
+                    ret_llvm,
+                    if fixed_tys.is_empty() {
+                        null_mut()
+                    } else {
+                        fixed_tys.as_mut_ptr()
+                    },
+                    fixed_tys.len() as c_uint,
+                    1,
                 )
             };
             let c_name = if ret_is_void {

@@ -783,6 +783,7 @@ impl<'a> VerifyCtx<'a> {
             | TermData::ComptimeFunction(a)
             | TermData::UnsafeFunction(a)
             | TermData::PureFunction(a)
+            | TermData::AbiFunction { inner: a, .. }
             | TermData::NormalFormFunction { inner: a, .. }
             | TermData::RuntimeField { base: a, .. } => {
                 self.check_term(location, a, binder_depth);

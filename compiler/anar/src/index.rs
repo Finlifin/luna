@@ -2138,6 +2138,10 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::TacticArgument(inner) => {
                 self.walk_expr(ctx, inner, false);
             }
+            ExprKind::Attributed(attr, target) => {
+                self.walk_expr(ctx, attr, false);
+                self.walk_expr(ctx, target, false);
+            }
             ExprKind::LiteralConversion { literal, .. } => {
                 self.walk_expr(ctx, literal, false);
             }
@@ -2788,6 +2792,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::Deref(inner)
             | ExprKind::MultiDeref(inner)
             | ExprKind::DstDeref(inner)
+            | ExprKind::Attributed(_, inner)
             | ExprKind::OptionPropagate(inner)
             | ExprKind::ErrorPropagate(inner)
             | ExprKind::EffectRequest(inner)

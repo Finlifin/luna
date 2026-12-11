@@ -58,8 +58,8 @@ pub use shard::{
     Shard,
 };
 pub use term::{
-    BigIntData, BitVecData, DecimalData, DomainMarker, EffectOp, EffectOpRef, ParamSpec, Primitive,
-    TermData, TermKey,
+    AbiKind, BigIntData, BitVecData, DecimalData, DomainMarker, EffectOp, EffectOpRef, ParamSpec,
+    Primitive, TermData, TermKey,
 };
 pub use type_id::{
     CanonicalDigest, ConcreteEnumInfoIds, ConcreteStructInfoIds, ConcreteVariantInfoIds,

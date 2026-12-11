@@ -399,7 +399,9 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
                                     is_ct_sig = true;
                                     break;
                                 }
-                                TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => {
+                                TermData::PureFunction(inner)
+                                | TermData::UnsafeFunction(inner)
+                                | TermData::AbiFunction { inner, .. } => {
                                     cur = inner;
                                 }
                                 _ => break,

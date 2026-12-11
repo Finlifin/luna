@@ -674,6 +674,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                             TermData::ComptimeFunction(i)
                                             | TermData::PureFunction(i)
                                             | TermData::UnsafeFunction(i)
+                                            | TermData::AbiFunction { inner: i, .. }
                                             | TermData::NormalFormFunction { inner: i, .. } => {
                                                 sig_cur = i
                                             }
@@ -2771,7 +2772,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 match self.pool().view(cur) {
                     TermData::PureFunction(i)
                     | TermData::UnsafeFunction(i)
-                    | TermData::ComptimeFunction(i) => cur = i,
+                    | TermData::ComptimeFunction(i)
+                    | TermData::AbiFunction { inner: i, .. } => cur = i,
                     TermData::NormalFormFunction {
                         collector_index, ..
                     } => {

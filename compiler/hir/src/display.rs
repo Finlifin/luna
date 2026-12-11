@@ -1078,6 +1078,9 @@ impl Display for ExprKind<'_> {
             Self::TypeOf(value) => form!(f, "type-of", "value" => value),
             Self::MultiDeref(value) => form!(f, "multi-deref", "value" => value),
             Self::DstDeref(value) => form!(f, "dst-deref", "value" => value),
+            Self::Attributed(attr, target) => {
+                form!(f, "attributed", "attr" => attr, "target" => target)
+            }
             Self::Invalid => form!(f, "invalid"),
         }
     }

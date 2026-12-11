@@ -198,11 +198,13 @@ fn can_coerce_payload(
             TermData::Function { .. }
             | TermData::PureFunction(_)
             | TermData::UnsafeFunction(_)
+            | TermData::AbiFunction { .. }
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. },
             TermData::Function { .. }
             | TermData::PureFunction(_)
             | TermData::UnsafeFunction(_)
+            | TermData::AbiFunction { .. }
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. },
         ) => true,
@@ -3153,6 +3155,18 @@ fn elaborate_expr_guarded(
                 .emit_type_value(TypeRef::from_closed(t), ty_ty, range);
             Ok((e, ty_ty))
         }
+        OwnedExprKind::Attributed(attr_expr, target_expr) => {
+            if crate::sigs::extract_type_abi_attr(file, *attr_expr).is_some() {
+                let scope = current_type_scope(elab);
+                let t = eval_type_expr(exec, elab.pt, file, expr_id, &scope)?;
+                let ty_ty = TypeRef::from_closed(TermId::TYPE);
+                let e = elab
+                    .body
+                    .emit_type_value(TypeRef::from_closed(t), ty_ty, range);
+                return Ok((e, ty_ty));
+            }
+            elaborate_expr(exec, elab, file, *target_expr, expected)
+        }
         OwnedExprKind::DstDeref(inner) => {
             if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                 let diag = elab.emit_error(
@@ -5404,6 +5418,7 @@ fn extract_effect_op_sig(
             TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
             _ => break,
         }
@@ -5466,6 +5481,7 @@ fn effect_op_abi(
             TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
             _ => break,
         }
@@ -10107,9 +10123,20 @@ fn elaborate_call_expr(
         }
     }
     let (callee_e, callee_ty) = elaborate_expr(exec, elab, file, callee_id, None)?;
+    let (callee_is_abi_variadic, callee_unwrapped_for_safety) = match elab.pool().view(callee_ty.core)
+    {
+        TermData::AbiFunction {
+            variadic, inner, ..
+        } => (variadic, inner),
+        _ => (false, callee_ty.core),
+    };
     if !elab.undo.in_speculative_probe() {
         let callee_view = elab.pool().view(callee_ty.core);
-        if matches!(callee_view, TermData::UnsafeFunction(_)) && !is_in_unsafe_or_exempt(elab) {
+        if matches!(
+            elab.pool().view(callee_unwrapped_for_safety),
+            TermData::UnsafeFunction(_)
+        ) && !is_in_unsafe_or_exempt(elab)
+        {
             let diag = elab.emit_error(
                 span,
                 Some(2262),
@@ -10149,16 +10176,27 @@ fn elaborate_call_expr(
         TermData::Function { .. }
             | TermData::PureFunction(_)
             | TermData::UnsafeFunction(_)
+            | TermData::AbiFunction { .. }
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. }
     );
     let (param_tys, ret_ty) = extract_callable_sig(elab.pool(), callee_ty.core);
-    if callee_is_explicit_fn && !elab.undo.in_speculative_probe() && args.len() != param_tys.len() {
+    let wrong_arity = if callee_is_abi_variadic {
+        args.len() < param_tys.len()
+    } else {
+        args.len() != param_tys.len()
+    };
+    if callee_is_explicit_fn && !elab.undo.in_speculative_probe() && wrong_arity {
         let diag = elab.emit_error(
             span,
             Some(2267),
             format!(
-                "wrong number of arguments in indirect call: expected {}, found {}",
+                "wrong number of arguments in indirect call: expected {}{}, found {}",
+                if callee_is_abi_variadic {
+                    "at least "
+                } else {
+                    ""
+                },
                 param_tys.len(),
                 args.len()
             ),
@@ -10176,7 +10214,12 @@ fn elaborate_call_expr(
             | OwnedArg::PostLambda(e) => *e,
         };
         let p_exp = param_tys.get(idx).copied().map(TypeRef::from_closed);
-        let (ir_a, ir_a_ty) = elaborate_expr(exec, elab, file, ae, p_exp)?;
+        let (mut ir_a, mut ir_a_ty) = elaborate_expr(exec, elab, file, ae, p_exp)?;
+        if callee_is_abi_variadic && idx >= param_tys.len() {
+            let (pa, pt) = promote_c_variadic_arg(elab, ir_a, ir_a_ty, range);
+            ir_a = pa;
+            ir_a_ty = pt;
+        }
         if callee_is_explicit_fn && !elab.undo.in_speculative_probe() {
             if let Some(exp_tr) = p_exp {
                 if exp_tr.core != TermId::ANY_TYPE
@@ -10329,7 +10372,12 @@ fn finish_decl_call_full(
     }
     if (sig_data.safety_level == fcu::SafetyLevel::Unsafe
         || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_UNSAFE))
-        || matches!(elab.pool().view(sig_data.sig), TermData::UnsafeFunction(_)))
+        || matches!(elab.pool().view(sig_data.sig), TermData::UnsafeFunction(_))
+        || matches!(
+            elab.pool().view(sig_data.sig),
+            TermData::AbiFunction { inner, .. }
+                if matches!(elab.pool().view(inner), TermData::UnsafeFunction(_))
+        ))
         && !is_in_unsafe_or_exempt(elab)
     {
         let fn_name = meta
@@ -10857,6 +10905,7 @@ fn finish_decl_call_full(
                 TermData::PureFunction(i)
                 | TermData::UnsafeFunction(i)
                 | TermData::ComptimeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
                 | TermData::NormalFormFunction { inner: i, .. } => sig_inner = i,
                 _ => break,
             }
@@ -11249,6 +11298,7 @@ fn finish_decl_call_full(
                 TermData::PureFunction(i)
                 | TermData::UnsafeFunction(i)
                 | TermData::ComptimeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
                 | TermData::NormalFormFunction { inner: i, .. } => sig_inner = i,
                 _ => break,
             }
@@ -11536,8 +11586,34 @@ fn finish_decl_call_full(
 
     // Pack variadic arguments (`...varargs: T`) into a single tuple argument AND fill named /
     // defaulted optional ordinary parameters (`.format: str = ""`, `.max_depth: usize = 64`).
+    let is_c_variadic_callee = meta.is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
     let mut handled_positional_interleave = false;
-    if let Some((callee_file, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) {
+    if is_c_variadic_callee {
+        let fixed_count = param_tys.len();
+        if !elab.undo.in_speculative_probe() && recv_count + pos_pairs.len() < fixed_count {
+            let fn_name = meta
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("decl#{}", decl.0));
+            let expected_user = fixed_count.saturating_sub(recv_count);
+            let diag = elab.emit_error(
+                span,
+                Some(2267),
+                format!(
+                    "too few arguments in call to C variadic function `{fn_name}`: expected at least {expected_user}, found {}",
+                    pos_pairs.len()
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        for (i, &(ae, aty)) in pos_pairs.iter().enumerate() {
+            if recv_count + i >= fixed_count {
+                pre_args.push(promote_c_variadic_arg(elab, ae, aty, range));
+            } else {
+                pre_args.push((ae, aty));
+            }
+        }
+        handled_positional_interleave = true;
+    } else if let Some((callee_file, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) {
         let callee_sig = match &callee_item.kind {
             crate::hir_repr::OwnedItemKind::Fn(s, _)
             | crate::hir_repr::OwnedItemKind::Case(s, _)
@@ -14939,7 +15015,34 @@ fn elaborate_decl_ref(
             Ok((e, ty))
         }
         _ => {
-            let sig = elab.pt.ensure_decl_sig(decl, exec)?.sig;
+            let mut sig = elab.pt.ensure_decl_sig(decl, exec)?.sig;
+            if let Some(m) = elab.pt.fcu.decls.meta(decl)
+                && !matches!(elab.pool().view(sig), TermData::AbiFunction { .. })
+            {
+                let abi_opt = if m.flags.contains(DeclFlags::STDCALL_ABI) {
+                    Some(semantic_pool::AbiKind::Stdcall)
+                } else if m.flags.contains(DeclFlags::WIN64_ABI) {
+                    Some(semantic_pool::AbiKind::Win64)
+                } else if m.flags.contains(DeclFlags::SYSV64_ABI) {
+                    Some(semantic_pool::AbiKind::Sysv64)
+                } else if m.flags.contains(DeclFlags::SYSTEM_ABI) {
+                    Some(semantic_pool::AbiKind::System)
+                } else if m.flags.contains(DeclFlags::C_ABI) {
+                    Some(semantic_pool::AbiKind::C)
+                } else {
+                    None
+                };
+                if let Some(abi) = abi_opt {
+                    sig = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::AbiFunction {
+                            abi,
+                            variadic: m.flags.contains(DeclFlags::C_VARIADIC),
+                            inner: sig,
+                        },
+                    );
+                }
+            }
             let ty = TypeRef::from_closed(sig);
             let e = elab.body.emit_function(decl, ty, range);
             Ok((e, ty))
@@ -18822,6 +18925,40 @@ pub(crate) fn unify_expected(
         (TermData::PureFunction(inner), TermData::Function { .. }) => {
             return unify_expected(elab, TypeRef::new(inner, found.env), expected, span);
         }
+        // `^attrs.abi(A) fn(...)` is assignable to `^attrs.abi(A) unsafe fn(...)` with matching ABI & variadic flag.
+        (
+            TermData::AbiFunction {
+                abi: a1,
+                variadic: v1,
+                inner: i1,
+            },
+            TermData::AbiFunction {
+                abi: a2,
+                variadic: v2,
+                inner: i2,
+            },
+        ) if a1 == a2 && v1 == v2 => {
+            let fnd_inner = match elab.pool().view(i1) {
+                TermData::PureFunction(inner) => inner,
+                _ => i1,
+            };
+            let exp_inner = match elab.pool().view(i2) {
+                TermData::UnsafeFunction(inner) => {
+                    if matches!(elab.pool().view(fnd_inner), TermData::UnsafeFunction(_)) {
+                        i2
+                    } else {
+                        inner
+                    }
+                }
+                _ => i2,
+            };
+            return unify_expected(
+                elab,
+                TypeRef::new(fnd_inner, found.env),
+                TypeRef::new(exp_inner, expected.env),
+                span,
+            );
+        }
         // Inside comptime contexts, closures and function values unify with `comptime fn(...)`
         // when their underlying signatures match.
         (
@@ -19498,6 +19635,7 @@ pub(crate) fn term_contains_hole(
         | TermData::PureFunction(t)
         | TermData::UnsafeFunction(t)
         | TermData::ComptimeFunction(t)
+        | TermData::AbiFunction { inner: t, .. }
         | TermData::NormalFormFunction { inner: t, .. } => term_contains_hole(pool, t, depth + 1),
         TermData::Nominal { args, .. }
         | TermData::NormalForm { args, .. }
@@ -20173,6 +20311,39 @@ fn adapt_method_receiver(
     }
 }
 
+/// C default argument promotions for trailing variadic arguments passed to C-ABI `...` functions:
+/// - `f32` -> `f64`
+/// - `i8` / `i16` -> `i32`
+/// - `bool` / `u8` / `u16` -> `u32` (zero-extended 32-bit int)
+/// - unconstrained `Integer` literal -> `i32`, unconstrained `Float` literal -> `f64`
+fn promote_c_variadic_arg(
+    elab: &mut UnitElab<'_, '_, '_>,
+    arg_e: ExprId,
+    arg_ty: TypeRef,
+    range: SourceRange,
+) -> (ExprId, TypeRef) {
+    let promoted_core = match elab.pool().view(arg_ty.core) {
+        TermData::Primitive(Primitive::F32 | Primitive::Float) => Some(TermId::F64),
+        TermData::Primitive(Primitive::I8 | Primitive::I16 | Primitive::Integer) => {
+            Some(TermId::I32)
+        }
+        TermData::Primitive(Primitive::Bool | Primitive::U8 | Primitive::U16) => Some(TermId::U32),
+        _ => None,
+    };
+    if let Some(target_core) = promoted_core {
+        let target_ty = TypeRef::from_closed(target_core);
+        let conv = elab.body.emit_unary_conv(
+            body_ir::UnaryConvOp::PrimitiveConvert,
+            arg_e,
+            target_ty,
+            range,
+        );
+        (conv, target_ty)
+    } else {
+        (arg_e, arg_ty)
+    }
+}
+
 fn extract_callable_sig(
     pool: &semantic_pool::SemanticPool,
     sig: TermId,
@@ -20183,6 +20354,7 @@ fn extract_callable_sig(
             TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
             TermData::Closure { signature, .. } | TermData::ContextualClosure { signature, .. } => {
                 cur = signature
@@ -20400,6 +20572,25 @@ fn replace_term_in_pool(
                 t
             } else {
                 pool.intern_term(tid, &TermKey::UnsafeFunction(ni))
+            }
+        }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            let ni = replace_term_in_pool(pool, tid, inner, from, to, d);
+            if ni == inner {
+                t
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: ni,
+                    },
+                )
             }
         }
         TermData::NormalFormFunction {

@@ -336,6 +336,7 @@ fn eval_has_field<W: PtcQueryWorld + ?Sized>(
         | TermData::ComptimeFunction(_)
         | TermData::UnsafeFunction(_)
         | TermData::PureFunction(_)
+        | TermData::AbiFunction { .. }
         | TermData::NormalFormFunction { .. }
         | TermData::TraitObject { .. }
         | TermData::ErrorResult { .. }
@@ -393,7 +394,9 @@ pub fn eval_not_sized<W: PtcQueryWorld + ?Sized>(
                 NotSizedEval::Known(false)
             }
         }
-        TermData::UnsafeFunction(inner) | TermData::PureFunction(inner) => {
+        TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. } => {
             eval_not_sized(world, inner, depth + 1)
         }
         TermData::Pointer(_) | TermData::TraitObject { .. } => NotSizedEval::Known(false),

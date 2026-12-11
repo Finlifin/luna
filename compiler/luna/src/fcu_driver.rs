@@ -2226,6 +2226,7 @@ fn lower_reachable_mono_units(
             | TermData::PureFunction(inner)
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => {
                 1 + term_nesting_depth(pool, inner, limit - 1)
             }

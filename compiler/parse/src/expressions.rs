@@ -533,6 +533,20 @@ impl Parser<'_> {
                 TokenKind::Pure | TokenKind::Inline | TokenKind::Spec | TokenKind::Verified => {
                     p.try_fn_type()
                 }
+                TokenKind::Caret => {
+                    let attr = p.try_attribute_prefix_with_option(
+                        ExprOption::new().with_no_extended_call(true),
+                    )?;
+                    let target = p.try_expr_pratt(50, option)?;
+                    if target == 0 {
+                        return Err(ParseError::invalid_syntax(
+                            "expected an expression or function type after `^attribute`".into(),
+                            p.peek_next_token().kind,
+                            p.next_token_span(),
+                        ));
+                    }
+                    Ok(p.wrap_with_attributes(target, &[attr]))
+                }
 
                 _ => {
                     if let Some(err) = p.check_prefix_expr_heuristics() {

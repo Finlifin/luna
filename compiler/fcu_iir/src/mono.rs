@@ -854,6 +854,16 @@ fn hash_term_canonical_inner(fcu: &Fcu, term: TermId, hasher: &mut Sha256, depth
             hasher.update_u8(29);
             hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
         }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            hasher.update_u8(33);
+            hasher.update_u8(abi as u8);
+            hasher.update_u8(u8::from(variadic));
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
         TermData::ComptimeCall {
             decl,
             ty,

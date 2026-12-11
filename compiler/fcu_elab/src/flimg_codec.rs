@@ -186,6 +186,8 @@ const TTAG_CLOSURE_CTX_VAL: u8 = 49;
 
 const TTAG_REFINED_TRAIT: u8 = 50;
 
+const TTAG_ABI_FN: u8 = 51;
+
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
     pkg_id: PackageId,
@@ -298,6 +300,18 @@ impl<'a> TermFlimgEncoder<'a> {
                 TermData::PureFunction(inner) => {
                     let c = self.encode_term(inner, depth + 1);
                     self.push_node(TTAG_PURE_FN, c)
+                }
+                TermData::AbiFunction {
+                    abi,
+                    variadic,
+                    inner,
+                } => {
+                    let c = self.encode_term(inner, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    let flags = (abi as u32) | ((variadic as u32) << 8);
+                    self.builder.term_extra.push(flags);
+                    self.builder.term_extra.push(c);
+                    self.push_node(TTAG_ABI_FN, off)
                 }
                 TermData::NormalFormFunction {
                     inner,
@@ -790,6 +804,29 @@ fn decode_flimg_term_table(
             TTAG_PURE_FN => {
                 let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
                 pool.intern_term(ThreadId::MAIN, &TermKey::PureFunction(inner))
+            }
+            TTAG_ABI_FN => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let flags = extra[off];
+                    let abi = semantic_pool::AbiKind::from_u8((flags & 0xFF) as u8)
+                        .unwrap_or(semantic_pool::AbiKind::C);
+                    let variadic = ((flags >> 8) & 1) != 0;
+                    let inner = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::AbiFunction {
+                            abi,
+                            variadic,
+                            inner,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
             }
             TTAG_NF_FN => {
                 let off = d as usize;

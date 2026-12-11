@@ -301,6 +301,19 @@ fn write_term(
             out.push_str("unsafe ");
             write_term(fcu, clause_scope, inner, depth + 1, out);
         }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            out.push_str("^attrs.abi(.");
+            out.push_str(abi.sym_str());
+            out.push_str(") ");
+            if variadic {
+                out.push_str("variadic ");
+            }
+            write_term(fcu, clause_scope, inner, depth + 1, out);
+        }
         TermData::ComptimeFunction(inner) => {
             out.push_str("comptime ");
             write_term(fcu, clause_scope, inner, depth + 1, out);

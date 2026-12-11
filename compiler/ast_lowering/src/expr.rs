@@ -1283,6 +1283,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 }
             }
             NodeKind::FnType => self.lower_fn_type_expr(node, span),
+            NodeKind::Attribute => {
+                let attr = self.lower_expr(ctx, children[0]);
+                let target = self.lower_expr(ctx, children[1]);
+                Expr {
+                    hir_id: self.next_hir_id(),
+                    span,
+                    kind: ExprKind::Attributed(
+                        self.arena.alloc_expr(attr),
+                        self.arena.alloc_expr(target),
+                    ),
+                }
+            }
             NodeKind::ForType => self.lower_for_type_expr(children[0], children[1], span),
             NodeKind::Arrow => self.lower_arrow_type_expr(children[0], children[1], span),
             NodeKind::ExprStatement => self.lower_expr(ctx, children[0]),

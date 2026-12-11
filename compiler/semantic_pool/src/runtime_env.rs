@@ -531,6 +531,25 @@ pub(crate) fn map_children(
                 pool.intern_term(tid, &TermKey::PureFunction(na))
             }
         }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            let ni = f(inner, 0);
+            if ni == inner {
+                orig
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: ni,
+                    },
+                )
+            }
+        }
         TermData::NormalFormFunction {
             inner,
             collector_index,

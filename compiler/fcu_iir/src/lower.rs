@@ -4187,6 +4187,7 @@ impl<'a> UnitLowerer<'a> {
                 TermData::PureFunction(inner)
                 | TermData::UnsafeFunction(inner)
                 | TermData::ComptimeFunction(inner)
+                | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
                 TermData::Function { result, .. } => {
                     let shifted = if self.type_args.is_empty() {
@@ -4220,6 +4221,7 @@ impl<'a> UnitLowerer<'a> {
                 TermData::PureFunction(inner)
                 | TermData::UnsafeFunction(inner)
                 | TermData::ComptimeFunction(inner)
+                | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
                 TermData::Function { params, .. } => {
                     let mut ct_mask = SmallVec::with_capacity(params.len());
@@ -4336,6 +4338,7 @@ impl<'a> UnitLowerer<'a> {
                 TermData::PureFunction(i)
                 | TermData::UnsafeFunction(i)
                 | TermData::ComptimeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
                 | TermData::NormalFormFunction { inner: i, .. } => cur = i,
                 TermData::Function { params, .. } => {
                     break params
@@ -5159,6 +5162,7 @@ fn max_runtime_hole_index(
         | TermData::PureFunction(t)
         | TermData::UnsafeFunction(t)
         | TermData::ComptimeFunction(t)
+        | TermData::AbiFunction { inner: t, .. }
         | TermData::NormalFormFunction { inner: t, .. } => {
             max_runtime_hole_index(pool, t, depth + 1)
         }

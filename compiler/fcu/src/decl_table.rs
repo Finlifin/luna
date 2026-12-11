@@ -384,6 +384,11 @@ bitflags! {
         const PACKED                     = 1 << 16;
         const IS_SYNTHETIC               = 1 << 17;
         const SYSTEM_ABI                 = 1 << 18;
+        const C_VARIADIC                 = 1 << 19;
+        const WEAK_LINKAGE               = 1 << 20;
+        const STDCALL_ABI                = 1 << 21;
+        const WIN64_ABI                  = 1 << 22;
+        const SYSV64_ABI                 = 1 << 23;
     }
 }
 

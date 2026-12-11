@@ -70,7 +70,8 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
                 | TermData::Lift(i)
                 | TermData::ComptimeFunction(i)
                 | TermData::UnsafeFunction(i)
-                | TermData::PureFunction(i) => stack.push(i),
+                | TermData::PureFunction(i)
+                | TermData::AbiFunction { inner: i, .. } => stack.push(i),
                 TermData::Tuple(items) => stack.extend(items),
                 TermData::Record(fields) => {
                     for (_, fty) in fields {
@@ -812,6 +813,7 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
                 | TermData::ComptimeFunction(_)
                 | TermData::UnsafeFunction(_)
                 | TermData::PureFunction(_)
+                | TermData::AbiFunction { .. }
                 | TermData::NormalFormFunction { .. }
         ),
     };

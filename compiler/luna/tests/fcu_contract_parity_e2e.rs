@@ -3644,6 +3644,106 @@ pub fn main() -> i32 { 0i32 }
     });
 }
 
+#[test]
+fn issue_0009_c_abi_fn_ptr_and_variadic_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.ffi.c;
+
+^attrs.abi(.c)
+unsafe fn snprintf(buf: *u8, size: usize, fmt: *u8, ...args: Any) -> i32;
+
+^attrs.abi(.c)
+fn c_add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn main() -> i32 {
+    -- 1. Direct C variadic call (`snprintf`) with `i32`, `f32` (promoted to `f64`), and C string
+    var buf = Array<u8, 64usize>.from_repeat(0u8);
+    let fmt = "%s:%d:%.2f\0";
+    let tag = "hi\0";
+    let fval: f32 = 3.5f32;
+    let n = unsafe {
+        let fmt_p = builtin.mem.raw_ptr(u8, builtin.text.str_data_addr(fmt));
+        let tag_p = builtin.mem.raw_ptr(u8, builtin.text.str_data_addr(tag));
+        snprintf(buf.as_mut_ptr(), 64usize, fmt_p, tag_p, 42i32, fval)
+    };
+    if n != 10i32 { return 1i32; }
+    let s = unsafe {
+        let sl = Slice<u8>.from_raw_parts(buf.as_ptr().addr(), n.as(usize));
+        builtin.text.from_utf8_unchecked(sl.ref)
+    };
+    if s != "hi:42:3.50" { return 2i32; }
+
+    -- 2. Indirect call through `^attrs.abi(.c) unsafe fn(...)` function pointer (variadic!)
+    let fp_snprintf: ^attrs.abi(.c) unsafe fn(*u8, usize, *u8, ...args: Any) -> i32 = snprintf;
+    var buf2 = Array<u8, 64usize>.from_repeat(0u8);
+    let fmt2 = "v=%u\0";
+    let small: u8 = 7u8;
+    let n2 = unsafe {
+        let fmt2_p = builtin.mem.raw_ptr(u8, builtin.text.str_data_addr(fmt2));
+        fp_snprintf(buf2.as_mut_ptr(), 64usize, fmt2_p, small)
+    };
+    if n2 != 3i32 { return 3i32; }
+    let s2 = unsafe {
+        let sl2 = Slice<u8>.from_raw_parts(buf2.as_ptr().addr(), n2.as(usize));
+        builtin.text.from_utf8_unchecked(sl2.ref)
+    };
+    if s2 != "v=7" { return 4i32; }
+
+    -- 3. Indirect call through `^attrs.abi(.c) unsafe fn(...)` pointer to a Flurry C-ABI function
+    --    (safe `^attrs.abi(.c) fn` coerces to `^attrs.abi(.c) unsafe fn`)
+    let fp_add: ^attrs.abi(.c) unsafe fn(i32, i32) -> i32 = c_add_pair;
+    let sum = unsafe { fp_add(19i32, 23i32) };
+    if sum != 42i32 { return 5i32; }
+
+    -- 4. Dynamic `dlsym` symbol cast directly to `^attrs.abi(.c) unsafe fn(f64) -> f64`
+    var libm = c.DynamicLib.open("libm.so.6") match {
+        l! => l,
+        error _ => return 6i32,
+    };
+    let sin_fn = unsafe {
+        libm.require_symbol("sin", ^attrs.abi(.c) unsafe fn(f64) -> f64)
+    } match {
+        f! => f,
+        error _ => return 7i32,
+    };
+    let y = unsafe { sin_fn(0.5) };
+    if y < 0.47 or y > 0.49 { return 8i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0009_c_abi_fn_ptr_and_variadic_pos", positive_source);
+
+    with_reject_batch("issue_0009_c_abi_fn_ptr_and_variadic_rej", || {
+        assert_rejects_semantic(
+            "c_abi_unsafe_fn_ptr_outside_unsafe",
+            r#"
+fn call_outside(f: ^attrs.abi(.c) unsafe fn(i32) -> i32) -> i32 {
+    f(1i32)
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2262", "unsafe"],
+        );
+        assert_rejects_semantic(
+            "c_abi_fn_ptr_abi_mismatch",
+            r#"
+^attrs.abi(.c)
+fn c_id(x: i32) -> i32 { x }
+pub fn main() -> i32 {
+    let f: ^attrs.abi(.win64) fn(i32) -> i32 = c_id;
+    let _ = f;
+    0i32
+}
+"#,
+            &["E2202", "mismatch"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

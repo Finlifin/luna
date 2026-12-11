@@ -661,6 +661,7 @@ impl SemanticPool {
             | RawTag::COMPTIME_FUNCTION
             | RawTag::UNSAFE_FUNCTION
             | RawTag::PURE_FUNCTION
+            | RawTag::ABI_FUNCTION
             | RawTag::NF_FN_NO_COLLECTOR
             | RawTag::NF_FN_COLLECTED
             | RawTag::NOMINAL_NULLARY
@@ -824,6 +825,17 @@ impl SemanticPool {
             RawTag::COMPTIME_FUNCTION => TermData::ComptimeFunction(rt(data)),
             RawTag::UNSAFE_FUNCTION => TermData::UnsafeFunction(rt(data)),
             RawTag::PURE_FUNCTION => TermData::PureFunction(rt(data)),
+            RawTag::ABI_FUNCTION => {
+                let w = self.read_term_extra_exact(id, data, 2);
+                let flags = w[0];
+                let abi = crate::AbiKind::from_u8((flags & 0xFF) as u8).unwrap_or(crate::AbiKind::C);
+                let variadic = ((flags >> 8) & 1) != 0;
+                TermData::AbiFunction {
+                    abi,
+                    variadic,
+                    inner: rt(w[1]),
+                }
+            }
             RawTag::NF_FN_NO_COLLECTOR => TermData::NormalFormFunction {
                 inner: rt(data),
                 collector_index: None,
@@ -1512,6 +1524,19 @@ impl SemanticPool {
                 h.write_u8(RawTag::PURE_FUNCTION.0);
                 h.write_u64(self.stable_hash(inner));
                 (RawTag::PURE_FUNCTION, inner.0)
+            }
+            TermKey::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => {
+                let flags = (abi as u32) | ((variadic as u32) << 8);
+                h.write_u8(RawTag::ABI_FUNCTION.0);
+                h.write_u32(flags);
+                h.write_u64(self.stable_hash(inner));
+                extra.push(flags);
+                extra.push(inner.0);
+                (RawTag::ABI_FUNCTION, 0)
             }
             TermKey::NormalFormFunction {
                 inner,
@@ -2363,6 +2388,19 @@ impl SemanticPool {
                 self.encode_term_key(&TermKey::UnsafeFunction(*t), extra, h)
             }
             TermData::PureFunction(t) => self.encode_term_key(&TermKey::PureFunction(*t), extra, h),
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => self.encode_term_key(
+                &TermKey::AbiFunction {
+                    abi: *abi,
+                    variadic: *variadic,
+                    inner: *inner,
+                },
+                extra,
+                h,
+            ),
             TermData::NormalFormFunction {
                 inner,
                 collector_index,
@@ -2756,6 +2794,18 @@ impl SemanticPool {
             TermData::ComptimeFunction(t) => self.intern_term(tid, &TermKey::ComptimeFunction(*t)),
             TermData::UnsafeFunction(t) => self.intern_term(tid, &TermKey::UnsafeFunction(*t)),
             TermData::PureFunction(t) => self.intern_term(tid, &TermKey::PureFunction(*t)),
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => self.intern_term(
+                tid,
+                &TermKey::AbiFunction {
+                    abi: *abi,
+                    variadic: *variadic,
+                    inner: *inner,
+                },
+            ),
             TermData::NormalFormFunction {
                 inner,
                 collector_index,

@@ -276,6 +276,7 @@ fn find_local_identity(
             | TermData::ComptimeFunction(a)
             | TermData::UnsafeFunction(a)
             | TermData::PureFunction(a)
+            | TermData::AbiFunction { inner: a, .. }
             | TermData::NormalFormFunction { inner: a, .. } => stack.push(a),
             TermData::Tuple(items) => {
                 for a in items.into_iter().rev() {

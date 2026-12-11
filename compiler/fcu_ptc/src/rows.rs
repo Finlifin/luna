@@ -79,6 +79,7 @@ pub fn is_closed_non_error_class<W: PtcQueryWorld + ?Sized>(
                 | HeadKey::ComptimeFunction
                 | HeadKey::UnsafeFunction
                 | HeadKey::PureFunction
+                | HeadKey::AbiFunction { .. }
                 | HeadKey::NormalFormFunction(_)
                 | HeadKey::Nominal { .. }
                 | HeadKey::TraitObject { .. }
@@ -129,6 +130,7 @@ pub fn is_closed_non_effect_class<W: PtcQueryWorld + ?Sized>(
                 | HeadKey::ComptimeFunction
                 | HeadKey::UnsafeFunction
                 | HeadKey::PureFunction
+                | HeadKey::AbiFunction { .. }
                 | HeadKey::NormalFormFunction(_)
                 | HeadKey::Nominal { .. }
                 | HeadKey::TraitObject { .. }

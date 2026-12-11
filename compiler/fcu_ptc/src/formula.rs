@@ -383,7 +383,8 @@ impl TypeKind {
             | TermData::ComptimeFunction(_)
             | TermData::NormalFormFunction { .. }
             | TermData::UnsafeFunction(_)
-            | TermData::PureFunction(_) => Self::Function,
+            | TermData::PureFunction(_)
+            | TermData::AbiFunction { .. } => Self::Function,
             _ => return None,
         };
         Some(actual.implies(self))
@@ -793,6 +794,7 @@ pub fn term_has_bound_or_hole(pool: &SemanticPool, root: TermId) -> bool {
             | TermData::ComptimeFunction(x)
             | TermData::UnsafeFunction(x)
             | TermData::PureFunction(x)
+            | TermData::AbiFunction { inner: x, .. }
             | TermData::NormalFormFunction { inner: x, .. }
             | TermData::RuntimeField { base: x, .. } => stack.push(x),
             TermData::Nominal { args, .. }

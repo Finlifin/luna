@@ -529,15 +529,32 @@ pub enum CallConv {
     FlurryFast = 0,
     C = 1,
     System = 2,
+    Stdcall = 3,
+    Win64 = 4,
+    Sysv64 = 5,
 }
 
 impl CallConv {
+    #[inline]
+    pub const fn from_abi_kind(abi: semantic_pool::AbiKind) -> Self {
+        match abi {
+            semantic_pool::AbiKind::C => Self::C,
+            semantic_pool::AbiKind::System => Self::System,
+            semantic_pool::AbiKind::Stdcall => Self::Stdcall,
+            semantic_pool::AbiKind::Win64 => Self::Win64,
+            semantic_pool::AbiKind::Sysv64 => Self::Sysv64,
+        }
+    }
+
     #[inline]
     pub const fn sexpr_name(self) -> &'static str {
         match self {
             Self::FlurryFast => "fastcc",
             Self::C => "ccc",
             Self::System => "system",
+            Self::Stdcall => "x86_stdcallcc",
+            Self::Win64 => "win64cc",
+            Self::Sysv64 => "x86_64_sysvcc",
         }
     }
 }
@@ -572,11 +589,19 @@ pub struct FunctionLinkAttrs {
     pub no_mangle: bool,
     pub export_c: bool,
     pub is_test: bool,
+    pub is_variadic: bool,
+    pub is_weak: bool,
 }
 
 impl FunctionLinkAttrs {
     pub fn from_decl(flags: DeclFlags, attrs: DeclAttrBits, is_test: bool) -> Self {
-        let abi = if flags.contains(DeclFlags::SYSTEM_ABI) {
+        let abi = if flags.contains(DeclFlags::STDCALL_ABI) {
+            CallConv::Stdcall
+        } else if flags.contains(DeclFlags::WIN64_ABI) {
+            CallConv::Win64
+        } else if flags.contains(DeclFlags::SYSV64_ABI) {
+            CallConv::Sysv64
+        } else if flags.contains(DeclFlags::SYSTEM_ABI) {
             CallConv::System
         } else if flags.contains(DeclFlags::C_ABI) || attrs.contains(DeclAttrBits::EXPORT_C) {
             CallConv::C
@@ -597,6 +622,8 @@ impl FunctionLinkAttrs {
             no_mangle: attrs.contains(DeclAttrBits::NO_MANGLE),
             export_c: attrs.contains(DeclAttrBits::EXPORT_C),
             is_test: is_test || attrs.contains(DeclAttrBits::TEST),
+            is_variadic: flags.contains(DeclFlags::C_VARIADIC),
+            is_weak: flags.contains(DeclFlags::WEAK_LINKAGE),
         }
     }
 }
@@ -3016,6 +3043,7 @@ pub fn effect_decl_is_capturing(fcu: &Fcu, op_decl: DeclId) -> bool {
             semantic_pool::TermData::PureFunction(inner)
             | semantic_pool::TermData::UnsafeFunction(inner)
             | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::AbiFunction { inner, .. }
             | semantic_pool::TermData::NormalFormFunction { inner, .. } => cur = inner,
             _ => break,
         }

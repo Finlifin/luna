@@ -709,6 +709,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     TermData::PureFunction(inner)
                     | TermData::UnsafeFunction(inner)
                     | TermData::ComptimeFunction(inner)
+                    | TermData::AbiFunction { inner, .. }
                     | TermData::NormalFormFunction { inner, .. } => t = inner,
                     TermData::Function { params, result, .. } => {
                         return Some((params.iter().map(|p| p.ty).collect(), result));

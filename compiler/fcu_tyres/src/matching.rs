@@ -53,6 +53,7 @@ pub fn type_head_key_of_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
         | TermData::ComptimeFunction(_)
         | TermData::UnsafeFunction(_)
         | TermData::PureFunction(_)
+        | TermData::AbiFunction { .. }
         | TermData::NormalFormFunction { .. } => TypeHeadKey::new(TypeHeadKind::Function, 0),
         TermData::Closure { .. } | TermData::ContextualClosure { .. } => {
             TypeHeadKey::new(TypeHeadKind::Closure, 0)
@@ -95,6 +96,7 @@ pub fn is_builtin_type_head(pool: &SemanticPool, term: TermId) -> bool {
             | TermData::ComptimeFunction(_)
             | TermData::UnsafeFunction(_)
             | TermData::PureFunction(_)
+            | TermData::AbiFunction { .. }
             | TermData::NormalFormFunction { .. }
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. }
@@ -121,6 +123,7 @@ pub enum StructuralHead {
     NormalFormFunction(Option<u32>),
     UnsafeFunction,
     PureFunction,
+    AbiFunction { abi: semantic_pool::AbiKind, variadic: bool },
     Function(SmallVec<[Sort; 4]>),
     Closure,
     ContextualClosure,
@@ -252,6 +255,7 @@ fn measure_depths(
         | TermData::ComptimeFunction(a)
         | TermData::UnsafeFunction(a)
         | TermData::PureFunction(a)
+        | TermData::AbiFunction { inner: a, .. }
         | TermData::NormalFormFunction { inner: a, .. }
         | TermData::RuntimeField { base: a, .. } => {
             measure_depths(pool, a, dist + 1, min_open, max_leaf, budget)
@@ -421,6 +425,20 @@ fn cut_term(
             vec![cut_term(
                 pool,
                 a,
+                remaining_depth - 1,
+                rec_depth + 1,
+                budget,
+            )?],
+        )),
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => Ok(StructuralKey::Node(
+            StructuralHead::AbiFunction { abi, variadic },
+            vec![cut_term(
+                pool,
+                inner,
                 remaining_depth - 1,
                 rec_depth + 1,
                 budget,

@@ -778,6 +778,28 @@ fn unify_frozen(
         ),
 
         (
+            TermData::AbiFunction {
+                abi: abi1,
+                variadic: v1,
+                inner: a,
+            },
+            TermData::AbiFunction {
+                abi: abi2,
+                variadic: v2,
+                inner: b,
+            },
+        ) if abi1 == abi2 && v1 == v2 => unify_frozen(
+            pool,
+            tid,
+            TypeRef::new(*a, tr1.env),
+            TypeRef::new(*b, tr2.env),
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (
             TermData::NormalFormFunction {
                 inner: a,
                 collector_index: c1,
@@ -1295,6 +1317,32 @@ fn unify_template_vs_frozen<'bump>(
         | (TermData::ComptimeFunction(a), TermData::ComptimeFunction(b))
         | (TermData::UnsafeFunction(a), TermData::UnsafeFunction(b))
         | (TermData::PureFunction(a), TermData::PureFunction(b)) => unify_template_vs_frozen(
+            arena,
+            pool,
+            tid,
+            *a,
+            tmpl_env,
+            args,
+            TypeRef::new(*b, actual.env),
+            nesting,
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (
+            TermData::AbiFunction {
+                abi: abi1,
+                variadic: v1,
+                inner: a,
+            },
+            TermData::AbiFunction {
+                abi: abi2,
+                variadic: v2,
+                inner: b,
+            },
+        ) if abi1 == abi2 && v1 == v2 => unify_template_vs_frozen(
             arena,
             pool,
             tid,
@@ -1867,6 +1915,34 @@ fn unify_template_vs_template<'bump>(
         ),
 
         (
+            TermData::AbiFunction {
+                abi: abi1,
+                variadic: v1,
+                inner: x,
+            },
+            TermData::AbiFunction {
+                abi: abi2,
+                variadic: v2,
+                inner: y,
+            },
+        ) if abi1 == abi2 && v1 == v2 => unify_template_vs_template(
+            arena,
+            pool,
+            tid,
+            *x,
+            e1,
+            a1,
+            *y,
+            e2,
+            a2,
+            nesting,
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (
             TermData::Nominal {
                 decl: id1,
                 args: s1,
@@ -2272,6 +2348,7 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
         | TermData::ComptimeFunction(a)
         | TermData::UnsafeFunction(a)
         | TermData::PureFunction(a)
+        | TermData::AbiFunction { inner: a, .. }
         | TermData::NormalFormFunction { inner: a, .. }
         | TermData::RuntimeField { base: a, .. } => stack.push((a, depth)),
 

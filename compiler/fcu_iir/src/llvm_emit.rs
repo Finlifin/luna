@@ -391,6 +391,18 @@ pub trait LlvmBuilderSink {
         self.build_indirect_call(fn_ptr, args, ret_ty, name)
     }
 
+    fn build_indirect_variadic_call_with_cc(
+        &mut self,
+        fn_ptr: LlvmValId,
+        abi: CallConv,
+        _fixed_arg_count: usize,
+        args: &[LlvmValId],
+        ret_ty: LlvmTypeId,
+        name: &str,
+    ) -> LlvmValId {
+        self.build_indirect_call_with_cc(fn_ptr, abi, args, ret_ty, name)
+    }
+
     fn build_intrinsic(
         &mut self,
         family: DeclId,
@@ -1003,9 +1015,10 @@ fn lower_term_with_subst(
                 }
             }
         }
-        TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {
-            PhysicalLlvmType::FnPtr
-        }
+        TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. } => PhysicalLlvmType::FnPtr,
         TermData::TraitObject { .. } => PhysicalLlvmType::Struct {
             fields: vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr],
             packed: false,
@@ -3466,13 +3479,57 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     inst_ty
                 };
-                let call_res = self.sink.build_indirect_call_with_cc(
-                    fn_ptr,
-                    CallConv::FlurryFast,
-                    &call_vals,
-                    call_ret_ty,
-                    "icall",
-                );
+                let call_res = if let TermData::AbiFunction {
+                    abi,
+                    variadic,
+                    inner,
+                } = self.fcu.pool.view(callee_ty)
+                {
+                    let cc = CallConv::from_abi_kind(abi);
+                    if variadic {
+                        let mut fixed_count = call_vals.len();
+                        let mut cur = inner;
+                        for _ in 0..4 {
+                            match self.fcu.pool.view(cur) {
+                                TermData::Function { params, .. } => {
+                                    fixed_count = params
+                                        .iter()
+                                        .filter(|p| p.sort == semantic_pool::Sort::Runtime)
+                                        .count();
+                                    break;
+                                }
+                                TermData::PureFunction(i)
+                                | TermData::UnsafeFunction(i)
+                                | TermData::AbiFunction { inner: i, .. } => cur = i,
+                                _ => break,
+                            }
+                        }
+                        self.sink.build_indirect_variadic_call_with_cc(
+                            fn_ptr,
+                            cc,
+                            fixed_count,
+                            &call_vals,
+                            call_ret_ty,
+                            "icall",
+                        )
+                    } else {
+                        self.sink.build_indirect_call_with_cc(
+                            fn_ptr,
+                            cc,
+                            &call_vals,
+                            call_ret_ty,
+                            "icall",
+                        )
+                    }
+                } else {
+                    self.sink.build_indirect_call_with_cc(
+                        fn_ptr,
+                        CallConv::FlurryFast,
+                        &call_vals,
+                        call_ret_ty,
+                        "icall",
+                    )
+                };
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
@@ -6690,6 +6747,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 TermData::PureFunction(inner)
                 | TermData::UnsafeFunction(inner)
                 | TermData::ComptimeFunction(inner)
+                | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
                 _ => break,
             }

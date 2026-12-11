@@ -755,7 +755,21 @@ fn elaborate_fn_sig_data(
         }
     }
 
+    let is_c_variadic_decl = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
+
     for (idx, p) in fn_sig.params.iter().enumerate() {
+        if is_c_variadic_decl
+            && idx + 1 == fn_sig.params.len()
+            && matches!(p.ty.kind, OwnedTyParamKind::Variadic(..))
+        {
+            // Trailing C variadic sentinel (`...args: Any`) is represented by
+            // `DeclFlags::C_VARIADIC` (`isVarArg = true`), not as a fixed ABI parameter.
+            continue;
+        }
         let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, &fn_scope)?;
         if let Some(ty_expr) = match &p.ty.kind {
             OwnedTyParamKind::Positional(e)
@@ -1634,6 +1648,137 @@ pub fn eval_type_expr(
                 },
             ))
         }
+        OwnedExprKind::Attributed(attr_expr, target_expr) => {
+            if let Some(abi) = extract_type_abi_attr(file, *attr_expr) {
+                let target = *target_expr;
+                let mut variadic = false;
+                let inner_ty = match &file.expr(target).kind {
+                    OwnedExprKind::TyFnArrow(lhs, rhs)
+                        if matches!(&file.expr(*lhs).kind, OwnedExprKind::TyFn { .. }) =>
+                    {
+                        if let OwnedExprKind::TyFn {
+                            is_comptime,
+                            is_pure,
+                            is_unsafe,
+                            is_nf,
+                            params,
+                        } = &file.expr(*lhs).kind
+                        {
+                            let mut fn_scope = scope.shifted_by(pool, tid, 1);
+                            let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
+                            for (i, p) in params.iter().enumerate() {
+                                if i + 1 == params.len()
+                                    && matches!(p.kind, OwnedTyParamKind::Variadic(..))
+                                {
+                                    variadic = true;
+                                    continue;
+                                }
+                                let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+                                specs.push(ParamSpec { ty, sort });
+                                let dep_name = match &p.kind {
+                                    OwnedTyParamKind::PositionalDependencyCatched(n, _)
+                                    | OwnedTyParamKind::Optional(n, _, _)
+                                    | OwnedTyParamKind::Variadic(n, _) => Some(n.as_str()),
+                                    _ => None,
+                                };
+                                if let Some(n) = dep_name {
+                                    let bterm = pool.intern_term(
+                                        tid,
+                                        &TermKey::Bound {
+                                            depth: 0,
+                                            index: i as u32,
+                                            sort,
+                                        },
+                                    );
+                                    fn_scope.params.push((n.to_string(), None, bterm, ty, sort));
+                                }
+                            }
+                            let ret = eval_type_expr(exec, pt, file, *rhs, &fn_scope)?;
+                            let mut t = pool.intern_term(
+                                tid,
+                                &TermKey::Function {
+                                    params: &specs,
+                                    result: ret,
+                                },
+                            );
+                            if *is_nf {
+                                t = pool.intern_term(
+                                    tid,
+                                    &TermKey::NormalFormFunction {
+                                        inner: t,
+                                        collector_index: None,
+                                    },
+                                );
+                            } else if *is_comptime {
+                                t = pool.intern_term(tid, &TermKey::ComptimeFunction(t));
+                            }
+                            if *is_pure {
+                                t = pool.intern_term(tid, &TermKey::PureFunction(t));
+                            } else if *is_unsafe {
+                                t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
+                            }
+                            t
+                        } else {
+                            eval_type_expr(exec, pt, file, target, scope)?
+                        }
+                    }
+                    OwnedExprKind::TyFn {
+                        is_comptime,
+                        is_pure,
+                        is_unsafe,
+                        is_nf,
+                        params,
+                    } => {
+                        let fn_scope = scope.shifted_by(pool, tid, 1);
+                        let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
+                        for (i, p) in params.iter().enumerate() {
+                            if i + 1 == params.len()
+                                && matches!(p.kind, OwnedTyParamKind::Variadic(..))
+                            {
+                                variadic = true;
+                                continue;
+                            }
+                            let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+                            specs.push(ParamSpec { ty, sort });
+                        }
+                        let mut t = pool.intern_term(
+                            tid,
+                            &TermKey::Function {
+                                params: &specs,
+                                result: TermId::VOID,
+                            },
+                        );
+                        if *is_nf {
+                            t = pool.intern_term(
+                                tid,
+                                &TermKey::NormalFormFunction {
+                                    inner: t,
+                                    collector_index: None,
+                                },
+                            );
+                        } else if *is_comptime {
+                            t = pool.intern_term(tid, &TermKey::ComptimeFunction(t));
+                        }
+                        if *is_pure {
+                            t = pool.intern_term(tid, &TermKey::PureFunction(t));
+                        } else if *is_unsafe {
+                            t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
+                        }
+                        t
+                    }
+                    _ => eval_type_expr(exec, pt, file, target, scope)?,
+                };
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: inner_ty,
+                    },
+                ));
+            }
+            eval_type_expr(exec, pt, file, *target_expr, scope)
+        }
         OwnedExprKind::ContextualExprType(ctx, result) => {
             let mut pairs = SmallVec::<[(fcu::SymId, TermId); 4]>::with_capacity(ctx.len());
             for b in ctx {
@@ -2489,7 +2634,8 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                     match pool.view(inner_sig) {
                         TermData::PureFunction(i)
                         | TermData::UnsafeFunction(i)
-                        | TermData::ComptimeFunction(i) => inner_sig = i,
+                        | TermData::ComptimeFunction(i)
+                        | TermData::AbiFunction { inner: i, .. } => inner_sig = i,
                         _ => break,
                     }
                 }
@@ -2547,6 +2693,7 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                         TermData::PureFunction(i)
                         | TermData::UnsafeFunction(i)
                         | TermData::ComptimeFunction(i)
+                        | TermData::AbiFunction { inner: i, .. }
                         | TermData::NormalFormFunction { inner: i, .. } => inner = i,
                         _ => break,
                     }
@@ -2636,7 +2783,8 @@ pub(crate) fn term_contains_any_marker(
         | TermData::Lift(inner)
         | TermData::ComptimeFunction(inner)
         | TermData::PureFunction(inner)
-        | TermData::UnsafeFunction(inner) => term_contains_any_marker(pool, inner, depth + 1),
+        | TermData::UnsafeFunction(inner)
+        | TermData::AbiFunction { inner, .. } => term_contains_any_marker(pool, inner, depth + 1),
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
             .any(|a| term_contains_any_marker(pool, a, depth + 1)),
@@ -2688,7 +2836,8 @@ pub(crate) fn term_contains_symbolic(
         | TermData::Lift(inner)
         | TermData::ComptimeFunction(inner)
         | TermData::PureFunction(inner)
-        | TermData::UnsafeFunction(inner) => term_contains_symbolic(pool, inner, depth + 1),
+        | TermData::UnsafeFunction(inner)
+        | TermData::AbiFunction { inner, .. } => term_contains_symbolic(pool, inner, depth + 1),
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
             .any(|a| term_contains_symbolic(pool, a, depth + 1)),
@@ -2734,6 +2883,7 @@ fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> Ter
             TermData::ComptimeFunction(i)
             | TermData::PureFunction(i)
             | TermData::UnsafeFunction(i)
+            | TermData::AbiFunction { inner: i, .. }
             | TermData::NormalFormFunction { inner: i, .. } => sig = i,
             TermData::Function { result, .. } => return result,
             _ => return TermId::TYPE,
@@ -3800,6 +3950,7 @@ pub fn elaborate_impl_header(
                 | TermData::Function { .. }
                 | TermData::PureFunction(_)
                 | TermData::UnsafeFunction(_)
+                | TermData::AbiFunction { .. }
                 | TermData::ComptimeFunction(_)
                 | TermData::NormalFormFunction { .. }
                 | TermData::CodeExpr { .. }
@@ -4370,7 +4521,8 @@ pub fn elaborate_open_def(
         TermData::Function { result, .. } => Some(result),
         TermData::PureFunction(inner)
         | TermData::UnsafeFunction(inner)
-        | TermData::ComptimeFunction(inner) => match pt.fcu.pool.view(inner) {
+        | TermData::ComptimeFunction(inner)
+        | TermData::AbiFunction { inner, .. } => match pt.fcu.pool.view(inner) {
             TermData::Function { result, .. } => Some(result),
             _ => None,
         },
@@ -4944,6 +5096,7 @@ fn validate_cmtt_runtime_type_rec(
         }
         TermData::PureFunction(inner)
         | TermData::UnsafeFunction(inner)
+        | TermData::AbiFunction { inner, .. }
         | TermData::Computation { result: inner, .. } => {
             validate_cmtt_runtime_type_rec(exec, pt, inner, span, depth + 1, visited)?;
         }
@@ -5458,6 +5611,50 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
             args.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
         }
         _ => false,
+    }
+}
+
+/// Extract an [`semantic_pool::AbiKind`] from a type-level attribute expression such as
+/// `attrs.abi(.c)`, `abi(.system)`, or `attrs.abi.c`.
+pub(crate) fn extract_type_abi_attr(
+    file: &OwnedFileHir,
+    attr_expr: OwnedExprId,
+) -> Option<semantic_pool::AbiKind> {
+    match &file.expr(attr_expr).kind {
+        OwnedExprKind::Application(callee, args) if args.len() == 1 => {
+            let is_abi_callee = match &file.expr(*callee).kind {
+                OwnedExprKind::Projection(_, name)
+                | OwnedExprKind::UnresolvedIdent(name)
+                | OwnedExprKind::ResolvedDef { name, .. } => name == "abi",
+                OwnedExprKind::Path { segments: segs, .. } => {
+                    segs.last().is_some_and(|s| s.name == "abi")
+                }
+                _ => false,
+            };
+            if is_abi_callee && let OwnedArg::Positional(arg_e) = args[0] {
+                if let OwnedExprKind::Lit(OwnedLit::Symbol(s)) = &file.expr(arg_e).kind {
+                    return semantic_pool::AbiKind::from_sym_str(s);
+                }
+            }
+            None
+        }
+        OwnedExprKind::Projection(base, name) => {
+            let is_abi_base = match &file.expr(*base).kind {
+                OwnedExprKind::Projection(_, bname)
+                | OwnedExprKind::UnresolvedIdent(bname)
+                | OwnedExprKind::ResolvedDef { name: bname, .. } => bname == "abi",
+                OwnedExprKind::Path { segments: segs, .. } => {
+                    segs.last().is_some_and(|s| s.name == "abi")
+                }
+                _ => false,
+            };
+            if is_abi_base {
+                return semantic_pool::AbiKind::from_sym_str(name);
+            }
+            None
+        }
+        OwnedExprKind::ResolvedDef { name, .. } => semantic_pool::AbiKind::from_sym_str(name),
+        _ => None,
     }
 }
 
