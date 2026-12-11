@@ -498,7 +498,11 @@ impl WorkspaceAnalyzer {
 
     fn has_package_manifest(&self, dir: &Path) -> bool {
         let p = dir.join("package.fl");
-        p.is_file() || self.open_docs.contains_key(&p)
+        if let Some(doc) = self.open_docs.get(&p) {
+            is_manifest_text(&doc.text) || dir.join("src").is_dir()
+        } else {
+            is_package_manifest_dir(dir)
+        }
     }
 
     fn has_entry_file(&self, dir: &Path) -> bool {
@@ -2585,12 +2589,15 @@ fn walk_pkg_dir(
             continue;
         }
         if path.is_dir() {
-            // Skip nested independent packages that define their own `package.fl` / `lib.fl` / `main.fl`
-            // (except `<root>/src`, which holds the package's own entry root under `package.fl` layouts).
+            // Skip nested independent packages that define their own manifest `package.fl`
+            // or entry `lib.fl` / `main.fl` (except `<root>/src`, which holds the package's
+            // own entry root under `package.fl` layouts). A plain source module named
+            // `package.fl` inside a submodule directory (e.g. `library/build/info/package.fl`)
+            // is NOT a nested package root.
             let is_pkg_src_dir = dir == root && name == "src";
             if path != root
                 && !is_pkg_src_dir
-                && (path.join("package.fl").is_file()
+                && (is_package_manifest_dir(&path)
                     || path.join("lib.fl").is_file()
                     || path.join("main.fl").is_file())
             {
@@ -2602,12 +2609,24 @@ fn walk_pkg_dir(
             walk_pkg_dir(root, &path, exclusions, files, dirs);
         } else if path.extension().is_some_and(|e| e == "fl")
             && name != "flurryfmt.fl"
-            && name != "package.fl"
+            && !(name == "package.fl" && (dir == root || is_package_manifest_dir(dir)))
             && let Ok(rel) = path.strip_prefix(root)
         {
             files.push(rel.to_path_buf());
         }
     }
+}
+
+fn is_manifest_text(text: &str) -> bool {
+    text.contains("PACKAGE") || text.contains("UMBRELLA")
+}
+
+fn is_package_manifest_dir(dir: &Path) -> bool {
+    let manifest = dir.join("package.fl");
+    if !manifest.is_file() {
+        return false;
+    }
+    dir.join("src").is_dir() || fs::read_to_string(&manifest).is_ok_and(|s| is_manifest_text(&s))
 }
 
 fn build_empty_ast(source_map: &SourceMap, start_pos: BytePos) -> Ast {
