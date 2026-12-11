@@ -68,6 +68,16 @@ impl Eq for Ptr<T> where T: Type {
     }
 }
 
+impl OptionCase for Ptr<T> where T: Type {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0usize
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Ptr<T> { raw: 0usize }
+    }
+}
+
 impl Ptr<T> where T: Type {
     ^inline_always
     pub pure fn from_raw(addr: usize) -> ?Self {
@@ -142,6 +152,16 @@ impl Copy for ConstPtr<T> where T: Type {}
 impl Eq for ConstPtr<T> where T: Type {
     fn eq(*self, other: *Self) -> bool {
         self.raw.* == other.raw.*
+    }
+}
+
+impl OptionCase for ConstPtr<T> where T: Type {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0usize
+    }
+
+    unsafe fn option_case_null() -> Self {
+        ConstPtr<T> { raw: 0usize }
     }
 }
 

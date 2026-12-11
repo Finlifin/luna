@@ -1,0 +1,30 @@
+use mem.raw.zeroed;
+use primitives.{Type, bool, u8, usize};
+use protocols.patterns.OptionCase;
+
+{-
+    Default `OptionCase` deriver (`all_zero_null`):
+    treats an all-zero in-memory representation as `null` and any non-zero byte
+    as `some`, enabling zero-overhead `?Self` niche layout for non-zero handle /
+    pointer / ID types (e.g. `StrId`, `NonNull<T>`, `c.Ptr<T>`, `c.ConstPtr<T>`).
+-}
+^attrs.derivation.default
+pub derive fn all_zero_null for OptionCase
+where
+    requires Type.size_of(Self) > 0usize,
+{
+    fn option_case_is_some(*self) -> bool {
+        let len = Type.size_of(Self);
+        let base = unsafe { self.cast_ptr(u8) };
+        var i: usize = 0usize;
+        while i < len {
+            return true while unsafe { base.read_padding(i, u8) } != 0u8;
+            i = i.wrapping_add(1usize);
+        }
+        false
+    }
+
+    unsafe fn option_case_null() -> Self {
+        zeroed(Self)
+    }
+}

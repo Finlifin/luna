@@ -307,3 +307,20 @@ pub trait StructPatternView {
     stable across match arms without side effects.
 -}
 pub trait StableStructPatternView :- StructPatternView {}
+
+{-
+    Zero-overhead optional niche protocol (`OptionCase`).
+    Types implementing `OptionCase` declare which in-memory states represent
+    `some` vs `null` (default deriver `all_zero_null` treats all-zero bytes as
+    `null` and any non-zero representation as `some`), allowing `?Self` to
+    elide its discriminant tag and match C ABI nullable layout (e.g. `?c.Ptr<T>`,
+    `?c.ConstPtr<T>`, `?NonNull<T>`).
+
+    Once abstract `case some(...)` declarations are supported inside `trait`
+    bodies (see `issues/0010`), `OptionCase` will also expose `case some`
+    directly as a required trait case member.
+-}
+pub trait OptionCase {
+    fn option_case_is_some(*self) -> bool;
+    unsafe fn option_case_null() -> Self;
+}
