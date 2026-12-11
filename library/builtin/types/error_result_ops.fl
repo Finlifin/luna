@@ -102,14 +102,14 @@ impl ErrorResultOps<T, E> for !E T where T, E {
 
     fn contains(self, expected: T) -> bool where requires T :- Eq =
         self match {
-            value! => value.ref.eq(expected.ref),
+            value! => value.eq(expected.ref),
             error _ => false,
         }
 
     fn contains_err(self, expected: E) -> bool where requires E :- Eq =
         self match {
             _! => false,
-            error failure => failure.ref.eq(expected.ref),
+            error failure => failure.eq(expected.ref),
         }
 
     fn ok(self) -> ?T =

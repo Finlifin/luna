@@ -59,20 +59,20 @@ impl Eq for Align {
 
 impl Ord for Align {
     fn cmp(*self, other: *Self) -> Order {
-        self.bytes.*.as(Ord).cmp(other.bytes)
+        self.bytes.as(Ord).cmp(other.bytes)
     }
 }
 
 impl Hash for Align {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.bytes.*.as(Hash).hash(state);
+        self.bytes.as(Hash).hash(state);
     }
 }
 
 impl Debug for Align {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Align(")!;
-        self.bytes.*.as(Debug).write_debug(output)!;
+        self.bytes.as(Debug).write_debug(output)!;
         output.write_str(")")
     }
 }

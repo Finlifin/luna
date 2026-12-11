@@ -26,13 +26,13 @@ impl Display for TimeErr {
             .NonMonotonic(diff) => {
                 output.write_str("system time went backwards by ")!;
                 let secs = diff.as_secs();
-                secs.ref.as(Display).fmt(output)!;
+                secs.as(Display).fmt(output)!;
                 output.write_str("s")
             },
             .InvalidFloatDuration => output.write_str("invalid floating-point duration"),
             .ClockUnavailable(code) => {
                 output.write_str("system clock unavailable (code ")!;
-                code.ref.as(Display).fmt(output)!;
+                code.as(Display).fmt(output)!;
                 output.write_byte(41)
             },
         }

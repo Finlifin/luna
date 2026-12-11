@@ -559,7 +559,7 @@ unsafe fn emit_str_slow_raw(
     append_colon: bool,
 ) -> bool {
     let need = len.wrapping_mul(6usize).wrapping_add(160usize);
-    if p_end_ref.*.wrapping_sub(p_ref.*) < need {
+    if p_end_ref.wrapping_sub(p_ref.*) < need {
         return false while not emit_grow_sink(sink, p_ref, p_end_ref, need);
     }
     var dp = p_ref.*;
@@ -741,12 +741,12 @@ unsafe fn emit_str_slow_raw(
 unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize) -> u8 {
     let tag = node.tag;
     if tag == TAG_INT {
-        if p_end_ref.*.wrapping_sub(p_ref.*) < 24usize {
+        if p_end_ref.wrapping_sub(p_ref.*) < 24usize {
             if not emit_grow_sink(sink, p_ref, p_end_ref, 24usize) {
                 return EMIT_OOM;
             }
         }
-        p_ref.* = p_ref.*.wrapping_add(write_num_raw(p_ref.*, node.payload'bitvec.as(i64)));
+        p_ref.* = p_ref.wrapping_add(write_num_raw(p_ref.*, node.payload'bitvec.as(i64)));
         return EMIT_OK;
     }
     if tag == TAG_FLOAT {
@@ -754,22 +754,22 @@ unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSin
         if not builtin.math.isfinite(f) {
             return EMIT_INVALID;
         }
-        if p_end_ref.*.wrapping_sub(p_ref.*) < 32usize {
+        if p_end_ref.wrapping_sub(p_ref.*) < 32usize {
             if not emit_grow_sink(sink, p_ref, p_end_ref, 32usize) {
                 return EMIT_OOM;
             }
         }
-        p_ref.* = p_ref.*.wrapping_add(write_f64_raw(p_ref.*, f));
+        p_ref.* = p_ref.wrapping_add(write_f64_raw(p_ref.*, f));
         return EMIT_OK;
     }
     if tag == TAG_STRING {
         let s_start = node.payload.as(usize);
         let s_len = builtin.math.bit_and(node.aux, STR_LEN_MASK).as(usize);
-        return EMIT_INVALID while s_start > ctx.slab_len.* or s_len > ctx.slab_len.*.wrapping_sub(s_start);
-        return EMIT_OOM while not emit_str_slow_raw(sink, p_ref, p_end_ref, ctx.slab_base.*.wrapping_add(s_start), s_len, ctx.slab_end.*, false);
+        return EMIT_INVALID while s_start > ctx.slab_len.* or s_len > ctx.slab_len.wrapping_sub(s_start);
+        return EMIT_OOM while not emit_str_slow_raw(sink, p_ref, p_end_ref, ctx.slab_base.wrapping_add(s_start), s_len, ctx.slab_end.*, false);
         return EMIT_OK;
     }
-    if p_end_ref.*.wrapping_sub(p_ref.*) < 8usize {
+    if p_end_ref.wrapping_sub(p_ref.*) < 8usize {
         if not emit_grow_sink(sink, p_ref, p_end_ref, 8usize) {
             return EMIT_OOM;
         }
@@ -1068,7 +1068,7 @@ unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: *usize, p_end_ref: 
         return EMIT_OK;
     }
     let need = s_len.wrapping_add(if append_colon { 512usize } else { 16usize });
-    if p_end_ref.*.wrapping_sub(p) < need {
+    if p_end_ref.wrapping_sub(p) < need {
         if not emit_grow_sink(sink, p.ref, p_end_ref, need) {
             return EMIT_OOM;
         }
@@ -1144,7 +1144,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
     }
 
     var frames = builtin.mem.MaybeUninit<Array<EmitFrame, 257>>.uninit();
-    let frames_base = builtin.mem.ptr_addr(frames.ref.as_mut_ptr());
+    let frames_base = builtin.mem.ptr_addr(frames.as_mut_ptr());
     var sp: usize = 1usize;
     let entries_base = ctx.entries_base.*;
     let items_base = ctx.items_base.*;
@@ -1153,7 +1153,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
 
     let r_start = root.payload.as(usize);
     let r_count = root.aux.as(usize);
-    if ctx.p_end.*.wrapping_sub(p) < 2usize {
+    if ctx.p_end.wrapping_sub(p) < 2usize {
         p = emit_grow_ctx(ctx, p, 2usize);
         if p == 0usize {
             return EMIT_OOM;
@@ -1176,7 +1176,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
     while true {
         var descended = false;
         while cur_ptr < end_ptr {
-            if ctx.p_end.*.wrapping_sub(p) < 128usize {
+            if ctx.p_end.wrapping_sub(p) < 128usize {
                 p = emit_grow_ctx(ctx, p, 128usize);
                 if p == 0usize {
                     return EMIT_OOM;
@@ -1202,7 +1202,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 val_idx = builtin.mem.raw_ptr(u32, cur_ptr).*.as(usize);
                 cur_ptr = cur_ptr.wrapping_add(4usize);
             }
-            if ctx.p_end.*.wrapping_sub(p) < 64usize {
+            if ctx.p_end.wrapping_sub(p) < 64usize {
                 p = emit_grow_ctx(ctx, p, 64usize);
                 if p == 0usize {
                     return EMIT_OOM;
@@ -1270,7 +1270,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
         if descended {
             continue;
         }
-        if ctx.p_end.*.wrapping_sub(p) < 260usize {
+        if ctx.p_end.wrapping_sub(p) < 260usize {
             p = emit_grow_ctx(ctx, p, 260usize);
             if p == 0usize {
                 return EMIT_OOM;
@@ -1341,7 +1341,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
         simd.x86.has_avx512bw() => {
             var p = p_in;
             let need = len.wrapping_mul(6usize).wrapping_add(if append_colon { 512usize } else { 128usize });
-            if ctx.p_end.*.wrapping_sub(p) < need {
+            if ctx.p_end.wrapping_sub(p) < need {
                 p = emit_grow_ctx(ctx, p, need);
                 if p == 0usize {
                     return 0usize;
@@ -1462,7 +1462,7 @@ unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: usize, val_idx: usize) ->
 
 unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: usize) -> usize {
     var p = p_in;
-    if ctx.p_end.*.wrapping_sub(p) < 2usize {
+    if ctx.p_end.wrapping_sub(p) < 2usize {
         p = emit_grow_ctx(ctx, p, 2usize);
         if p == 0usize {
             return 0usize;
@@ -1473,11 +1473,11 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
 
     let nodes_base = ctx.nodes_base.*;
     let slab_base = ctx.slab_base.*;
-    var cur_ptr = ctx.entries_base.*.wrapping_add(e_start.wrapping_mul(12usize));
+    var cur_ptr = ctx.entries_base.wrapping_add(e_start.wrapping_mul(12usize));
     let end_ptr = cur_ptr.wrapping_add(e_count.wrapping_mul(12usize));
 
     while cur_ptr < end_ptr {
-        if ctx.p_end.*.wrapping_sub(p) < 896usize {
+        if ctx.p_end.wrapping_sub(p) < 896usize {
             p = emit_grow_ctx(ctx, p, 896usize);
             if p == 0usize {
                 return 0usize;
@@ -1565,7 +1565,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             p = p.wrapping_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
             let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = builtin.mem.raw_ptr(u64, ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
+            let packed = builtin.mem.raw_ptr(u64, ctx.lit_lut.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
             builtin.mem.raw_ptr(u8, p).write_padding(0, packed, .aligned = false);
             p = p.wrapping_add(packed.wrapping_shr(56u32).as(usize));
         } else if tag == TAG_OBJECT {
@@ -1598,7 +1598,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
         p = p.wrapping_add(if cur_ptr < end_ptr { 1usize } else { 0usize });
     }
 
-    if ctx.p_end.*.wrapping_sub(p) < 2usize {
+    if ctx.p_end.wrapping_sub(p) < 2usize {
         p = emit_grow_ctx(ctx, p, 2usize);
         if p == 0usize {
             return 0usize;
@@ -1610,7 +1610,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
 
 unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: usize) -> usize {
     var p = p_in;
-    if ctx.p_end.*.wrapping_sub(p) < 2usize {
+    if ctx.p_end.wrapping_sub(p) < 2usize {
         p = emit_grow_ctx(ctx, p, 2usize);
         if p == 0usize {
             return 0usize;
@@ -1621,7 +1621,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
 
     let nodes_base = ctx.nodes_base.*;
     let slab_base = ctx.slab_base.*;
-    var cur_ptr = ctx.items_base.*.wrapping_add(i_start.wrapping_shl(2u32));
+    var cur_ptr = ctx.items_base.wrapping_add(i_start.wrapping_shl(2u32));
     let end_ptr = cur_ptr.wrapping_add(i_count.wrapping_shl(2u32));
 
     if i_count >= 4usize {
@@ -1641,7 +1641,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
     }
 
     while cur_ptr < end_ptr {
-        if ctx.p_end.*.wrapping_sub(p) < 896usize {
+        if ctx.p_end.wrapping_sub(p) < 896usize {
             p = emit_grow_ctx(ctx, p, 896usize);
             if p == 0usize {
                 return 0usize;
@@ -1715,7 +1715,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             p = emit_int_fast_dom(p, node.payload, ctx.d100_lut.*);
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
             let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = builtin.mem.raw_ptr(u64, ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
+            let packed = builtin.mem.raw_ptr(u64, ctx.lit_lut.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
             builtin.mem.raw_ptr(u8, p).write_padding(0, packed, .aligned = false);
             p = p.wrapping_add(packed.wrapping_shr(56u32).as(usize));
         } else if tag == TAG_FLOAT {
@@ -1738,7 +1738,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
         p = p.wrapping_add(if cur_ptr < end_ptr { 1usize } else { 0usize });
     }
 
-    if ctx.p_end.*.wrapping_sub(p) < 2usize {
+    if ctx.p_end.wrapping_sub(p) < 2usize {
         p = emit_grow_ctx(ctx, p, 2usize);
         if p == 0usize {
             return 0usize;
@@ -1749,7 +1749,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
 }
 
 unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSink, p_ref: *usize) -> u8 {
-    let root = builtin.mem.raw_ptr(CompactNode, ctx.nodes_base.*.wrapping_add(root_idx.wrapping_shl(4u32))).*;
+    let root = builtin.mem.raw_ptr(CompactNode, ctx.nodes_base.wrapping_add(root_idx.wrapping_shl(4u32))).*;
     var p = p_ref.*;
     var p_end = sink.end.*;
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
@@ -2233,7 +2233,7 @@ where
                 resume_cur: 0usize,
                 err: EMIT_OK,
             }
-            let rc = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.*.index(), sink, p.ref) }
+            let rc = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.index(), sink, p.ref) }
             if rc == EMIT_OOM {
                 out.write_byte(0u8)!;
                 return;
@@ -2258,9 +2258,9 @@ where
                 .wrapping_add(512usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
         var sink = JsonRawSink.for_vec(buf.ref);
-        if sink.ref.is_supported() {
+        if sink.is_supported() {
             let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
-            sink.ref.sync_len(buf.ref);
+            sink.sync_len(buf.ref);
             res!;
         } else {
             self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
@@ -2832,7 +2832,7 @@ fn unescape_chunk_into_sink_borrowed(
     out_len: *u32,
 ) -> u8 {
     if end.wrapping_sub(chunk_p) >= 128 {
-        if sink.end.*.wrapping_sub(sink.cur.*) < 128 {
+        if sink.end.wrapping_sub(sink.cur.*) < 128 {
             let _? = sink.grow_and_get(1024) else { return DOM_ERR_ALLOC; }
         }
         let sp0 = sink.cur.*;
@@ -3181,12 +3181,12 @@ fn parse_borrowed_escape_into_sink(
     out_len: *u32,
 ) -> u8 {
     let init_need = prefix_len.wrapping_add(256);
-    if sink.end.*.wrapping_sub(sink.cur.*) < init_need {
+    if sink.end.wrapping_sub(sink.cur.*) < init_need {
         let grow_req = if init_need < 4096 { 4096usize } else { init_need }
         let _? = sink.grow_and_get(grow_req) else { return DOM_ERR_ALLOC; }
     }
     var slab_base = sink.base.*;
-    let slab_start = sink.cur.*.wrapping_sub(slab_base);
+    let slab_start = sink.cur.wrapping_sub(slab_base);
     var sp = sink.cur.*;
     var slab_end = sink.end.*;
     if prefix_len > 0usize {
@@ -3764,7 +3764,7 @@ unsafe fn copy_items_fast(dst: usize, src: usize, cnt: usize) {
 fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_base: usize, entries_len_ref: *usize) -> u8 {
     let df_idx = sc.direct_obj_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
-    let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
+    let df_addr = sc.frames_base.wrapping_add(df_idx.wrapping_shl(4u32));
     let df = unsafe { builtin.mem.raw_ptr(ParseFrame, df_addr).* }
     let old_start = df.start.as(usize);
     let cur_len = entries_len_ref.*;
@@ -3779,7 +3779,7 @@ fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_b
     if cnt > 0usize {
         unsafe {
             copy_entries_fast(
-                sc.entries_base.*.wrapping_add(sc_len.wrapping_mul(12usize)),
+                sc.entries_base.wrapping_add(sc_len.wrapping_mul(12usize)),
                 entries_base.wrapping_add(old_start.wrapping_mul(12usize)),
                 cnt,
             );
@@ -3807,7 +3807,7 @@ fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_b
 fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: usize, items_len_ref: *usize) -> u8 {
     let df_idx = sc.direct_arr_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
-    let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
+    let df_addr = sc.frames_base.wrapping_add(df_idx.wrapping_shl(4u32));
     let df = unsafe { builtin.mem.raw_ptr(ParseFrame, df_addr).* }
     let old_start = df.start.as(usize);
     let cur_len = items_len_ref.*;
@@ -3821,7 +3821,7 @@ fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: usize, i
     }
     if cnt > 0usize {
         unsafe {
-            copy_items_fast(sc.items_base.*.wrapping_add(sc_len.wrapping_shl(2u32)), items_base.wrapping_add(old_start.wrapping_shl(2u32)), cnt);
+            copy_items_fast(sc.items_base.wrapping_add(sc_len.wrapping_shl(2u32)), items_base.wrapping_add(old_start.wrapping_shl(2u32)), cnt);
         }
     }
     unsafe {
@@ -3855,7 +3855,7 @@ fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start
     unsafe {
         builtin
             .mem
-            .raw_ptr(CompactEntry, sc.entries_base.*.wrapping_add(len.wrapping_mul(12usize)))
+            .raw_ptr(CompactEntry, sc.entries_base.wrapping_add(len.wrapping_mul(12usize)))
             .write_ptr(CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx });
     }
     sc.entries_len.* = len.wrapping_add(1usize);
@@ -3872,7 +3872,7 @@ fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
         sc.items_cap.* = heap_items.capacity();
     }
     unsafe {
-        builtin.mem.raw_ptr(u32, sc.items_base.*.wrapping_add(len.wrapping_shl(2u32))).* = val_idx;
+        builtin.mem.raw_ptr(u32, sc.items_base.wrapping_add(len.wrapping_shl(2u32))).* = val_idx;
     }
     sc.items_len.* = len.wrapping_add(1usize);
     DOM_ERR_OK
@@ -4048,14 +4048,14 @@ fn close_sc_obj_helper(
     out_start: *usize,
     out_count: *usize,
 ) -> u8 {
-    let cnt = sc.entries_len.*.wrapping_sub(cur_start);
+    let cnt = sc.entries_len.wrapping_sub(cur_start);
     let dst = entries_len_ref.*;
     return DOM_ERR_OVERFLOW while entries_cap.wrapping_sub(dst) < cnt;
     if cnt > 0usize {
         unsafe {
             copy_entries_fast(
                 entries_base.wrapping_add(dst.wrapping_mul(12usize)),
-                sc.entries_base.*.wrapping_add(cur_start.wrapping_mul(12usize)),
+                sc.entries_base.wrapping_add(cur_start.wrapping_mul(12usize)),
                 cnt,
             );
         }
@@ -4076,12 +4076,12 @@ fn close_sc_arr_helper(
     out_start: *usize,
     out_count: *usize,
 ) -> u8 {
-    let cnt = sc.items_len.*.wrapping_sub(cur_start);
+    let cnt = sc.items_len.wrapping_sub(cur_start);
     let dst = items_len_ref.*;
     return DOM_ERR_OVERFLOW while items_cap.wrapping_sub(dst) < cnt;
     if cnt > 0usize {
         unsafe {
-            copy_items_fast(items_base.wrapping_add(dst.wrapping_shl(2u32)), sc.items_base.*.wrapping_add(cur_start.wrapping_shl(2u32)), cnt);
+            copy_items_fast(items_base.wrapping_add(dst.wrapping_shl(2u32)), sc.items_base.wrapping_add(cur_start.wrapping_shl(2u32)), cnt);
         }
     }
     sc.items_len.* = cur_start;
@@ -4102,7 +4102,7 @@ fn push_new_frame_helper(
     new_flags: u32,
 ) -> u8 {
     if cur_is_obj {
-        let parent_addr = sc.frames_base.*.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32));
+        let parent_addr = sc.frames_base.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32));
         let pf = unsafe { builtin.mem.raw_ptr(ParseFrame, parent_addr).* }
         unsafe {
             builtin
@@ -4120,7 +4120,7 @@ fn push_new_frame_helper(
     unsafe {
         builtin
             .mem
-            .raw_ptr(ParseFrame, sc.frames_base.*.wrapping_add(sp.wrapping_shl(4u32)))
+            .raw_ptr(ParseFrame, sc.frames_base.wrapping_add(sp.wrapping_shl(4u32)))
             .write_ptr(ParseFrame { start: new_start.as(u64)'bitvec[0..32].as(u32), key_start: 0u32, key_len: 0u32, flags: new_flags });
     }
     DOM_ERR_OK
@@ -4188,7 +4188,7 @@ fn open_container_flat(
     if sp >= max_depth {
         return DOM_ERR_DEPTH;
     }
-    let p = unsafe { skip_ws_opt_dom(p_ref.*.wrapping_add(1usize), end) }
+    let p = unsafe { skip_ws_opt_dom(p_ref.wrapping_add(1usize), end) }
     if p >= end {
         return DOM_ERR_EOF;
     }
@@ -4268,7 +4268,7 @@ fn close_container_flat(
         var obj_start: usize = cur_start;
         var obj_count: usize = 0usize;
         if cur_direct {
-            obj_count = entries_len_ref.*.wrapping_sub(cur_start);
+            obj_count = entries_len_ref.wrapping_sub(cur_start);
             sc.direct_obj_frame.* = NO_DIRECT_FRAME;
         } else {
             let rc = close_sc_obj_helper(sc, cur_start, entries_base, entries_len_ref, entries_cap, obj_start.ref, obj_count.ref);
@@ -4283,7 +4283,7 @@ fn close_container_flat(
         var arr_start: usize = cur_start;
         var arr_count: usize = 0usize;
         if cur_direct {
-            arr_count = items_len_ref.*.wrapping_sub(cur_start);
+            arr_count = items_len_ref.wrapping_sub(cur_start);
             sc.direct_arr_frame.* = NO_DIRECT_FRAME;
         } else {
             let rc = close_sc_arr_helper(sc, cur_start, items_base, items_len_ref, items_cap, arr_start.ref, arr_count.ref);
@@ -4298,10 +4298,10 @@ fn close_container_flat(
     out_val_idx.* = nl.as(u64)'bitvec[0..32].as(u32);
     nodes_len_ref.* = nl.wrapping_add(1usize);
 
-    let new_sp = sp_ref.*.wrapping_sub(1usize);
+    let new_sp = sp_ref.wrapping_sub(1usize);
     sp_ref.* = new_sp;
     if new_sp > 0usize {
-        let pf = unsafe { builtin.mem.raw_ptr(ParseFrame, sc.frames_base.*.wrapping_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32))).* }
+        let pf = unsafe { builtin.mem.raw_ptr(ParseFrame, sc.frames_base.wrapping_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32))).* }
         cur_is_obj_ref.* = builtin.math.bit_and(pf.flags, 1u32) != 0u32;
         cur_direct_ref.* = builtin.math.bit_and(pf.flags, 2u32) != 0u32;
         cur_start_ref.* = pf.start.as(usize);
@@ -4323,7 +4323,7 @@ fn handoff_obj_fast(
     k_len: u32,
     kind: u8,
 ) -> u8 {
-    let obj_start_ptr = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
+    let obj_start_ptr = cur.entries_base.wrapping_add(obj_start_idx.wrapping_mul(12usize));
     let cnt = builtin.math.bit_and(entry_p.wrapping_sub(obj_start_ptr).wrapping_shr(2u32).wrapping_mul(0xAAAAAAABusize), 0xFFFFFFFFusize);
     cur.nodes_len.* = node_idx.as(usize);
     cur.entries_len.* = obj_start_idx.wrapping_add(cnt);
@@ -4338,7 +4338,7 @@ fn handoff_obj_fast(
 
 fn finish_obj_fast(cur: *DomCursors, p_after_brace: usize, node_p: usize, node_idx: u32, entry_p: usize, slab_p: usize, obj_start_idx: usize) -> u8 {
     return DOM_ERR_OVERFLOW while node_p >= cur.nodes_end.*;
-    let obj_start_ptr = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
+    let obj_start_ptr = cur.entries_base.wrapping_add(obj_start_idx.wrapping_mul(12usize));
     let obj_count = builtin.math.bit_and(entry_p.wrapping_sub(obj_start_ptr).wrapping_shr(2u32).wrapping_mul(0xAAAAAAABusize), 0xFFFFFFFFusize);
     unsafe {
         builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode.object_node(obj_start_idx, obj_count));
@@ -4461,10 +4461,10 @@ fn parse_num_array_tail_cold(
 -- with `],[` continuation across arrays of numeric arrays (e.g., GeoJSON coordinate rings, matrices).
 fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, allow_arr_cont: bool) -> u8 {
     var arr_start_idx = cur.items_len.*;
-    var arr_start_ptr = cur.items_base.*.wrapping_add(arr_start_idx.wrapping_shl(2u32));
+    var arr_start_ptr = cur.items_base.wrapping_add(arr_start_idx.wrapping_shl(2u32));
     var item_p = arr_start_ptr;
     var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-    var node_p = cur.nodes_base.*.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+    var node_p = cur.nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
     var arr_start_node_idx = node_idx;
     var arr_open_p = p_open_in;
     var p = p_in;
@@ -4662,7 +4662,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                         builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode.array_node(arr_start_idx, acnt));
                         builtin.mem.raw_ptr(u32, cur.obj_arr_dst_p.*).* = node_idx;
                     }
-                    cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.*.wrapping_add(4usize);
+                    cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.wrapping_add(4usize);
                     node_p = node_p.wrapping_add(16usize);
                     node_idx = node_idx.wrapping_add(1u32);
                     arr_start_idx = arr_start_idx.wrapping_add(acnt);
@@ -4810,7 +4810,7 @@ fn parse_obj_str_slow_owned(
     var tp = sp_in;
     var tsl = s_off_base;
     var pre_re_esc = false;
-    if s_esc_off < 64usize and cur.input_end.*.wrapping_sub(sp_in) >= 128usize and slab_end_all.wrapping_sub(slab_p) >= 128usize {
+    if s_esc_off < 64usize and cur.input_end.wrapping_sub(sp_in) >= 128usize and slab_end_all.wrapping_sub(slab_p) >= 128usize {
         var tsp_u = slab_p;
         var cur_chunk_p = sp_in;
         var cur_esc = s_esc_off;
@@ -4836,7 +4836,7 @@ fn parse_obj_str_slow_owned(
             return urc.wrapping_sub(2u8) while urc > 1u8;
 
             -- Chunk finished without closing `"`; stay in fast multi-chunk loop while >= 128B safe!
-            if cur.input_end.*.wrapping_sub(tp) < 128usize or slab_end_all.wrapping_sub(tsp_u) < 128usize {
+            if cur.input_end.wrapping_sub(tp) < 128usize or slab_end_all.wrapping_sub(tsp_u) < 128usize {
                 tsl = tsp_u.wrapping_sub(slab_base);
                 break;
             }
@@ -4924,16 +4924,16 @@ fn rollback_obj_borrowed_fast(
     cur.nodes_len.* = obj_nl0;
     cur.entries_len.* = obj_start_idx;
     cur.items_len.* = obj_il0;
-    sink.cur.* = sink.base.*.wrapping_add(obj_sink0);
+    sink.cur.* = sink.base.wrapping_add(obj_sink0);
     cur.p_out.* = obj_p0;
     DOM_ERR_HANDOFF
 }
 
 fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCursors) -> u8 {
     var obj_start_idx = cur.entries_len.*;
-    var entry_p = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
+    var entry_p = cur.entries_base.wrapping_add(obj_start_idx.wrapping_mul(12usize));
     var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-    var node_p = cur.nodes_base.*.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+    var node_p = cur.nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
     let slab_base = cur.slab_base.*;
     var slab_p = inline if borrowed { 0usize } else { slab_base.wrapping_add(cur.slab_len.*) }
     var p = p_in.wrapping_add(1usize);
@@ -4942,7 +4942,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
     var obj_il0 = cur.items_len.*;
     var obj_sl0 = inline if borrowed {
         let sk = unsafe { builtin.mem.raw_ptr(JsonRawSink, cur.sink_addr.*) }
-        sk.cur.*.wrapping_sub(sk.base.*)
+        sk.cur.wrapping_sub(sk.base.*)
     } else {
         cur.slab_len.*
     }
@@ -5128,7 +5128,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         let nd_frac = np.wrapping_sub(fp_start);
                         if nd_frac > 0usize and d > 9u8 and nb_ch != 101u8 and nb_ch != 69u8 {
                             let f_mant = f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0;
-                            let p10f = unsafe { builtin.mem.raw_ptr(f64, cur.pow10_f64_base.*.wrapping_add(nd_frac.wrapping_shl(3u32))).* }
+                            let p10f = unsafe { builtin.mem.raw_ptr(f64, cur.pow10_f64_base.wrapping_add(nd_frac.wrapping_shl(3u32))).* }
                             let mag = f_mant / p10f;
                             let fbits = if neg { builtin.math.bit_or(mag.to_bits(), 0x8000000000000000u64) } else { mag.to_bits() }
                             if nb_ch == 44u8 and unsafe { builtin.mem.raw_ptr(u8, np.wrapping_add(1usize)).* } == 34u8 {
@@ -5288,7 +5288,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                     if b1 == 45u8 or b1.wrapping_sub(48u8) <= 9u8 {
                         -- Inline fast integer-only array `[i0,i1,...]` (zero call / zero vzeroupper!)
                         let arr_sidx = cur.items_len.*;
-                        let arr_sptr = cur.items_base.*.wrapping_add(arr_sidx.wrapping_shl(2u32));
+                        let arr_sptr = cur.items_base.wrapping_add(arr_sidx.wrapping_shl(2u32));
                         var ip = arr_sptr;
                         var ap = p.wrapping_add(1usize);
                         let saved_np = node_p;
@@ -5372,7 +5372,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                                 val_idx = cur.val_idx_out.*;
                                 val_already_written = true;
                                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                                node_p = cur.nodes_base.*.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                                node_p = cur.nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                                 p = cur.p_out.*;
                             } else if arc == DOM_ERR_HANDOFF {
                                 return inline if borrowed {
@@ -5456,7 +5456,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                             builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode.object_node(obj_start_idx, obj_count));
                             builtin.mem.raw_ptr(u32, cur.obj_arr_dst_p.*).* = node_idx;
                         }
-                        cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.*.wrapping_add(4usize);
+                        cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.wrapping_add(4usize);
                         node_p = node_p.wrapping_add(16usize);
                         node_idx = node_idx.wrapping_add(1u32);
                         obj_start_idx = obj_start_idx.wrapping_add(obj_count);
@@ -5466,7 +5466,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         obj_il0 = cur.items_len.*;
                         obj_sl0 = inline if borrowed {
                             let sk = unsafe { builtin.mem.raw_ptr(JsonRawSink, cur.sink_addr.*) }
-                            sk.cur.*.wrapping_sub(sk.base.*)
+                            sk.cur.wrapping_sub(sk.base.*)
                         } else {
                             slab_p.wrapping_sub(slab_base)
                         }
@@ -5527,8 +5527,8 @@ fn set_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cu
             cur.obj_arr_dst_p.* = items_base.wrapping_add(items_len.wrapping_shl(2u32));
             cur.obj_arr_dst_end.* = cur.items_end.*;
         } else {
-            cur.obj_arr_dst_p.* = sc.items_base.*.wrapping_add(sc.items_len.*.wrapping_shl(2u32));
-            cur.obj_arr_dst_end.* = sc.items_base.*.wrapping_add(sc.items_cap.*.wrapping_shl(2u32));
+            cur.obj_arr_dst_p.* = sc.items_base.wrapping_add(sc.items_len.wrapping_shl(2u32));
+            cur.obj_arr_dst_end.* = sc.items_base.wrapping_add(sc.items_cap.wrapping_shl(2u32));
         }
     } else {
         cur.obj_arr_dst_p.* = 0usize;
@@ -5540,9 +5540,9 @@ fn set_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cu
 fn sync_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cur_direct: bool, items_base: usize, items_len_ref: *usize) {
     if not cur_is_obj {
         if cur_direct {
-            items_len_ref.* = cur.obj_arr_dst_p.*.wrapping_sub(items_base).wrapping_shr(2u32);
+            items_len_ref.* = cur.obj_arr_dst_p.wrapping_sub(items_base).wrapping_shr(2u32);
         } else {
-            sc.items_len.* = cur.obj_arr_dst_p.*.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
+            sc.items_len.* = cur.obj_arr_dst_p.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
         }
     }
 }
@@ -5646,7 +5646,7 @@ fn parse_str_dom_general(
 
 -- Returns `0` if empty root already finalized, `1` to enter container loop, or `>=2` error code.
 fn init_root_container_flat(rb: u8, p_ref: *usize, end: usize, cur: *DomCursors, sc: *DomScratch, out_is_obj: *bool) -> u8 {
-    let p = unsafe { skip_ws_opt_dom(p_ref.*.wrapping_add(1usize), end) }
+    let p = unsafe { skip_ws_opt_dom(p_ref.wrapping_add(1usize), end) }
     return DOM_ERR_EOF.wrapping_add(1u8) while p >= end;
     let is_obj = rb == 123u8;
     let close_ch: u8 = if is_obj { 125u8 } else { 93u8 }
@@ -5981,7 +5981,7 @@ fn parse_object_rec(
     let start_e = sc.entries_len.*;
     var cur_e = start_e;
     var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-    var node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+    var node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
     var slab_p = inline if borrowed { 0usize } else { slab_base.wrapping_add(cur.slab_len.*) }
     let clean_lut = unsafe { builtin.mem.ptr_addr(JSON_STR_CLEAN_LUT.ref) }
 
@@ -6036,7 +6036,7 @@ fn parse_object_rec(
                             and unsafe { builtin.mem.read_padding(builtin.mem.raw_ptr(u8, p_after_str), 0, u16, .aligned = false) } == 0x222Cu16
                             and cur_e < sc.entries_cap.*
                     {
-                        let ep = sc.entries_base.*.wrapping_add(cur_e.wrapping_mul(12usize));
+                        let ep = sc.entries_base.wrapping_add(cur_e.wrapping_mul(12usize));
                         unsafe {
                             builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
                             builtin.mem.raw_ptr(u8, ep).write_padding(0, key_hdr, .aligned = false);
@@ -6116,7 +6116,7 @@ fn parse_object_rec(
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                 inline if not borrowed {
                     slab_p = slab_base.wrapping_add(cur.slab_len.*);
                 }
@@ -6146,7 +6146,7 @@ fn parse_object_rec(
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                 inline if not borrowed {
                     slab_p = slab_base.wrapping_add(cur.slab_len.*);
                 }
@@ -6166,7 +6166,7 @@ fn parse_object_rec(
             node_idx = node_idx.wrapping_add(1u32);
         }
         if cur_e < sc.entries_cap.* {
-            let ep = sc.entries_base.*.wrapping_add(cur_e.wrapping_mul(12usize));
+            let ep = sc.entries_base.wrapping_add(cur_e.wrapping_mul(12usize));
             unsafe {
                 builtin.mem.raw_ptr(u8, ep).write_padding(0, key_hdr, .aligned = false);
                 builtin.mem.raw_ptr(u32, ep.wrapping_add(8usize)).* = val_idx;
@@ -6221,13 +6221,13 @@ fn parse_object_rec(
     }
     let cnt = cur_e.wrapping_sub(start_e);
     let e_start = cur.entries_len.*;
-    if cnt > cur.entries_cap.*.wrapping_sub(e_start) {
+    if cnt > cur.entries_cap.wrapping_sub(e_start) {
         return DOM_ERR_OVERFLOW;
     }
     unsafe {
         copy_entries_fast(
-            cur.entries_base.*.wrapping_add(e_start.wrapping_mul(12usize)),
-            sc.entries_base.*.wrapping_add(start_e.wrapping_mul(12usize)),
+            cur.entries_base.wrapping_add(e_start.wrapping_mul(12usize)),
+            sc.entries_base.wrapping_add(start_e.wrapping_mul(12usize)),
             cnt,
         );
         builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode.object_node(e_start, cnt));
@@ -6261,23 +6261,23 @@ fn try_arr_flat_obj(
     let nodes_base = cur.nodes_base.*;
     let saved_fb = cur.can_direct_arr.*;
     let saved_rem = cur.max_depth_rem.*;
-    let dst_p0 = sc.items_base.*.wrapping_add(cur_i_ref.*.wrapping_shl(2u32));
+    let dst_p0 = sc.items_base.wrapping_add(cur_i_ref.wrapping_shl(2u32));
     cur.nodes_len.* = node_idx_ref.*.as(usize);
     inline if not borrowed {
-        cur.slab_len.* = slab_p_ref.*.wrapping_sub(slab_base);
+        cur.slab_len.* = slab_p_ref.wrapping_sub(slab_base);
     }
     cur.can_direct_arr.* = true;
     cur.max_depth_rem.* = rem_depth.wrapping_sub(1usize);
     cur.obj_arr_dst_p.* = dst_p0;
-    cur.obj_arr_dst_end.* = sc.items_base.*.wrapping_add(sc.items_cap.*.wrapping_shl(2u32));
+    cur.obj_arr_dst_end.* = sc.items_base.wrapping_add(sc.items_cap.wrapping_shl(2u32));
     let frc = parse_direct_object_fast(borrowed, p1, cur);
     cur.can_direct_arr.* = saved_fb;
     cur.max_depth_rem.* = saved_rem;
     if frc == DOM_ERR_OK or frc == DOM_ERR_HANDOFF {
-        cur_i_ref.* = cur.obj_arr_dst_p.*.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
+        cur_i_ref.* = cur.obj_arr_dst_p.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
         p_ref.* = cur.p_out.*;
         node_idx_ref.* = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-        node_p_ref.* = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+        node_p_ref.* = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
         inline if not borrowed {
             slab_p_ref.* = slab_base.wrapping_add(cur.slab_len.*);
         }
@@ -6339,7 +6339,7 @@ fn parse_array_rec(
     let start_i = sc.items_len.*;
     var cur_i = start_i;
     var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-    var node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+    var node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
     var slab_p = inline if borrowed { 0usize } else { slab_base.wrapping_add(cur.slab_len.*) }
     var try_flat_obj = sc.entries_len.* == 0usize and sc.items_len.* == 0usize;
 
@@ -6396,7 +6396,7 @@ fn parse_array_rec(
                     val_idx = cur.val_idx_out.*;
                     val_written = true;
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                    node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                    node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                     inline if not borrowed {
                         slab_p = slab_base.wrapping_add(cur.slab_len.*);
                     }
@@ -6417,13 +6417,13 @@ fn parse_array_rec(
                     and (unsafe { builtin.mem.raw_ptr(u8, p1).* } == 45u8 or unsafe { builtin.mem.raw_ptr(u8, p1).* }.wrapping_sub(48u8) <= 9u8)
             {
                 cur.nodes_len.* = node_idx.as(usize);
-                cur.obj_arr_dst_p.* = sc.items_base.*.wrapping_add(cur_i.wrapping_shl(2u32));
-                cur.obj_arr_dst_end.* = sc.items_base.*.wrapping_add(sc.items_cap.*.wrapping_shl(2u32));
+                cur.obj_arr_dst_p.* = sc.items_base.wrapping_add(cur_i.wrapping_shl(2u32));
+                cur.obj_arr_dst_end.* = sc.items_base.wrapping_add(sc.items_cap.wrapping_shl(2u32));
                 let arc = parse_num_array_direct_fast(p1, p, cur, true);
                 if arc == DOM_ERR_OK or arc == DOM_ERR_HANDOFF {
-                    cur_i = cur.obj_arr_dst_p.*.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
+                    cur_i = cur.obj_arr_dst_p.wrapping_sub(sc.items_base.*).wrapping_shr(2u32);
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                    node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                    node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                 }
                 if arc == DOM_ERR_OK {
                     p = cur.p_out.*;
@@ -6445,7 +6445,7 @@ fn parse_array_rec(
                     val_idx = cur.val_idx_out.*;
                     val_written = true;
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                    node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                    node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                     inline if not borrowed {
                         slab_p = slab_base.wrapping_add(cur.slab_len.*);
                     }
@@ -6468,7 +6468,7 @@ fn parse_array_rec(
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
-                node_p = nodes_base.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                node_p = nodes_base.wrapping_add(cur.nodes_len.wrapping_shl(4u32));
                 inline if not borrowed {
                     slab_p = slab_base.wrapping_add(cur.slab_len.*);
                 }
@@ -6549,7 +6549,7 @@ fn parse_array_rec(
         }
         if cur_i < sc.items_cap.* {
             unsafe {
-                builtin.mem.raw_ptr(u32, sc.items_base.*.wrapping_add(cur_i.wrapping_shl(2u32))).* = val_idx;
+                builtin.mem.raw_ptr(u32, sc.items_base.wrapping_add(cur_i.wrapping_shl(2u32))).* = val_idx;
             }
             cur_i = cur_i.wrapping_add(1usize);
         } else {
@@ -6594,11 +6594,11 @@ fn parse_array_rec(
     }
     let cnt = cur_i.wrapping_sub(start_i);
     let i_start = cur.items_len.*;
-    if cnt > cur.items_cap.*.wrapping_sub(i_start) {
+    if cnt > cur.items_cap.wrapping_sub(i_start) {
         return DOM_ERR_OVERFLOW;
     }
     unsafe {
-        copy_items_fast(cur.items_base.*.wrapping_add(i_start.wrapping_shl(2u32)), sc.items_base.*.wrapping_add(start_i.wrapping_shl(2u32)), cnt);
+        copy_items_fast(cur.items_base.wrapping_add(i_start.wrapping_shl(2u32)), sc.items_base.wrapping_add(start_i.wrapping_shl(2u32)), cnt);
         builtin.mem.raw_ptr(CompactNode, node_p).write_ptr(CompactNode.array_node(i_start, cnt));
     }
     sc.items_len.* = start_i;
@@ -6644,10 +6644,10 @@ fn parse_dom_loop(
     var sc = DomScratch {
         frames_base: 0usize,
         frames_cap: 0usize,
-        items_base: unsafe { builtin.mem.ptr_addr(stk_items.ref.as_mut_ptr()) },
+        items_base: unsafe { builtin.mem.ptr_addr(stk_items.as_mut_ptr()) },
         items_len: 0usize,
         items_cap: 1024usize,
-        entries_base: unsafe { builtin.mem.ptr_addr(stk_entries.ref.as_mut_ptr()) },
+        entries_base: unsafe { builtin.mem.ptr_addr(stk_entries.as_mut_ptr()) },
         entries_len: 0usize,
         entries_cap: 512usize,
         direct_arr_frame: NO_DIRECT_FRAME,
@@ -6719,12 +6719,12 @@ fn parse_dom_loop_iter(
     var stk_items = unsafe { builtin.mem.MaybeUninit<Array<u32, 1024>>.uninit() }
     var stk_entries = unsafe { builtin.mem.MaybeUninit<Array<CompactEntry, 64>>.uninit() }
     var sc = DomScratch {
-        frames_base: unsafe { builtin.mem.ptr_addr(stk_frames.ref.as_mut_ptr()) },
+        frames_base: unsafe { builtin.mem.ptr_addr(stk_frames.as_mut_ptr()) },
         frames_cap: 128usize,
-        items_base: unsafe { builtin.mem.ptr_addr(stk_items.ref.as_mut_ptr()) },
+        items_base: unsafe { builtin.mem.ptr_addr(stk_items.as_mut_ptr()) },
         items_len: 0usize,
         items_cap: 1024usize,
-        entries_base: unsafe { builtin.mem.ptr_addr(stk_entries.ref.as_mut_ptr()) },
+        entries_base: unsafe { builtin.mem.ptr_addr(stk_entries.as_mut_ptr()) },
         entries_len: 0usize,
         entries_cap: 64usize,
         direct_arr_frame: NO_DIRECT_FRAME,
@@ -7077,14 +7077,14 @@ where
     var heap_entries = Vec<CompactEntry>.new();
     var heap_frames = Vec<ParseFrame>.new();
 
-    let n_base = nodes.ref.as_addr();
-    let n_cap = nodes.ref.capacity();
-    let e_base = entries.ref.as_addr();
-    let e_cap = entries.ref.capacity();
-    let i_base = items.ref.as_addr();
-    let i_cap = items.ref.capacity();
-    let s_base = slab.ref.as_addr();
-    let s_cap = slab.ref.capacity();
+    let n_base = nodes.as_addr();
+    let n_cap = nodes.capacity();
+    let e_base = entries.as_addr();
+    let e_cap = entries.capacity();
+    let i_base = items.as_addr();
+    let i_cap = items.capacity();
+    let s_base = slab.as_addr();
+    let s_cap = slab.capacity();
     let s_safe_end = if s_cap >= 128usize { s_base.wrapping_add(s_cap.wrapping_sub(128usize)) } else { s_base }
     let in_len = end.wrapping_sub(base);
     let in_safe_end = if in_len >= 140usize { end.wrapping_sub(140usize) } else { base }
@@ -7129,10 +7129,10 @@ where
     return error dom_code_to_err(rc) while rc != DOM_ERR_OK;
 
     unsafe {
-        nodes.ref.set_len(cur.nodes_len);
-        entries.ref.set_len(cur.entries_len);
-        items.ref.set_len(cur.items_len);
-        slab.ref.set_len(cur.slab_len);
+        nodes.set_len(cur.nodes_len);
+        entries.set_len(cur.entries_len);
+        items.set_len(cur.items_len);
+        slab.set_len(cur.slab_len);
     }
     let has_pad64 = slab.capacity().wrapping_sub(cur.slab_len) >= 64usize;
     let string_slab = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(slab) }
@@ -7289,7 +7289,7 @@ where
         }
         let total = self.input_len.*;
         return null while start > total or len > total.wrapping_sub(start);
-        let addr = self.input_base.*.wrapping_add(start);
+        let addr = self.input_base.wrapping_add(start);
         unsafe { builtin.mem.borrow_str(builtin.mem.raw_ptr(u8, addr), addr, len) }
     }
 
@@ -7347,7 +7347,7 @@ where
         }
         let total = self.input_len.*;
         return null while start > total or len > total.wrapping_sub(start);
-        let addr = self.input_base.*.wrapping_add(start);
+        let addr = self.input_base.wrapping_add(start);
         unsafe { builtin.mem.borrow_str(builtin.mem.raw_ptr(u8, addr), addr, len) }
     }
 
@@ -7391,7 +7391,7 @@ where
         }
         let total = self.input_len.*;
         return null while start > total or len > total.wrapping_sub(start);
-        let addr = self.input_base.*.wrapping_add(start);
+        let addr = self.input_base.wrapping_add(start);
         unsafe { builtin.mem.borrow_str(builtin.mem.raw_ptr(u8, addr), addr, len) }
     }
 
@@ -7557,9 +7557,9 @@ where
     fn to_compact_json_string_alloc(*self) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
         var raw = Vec<u8, .A = A, .allocator = alloc>.new();
         var sink = JsonRawSink.for_vec(raw.ref);
-        if sink.ref.is_supported() {
+        if sink.is_supported() {
             let r = self.write_node_compact(self.root.*, sink.ref);
-            sink.ref.sync_len(raw.ref);
+            sink.sync_len(raw.ref);
             r!;
         } else {
             self.write_node_compact(self.root.*, raw.ref)!;
@@ -7806,12 +7806,12 @@ where
     var heap_entries = Vec<CompactEntry>.new();
     var heap_frames = Vec<ParseFrame>.new();
 
-    let n_base = nodes.ref.as_addr();
-    let n_cap = nodes.ref.capacity();
-    let e_base = entries.ref.as_addr();
-    let e_cap = entries.ref.capacity();
-    let i_base = items.ref.as_addr();
-    let i_cap = items.ref.capacity();
+    let n_base = nodes.as_addr();
+    let n_cap = nodes.capacity();
+    let e_base = entries.as_addr();
+    let e_cap = entries.capacity();
+    let i_base = items.as_addr();
+    let i_cap = items.capacity();
 
     let in_len = end.wrapping_sub(base);
     let in_safe_end = if in_len >= 140usize { end.wrapping_sub(140usize) } else { base }
@@ -7853,25 +7853,25 @@ where
     if not JsonRawSink.is_alloc_supported(A) {
         let max_unesc = end.wrapping_sub(base).wrapping_add(64);
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            unescape_slab.ref.reserve(max_unesc)! { _ => builtin.control.runtime_abort() };
+            unescape_slab.reserve(max_unesc)! { _ => builtin.control.runtime_abort() };
         } else {
-            unescape_slab.ref.reserve(max_unesc)!;
+            unescape_slab.reserve(max_unesc)!;
         }
     }
     var slab_sink = JsonRawSink.for_vec(unescape_slab.ref);
     cur.sink_addr = unsafe { slab_sink.ref.addr() }
     let rc = parse_dom_loop(true, base, end, max_depth, cur.ref, heap_items.ref, heap_entries.ref, heap_frames.ref);
     unsafe {
-        unescape_slab.ref.set_len(slab_sink.cur.wrapping_sub(slab_sink.base));
+        unescape_slab.set_len(slab_sink.cur.wrapping_sub(slab_sink.base));
     }
     return null while rc == DOM_ERR_OVERFLOW;
     return error AllocErr.OutOfMemory while rc == DOM_ERR_ALLOC;
     return error dom_code_to_err(rc) while rc != DOM_ERR_OK;
 
     unsafe {
-        nodes.ref.set_len(cur.nodes_len);
-        entries.ref.set_len(cur.entries_len);
-        items.ref.set_len(cur.items_len);
+        nodes.set_len(cur.nodes_len);
+        entries.set_len(cur.entries_len);
+        items.set_len(cur.items_len);
     }
     let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(unescape_slab) }
     JsonBorrowedDoc<.A = A, .allocator = allocator> {

@@ -64,9 +64,9 @@ where
 
     {- Takes ownership of an existing `String` buffer without copying. -}
     pub fn from_string(s: String<.A = A, .allocator = alloc>) -> Self {
-        let addr = s.ref.as_bytes_addr();
-        let len = s.ref.len();
-        let cap = s.ref.capacity();
+        let addr = s.as_bytes_addr();
+        let len = s.len();
+        let cap = s.capacity();
         builtin.mem.forget(s);
         CowStr<.A = A, .allocator = alloc> { raw_addr: addr, raw_len: len, raw_cap: cap }
     }
@@ -115,8 +115,8 @@ where
         return String<.A = A, .allocator = alloc>.new() while len == 0;
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(len)!;
         unsafe {
-            builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), self.raw_addr.*, len);
-            buf.ref.set_len(len);
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), self.raw_addr.*, len);
+            buf.set_len(len);
             String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf)
         }
     }

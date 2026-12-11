@@ -347,11 +347,11 @@ impl Utf8CodePoints {
     }
 
     pub fn next(*self) -> ?u32 {
-        let len = self.buf.*.len();
+        let len = self.buf.len();
         let pos = self.next_idx.*;
         return null while pos >= len;
         let (cp, step)? = unsafe {
-            let ptr = self.buf.*.ptr().padding_add(pos);
+            let ptr = self.buf.ptr().padding_add(pos);
             decode_utf8_step(ptr, len.wrapping_sub(pos))
         } else {
             return null;

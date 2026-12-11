@@ -59,9 +59,9 @@ test utf8_pattern_enum_roundtrip_and_validation {
         let cp = samples[i].*;
         expect(utf8_len(cp) == expected_lens[i].*);
         var buf: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
-        let n = unsafe { encode_utf8_raw(buf.ref.as_ptr(), cp) };
+        let n = unsafe { encode_utf8_raw(buf.as_ptr(), cp) };
         expect(n == expected_lens[i].*);
-        let (dec_cp, dec_n)? = unsafe { decode_utf8_step(buf.ref.as_ptr(), n) } else { fail() };
+        let (dec_cp, dec_n)? = unsafe { decode_utf8_step(buf.as_ptr(), n) } else { fail() };
         expect(dec_cp == cp);
         expect(dec_n == n);
         i = i.wrapping_add(1usize);
@@ -74,20 +74,20 @@ test utf8_pattern_enum_roundtrip_and_validation {
 
     -- Reject overlong 2-byte sequence (0xC0 0x80)
     let overlong: Array<u8, 2> = [0xC0u8, 0x80u8];
-    let bad = unsafe { decode_utf8_step(overlong.ref.as_ptr(), 2usize) };
+    let bad = unsafe { decode_utf8_step(overlong.as_ptr(), 2usize) };
     expect(bad match { null => true, _ => false });
 
     -- Code point iterator over mixed ASCII + CJK + emoji UTF-8 string
     var iter = Utf8CodePoints.new("Aé中😀");
-    let c0? = iter.ref.next() else { fail() };
-    let c1? = iter.ref.next() else { fail() };
-    let c2? = iter.ref.next() else { fail() };
-    let c3? = iter.ref.next() else { fail() };
+    let c0? = iter.next() else { fail() };
+    let c1? = iter.next() else { fail() };
+    let c2? = iter.next() else { fail() };
+    let c3? = iter.next() else { fail() };
     expect(c0 == 0x41u32);
     expect(c1 == 0x00E9u32);
     expect(c2 == 0x4E2Du32);
     expect(c3 == 0x1F600u32);
-    expect(iter.ref.next() match { null => true, _ => false });
+    expect(iter.next() match { null => true, _ => false });
 }
 
 test neo_primitives_and_strict_numbers {
@@ -114,46 +114,46 @@ test neo_zero_copy_strings_escapes_and_surrogates {
     let s = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"hello world\"")! {
         _ => fail(),
     };
-    expect(s.ref.is_borrowed());
-    expect(s.ref.equals_str("hello world"));
-    expect(arena.ref.total_allocated() == 0usize);
+    expect(s.is_borrowed());
+    expect(s.equals_str("hello world"));
+    expect(arena.total_allocated() == 0usize);
 
     -- Escaped string with surrogate pair `\uD83D\uDE00` (😀) allocates into arena
     let esc = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"line1\\n\\t\\uD83D\\uDE00\"")! {
         _ => fail(),
     };
-    expect(esc.ref.is_owned());
-    expect(esc.ref.equals_str("line1\n\t😀"));
-    expect(arena.ref.total_allocated() > 0usize);
+    expect(esc.is_owned());
+    expect(esc.equals_str("line1\n\t😀"));
+    expect(arena.total_allocated() > 0usize);
 
     -- Reject lone surrogates, invalid escapes, and unescaped control chars
     expect(from_json_str(String, "\"\\uD800\"").contains_err(JsonErr.InvalidUnicode));
     expect(from_json_str(String, "\"\\uDC00\"").contains_err(JsonErr.InvalidUnicode));
     expect(from_json_str(String, "\"\\q\"").contains_err(JsonErr.InvalidEscape));
     let bad_ctrl: Array<u8, 3> = [0x22u8, 0x07u8, 0x22u8];
-    let bad_sl = unsafe { Slice<u8>.from_raw_parts(bad_ctrl.ref.as_ptr().addr(), 3usize) };
+    let bad_sl = unsafe { Slice<u8>.from_raw_parts(bad_ctrl.as_ptr().addr(), 3usize) };
     expect(from_json_slice(String, bad_sl).contains_err(JsonErr.ControlCharInString));
 
     -- Reject invalid UTF-8 in raw byte slice
     let bad_utf8: Array<u8, 4> = [0x22u8, 0xFFu8, 0xFEu8, 0x22u8];
-    let bad_utf8_sl = unsafe { Slice<u8>.from_raw_parts(bad_utf8.ref.as_ptr().addr(), 4usize) };
+    let bad_utf8_sl = unsafe { Slice<u8>.from_raw_parts(bad_utf8.as_ptr().addr(), 4usize) };
     expect(from_json_slice(String, bad_utf8_sl).contains_err(JsonErr.InvalidUtf8));
 }
 
 test neo_dom_roundtrip_collections_and_depth_limit {
     let payload = "{\"users\":[{\"id\":1,\"name\":\"Alice\",\"ok\":true,\"note\":null},{\"id\":2,\"name\":\"Bob\\n2\",\"ok\":false,\"score\":98.5}]}";
     let dom = parse_json(payload)! { _ => fail() };
-    let re = dom.ref.to_json_string()! { _ => fail() };
-    expect(re.ref.as_str() == payload);
+    let re = dom.to_json_string()! { _ => fail() };
+    expect(re.as_str() == payload);
 
     -- Typed Vec<i64> roundtrip
     let nums = from_json_str(Vec<i64>, "[10, -20, 0, 42, 999999]")! { _ => fail() };
-    expect(nums.ref.len() == 5usize);
+    expect(nums.len() == 5usize);
     let nums_json = to_json_string(nums.ref)! { _ => fail() };
-    expect(nums_json.ref.as_str() == "[10,-20,0,42,999999]");
+    expect(nums_json.as_str() == "[10,-20,0,42,999999]");
 
     -- Depth limit enforcement
     expect(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 2usize).contains_err(JsonErr.DepthLimitExceeded));
     let deep = from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)! { _ => fail() };
-    expect(deep.ref.len() == 1usize);
+    expect(deep.len() == 1usize);
 }

@@ -121,15 +121,15 @@ where
             let next_depth = depth.wrapping_add(1usize);
             while true {
                 let child = parse_node_into(reader, doc, next_depth, max_depth)!;
-                local_ids.ref.push(child) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                local_ids.push(child) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                 break while not reader.try_consume_byte(0x2Cu8);
             }
             reader.expect_byte(0x5Du8)!;
             let start = doc.children.len();
-            let count = local_ids.ref.len();
+            let count = local_ids.len();
             var i: usize = 0usize;
             while i < count {
-                let cid? = local_ids.ref.get(i) else { break; };
+                let cid? = local_ids.get(i) else { break; };
                 doc.children.push(cid) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                 i = i.wrapping_add(1usize);
             }
@@ -148,7 +148,7 @@ where
                 let ki = push_str(doc, key)!;
                 reader.expect_byte(0x3Au8)!;
                 let vn = parse_node_into(reader, doc, next_depth, max_depth)!;
-                local_fields.ref.push(JsonField { key_idx: ki, val_node: vn }) match {
+                local_fields.push(JsonField { key_idx: ki, val_node: vn }) match {
                     _! => {},
                     error _ => return error JsonErr.OutOfMemory,
                 }
@@ -156,10 +156,10 @@ where
             }
             reader.expect_byte(0x7Du8)!;
             let start = doc.entries.len();
-            let count = local_fields.ref.len();
+            let count = local_fields.len();
             var i: usize = 0usize;
             while i < count {
-                let f? = local_fields.ref.get(i) else { break; };
+                let f? = local_fields.get(i) else { break; };
                 doc.entries.push(f) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                 i = i.wrapping_add(1usize);
             }
@@ -187,8 +187,8 @@ where
         root: 0usize,
     };
     let root = parse_node_into(reader.ref, doc.ref, 0usize, max_depth)!;
-    reader.ref.expect_eof()!;
-    doc.ref.root.* = root;
+    reader.expect_eof()!;
+    doc.root = root;
     doc
 }
 
@@ -210,8 +210,8 @@ where
         root: 0usize,
     };
     let root = parse_node_into(reader.ref, doc.ref, 0usize, max_depth)!;
-    reader.ref.expect_eof()!;
-    doc.ref.root.* = root;
+    reader.expect_eof()!;
+    doc.root = root;
     doc
 }
 

@@ -1410,31 +1410,31 @@ impl Not for Simd<T, N> where T :- Copy, N: usize {
 
 impl AddAssign for Simd<T, N> where T :- Copy, N: usize {
     fn add_assign(*self, rhs: Simd<T, N>) {
-        self.* = self.*.add(rhs);
+        self.* = self.add(rhs);
     }
 }
 
 impl SubAssign for Simd<T, N> where T :- Copy, N: usize {
     fn sub_assign(*self, rhs: Simd<T, N>) {
-        self.* = self.*.sub(rhs);
+        self.* = self.sub(rhs);
     }
 }
 
 impl MulAssign for Simd<T, N> where T :- Copy, N: usize {
     fn mul_assign(*self, rhs: Simd<T, N>) {
-        self.* = self.*.mul(rhs);
+        self.* = self.mul(rhs);
     }
 }
 
 impl DivAssign for Simd<T, N> where T :- Copy, N: usize {
     fn div_assign(*self, rhs: Simd<T, N>) {
-        self.* = self.*.div(rhs);
+        self.* = self.div(rhs);
     }
 }
 
 impl RemAssign for Simd<T, N> where T :- Copy, N: usize {
     fn rem_assign(*self, rhs: Simd<T, N>) {
-        self.* = self.*.rem(rhs);
+        self.* = self.rem(rhs);
     }
 }
 
@@ -1622,11 +1622,11 @@ where
 
     fn space_apply(*self, selector: SimdSelector<T, N>) -> Simd<T, N> {
         if selector.mode == 0u8 {
-            self.*.mask_zero(selector.mask)
+            self.mask_zero(selector.mask)
         } else if selector.mode == 1u8 {
-            self.*.select(selector.mask, selector.fallback)
+            self.select(selector.mask, selector.fallback)
         } else {
-            self.*.swizzle(selector.indices)
+            self.swizzle(selector.indices)
         }
     }
 }
@@ -2921,7 +2921,7 @@ impl Simd<u8, N> where N: usize {
                 var out = self.data;
                 var i: usize = 0usize;
                 while i < N {
-                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
                     i = i + 1usize;
                 }
                 out
@@ -2935,7 +2935,7 @@ impl Simd<u8, N> where N: usize {
                 var out = self.data;
                 var i: usize = 0usize;
                 while i < N {
-                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
                     i = i + 1usize;
                 }
                 out
@@ -2949,7 +2949,7 @@ impl Simd<u8, N> where N: usize {
                 var out = self.data;
                 var i: usize = 0usize;
                 while i < N {
-                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
                     i = i + 1usize;
                 }
                 out
@@ -2958,7 +2958,7 @@ impl Simd<u8, N> where N: usize {
                 var out = self.data;
                 var i: usize = 0usize;
                 while i < N {
-                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
                     i = i + 1usize;
                 }
                 out

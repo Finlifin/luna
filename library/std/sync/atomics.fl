@@ -356,7 +356,7 @@ where
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let val = self.load(AtomicOrdering.seq_cst);
-        val.ref.as(Debug).write_debug(output)
+        val.as(Debug).write_debug(output)
     }
 }
 

@@ -262,7 +262,7 @@ impl BitIndexIter {
     }
 
     pub fn remaining(*self) -> usize {
-        let c = self.lo.*.count_ones() + self.hi.*.count_ones();
+        let c = self.lo.count_ones() + self.hi.count_ones();
         c.as(usize)
     }
 }
@@ -372,7 +372,7 @@ impl RevBitIndexIter {
     }
 
     pub fn remaining(*self) -> usize {
-        let c = self.lo.*.count_ones() + self.hi.*.count_ones();
+        let c = self.lo.count_ones() + self.hi.count_ones();
         c.as(usize)
     }
 }

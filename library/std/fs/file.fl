@@ -189,8 +189,8 @@ where
 {
     var file = File.open_str(path)!;
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
-    let _ = file.ref.as(Reader).read_to_end(out.ref)!;
-    file.ref.close()!;
+    let _ = file.as(Reader).read_to_end(out.ref)!;
+    file.close()!;
     out
 }
 
@@ -237,8 +237,8 @@ where
 
 pub fn write_str(path: str, text: str) -> !IoErr void {
     var file = File.create_str(path)!;
-    file.ref.as(ByteWriter).write_str(text)!;
-    file.ref.close()
+    file.as(ByteWriter).write_str(text)!;
+    file.close()
 }
 
 pub fn write_slice(path: str, data: Slice<u8>) -> !IoErr void {
@@ -249,7 +249,7 @@ pub fn write_slice(path: str, data: Slice<u8>) -> !IoErr void {
             write_all_raw_handle(file.as_raw_handle(), data.as_addr(), len)!;
         }
     }
-    file.ref.close()
+    file.close()
 }
 
 pub fn write_bytes(
@@ -262,8 +262,8 @@ where
     quote allocator: lift *A,
 {
     var file = File.create_str(path)!;
-    file.ref.write_bytes(bytes)!;
-    file.ref.close()
+    file.write_bytes(bytes)!;
+    file.close()
 }
 
 impl ByteWriter for File {

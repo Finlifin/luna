@@ -299,7 +299,7 @@ unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
     } else if first >= 49 and first <= 57 {
         p = p.wrapping_add(1);
         while p < end {
-            break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
+            break while builtin.mem.raw_ptr(u8, p).wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
         }
     } else {
@@ -308,10 +308,10 @@ unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
 
     if p < end and builtin.mem.raw_ptr(u8, p).* == 46 {
         p = p.wrapping_add(1);
-        return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
+        return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).wrapping_sub(48) > 9;
         p = p.wrapping_add(1);
         while p < end {
-            break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
+            break while builtin.mem.raw_ptr(u8, p).wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
         }
     }
@@ -326,10 +326,10 @@ unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
                     p = p.wrapping_add(1);
                 }
             }
-            return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
+            return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
             while p < end {
-                break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
+                break while builtin.mem.raw_ptr(u8, p).wrapping_sub(48) > 9;
                 p = p.wrapping_add(1);
             }
         }
@@ -595,7 +595,7 @@ where
             }
         },
     }
-    var base = buf.ref.as_addr();
+    var base = buf.as_addr();
     var out_len = first_clean;
     if first_clean > 0 {
         unsafe {
@@ -613,9 +613,9 @@ where
     while e.wrapping_sub(p) >= 64 {
         if out_len.wrapping_add(80) > cap {
             unsafe {
-                buf.ref.set_len(out_len);
+                buf.set_len(out_len);
             }
-            buf.ref.reserve(128) match {
+            buf.reserve(128) match {
                 _! => {},
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -625,21 +625,21 @@ where
                     }
                 },
             }
-            base = buf.ref.as_addr();
-            cap = buf.ref.capacity();
+            base = buf.as_addr();
+            cap = buf.capacity();
         }
         let next_p = unsafe { unescape_chunk_64(p, e, builtin.mem.raw_ptr(u8, base), out_len.ref, unesc_lut, done_pos.ref) } match {
             np! => np,
             error err => {
                 unsafe {
-                    buf.ref.set_len(out_len);
+                    buf.set_len(out_len);
                 }
                 return error err;
             },
         }
         if next_p == 0 {
             unsafe {
-                buf.ref.set_len(out_len);
+                buf.set_len(out_len);
             }
             reader.pos.* = done_pos;
             return unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
@@ -730,7 +730,7 @@ impl JsonRawReader {
 
     ^inline_always
     pub fn remaining_len(*self) -> usize {
-        self.end.*.wrapping_sub(self.pos.*)
+        self.end.wrapping_sub(self.pos.*)
     }
 
     ^inline_always
@@ -740,7 +740,7 @@ impl JsonRawReader {
 
     ^inline_always
     fn advance(*self, n: usize) {
-        self.pos.* = self.pos.*.wrapping_add(n);
+        self.pos.* = self.pos.wrapping_add(n);
     }
 
     ^inline_always
@@ -932,7 +932,7 @@ impl JsonRawReader {
         if p0.* != 34 {
             return if type_mismatch { error DeserializeErr.TypeMismatch } else { error DeserializeErr.SyntaxError }
         }
-        let start = self.pos.*.wrapping_add(1);
+        let start = self.pos.wrapping_add(1);
         let e = self.end.*;
         let hit = unsafe { JsonRawReader.scan_string_clean_end(start, e) }
         return error DeserializeErr.UnexpectedEof while hit >= e;
@@ -963,11 +963,11 @@ impl JsonRawReader {
             }
             unsafe {
                 if first_clean <= 64 {
-                    simd.bytes.copy_bytes_short_64(buf.ref.as_addr(), start, first_clean);
+                    simd.bytes.copy_bytes_short_64(buf.as_addr(), start, first_clean);
                 } else {
-                    builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), start, first_clean);
+                    builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), start, first_clean);
                 }
-                buf.ref.set_len(first_clean);
+                buf.set_len(first_clean);
                 return String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf);
             }
         }
@@ -1180,7 +1180,7 @@ impl JsonRawReader {
             let b = bp.*;
             when {
                 b == 34 => {
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.wrapping_add(1), e) }!;
+                    self.pos.* = unsafe { skip_string_body_raw(self.pos.wrapping_add(1), e) }!;
                 },
                 b == 45 or (b >= 48 and b <= 57) => {
                     self.pos.* = unsafe { skip_number_raw(self.pos.*, e) }!;
@@ -1201,7 +1201,7 @@ impl JsonRawReader {
                         } else {
                             if is_obj {
                                 return error DeserializeErr.SyntaxError while np.* != 34;
-                                self.pos.* = unsafe { skip_string_body_raw(self.pos.*.wrapping_add(1), e) }!;
+                                self.pos.* = unsafe { skip_string_body_raw(self.pos.wrapping_add(1), e) }!;
                                 let (cp, crem) = self.skip_ws_cursor();
                                 return error DeserializeErr.UnexpectedEof while crem == 0;
                                 return error DeserializeErr.SyntaxError while cp.* != 58;
@@ -1253,7 +1253,7 @@ impl JsonRawReader {
                 return error DeserializeErr.UnexpectedEof while arem == 0;
                 if is_obj {
                     return error DeserializeErr.SyntaxError while ap.* != 34;
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.wrapping_add(1), e) }!;
+                    self.pos.* = unsafe { skip_string_body_raw(self.pos.wrapping_add(1), e) }!;
                     let (cp, crem) = self.skip_ws_cursor();
                     return error DeserializeErr.UnexpectedEof while crem == 0;
                     return error DeserializeErr.SyntaxError while cp.* != 58;

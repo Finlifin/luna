@@ -339,7 +339,7 @@ impl JsonReader {
         };
         if prefix_len > 0usize {
             let prefix = unsafe { Slice<u8>.from_raw_parts(content_start.addr(), prefix_len) };
-            buf.ref.extend_from_slice(prefix) match {
+            buf.extend_from_slice(prefix) match {
                 _! => {},
                 error _ => return error JsonErr.OutOfMemory,
             }
@@ -364,28 +364,28 @@ impl JsonReader {
                     p = unsafe { p.padding_add(1usize) };
                     json_escape_byte(esc) match {
                         .dquote => {
-                            buf.ref.push(0x22u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x22u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .backslash => {
-                            buf.ref.push(0x5Cu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x5Cu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .slash => {
-                            buf.ref.push(0x2Fu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x2Fu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_b => {
-                            buf.ref.push(0x08u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x08u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_f => {
-                            buf.ref.push(0x0Cu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x0Cu8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_n => {
-                            buf.ref.push(0x0Au8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x0Au8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_r => {
-                            buf.ref.push(0x0Du8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x0Du8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_t => {
-                            buf.ref.push(0x09u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                            buf.push(0x09u8) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                         },
                         .esc_u => {
                             return error JsonErr.InvalidUnicode while unsafe { e.byte_diff(p) } < 4usize;
@@ -419,11 +419,11 @@ impl JsonReader {
                             };
 
                             var tmp: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
-                            let n = unsafe { encode_utf8_raw(tmp.ref.as_ptr(), cp) };
+                            let n = unsafe { encode_utf8_raw(tmp.as_ptr(), cp) };
                             return error JsonErr.InvalidUnicode while n == 0usize;
                             var k: usize = 0usize;
                             while k < n {
-                                buf.ref.push(tmp[k].*) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                                buf.push(tmp[k].*) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                                 k = k.wrapping_add(1usize);
                             }
                         },
@@ -431,7 +431,7 @@ impl JsonReader {
                     }
                 },
                 _ => {
-                    buf.ref.push(b) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                    buf.push(b) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                     p = unsafe { p.padding_add(1usize) };
                 },
             }
@@ -446,7 +446,7 @@ impl JsonReader {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let js = self.read_json_str<.A = A, .allocator = allocator>()!;
-        js.ref.to_owned_string() match {
+        js.to_owned_string() match {
             ok! => ok,
             error _ => error JsonErr.OutOfMemory,
         }

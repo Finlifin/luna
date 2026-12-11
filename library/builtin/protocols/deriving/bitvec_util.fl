@@ -688,11 +688,11 @@ pub derive fn by_bitvec for BitVecUtil {
 
     fn popcount(*self) -> u32 {
         inline when {
-            Self == u8 => self.*.count_ones(),
-            Self == u16 => self.*.count_ones(),
-            Self == u32 => self.*.count_ones(),
-            Self == u64 => self.*.count_ones(),
-            Self == u128 => self.*.count_ones(),
+            Self == u8 => self.count_ones(),
+            Self == u16 => self.count_ones(),
+            Self == u32 => self.count_ones(),
+            Self == u64 => self.count_ones(),
+            Self == u128 => self.count_ones(),
             Self == usize => bindings.usize_representation(self.*).count_ones(),
             Self == isize => bindings.isize_representation(self.*).count_ones(),
             Self == bool => if self.* { 1u32 } else { 0u32 },
@@ -703,11 +703,11 @@ pub derive fn by_bitvec for BitVecUtil {
     fn ctz(*self) -> u32 {
         const w_u32: u32 = bit_width_of(Self).to_u32();
         inline when {
-            Self == u8 => self.*.trailing_zeros(),
-            Self == u16 => self.*.trailing_zeros(),
-            Self == u32 => self.*.trailing_zeros(),
-            Self == u64 => self.*.trailing_zeros(),
-            Self == u128 => self.*.trailing_zeros(),
+            Self == u8 => self.trailing_zeros(),
+            Self == u16 => self.trailing_zeros(),
+            Self == u32 => self.trailing_zeros(),
+            Self == u64 => self.trailing_zeros(),
+            Self == u128 => self.trailing_zeros(),
             Self == usize => {
                 let raw = bindings.usize_representation(self.*);
                 if raw == 0u128 { w_u32 } else { raw.trailing_zeros() }
@@ -728,11 +728,11 @@ pub derive fn by_bitvec for BitVecUtil {
         const w_u32: u32 = bit_width_of(Self).to_u32();
         const pad: u32 = 128u32 - w_u32;
         inline when {
-            Self == u8 => self.*.leading_zeros(),
-            Self == u16 => self.*.leading_zeros(),
-            Self == u32 => self.*.leading_zeros(),
-            Self == u64 => self.*.leading_zeros(),
-            Self == u128 => self.*.leading_zeros(),
+            Self == u8 => self.leading_zeros(),
+            Self == u16 => self.leading_zeros(),
+            Self == u32 => self.leading_zeros(),
+            Self == u64 => self.leading_zeros(),
+            Self == u128 => self.leading_zeros(),
             Self == usize => {
                 let raw = bindings.usize_representation(self.*);
                 if raw == 0u128 { w_u32 } else { raw.leading_zeros() - pad }

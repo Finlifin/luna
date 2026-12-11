@@ -51,7 +51,7 @@ impl Debug for ThreadId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("ThreadId(")!;
         let raw = self.*.as(u64);
-        raw.ref.as(Debug).write_debug(output)!;
+        raw.as(Debug).write_debug(output)!;
         output.write_byte(41)
     }
 }
@@ -579,7 +579,7 @@ impl Debug for PanicInfo {
         self.raw_message.as(Debug).write_debug(output)!;
         output.write_str(", location: ")!;
         self.raw_location.* match {
-            loc? => loc.ref.as(Debug).write_debug(output)!,
+            loc? => loc.as(Debug).write_debug(output)!,
             null => output.write_str("null")!,
         }
         output.write_str(", is_unwind: ")!;
@@ -668,7 +668,7 @@ where
     T: Type,
     requires T :- Eq,
 {
-    if not left.ref.as(Eq).eq(right.ref) {
+    if not left.as(Eq).eq(right.ref) {
         panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
     }
 }
@@ -678,7 +678,7 @@ where
     T: Type,
     requires T :- Eq,
 {
-    if left.ref.as(Eq).eq(right.ref) {
+    if left.as(Eq).eq(right.ref) {
         panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
     }
 }
@@ -703,7 +703,7 @@ where
     requires T :- Eq,
 {
     inline if not (build.mode matches .release) {
-        if not left.ref.as(Eq).eq(right.ref) {
+        if not left.as(Eq).eq(right.ref) {
             panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
         }
     }
@@ -721,7 +721,7 @@ where
     requires T :- Eq,
 {
     inline if not (build.mode matches .release) {
-        if left.ref.as(Eq).eq(right.ref) {
+        if left.as(Eq).eq(right.ref) {
             panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
         }
     }

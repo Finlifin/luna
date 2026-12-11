@@ -113,7 +113,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn contains(self, expected: T) -> bool where requires T :- Eq =
         self match {
-            value? => value.ref.eq(expected.ref),
+            value? => value.eq(expected.ref),
             null => false,
         }
 

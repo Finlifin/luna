@@ -159,7 +159,7 @@ impl TcpListener {
         let _ = set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1);
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
-        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(unsafe { linux.bind(fd, raw.as_addr(), raw_len) })!;
         let _ = check_net(linux.listen(fd, 128))!;
         listener
     }
@@ -173,10 +173,10 @@ impl TcpListener {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.ref.is_empty() {
+        if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.ref.get(0) match {
+        let first = addrs.get(0) match {
             a? => a,
             null => return error NetErr.InvalidInput,
         }
@@ -190,7 +190,7 @@ impl TcpListener {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
-        let peer_addr = unsafe { peer.ref.as_addr() };
+        let peer_addr = unsafe { peer.as_addr() };
         let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
@@ -239,7 +239,7 @@ impl TcpListener {
 
 impl Incoming {
     pub fn next(*self) -> ?(!NetErr TcpStream) {
-        self.listener.*.accept() match {
+        self.listener.accept() match {
             pair! => {
                 let (stream, _) = pair;
                 let res: !NetErr TcpStream = stream;
@@ -270,7 +270,7 @@ impl TcpStream {
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
         while true {
-            let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+            let rc = unsafe { linux.connect(fd, raw.as_addr(), raw_len) };
             if rc == linux.interrupted {
                 continue;
             }
@@ -289,10 +289,10 @@ impl TcpStream {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.ref.is_empty() {
+        if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.ref.get(0) match {
+        let first = addrs.get(0) match {
             a? => a,
             null => return error NetErr.InvalidInput,
         }
@@ -314,7 +314,7 @@ impl TcpStream {
         var stream = TcpStream { raw_handle: fd_i64 };
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
-        let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+        let rc = unsafe { linux.connect(fd, raw.as_addr(), raw_len) };
         if rc == 0 {
             set_fd_nonblocking(fd, false)!;
             return stream;
@@ -543,7 +543,7 @@ impl UdpSocket {
         var sock = UdpSocket { raw_handle: fd_i64 };
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
-        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(unsafe { linux.bind(fd, raw.as_addr(), raw_len) })!;
         sock
     }
 
@@ -556,10 +556,10 @@ impl UdpSocket {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.ref.is_empty() {
+        if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.ref.get(0) match {
+        let first = addrs.get(0) match {
             a? => a,
             null => return error NetErr.InvalidInput,
         }
@@ -573,7 +573,7 @@ impl UdpSocket {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
-        let _ = check_net(unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(unsafe { linux.connect(fd, raw.as_addr(), raw_len) })!;
     }
 
     pub fn send(*self, buf: Slice<u8>) -> !NetErr usize {
@@ -614,7 +614,7 @@ impl UdpSocket {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_socket_addr(addr, raw.ref);
-        let raw_ptr = unsafe { raw.ref.as_addr() };
+        let raw_ptr = unsafe { raw.as_addr() };
         while true {
             let rc = unsafe {
                 linux.sendto(fd, buf.as_addr(), buf.len(), linux.MSG_NOSIGNAL, raw_ptr, raw_len)
@@ -640,10 +640,10 @@ impl UdpSocket {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.ref.is_empty() {
+        if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.ref.get(0) match {
+        let first = addrs.get(0) match {
             a? => a,
             null => return error NetErr.InvalidInput,
         }
@@ -657,7 +657,7 @@ impl UdpSocket {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
-        let peer_ptr = unsafe { peer.ref.as_addr() };
+        let peer_ptr = unsafe { peer.as_addr() };
         let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
@@ -780,7 +780,7 @@ impl UnixListener {
         var listener = UnixListener { raw_handle: fd_i64 };
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_unix_addr(path, raw.ref)!;
-        let _ = check_net(unsafe { linux.bind(fd, raw.ref.as_addr(), raw_len) })!;
+        let _ = check_net(unsafe { linux.bind(fd, raw.as_addr(), raw_len) })!;
         let _ = check_net(linux.listen(fd, 128))!;
         listener
     }
@@ -796,7 +796,7 @@ impl UnixListener {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
-        let peer_ptr = unsafe { peer.ref.as_addr() };
+        let peer_ptr = unsafe { peer.as_addr() };
         let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
@@ -820,7 +820,7 @@ impl UnixListener {
                     if b == 0 {
                         break;
                     }
-                    name_bytes.ref.push(b)!;
+                    name_bytes.push(b)!;
                     i = i + 1;
                 }
             }
@@ -854,7 +854,7 @@ impl UnixStream {
         var raw = RawSockAddr.zeroed();
         let raw_len = encode_unix_addr(path, raw.ref)!;
         while true {
-            let rc = unsafe { linux.connect(fd, raw.ref.as_addr(), raw_len) };
+            let rc = unsafe { linux.connect(fd, raw.as_addr(), raw_len) };
             if rc == linux.interrupted {
                 continue;
             }

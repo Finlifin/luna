@@ -75,22 +75,22 @@ impl Debug for FormatErr {
         self.* match {
             FormatErr.UnclosedField(pos) => {
                 output.write_str("FormatErr.UnclosedField(")!;
-                pos.ref.as(Display).fmt(output)!;
+                pos.as(Display).fmt(output)!;
                 output.write_byte(41)
             },
             FormatErr.UnmatchedClose(pos) => {
                 output.write_str("FormatErr.UnmatchedClose(")!;
-                pos.ref.as(Display).fmt(output)!;
+                pos.as(Display).fmt(output)!;
                 output.write_byte(41)
             },
             FormatErr.UnsupportedField(pos) => {
                 output.write_str("FormatErr.UnsupportedField(")!;
-                pos.ref.as(Display).fmt(output)!;
+                pos.as(Display).fmt(output)!;
                 output.write_byte(41)
             },
             FormatErr.InvalidSpec(pos) => {
                 output.write_str("FormatErr.InvalidSpec(")!;
-                pos.ref.as(Display).fmt(output)!;
+                pos.as(Display).fmt(output)!;
                 output.write_byte(41)
             },
             FormatErr.WriteFailed => output.write_str("FormatErr.WriteFailed"),
@@ -186,21 +186,21 @@ where
     assoc Err: Type = FormatErr;
 
     fn write_byte(*self, byte: u8) -> !FormatErr void {
-        self.output.*.as(ByteWriter).write_byte(byte) match {
+        self.output.as(ByteWriter).write_byte(byte) match {
             _! => {},
             error _ => return error FormatErr.WriteFailed,
         }
     }
 
     fn write_str(*self, text: str) -> !FormatErr void {
-        self.output.*.as(ByteWriter).write_str(text) match {
+        self.output.as(ByteWriter).write_str(text) match {
             _! => {},
             error _ => return error FormatErr.WriteFailed,
         }
     }
 
     fn write_char(*self, ch: char) -> !FormatErr void {
-        self.output.*.as(ByteWriter).write_char(ch) match {
+        self.output.as(ByteWriter).write_char(ch) match {
             _! => {},
             error _ => return error FormatErr.WriteFailed,
         }
@@ -797,7 +797,7 @@ where
     {
         var it = entries;
         while true {
-            it.ref.as(StepIterator).next() match {
+            it.as(StepIterator).next() match {
                 item? => {
                     self.entry(item.ref);
                 },
@@ -905,7 +905,7 @@ where
     {
         var it = entries;
         while true {
-            it.ref.as(StepIterator).next() match {
+            it.as(StepIterator).next() match {
                 item? => {
                     self.entry(item.ref);
                 },
@@ -1023,7 +1023,7 @@ where
     {
         var it = entries;
         while true {
-            it.ref.as(StepIterator).next() match {
+            it.as(StepIterator).next() match {
                 pair? => {
                     let kv: Tuple<K, V> = pair;
                     let (k, v) = kv;

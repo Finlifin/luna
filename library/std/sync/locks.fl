@@ -438,7 +438,7 @@ impl Condvar {
         c: Type.vars.Closure,
     {
         var cur = guard;
-        while cond(cur.ref.as_ptr()) {
+        while cond(cur.as_ptr()) {
             cur = self.wait(cur);
         }
         cur
@@ -991,7 +991,7 @@ impl Drop for SemaphorePermit {
         let n = self.raw_count.*;
         if n > 0 {
             self.raw_count.* = 0;
-            self.sem.*.add_permits(n);
+            self.sem.add_permits(n);
         }
     }
 }

@@ -136,20 +136,20 @@ impl Eq for NonNull<T> where T {
 
 impl Ord for NonNull<T> where T {
     fn cmp(*self, other: *Self) -> Order {
-        self.addr.*.as(Ord).cmp(other.addr)
+        self.addr.as(Ord).cmp(other.addr)
     }
 }
 
 impl Hash for NonNull<T> where T {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.addr.*.as(Hash).hash(state);
+        self.addr.as(Hash).hash(state);
     }
 }
 
 impl Debug for NonNull<T> where T {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("NonNull(")!;
-        self.addr.*.as(Debug).write_debug(output)!;
+        self.addr.as(Debug).write_debug(output)!;
         output.write_str(")")
     }
 }

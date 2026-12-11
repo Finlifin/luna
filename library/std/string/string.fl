@@ -328,7 +328,7 @@ where
             null => return error AllocErr.InvalidLayout,
         };
         var out = String<.A = A, .allocator = a>.with_capacity(len_usize)!;
-        out.ref.bytes.extend_from_str(text)!;
+        out.bytes.extend_from_str(text)!;
         out
     }
 
@@ -351,25 +351,25 @@ where
             null => return String<.A = A, .allocator = a> { bytes: owned },
             _? => {},
         }
-        let len = owned.ref.len();
+        let len = owned.len();
         var out = Vec<u8, .A = A, .allocator = a>.with_capacity(len)!;
         var i: usize = 0;
         while i < len {
             let step = validate_utf8_step(owned.ref, i, len);
             if step == 0 or step > len - i {
-                out.ref.push(239)!;
-                out.ref.push(191)!;
-                out.ref.push(189)!;
+                out.push(239)!;
+                out.push(191)!;
+                out.push(189)!;
                 i = i + 1;
             } else {
                 let end = i + step;
                 var pos = i;
                 while pos < end {
-                    let b = owned.ref.get(pos) match {
+                    let b = owned.get(pos) match {
                         v? => v,
                         null => break,
                     }
-                    out.ref.push(b)!;
+                    out.push(b)!;
                     pos = pos + 1;
                 }
                 i = end;
@@ -570,7 +570,7 @@ where
             return String<.A = A, .allocator = a>.new();
         }
         var out = Vec<u8, .A = A, .allocator = a>.with_capacity(len)!;
-        unsafe { out.ref.extend_from_raw(self.as_bytes_addr(), len)!; }
+        unsafe { out.extend_from_raw(self.as_bytes_addr(), len)!; }
         String<.A = A, .allocator = a> { bytes: out }
     }
 
@@ -1064,10 +1064,10 @@ where
     fn concat(self, rhs: str) -> !DecideAllocErr(a) String<.A = A, .allocator = a> {
         var out = self;
         inline if Id<a> == Id<DefaultAllocator.default> {
-            deliver_alloc<a>(out.ref.push_str(rhs));
+            deliver_alloc<a>(out.push_str(rhs));
             out
         } else {
-            out.ref.push_str(rhs)!;
+            out.push_str(rhs)!;
             out
         }
     }

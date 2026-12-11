@@ -233,7 +233,7 @@ where
             active_count: 0,
             total_count: 0,
         }
-        pool.ref.grow_one_slab()!;
+        pool.grow_one_slab()!;
         pool
     }
 

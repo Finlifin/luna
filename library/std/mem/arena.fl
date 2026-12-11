@@ -382,7 +382,7 @@ where
             initial_bytes
         };
         var arena = ArenaAllocator<.Backing = Backing, .backing = backing>.with_chunk_size(eff);
-        arena.ref.allocate_chunk(eff, 16)!;
+        arena.allocate_chunk(eff, 16)!;
         arena
     }
 

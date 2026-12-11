@@ -516,7 +516,7 @@ where
 {
     let alloc = unsafe { builtin.mem.raw_ptr(A, sink.alloc_ptr.*) }
     let hdr = unsafe { builtin.mem.raw_ptr(RawVecHeader, sink.owner_ptr.*) }
-    let len = sink.cur.*.wrapping_sub(sink.base.*);
+    let len = sink.cur.wrapping_sub(sink.base.*);
     let old_cap = hdr.raw_cap.*;
     let old_addr = hdr.raw_addr.*;
     let needed = len.wrapping_add(additional).wrapping_add(64);
@@ -605,7 +605,7 @@ impl JsonRawSink {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        let written = self.cur.*.wrapping_sub(self.base.*);
+        let written = self.cur.wrapping_sub(self.base.*);
         unsafe {
             vec.set_len(written);
         }
@@ -637,13 +637,13 @@ impl JsonRawSink {
     ^inline_always
     pub fn try_ensure(*self, additional: usize) -> ?*u8 {
         let cur = self.cur.*;
-        return unsafe { builtin.mem.raw_ptr(u8, cur) } while self.end.*.wrapping_sub(cur) >= additional;
+        return unsafe { builtin.mem.raw_ptr(u8, cur) } while self.end.wrapping_sub(cur) >= additional;
         self.grow_and_get(additional)
     }
 
     ^inline_always
     pub unsafe fn advance(*self, written: usize) {
-        self.cur.* = self.cur.*.wrapping_add(written);
+        self.cur.* = self.cur.wrapping_add(written);
     }
 
     ^inline_always
@@ -737,7 +737,7 @@ impl JsonRawSink {
         return self.try_write_escaped_long(src, len) while len >= 64;
         inline if simd.x86.has_avx512bw() {
             let cur_addr = self.cur.*;
-            let spare = self.end.*.wrapping_sub(cur_addr);
+            let spare = self.end.wrapping_sub(cur_addr);
             if spare >= 66 and (src.addr()'bitvec and 4095usize'bitvec).as(usize) <= 4032 {
                 let cur = builtin.mem.raw_ptr(u8, cur_addr);
                 let v = X86.avx512.loadu_512'intrinsic(src.addr()).as(Array<u8, 64>);

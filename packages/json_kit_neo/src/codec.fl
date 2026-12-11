@@ -232,7 +232,7 @@ where
         let next_depth = depth.wrapping_add(1usize);
         while true {
             let elem = T.decode_json(reader, next_depth, max_depth)!;
-            out.ref.push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            out.push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
             break while not reader.try_consume_byte(0x2Cu8);
         }
         reader.expect_byte(0x5Du8)!;
@@ -283,7 +283,7 @@ where
 {
     var reader = JsonReader.from_str(input);
     let val = T.decode_json(reader.ref, 0usize, max_depth)!;
-    reader.ref.expect_eof()!;
+    reader.expect_eof()!;
     val
 }
 
@@ -297,7 +297,7 @@ where
 {
     var reader = JsonReader.from_slice(input)!;
     let val = T.decode_json(reader.ref, 0usize, max_depth)!;
-    reader.ref.expect_eof()!;
+    reader.expect_eof()!;
     val
 }
 

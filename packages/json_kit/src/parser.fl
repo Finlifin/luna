@@ -62,7 +62,7 @@ where
     while i < len {
         let b? = raw.byte(i) else { break; }
         if b != 92u8 {
-            buf.ref.push(b)!;
+            buf.push(b)!;
             i = i.wrapping_add(1u64);
             continue;
         }
@@ -70,28 +70,28 @@ where
         return error JsonErr.InvalidEscape while i >= len;
         let esc? = raw.byte(i) else { return error JsonErr.InvalidEscape; }
         if esc == 34u8 {
-            buf.ref.push(34u8)!;
+            buf.push(34u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 92u8 {
-            buf.ref.push(92u8)!;
+            buf.push(92u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 47u8 {
-            buf.ref.push(47u8)!;
+            buf.push(47u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 98u8 {
-            buf.ref.push(8u8)!;
+            buf.push(8u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 102u8 {
-            buf.ref.push(12u8)!;
+            buf.push(12u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 110u8 {
-            buf.ref.push(10u8)!;
+            buf.push(10u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 114u8 {
-            buf.ref.push(13u8)!;
+            buf.push(13u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 116u8 {
-            buf.ref.push(9u8)!;
+            buf.push(9u8)!;
             i = i.wrapping_add(1u64);
         } else if esc == 117u8 {
             let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;

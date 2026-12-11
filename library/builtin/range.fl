@@ -50,12 +50,12 @@ impl Eq for Bound<T> where T :- Eq, requires T :- Copy {
         self.* match {
             .included(a) =>
                 other.* match {
-                    .included(b) => a.ref.as(Eq).eq(b.ref),
+                    .included(b) => a.as(Eq).eq(b.ref),
                     _ => false,
                 },
             .excluded(a) =>
                 other.* match {
-                    .excluded(b) => a.ref.as(Eq).eq(b.ref),
+                    .excluded(b) => a.as(Eq).eq(b.ref),
                     _ => false,
                 },
             .unbounded => other.* matches .unbounded,
@@ -593,11 +593,11 @@ impl RangeIntegerStep for isize {
 }
 
 fn range_step_lt(a: I, b: I) -> bool where I :- Copy + Ord {
-    a.ref.as(Ord).lt(b.ref)
+    a.as(Ord).lt(b.ref)
 }
 
 fn range_step_gt(a: I, b: I) -> bool where I :- Copy + Ord {
-    a.ref.as(Ord).gt(b.ref)
+    a.as(Ord).gt(b.ref)
 }
 
 impl Iterator for Range<I> where I :- RangeIntegerStep {

@@ -688,7 +688,7 @@ pub unsafe fn copy_path_to_cstr(path: str, buf_addr: usize) -> i64 {
 pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -706,7 +706,7 @@ pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
 pub fn mkdir_str(path: str, mode: u32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -722,7 +722,7 @@ pub fn mkdir_str(path: str, mode: u32) -> i64 {
 pub fn rmdir_str(path: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -738,8 +738,8 @@ pub fn rename_str(from: str, to: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
         var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.ref.as_mut_ptr()) };
-        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.ref.as_mut_ptr()) };
+        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) };
+        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.as_mut_ptr()) };
         let c1 = unsafe { copy_path_to_cstr(from, addr_from) };
         if c1 < 0 {
             return c1;
@@ -759,7 +759,7 @@ pub fn rename_str(from: str, to: str) -> i64 {
 pub fn chdir_str(path: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -812,7 +812,7 @@ fn path_syscall(path: str, flags: i32, mode: u32, remove: bool) -> i64 {
         return ENAMETOOLONG_ERR;
     }
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     if len > 0 {
         let src_addr = unsafe { str_data_addr(path) };
         var i: usize = 0;

@@ -229,10 +229,10 @@ unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr u
     let first = base.padding_add(cur).*;
     if first == 48 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9;
+        return error JsonErr.InvalidNumber while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9;
     } else if first.wrapping_sub(49) <= 8 {
         cur = cur.wrapping_add(1);
-        while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
+        while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
         }
     } else {
@@ -241,9 +241,9 @@ unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr u
 
     if cur < len and base.padding_add(cur).* == 46 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).*.wrapping_sub(48) > 9;
+        return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
         cur = cur.wrapping_add(1);
-        while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
+        while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
         }
     }
@@ -258,9 +258,9 @@ unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr u
                     cur = cur.wrapping_add(1);
                 }
             }
-            return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).*.wrapping_sub(48) > 9;
+            return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
             cur = cur.wrapping_add(1);
-            while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
+            while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
                 cur = cur.wrapping_add(1);
             }
         }
@@ -305,14 +305,14 @@ impl JsonScanner {
     }
 
     pub fn slice_str(*self, start: u64, end: u64) -> &self.input.* ?str {
-        self.input.*.slice(start, end)
+        self.input.slice(start, end)
     }
 
     pub fn slice_bytes(*self, start: u64, end: u64) -> &self.source() ?Slice<u8> {
         self.raw_bytes.* match {
             bs? => {
                 var s = bs;
-                s.ref.slice(start.as(usize), end.as(usize))
+                s.slice(start.as(usize), end.as(usize))
             },
             null => null,
         }
@@ -327,7 +327,7 @@ impl JsonScanner {
     }
 
     pub fn remaining_len(*self) -> u64 {
-        self.len.*.wrapping_sub(self.pos.*).as(u64)
+        self.len.wrapping_sub(self.pos.*).as(u64)
     }
 
     fn skip_ws_slow(*self, base: *u8, p: usize, len: usize) -> usize {
@@ -450,11 +450,11 @@ impl JsonScanner {
             .bool_true => JsonToken.bool_lit(true),
             .bool_false => JsonToken.bool_lit(false),
             .number_raw => {
-                let raw? = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidNumber; }
+                let raw? = self.input.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidNumber; }
                 JsonToken.number_raw(raw)
             },
             .string_raw => {
-                let raw? = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidString; }
+                let raw? = self.input.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidString; }
                 JsonToken.string_raw(raw)
             },
             .eof => JsonToken.eof,
@@ -550,7 +550,7 @@ impl JsonScanner {
 pub fn scan_json_stream(input: str) -> #on_json_token !JsonErr void {
     var scanner = JsonScanner.new(input);
     while true {
-        let span = scanner.ref.next_token_span()!;
+        let span = scanner.next_token_span()!;
         let done = span.kind() matches JsonTokenKind.eof;
         on_json_token(span)#;
         break while done;

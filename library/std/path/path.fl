@@ -345,8 +345,8 @@ where
                     and (raw.byte(prev_s) match { b? => b == DOT, null => false })
                     and (raw.byte(prev_s + 1) match { b? => b == DOT, null => false });
                 if not prev_is_dotdot {
-                    let _ = seg_starts.ref.pop();
-                    let _ = seg_ends.ref.pop();
+                    let _ = seg_starts.pop();
+                    let _ = seg_ends.pop();
                     continue;
                 }
             }
@@ -354,27 +354,27 @@ where
                 continue;
             }
         }
-        seg_starts.ref.push(seg_start)!;
-        seg_ends.ref.push(seg_end)!;
+        seg_starts.push(seg_start)!;
+        seg_ends.push(seg_end)!;
     }
 
     var out = String<.A = A, .allocator = a>.new();
     let count = seg_starts.len();
     if is_abs {
-        out.ref.push_str("/")!;
+        out.push_str("/")!;
     } else if count == 0 {
-        out.ref.push_str(".")!;
+        out.push_str(".")!;
         return PathBuf<.A = A, .allocator = a> { inner: out };
     }
     var i: usize = 0;
     while i < count {
         if i > 0 {
-            out.ref.push_str("/")!;
+            out.push_str("/")!;
         }
         let s = seg_starts.get(i) match { v? => v, null => 0 };
         let e = seg_ends.get(i) match { v? => v, null => 0 };
         raw.slice(s, e) match {
-            piece? => out.ref.push_str(piece)!,
+            piece? => out.push_str(piece)!,
             null => {},
         };
         i = i + 1;
@@ -507,13 +507,13 @@ where
             null => {},
         };
         s.slice(0, cut_end) match {
-            prefix? => out.ref.push_str(prefix)!,
+            prefix? => out.push_str(prefix)!,
             null => {},
         };
         let ext_len = builtin.compiler.str_byte_length(ext);
         if ext_len > 0 {
-            out.ref.push_str(".")!;
-            out.ref.push_str(ext)!;
+            out.push_str(".")!;
+            out.push_str(ext)!;
         }
         PathBuf<.A = A, .allocator = alloc> { inner: out }
     }

@@ -1256,7 +1256,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
                 v? => v,
                 null => return null,
             }
-            if not a.ref.as(Eq).eq(b.ref) {
+            if not a.as(Eq).eq(b.ref) {
                 return null;
             }
             i = i + 1;
@@ -1282,7 +1282,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
                 v? => v,
                 null => return null,
             }
-            if not a.ref.as(Eq).eq(b.ref) {
+            if not a.as(Eq).eq(b.ref) {
                 return null;
             }
             pos = pos + 1;
@@ -1310,7 +1310,7 @@ impl Eq for Slice<T> where T :- Copy + Eq {
         while i < len_a {
             let left = unsafe { raw_read(T, slot_address(T, addr_a, i)) }
             let right = unsafe { raw_read(T, slot_address(T, addr_b, i)) }
-            if not left.ref.as(Eq).eq(right.ref) {
+            if not left.as(Eq).eq(right.ref) {
                 return false;
             }
             i = i + 1;
@@ -1331,7 +1331,7 @@ impl Debug for Slice<T> where T :- Copy + Debug {
                 output.write_byte(32)!;
             }
             let elem = unsafe { raw_read(T, slot_address(T, base, i)) }
-            elem.ref.as(Debug).write_debug(output)!;
+            elem.as(Debug).write_debug(output)!;
             i = i + 1;
         }
         output.write_byte(93)

@@ -140,9 +140,9 @@ where
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     ];
-    let n = unsafe { write_num_raw(tmp.ref.as_ptr().addr(), v.*) };
+    let n = unsafe { write_num_raw(tmp.as_ptr().addr(), v.*) };
     return error JsonErr.InvalidFloat while n == 0usize;
-    let sl = unsafe { Slice<u8>.from_raw_parts(tmp.ref.as_ptr().addr(), n) };
+    let sl = unsafe { Slice<u8>.from_raw_parts(tmp.as_ptr().addr(), n) };
     out.extend_from_slice(sl) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,

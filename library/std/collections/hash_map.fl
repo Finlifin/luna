@@ -974,13 +974,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn key(*self) -> &self.map.*.buffer() *K {
+    pub fn key(*self) -> &self.map.buffer() *K {
         let m = self.map.*;
         let k_off = fast_keys_offset(K, m.raw_cap.*);
         unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, m.raw_addr.*, k_off, self.slot.*)) }
     }
 
-    pub fn get(*self) -> &self.map.*.buffer() *V {
+    pub fn get(*self) -> &self.map.buffer() *V {
         let m = self.map.*;
         let cap = m.raw_cap.*;
         let k_off = fast_keys_offset(K, cap);
@@ -988,7 +988,7 @@ where
         unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, m.raw_addr.*, v_off, self.slot.*)) }
     }
 
-    pub fn get_mut(*self) -> &self.map.*.buffer() *V {
+    pub fn get_mut(*self) -> &self.map.buffer() *V {
         self.get()
     }
 
@@ -1167,7 +1167,7 @@ where
         self match {
             .occupied(entry) => {
                 var e = entry;
-                f(e.ref.get_mut());
+                f(e.get_mut());
                 Entry<K, V, .S = S, .A = A, .allocator = alloc>.occupied(e)
             },
             .vacant(entry) => Entry<K, V, .S = S, .A = A, .allocator = alloc>.vacant(entry),
@@ -1444,7 +1444,7 @@ where
     inline fn iterate(self) -> #emit_item<Tuple<K, V>> void {
         var iter = self;
         while true {
-            let entry = iter.ref.next_entry() match {
+            let entry = iter.next_entry() match {
                 found? => found,
                 null => break,
             };

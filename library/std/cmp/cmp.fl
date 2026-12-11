@@ -7,7 +7,7 @@ where
     T: Type,
     requires T :- Ord,
 {
-    a.ref.as(Ord).cmp(b.ref) match {
+    a.as(Ord).cmp(b.ref) match {
         .greater => b,
         _ => a,
     }
@@ -19,7 +19,7 @@ where
     T: Type,
     requires T :- Ord,
 {
-    a.ref.as(Ord).cmp(b.ref) match {
+    a.as(Ord).cmp(b.ref) match {
         .greater => a,
         _ => b,
     }
@@ -34,15 +34,15 @@ where
     T: Type,
     requires T :- Ord,
 {
-    min_val.ref.as(Ord).cmp(max_val.ref) match {
+    min_val.as(Ord).cmp(max_val.ref) match {
         .greater => panic("min > max in std.cmp.clamp"),
         _ => {},
     }
-    value.ref.as(Ord).cmp(min_val.ref) match {
+    value.as(Ord).cmp(min_val.ref) match {
         .less => return min_val,
         _ => {},
     }
-    value.ref.as(Ord).cmp(max_val.ref) match {
+    value.as(Ord).cmp(max_val.ref) match {
         .greater => max_val,
         _ => value,
     }

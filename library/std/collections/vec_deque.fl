@@ -536,7 +536,7 @@ where
             unsafe {
                 builtin.mem.raw_write(addr, elem);
             }
-            out.ref.push_back(copied)!;
+            out.push_back(copied)!;
             i = i + 1;
         }
         out
@@ -683,7 +683,7 @@ where
             let slot_b = slot_address(T, right_addr, r_slot);
             var left = unsafe { builtin.mem.raw_read(T, slot_a) }
             var right = unsafe { builtin.mem.raw_read(T, slot_b) }
-            let same = left.ref.as(Eq).eq(right.ref);
+            let same = left.as(Eq).eq(right.ref);
             unsafe {
                 builtin.mem.raw_write(slot_a, left);
                 builtin.mem.raw_write(slot_b, right);
@@ -722,7 +722,7 @@ where
             }
             let addr = slot_address(T, base, slot);
             var elem = unsafe { builtin.mem.raw_read(T, addr) }
-            let elem_res = elem.ref.as(Debug).write_debug(output);
+            let elem_res = elem.as(Debug).write_debug(output);
             unsafe {
                 builtin.mem.raw_write(addr, elem);
             }

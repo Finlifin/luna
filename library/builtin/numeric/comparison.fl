@@ -9,7 +9,7 @@ where
 {
     fn eq(*self, other: *Rhs) -> bool;
 
-    fn ne(*self, other: *Rhs) -> bool = not self.*.as(Eq<.Rhs = Rhs>).eq(other);
+    fn ne(*self, other: *Rhs) -> bool = not self.as(Eq<.Rhs = Rhs>).eq(other);
 }
 
 -- ── Order ───────────────────────────────────────────────────────────────
@@ -17,25 +17,25 @@ pub trait Ord :- Eq {
     fn cmp(*self, other: *Self) -> Order;
 
     fn lt(*self, other: *Self) -> bool =
-        self.*.as(Ord).cmp(other) match {
+        self.as(Ord).cmp(other) match {
             .less => true,
             _ => false,
         }
 
     fn le(*self, other: *Self) -> bool =
-        self.*.as(Ord).cmp(other) match {
+        self.as(Ord).cmp(other) match {
             .greater => false,
             _ => true,
         }
 
     fn gt(*self, other: *Self) -> bool =
-        self.*.as(Ord).cmp(other) match {
+        self.as(Ord).cmp(other) match {
             .greater => true,
             _ => false,
         }
 
     fn ge(*self, other: *Self) -> bool =
-        self.*.as(Ord).cmp(other) match {
+        self.as(Ord).cmp(other) match {
             .less => false,
             _ => true,
         }
@@ -52,25 +52,25 @@ pub trait TotalOrd {
     fn total_cmp(*self, other: *Self) -> Order;
 
     fn total_lt(*self, other: *Self) -> bool =
-        self.*.as(TotalOrd).total_cmp(other) match {
+        self.as(TotalOrd).total_cmp(other) match {
             .less => true,
             _ => false,
         }
 
     fn total_le(*self, other: *Self) -> bool =
-        self.*.as(TotalOrd).total_cmp(other) match {
+        self.as(TotalOrd).total_cmp(other) match {
             .greater => false,
             _ => true,
         }
 
     fn total_gt(*self, other: *Self) -> bool =
-        self.*.as(TotalOrd).total_cmp(other) match {
+        self.as(TotalOrd).total_cmp(other) match {
             .greater => true,
             _ => false,
         }
 
     fn total_ge(*self, other: *Self) -> bool =
-        self.*.as(TotalOrd).total_cmp(other) match {
+        self.as(TotalOrd).total_cmp(other) match {
             .less => false,
             _ => true,
         }

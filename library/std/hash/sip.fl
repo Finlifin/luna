@@ -198,12 +198,12 @@ impl Hasher for DefaultHasher {
         let len_byte = st.length'bitvec[0..8].as(u64);
         let b = or64(st.tail, shl64(len_byte, 56u32));
         st.v3 = xor64(st.v3, b);
-        st.ref.sipround();
+        st.sipround();
         st.v0 = xor64(st.v0, b);
         st.v2 = xor64(st.v2, 255u64);
-        st.ref.sipround();
-        st.ref.sipround();
-        st.ref.sipround();
+        st.sipround();
+        st.sipround();
+        st.sipround();
         xor64(xor64(st.v0, st.v1), xor64(st.v2, st.v3))
     }
 

@@ -212,7 +212,7 @@ impl SpaceApply for Mask<N> where N: usize {
     assoc Target: Type = bool;
 
     fn space_apply(*self, index: MaskLaneIndex) -> bool {
-        self.*.is_set(index.lane)
+        self.is_set(index.lane)
     }
 }
 
@@ -398,11 +398,11 @@ impl Mask<N> where N: usize {
     }
 
     pub fn set_lane(*self, lane: usize) {
-        self.* = self.*.with_lane(lane, true);
+        self.* = self.with_lane(lane, true);
     }
 
     pub fn clear_lane(*self, lane: usize) {
-        self.* = self.*.with_lane(lane, false);
+        self.* = self.with_lane(lane, false);
     }
 
     pub fn toggle_lane(*self, lane: usize) {

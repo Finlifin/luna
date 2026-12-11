@@ -32,7 +32,7 @@ fn str_to_bytes(s: str) -> Vec<u8> {
             v? => v,
             null => 0u8,
         }
-        out.ref.push(b)! {
+        out.push(b)! {
             _ => fail(),
         }
         i = i.wrapping_add(1u64);
@@ -92,12 +92,12 @@ fn assert_all_three_reject_str(input: str) {
     expect(is_de_err(from_json_str(String, input)));
     expect(is_de_err(from_json_str(JsonStr, input)));
     var sc = JsonScanner.new(input);
-    let tok_bad = sc.ref.next_token_span() match {
+    let tok_bad = sc.next_token_span() match {
         sp! => {
             if sp.kind() matches JsonTokenKind.eof {
                 true
             } else {
-                sc.ref.next_token_span() match {
+                sc.next_token_span() match {
                     sp2! => not (sp2.kind() matches JsonTokenKind.eof),
                     error _ => true,
                 }
@@ -112,7 +112,7 @@ fn assert_all_three_reject_struct(input: str) {
     expect(is_dom_err(parse_json(input)));
     expect(is_borrowed_err(parse_json_borrowed(input)));
     let bytes = str_to_bytes(input);
-    expect(is_de_err(JsonDoc.as(Deserialize<.json>).deserialize(bytes.ref.as_slice())));
+    expect(is_de_err(JsonDoc.as(Deserialize<.json>).deserialize(bytes.as_slice())));
     expect(is_de_err(from_json_str(SmallStruct, input)));
 }
 
@@ -261,22 +261,22 @@ test rfc8259_reject_malformed_strings_surrogates_and_controls {
         var b_root = Vec<u8>.with_capacity(8usize)! {
             _ => fail(),
         }
-        b_root.ref.push(34u8)! {
+        b_root.push(34u8)! {
             _ => fail(),
         }
-        b_root.ref.push(97u8)! {
+        b_root.push(97u8)! {
             _ => fail(),
         }
-        b_root.ref.push(c)! {
+        b_root.push(c)! {
             _ => fail(),
         }
-        b_root.ref.push(98u8)! {
+        b_root.push(98u8)! {
             _ => fail(),
         }
-        b_root.ref.push(34u8)! {
+        b_root.push(34u8)! {
             _ => fail(),
         }
-        var sl_root = b_root.ref.as_slice();
+        var sl_root = b_root.as_slice();
         let s_root = builtin.text.from_utf8(sl_root.ref)! {
             _ => fail(),
         }
@@ -287,14 +287,14 @@ test rfc8259_reject_malformed_strings_surrogates_and_controls {
             _ => fail(),
         }
         push_str_bytes(b_obj.ref, "[{\"k\":\"val");
-        b_obj.ref.push(c)! {
+        b_obj.push(c)! {
             _ => fail(),
         }
         push_str_bytes(
             b_obj.ref,
             "\",\"p\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
         );
-        var sl_obj = b_obj.ref.as_slice();
+        var sl_obj = b_obj.as_slice();
         let s_obj = builtin.text.from_utf8(sl_obj.ref)! {
             _ => fail(),
         }
@@ -305,14 +305,14 @@ test rfc8259_reject_malformed_strings_surrogates_and_controls {
             _ => fail(),
         }
         push_str_bytes(b_key.ref, "[{\"a");
-        b_key.ref.push(c)! {
+        b_key.push(c)! {
             _ => fail(),
         }
         push_str_bytes(
             b_key.ref,
             "b\":1,\"p\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
         );
-        var sl_key = b_key.ref.as_slice();
+        var sl_key = b_key.as_slice();
         let s_key = builtin.text.from_utf8(sl_key.ref)! {
             _ => fail(),
         }
@@ -386,7 +386,7 @@ fn assert_invalid_utf8_rejected(raw_inner: Slice<u8>) {
     var payload = Vec<u8>.with_capacity(raw_inner.len().wrapping_add(2usize))! {
         _ => fail(),
     }
-    payload.ref.push(34u8)! {
+    payload.push(34u8)! {
         _ => fail(),
     }
     var i: usize = 0usize;
@@ -395,15 +395,15 @@ fn assert_invalid_utf8_rejected(raw_inner: Slice<u8>) {
             v? => v,
             null => 0u8,
         }
-        payload.ref.push(b)! {
+        payload.push(b)! {
             _ => fail(),
         }
         i = i.wrapping_add(1usize);
     }
-    payload.ref.push(34u8)! {
+    payload.push(34u8)! {
         _ => fail(),
     }
-    var sl = payload.ref.as_slice();
+    var sl = payload.as_slice();
     expect(JsonDoc.as(Deserialize<.json>).deserialize(sl).contains_err(DeserializeErr.InvalidUtf8));
     expect(from_json_slice(String, sl).contains_err(DeserializeErr.InvalidUtf8));
     expect(from_json_slice(JsonStr, sl).contains_err(DeserializeErr.InvalidUtf8));
@@ -413,136 +413,136 @@ fn assert_invalid_utf8_rejected(raw_inner: Slice<u8>) {
 test rfc8259_reject_invalid_raw_utf8_bytes {
     -- Overlong 2-byte ('/' = 0x2F encoded as C0 AF)
     var overlong2 = Vec<u8>.new();
-    overlong2.ref.push(0xC0u8)! {
+    overlong2.push(0xC0u8)! {
         _ => fail(),
     }
-    overlong2.ref.push(0xAFu8)! {
+    overlong2.push(0xAFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(overlong2.ref.as_slice());
+    assert_invalid_utf8_rejected(overlong2.as_slice());
 
     -- Overlong 3-byte (E0 80 AF)
     var overlong3 = Vec<u8>.new();
-    overlong3.ref.push(0xE0u8)! {
+    overlong3.push(0xE0u8)! {
         _ => fail(),
     }
-    overlong3.ref.push(0x80u8)! {
+    overlong3.push(0x80u8)! {
         _ => fail(),
     }
-    overlong3.ref.push(0xAFu8)! {
+    overlong3.push(0xAFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(overlong3.ref.as_slice());
+    assert_invalid_utf8_rejected(overlong3.as_slice());
 
     -- Overlong 4-byte (F0 80 80 AF)
     var overlong4 = Vec<u8>.new();
-    overlong4.ref.push(0xF0u8)! {
+    overlong4.push(0xF0u8)! {
         _ => fail(),
     }
-    overlong4.ref.push(0x80u8)! {
+    overlong4.push(0x80u8)! {
         _ => fail(),
     }
-    overlong4.ref.push(0x80u8)! {
+    overlong4.push(0x80u8)! {
         _ => fail(),
     }
-    overlong4.ref.push(0xAFu8)! {
+    overlong4.push(0xAFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(overlong4.ref.as_slice());
+    assert_invalid_utf8_rejected(overlong4.as_slice());
 
     -- Truncated multibyte (2B, 3B, 4B)
     var trunc2 = Vec<u8>.new();
-    trunc2.ref.push(0xC2u8)! {
+    trunc2.push(0xC2u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(trunc2.ref.as_slice());
+    assert_invalid_utf8_rejected(trunc2.as_slice());
 
     var trunc3 = Vec<u8>.new();
-    trunc3.ref.push(0xE4u8)! {
+    trunc3.push(0xE4u8)! {
         _ => fail(),
     }
-    trunc3.ref.push(0xB8u8)! {
+    trunc3.push(0xB8u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(trunc3.ref.as_slice());
+    assert_invalid_utf8_rejected(trunc3.as_slice());
 
     var trunc4 = Vec<u8>.new();
-    trunc4.ref.push(0xF0u8)! {
+    trunc4.push(0xF0u8)! {
         _ => fail(),
     }
-    trunc4.ref.push(0x9Fu8)! {
+    trunc4.push(0x9Fu8)! {
         _ => fail(),
     }
-    trunc4.ref.push(0x98u8)! {
+    trunc4.push(0x98u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(trunc4.ref.as_slice());
+    assert_invalid_utf8_rejected(trunc4.as_slice());
 
     -- Lone continuation bytes (0x80, 0xBF)
     var cont1 = Vec<u8>.new();
-    cont1.ref.push(0x80u8)! {
+    cont1.push(0x80u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(cont1.ref.as_slice());
+    assert_invalid_utf8_rejected(cont1.as_slice());
 
     var cont2 = Vec<u8>.new();
-    cont2.ref.push(0xBFu8)! {
+    cont2.push(0xBFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(cont2.ref.as_slice());
+    assert_invalid_utf8_rejected(cont2.as_slice());
 
     -- Raw UTF-8 encoded surrogates (ED A0 80 = U+D800, ED BF BF = U+DFFF)
     var surr_hi = Vec<u8>.new();
-    surr_hi.ref.push(0xEDu8)! {
+    surr_hi.push(0xEDu8)! {
         _ => fail(),
     }
-    surr_hi.ref.push(0xA0u8)! {
+    surr_hi.push(0xA0u8)! {
         _ => fail(),
     }
-    surr_hi.ref.push(0x80u8)! {
+    surr_hi.push(0x80u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(surr_hi.ref.as_slice());
+    assert_invalid_utf8_rejected(surr_hi.as_slice());
 
     var surr_lo = Vec<u8>.new();
-    surr_lo.ref.push(0xEDu8)! {
+    surr_lo.push(0xEDu8)! {
         _ => fail(),
     }
-    surr_lo.ref.push(0xBFu8)! {
+    surr_lo.push(0xBFu8)! {
         _ => fail(),
     }
-    surr_lo.ref.push(0xBFu8)! {
+    surr_lo.push(0xBFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(surr_lo.ref.as_slice());
+    assert_invalid_utf8_rejected(surr_lo.as_slice());
 
     -- Codepoints > U+10FFFF (F4 90 80 80, F5 80 80 80, FE, FF)
     var over_max = Vec<u8>.new();
-    over_max.ref.push(0xF4u8)! {
+    over_max.push(0xF4u8)! {
         _ => fail(),
     }
-    over_max.ref.push(0x90u8)! {
+    over_max.push(0x90u8)! {
         _ => fail(),
     }
-    over_max.ref.push(0x80u8)! {
+    over_max.push(0x80u8)! {
         _ => fail(),
     }
-    over_max.ref.push(0x80u8)! {
+    over_max.push(0x80u8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(over_max.ref.as_slice());
+    assert_invalid_utf8_rejected(over_max.as_slice());
 
     var bad_fe = Vec<u8>.new();
-    bad_fe.ref.push(0xFEu8)! {
+    bad_fe.push(0xFEu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(bad_fe.ref.as_slice());
+    assert_invalid_utf8_rejected(bad_fe.as_slice());
 
     var bad_ff = Vec<u8>.new();
-    bad_ff.ref.push(0xFFu8)! {
+    bad_ff.push(0xFFu8)! {
         _ => fail(),
     }
-    assert_invalid_utf8_rejected(bad_ff.ref.as_slice());
+    assert_invalid_utf8_rejected(bad_ff.as_slice());
 }
 
 -- ============================================================================
@@ -656,36 +656,36 @@ test rfc8259_reject_non_finite_float_serialization {
 
     -- Vec<f64> fast numeric encoder with non-finite element
     var fv = Vec<f64>.new();
-    fv.ref.push(1.0)! {
+    fv.push(1.0)! {
         _ => fail(),
     }
-    fv.ref.push(nan64)! {
+    fv.push(nan64)! {
         _ => fail(),
     }
     expect(to_json_string(fv.ref).contains_err(SerializeErr.InvalidValue));
 
     var fv2 = Vec<f64>.new();
-    fv2.ref.push(pos_inf64)! {
+    fv2.push(pos_inf64)! {
         _ => fail(),
     }
     expect(to_json_string(fv2.ref).contains_err(SerializeErr.InvalidValue));
 
     -- JsonDoc with non-finite float node (both compact and pretty emission!)
     var bad_doc = JsonDoc.new_empty();
-    let nid = bad_doc.ref.push_node(JsonNode.float_val(nan64))! {
+    let nid = bad_doc.push_node(JsonNode.float_val(nan64))! {
         _ => fail(),
     }
-    bad_doc.ref.set_root(nid);
-    expect(bad_doc.ref.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
-    expect(bad_doc.ref.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
+    bad_doc.set_root(nid);
+    expect(bad_doc.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
 
     var bad_doc_inf = JsonDoc.new_empty();
-    let nid2 = bad_doc_inf.ref.push_node(JsonNode.float_val(neg_inf64))! {
+    let nid2 = bad_doc_inf.push_node(JsonNode.float_val(neg_inf64))! {
         _ => fail(),
     }
-    bad_doc_inf.ref.set_root(nid2);
-    expect(bad_doc_inf.ref.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
-    expect(bad_doc_inf.ref.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
+    bad_doc_inf.set_root(nid2);
+    expect(bad_doc_inf.to_json_string(.pretty = false).contains_err(SerializeErr.InvalidValue));
+    expect(bad_doc_inf.to_json_string(.pretty = true).contains_err(SerializeErr.InvalidValue));
 }
 
 -- ============================================================================
@@ -698,7 +698,7 @@ fn build_ascii_str(n: usize) -> String {
     var i: usize = 0usize;
     var c: u8 = 0u8;
     while i < n {
-        buf.ref.push(97u8.wrapping_add(c))! {
+        buf.push(97u8.wrapping_add(c))! {
             _ => fail(),
         }
         c = if c == 25u8 { 0u8 } else { c.wrapping_add(1u8) }
@@ -711,38 +711,38 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
     let encoded = to_json_string(expected.ref)! {
         _ => fail(),
     }
-    let json_s = encoded.ref.as_str();
+    let json_s = encoded.as_str();
 
     -- 1. Owned DOM
     let doc = parse_json(json_s)! {
         _ => fail(),
     }
-    let ds? = doc.ref.as_str(doc.ref.root_id()) else { fail() }
+    let ds? = doc.as_str(doc.root_id()) else { fail() }
     expect(ds == expected);
 
     -- 2. Borrowed DOM
     let bdoc = parse_json_borrowed(json_s)! {
         _ => fail(),
     }
-    let bs? = bdoc.ref.as_str(bdoc.ref.root_id()) else { fail() }
+    let bs? = bdoc.as_str(bdoc.root_id()) else { fail() }
     expect(bs == expected);
     if expect_clean {
-        expect(bdoc.ref.unescape_slab_len() == 0usize);
+        expect(bdoc.unescape_slab_len() == 0usize);
     } else {
-        expect(bdoc.ref.unescape_slab_len() > 0usize);
+        expect(bdoc.unescape_slab_len() > 0usize);
     }
 
     -- 3. Typed String & JsonStr
     let ts = from_json_str(String, json_s)! {
         _ => fail(),
     }
-    expect(ts.ref.equals_str(expected));
+    expect(ts.equals_str(expected));
     let js = from_json_str(JsonStr, json_s)! {
         _ => fail(),
     }
-    expect(js.ref.equals_str(expected));
+    expect(js.equals_str(expected));
     if expect_clean {
-        expect(js.ref.is_borrowed());
+        expect(js.is_borrowed());
     }
 
     -- 4. Also inside a >140B padded object array (hits AVX-512 parse_direct_object_*_fast!)
@@ -755,20 +755,20 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
         wrapped.ref,
         ",\"p\":\"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]",
     );
-    var wsl = wrapped.ref.as_slice();
+    var wsl = wrapped.as_slice();
     let ws = builtin.text.from_utf8(wsl.ref)! {
         _ => fail(),
     }
     let wdoc = parse_json(ws)! {
         _ => fail(),
     }
-    let wid? = wdoc.ref.pointer("/0/s")! {
+    let wid? = wdoc.pointer("/0/s")! {
         _ => fail(),
     } else {
         return fail();
     }
     expect(
-        (wdoc.ref.as_str(wid) match {
+        (wdoc.as_str(wid) match {
             s? => s,
             null => fail(),
         })
@@ -778,20 +778,20 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
     let wbdoc = parse_json_borrowed(ws)! {
         _ => fail(),
     }
-    let wbid? = wbdoc.ref.pointer("/0/s")! {
+    let wbid? = wbdoc.pointer("/0/s")! {
         _ => fail(),
     } else {
         return fail();
     }
     expect(
-        (wbdoc.ref.as_str(wbid) match {
+        (wbdoc.as_str(wbid) match {
             s? => s,
             null => fail(),
         })
             == expected,
     );
     if expect_clean {
-        expect(wbdoc.ref.unescape_slab_len() == 0usize);
+        expect(wbdoc.unescape_slab_len() == 0usize);
     }
 }
 
@@ -803,7 +803,7 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
     var exp = Vec<u8>.with_capacity(total_len.wrapping_add(16usize))! {
         _ => fail(),
     }
-    raw.ref.push(34u8)! {
+    raw.push(34u8)! {
         _ => fail(),
     }
     var i: usize = 0usize;
@@ -814,25 +814,25 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
             push_str_bytes(exp.ref, esc_decoded);
         } else {
             let ch = 97u8.wrapping_add(c);
-            raw.ref.push(ch)! {
+            raw.push(ch)! {
                 _ => fail(),
             }
-            exp.ref.push(ch)! {
+            exp.push(ch)! {
                 _ => fail(),
             };
         }
         c = if c == 25u8 { 0u8 } else { c.wrapping_add(1u8) }
         i = i.wrapping_add(1usize);
     }
-    raw.ref.push(34u8)! {
+    raw.push(34u8)! {
         _ => fail(),
     }
 
-    var rsl = raw.ref.as_slice();
+    var rsl = raw.as_slice();
     let raw_s = builtin.text.from_utf8(rsl.ref)! {
         _ => fail(),
     }
-    var esl = exp.ref.as_slice();
+    var esl = exp.as_slice();
     let exp_s = builtin.text.from_utf8(esl.ref)! {
         _ => fail(),
     }
@@ -841,7 +841,7 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
         _ => fail(),
     }
     expect(
-        (doc.ref.as_str(doc.ref.root_id()) match {
+        (doc.as_str(doc.root_id()) match {
             s? => s,
             null => fail(),
         })
@@ -852,33 +852,33 @@ fn verify_escaped_at_offset(total_len: usize, esc_off: usize, esc_json: str, esc
         _ => fail(),
     }
     expect(
-        (bdoc.ref.as_str(bdoc.ref.root_id()) match {
+        (bdoc.as_str(bdoc.root_id()) match {
             s? => s,
             null => fail(),
         })
             == exp_s,
     );
-    expect(bdoc.ref.unescape_slab_len() > 0usize);
+    expect(bdoc.unescape_slab_len() > 0usize);
 
     let ts = from_json_str(String, raw_s)! {
         _ => fail(),
     }
-    expect(ts.ref.equals_str(exp_s));
+    expect(ts.equals_str(exp_s));
 
     let js = from_json_str(JsonStr, raw_s)! {
         _ => fail(),
     }
-    expect(js.ref.equals_str(exp_s));
-    expect(js.ref.is_owned());
+    expect(js.equals_str(exp_s));
+    expect(js.is_owned());
 
     -- Round-trip re-encode -> re-parse
     let re_s = to_json_string(ts.ref)! {
         _ => fail(),
     }
-    let re_back = from_json_str(String, re_s.ref.as_str())! {
+    let re_back = from_json_str(String, re_s.as_str())! {
         _ => fail(),
     }
-    expect(re_back.ref.equals_str(exp_s));
+    expect(re_back.equals_str(exp_s));
 }
 
 test simd_boundary_string_torture {
@@ -907,7 +907,7 @@ test simd_boundary_string_torture {
     while li < 17usize {
         let n = lengths[li].*;
         let s = build_ascii_str(n);
-        verify_string_all_engines(s.ref.as_str(), true);
+        verify_string_all_engines(s.as_str(), true);
         li = li.wrapping_add(1usize);
     }
 
@@ -954,16 +954,16 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
             _ => fail(),
         }
         push_str_bytes(json_buf.ref, "\"\\u00");
-        json_buf.ref.push(hex_char(c.wrapping_shr(4u32)))! {
+        json_buf.push(hex_char(c.wrapping_shr(4u32)))! {
             _ => fail(),
         }
-        json_buf.ref.push(hex_char(builtin.math.bit_and(c, 0x0Fu8)))! {
+        json_buf.push(hex_char(builtin.math.bit_and(c, 0x0Fu8)))! {
             _ => fail(),
         }
-        json_buf.ref.push(34u8)! {
+        json_buf.push(34u8)! {
             _ => fail(),
         }
-        var jsl = json_buf.ref.as_slice();
+        var jsl = json_buf.as_slice();
         let js = builtin.text.from_utf8(jsl.ref)! {
             _ => fail(),
         }
@@ -971,7 +971,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
         let d1 = parse_json(js)! {
             _ => fail(),
         }
-        let s1? = d1.ref.as_str(d1.ref.root_id()) else { fail() }
+        let s1? = d1.as_str(d1.root_id()) else { fail() }
         expect(s1.byte_length() == 1u64);
         expect(
             (s1.byte(0u64) match {
@@ -984,7 +984,7 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
         let d2 = parse_json_borrowed(js)! {
             _ => fail(),
         }
-        let s2? = d2.ref.as_str(d2.ref.root_id()) else { fail() }
+        let s2? = d2.as_str(d2.root_id()) else { fail() }
         expect(s2.byte_length() == 1u64);
         expect(
             (s2.byte(0u64) match {
@@ -997,14 +997,14 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
         let ts = from_json_str(String, js)! {
             _ => fail(),
         }
-        expect(ts.ref.len() == 1usize);
+        expect(ts.len() == 1usize);
         let re = to_json_string(ts.ref)! {
             _ => fail(),
         }
-        let ts2 = from_json_str(String, re.ref.as_str())! {
+        let ts2 = from_json_str(String, re.as_str())! {
             _ => fail(),
         }
-        expect(ts2.ref.as_str() == ts.ref.as_str());
+        expect(ts2.as_str() == ts.as_str());
 
         c = c.wrapping_add(1u8);
     }
@@ -1017,13 +1017,13 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let b_uni = parse_json_borrowed(uni_json)! {
         _ => fail(),
     }
-    let s_uni_d? = d_uni.ref.as_str(d_uni.ref.root_id()) else { fail() }
-    let s_uni_b? = b_uni.ref.as_str(b_uni.ref.root_id()) else { fail() }
+    let s_uni_d? = d_uni.as_str(d_uni.root_id()) else { fail() }
+    let s_uni_b? = b_uni.as_str(b_uni.root_id()) else { fail() }
     let s_uni_t = from_json_str(String, uni_json)! {
         _ => fail(),
     }
     expect(s_uni_d == s_uni_b);
-    expect(s_uni_t.ref.equals_str(s_uni_d));
+    expect(s_uni_t.equals_str(s_uni_d));
 
     -- Verify \uD83D\uDE80 == 🚀 (F0 9F 9A 80) and \uD834\uDD1E == 𝄞 (F0 9D 84 9E)
     expect(
@@ -1095,45 +1095,45 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
         _ => fail(),
     }
 
-    let da? = ek_d.ref.get_field(ek_d.ref.root_id(), "A") else { fail() }
-    expect(ek_d.ref.as_i64(da) matches 42i64?);
-    let dt? = ek_d.ref.get_field(ek_d.ref.root_id(), "a\"b\\c\nd") else { fail() }
+    let da? = ek_d.get_field(ek_d.root_id(), "A") else { fail() }
+    expect(ek_d.as_i64(da) matches 42i64?);
+    let dt? = ek_d.get_field(ek_d.root_id(), "a\"b\\c\nd") else { fail() }
     expect(
-        (ek_d.ref.as_str(dt) match {
+        (ek_d.as_str(dt) match {
             s? => s,
             null => fail(),
         })
             == "ok",
     );
-    let de? = ek_d.ref.get_field(ek_d.ref.root_id(), "") else { fail() }
-    expect(ek_d.ref.as_bool(de) matches true?);
+    let de? = ek_d.get_field(ek_d.root_id(), "") else { fail() }
+    expect(ek_d.as_bool(de) matches true?);
 
-    let ba? = ek_b.ref.get_field(ek_b.ref.root_id(), "A") else { fail() }
-    expect(ek_b.ref.as_i64(ba) matches 42i64?);
-    let bt? = ek_b.ref.get_field(ek_b.ref.root_id(), "a\"b\\c\nd") else { fail() }
+    let ba? = ek_b.get_field(ek_b.root_id(), "A") else { fail() }
+    expect(ek_b.as_i64(ba) matches 42i64?);
+    let bt? = ek_b.get_field(ek_b.root_id(), "a\"b\\c\nd") else { fail() }
     expect(
-        (ek_b.ref.as_str(bt) match {
+        (ek_b.as_str(bt) match {
             s? => s,
             null => fail(),
         })
             == "ok",
     );
-    let be? = ek_b.ref.get_field(ek_b.ref.root_id(), "") else { fail() }
-    expect(ek_b.ref.as_bool(be) matches true?);
+    let be? = ek_b.get_field(ek_b.root_id(), "") else { fail() }
+    expect(ek_b.as_bool(be) matches true?);
 
     expect(ek_t.alpha == 42i64);
-    expect(ek_t.tricky.ref.equals_str("ok"));
+    expect(ek_t.tricky.equals_str("ok"));
     expect(ek_t.empty_k);
 
     -- Re-serialize EscapedKeyModel -> re-parse
     let ek_out = to_json_string(ek_t.ref)! {
         _ => fail(),
     }
-    let ek_t2 = from_json_str(EscapedKeyModel, ek_out.ref.as_str())! {
+    let ek_t2 = from_json_str(EscapedKeyModel, ek_out.as_str())! {
         _ => fail(),
     }
     expect(ek_t2.alpha == 42i64);
-    expect(ek_t2.tricky.ref.equals_str("ok"));
+    expect(ek_t2.tricky.equals_str("ok"));
     expect(ek_t2.empty_k);
 
     -- Duplicate keys: last wins in DOM & Borrowed DOM, rejected in derived struct
@@ -1144,15 +1144,15 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let dup_b = parse_json_borrowed(dup_json)! {
         _ => fail(),
     }
-    let dup_dv? = dup_d.ref.get_field(dup_d.ref.root_id(), "a") else { fail() }
-    let dup_bv? = dup_b.ref.get_field(dup_b.ref.root_id(), "a") else { fail() }
-    expect(dup_d.ref.as_i64(dup_dv) matches 2i64?);
-    expect(dup_b.ref.as_i64(dup_bv) matches 2i64?);
+    let dup_dv? = dup_d.get_field(dup_d.root_id(), "a") else { fail() }
+    let dup_bv? = dup_b.get_field(dup_b.root_id(), "a") else { fail() }
+    expect(dup_d.as_i64(dup_dv) matches 2i64?);
+    expect(dup_b.as_i64(dup_bv) matches 2i64?);
     expect(from_json_str(SmallStruct, dup_json).contains_err(DeserializeErr.DuplicateField));
 
     -- Borrowed DOM RFC 6901 pointer validates invalid `~` escapes even after missing segment
-    expect(dup_b.ref.pointer("/missing/bad~2").contains_err(JsonErr.InvalidPointer));
-    expect(dup_b.ref.pointer("/a/trailing~").contains_err(JsonErr.InvalidPointer));
+    expect(dup_b.pointer("/missing/bad~2").contains_err(JsonErr.InvalidPointer));
+    expect(dup_b.pointer("/a/trailing~").contains_err(JsonErr.InvalidPointer));
 }
 
 -- ============================================================================
@@ -1160,107 +1160,107 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
 -- ============================================================================
 test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     var vals = Vec<f64>.new();
-    vals.ref.push(0.0)! {
+    vals.push(0.0)! {
         _ => fail(),
     }
-    vals.ref.push(-0.0)! {
+    vals.push(-0.0)! {
         _ => fail(),
     }
-    vals.ref.push(f64.from_bits(0x0000000000000001u64))! {
+    vals.push(f64.from_bits(0x0000000000000001u64))! {
         _ => fail(),
     } -- 5e-324 (min subnormal)
-    vals.ref.push(f64.from_bits(0x8000000000000001u64))! {
+    vals.push(f64.from_bits(0x8000000000000001u64))! {
         _ => fail(),
     } -- -5e-324
-    vals.ref.push(f64.from_bits(0x000FFFFFFFFFFFFFu64))! {
+    vals.push(f64.from_bits(0x000FFFFFFFFFFFFFu64))! {
         _ => fail(),
     } -- max subnormal
-    vals.ref.push(f64.from_bits(0x0010000000000000u64))! {
+    vals.push(f64.from_bits(0x0010000000000000u64))! {
         _ => fail(),
     } -- 2.2250738585072014e-308 (min normal)
-    vals.ref.push(f64.from_bits(0x7FEFFFFFFFFFFFFFu64))! {
+    vals.push(f64.from_bits(0x7FEFFFFFFFFFFFFFu64))! {
         _ => fail(),
     } -- 1.7976931348623157e308 (max finite)
-    vals.ref.push(f64.from_bits(0xFFEFFFFFFFFFFFFFu64))! {
+    vals.push(f64.from_bits(0xFFEFFFFFFFFFFFFFu64))! {
         _ => fail(),
     } -- -1.7976931348623157e308
-    vals.ref.push(0.1)! {
+    vals.push(0.1)! {
         _ => fail(),
     }
-    vals.ref.push(0.2)! {
+    vals.push(0.2)! {
         _ => fail(),
     }
-    vals.ref.push(0.3)! {
+    vals.push(0.3)! {
         _ => fail(),
     }
-    vals.ref.push(1.0e-12)! {
+    vals.push(1.0e-12)! {
         _ => fail(),
     }
-    vals.ref.push(-1.234567890123456e-7)! {
+    vals.push(-1.234567890123456e-7)! {
         _ => fail(),
     }
-    vals.ref.push(179.99999999999997)! {
+    vals.push(179.99999999999997)! {
         _ => fail(),
     }
-    vals.ref.push(10024691.267802468)! {
+    vals.push(10024691.267802468)! {
         _ => fail(),
     } -- dp == 8 (17-digit decimal point at byte 8 boundary)
-    vals.ref.push(10000000.12345678)! {
+    vals.push(10000000.12345678)! {
         _ => fail(),
     } -- dp == 8 (16-digit decimal point at byte 8 boundary)
-    vals.ref.push(1.0e20)! {
+    vals.push(1.0e20)! {
         _ => fail(),
     }
-    vals.ref.push(1.0e-5)! {
+    vals.push(1.0e-5)! {
         _ => fail(),
     }
-    vals.ref.push(9007199254740991.0)! {
+    vals.push(9007199254740991.0)! {
         _ => fail(),
     }
-    vals.ref.push(9007199254740992.0)! {
+    vals.push(9007199254740992.0)! {
         _ => fail(),
     }
 
     -- 1. Individual scalar round-trip through typed, DOM, and Borrowed DOM
     var i: usize = 0usize;
-    while i < vals.ref.len() {
-        let v? = vals.ref.get(i) else { fail() }
+    while i < vals.len() {
+        let v? = vals.get(i) else { fail() }
         let want_bits = v.to_bits();
 
         let s = to_json_string(v.ref)! {
             _ => fail(),
         }
-        let parsed_t = from_json_str(f64, s.ref.as_str())! {
+        let parsed_t = from_json_str(f64, s.as_str())! {
             _ => fail(),
         }
         expect(parsed_t.to_bits() == want_bits);
 
-        let doc = parse_json(s.ref.as_str())! {
+        let doc = parse_json(s.as_str())! {
             _ => fail(),
         }
-        let dv? = doc.ref.as_f64(doc.ref.root_id()) else { fail() }
+        let dv? = doc.as_f64(doc.root_id()) else { fail() }
         expect(dv.to_bits() == want_bits);
-        let d_out = doc.ref.to_json_string()! {
+        let d_out = doc.to_json_string()! {
             _ => fail(),
         }
-        let doc2 = parse_json(d_out.ref.as_str())! {
+        let doc2 = parse_json(d_out.as_str())! {
             _ => fail(),
         }
-        let dv2? = doc2.ref.as_f64(doc2.ref.root_id()) else { fail() }
+        let dv2? = doc2.as_f64(doc2.root_id()) else { fail() }
         expect(dv2.to_bits() == want_bits);
 
-        let bdoc = parse_json_borrowed(s.ref.as_str())! {
+        let bdoc = parse_json_borrowed(s.as_str())! {
             _ => fail(),
         }
-        let bv? = bdoc.ref.as_f64(bdoc.ref.root_id()) else { fail() }
+        let bv? = bdoc.as_f64(bdoc.root_id()) else { fail() }
         expect(bv.to_bits() == want_bits);
-        let b_out = bdoc.ref.to_compact_json_string()! {
+        let b_out = bdoc.to_compact_json_string()! {
             _ => fail(),
         }
-        let bdoc2 = parse_json_borrowed(b_out.ref.as_str())! {
+        let bdoc2 = parse_json_borrowed(b_out.as_str())! {
             _ => fail(),
         }
-        let bv2? = bdoc2.ref.as_f64(bdoc2.ref.root_id()) else { fail() }
+        let bv2? = bdoc2.as_f64(bdoc2.root_id()) else { fail() }
         expect(bv2.to_bits() == want_bits);
 
         i = i.wrapping_add(1usize);
@@ -1270,40 +1270,40 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     let arr_json = to_json_string(vals.ref)! {
         _ => fail(),
     }
-    let arr_t = from_json_str(Vec<f64>, arr_json.ref.as_str())! {
+    let arr_t = from_json_str(Vec<f64>, arr_json.as_str())! {
         _ => fail(),
     }
-    let arr_d = parse_json(arr_json.ref.as_str())! {
+    let arr_d = parse_json(arr_json.as_str())! {
         _ => fail(),
     }
-    let arr_b = parse_json_borrowed(arr_json.ref.as_str())! {
+    let arr_b = parse_json_borrowed(arr_json.as_str())! {
         _ => fail(),
     }
-    expect(arr_t.ref.len() == vals.ref.len());
+    expect(arr_t.len() == vals.len());
     i = 0usize;
-    while i < vals.ref.len() {
+    while i < vals.len() {
         let want =
-            (vals.ref.get(i) match {
+            (vals.get(i) match {
                 x? => x,
                 null => fail(),
             })
                 .to_bits();
         let tv =
-            (arr_t.ref.get(i) match {
+            (arr_t.get(i) match {
                 x? => x,
                 null => fail(),
             })
                 .to_bits();
-        let did? = arr_d.ref.get_index(arr_d.ref.root_id(), i) else { fail() }
+        let did? = arr_d.get_index(arr_d.root_id(), i) else { fail() }
         let dv =
-            (arr_d.ref.as_f64(did) match {
+            (arr_d.as_f64(did) match {
                 x? => x,
                 null => fail(),
             })
                 .to_bits();
-        let bid? = arr_b.ref.get_index(arr_b.ref.root_id(), i) else { fail() }
+        let bid? = arr_b.get_index(arr_b.root_id(), i) else { fail() }
         let bv =
-            (arr_b.ref.as_f64(bid) match {
+            (arr_b.as_f64(bid) match {
                 x? => x,
                 null => fail(),
             })
@@ -1317,9 +1317,9 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     -- 3. Padded array of FloatBox objects (>140B, hits parse_direct_object_*_fast!)
     var boxes = Vec<FloatBox>.new();
     i = 0usize;
-    while i < vals.ref.len() {
-        let v? = vals.ref.get(i) else { fail() }
-        boxes.ref.push(FloatBox { v: v })! {
+    while i < vals.len() {
+        let v? = vals.get(i) else { fail() }
+        boxes.push(FloatBox { v: v })! {
             _ => fail(),
         }
         i = i.wrapping_add(1usize);
@@ -1327,31 +1327,31 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     let boxes_json = to_json_string(boxes.ref)! {
         _ => fail(),
     }
-    let boxes_t = from_json_str(Vec<FloatBox>, boxes_json.ref.as_str())! {
+    let boxes_t = from_json_str(Vec<FloatBox>, boxes_json.as_str())! {
         _ => fail(),
     }
-    let boxes_d = parse_json(boxes_json.ref.as_str())! {
+    let boxes_d = parse_json(boxes_json.as_str())! {
         _ => fail(),
     }
-    let boxes_b = parse_json_borrowed(boxes_json.ref.as_str())! {
+    let boxes_b = parse_json_borrowed(boxes_json.as_str())! {
         _ => fail(),
     }
     i = 0usize;
-    while i < vals.ref.len() {
+    while i < vals.len() {
         let want =
-            (vals.ref.get(i) match {
+            (vals.get(i) match {
                 x? => x,
                 null => fail(),
             })
                 .to_bits();
-        let tv? = boxes_t.ref.with_ref(i, |x| x.v.*.to_bits()) else { fail() }
-        let d_elem? = boxes_d.ref.get_index(boxes_d.ref.root_id(), i) else { fail() }
-        let d_v? = boxes_d.ref.get_field(d_elem, "v") else { fail() }
-        let b_elem? = boxes_b.ref.get_index(boxes_b.ref.root_id(), i) else { fail() }
-        let b_v? = boxes_b.ref.get_field(b_elem, "v") else { fail() }
+        let tv? = boxes_t.with_ref(i, |x| x.v.to_bits()) else { fail() }
+        let d_elem? = boxes_d.get_index(boxes_d.root_id(), i) else { fail() }
+        let d_v? = boxes_d.get_field(d_elem, "v") else { fail() }
+        let b_elem? = boxes_b.get_index(boxes_b.root_id(), i) else { fail() }
+        let b_v? = boxes_b.get_field(b_elem, "v") else { fail() }
         expect(tv == want);
         expect(
-            (boxes_d.ref.as_f64(d_v) match {
+            (boxes_d.as_f64(d_v) match {
                 x? => x,
                 null => fail(),
             })
@@ -1359,7 +1359,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
                 == want,
         );
         expect(
-            (boxes_b.ref.as_f64(b_v) match {
+            (boxes_b.as_f64(b_v) match {
                 x? => x,
                 null => fail(),
             })
@@ -1382,63 +1382,63 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     let s_umax = to_json_string(umax.ref)! {
         _ => fail(),
     }
-    expect(s_imin.ref.equals_str("-9223372036854775808"));
-    expect(s_imax.ref.equals_str("9223372036854775807"));
-    expect(s_umax.ref.equals_str("18446744073709551615"));
+    expect(s_imin.equals_str("-9223372036854775808"));
+    expect(s_imax.equals_str("9223372036854775807"));
+    expect(s_umax.equals_str("18446744073709551615"));
     expect(
-        from_json_str(i64, s_imin.ref.as_str())! {
+        from_json_str(i64, s_imin.as_str())! {
             _ => fail(),
         }
             == imin,
     );
     expect(
-        from_json_str(i64, s_imax.ref.as_str())! {
+        from_json_str(i64, s_imax.as_str())! {
             _ => fail(),
         }
             == imax,
     );
     expect(
-        from_json_str(u64, s_umax.ref.as_str())! {
+        from_json_str(u64, s_umax.as_str())! {
             _ => fail(),
         }
             == umax,
     );
 
-    let d_imin = parse_json(s_imin.ref.as_str())! {
+    let d_imin = parse_json(s_imin.as_str())! {
         _ => fail(),
     }
-    let d_imax = parse_json(s_imax.ref.as_str())! {
+    let d_imax = parse_json(s_imax.as_str())! {
         _ => fail(),
     }
-    let b_imin = parse_json_borrowed(s_imin.ref.as_str())! {
+    let b_imin = parse_json_borrowed(s_imin.as_str())! {
         _ => fail(),
     }
-    let b_imax = parse_json_borrowed(s_imax.ref.as_str())! {
+    let b_imax = parse_json_borrowed(s_imax.as_str())! {
         _ => fail(),
     }
     expect(
-        (d_imin.ref.as_i64(d_imin.ref.root_id()) match {
+        (d_imin.as_i64(d_imin.root_id()) match {
             v? => v,
             null => fail(),
         })
             == imin,
     );
     expect(
-        (d_imax.ref.as_i64(d_imax.ref.root_id()) match {
+        (d_imax.as_i64(d_imax.root_id()) match {
             v? => v,
             null => fail(),
         })
             == imax,
     );
     expect(
-        (b_imin.ref.as_i64(b_imin.ref.root_id()) match {
+        (b_imin.as_i64(b_imin.root_id()) match {
             v? => v,
             null => fail(),
         })
             == imin,
     );
     expect(
-        (b_imax.ref.as_i64(b_imax.ref.root_id()) match {
+        (b_imax.as_i64(b_imax.root_id()) match {
             v? => v,
             null => fail(),
         })
@@ -1577,9 +1577,9 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let parsed = from_json_str(OrgEnvelope, pretty_5lvl)! {
         _ => fail(),
     }
-    expect(parsed.org.ref.equals_str("FlurryLabs"));
+    expect(parsed.org.equals_str("FlurryLabs"));
     expect(parsed.revision == 9u64);
-    expect(parsed.depts.ref.len() == 1usize);
+    expect(parsed.depts.len() == 1usize);
     let dept_ok = parsed
         .depts
         .ref
@@ -1648,13 +1648,13 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let compact = to_json_string(parsed.ref)! {
         _ => fail(),
     }
-    let parsed2 = from_json_str(OrgEnvelope, compact.ref.as_str())! {
+    let parsed2 = from_json_str(OrgEnvelope, compact.as_str())! {
         _ => fail(),
     }
     let compact2 = to_json_string(parsed2.ref)! {
         _ => fail(),
     }
-    expect(compact.ref.as_str() == compact2.ref.as_str());
+    expect(compact.as_str() == compact2.as_str());
 
     -- Untagged enum full Serialize + Deserialize round-trip + rejection
     let u0 = from_json_str(PolyUntagged, "null")! {
@@ -1663,7 +1663,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let u0_s = to_json_string(u0.ref)! {
         _ => fail(),
     }
-    expect(u0_s.ref.equals_str("null"));
+    expect(u0_s.equals_str("null"));
     expect(u0 matches PolyUntagged.nil_val);
 
     let u1 = from_json_str(PolyUntagged, "-77")! {
@@ -1672,7 +1672,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let u1_s = to_json_string(u1.ref)! {
         _ => fail(),
     }
-    expect(u1_s.ref.equals_str("-77"));
+    expect(u1_s.equals_str("-77"));
     u1 match {
         .int_val(v) => expect(v == -77i64),
         _ => fail(),
@@ -1684,7 +1684,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let u2_s = to_json_string(u2.ref)! {
         _ => fail(),
     }
-    expect(u2_s.ref.equals_str("[5,true]"));
+    expect(u2_s.equals_str("[5,true]"));
     u2 match {
         .pair_val(n, b) => {
             expect(n == 5i64 and b);
@@ -1698,9 +1698,9 @@ test complex_5_level_nested_schema_enums_and_allocators {
     let u3_s = to_json_string(u3.ref)! {
         _ => fail(),
     }
-    expect(u3_s.ref.equals_str("{\"tag_s\":\"hi\"}"));
+    expect(u3_s.equals_str("{\"tag_s\":\"hi\"}"));
     u3 match {
-        .named_val { tag_s } => expect(tag_s.ref.equals_str("hi")),
+        .named_val { tag_s } => expect(tag_s.equals_str("hi")),
         _ => fail(),
     }
     expect(from_json_str(PolyUntagged, "\"no_match\"").contains_err(DeserializeErr.TypeMismatch));
@@ -1710,15 +1710,15 @@ test complex_5_level_nested_schema_enums_and_allocators {
     -- Custom ArenaAllocator on 5-level nested OrgEnvelope
     var arena = ArenaAllocator.new();
     let wire_bytes = str_to_bytes(pretty_5lvl);
-    let arena_org = OrgEnvelope<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice())! {
+    let arena_org = OrgEnvelope<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.json>).deserialize(wire_bytes.as_slice())! {
         _ => fail(),
     }
-    expect(arena_org.org.ref.equals_str("FlurryLabs"));
-    expect(arena.ref.total_allocated() > 0usize);
+    expect(arena_org.org.equals_str("FlurryLabs"));
+    expect(arena.total_allocated() > 0usize);
     let arena_out = to_json_string<.A = ArenaAllocator, .allocator = arena.ref>(arena_org.ref)! {
         _ => fail(),
     }
-    expect(arena_out.ref.as_str() == compact.ref.as_str());
+    expect(arena_out.as_str() == compact.as_str());
 
     -- FixedBufferAllocator OOM test (tiny 64-byte buffer must cleanly return OOM without abort!)
     var tiny_storage = Array<u8, 64>.from_repeat(0u8);
@@ -1736,7 +1736,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     expect(check_ser_oom(parsed.ref, fba3.ref));
 
     var fba4 = FixedBufferAllocator.from_raw_block(tiny_block);
-    let de_oom = OrgEnvelope<.A = FixedBufferAllocator, .allocator = fba4.ref>.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice());
+    let de_oom = OrgEnvelope<.A = FixedBufferAllocator, .allocator = fba4.ref>.as(Deserialize<.json>).deserialize(wire_bytes.as_slice());
     expect(de_oom.contains_err(DeserializeErr.AllocFailed));
 }
 
@@ -1829,20 +1829,20 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
         _ => fail(),
     }
 
-    expect(b_clean.ref.unescape_slab_len() == 0usize);
-    assert_dom_borrowed_eq(d_clean.ref, d_clean.ref.root_id(), b_clean.ref, b_clean.ref.root_id());
+    expect(b_clean.unescape_slab_len() == 0usize);
+    assert_dom_borrowed_eq(d_clean.ref, d_clean.root_id(), b_clean.ref, b_clean.root_id());
 
-    let out_d = d_clean.ref.to_json_string()! {
+    let out_d = d_clean.to_json_string()! {
         _ => fail(),
     }
-    let out_b = b_clean.ref.to_compact_json_string()! {
+    let out_b = b_clean.to_compact_json_string()! {
         _ => fail(),
     }
     let out_t = to_json_string(t_clean.ref)! {
         _ => fail(),
     }
-    expect(out_d.ref.as_str() == out_b.ref.as_str());
-    expect(out_d.ref.as_str() == out_t.ref.as_str());
+    expect(out_d.as_str() == out_b.as_str());
+    expect(out_d.as_str() == out_t.as_str());
 
     -- Case B: Escaped keys + escaped Unicode/surrogate values + pretty whitespace
     let esc_payload =
@@ -1858,27 +1858,27 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
         _ => fail(),
     }
 
-    expect(b_esc.ref.unescape_slab_len() > 0usize);
-    assert_dom_borrowed_eq(d_esc.ref, d_esc.ref.root_id(), b_esc.ref, b_esc.ref.root_id());
+    expect(b_esc.unescape_slab_len() > 0usize);
+    assert_dom_borrowed_eq(d_esc.ref, d_esc.root_id(), b_esc.ref, b_esc.root_id());
 
-    let esc_d = d_esc.ref.to_json_string()! {
+    let esc_d = d_esc.to_json_string()! {
         _ => fail(),
     }
-    let esc_b = b_esc.ref.to_compact_json_string()! {
+    let esc_b = b_esc.to_compact_json_string()! {
         _ => fail(),
     }
     let esc_t = to_json_string(t_esc.ref)! {
         _ => fail(),
     }
-    expect(esc_d.ref.as_str() == esc_b.ref.as_str());
-    expect(esc_d.ref.as_str() == esc_t.ref.as_str());
+    expect(esc_d.as_str() == esc_b.as_str());
+    expect(esc_d.as_str() == esc_t.as_str());
 
     -- Verify round-trip of compact output through all 3 engines again
-    let d_esc2 = parse_json(esc_t.ref.as_str())! {
+    let d_esc2 = parse_json(esc_t.as_str())! {
         _ => fail(),
     }
-    let b_esc2 = parse_json_borrowed(esc_t.ref.as_str())! {
+    let b_esc2 = parse_json_borrowed(esc_t.as_str())! {
         _ => fail(),
     }
-    assert_dom_borrowed_eq(d_esc2.ref, d_esc2.ref.root_id(), b_esc2.ref, b_esc2.ref.root_id());
+    assert_dom_borrowed_eq(d_esc2.ref, d_esc2.root_id(), b_esc2.ref, b_esc2.root_id());
 }

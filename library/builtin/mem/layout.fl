@@ -172,8 +172,8 @@ impl Eq for Layout {
 
 impl Hash for Layout {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        self.size.*.as(Hash).hash(state);
-        self.alignment.*.as(Hash).hash(state);
+        self.size.as(Hash).hash(state);
+        self.alignment.as(Hash).hash(state);
     }
 }
 

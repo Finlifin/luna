@@ -84,7 +84,7 @@ where
 
     pub fn into_raw(self) -> *T {
         var this = self;
-        let block = this.ref.take_raw();
+        let block = this.take_raw();
         unsafe { builtin.mem.raw_ptr(T, block.address()) }
     }
 
@@ -106,7 +106,7 @@ where
 
     pub fn into_inner(self) -> T {
         var this = self;
-        let block = this.ref.take_raw();
+        let block = this.take_raw();
         let value = unsafe { builtin.mem.raw_read(T, block.address()) }
         if block.byte_size() != 0 {
             unsafe {

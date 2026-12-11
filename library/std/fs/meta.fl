@@ -187,15 +187,15 @@ where
     }
 
     pub fn is_file(*self) -> bool {
-        self.raw_type.*.is_file()
+        self.raw_type.is_file()
     }
 
     pub fn is_dir(*self) -> bool {
-        self.raw_type.*.is_dir()
+        self.raw_type.is_dir()
     }
 
     pub fn is_symlink(*self) -> bool {
-        self.raw_type.*.is_symlink()
+        self.raw_type.is_symlink()
     }
 }
 
@@ -366,7 +366,7 @@ where
     var dir_file = unsafe { File.from_raw_fd(raw_fd'bitvec[0..32].as(i32)) };
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
 
     while true {
         let nread = check(unsafe { linux.getdents64(dir_file.as_raw_fd(), buf_addr, 4096) })!;
@@ -418,10 +418,10 @@ where
                 var raw_bytes = Vec<u8, .A = A, .allocator = allocator>.with_capacity(name_len)!;
                 unsafe {
                     builtin.mem.copy_bytes_nonoverlapping(raw_bytes.as_addr(), name_start, name_len);
-                    raw_bytes.ref.set_len(name_len);
+                    raw_bytes.set_len(name_len);
                 }
                 let entry_name = String<.A = A, .allocator = allocator>.from_utf8_lossy(raw_bytes)!;
-                entries.ref.push(DirEntry<.A = A, .allocator = allocator> {
+                entries.push(DirEntry<.A = A, .allocator = allocator> {
                     name: entry_name,
                     raw_ino: d_ino,
                     raw_type: FileType.from_dirent_type(d_type),
@@ -430,7 +430,7 @@ where
             pos = pos + d_reclen;
         }
     }
-    let _ = dir_file.ref.close();
+    let _ = dir_file.close();
     entries
 }
 

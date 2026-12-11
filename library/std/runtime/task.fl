@@ -58,7 +58,7 @@ impl Debug for TaskId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("TaskId(")!;
         let raw = self.*.as(u64);
-        raw.ref.as(Debug).write_debug(output)!;
+        raw.as(Debug).write_debug(output)!;
         output.write_byte(41)
     }
 }
@@ -423,8 +423,8 @@ where
     }
 
     pub fn wait(self) -> #AsyncCore !TaskErr T {
-        while not self.ref.is_ready() {
-            AsyncCore.await_future_raw(self.ref.raw_addr())#.await!;
+        while not self.is_ready() {
+            AsyncCore.await_future_raw(self.raw_addr())#.await!;
         }
         self.try_take() match {
             res? => res,
@@ -703,7 +703,7 @@ where
     quote alloc_r: lift *AR,
 {
     while true {
-        if left.ref.is_ready() {
+        if left.is_ready() {
             let val = left.try_take() match {
                 res? => res,
                 null => {
@@ -716,7 +716,7 @@ where
                 right,
             );
         }
-        if right.ref.is_ready() {
+        if right.is_ready() {
             let val = right.try_take() match {
                 res? => res,
                 null => {
@@ -759,12 +759,12 @@ where
     let _ = scope;
     select_pair(left, right) match {
         .first(res, loser) => {
-            loser.ref.cancel();
+            loser.cancel();
             let _ = loser.wait();
             res
         },
         .second(loser, res) => {
-            loser.ref.cancel();
+            loser.cancel();
             let _ = loser.wait();
             res
         },

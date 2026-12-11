@@ -280,7 +280,7 @@ pub fn shutdown_fd(fd: i32, how: Shutdown) -> !NetErr void {
 pub fn get_local_socket_addr(fd: i32) -> !NetErr SocketAddr {
     var storage = RawSockAddr.zeroed();
     var slen: u32 = 128;
-    let addr_ptr = unsafe { storage.ref.as_addr() };
+    let addr_ptr = unsafe { storage.as_addr() };
     let len_ptr = unsafe { builtin.mem.ptr_addr(slen.ref) };
     let _ = check_net(unsafe { linux.getsockname(fd, addr_ptr, len_ptr) })!;
     decode_socket_addr(storage.ref, slen)
@@ -289,7 +289,7 @@ pub fn get_local_socket_addr(fd: i32) -> !NetErr SocketAddr {
 pub fn get_peer_socket_addr(fd: i32) -> !NetErr SocketAddr {
     var storage = RawSockAddr.zeroed();
     var slen: u32 = 128;
-    let addr_ptr = unsafe { storage.ref.as_addr() };
+    let addr_ptr = unsafe { storage.as_addr() };
     let len_ptr = unsafe { builtin.mem.ptr_addr(slen.ref) };
     let _ = check_net(unsafe { linux.getpeername(fd, addr_ptr, len_ptr) })!;
     decode_socket_addr(storage.ref, slen)

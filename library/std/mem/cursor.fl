@@ -22,11 +22,11 @@ impl CursorAllocator {
     }
 
     pub fn used(*self) -> usize {
-        self.pos.*.wrapping_sub(self.base.*)
+        self.pos.wrapping_sub(self.base.*)
     }
 
     pub fn remaining(*self) -> usize {
-        self.end.*.wrapping_sub(self.pos.*)
+        self.end.wrapping_sub(self.pos.*)
     }
 
     pub fn cursor_addr(*self) -> usize {

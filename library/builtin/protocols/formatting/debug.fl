@@ -258,7 +258,7 @@ where
 {-
     Format a raw pointer address as `0x<hex>`. Kept as an explicit helper
     rather than `impl Debug for *T` because `.ref` produces `*T`, so a blanket
-    `impl Debug for *T` hijacks `value.ref.as(Debug).write_debug(out)` across
+    `impl Debug for *T` hijacks `value.as(Debug).write_debug(out)` across
     the library (resolving `*T` before auto-deref to `T`).
 -}
 pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.Err void

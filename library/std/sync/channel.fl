@@ -430,7 +430,7 @@ where
             g! => g,
             error poisoned => poisoned.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         if not st.receiver_alive.* {
             return error TrySendErr<T>.Disconnected(value);
         }
@@ -488,7 +488,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             }
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
                 v? => v,
                 null => st.sender_count.*,
@@ -513,7 +513,7 @@ where
             g! => g,
             error p => p.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         if st.len.* == 0 {
             if st.sender_count.* == 0 {
                 return error TryRecvErr.Disconnected;
@@ -589,7 +589,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
                 st.sender_count.* = cur_sc - 1;
@@ -619,7 +619,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            guard.ref.as_ptr().receiver_alive.* = false;
+            guard.as_ptr().receiver_alive.* = false;
         }
         mpsc_drop_shared<T, A>(alloc, addr);
     }
@@ -800,7 +800,7 @@ where
             g! => g,
             error p => p.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         if st.receiver_count.* == 0 {
             return error TrySendErr<T>.Disconnected(value);
         }
@@ -844,7 +844,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             }
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
                 v? => v,
                 null => st.sender_count.*,
@@ -869,7 +869,7 @@ where
             g! => g,
             error p => p.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         if st.len.* == 0 {
             if st.sender_count.* == 0 {
                 return error TryRecvErr.Disconnected;
@@ -906,7 +906,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             }
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
                 v? => v,
                 null => st.receiver_count.*,
@@ -952,7 +952,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
                 st.sender_count.* = cur_sc - 1;
@@ -982,7 +982,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
             if cur_rc > 0 {
                 st.receiver_count.* = cur_rc - 1;
@@ -1185,7 +1185,7 @@ where
 
     pub fn recv(self) -> !RecvErr T {
         while true {
-            self.ref.try_recv() match {
+            self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {},
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
@@ -1196,7 +1196,7 @@ where
 
     pub fn recv_async(self) -> #AsyncCore !RecvErr T {
         while true {
-            self.ref.try_recv() match {
+            self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {
                     AsyncCore.yield_now()#.await match {
@@ -1447,7 +1447,7 @@ where
             g! => g,
             error p => p.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         let receivers = st.receiver_count.*;
         if receivers == 0 {
             return error SendErr<T>.new(value);
@@ -1486,7 +1486,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             }
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
                 v? => v,
                 null => st.receiver_count.*,
@@ -1515,7 +1515,7 @@ where
             g! => g,
             error p => p.into_inner(),
         }
-        let st = guard.ref.as_ptr();
+        let st = guard.as_ptr();
         let tail = st.tail_seq.*;
         let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*) match {
             c? => c,
@@ -1612,7 +1612,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
                 st.sender_count.* = cur_sc - 1;
@@ -1642,7 +1642,7 @@ where
                 g! => g,
                 error p => p.into_inner(),
             };
-            let st = guard.ref.as_ptr();
+            let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
             if cur_rc > 0 {
                 st.receiver_count.* = cur_rc - 1;

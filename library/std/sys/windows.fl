@@ -246,7 +246,7 @@ pub fn open_file(
     append: bool,
 ) -> !IoErr i64 {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
 
     var access: u32 = 0u32;
@@ -342,7 +342,7 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 
 pub fn unlink_file(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
     if unsafe { DeleteFileA(buf_addr) } == 0 {
         return error last_os_err();
@@ -351,7 +351,7 @@ pub fn unlink_file(path: str) -> !IoErr void {
 
 pub fn create_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
     if unsafe { CreateDirectoryA(buf_addr, 0usize) } == 0 {
         return error last_os_err();
@@ -360,7 +360,7 @@ pub fn create_dir(path: str) -> !IoErr void {
 
 pub fn remove_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
     if unsafe { RemoveDirectoryA(buf_addr) } == 0 {
         return error last_os_err();
@@ -370,8 +370,8 @@ pub fn remove_dir(path: str) -> !IoErr void {
 pub fn rename_path(from: str, to: str) -> !IoErr void {
     var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
     var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let src_addr = unsafe { builtin.mem.ptr_addr(src_buf.ref.as_mut_ptr()) };
-    let dst_addr = unsafe { builtin.mem.ptr_addr(dst_buf.ref.as_mut_ptr()) };
+    let src_addr = unsafe { builtin.mem.ptr_addr(src_buf.as_mut_ptr()) };
+    let dst_addr = unsafe { builtin.mem.ptr_addr(dst_buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(from, src_addr, 4096usize)!;
     let _ = fill_cstr_buf(to, dst_addr, 4096usize)!;
     if unsafe { MoveFileExA(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0 {
@@ -515,7 +515,7 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
 
 pub fn chdir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
     if unsafe { SetCurrentDirectoryA(buf_addr) } == 0 {
         return error last_os_err();
@@ -524,7 +524,7 @@ pub fn chdir(path: str) -> !IoErr void {
 
 pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     var name_buf = builtin.mem.MaybeUninit<Array<u8, 512>>.uninit();
-    let name_addr = builtin.mem.ptr_addr(name_buf.ref.as_mut_ptr());
+    let name_addr = builtin.mem.ptr_addr(name_buf.as_mut_ptr());
     fill_cstr_buf(name, name_addr, 512usize) match {
         _! => {},
         error _ => return null,

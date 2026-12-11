@@ -95,7 +95,7 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
             }
         } else {
             inline if T :- Display {
-                value.ref.as(Display).fmt(output, .format = field_fmt)!;
+                value.as(Display).fmt(output, .format = field_fmt)!;
             }
         }
     }
@@ -171,12 +171,12 @@ pub fn eprintln(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr
 
 pub fn print_value(value: T) -> !IoErr void where T :- Display {
     var output = stdout();
-    value.ref.as(Display).fmt(output.ref)
+    value.as(Display).fmt(output.ref)
 }
 
 pub fn println_value(value: T) -> !IoErr void where T :- Display {
     var output = stdout();
-    value.ref.as(Display).fmt(output.ref)!;
+    value.as(Display).fmt(output.ref)!;
     output.write_byte(10)
 }
 

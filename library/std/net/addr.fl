@@ -331,13 +331,13 @@ impl Display for Ipv4Addr {
         W :- ByteWriter,
     {
         let _ = format;
-        self.raw_octets[0].*.as(Display).fmt(output)!;
+        self.raw_octets[0].as(Display).fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[1].*.as(Display).fmt(output)!;
+        self.raw_octets[1].as(Display).fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[2].*.as(Display).fmt(output)!;
+        self.raw_octets[2].as(Display).fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[3].*.as(Display).fmt(output)
+        self.raw_octets[3].as(Display).fmt(output)
     }
 }
 
@@ -817,8 +817,8 @@ impl Display for IpAddr {
     {
         let _ = format;
         self.* match {
-            .v4(a) => a.ref.as(Display).fmt(output),
-            .v6(a) => a.ref.as(Display).fmt(output),
+            .v4(a) => a.as(Display).fmt(output),
+            .v6(a) => a.as(Display).fmt(output),
         }
     }
 }
@@ -1050,7 +1050,7 @@ impl SocketAddr {
     }
 
     pub fn set_port(*self, new_port: u16) {
-        let updated = SocketAddr.new(self.*.ip(), new_port);
+        let updated = SocketAddr.new(self.ip(), new_port);
         self.* = updated;
     }
 
@@ -1079,8 +1079,8 @@ impl Display for SocketAddr {
     {
         let _ = format;
         self.* match {
-            .v4(a) => a.ref.as(Display).fmt(output),
-            .v6(a) => a.ref.as(Display).fmt(output),
+            .v4(a) => a.as(Display).fmt(output),
+            .v6(a) => a.as(Display).fmt(output),
         }
     }
 }
@@ -1116,7 +1116,7 @@ impl ToSocketAddrs for SocketAddr {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.ref.push(self.*)!;
+        out.push(self.*)!;
         out
     }
 }
@@ -1131,7 +1131,7 @@ impl ToSocketAddrs for SocketAddrV4 {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.ref.push(SocketAddr.v4(self.*))!;
+        out.push(SocketAddr.v4(self.*))!;
         out
     }
 }
@@ -1146,7 +1146,7 @@ impl ToSocketAddrs for SocketAddrV6 {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.ref.push(SocketAddr.v6(self.*))!;
+        out.push(SocketAddr.v6(self.*))!;
         out
     }
 }
@@ -1162,7 +1162,7 @@ impl ToSocketAddrs for Tuple<IpAddr, u16> {
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
         let (ip, port) = self.*;
-        out.ref.push(SocketAddr.new(ip, port))!;
+        out.push(SocketAddr.new(ip, port))!;
         out
     }
 }
@@ -1178,7 +1178,7 @@ impl ToSocketAddrs for Tuple<Ipv4Addr, u16> {
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
         let (ip, port) = self.*;
-        out.ref.push(SocketAddr.v4(SocketAddrV4.new(ip, port)))!;
+        out.push(SocketAddr.v4(SocketAddrV4.new(ip, port)))!;
         out
     }
 }
@@ -1194,7 +1194,7 @@ impl ToSocketAddrs for Tuple<Ipv6Addr, u16> {
     {
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
         let (ip, port) = self.*;
-        out.ref.push(SocketAddr.v6(SocketAddrV6.new(ip, port, 0, 0)))!;
+        out.push(SocketAddr.v6(SocketAddrV6.new(ip, port, 0, 0)))!;
         out
     }
 }
@@ -1217,7 +1217,7 @@ impl ToSocketAddrs for str {
             },
         }
         var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.ref.push(parsed)!;
+        out.push(parsed)!;
         out
     }
 }
