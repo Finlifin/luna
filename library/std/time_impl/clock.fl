@@ -1,0 +1,28 @@
+{-
+    Algebraic `Clock` effect (`std.time.Clock`) enabling deterministic mock
+    time in tests and dependency-injected time observation across production
+    code via Flurry's zero-overhead direct-passing effect handlers.
+-}
+use time_impl.duration.Duration;
+use time_impl.instant.Instant;
+use time_impl.system_time.{SystemTime, sleep as os_sleep}
+
+pub effect enum Clock {
+    now() -> Instant,
+    system_now() -> SystemTime,
+    sleep(dur: Duration) -> void,
+}
+
+pub fn with_system_clock(body: %c fn() -> #Clock R) -> R
+where
+    R: Type,
+    c: Type.vars.Closure,
+{
+    body()# {
+        Clock.now() => Instant.now(),
+        Clock.system_now() => SystemTime.now(),
+        Clock.sleep(dur) => {
+            os_sleep(dur);
+        },
+    }
+}

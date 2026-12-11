@@ -4,7 +4,7 @@
 
 - `std.sync.{Send, Sync}`：线程安全标记 trait，已为原语类型与 `std` 核心/集合/并发类型提供显式实现（`builtin.Continuation`、`TypedContinuation`、`MutexGuard`、`RwLock*Guard` 等显式不实现 `Send`/`Sync`）。
 - `std.sync.atomics`（同时直接重导出至 `std.sync.*`；注：`atomic` 为词法关键字）：`AtomicOrdering`（含内存序合法性校验与 `0..4` LLVM 标签映射）、`CompareExchangeErr<T>`、`AtomicScalar`、`Atomic<T>`、`AtomicPtr<T>`、`fence`、`compiler_fence`，以及 `AtomicBool`/`AtomicI8`..`AtomicUsize` 别名。
-- `std.sync` 锁与原语：`TryLockErr`、`PoisonErr<G>`（依 `OQ-08-04` 在 `Mutex` 与 `RwLock` 启用投毒）、`Mutex`/`MutexGuard`、`RwLock`/`RwLockReadGuard`/`RwLockWriteGuard`、`Condvar`/`WaitTimeoutResult`、`OnceLock`/`OnceInitErr`、`LazyLock`、`Barrier`/`BarrierWaitResult`、`Semaphore`/`SemaphorePermit`。
+- `std.sync` 锁与原语：`Arc`、`TryLockErr`、`Mutex`/`MutexGuard`、`RwLock`/`RwLockReadGuard`/`RwLockWriteGuard`（无投毒设计，直接返回守卫）、`Condvar`/`WaitTimeoutResult`、`OnceLock`/`OnceInitErr`、`LazyLock`、`Barrier`/`BarrierWaitResult`、`Semaphore`/`SemaphorePermit`。
 - `std.sync.{mpsc, mpmc, oneshot, broadcast}`：全套采用运行时依赖 allocator 子句（`.A: Type = DefaultAllocator, requires A :- Allocator + Sync, quote .allocator: lift *A = DefaultAllocator.default`），并在 `Drop` 中清零残留仿射 `T` 载荷后归还共享控制块与环形缓冲。
 - `std.sync.thread`：`ThreadId`、`Thread`、`ThreadBuilder`、`ThreadJoinHandle`、`ScopedJoinHandle`、`ThreadScope`、`spawn`、`scope`、`current`、`sleep`、`yield_now`、`park`、`park_timeout`、`available_parallelism`。
 

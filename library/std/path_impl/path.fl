@@ -9,7 +9,24 @@ use string_impl.string.String;
 -}
 
 const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
 const DOT: u8 = 46;
+
+pub pure comptime fn main_separator() -> char {
+    if build.target.is_windows() {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+pub pure fn is_separator(byte: u8) -> bool {
+    inline if build.target.is_windows() {
+        byte == SLASH or byte == BACKSLASH
+    } else {
+        byte == SLASH
+    }
+}
 
 pure fn trim_trailing_slashes(s: str) -> u64 {
     var end = builtin.compiler.str_byte_length(s);

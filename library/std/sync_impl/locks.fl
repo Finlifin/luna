@@ -8,62 +8,22 @@ use time_impl.duration.Duration;
 
 {-
     Synchronization primitives:
-    - `TryLockErr`, `PoisonErr<G>` (OQ-08-04: poisoning enabled on Mutex & RwLock)
+    - `TryLockErr` (no lock poisoning — `lock()`/`read()`/`write()` return guards directly)
     - `Mutex<T>`, `MutexGuard<T>`
     - `RwLock<T>`, `RwLockReadGuard<T>`, `RwLockWriteGuard<T>`
     - `Condvar`, `WaitTimeoutResult`
     - `OnceLock<T>`, `OnceInitErr<T>`, `LazyLock<T, c>`
     - `Barrier`, `BarrierWaitResult`
     - `Semaphore`, `SemaphorePermit`
-
-    HOOK(@llvm-effects): OS futex wait/wake and panic-unwind detection in guard
-    `Drop` await `@llvm-effects` runtime intrinsics.
 -}
 pub enum TryLockErr {
     WouldBlock,
-    Poisoned,
 }
 
 derive Clone, Copy, Eq, Debug for TryLockErr;
 
 impl Send for TryLockErr {}
 impl Sync for TryLockErr {}
-
-pub struct PoisonErr
-where
-    G: Type,
-{
-    guard: G,
-}
-
-impl PoisonErr<G>
-where
-    G: Type,
-{
-    pub fn new(guard: G) -> Self {
-        PoisonErr<G> { guard: guard }
-    }
-
-    pub fn into_inner(self) -> G {
-        self.guard
-    }
-
-    pub fn get_ref(*self) -> &self.guard *G {
-        self.guard
-    }
-}
-
-impl Debug for PoisonErr<G>
-where
-    G: Type,
-{
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("PoisonErr { .. }")
-    }
-}
-
-impl Send for PoisonErr<G> where G :- Send {}
-impl Sync for PoisonErr<G> where G :- Sync {}
 
 -- ── Mutex & MutexGuard ───────────────────────────────────────────────────────
 
@@ -74,7 +34,6 @@ where
     requires T :- Send,
 {
     state: AtomicU32,
-    poisoned: AtomicBool,
     data: T,
 }
 
@@ -105,7 +64,6 @@ where
     pub fn new(value: T) -> Self {
         Mutex<T> {
             state: AtomicU32.new(0),
-            poisoned: AtomicBool.new(false),
             data: value,
         }
     }
@@ -117,18 +75,12 @@ where
             AtomicOrdering.acquire,
             AtomicOrdering.relaxed,
         ) match {
-            _! => {
-                if self.poisoned.load(AtomicOrdering.acquire) {
-                    self.state.store(0, AtomicOrdering.release);
-                    return error TryLockErr.Poisoned;
-                }
-                MutexGuard<T> { lock: self }
-            },
+            _! => MutexGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
     }
 
-    pub fn lock(*self) -> &self !PoisonErr<MutexGuard<T>> MutexGuard<T> {
+    pub fn lock(*self) -> &self MutexGuard<T> {
         -- Fast path: uncontended 0 -> 1 CAS (zero syscalls).
         self.state.compare_exchange(
             0,
@@ -136,16 +88,10 @@ where
             AtomicOrdering.acquire,
             AtomicOrdering.relaxed,
         ) match {
-            _! => {
-                let guard = MutexGuard<T> { lock: self };
-                if self.poisoned.load(AtomicOrdering.acquire) {
-                    return error PoisonErr<MutexGuard<T>>.new(guard);
-                }
-                return guard;
-            },
+            _! => return MutexGuard<T> { lock: self },
             error _ => {},
         };
-        -- Contended path: brief spin then park on Linux futex (state = 2).
+        -- Contended path: brief spin then park on OS futex (state = 2).
         var spins: u32 = 0;
         while spins < 40 {
             if self.state.load(AtomicOrdering.relaxed) == 0 {
@@ -155,13 +101,7 @@ where
                     AtomicOrdering.acquire,
                     AtomicOrdering.relaxed,
                 ) match {
-                    _! => {
-                        let guard = MutexGuard<T> { lock: self };
-                        if self.poisoned.load(AtomicOrdering.acquire) {
-                            return error PoisonErr<MutexGuard<T>>.new(guard);
-                        }
-                        return guard;
-                    },
+                    _! => return MutexGuard<T> { lock: self },
                     error _ => {},
                 };
             }
@@ -171,39 +111,15 @@ where
         while self.state.swap(2, AtomicOrdering.acquire) != 0 {
             futex_wait(self.state, 2);
         }
-        let guard = MutexGuard<T> { lock: self };
-        if self.poisoned.load(AtomicOrdering.acquire) {
-            return error PoisonErr<MutexGuard<T>>.new(guard);
-        }
-        guard
+        MutexGuard<T> { lock: self }
     }
 
-    pub fn is_poisoned(*self) -> bool {
-        self.poisoned.load(AtomicOrdering.acquire)
+    pub fn into_inner(self) -> T {
+        self.data
     }
 
-    pub fn clear_poison(*self) {
-        self.poisoned.store(false, AtomicOrdering.release);
-    }
-
-    pub fn into_inner(self) -> !PoisonErr<T> T {
-        if self.poisoned.load(AtomicOrdering.acquire) {
-            error PoisonErr<T>.new(self.data)
-        } else {
-            self.data
-        }
-    }
-
-    pub fn get_mut(*self) -> &self.data !PoisonErr<*T> *T {
-        if self.poisoned.load(AtomicOrdering.acquire) {
-            error PoisonErr<*T>.new(self.data)
-        } else {
-            self.data
-        }
-    }
-
-    pub fn mark_poisoned(*self) {
-        self.poisoned.store(true, AtomicOrdering.release);
+    pub fn get_mut(*self) -> &self.data *T {
+        self.data
     }
 
     pub fn unlock_raw(*self) {
@@ -260,7 +176,6 @@ where
 {
     state: AtomicU32,
     writer_waiting: AtomicU32,
-    poisoned: AtomicBool,
     data: T,
 }
 
@@ -309,7 +224,6 @@ where
         RwLock<T> {
             state: AtomicU32.new(0),
             writer_waiting: AtomicU32.new(0),
-            poisoned: AtomicBool.new(false),
             data: value,
         }
     }
@@ -325,18 +239,12 @@ where
             AtomicOrdering.acquire,
             AtomicOrdering.relaxed,
         ) match {
-            _! => {
-                if self.poisoned.load(AtomicOrdering.acquire) {
-                    let _ = self.state.fetch_sub(1, AtomicOrdering.release);
-                    return error TryLockErr.Poisoned;
-                }
-                RwLockReadGuard<T> { lock: self }
-            },
+            _! => RwLockReadGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
     }
 
-    pub fn read(*self) -> &self !PoisonErr<RwLockReadGuard<T>> RwLockReadGuard<T> {
+    pub fn read(*self) -> &self RwLockReadGuard<T> {
         while true {
             let cur = self.state.load(AtomicOrdering.acquire);
             if cur >= 4294967294 or cur >= RWLOCK_MAX_READERS {
@@ -349,19 +257,13 @@ where
                 AtomicOrdering.acquire,
                 AtomicOrdering.relaxed,
             ) match {
-                _! => {
-                    let guard = RwLockReadGuard<T> { lock: self };
-                    if self.poisoned.load(AtomicOrdering.acquire) {
-                        return error PoisonErr<RwLockReadGuard<T>>.new(guard);
-                    }
-                    return guard;
-                },
+                _! => return RwLockReadGuard<T> { lock: self },
                 error _ => {
                     cpu_spin_hint();
                 },
             }
         }
-        error PoisonErr<RwLockReadGuard<T>>.new(RwLockReadGuard<T> { lock: self })
+        RwLockReadGuard<T> { lock: self }
     }
 
     pub fn try_write(*self) -> &self !TryLockErr RwLockWriteGuard<T> {
@@ -371,19 +273,12 @@ where
             AtomicOrdering.acquire,
             AtomicOrdering.relaxed,
         ) match {
-            _! => {
-                if self.poisoned.load(AtomicOrdering.acquire) {
-                    self.state.store(0, AtomicOrdering.release);
-                    futex_wake_all(self.state);
-                    return error TryLockErr.Poisoned;
-                }
-                RwLockWriteGuard<T> { lock: self }
-            },
+            _! => RwLockWriteGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
     }
 
-    pub fn write(*self) -> &self !PoisonErr<RwLockWriteGuard<T>> RwLockWriteGuard<T> {
+    pub fn write(*self) -> &self RwLockWriteGuard<T> {
         let _ = self.writer_waiting.fetch_add(1, AtomicOrdering.relaxed);
         while true {
             let cur = self.state.load(AtomicOrdering.acquire);
@@ -399,42 +294,22 @@ where
             ) match {
                 _! => {
                     let _ = self.writer_waiting.fetch_sub(1, AtomicOrdering.relaxed);
-                    let guard = RwLockWriteGuard<T> { lock: self };
-                    if self.poisoned.load(AtomicOrdering.acquire) {
-                        return error PoisonErr<RwLockWriteGuard<T>>.new(guard);
-                    }
-                    return guard;
+                    return RwLockWriteGuard<T> { lock: self };
                 },
                 error _ => {
                     cpu_spin_hint();
                 },
             }
         }
-        error PoisonErr<RwLockWriteGuard<T>>.new(RwLockWriteGuard<T> { lock: self })
+        RwLockWriteGuard<T> { lock: self }
     }
 
-    pub fn is_poisoned(*self) -> bool {
-        self.poisoned.load(AtomicOrdering.acquire)
+    pub fn into_inner(self) -> T {
+        self.data
     }
 
-    pub fn clear_poison(*self) {
-        self.poisoned.store(false, AtomicOrdering.release);
-    }
-
-    pub fn into_inner(self) -> !PoisonErr<T> T {
-        if self.poisoned.load(AtomicOrdering.acquire) {
-            error PoisonErr<T>.new(self.data)
-        } else {
-            self.data
-        }
-    }
-
-    pub fn get_mut(*self) -> &self.data !PoisonErr<*T> *T {
-        if self.poisoned.load(AtomicOrdering.acquire) {
-            error PoisonErr<*T>.new(self.data)
-        } else {
-            self.data
-        }
+    pub fn get_mut(*self) -> &self.data *T {
+        self.data
     }
 }
 
@@ -538,7 +413,7 @@ impl Condvar {
         }
     }
 
-    pub fn wait(*self, guard: MutexGuard<T>) -> &guard !PoisonErr<MutexGuard<T>> MutexGuard<T>
+    pub fn wait(*self, guard: MutexGuard<T>) -> &guard MutexGuard<T>
     where
         T: Type,
         requires T :- Send,
@@ -556,7 +431,7 @@ impl Condvar {
         *self,
         guard: MutexGuard<T>,
         cond: %c fn(*T) -> bool,
-    ) -> &guard !PoisonErr<MutexGuard<T>> MutexGuard<T>
+    ) -> &guard MutexGuard<T>
     where
         T: Type,
         requires T :- Send,
@@ -564,7 +439,7 @@ impl Condvar {
     {
         var cur = guard;
         while cond(cur.ref.as_ptr()) {
-            cur = self.wait(cur)!;
+            cur = self.wait(cur);
         }
         cur
     }
@@ -573,7 +448,7 @@ impl Condvar {
         *self,
         guard: MutexGuard<T>,
         dur: Duration,
-    ) -> &guard !PoisonErr<Tuple<MutexGuard<T>, WaitTimeoutResult>> Tuple<MutexGuard<T>, WaitTimeoutResult>
+    ) -> &guard Tuple<MutexGuard<T>, WaitTimeoutResult>
     where
         T: Type,
         requires T :- Send,
@@ -583,15 +458,9 @@ impl Condvar {
         m.unlock_raw();
         let timed_out = futex_wait_timeout(self.seq, seen_seq, dur);
         let wr = WaitTimeoutResult.new(timed_out);
-        let result: !PoisonErr<Tuple<MutexGuard<T>, WaitTimeoutResult>> Tuple<MutexGuard<T>, WaitTimeoutResult> =
-            m.lock() match {
-                g! => (g, wr),
-                error err => error PoisonErr<Tuple<MutexGuard<T>, WaitTimeoutResult>>.new(
-                    (err.into_inner(), wr),
-                ),
-            };
+        let g = m.lock();
         builtin.mem.forget<MutexGuard<T>>(guard);
-        result
+        (g, wr)
     }
 
     pub fn notify_one(*self) {

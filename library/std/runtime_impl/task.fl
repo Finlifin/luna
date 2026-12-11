@@ -2,7 +2,14 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use mem_impl.allocator.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    RawBlock,
+    deliver_alloc,
+}
 use mem_impl.layout.Layout;
 use sync_impl.thread.panic;
 use sync_impl.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
@@ -157,7 +164,7 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn new() -> !AllocErr Self {
+    pub fn try_new() -> !AllocErr Self {
         let layout = Layout.of<CancelState>() match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
@@ -173,6 +180,10 @@ where
         CancelToken<.A = A, .allocator = alloc> {
             state_addr: block.address(),
         }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new())
     }
 
     pub fn is_cancelled(*self) -> bool {
@@ -284,7 +295,7 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn new_pending() -> !AllocErr Self {
+    pub fn try_new_pending() -> !AllocErr Self {
         let layout = Layout.of<FutureBox<T>>() match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
@@ -303,7 +314,11 @@ where
         }
     }
 
-    pub fn from_ready(outcome: !TaskErr T) -> !AllocErr Self {
+    pub fn new_pending() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new_pending())
+    }
+
+    pub fn try_from_ready(outcome: !TaskErr T) -> !AllocErr Self {
         let layout = Layout.of<FutureBox<T>>() match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
@@ -320,6 +335,10 @@ where
         Future<T, .A = A, .allocator = alloc> {
             state_addr: block.address(),
         }
+    }
+
+    pub fn from_ready(outcome: !TaskErr T) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_ready(outcome))
     }
 
     pub fn raw_addr(*self) -> usize {
@@ -546,12 +565,16 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn new() -> !AllocErr Self {
-        let tok = CancelToken<.A = A, .allocator = alloc>.new()!;
+    pub fn try_new() -> !AllocErr Self {
+        let tok = CancelToken<.A = A, .allocator = alloc>.try_new()!;
         TaskScope<.A = A, .allocator = alloc> {
             cancel_tok: tok,
             pending_tasks: Vec<TaskId, .A = A, .allocator = alloc>.new(),
         }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new())
     }
 
     pub fn spawn(
@@ -564,11 +587,11 @@ where
         c: Type.vars.Closure,
     {
         let tid = allocate_task_id();
-        self.pending_tasks.push(tid) match {
+        self.pending_tasks.try_push(tid) match {
             _! => {},
             error err => return error TaskErr.Alloc(err),
         }
-        let fut = Future<T, .A = A, .allocator = alloc>.new_pending() match {
+        let fut = Future<T, .A = A, .allocator = alloc>.try_new_pending() match {
             f! => f,
             error err => return error TaskErr.Alloc(err),
         }
@@ -616,7 +639,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var scope = TaskScope<.A = A, .allocator = allocator>.new() match {
+    var scope = TaskScope<.A = A, .allocator = allocator>.try_new() match {
         s! => s,
         error err => return error TaskErr.Alloc(err),
     }

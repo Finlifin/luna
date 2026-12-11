@@ -1,23 +1,27 @@
 # std
 
-`std.prelude` 显式导入。第一批宿主实现面向 x86_64 Linux，通过目标 intrinsic
-进入 LLVM/libc；它们不能在 comptime 或 reference interpreter 中执行。
+`std.prelude` 显式导入，仅导出 `std` 自身核心类型与宏函数（不再重复导出 `builtin.prelude`）。底层平台适配统一通过包私有 `std.sys` 分派至 Linux / macOS / Unix / Windows（支持 x86/x86_64/arm/aarch64/riscv32/riscv64）；宿主 I/O 与线程原语不能在 comptime 或 reference interpreter 中执行。
 
 | 入口 | 当前内容 |
 | --- | --- |
-| `std.collections` | `Vec<T, .A, .allocator>`、`VecDeque<T, .A, .allocator>`、`HashMap<K, V, .A, .allocator>`、`HashSet<T, .A, .allocator>` 与消费迭代器（运行时依赖 allocator、零存储开销、ZST 支持、`Once`/`Drop`、`Clone`/`Eq`/`Debug`/`IntoIterator`/`Iterator`、`ByteWriter`/`Write`） |
-| `std.string` | `String<.A, .allocator>`、`Utf8Err`（RFC 3629 UTF-8 校验与 `from_utf8_lossy`、`Drop`、`Display`/`Debug`/跨 allocator `equals`/`cmp_ref`/`push_string`） |
-| `std.io` | `Reader`、`Write`、`ByteWriter`、`Stdin`（`stdin`）、`Cursor`、`BufReader`、`BufWriter`、`Writer`（stdout/stderr）、完整文本与字节缓冲读写（`write_all`、`write_all_raw`、`write_bytes`、`write_string`、`read_into`/`read_exact`/`read_to_end`/`read_to_string`/`read_until`/`read_line`）、`read_byte`、`IoErr` |
-| `std.fmt` | 泛型 allocator 化的 `format<.A, .allocator>`、`format_debug<.A, .allocator>`、`format_into`、`write_fmt<W :- ByteWriter>`、`comptime_format`、`print`/`println`、`eprint`/`eprintln`、`{}`/`{key: value, ...}`（runtime `Display` 与 comptime `ComptimeDisplay`）与 `{format: .debug, ...}`（`Debug`，含基础类型、`Symbol`、容器与错误类型） |
-| `std.fs` | 仿射 `File`、打开/创建、读写（`Reader`/`Write`/`ByteWriter` 与固有 `read_byte`/`write_bytes`/`write_string`）、显式关闭、`Drop`、删除文件及一次性辅助 `read`/`read_to_string`/`write_str`/`write_bytes` |
-| `std.time` | `Duration`（`ZERO`、`NANOS_PER_SEC` 等常量、纳秒归一化、`checked_*`/`saturating_*` 运算与 `Copy`/`Clone`/`Eq`/`Ord`/`Hash`/`Debug`） |
-| `std.process` | `id()`、`ExitCode`（`SUCCESS`/`FAILURE`/`from_u8`/`as_u8`/`is_success` 及 `Copy`/`Clone`/`Eq`/`Debug`）、`CallerLocation`、`PanicStrategy`、`PanicInfo`、`set_panic_hook`、`panic`（unwind 策略，已通过 `ImplicitPassing` 自动采集 `CallerLocation`）、`abort` |
-| `std.sync` | `Send`/`Sync`、`atomics`（`AtomicOrdering`、`CompareExchangeErr<T>`、`AtomicScalar`、`Atomic<T>`、`AtomicPtr<T>`、`fence`/`compiler_fence`、`AtomicBool`..`AtomicUsize`，同步直接从 `std.sync` 重导出）、锁与同步原语（`TryLockErr`、`PoisonErr<G>`、`Mutex`/`MutexGuard`、`RwLock`/guards、`Condvar`/`WaitTimeoutResult`、`OnceLock`/`OnceInitErr`、`LazyLock`、`Barrier`/`BarrierWaitResult`、`Semaphore`/`SemaphorePermit`）、allocator 参数化通道（`mpsc`/`mpmc`/`oneshot`/`broadcast`）与 `thread`（`ThreadId`/`Thread`/`ThreadBuilder`/`ThreadJoinHandle`/`ScopedJoinHandle`/`ThreadScope`/`spawn`/`scope` 等） |
-| `std.runtime` | `TypedContinuation<Y, B>`（`Once`、`!Send`/`!Sync`）、地址稳定栈池（`StackPoolErr`、`StackSlot`、`StackPool`、`BoundedStackPool<slot_bytes, .A, .allocator>`、`GuardedStackPool<.A, .allocator>`）、任务与结构化并发（`TaskId`、`CancelErr`、`TaskErr`、`RuntimeErr`、`FutureState`、`TaskContext`、`CancelToken`、`Future`/`JoinHandle`/`TaskScope`/`AsyncCore`/`Select2`、`scoped`/`yield_now`/`sleep`/`join_pair`/`select_pair`/`race_pair`/`timeout`） |
-| `std.net` | `AddrParseErr`、`NetErr`、`Shutdown`、`Ipv4Addr`、`Ipv6Addr`、`IpAddr`、`SocketAddrV4`、`SocketAddrV6`、`SocketAddr`、`ToSocketAddrs`（allocator 参数化）、`TcpListener`/`TcpStream`/`UdpSocket`/`UnixListener`/`UnixStream`/`Incoming`（使用 `Slice<u8>`，无 `MutSlice`；`Reader`/`Write`/`Drop`；`NetIoWait` async effect bridge） |
-| `std.mem` | `AllocErr`/`ReallocErr`、`RawBlock`、`Allocator`、`SystemAllocator`（`default`）、`DefaultAllocator`、`Id`、`DecideAllocErr`、`is_default_allocator`、`deliver_alloc`、`FixedBufferAllocator`、`ArenaAllocator`、`Box<T, .A, .allocator>` 与 `Layout` |
-| `std.os.linux` | 原始系统调用包装，负 errno 结果 |
-| `std.os.unix` | Linux 上的错误转换、EINTR 重试、EOF 转换与原始缓冲区读写 |
+| `std.collections` | `Vec<T, .A, .allocator>`、`VecDeque<T, .A, .allocator>`、`BinaryHeap<T, .A, .allocator>`、`HashMap<K, V, .A, .allocator>`、`HashSet<T, .A, .allocator>` 与消费迭代器（运行时依赖 allocator、零存储开销、ZST 支持、`!DecideAllocErr(alloc)` 默认方法 + `try_*` 显式失败、`Once`/`Drop`、`Clone`/`Eq`/`Debug`/`IntoIterator`/`Iterator`、`ByteWriter`/`Write`） |
+| `std.string` | `String<.A, .allocator>`、`Utf8Err`（复用 `builtin.text.Utf8Err`；RFC 3629 UTF-8 校验与 `from_utf8_lossy`、`Drop`、`ByteWriter`/`Display`/`Debug`/跨 allocator `equals`/`cmp_ref`/`push_string`） |
+| `std.ffi` | `NulErr`、`FromBytesWithNulErr`、`CStr`、`CString<.A, .allocator>` 与栈缓冲快路径 `with_cstr` |
+| `std.io` | `Reader`、`Write`、`Seek`、`SeekFrom`、`ByteWriter`、`Stdin`（`stdin`）、`Cursor`、`BufReader`、`BufWriter`、`Writer`（stdout/stderr）、完整文本与字节缓冲读写（含安全 `Slice<u8>` 方法 `read_slice`/`write_slice`/`write_all_slice`）、`read_byte`、`IoErr` |
+| `std.fmt` | 泛型 allocator 化的 `format<.A, .allocator>`、`format_debug<.A, .allocator>`、`format_into`（直接写入 `String` `ByteWriter`，零中间分配）、`write_fmt<W :- ByteWriter>`、`comptime_format`、`print`/`println`、`eprint`/`eprintln`、`{}`/`{key: value, ...}`（runtime `Display` 与 comptime `ComptimeDisplay`）与 `{format: .debug, ...}`（`Debug`） |
+| `std.fs` | 仿射 `File`、打开/创建、读写与 `Seek`、显式关闭、`Drop`、目录与元数据操作及一次性辅助 `read`/`read_to_string`/`write_str`/`write_bytes` |
+| `std.path` | `Path`、`PathBuf`、`main_separator`、`is_separator` |
+| `std.env` | `var`/`var_alloc`、`current_dir`/`set_current_dir`、`temp_dir`、`EnvErr` |
+| `std.time` | `Duration`、`Instant`、`SystemTime`、`Clock` 代数效应与 `with_system_clock` |
+| `std.process` | `id()`、`ExitCode`、`CallerLocation`、`PanicStrategy`、`PanicInfo`、`set_panic_hook`、`panic`、`abort` |
+| `std.rc` | 单线程引用计数智能指针 `Rc<T, .A, .allocator>` |
+| `std.sync` | `Send`/`Sync`、`Arc<T, .A, .allocator>`、`atomics`、无投毒锁与同步原语（`TryLockErr`、`Mutex`/`MutexGuard`、`RwLock`/guards、`Condvar`/`WaitTimeoutResult`、`OnceLock`/`OnceInitErr`、`LazyLock`、`Barrier`/`BarrierWaitResult`、`Semaphore`/`SemaphorePermit`）、allocator 参数化通道（`mpsc`/`mpmc`/`oneshot`/`broadcast`）与 `thread` |
+| `std.task` | 任务与结构化并发（`TaskId`、`CancelErr`、`TaskErr`、`RuntimeErr`、`FutureState`、`TaskContext`、`CancelToken`、`Future`/`JoinHandle`/`TaskScope`/`AsyncCore`/`Select2`、`scoped`/`yield_now`/`sleep`/`join_pair`/`select_pair`/`race_pair`/`timeout`） |
+| `std.runtime` | 底层延续与栈池原语：`TypedContinuation<Y, B>`（`Once`、`!Send`/`!Sync`）、地址稳定栈池（`StackPoolErr`、`StackSlot`、`StackPool`、`BoundedStackPool`、`GuardedStackPool`） |
+| `std.net` | `AddrParseErr`、`NetErr`、`Shutdown`、`Ipv4Addr`、`Ipv6Addr`、`IpAddr`、`SocketAddrV4`、`SocketAddrV6`、`SocketAddr`、`ToSocketAddrs`、`TcpListener`/`TcpStream`/`UdpSocket`/`UnixListener`/`UnixStream`/`Incoming` |
+| `std.mem` | `AllocErr`（已合并 `ReallocErr`）、`RawBlock`、`Allocator`、`SystemAllocator`（`default`）、`DefaultAllocator`、`Id`、`DecideAllocErr`、`is_default_allocator`、`deliver_alloc`、`FixedBufferAllocator`、`ArenaAllocator`、`Box<T, .A, .allocator>`、`Rc`、`Arc` 与 `Layout` |
+| `std.os.linux` | Linux 原始系统调用包装，负 errno 结果 |
+| `std.os.unix` | Unix/Linux 错误转换、EINTR 重试、EOF 转换与原始缓冲区读写 |
 
 ```flurry
 use std.prelude.*;

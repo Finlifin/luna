@@ -168,7 +168,7 @@ use simd_impl.{backend as simd_backend, bytes as simd_bytes, mask as simd_mask, 
 use string_impl.{cow as string_cow, string as string_mod}
 use sync_impl.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
 use text_impl.encoding as text_encoding;
-use time_impl.{duration, errors as time_errors, instant as time_instant, system_time as time_system}
+use time_impl.{clock as time_clock, duration, errors as time_errors, instant as time_instant, system_time as time_system}
 
 pub mod asm {
     pub use asm_x86.X86;
@@ -630,7 +630,7 @@ pub mod fs {
 }
 
 pub mod path {
-    pub use path_mod.{Path, PathBuf, join_paths, normalize_path}
+    pub use path_mod.{Path, PathBuf, is_separator, join_paths, main_separator, normalize_path}
 }
 
 pub mod env {
@@ -639,6 +639,7 @@ pub mod env {
 
 pub mod time {
     pub use duration.{Duration, MICROS_PER_SEC, MILLIS_PER_SEC, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, ZERO}
+    pub use time_clock.{Clock, with_system_clock}
     pub use time_errors.TimeErr;
     pub use time_instant.Instant;
     pub use time_system.{SystemTime, UNIX_EPOCH, sleep}
@@ -1052,7 +1053,6 @@ pub mod sync {
         MutexGuard,
         OnceInitErr,
         OnceLock,
-        PoisonErr,
         RwLock,
         RwLockReadGuard,
         RwLockWriteGuard,
@@ -1232,6 +1232,9 @@ pub mod runtime {
         require_bounded_stack_bytes,
         verify_bounded_stack_bytes,
     }
+}
+
+pub mod task {
     pub use runtime_task.{
         AsyncCore,
         CancelErr,
