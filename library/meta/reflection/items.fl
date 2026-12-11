@@ -1,0 +1,567 @@
+use List;
+use ast.span.SourceSpan;
+use bindings;
+use builtin.{Integer, Symbol, Type, bool, str}
+use builtin.compiler.{tuple_elem, tuple_len}
+use reflection.structure.{
+    AttributeInfo,
+    ReflectErr,
+    Visibility,
+    attributes_of,
+    reflect_callable,
+}
+
+{- Classification of a generic `where` clause item. -}
+pub enum ClauseKind {
+    type_param,
+    value_param,
+    trait_bound,
+    requires_contract,
+    ensures_contract,
+    ptc_predicate,
+    quote_lift,
+}
+
+{- Descriptor for one `where` / `requires` / `ensures` clause item. -}
+pub struct ClauseInfo {
+    raw_kind: ClauseKind,
+    raw_name: ?Symbol,
+    raw_is_optional: bool,
+    raw_has_default: bool,
+    raw_bound_text: str,
+    raw_span: SourceSpan,
+}
+
+impl ClauseInfo {
+    pub pure comptime fn kind(self) -> ClauseKind {
+        self.raw_kind
+    }
+
+    pub pure comptime fn name(self) -> ?Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn is_optional(self) -> bool {
+        self.raw_is_optional
+    }
+
+    pub pure comptime fn has_default(self) -> bool {
+        self.raw_has_default
+    }
+
+    pub pure comptime fn bound_text(self) -> str {
+        self.raw_bound_text
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Reflected C-ABI union field descriptor. -}
+pub struct UnionFieldInfo {
+    raw_name: Symbol,
+    raw_index: Integer,
+    raw_field_type: Type,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl UnionFieldInfo {
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn index(self) -> Integer {
+        self.raw_index
+    }
+
+    pub pure comptime fn FieldType(self) -> Type {
+        self.raw_field_type
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Reflected C-ABI union descriptor. -}
+pub struct UnionInfo {
+    raw_subject: Type,
+    raw_fields: List<UnionFieldInfo>,
+    raw_is_c_abi: bool,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl UnionInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn fields(self) -> List<UnionFieldInfo> {
+        self.raw_fields
+    }
+
+    pub pure comptime fn is_c_abi(self) -> bool {
+        self.raw_is_c_abi
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Reflected tuple descriptor. -}
+pub struct TupleInfo {
+    raw_subject: Type,
+    raw_elements: List<Type>,
+    raw_length: Integer,
+    raw_span: SourceSpan,
+}
+
+impl TupleInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn elements(self) -> List<Type> {
+        self.raw_elements
+    }
+
+    pub pure comptime fn length(self) -> Integer {
+        self.raw_length
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Execution stage of a reflected function or callable signature. -}
+pub enum FunctionStage {
+    runtime_fn,
+    comptime_fn,
+    pure_comptime_fn,
+    quote_fn,
+}
+
+pub struct ParamInfo {
+    raw_name: ?Symbol,
+    raw_index: Integer,
+    raw_param_type: Type,
+    raw_is_named_optional: bool,
+    raw_has_default: bool,
+    raw_is_comptime_param: bool,
+    raw_is_quote_lift: bool,
+}
+
+impl ParamInfo {
+    pub pure comptime fn name(self) -> ?Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn index(self) -> Integer {
+        self.raw_index
+    }
+
+    pub pure comptime fn ParamType(self) -> Type {
+        self.raw_param_type
+    }
+
+    pub pure comptime fn is_named_optional(self) -> bool {
+        self.raw_is_named_optional
+    }
+
+    pub pure comptime fn has_default(self) -> bool {
+        self.raw_has_default
+    }
+
+    pub pure comptime fn is_comptime_param(self) -> bool {
+        self.raw_is_comptime_param
+    }
+
+    pub pure comptime fn is_quote_lift(self) -> bool {
+        self.raw_is_quote_lift
+    }
+}
+
+pub struct ContractInfo {
+    raw_is_requires: bool,
+    raw_predicate_source: str,
+    raw_span: SourceSpan,
+}
+
+impl ContractInfo {
+    pub pure comptime fn is_requires(self) -> bool {
+        self.raw_is_requires
+    }
+
+    pub pure comptime fn predicate_source(self) -> str {
+        self.raw_predicate_source
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub struct FunctionInfo {
+    raw_subject: Type,
+    raw_callable: Type,
+    raw_signature: Type,
+    raw_stage: FunctionStage,
+    raw_is_comptime: bool,
+    raw_is_unsafe: bool,
+    raw_params: List<ParamInfo>,
+    raw_clauses: List<ClauseInfo>,
+    raw_contracts: List<ContractInfo>,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl FunctionInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn Callable(self) -> Type {
+        self.raw_callable
+    }
+
+    pub pure comptime fn Signature(self) -> Type {
+        self.raw_signature
+    }
+
+    pub pure comptime fn stage(self) -> FunctionStage {
+        self.raw_stage
+    }
+
+    pub pure comptime fn is_comptime(self) -> bool {
+        self.raw_is_comptime
+    }
+
+    pub pure comptime fn is_unsafe(self) -> bool {
+        self.raw_is_unsafe
+    }
+
+    pub pure comptime fn params(self) -> List<ParamInfo> {
+        self.raw_params
+    }
+
+    pub pure comptime fn clauses(self) -> List<ClauseInfo> {
+        self.raw_clauses
+    }
+
+    pub pure comptime fn contracts(self) -> List<ContractInfo> {
+        self.raw_contracts
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub enum TraitPhaseKind {
+    runtime_only,
+    pure_comptime_only,
+    dual_phase_member,
+}
+
+pub enum AssocItemKind {
+    assoc_type,
+    assoc_const,
+}
+
+pub struct AssocItemInfo {
+    raw_name: Symbol,
+    raw_kind: AssocItemKind,
+    raw_item_type: Type,
+    raw_has_default: bool,
+    raw_attributes: List<AttributeInfo>,
+}
+
+impl AssocItemInfo {
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn kind(self) -> AssocItemKind {
+        self.raw_kind
+    }
+
+    pub pure comptime fn ItemType(self) -> Type {
+        self.raw_item_type
+    }
+
+    pub pure comptime fn has_default(self) -> bool {
+        self.raw_has_default
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+}
+
+pub struct TraitInfo {
+    raw_subject: Type,
+    raw_visibility: Visibility,
+    raw_phase_kind: TraitPhaseKind,
+    raw_clauses: List<ClauseInfo>,
+    raw_supertraits: List<Type>,
+    raw_assoc_items: List<AssocItemInfo>,
+    raw_methods: List<FunctionInfo>,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl TraitInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.raw_visibility
+    }
+
+    pub pure comptime fn phase_kind(self) -> TraitPhaseKind {
+        self.raw_phase_kind
+    }
+
+    pub pure comptime fn clauses(self) -> List<ClauseInfo> {
+        self.raw_clauses
+    }
+
+    pub pure comptime fn supertraits(self) -> List<Type> {
+        self.raw_supertraits
+    }
+
+    pub pure comptime fn assoc_items(self) -> List<AssocItemInfo> {
+        self.raw_assoc_items
+    }
+
+    pub pure comptime fn methods(self) -> List<FunctionInfo> {
+        self.raw_methods
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub struct ImplInfo {
+    raw_target_type: Type,
+    raw_trait_type: ?Type,
+    raw_is_builtin_orphan_exempt: bool,
+    raw_clauses: List<ClauseInfo>,
+    raw_methods: List<FunctionInfo>,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl ImplInfo {
+    pub pure comptime fn TargetType(self) -> Type {
+        self.raw_target_type
+    }
+
+    pub pure comptime fn TraitType(self) -> ?Type {
+        self.raw_trait_type
+    }
+
+    pub pure comptime fn is_builtin_orphan_exempt(self) -> bool {
+        self.raw_is_builtin_orphan_exempt
+    }
+
+    pub pure comptime fn clauses(self) -> List<ClauseInfo> {
+        self.raw_clauses
+    }
+
+    pub pure comptime fn methods(self) -> List<FunctionInfo> {
+        self.raw_methods
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub enum ExportKind {
+    type_item,
+    function_item,
+    const_item,
+    trait_item,
+    module_item,
+    macro_item,
+}
+
+pub struct ExportInfo {
+    raw_name: Symbol,
+    raw_kind: ExportKind,
+    raw_visibility: Visibility,
+    raw_is_reexport: bool,
+    raw_target_type: ?Type,
+    raw_span: SourceSpan,
+}
+
+impl ExportInfo {
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn kind(self) -> ExportKind {
+        self.raw_kind
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.raw_visibility
+    }
+
+    pub pure comptime fn is_reexport(self) -> bool {
+        self.raw_is_reexport
+    }
+
+    pub pure comptime fn TargetType(self) -> ?Type {
+        self.raw_target_type
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub struct ModuleInfo {
+    raw_name: Symbol,
+    raw_full_path: List<Symbol>,
+    raw_visibility: Visibility,
+    raw_exports: List<ExportInfo>,
+    raw_submodules: List<List<Symbol>>,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl ModuleInfo {
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn full_path(self) -> List<Symbol> {
+        self.raw_full_path
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.raw_visibility
+    }
+
+    pub pure comptime fn exports(self) -> List<ExportInfo> {
+        self.raw_exports
+    }
+
+    pub pure comptime fn submodules(self) -> List<List<Symbol>> {
+        self.raw_submodules
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub pure comptime fn reflect_union(subject: Type) -> !ReflectErr UnionInfo {
+    if not Type.predicates.is_union(subject) {
+        return error ReflectErr.NotUnion;
+    }
+    error ReflectErr.OpaqueTypeNotInspectable
+}
+
+pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
+    if not Type.predicates.is_tuple(subject) {
+        return error ReflectErr.NotTuple;
+    }
+    let len = tuple_len(subject) match {
+        n? => n.as(Integer),
+        null => {
+            return error ReflectErr.OpaqueTypeNotInspectable;
+        },
+    };
+    var elems: List<Type> = [];
+    for index in 0..len {
+        let elem = tuple_elem(subject, index.as(usize)) match {
+            t? => t,
+            null => {
+                return error ReflectErr.OpaqueTypeNotInspectable;
+            },
+        };
+        elems.append(elem);
+    }
+    TupleInfo {
+        raw_subject: subject,
+        raw_elements: elems,
+        raw_length: len,
+        raw_span: SourceSpan.synthetic(),
+    }
+}
+
+pub pure comptime fn reflect_function(subject: Type) -> !ReflectErr FunctionInfo {
+    if not Type.predicates.is_function(subject) {
+        return error ReflectErr.NotFunction;
+    }
+    let callable = reflect_callable(subject);
+    let stage = if callable.is_comptime() {
+        FunctionStage.comptime_fn
+    } else {
+        FunctionStage.runtime_fn
+    };
+    FunctionInfo {
+        raw_subject: callable.Subject(),
+        raw_callable: callable.Callable(),
+        raw_signature: callable.Signature(),
+        raw_stage: stage,
+        raw_is_comptime: callable.is_comptime(),
+        raw_is_unsafe: callable.is_unsafe(),
+        raw_params: [],
+        raw_clauses: [],
+        raw_contracts: [],
+        raw_attributes: attributes_of(subject),
+        raw_span: SourceSpan.synthetic(),
+    }
+}
+
+pub pure comptime fn reflect_trait(subject: Type) -> !ReflectErr TraitInfo {
+    let _ = subject;
+    error ReflectErr.NotTrait
+}
+
+pub pure comptime fn reflect_impls_of(subject: Type) -> !ReflectErr List<ImplInfo> {
+    let _ = subject;
+    error ReflectErr.NotImpl
+}
+
+pub pure comptime fn reflect_module(subject: Type) -> !ReflectErr ModuleInfo {
+    if not Type.predicates.is_module(subject) {
+        return error ReflectErr.NotModule;
+    }
+    error ReflectErr.OpaqueTypeNotInspectable
+}

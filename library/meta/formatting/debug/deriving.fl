@@ -1,8 +1,8 @@
 use builtin.{Symbol, Type, str, usize};
 use data.text.ComptimeTextBytes;
-use enums_impl as enums;
+use enums as enums;
 use formatting.debug.ComptimeDebug;
-use reflection_impl.structure.{
+use reflection.structure.{
     enum_variant_field_names,
     enum_variant_field_types,
     enum_variant_paths,
@@ -11,7 +11,7 @@ use reflection_impl.structure.{
     struct_field_names,
     type_name,
 };
-use structs_impl as structs;
+use structs as structs;
 
 ^attrs.derivation.default
 pub derive fn by_fields for ComptimeDebug

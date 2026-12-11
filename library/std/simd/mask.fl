@@ -1,0 +1,541 @@
+{-
+    Compact lane predicate bitmask (`Mask<N>`) for `std.simd` comparisons,
+    predicated memory operations, and `Simd<T, N>` masked `SpaceApply`.
+
+    Lane `i` (`0 <= i < N`, with `N <= 64`) occupies bit `i` of `bits: u64`;
+    bits above `N - 1` are always zero. Unified with `builtin.BitVec<N>`,
+    `BitIndexIter`/`RevBitIndexIter`, `Not`, `Implies`, and `SpaceApply`
+    (`mask[i]` directly yields `bool`!).
+-}
+use asm.x86.X86;
+use builtin.fmt.{ByteWriter, Debug};
+use builtin.math;
+use simd.vec.Simd;
+use simd.x86;
+
+pub pure comptime fn lane_bits_mask(n: usize) -> u64 {
+    if n >= 64usize {
+        return 0xFFFF_FFFF_FFFF_FFFFu64;
+    }
+    var acc: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < n {
+        acc = acc * 2u64 + 1u64;
+        i = i + 1usize;
+    }
+    acc
+}
+
+pub pure comptime fn mask_bit_width(n: usize) -> Integer {
+    var acc: Integer = 0;
+    var rem: usize = n;
+    while rem > 0usize {
+        acc = acc + 1;
+        rem = rem - 1usize;
+    }
+    acc
+}
+
+pub fn ctz64_usize(x: u64) -> usize {
+    inline if x86.has_bmi1() {
+        unsafe { X86.bmi1.tzcnt64'intrinsic(x).as(u64) }'bitvec[0..32].as(u32).as(usize)
+    } else {
+        x.trailing_zeros().as(usize)
+    }
+}
+
+pub fn blsr64_val(x: u64) -> u64 {
+    inline if x86.has_bmi1() {
+        unsafe { X86.bmi1.blsr64'intrinsic(x).as(u64) }
+    } else {
+        math.bit_and(x, x.wrapping_sub(1u64))
+    }
+}
+
+pub fn blsi64_val(x: u64) -> u64 {
+    inline if x86.has_bmi1() {
+        unsafe { X86.bmi1.blsi64'intrinsic(x).as(u64) }
+    } else {
+        math.bit_and(x, 0u64.wrapping_sub(x))
+    }
+}
+
+pub fn mask_prefix_xor_u64(x: u64) -> u64 {
+    inline if x86.has_pclmul() {
+        unsafe { X86.pclmul.clmul_prefix_xor'intrinsic(x).as(u64) }
+    } else {
+        var r = x;
+        r = math.bit_xor(r, r.wrapping_shl(1));
+        r = math.bit_xor(r, r.wrapping_shl(2));
+        r = math.bit_xor(r, r.wrapping_shl(4));
+        r = math.bit_xor(r, r.wrapping_shl(8));
+        r = math.bit_xor(r, r.wrapping_shl(16));
+        r = math.bit_xor(r, r.wrapping_shl(32));
+        r
+    }
+}
+
+pub struct Mask
+where
+    N: usize,
+{
+    bits: u64,
+}
+
+pub typealias mask2 = Mask<2>;
+pub typealias mask4 = Mask<4>;
+pub typealias mask8 = Mask<8>;
+pub typealias mask16 = Mask<16>;
+pub typealias mask32 = Mask<32>;
+pub typealias mask64 = Mask<64>;
+
+impl Clone for Mask<N> where N: usize {
+    fn clone(*self) -> Self {
+        Mask<N> { bits: self.bits.* }
+    }
+}
+
+impl Copy for Mask<N> where N: usize {}
+
+impl Eq for Mask<N> where N: usize {
+    fn eq(*self, other: *Self) -> bool {
+        self.bits.* == other.bits.*
+    }
+}
+
+impl Default for Mask<N> where N: usize {
+    fn default() -> Self {
+        Mask<N> { bits: 0u64 }
+    }
+}
+
+impl Hash for Mask<N> where N: usize {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        state.as(Hasher).write_u64(self.bits.*);
+    }
+}
+
+impl Not for Mask<N> where N: usize {
+    assoc Output: Type = Mask<N>;
+
+    fn invert(self) -> Mask<N> {
+        self.bit_not()
+    }
+}
+
+impl Implies for Mask<N> where N: usize {
+    assoc Output: Type = Mask<N>;
+
+    fn implies(self, rhs: Mask<N>) -> Mask<N> {
+        self.bit_not().bit_or(rhs)
+    }
+}
+
+impl Debug for Mask<N> where N: usize {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Mask(0b")!;
+        var i: usize = N;
+        while i > 0usize {
+            i = i - 1usize;
+            if self.is_set(i) {
+                output.write_byte(49u8)!;
+            } else {
+                output.write_byte(48u8)!;
+            }
+        }
+        output.write_str(")")
+    }
+}
+
+{-
+    Direct lane query via `SpaceApply`: `mask[i]` returns `bool` by value
+    without pointer dereference!
+-}
+pub struct MaskLaneIndex {
+    lane: usize,
+}
+
+impl VariadicCollector for MaskLaneIndex {
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+
+    fn variadic_init() -> void where _S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *void, args: S) -> MaskLaneIndex where S {
+        inline when {
+            S == Tuple<usize> => {
+                let p: Tuple<usize> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: idx }
+            },
+            S == Tuple<i32> => {
+                let p: Tuple<i32> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: if idx < 0i32 { 64usize } else { idx'bitvec[0..32].as(u32).as(usize) } }
+            },
+            S == Tuple<u32> => {
+                let p: Tuple<u32> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: idx.as(usize) }
+            },
+            S == Tuple<u64> => {
+                let p: Tuple<u64> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: if idx > 64u64 { 64usize } else { idx'bitvec[0..32].as(u32).as(usize) } }
+            },
+            S == Tuple<i64> => {
+                let p: Tuple<i64> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: if idx < 0i64 or idx > 64i64 { 64usize } else { idx'bitvec[0..32].as(u32).as(usize) } }
+            },
+            S == Tuple<u8> => {
+                let p: Tuple<u8> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: idx.as(usize) }
+            },
+            S == Tuple<u16> => {
+                let p: Tuple<u16> = args;
+                let (idx,) = p;
+                MaskLaneIndex { lane: idx.as(usize) }
+            },
+            else => {
+                assumes false;
+                MaskLaneIndex { lane: 64usize }
+            },
+        }
+    }
+}
+
+impl SpaceApply for Mask<N> where N: usize {
+    assoc CollectTo: Type = MaskLaneIndex;
+    assoc Target: Type = bool;
+
+    fn space_apply(*self, index: MaskLaneIndex) -> bool {
+        self.*.is_set(index.lane)
+    }
+}
+
+impl Mask<N> where N: usize {
+    pub pure fn lanes() -> usize {
+        N
+    }
+
+    pub pure fn empty() -> Self {
+        Mask<N> { bits: 0u64 }
+    }
+
+    pub pure fn all_true() -> Self {
+        Mask<N> { bits: lane_bits_mask(N) }
+    }
+
+    pub pure fn splat(val: bool) -> Self {
+        if val {
+            Mask<N> { bits: lane_bits_mask(N) }
+        } else {
+            Mask<N> { bits: 0u64 }
+        }
+    }
+
+    pub pure fn from_bits(bits: u64) -> Self {
+        if N >= 64 {
+            Mask<N> { bits: bits }
+        } else {
+            Mask<N> { bits: math.bit_and(bits, lane_bits_mask(N)) }
+        }
+    }
+
+    {- Single-lane mask with only lane `index` active (empty if out of range). -}
+    pub pure fn lane(index: usize) -> Self {
+        if index >= N {
+            Mask<N> { bits: 0u64 }
+        } else {
+            let bit = 1u64.wrapping_shl(index'bitvec[0..32].as(u32));
+            Mask<N> { bits: bit }
+        }
+    }
+
+    {- Prefix mask with the lowest `count` lanes active — ideal for SIMD tail loads/stores! -}
+    pub pure fn first_n(count: usize) -> Self {
+        if count == 0usize {
+            return Mask<N> { bits: 0u64 };
+        }
+        if count >= N {
+            return Mask<N> { bits: lane_bits_mask(N) };
+        }
+        let sh = count'bitvec[0..32].as(u32);
+        Mask<N> { bits: 1u64.wrapping_shl(sh).wrapping_sub(1u64) }
+    }
+
+    {- Half-open lane range mask with lanes `start..end` active. -}
+    pub pure fn range(start: usize, end: usize) -> Self {
+        if start >= end or start >= N {
+            return Mask<N> { bits: 0u64 };
+        }
+        let clamped_end = if end > N { N } else { end };
+        let hi = Mask<N>.first_n(clamped_end).bits;
+        let lo = Mask<N>.first_n(start).bits;
+        Mask<N> { bits: hi.wrapping_sub(lo) }
+    }
+
+    pub fn from_array(arr: Array<bool, N>) -> Self {
+        var bits: u64 = 0u64;
+        var i: usize = 0usize;
+        while i < N {
+            if arr[i].* {
+                bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+            }
+            i = i + 1usize;
+        }
+        Mask<N> { bits: bits }
+    }
+
+    pub fn to_array(self) -> Array<bool, N> {
+        var out: Array<bool, N> = unsafe { builtin.mem.zeroed<Array<bool, N>>() };
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = self.is_set(i);
+            i = i + 1usize;
+        }
+        out
+    }
+
+    pub pure fn to_u64(self) -> u64 {
+        self.bits
+    }
+
+    pub pure fn to_u32(self) -> u32 {
+        self.bits'bitvec[0..32].as(u32)
+    }
+
+    pub pure fn to_u16(self) -> u16 {
+        self.bits'bitvec[0..16].as(u16)
+    }
+
+    pub pure fn to_u8(self) -> u8 {
+        self.bits'bitvec[0..8].as(u8)
+    }
+
+    pub pure fn any(self) -> bool {
+        self.bits != 0u64
+    }
+
+    pub pure fn none(self) -> bool {
+        self.bits == 0u64
+    }
+
+    pub pure fn all(self) -> bool {
+        self.bits == lane_bits_mask(N)
+    }
+
+    -- Index of the lowest set lane, or `null` when empty.
+    pub fn first_set(self) -> ?usize {
+        if self.bits == 0u64 {
+            null
+        } else {
+            ctz64_usize(self.bits)
+        }
+    }
+
+    -- Index of the lowest set lane assuming `self.any()`.
+    pub fn first_set_unchecked(self) -> usize {
+        ctz64_usize(self.bits)
+    }
+
+    -- Index of the highest set lane, or `null` when empty.
+    pub pure fn last_set(self) -> ?usize {
+        if self.bits == 0u64 {
+            null
+        } else {
+            (63u32 - self.bits.leading_zeros()).as(usize)
+        }
+    }
+
+    -- Index of the lowest unset lane (`< N`), or `null` when all lanes are true.
+    pub fn first_unset(self) -> ?usize {
+        self.bit_not().first_set()
+    }
+
+    pub pure fn count_ones(self) -> usize {
+        math.count_ones(self.bits)'bitvec[0..32].as(u32).as(usize)
+    }
+
+    pub pure fn count_zeros(self) -> usize {
+        N - self.count_ones()
+    }
+
+    pub fn clear_lowest(self) -> Self {
+        Mask<N> { bits: blsr64_val(self.bits) }
+    }
+
+    pub fn lowest_only(self) -> Self {
+        Mask<N> { bits: blsi64_val(self.bits) }
+    }
+
+    pub pure fn is_set(self, lane: usize) -> bool {
+        if lane >= N {
+            false
+        } else {
+            let bit = 1u64.wrapping_shl(lane'bitvec[0..32].as(u32));
+            math.bit_and(self.bits, bit) != 0u64
+        }
+    }
+
+    pub pure fn test_lane(self, lane: usize) -> bool {
+        self.is_set(lane)
+    }
+
+    pub pure fn with_lane(self, lane: usize, value: bool) -> Self {
+        if lane >= N {
+            return self;
+        }
+        let bit = 1u64.wrapping_shl(lane'bitvec[0..32].as(u32));
+        if value {
+            Mask<N> { bits: math.bit_or(self.bits, bit) }
+        } else {
+            Mask<N> { bits: (self.bits'bitvec and (not bit'bitvec)).as(u64) }
+        }
+    }
+
+    pub fn set_lane(*self, lane: usize) {
+        self.* = self.*.with_lane(lane, true);
+    }
+
+    pub fn clear_lane(*self, lane: usize) {
+        self.* = self.*.with_lane(lane, false);
+    }
+
+    pub fn toggle_lane(*self, lane: usize) {
+        if lane >= N {
+            return;
+        }
+        let bit = 1u64.wrapping_shl(lane'bitvec[0..32].as(u32));
+        self.bits.* = math.bit_xor(self.bits.*, bit);
+    }
+
+    pub pure fn bit_and(self, other: Self) -> Self {
+        Mask<N> { bits: math.bit_and(self.bits, other.bits) }
+    }
+
+    pub pure fn bit_or(self, other: Self) -> Self {
+        Mask<N> { bits: math.bit_or(self.bits, other.bits) }
+    }
+
+    pub pure fn bit_xor(self, other: Self) -> Self {
+        Mask<N> { bits: math.bit_xor(self.bits, other.bits) }
+    }
+
+    pub pure fn bit_not(self) -> Self {
+        let inverted = (not self.bits'bitvec).as(u64);
+        if N >= 64 {
+            Mask<N> { bits: inverted }
+        } else {
+            Mask<N> { bits: math.bit_and(inverted, lane_bits_mask(N)) }
+        }
+    }
+
+    {- Returns `(~self) & other`. -}
+    pub pure fn andnot(self, other: Self) -> Self {
+        Mask<N> { bits: ((not self.bits'bitvec) and other.bits'bitvec).as(u64) }
+    }
+
+    {- Returns lanes active in `self` and inactive in `other` (`self & ~other`). -}
+    pub pure fn difference(self, other: Self) -> Self {
+        Mask<N> { bits: (self.bits'bitvec and (not other.bits'bitvec)).as(u64) }
+    }
+
+    {- Shifts mask bits toward higher lane indices, zero-filling low lanes. -}
+    pub pure fn shl_lanes(self, count: u32) -> Self {
+        if count.as(usize) >= N {
+            return Mask<N> { bits: 0u64 };
+        }
+        Mask<N>.from_bits(self.bits.wrapping_shl(count))
+    }
+
+    {- Shifts mask bits toward lower lane indices, zero-filling high lanes. -}
+    pub pure fn shr_lanes(self, count: u32) -> Self {
+        if count.as(usize) >= N {
+            return Mask<N> { bits: 0u64 };
+        }
+        Mask<N> { bits: self.bits.wrapping_shr(count) }
+    }
+
+    {-
+        Inclusive prefix XOR across mask lanes (hardware `pclmulqdq` when
+        available): turns quote-position masks into inside-string masks in a
+        single instruction!
+    -}
+    pub fn prefix_xor(self) -> Self {
+        Mask<N>.from_bits(mask_prefix_xor_u64(self.bits))
+    }
+
+    {- Zero-allocation inline-effect iterator over all active lane indices (ascending). -}
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.bits)
+    }
+
+    {- Zero-allocation inline-effect iterator over all inactive lane indices (ascending). -}
+    pub pure fn unset_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.bit_not().bits)
+    }
+
+    {- Zero-allocation inline-effect iterator over all active lane indices (descending). -}
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.bits)
+    }
+
+    {- Selects lanes from `on_true` where active and `on_false` where inactive. -}
+    pub fn select(self, on_true: Simd<T, N>, on_false: Simd<T, N>) -> Simd<T, N>
+    where
+        T: Type,
+        requires T :- Copy,
+    {
+        on_true.select(self, on_false)
+    }
+
+    {- Selects `on_true` scalar where active and `on_false` scalar where inactive. -}
+    pub fn select_scalar(self, on_true: T, on_false: T) -> Simd<T, N>
+    where
+        T: Type,
+        requires T :- Copy,
+    {
+        Simd<T, N>.splat(on_true).select(self, Simd<T, N>.splat(on_false))
+    }
+}
+
+-- Direct `BitVec<N>` <-> `Mask<N>` bridges & exact-width `to_bitmask()` for standard lane counts.
+impl Mask<2> {
+    pub pure fn from_bitvec(bv: BitVec<2>) -> Self { Mask<2> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<2> { self.bits'bitvec[0..2] }
+    pub pure fn to_bitmask(self) -> u8 { self.bits'bitvec[0..8].as(u8) }
+}
+
+impl Mask<4> {
+    pub pure fn from_bitvec(bv: BitVec<4>) -> Self { Mask<4> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<4> { self.bits'bitvec[0..4] }
+    pub pure fn to_bitmask(self) -> u8 { self.bits'bitvec[0..8].as(u8) }
+}
+
+impl Mask<8> {
+    pub pure fn from_bitvec(bv: BitVec<8>) -> Self { Mask<8> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<8> { self.bits'bitvec[0..8] }
+    pub pure fn to_bitmask(self) -> u8 { self.bits'bitvec[0..8].as(u8) }
+}
+
+impl Mask<16> {
+    pub pure fn from_bitvec(bv: BitVec<16>) -> Self { Mask<16> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<16> { self.bits'bitvec[0..16] }
+    pub pure fn to_bitmask(self) -> u16 { self.bits'bitvec[0..16].as(u16) }
+}
+
+impl Mask<32> {
+    pub pure fn from_bitvec(bv: BitVec<32>) -> Self { Mask<32> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<32> { self.bits'bitvec[0..32] }
+    pub pure fn to_bitmask(self) -> u32 { self.bits'bitvec[0..32].as(u32) }
+}
+
+impl Mask<64> {
+    pub pure fn from_bitvec(bv: BitVec<64>) -> Self { Mask<64> { bits: bv.as(u64) } }
+    pub pure fn to_bitvec(self) -> BitVec<64> { self.bits'bitvec }
+    pub pure fn to_bitmask(self) -> u64 { self.bits }
+}

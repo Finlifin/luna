@@ -9,8 +9,8 @@ use definitions.common.{
     has_duplicate_symbols,
     is_reserved_name,
 }
-use reflection_impl.items.FunctionStage;
-use reflection_impl.structure.Visibility;
+use reflection.items.FunctionStage;
+use reflection.structure.Visibility;
 
 {-
     Transactional draft builder for function items and trait method signatures (`WL-05-19`).

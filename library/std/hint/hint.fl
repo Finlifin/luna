@@ -1,0 +1,32 @@
+use asm.x86.X86;
+use attrs.compilation.inline_never;
+use process.process.abort;
+
+{-
+    Signal to the processor that the current thread is inside a busy-wait spin
+    loop, reducing power consumption and memory-order violations on SMT cores.
+-}
+pub fn spin_loop() -> void {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe {
+            X86.pause'intrinsic();
+        }
+    }
+}
+
+{-
+    Inform the compiler that this code path is unreachable.
+    Currently traps via `std.process.abort()` for safety.
+-}
+pub unsafe fn unreachable_unchecked() -> NoReturn {
+    abort()
+}
+
+{-
+    Identity function that inhibits constant propagation and dead-code
+    elimination across the call boundary for micro-benchmarking.
+-}
+^inline_never
+pub fn black_box(dummy: T) -> T where T: Type {
+    dummy
+}

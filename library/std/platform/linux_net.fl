@@ -2,7 +2,7 @@
     Linux x86-64 raw BSD socket syscalls invoked directly via `std.asm.X86`
     with zero libc dependency. Non-x86-64 targets return `-ENOSYS` (-38).
 -}
-use asm_impl.x86.X86;
+use asm.x86.X86;
 
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;

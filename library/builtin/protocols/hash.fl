@@ -6,8 +6,8 @@ use bindings.{
     symbol_byte_length as hash_symbol_byte_length,
     usize_representation as hash_usize_representation,
 }
-use mem_impl.raw.ptr_addr;
-use mem_impl.slice.Slice;
+use mem.raw.ptr_addr;
+use mem.slice.Slice;
 use numeric.comparison.TotalFloat;
 use primitives.{
     Symbol,

@@ -1,0 +1,116 @@
+use List;
+use .ast.span.SourceSpan;
+use builtin.{Integer, Symbol, str}
+
+pub use .ast.{
+    Parse,
+    ParseErr,
+    ParseStep,
+    PegNode,
+    PegTreeNode,
+    Repetition,
+    ToTokens,
+    Token,
+    TokenBuffer,
+}
+pub use attrs.macros.{ast, macro3, macro4, peg};
+
+{- Errors produced by construction macros, PEG grammars, and built-in macro guards. -}
+pub enum MacroErr {
+    SyntaxRejected(str, SourceSpan),
+    PegMatchFailed(str, SourceSpan),
+    ExpansionFuelExceeded,
+    HygieneEscape(Symbol, SourceSpan),
+    InvalidOutputKind,
+    IncludePathViolation(str),
+    MissingEnvVar(str),
+}
+
+{- Acyclic arena-indexed PEG expression descriptor for Mode 2 grammar reflection. -}
+pub enum PegExpr {
+    literal(str),
+    char_range(str, str),
+    token_kind(Symbol),
+    flurry_node(Symbol),
+    rule_ref(Symbol),
+    seq(List<Integer>),
+    choice(List<Integer>),
+    repeat0(Integer),
+    repeat1(Integer),
+    optional(Integer),
+    and_ahead(Integer),
+    not_ahead(Integer),
+    capture(Symbol, Integer),
+}
+
+{- Named rule within a Mode 2 `PegGrammar` arena. -}
+pub struct PegRule {
+    raw_name: Symbol,
+    raw_root_expr: Integer,
+}
+
+impl PegRule {
+    pub pure comptime fn new(name: Symbol, root_expr: Integer) -> PegRule {
+        PegRule {
+            raw_name: name,
+            raw_root_expr: root_expr,
+        }
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn root_expr(self) -> Integer {
+        self.raw_root_expr
+    }
+}
+
+{- Arena-backed PEG grammar description (`meta.macros.PegGrammar`). -}
+pub struct PegGrammar {
+    raw_entry: Symbol,
+    raw_rules: List<PegRule>,
+    raw_exprs: List<PegExpr>,
+}
+
+impl PegGrammar {
+    pub pure comptime fn new(
+        entry: Symbol,
+        rules: List<PegRule>,
+        exprs: List<PegExpr>,
+    ) -> PegGrammar {
+        PegGrammar {
+            raw_entry: entry,
+            raw_rules: rules,
+            raw_exprs: exprs,
+        }
+    }
+
+    pub pure comptime fn entry(self) -> Symbol {
+        self.raw_entry
+    }
+
+    pub pure comptime fn rules(self) -> List<PegRule> {
+        self.raw_rules
+    }
+
+    pub pure comptime fn exprs(self) -> List<PegExpr> {
+        self.raw_exprs
+    }
+
+    pub pure comptime fn expr_at(self, index: Integer) -> ?PegExpr {
+        self.raw_exprs.get(index)
+    }
+
+    pub pure comptime fn find_rule(self, name: Symbol) -> ?PegRule {
+        var i: Integer = 0;
+        let count = self.raw_rules.len();
+        while i < count {
+            if self.raw_rules[i].raw_name == name {
+                return self.raw_rules[i];
+            }
+            i = i + 1;
+        }
+        null
+    }
+}

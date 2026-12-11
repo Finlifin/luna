@@ -9,8 +9,8 @@
     - `wasm`: freestanding `wasm32-unknown-unknown` / `wasm64-unknown-unknown`
     - fallback: clean `ENOSYS` unsupported stubs
 -}
-use io_impl.errors.IoErr;
-use mem_impl.allocator.AllocErr;
+use io.errors.IoErr;
+use mem.allocator.AllocErr;
 
 pub pure comptime fn os_page_size() -> usize {
     if build.target.is_wasm() {

@@ -5,8 +5,8 @@
     - On `x86`, `arm`, `aarch64`, `riscv32`, `riscv64`: delegates cleanly to
       `std.sys.unix` POSIX C-ABI bindings with Linux constants.
 -}
-use io_impl.errors.{IoErr, check}
-use mem_impl.allocator.AllocErr;
+use io.errors.{IoErr, check}
+use mem.allocator.AllocErr;
 use std.os.linux as raw_linux;
 use sys.unix as posix_unix;
 

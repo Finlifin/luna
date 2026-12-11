@@ -1,4 +1,4 @@
-use mem_impl.array.Array;
+use mem.array.Array;
 use numeric.comparison.{
     Eq,
     Order,

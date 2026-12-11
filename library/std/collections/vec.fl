@@ -1,0 +1,1226 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, stride_of as elem_stride_fast}
+use builtin.text.str_data_addr;
+use collections.slice.{Slice, SliceBounds};
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use mem.layout.Layout;
+
+{-
+    Growable heap-allocated contiguous sequence Vec<T, .A, .allocator> and its
+    consuming iterator VecIter<T, .A, .allocator>.
+
+    Both are affine (Once) and drop every initialized element in forward order
+    before releasing the backing RawBlock through their runtime-dependent
+    allocator. Zero-sized elements never allocate OS memory while still
+    tracking element count and running T's Drop on destruction or removal.
+-}
+pub struct Vec
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    raw_addr: usize,
+    raw_len: usize,
+    raw_cap: usize,
+}
+
+pure fn slot_address(base: usize, index: usize) -> usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
+        return Type.align_of(T);
+    }
+    if size == 1 {
+        return base +% index;
+    }
+    base +% (index *% elem_stride_fast<T>())
+}
+
+fn buffer_layout(cap: usize) -> ?Layout where T {
+    let count_u64 = builtin.compiler.try_usize_to_u64(cap) match {
+        value? => value,
+        null => return null,
+    }
+    let layout = Layout.array<T>(count_u64) match {
+        value? => value,
+        null => return null,
+    }
+    let _ = layout.byte_size_usize() match {
+        value? => value,
+        null => return null,
+    }
+    layout
+}
+
+fn dealloc_vec_buffer(alloc: *A, addr: usize, cap: usize)
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+{
+    if Type.size_of(T) == 0 or cap == 0 or addr == 0 {
+        return;
+    }
+    let layout = buffer_layout<T>(cap) match {
+        value? => value,
+        null => return,
+    }
+    unsafe {
+        alloc
+            .as(Allocator)
+            .deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
+
+fn map_realloc_error(err: AllocErr) -> AllocErr {
+    err
+}
+
+impl Drop for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        let addr = self.raw_addr.*;
+        self.raw_len.* = 0;
+        self.raw_cap.* = 0;
+        self.raw_addr.* = 0;
+        var i: usize = 0;
+        while i < len {
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) }
+            retire_value(elem);
+            i = i + 1;
+        }
+        dealloc_vec_buffer<T, A>(alloc, addr, cap);
+    }
+}
+
+impl Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn length(*self) -> usize {
+        self.raw_len.*
+    }
+
+    pub spec fn cap(*self) -> usize {
+        self.raw_cap.*
+    }
+
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
+    pub spec fn at_view(*self, idx: usize) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell(idx)
+    }
+
+    pub spec fn sub_view(*self, start: usize, end: usize) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell(start..end)
+    }
+
+    unsafe fn slot_ptr(*self, index: usize) -> &self.at_view(index) *T
+    where
+        outcomes read(self),
+    {
+        builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, index))
+    }
+
+    pub pure fn new() -> Self {
+        Vec<T, .A = A, .allocator = alloc> {
+            raw_addr: 0,
+            raw_len: 0,
+            raw_cap: 0,
+        }
+    }
+
+    pub fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
+        if capacity == 0 {
+            return Vec<T, .A = A, .allocator = alloc>.new();
+        }
+        if Type.size_of(T) == 0 {
+            let _ = Layout.of<T>() match {
+                found? => found,
+                null => return error AllocErr.InvalidLayout,
+            }
+            return Vec<T, .A = A, .allocator = alloc>.new();
+        }
+        let layout = buffer_layout<T>(capacity) match {
+            found? => found,
+            null => return error AllocErr.InvalidLayout,
+        }
+        let block = alloc.as(Allocator).allocate(layout)!;
+        Vec<T, .A = A, .allocator = alloc> {
+            raw_addr: block.address(),
+            raw_len: 0,
+            raw_cap: capacity,
+        }
+    }
+
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+        Vec<T, .A = A, .allocator = alloc>.with_capacity_raw(capacity)
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Vec<T, .A = A, .allocator = alloc>.with_capacity_raw(capacity))
+    }
+
+    pub fn len(*self) -> usize {
+        self.raw_len.*
+    }
+
+    pub fn capacity(*self) -> usize {
+        if Type.size_of(T) == 0 {
+            return builtin.mem.usize_max();
+        }
+        self.raw_cap.*
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.raw_len.* == 0
+    }
+
+    pub fn as_addr(*self) -> usize {
+        if Type.size_of(T) == 0 {
+            return Type.align_of(T);
+        }
+        self.raw_addr.*
+    }
+
+    pub fn as_ptr(*self) -> &self *T {
+        unsafe { builtin.mem.raw_ptr<T>(self.as_addr()) }
+    }
+
+    pub fn as_slice(*self) -> &self.buffer() Slice<T> {
+        let addr = self.as_addr();
+        let len = self.raw_len.*;
+        unsafe { Slice<T>.from_raw_parts(addr, len) }
+    }
+
+    pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), index)) }
+    }
+
+    pub unsafe fn set_len(*self, new_len: usize) {
+        self.raw_len.* = new_len;
+    }
+
+    pub fn spare_capacity_addr(*self) -> usize {
+        slot_address<T>(self.as_addr(), self.raw_len.*)
+    }
+
+    pub fn spare_capacity_len(*self) -> usize {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if cap >= len {
+            cap - len
+        } else {
+            0
+        }
+    }
+
+    pub fn ensure_spare(*self, additional: usize) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len <= cap and additional <= cap - len {
+            return;
+        }
+        self.reserve_slow(len, cap, additional)
+    }
+
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        self.reserve(additional)
+    }
+
+    pub fn reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap self.length() + additional <= self.cap() =>
+                read(self),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len <= cap and additional <= cap - len {
+            return;
+        }
+        self.reserve_slow(len, cap, additional)!;
+    }
+
+    fn reserve_slow(*self, len: usize, cap: usize, additional: usize) -> !AllocErr void {
+        let required = builtin.mem.checked_add_usize(len, additional) match {
+            value? => value,
+            null => return error AllocErr.InvalidLayout,
+        }
+        if Type.size_of(T) == 0 {
+            let _ = Layout.of<T>() match {
+                found? => found,
+                null => return error AllocErr.InvalidLayout,
+            }
+            return;
+        }
+        if required <= cap {
+            return;
+        }
+        let min_cap: usize = if Type.size_of(T) == 1 { 32 } else { 4 }
+        let doubled = if cap == 0 {
+            min_cap
+        } else {
+            builtin.mem.checked_mul_usize(cap, 2) match {
+                value? => value,
+                null => required,
+            }
+        }
+        let target_cap = if doubled > required {
+            doubled
+        } else {
+            required
+        }
+        let target_cap = if target_cap < min_cap {
+            min_cap
+        } else {
+            target_cap
+        }
+        let new_layout = buffer_layout<T>(target_cap) match {
+            found? => found,
+            null => return error AllocErr.InvalidLayout,
+        }
+        if cap == 0 {
+            let block = alloc.as(Allocator).allocate(new_layout)!;
+            self.raw_addr.* = block.address();
+            self.raw_cap.* = target_cap;
+        } else {
+            let old_layout = buffer_layout<T>(cap) match {
+                found? => found,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let old_block = RawBlock.from_raw_parts(self.raw_addr.*, old_layout);
+            let new_block = unsafe { alloc.as(Allocator).reallocate(old_block, new_layout) } match {
+                block! => block,
+                error reason => return error map_realloc_error(reason),
+            }
+            self.raw_addr.* = new_block.address();
+            self.raw_cap.* = target_cap;
+        }
+    }
+
+    pub fn shrink_to_fit(*self) -> !AllocErr void {
+        if Type.size_of(T) == 0 {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if cap <= len {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        if len == 0 {
+            dealloc_vec_buffer<T, A>(alloc, addr, cap);
+            self.raw_addr.* = 0;
+            self.raw_cap.* = 0;
+            return;
+        }
+        let old_layout = buffer_layout<T>(cap) match {
+            found? => found,
+            null => return error AllocErr.InvalidLayout,
+        }
+        let new_layout = buffer_layout<T>(len) match {
+            found? => found,
+            null => return error AllocErr.InvalidLayout,
+        }
+        let new_block = unsafe {
+            alloc
+                .as(Allocator)
+                .reallocate(RawBlock.from_raw_parts(addr, old_layout), new_layout)
+        } match {
+            block! => block,
+            error reason => return error map_realloc_error(reason),
+        }
+        self.raw_addr.* = new_block.address();
+        self.raw_cap.* = len;
+    }
+
+    pub fn push_raw(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if Type.size_of(T) == 0 {
+            let next_len = builtin.mem.checked_add_usize(len, 1) match {
+                v? => v,
+                null => return error AllocErr.InvalidLayout,
+            };
+            let _ = Layout.of<T>() match {
+                found? => found,
+                null => return error AllocErr.InvalidLayout,
+            };
+            unsafe {
+                let dst = self.slot_ptr(len);
+                builtin.mem.write<T>(dst, value);
+            }
+            self.raw_len.* = next_len;
+        } else {
+            if len >= cap {
+                self.reserve_slow(len, cap, 1)!;
+            }
+            unsafe {
+                let dst = self.slot_ptr(len);
+                builtin.mem.write<T>(dst, value);
+            }
+            self.raw_len.* = builtin.math.wrapping_add<usize>(len, 1);
+        }
+    }
+
+    pub fn try_push(*self, value: T) -> !AllocErr void {
+        self.push_raw(value)
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        deliver_alloc<alloc>(self.push_raw(value))
+    }
+
+    pub fn pop(*self) -> ?T {
+        let len = self.raw_len.*;
+        if len == 0 {
+            return null;
+        }
+        let last_index = len - 1;
+        let addr = self.raw_addr.*;
+        self.raw_len.* = last_index;
+        unsafe {
+            builtin.mem.raw_read<T>(slot_address<T>(addr, last_index))
+        }
+    }
+
+    pub fn insert(*self, index: usize, value: T) -> !AllocErr bool {
+        let len = self.raw_len.*;
+        if index > len {
+            retire_value(value);
+            return false;
+        }
+        let next_len = builtin.mem.checked_add_usize(len, 1) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        }
+        self.reserve(1)!;
+        let addr = self.raw_addr.*;
+        if Type.size_of(T) != 0 and index < len {
+            let stride = elem_stride<T>() match {
+                s? => s,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let tail_count = len - index;
+            let bytes = builtin.mem.checked_mul_usize(tail_count, stride) match {
+                b? => b,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let src = slot_address<T>(addr, index);
+            let dst = slot_address<T>(addr, index + 1);
+            unsafe {
+                builtin.mem.copy_bytes(dst, src, bytes);
+            }
+        }
+        unsafe {
+            builtin
+                .mem
+                .raw_write<T>(slot_address<T>(addr, index), value);
+        }
+        self.raw_len.* = next_len;
+        true
+    }
+
+    pub fn remove(*self, index: usize) -> ?T {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        let addr = self.raw_addr.*;
+        let new_len = len - 1;
+        if Type.size_of(T) != 0 and index < new_len {
+            let stride = elem_stride<T>() match {
+                s? => s,
+                null => std.process.abort(),
+            };
+            let tail_count = new_len - index;
+            let bytes = builtin.mem.checked_mul_usize(tail_count, stride) match {
+                b? => b,
+                null => std.process.abort(),
+            };
+            let dst = slot_address<T>(addr, index);
+            let src = slot_address<T>(addr, index + 1);
+            let value = unsafe { builtin.mem.raw_read<T>(dst) };
+            unsafe {
+                builtin.mem.copy_bytes(dst, src, bytes);
+            }
+            self.raw_len.* = new_len;
+            return value;
+        }
+        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) };
+        self.raw_len.* = new_len;
+        value
+    }
+
+    pub fn swap_remove(*self, index: usize) -> ?T {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        let last_index = len - 1;
+        let addr = self.raw_addr.*;
+        let removed = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) }
+        if index != last_index and Type.size_of(T) != 0 {
+            let tail = unsafe {
+                builtin.mem.raw_read<T>(slot_address<T>(addr, last_index))
+            }
+            unsafe {
+                builtin.mem.raw_write<T>(slot_address<T>(addr, index), tail);
+            }
+        }
+        self.raw_len.* = last_index;
+        removed
+    }
+
+    pub fn swap(*self, a: usize, b: usize) -> bool {
+        let len = self.raw_len.*;
+        if a >= len or b >= len {
+            return false;
+        }
+        if a == b {
+            return true;
+        }
+        if Type.size_of(T) != 0 {
+            let base = self.raw_addr.*;
+            let addr_a = slot_address<T>(base, a);
+            let addr_b = slot_address<T>(base, b);
+            let va = unsafe { builtin.mem.raw_read<T>(addr_a) }
+            let vb = unsafe { builtin.mem.raw_read<T>(addr_b) }
+            unsafe {
+                builtin.mem.raw_write<T>(addr_a, vb);
+                builtin.mem.raw_write<T>(addr_b, va);
+            }
+        }
+        true
+    }
+
+    pub fn replace(*self, index: usize, value: T) -> ?T {
+        let len = self.raw_len.*;
+        if index >= len {
+            retire_value(value);
+            return null;
+        }
+        let slot = slot_address<T>(self.raw_addr.*, index);
+        let old = unsafe { builtin.mem.raw_read<T>(slot) }
+        unsafe {
+            builtin.mem.raw_write<T>(slot, value);
+        }
+        old
+    }
+
+    pub fn set(*self, index: usize, value: T) -> bool {
+        let len = self.raw_len.*;
+        if index >= len {
+            retire_value(value);
+            return false;
+        }
+        let slot = slot_address<T>(self.raw_addr.*, index);
+        let old = unsafe { builtin.mem.raw_read<T>(slot) }
+        unsafe {
+            builtin.mem.raw_write<T>(slot, value);
+        }
+        retire_value(old);
+        true
+    }
+
+    pub fn truncate(*self, new_len: usize) {
+        let len = self.raw_len.*;
+        if new_len >= len {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        self.raw_len.* = new_len;
+        var i = new_len;
+        while i < len {
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) }
+            retire_value(elem);
+            i = i + 1;
+        }
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())),
+    {
+        let len = self.raw_len.*;
+        if len == 0 {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        self.raw_len.* = 0;
+        var i: usize = 0;
+        while i < len {
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) }
+            retire_value(elem);
+            i = i + 1;
+        }
+    }
+
+    pub fn reverse(*self) {
+        let len = self.raw_len.*;
+        if len <= 1 or Type.size_of(T) == 0 {
+            return;
+        }
+        var lo: usize = 0;
+        var hi: usize = len - 1;
+        let base = self.raw_addr.*;
+        while lo < hi {
+            let addr_lo = slot_address<T>(base, lo);
+            let addr_hi = slot_address<T>(base, hi);
+            let left = unsafe { builtin.mem.raw_read<T>(addr_lo) }
+            let right = unsafe { builtin.mem.raw_read<T>(addr_hi) }
+            unsafe {
+                builtin.mem.raw_write<T>(addr_lo, right);
+                builtin.mem.raw_write<T>(addr_hi, left);
+            }
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+    }
+
+    pub fn append(
+        *self,
+        other: *Vec<T, .A = B, .allocator = b>,
+    ) -> !AllocErr void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let other_len = other.raw_len.*;
+        if other_len == 0 {
+            return;
+        }
+        let self_len = self.raw_len.*;
+        let next_len = builtin.mem.checked_add_usize(self_len, other_len) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        }
+        self.reserve(other_len)!;
+        if Type.size_of(T) != 0 {
+            let stride = elem_stride<T>() match {
+                s? => s,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let bytes = builtin.mem.checked_mul_usize(other_len, stride) match {
+                b? => b,
+                null => return error AllocErr.InvalidLayout,
+            }
+            let dst = slot_address<T>(self.raw_addr.*, self_len);
+            let src = slot_address<T>(other.raw_addr.*, 0);
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
+            }
+        }
+        other.raw_len.* = 0;
+        self.raw_len.* = next_len;
+    }
+
+    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R where R, c: Type.vars.Closure {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        let addr = slot_address<T>(self.raw_addr.*, index);
+        var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+        let result = f(elem.ref);
+        unsafe {
+            builtin.mem.raw_write<T>(addr, elem);
+        }
+        result
+    }
+
+    pub fn for_each_ref(*self, f: %c fn(*T)) where c: Type.vars.Closure {
+        let len = self.raw_len.*;
+        let base = self.raw_addr.*;
+        var i: usize = 0;
+        while i < len {
+            let addr = slot_address<T>(base, i);
+            var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+            f(elem.ref);
+            unsafe {
+                builtin.mem.raw_write<T>(addr, elem);
+            }
+            i = i + 1;
+        }
+    }
+
+    pub fn try_for_each_ref(
+        *self,
+        f: %c fn(*T) -> !E void,
+    ) -> !E void where E, c: Type.vars.Closure {
+        let len = self.raw_len.*;
+        let base = self.raw_addr.*;
+        var i: usize = 0;
+        while i < len {
+            let addr = slot_address<T>(base, i);
+            var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+            let res = f(elem.ref);
+            unsafe {
+                builtin.mem.raw_write<T>(addr, elem);
+            }
+            res!;
+            i = i + 1;
+        }
+    }
+}
+
+impl Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, index: usize) -> ?T {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        unsafe {
+            builtin
+                .mem
+                .raw_read<T>(slot_address<T>(self.raw_addr.*, index))
+        }
+    }
+
+    pub fn first(*self) -> ?T {
+        self.get(0)
+    }
+
+    pub fn last(*self) -> ?T {
+        let len = self.raw_len.*;
+        if len == 0 {
+            return null;
+        }
+        self.get(len - 1)
+    }
+
+    pub fn extend_from_slice(*self, src: Slice<T>) -> !AllocErr void {
+        let count = src.len();
+        if count == 0 {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len > cap or count > cap - len {
+            self.reserve_slow(len, cap, count)!;
+        }
+        if Type.size_of(T) != 0 {
+            let stride = elem_stride_fast<T>();
+            let bytes = builtin.math.wrapping_mul<usize>(count, stride);
+            let dst = slot_address<T>(self.raw_addr.*, len);
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
+            }
+        }
+        self.raw_len.* = builtin.math.wrapping_add<usize>(len, count);
+    }
+}
+
+impl Vec<u8, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub unsafe fn extend_from_raw(*self, src_addr: usize, count: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        if count == 0 {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len > cap or count > cap - len {
+            self.reserve_slow(len, cap, count)!;
+        }
+        let dst = builtin.math.wrapping_add<usize>(self.raw_addr.*, len);
+        builtin.mem.copy_bytes_nonoverlapping(dst, src_addr, count);
+        self.raw_len.* = builtin.math.wrapping_add<usize>(len, count);
+    }
+
+    pub unsafe fn push_bytes_raw(*self, addr: usize, count: usize) -> !AllocErr void {
+        self.extend_from_raw(addr, count)
+    }
+
+    pub fn extend_from_str(*self, text: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let len_u64 = builtin.compiler.str_byte_length(text);
+        if len_u64 == 0 {
+            return;
+        }
+        let count = builtin.compiler.try_u64_to_usize(len_u64) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        inline if build.target.is_64_bit() {
+            let src_addr = unsafe { str_data_addr(text) };
+            unsafe { self.extend_from_raw(src_addr, count) }
+        } else {
+            self.ensure_spare(count)!;
+            var index: u64 = 0;
+            while index < len_u64 {
+                let byte = builtin.compiler.str_byte(text, index) match {
+                    found? => found,
+                    null => break,
+                };
+                self.push(byte)!;
+                index = index + 1;
+            }
+        }
+    }
+}
+
+impl Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy + Eq,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn contains(*self, needle: T) -> bool {
+        let len = self.raw_len.*;
+        let base = self.raw_addr.*;
+        var i: usize = 0;
+        while i < len {
+            let item = unsafe { builtin.mem.raw_read<T>(slot_address<T>(base, i)) }
+            if item.ref.as(Eq).eq(needle.ref) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+}
+
+impl Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Clone,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_clone(*self) -> !AllocErr Self {
+        let len = self.raw_len.*;
+        var out = Vec<T, .A = A, .allocator = alloc>.with_capacity(len)!;
+        let base = self.raw_addr.*;
+        var i: usize = 0;
+        while i < len {
+            let addr = slot_address<T>(base, i);
+            var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+            let copied = elem.as(Clone).clone();
+            unsafe {
+                builtin.mem.raw_write<T>(addr, elem);
+            }
+            out.ref.push(copied)!;
+            i = i + 1;
+        }
+        out
+    }
+}
+
+pub struct VecIter
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    raw_addr: usize,
+    raw_head: usize,
+    raw_len: usize,
+    raw_cap: usize,
+}
+
+impl Drop for VecIter<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        var i = self.raw_head.*;
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        let addr = self.raw_addr.*;
+        self.raw_head.* = len;
+        self.raw_len.* = 0;
+        self.raw_cap.* = 0;
+        self.raw_addr.* = 0;
+        while i < len {
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) }
+            retire_value(elem);
+            i = i + 1;
+        }
+        dealloc_vec_buffer<T, A>(alloc, addr, cap);
+    }
+}
+
+impl Iterator for VecIter<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Item: Type = T;
+
+    inline fn iterate(self) -> #emit_item<T> void {
+        var iter = self;
+        let len = iter.raw_len;
+        let addr = iter.raw_addr;
+        while true {
+            let index = iter.raw_head;
+            if index >= len {
+                break;
+            }
+            iter.raw_head = index + 1;
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) }
+            emit_item<T>(elem)#;
+        }
+    }
+}
+
+impl IntoIterator for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Iter: Type = VecIter<T, .A = A, .allocator = alloc>;
+
+    fn into_iter(self) -> VecIter<T, .A = A, .allocator = alloc> {
+        var this = self;
+        let addr = this.raw_addr;
+        let len = this.raw_len;
+        let cap = this.raw_cap;
+        this.raw_addr = 0;
+        this.raw_len = 0;
+        this.raw_cap = 0;
+        VecIter<T, .A = A, .allocator = alloc> {
+            raw_addr: addr,
+            raw_head: 0,
+            raw_len: len,
+            raw_cap: cap,
+        }
+    }
+}
+
+impl Eq for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Eq,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool {
+        let len = self.raw_len.*;
+        if len != other.raw_len.* {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let addr_a = self.raw_addr.*;
+        let addr_b = other.raw_addr.*;
+        if addr_a != 0 and addr_a == addr_b {
+            return true;
+        }
+        var i: usize = 0;
+        while i < len {
+            let slot_a = slot_address<T>(addr_a, i);
+            let slot_b = slot_address<T>(addr_b, i);
+            var left = unsafe { builtin.mem.raw_read<T>(slot_a) }
+            var right = unsafe { builtin.mem.raw_read<T>(slot_b) }
+            let same = left.ref.as(Eq).eq(right.ref);
+            unsafe {
+                builtin.mem.raw_write<T>(slot_a, left);
+                builtin.mem.raw_write<T>(slot_b, right);
+            }
+            if not same {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+impl Hash for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Hash,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+        let len = self.raw_len.*;
+        state.as(Hasher).write_length_prefix(len);
+        if len == 0 {
+            return;
+        }
+        let base = self.raw_addr.*;
+        var i: usize = 0;
+        while i < len {
+            let slot = slot_address<T>(base, i);
+            var item = unsafe { builtin.mem.raw_read<T>(slot) }
+            item.ref.as(Hash).hash(state);
+            unsafe {
+                builtin.mem.raw_write<T>(slot, item);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+impl ByteWriter for Vec<u8, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn write_byte(*self, byte: u8) -> !AllocErr void {
+        self.push_raw(byte)
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+        self.extend_from_raw(src, len)
+    }
+
+    fn write_str(*self, text: str) -> !AllocErr void {
+        self.extend_from_str(text)
+    }
+
+    ^attrs.experimental
+    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
+        self.reserve(min_bytes)!;
+        true
+    }
+
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
+        builtin.mem.raw_ptr<u8>(self.as_addr().wrapping_add(self.len()))
+    }
+
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, written: usize) -> void {
+        self.set_len(self.len().wrapping_add(written));
+    }
+}
+
+impl Debug for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Debug,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_byte(91)!;
+        var first = true;
+        self.try_for_each_ref(|elem| {
+            if not first {
+                output.write_byte(44)!;
+                output.write_byte(32)!;
+            }
+            first = false;
+            elem.as(Debug).write_debug(output)
+        })!;
+        output.write_byte(93)
+    }
+}
+
+impl ListPatternView for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Element: Type = T;
+    assoc Rest: Type = Slice<T>;
+
+    spec fn rest_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn list_pattern_view_get_len(*self) -> usize {
+        self.raw_len.*
+    }
+
+    fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+        unsafe { builtin.mem.raw_read<T>(slot_address<T>(self.raw_addr.*, index)) }
+    }
+
+    fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
+        let len = self.raw_len.*;
+        let base = self.raw_addr.*;
+        if start >= len {
+            return Slice<T>.empty();
+        }
+        let remaining = len - start;
+        let addr = slot_address<T>(base, start);
+        unsafe { Slice<T>.from_raw_parts(addr, remaining) }
+    }
+}
+
+impl StableListPatternView for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl Index<usize> for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Output: Type = T;
+
+    spec fn index_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn index(*self, idx: usize) -> *T {
+        assumes idx < self.raw_len.*;
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, idx)) }
+    }
+}
+
+impl IndexMut<usize> for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn index_mut(*self, idx: usize) -> *T {
+        assumes idx < self.raw_len.*;
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, idx)) }
+    }
+}
+
+impl SpaceApply for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc CollectTo: Type = SliceBounds;
+    assoc Target: Type = Slice<T>;
+
+    spec fn target_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn space_apply(*self, index: SliceBounds) -> Slice<T> {
+        var slice = self.as_slice();
+        slice.space_apply(index)
+    }
+}
+
+impl TryVariadicCollector for Vec<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+    assoc Err: Type = AllocErr;
+
+    fn try_variadic_init() -> Tmp<S> where S {
+        ()
+    }
+
+    fn try_variadic_collect(_tmp: *Tmp<S>, args: S) -> !AllocErr Self where S {
+        inline if Type.predicates.is_tuple(S) {
+            var out = Vec<T, .A = A, .allocator = alloc>.new();
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == T {
+                    out.push(elem)!;
+                } else {
+                    assumes false;
+                }
+            }
+            out
+        } else {
+            assumes false;
+            Vec<T, .A = A, .allocator = alloc>.new()
+        }
+    }
+}

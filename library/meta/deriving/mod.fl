@@ -1,0 +1,14 @@
+pub mod clone;
+pub mod defaults;
+pub mod eq;
+pub mod hash;
+pub mod ord;
+pub mod to_tokens;
+
+pub mod debug {
+    pub use ..formatting.debug.deriving.by_fields;
+}
+
+pub mod display {
+    pub use ..formatting.display.deriving.by_fields;
+}

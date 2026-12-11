@@ -11,7 +11,7 @@ use definitions.fields.{
     repeat_visibility,
     validate_symbol_names,
 }
-use reflection_impl.structure.{TypeRepr, Visibility}
+use reflection.structure.{TypeRepr, Visibility}
 
 {-
   Private construction data for a concrete struct. Fields retain their supplied

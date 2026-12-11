@@ -1,57 +1,28 @@
 {- Attribute values are ordinary comptime data checked by their consumers. -}
+use bindings.Object;
+
+pub mod compilation;
+pub mod derivation;
+pub mod effects;
+pub mod layout;
+pub mod macros;
+pub mod mem;
+pub mod purity;
+pub mod quote_fn_template;
+pub mod stability;
+
 pub use calling_convention.constructors.abi;
-pub use mem_impl.volatile.volatile;
-pub use metadata_impl.constructors.metadata;
-pub use stability_impl.constructors.{experimental, stable_since};
+pub use mem.volatile;
+pub use stability.{experimental, stable_since};
 pub use staging.phase.comptime_phase;
 
-pub mod stability {
-    pub use .stability_impl.constructors.{experimental, stable_since};
-}
-
-pub mod compilation {
-    pub use .compilation_impl.constructors.{
-        cold,
-        inline_always,
-        inline_never,
-        intrinsic_enum,
-        pipeline,
-    };
-}
-
-pub mod macros {
-    pub use .macros_impl.handlers.{ast, peg, macro3, macro4};
-}
-
-pub mod mem {
-    pub use .mem_impl.volatile.volatile;
-}
-
-pub mod layout {
-    pub use .layout_impl.constructors.align;
+pub pure comptime fn metadata(data: Object) -> Object {
+    let wrapper = { __flurry_metadata: data }
+    wrapper
 }
 
 pub mod packed {
-    pub use .layout_impl.constructors.{bit, byte}
-}
-
-pub mod effects {
-    pub use .effects_impl.strategy.{direct_passing, stack_strategy};
-}
-
-pub mod derivation {
-    pub use .derivation_impl.markers.default;
-}
-
-pub mod purity {
-    pub use .purity_impl.tiers.{p0, p1, p2, p3, p4, p5};
-}
-
-pub mod quote_fn_template {
-    pub const for_match_arms = { __flurry_quote_fn_template_for_match_arms: true }
-    pub const allow_non_exhaustive_instance = {
-        __flurry_quote_fn_template_allow_non_exhaustive_instance: true
-    }
+    pub use .layout.{bit, byte};
 }
 
 pub mod pattern {

@@ -4,9 +4,9 @@
     `FusedIterator`), plus `IntoIterator`, `FromIterator`, `Extend`, `Sum`,
     `Product`, full adapters, consumers, generators, and primitive impls.
 -}
-use mem_impl.raw;
-use mem_impl.raw.checked_add_usize;
-use mem_impl.slice.Slice;
+use mem.raw;
+use mem.raw.checked_add_usize;
+use mem.slice.Slice;
 use numeric.comparison.{Eq, Ord, Order}
 use primitives.{
     MemoryView,

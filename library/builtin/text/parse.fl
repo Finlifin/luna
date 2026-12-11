@@ -1,0 +1,996 @@
+use bindings.{
+    str_byte,
+    str_byte_length,
+    try_i128_to_i16,
+    try_i128_to_i32,
+    try_i128_to_i64,
+    try_i128_to_i8,
+    try_i128_to_isize,
+    try_u128_to_u16,
+    try_u128_to_u32,
+    try_u128_to_u64,
+    try_u128_to_u8,
+    try_u128_to_usize,
+}
+use numeric.comparison.Eq;
+use primitives.*;
+use protocols.formatting.debug.Debug;
+use protocols.formatting.display.Display;
+use protocols.formatting.writer.ByteWriter;
+use protocols.resources.{Clone, Copy}
+use text.utf8.decode_utf8_char;
+
+{-
+    Zero-allocation string parsing protocol (`FromStr`) and error families for
+    booleans, Unicode scalars, fixed-width integers, and IEEE-754 floats.
+-}
+
+pub enum ParseBoolErr {
+    InvalidFormat,
+}
+
+impl Clone for ParseBoolErr {
+    fn clone(*self) -> Self {
+        ParseBoolErr.InvalidFormat
+    }
+}
+
+impl Copy for ParseBoolErr {}
+
+impl Eq for ParseBoolErr {
+    fn eq(*self, _other: *Self) -> bool {
+        true
+    }
+}
+
+impl Debug for ParseBoolErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("ParseBoolErr.InvalidFormat")
+    }
+}
+
+impl Display for ParseBoolErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter
+    {
+        output.write_str("provided string was not `true` or `false`")
+    }
+}
+
+pub enum ParseCharErr {
+    EmptyString,
+    TooManyChars,
+}
+
+impl Clone for ParseCharErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            ParseCharErr.EmptyString => ParseCharErr.EmptyString,
+            ParseCharErr.TooManyChars => ParseCharErr.TooManyChars,
+        }
+    }
+}
+
+impl Copy for ParseCharErr {}
+
+impl Eq for ParseCharErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            ParseCharErr.EmptyString => other.* matches ParseCharErr.EmptyString,
+            ParseCharErr.TooManyChars => other.* matches ParseCharErr.TooManyChars,
+        }
+    }
+}
+
+impl Debug for ParseCharErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            ParseCharErr.EmptyString => output.write_str("ParseCharErr.EmptyString"),
+            ParseCharErr.TooManyChars => output.write_str("ParseCharErr.TooManyChars"),
+        }
+    }
+}
+
+impl Display for ParseCharErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter
+    {
+        self.* match {
+            ParseCharErr.EmptyString => output.write_str("cannot parse char from empty string"),
+            ParseCharErr.TooManyChars => output.write_str("too many characters in string"),
+        }
+    }
+}
+
+pub enum ParseIntErr {
+    Empty,
+    InvalidDigit,
+    PosOverflow,
+    NegOverflow,
+    Zero,
+}
+
+impl Clone for ParseIntErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            ParseIntErr.Empty => ParseIntErr.Empty,
+            ParseIntErr.InvalidDigit => ParseIntErr.InvalidDigit,
+            ParseIntErr.PosOverflow => ParseIntErr.PosOverflow,
+            ParseIntErr.NegOverflow => ParseIntErr.NegOverflow,
+            ParseIntErr.Zero => ParseIntErr.Zero,
+        }
+    }
+}
+
+impl Copy for ParseIntErr {}
+
+impl Eq for ParseIntErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            ParseIntErr.Empty => other.* matches ParseIntErr.Empty,
+            ParseIntErr.InvalidDigit => other.* matches ParseIntErr.InvalidDigit,
+            ParseIntErr.PosOverflow => other.* matches ParseIntErr.PosOverflow,
+            ParseIntErr.NegOverflow => other.* matches ParseIntErr.NegOverflow,
+            ParseIntErr.Zero => other.* matches ParseIntErr.Zero,
+        }
+    }
+}
+
+impl Debug for ParseIntErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            ParseIntErr.Empty => output.write_str("ParseIntErr.Empty"),
+            ParseIntErr.InvalidDigit => output.write_str("ParseIntErr.InvalidDigit"),
+            ParseIntErr.PosOverflow => output.write_str("ParseIntErr.PosOverflow"),
+            ParseIntErr.NegOverflow => output.write_str("ParseIntErr.NegOverflow"),
+            ParseIntErr.Zero => output.write_str("ParseIntErr.Zero"),
+        }
+    }
+}
+
+impl Display for ParseIntErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter
+    {
+        self.* match {
+            ParseIntErr.Empty => output.write_str("cannot parse integer from empty string"),
+            ParseIntErr.InvalidDigit => output.write_str("invalid digit found in string"),
+            ParseIntErr.PosOverflow => output.write_str("number too large to fit in target type"),
+            ParseIntErr.NegOverflow => output.write_str("number too small to fit in target type"),
+            ParseIntErr.Zero => output.write_str("number would be zero for non-zero type"),
+        }
+    }
+}
+
+pub enum ParseFloatErr {
+    Empty,
+    Invalid,
+}
+
+impl Clone for ParseFloatErr {
+    fn clone(*self) -> Self {
+        self.* match {
+            ParseFloatErr.Empty => ParseFloatErr.Empty,
+            ParseFloatErr.Invalid => ParseFloatErr.Invalid,
+        }
+    }
+}
+
+impl Copy for ParseFloatErr {}
+
+impl Eq for ParseFloatErr {
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            ParseFloatErr.Empty => other.* matches ParseFloatErr.Empty,
+            ParseFloatErr.Invalid => other.* matches ParseFloatErr.Invalid,
+        }
+    }
+}
+
+impl Debug for ParseFloatErr {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        self.* match {
+            ParseFloatErr.Empty => output.write_str("ParseFloatErr.Empty"),
+            ParseFloatErr.Invalid => output.write_str("ParseFloatErr.Invalid"),
+        }
+    }
+}
+
+impl Display for ParseFloatErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter
+    {
+        self.* match {
+            ParseFloatErr.Empty => output.write_str("cannot parse float from empty string"),
+            ParseFloatErr.Invalid => output.write_str("invalid float literal"),
+        }
+    }
+}
+
+pub trait FromStr {
+    assoc Err: Type;
+
+    fn from_str(input: str) -> !Err Self;
+}
+
+pure fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 and b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+pure fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    let la = str_byte_length(a);
+    let lb = str_byte_length(b);
+    if la != lb {
+        return false;
+    }
+    var i: u64 = 0;
+    while i < la {
+        let ba = str_byte(a, i) match {
+            v? => v,
+            null => return false,
+        };
+        let bb = str_byte(b, i) match {
+            v? => v,
+            null => return false,
+        };
+        if ascii_lower_byte(ba) != ascii_lower_byte(bb) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pure fn digit_value(byte: u8, radix: u32) -> ?u32 {
+    let d: u32 = if byte >= 48 and byte <= 57 {
+        (byte - 48)'bitvec.as(u32)
+    } else if byte >= 65 and byte <= 90 {
+        (byte - 55)'bitvec.as(u32)
+    } else if byte >= 97 and byte <= 122 {
+        (byte - 87)'bitvec.as(u32)
+    } else {
+        return null;
+    };
+    if d < radix {
+        d
+    } else {
+        null
+    }
+}
+
+pub fn parse_bool(input: str) -> !ParseBoolErr bool {
+    if input == "true" {
+        true
+    } else if input == "false" {
+        false
+    } else {
+        error ParseBoolErr.InvalidFormat
+    }
+}
+
+pub fn parse_char(input: str) -> !ParseCharErr char {
+    let len = str_byte_length(input);
+    if len == 0 {
+        return error ParseCharErr.EmptyString;
+    }
+    let decoded = decode_utf8_char(input, 0) match {
+        pair? => pair,
+        null => return error ParseCharErr.TooManyChars,
+    };
+    let (ch, next_pos) = decoded;
+    if next_pos != len {
+        return error ParseCharErr.TooManyChars;
+    }
+    ch
+}
+
+pub fn parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
+    if radix < 2 or radix > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let len = str_byte_length(input);
+    if len == 0 {
+        return error ParseIntErr.Empty;
+    }
+    var i: u64 = 0;
+    let first = str_byte(input, 0) match {
+        b? => b,
+        null => return error ParseIntErr.Empty,
+    };
+    if first == 43 {
+        i = 1;
+        if i >= len {
+            return error ParseIntErr.InvalidDigit;
+        }
+    }
+    let base: u128 = radix'bitvec.as(u128);
+    if base < 2 or base > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let max_u128: u128 = 340282366920938463463374607431768211455;
+    var acc: u128 = 0;
+    while i < len {
+        let byte = str_byte(input, i) match {
+            b? => b,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d32 = digit_value(byte, radix) match {
+            v? => v,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d: u128 = d32'bitvec.as(u128);
+        if d >= base {
+            return error ParseIntErr.InvalidDigit;
+        }
+        if acc > (max_u128 - d) / base {
+            return error ParseIntErr.PosOverflow;
+        }
+        assumes acc <= (max_u128 - d) / base;
+        acc = acc * base + d;
+        i = i + 1;
+    }
+    acc
+}
+
+pub fn parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
+    if radix < 2 or radix > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let len = str_byte_length(input);
+    if len == 0 {
+        return error ParseIntErr.Empty;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = str_byte(input, 0) match {
+        b? => b,
+        null => return error ParseIntErr.Empty,
+    };
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= len {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let base: u128 = radix'bitvec.as(u128);
+    if base < 2 or base > 36 {
+        return error ParseIntErr.InvalidDigit;
+    }
+    let max_pos: u128 = 170141183460469231731687303715884105727;
+    let max_neg_mag: u128 = 170141183460469231731687303715884105728;
+    let limit: u128 = if neg { max_neg_mag } else { max_pos };
+    var mag: u128 = 0;
+    while i < len {
+        let byte = str_byte(input, i) match {
+            b? => b,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d32 = digit_value(byte, radix) match {
+            v? => v,
+            null => return error ParseIntErr.InvalidDigit,
+        };
+        let d: u128 = d32'bitvec.as(u128);
+        if d >= base {
+            return error ParseIntErr.InvalidDigit;
+        }
+        if mag > (limit - d) / base {
+            if neg {
+                return error ParseIntErr.NegOverflow;
+            }
+            return error ParseIntErr.PosOverflow;
+        }
+        assumes mag <= (limit - d) / base;
+        mag = mag * base + d;
+        i = i + 1;
+    }
+    if neg {
+        if mag == 0 {
+            0
+        } else if mag == max_neg_mag {
+            let min_bits: u128 = 170141183460469231731687303715884105728;
+            min_bits'bitvec.as(i128)
+        } else {
+            let signed_pos = mag'bitvec.as(i128);
+            -signed_pos
+        }
+    } else {
+        mag'bitvec.as(i128)
+    }
+}
+
+pure fn apply_pow10_pos_f64(val_in: f64, exp_in: i32) -> f64 {
+    var val = val_in;
+    var e = exp_in;
+    var p: f64 = 10.0;
+    while e > 0 {
+        if e % 2 == 1 {
+            val = val * p;
+        }
+        e = e / 2;
+        if e > 0 {
+            p = p * p;
+        }
+    }
+    val
+}
+
+pure fn apply_pow10_neg_f64(val_in: f64, exp_in: i32) -> f64 {
+    var val = val_in;
+    var e = exp_in;
+    if e > 300 {
+        val = val / 1.0e300;
+        e = e - 300;
+    }
+    var p: f64 = 10.0;
+    while e > 0 {
+        if e % 2 == 1 {
+            val = val / p;
+        }
+        e = e / 2;
+        if e > 0 {
+            p = p * p;
+        }
+    }
+    val
+}
+
+pure fn make_f64_from_bits(bits: u64) -> f64 {
+    bits'bitvec.as(f64)
+}
+
+pure fn f64_to_f32_ieee(value: f64) -> f32 {
+    let bits = value'bitvec.as(u64);
+    let sign_bit: u32 = bits'bitvec[63..64].as(u32) * 2147483648;
+    let exp64: i32 = bits'bitvec[52..63].as(u16)'bitvec.as(u32)'bitvec.as(i32);
+    let frac64: u64 = bits'bitvec[0..52].as(u64);
+    if exp64 == 2047 {
+        if frac64 != 0 {
+            let qnan: u32 = sign_bit + 2143289344;
+            return qnan'bitvec.as(f32);
+        }
+        let inf_bits: u32 = sign_bit + 2139095040;
+        return inf_bits'bitvec.as(f32);
+    }
+    if exp64 == 0 {
+        return sign_bit'bitvec.as(f32);
+    }
+    let exp32 = exp64 - 1023 + 127;
+    if exp32 >= 255 {
+        let inf_bits: u32 = sign_bit + 2139095040;
+        return inf_bits'bitvec.as(f32);
+    }
+    if exp32 <= 0 {
+        if exp32 < -24 {
+            return sign_bit'bitvec.as(f32);
+        }
+        let full_sig: u64 = 4503599627370496 + frac64;
+        let shift: u64 = (1 - exp32 + 29)'bitvec.as(u64);
+        var div: u64 = 1;
+        var s: u64 = 0;
+        while s < shift and s < 63 {
+            if div > 9223372036854775807 {
+                break;
+            }
+            div = div * 2;
+            s = s + 1;
+        }
+        if div == 0 {
+            return sign_bit'bitvec.as(f32);
+        }
+        var mant = full_sig / div;
+        let rem = full_sig % div;
+        let half = div / 2;
+        if rem > half or (rem == half and mant % 2 == 1) {
+            mant = mant + 1;
+        }
+        let out_bits = sign_bit + mant'bitvec[0..32].as(u32);
+        return out_bits'bitvec.as(f32);
+    }
+    var mant32: u32 = (frac64 / 536870912)'bitvec[0..32].as(u32);
+    let rem = frac64 % 536870912;
+    let half: u64 = 268435456;
+    if rem > half or (rem == half and mant32 % 2 == 1) {
+        mant32 = mant32 + 1;
+    }
+    var final_exp: u32 = exp32'bitvec.as(u32);
+    if mant32 >= 8388608 {
+        mant32 = 0;
+        final_exp = final_exp + 1;
+        if final_exp >= 255 {
+            let inf_bits: u32 = sign_bit + 2139095040;
+            return inf_bits'bitvec.as(f32);
+        }
+    }
+    let out_bits = sign_bit + final_exp * 8388608 + mant32;
+    out_bits'bitvec.as(f32)
+}
+
+pure fn f64_to_f16_ieee(value: f64) -> f16 {
+    let bits = value'bitvec.as(u64);
+    let sign_bit: u16 = bits'bitvec[63..64].as(u16) * 32768;
+    let exp64: i32 = bits'bitvec[52..63].as(u16)'bitvec.as(u32)'bitvec.as(i32);
+    let frac64: u64 = bits'bitvec[0..52].as(u64);
+    if exp64 == 2047 {
+        if frac64 != 0 {
+            let qnan: u16 = sign_bit + 32256;
+            return qnan'bitvec.as(f16);
+        }
+        let inf_bits: u16 = sign_bit + 31744;
+        return inf_bits'bitvec.as(f16);
+    }
+    if exp64 == 0 {
+        return sign_bit'bitvec.as(f16);
+    }
+    let exp16 = exp64 - 1023 + 15;
+    if exp16 >= 31 {
+        let inf_bits: u16 = sign_bit + 31744;
+        return inf_bits'bitvec.as(f16);
+    }
+    if exp16 <= 0 {
+        if exp16 < -11 {
+            return sign_bit'bitvec.as(f16);
+        }
+        let full_sig: u64 = 4503599627370496 + frac64;
+        let shift: u64 = (1 - exp16 + 42)'bitvec.as(u64);
+        var div: u64 = 1;
+        var s: u64 = 0;
+        while s < shift and s < 63 {
+            if div > 9223372036854775807 {
+                break;
+            }
+            div = div * 2;
+            s = s + 1;
+        }
+        if div == 0 {
+            return sign_bit'bitvec.as(f16);
+        }
+        var mant = full_sig / div;
+        let rem = full_sig % div;
+        let half = div / 2;
+        if rem > half or (rem == half and mant % 2 == 1) {
+            mant = mant + 1;
+        }
+        let out_bits = sign_bit + mant'bitvec[0..16].as(u16);
+        return out_bits'bitvec.as(f16);
+    }
+    var mant16: u16 = (frac64 / 4398046511104)'bitvec[0..16].as(u16);
+    let rem = frac64 % 4398046511104;
+    let half: u64 = 2199023255552;
+    if rem > half or (rem == half and mant16 % 2 == 1) {
+        mant16 = mant16 + 1;
+    }
+    var final_exp: u16 = exp16'bitvec[0..16].as(u16);
+    if mant16 >= 1024 {
+        mant16 = 0;
+        final_exp = final_exp + 1;
+        if final_exp >= 31 {
+            let inf_bits: u16 = sign_bit + 31744;
+            return inf_bits'bitvec.as(f16);
+        }
+    }
+    let out_bits = sign_bit + final_exp * 1024 + mant16;
+    out_bits'bitvec.as(f16)
+}
+
+pure fn f64_to_bf16_ieee(value: f64) -> bf16 {
+    let f32_val = f64_to_f32_ieee(value);
+    let bits = f32_val'bitvec.as(u32);
+    let raw_exp = bits'bitvec[23..31].as(u8);
+    let frac = bits'bitvec[0..23].as(u32);
+    if raw_exp == 255 and frac != 0 {
+        let qnan: u16 = (bits / 65536)'bitvec[0..16].as(u16);
+        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan };
+        return forced'bitvec.as(bf16);
+    }
+    var hi: u16 = (bits / 65536)'bitvec[0..16].as(u16);
+    let lo: u32 = bits % 65536;
+    if lo > 32768 or (lo == 32768 and hi % 2 == 1) {
+        hi = hi + 1;
+    }
+    hi'bitvec.as(bf16)
+}
+
+fn parse_f64_special(input: str, neg: bool) -> ?f64 {
+    if str_eq_ascii_ci(input, "nan")
+        or str_eq_ascii_ci(input, "+nan")
+        or str_eq_ascii_ci(input, "-nan")
+    {
+        let nan_bits: u64 = if neg {
+            18444492273895866368
+        } else {
+            9221120237041090560
+        };
+        return make_f64_from_bits(nan_bits);
+    }
+    if str_eq_ascii_ci(input, "inf")
+        or str_eq_ascii_ci(input, "+inf")
+        or str_eq_ascii_ci(input, "-inf")
+        or str_eq_ascii_ci(input, "infinity")
+        or str_eq_ascii_ci(input, "+infinity")
+        or str_eq_ascii_ci(input, "-infinity")
+    {
+        let inf_bits: u64 = if neg {
+            18442240474082181120
+        } else {
+            9218868437227405312
+        };
+        return make_f64_from_bits(inf_bits);
+    }
+    null
+}
+
+fn parse_f64_exponent(input: str, start: u64, len: u64) -> !ParseFloatErr i32 {
+    var i = start;
+    var exp_neg = false;
+    if i < len {
+        let sb = str_byte(input, i) match {
+            v? => v,
+            null => 0,
+        };
+        if sb == 45 {
+            exp_neg = true;
+            i = i + 1;
+        } else if sb == 43 {
+            i = i + 1;
+        }
+    }
+    var saw_exp_digit = false;
+    var exp_mag: i32 = 0;
+    while i < len {
+        let b = str_byte(input, i) match {
+            v? => v,
+            null => break,
+        };
+        if b >= 48 and b <= 57 {
+            saw_exp_digit = true;
+            let d: i32 = (b - 48)'bitvec.as(u32)'bitvec.as(i32);
+            if exp_mag < 100000 {
+                exp_mag = exp_mag * 10 + d;
+            }
+            i = i + 1;
+        } else {
+            return error ParseFloatErr.Invalid;
+        }
+    }
+    if not saw_exp_digit {
+        return error ParseFloatErr.Invalid;
+    }
+    if exp_neg { -exp_mag } else { exp_mag }
+}
+
+struct FloatMantissaScan {
+    mant: u64,
+    dec_exp: i32,
+    next_index: u64,
+    saw_digit: bool,
+}
+
+fn scan_f64_mantissa(input: str, start: u64, len: u64) -> FloatMantissaScan {
+    var i = start;
+    var mant: u64 = 0;
+    var digits_kept: u8 = 0;
+    var saw_digit = false;
+    var dec_exp: i32 = 0;
+    var in_frac = false;
+
+    while i < len {
+        let b = str_byte(input, i) match {
+            v? => v,
+            null => break,
+        };
+        if b == 46 and not in_frac {
+            in_frac = true;
+            i = i + 1;
+        } else if b >= 48 and b <= 57 {
+            saw_digit = true;
+            let d: u64 = (b - 48)'bitvec.as(u64);
+            if mant == 0 and d == 0 {
+                if in_frac and dec_exp > -100000 {
+                    dec_exp = dec_exp - 1;
+                }
+            } else if digits_kept < 19 and mant <= 1844674407370955160 {
+                mant = mant * 10 + d;
+                digits_kept = digits_kept + 1;
+                if in_frac and dec_exp > -100000 {
+                    dec_exp = dec_exp - 1;
+                }
+            } else if not in_frac and dec_exp < 100000 {
+                dec_exp = dec_exp + 1;
+            }
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    FloatMantissaScan {
+        mant: mant,
+        dec_exp: dec_exp,
+        next_index: i,
+        saw_digit: saw_digit,
+    }
+}
+
+pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
+    let len = str_byte_length(input);
+    if len == 0 {
+        return error ParseFloatErr.Empty;
+    }
+    var i: u64 = 0;
+    var neg = false;
+    let first = str_byte(input, 0) match {
+        b? => b,
+        null => return error ParseFloatErr.Empty,
+    };
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= len {
+        return error ParseFloatErr.Invalid;
+    }
+    parse_f64_special(input, neg) match {
+        v? => return v,
+        null => {},
+    };
+
+    let scan = scan_f64_mantissa(input, i, len);
+    if not scan.saw_digit {
+        return error ParseFloatErr.Invalid;
+    }
+    var dec_exp = scan.dec_exp;
+    let idx = scan.next_index;
+    if idx < len {
+        let eb = str_byte(input, idx) match {
+            v? => v,
+            null => 0,
+        };
+        if eb == 101 or eb == 69 {
+            let signed_exp = parse_f64_exponent(input, idx + 1, len)!;
+            dec_exp = dec_exp + signed_exp;
+        } else {
+            return error ParseFloatErr.Invalid;
+        }
+    }
+
+    let mant = scan.mant;
+    if mant == 0 {
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        return make_f64_from_bits(zero_bits);
+    }
+    if dec_exp > 350 {
+        let inf_bits: u64 = if neg {
+            18442240474082181120
+        } else {
+            9218868437227405312
+        };
+        return make_f64_from_bits(inf_bits);
+    }
+    if dec_exp < -350 {
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        return make_f64_from_bits(zero_bits);
+    }
+
+    let hi: u32 = mant'bitvec[32..64].as(u32);
+    let lo: u32 = mant'bitvec[0..32].as(u32);
+    let base_val: f64 = hi.as(f64) * 4294967296.0 + lo.as(f64);
+    let scaled: f64 = if dec_exp > 0 {
+        apply_pow10_pos_f64(base_val, dec_exp)
+    } else if dec_exp < 0 {
+        apply_pow10_neg_f64(base_val, -dec_exp)
+    } else {
+        base_val
+    };
+    if neg { -scaled } else { scaled }
+}
+
+pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
+    let val = parse_f64(input)!;
+    f64_to_f32_ieee(val)
+}
+
+pub fn parse_f16(input: str) -> !ParseFloatErr f16 {
+    let val = parse_f64(input)!;
+    f64_to_f16_ieee(val)
+}
+
+pub fn parse_bf16(input: str) -> !ParseFloatErr bf16 {
+    let val = parse_f64(input)!;
+    f64_to_bf16_ieee(val)
+}
+
+impl FromStr for bool {
+    assoc Err: Type = ParseBoolErr;
+
+    fn from_str(input: str) -> !ParseBoolErr Self {
+        parse_bool(input)
+    }
+}
+
+impl FromStr for char {
+    assoc Err: Type = ParseCharErr;
+
+    fn from_str(input: str) -> !ParseCharErr Self {
+        parse_char(input)
+    }
+}
+
+impl FromStr for u8 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_u128_radix(input, 10)!;
+        try_u128_to_u8(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+impl FromStr for u16 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_u128_radix(input, 10)!;
+        try_u128_to_u16(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+impl FromStr for u32 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_u128_radix(input, 10)!;
+        try_u128_to_u32(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+impl FromStr for u64 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_u128_radix(input, 10)!;
+        try_u128_to_u64(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+impl FromStr for u128 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        parse_u128_radix(input, 10)
+    }
+}
+
+impl FromStr for usize {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_u128_radix(input, 10)!;
+        try_u128_to_usize(v) match {
+            out? => out,
+            null => error ParseIntErr.PosOverflow,
+        }
+    }
+}
+
+impl FromStr for i8 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_i128_radix(input, 10)!;
+        try_i128_to_i8(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+impl FromStr for i16 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_i128_radix(input, 10)!;
+        try_i128_to_i16(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+impl FromStr for i32 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_i128_radix(input, 10)!;
+        try_i128_to_i32(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+impl FromStr for i64 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_i128_radix(input, 10)!;
+        try_i128_to_i64(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+impl FromStr for i128 {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        parse_i128_radix(input, 10)
+    }
+}
+
+impl FromStr for isize {
+    assoc Err: Type = ParseIntErr;
+
+    fn from_str(input: str) -> !ParseIntErr Self {
+        let v = parse_i128_radix(input, 10)!;
+        try_i128_to_isize(v) match {
+            out? => out,
+            null => if v < 0 { error ParseIntErr.NegOverflow } else { error ParseIntErr.PosOverflow },
+        }
+    }
+}
+
+impl FromStr for f16 {
+    assoc Err: Type = ParseFloatErr;
+
+    fn from_str(input: str) -> !ParseFloatErr Self {
+        parse_f16(input)
+    }
+}
+
+impl FromStr for bf16 {
+    assoc Err: Type = ParseFloatErr;
+
+    fn from_str(input: str) -> !ParseFloatErr Self {
+        parse_bf16(input)
+    }
+}
+
+impl FromStr for f32 {
+    assoc Err: Type = ParseFloatErr;
+
+    fn from_str(input: str) -> !ParseFloatErr Self {
+        parse_f32(input)
+    }
+}
+
+impl FromStr for f64 {
+    assoc Err: Type = ParseFloatErr;
+
+    fn from_str(input: str) -> !ParseFloatErr Self {
+        parse_f64(input)
+    }
+}

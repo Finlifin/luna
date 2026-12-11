@@ -1,0 +1,418 @@
+{-
+    Thin typed wrappers over `std.asm.X86` SIMD & bit-manipulation intrinsics
+    plus compile-time CPU feature queries (`build.target`).
+
+    Every wrapper is `unsafe` because callers must ensure the corresponding
+    target ISA extension is enabled (typically guarded by `inline if` on the
+    `has_*` helpers below) and any memory pointers satisfy alignment/bounds.
+-}
+use asm.x86.X86;
+
+-- Compile-time x86-64 target & feature predicates.
+pub pure comptime fn is_x86_64() -> bool {
+    build.target.is_arch(.x86_64)
+}
+
+pub pure comptime fn has_sse2() -> bool {
+    is_x86_64() and build.target.has_feature(.sse2)
+}
+
+pub pure comptime fn has_ssse3() -> bool {
+    has_sse2() and build.target.has_feature(.ssse3)
+}
+
+pub pure comptime fn has_pclmul() -> bool {
+    has_sse2() and build.target.has_feature(.pclmulqdq)
+}
+
+pub pure comptime fn has_avx2() -> bool {
+    is_x86_64() and build.target.has_feature(.avx2)
+}
+
+pub pure comptime fn has_avx512f() -> bool {
+    is_x86_64() and build.target.has_feature(.avx512f)
+}
+
+pub pure comptime fn has_avx512bw() -> bool {
+    has_avx512f() and build.target.has_feature(.avx512bw)
+}
+
+pub pure comptime fn has_bmi1() -> bool {
+    is_x86_64() and build.target.has_feature(.bmi1)
+}
+
+pub pure comptime fn has_bmi2() -> bool {
+    is_x86_64() and build.target.has_feature(.bmi2)
+}
+
+-- ============================================================================
+-- SSE2 (128-bit)
+-- ============================================================================
+
+pub unsafe fn loadu_128(addr: usize) -> Array<u8, 16> {
+    X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>)
+}
+
+pub unsafe fn loada_128(addr: usize) -> Array<u8, 16> {
+    X86.sse2.loada_128'intrinsic(addr).as(Array<u8, 16>)
+}
+
+pub unsafe fn storeu_128(addr: usize, val: Array<u8, 16>) {
+    X86.sse2.storeu_128'intrinsic(addr, val)
+}
+
+pub unsafe fn storea_128(addr: usize, val: Array<u8, 16>) {
+    X86.sse2.storea_128'intrinsic(addr, val)
+}
+
+pub unsafe fn sse2_splat_epi8(val: u8) -> Array<u8, 16> {
+    X86.sse2.splat_epi8'intrinsic(val).as(Array<u8, 16>)
+}
+
+pub unsafe fn sse2_splat_epi32(val: i32) -> Array<i32, 4> {
+    X86.sse2.splat_epi32'intrinsic(val).as(Array<i32, 4>)
+}
+
+pub unsafe fn sse2_splat_epi64(val: u64) -> Array<u64, 2> {
+    X86.sse2.splat_epi64'intrinsic(val).as(Array<u64, 2>)
+}
+
+pub unsafe fn pcmpeqb(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pcmpeqb'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pcmpgtb(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pcmpgtb'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pcmpltu8(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pcmpltu8'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pand(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pand'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn por(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.por'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pxor(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pxor'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pandn(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pandn'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn paddb(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.paddb'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn psubb(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.psubb'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pminub(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pminub'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pmaxub(a: Array<u8, 16>, b: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.pmaxub'intrinsic(a, b).as(Array<u8, 16>)
+}
+
+pub unsafe fn pmovmskb(a: Array<u8, 16>) -> u32 {
+    X86.sse2.pmovmskb'intrinsic(a).as(u32)
+}
+
+pub unsafe fn psrl_nibble(a: Array<u8, 16>) -> Array<u8, 16> {
+    X86.sse2.psrl_nibble'intrinsic(a).as(Array<u8, 16>)
+}
+
+pub unsafe fn paddd(a: Array<i32, 4>, b: Array<i32, 4>) -> Array<i32, 4> {
+    X86.sse2.paddd'intrinsic(a, b).as(Array<i32, 4>)
+}
+
+pub unsafe fn psubd(a: Array<i32, 4>, b: Array<i32, 4>) -> Array<i32, 4> {
+    X86.sse2.psubd'intrinsic(a, b).as(Array<i32, 4>)
+}
+
+pub unsafe fn addpd(a: Array<f64, 2>, b: Array<f64, 2>) -> Array<f64, 2> {
+    X86.sse2.addpd'intrinsic(a, b).as(Array<f64, 2>)
+}
+
+pub unsafe fn subpd(a: Array<f64, 2>, b: Array<f64, 2>) -> Array<f64, 2> {
+    X86.sse2.subpd'intrinsic(a, b).as(Array<f64, 2>)
+}
+
+pub unsafe fn mulpd(a: Array<f64, 2>, b: Array<f64, 2>) -> Array<f64, 2> {
+    X86.sse2.mulpd'intrinsic(a, b).as(Array<f64, 2>)
+}
+
+pub unsafe fn divpd(a: Array<f64, 2>, b: Array<f64, 2>) -> Array<f64, 2> {
+    X86.sse2.divpd'intrinsic(a, b).as(Array<f64, 2>)
+}
+
+-- ============================================================================
+-- SSSE3 & PCLMULQDQ
+-- ============================================================================
+
+pub unsafe fn pshufb(tbl: Array<u8, 16>, idx: Array<u8, 16>) -> Array<u8, 16> {
+    X86.ssse3.pshufb'intrinsic(tbl, idx).as(Array<u8, 16>)
+}
+
+pub unsafe fn clmul_prefix_xor(mask: u64) -> u64 {
+    X86.pclmul.clmul_prefix_xor'intrinsic(mask).as(u64)
+}
+
+pub unsafe fn pclmulqdq(a: Array<u64, 2>, b: Array<u64, 2>, imm: u8) -> Array<u64, 2> {
+    X86.pclmul.pclmulqdq'intrinsic(a, b, imm).as(Array<u64, 2>)
+}
+
+-- ============================================================================
+-- AVX2 (256-bit)
+-- ============================================================================
+
+pub unsafe fn loadu_256(addr: usize) -> Array<u8, 32> {
+    X86.avx2.loadu_256'intrinsic(addr).as(Array<u8, 32>)
+}
+
+pub unsafe fn loada_256(addr: usize) -> Array<u8, 32> {
+    X86.avx2.loada_256'intrinsic(addr).as(Array<u8, 32>)
+}
+
+pub unsafe fn storeu_256(addr: usize, val: Array<u8, 32>) {
+    X86.avx2.storeu_256'intrinsic(addr, val)
+}
+
+pub unsafe fn storea_256(addr: usize, val: Array<u8, 32>) {
+    X86.avx2.storea_256'intrinsic(addr, val)
+}
+
+pub unsafe fn avx2_splat_epi8(val: u8) -> Array<u8, 32> {
+    X86.avx2.splat_epi8'intrinsic(val).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_splat_epi32(val: i32) -> Array<i32, 8> {
+    X86.avx2.splat_epi32'intrinsic(val).as(Array<i32, 8>)
+}
+
+pub unsafe fn avx2_splat_epi64(val: u64) -> Array<u64, 4> {
+    X86.avx2.splat_epi64'intrinsic(val).as(Array<u64, 4>)
+}
+
+pub unsafe fn vpcmpeqb(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpcmpeqb'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpcmpgtb(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpcmpgtb'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpcmpltu8(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpcmpltu8'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpand(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpand'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpor(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpor'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpxor(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpxor'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpandn(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpandn'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpaddb(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpaddb'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpsubb(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpsubb'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpminub(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpminub'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpmaxub(a: Array<u8, 32>, b: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpmaxub'intrinsic(a, b).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpshufb(tbl: Array<u8, 32>, idx: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpshufb'intrinsic(tbl, idx).as(Array<u8, 32>)
+}
+
+pub unsafe fn vpmovmskb(a: Array<u8, 32>) -> u32 {
+    X86.avx2.vpmovmskb'intrinsic(a).as(u32)
+}
+
+pub unsafe fn avx2_vpsrl_nibble(a: Array<u8, 32>) -> Array<u8, 32> {
+    X86.avx2.vpsrl_nibble'intrinsic(a).as(Array<u8, 32>)
+}
+
+pub unsafe fn avx2_vpaddd(a: Array<i32, 8>, b: Array<i32, 8>) -> Array<i32, 8> {
+    X86.avx2.vpaddd'intrinsic(a, b).as(Array<i32, 8>)
+}
+
+pub unsafe fn avx2_vpsubd(a: Array<i32, 8>, b: Array<i32, 8>) -> Array<i32, 8> {
+    X86.avx2.vpsubd'intrinsic(a, b).as(Array<i32, 8>)
+}
+
+pub unsafe fn avx2_vaddpd(a: Array<f64, 4>, b: Array<f64, 4>) -> Array<f64, 4> {
+    X86.avx2.vaddpd'intrinsic(a, b).as(Array<f64, 4>)
+}
+
+pub unsafe fn avx2_vsubpd(a: Array<f64, 4>, b: Array<f64, 4>) -> Array<f64, 4> {
+    X86.avx2.vsubpd'intrinsic(a, b).as(Array<f64, 4>)
+}
+
+pub unsafe fn avx2_vmulpd(a: Array<f64, 4>, b: Array<f64, 4>) -> Array<f64, 4> {
+    X86.avx2.vmulpd'intrinsic(a, b).as(Array<f64, 4>)
+}
+
+pub unsafe fn avx2_vdivpd(a: Array<f64, 4>, b: Array<f64, 4>) -> Array<f64, 4> {
+    X86.avx2.vdivpd'intrinsic(a, b).as(Array<f64, 4>)
+}
+
+-- ============================================================================
+-- AVX-512 (512-bit)
+-- ============================================================================
+
+pub unsafe fn loadu_512(addr: usize) -> Array<u8, 64> {
+    X86.avx512.loadu_512'intrinsic(addr).as(Array<u8, 64>)
+}
+
+pub unsafe fn loada_512(addr: usize) -> Array<u8, 64> {
+    X86.avx512.loada_512'intrinsic(addr).as(Array<u8, 64>)
+}
+
+pub unsafe fn storeu_512(addr: usize, val: Array<u8, 64>) {
+    X86.avx512.storeu_512'intrinsic(addr, val)
+}
+
+pub unsafe fn storea_512(addr: usize, val: Array<u8, 64>) {
+    X86.avx512.storea_512'intrinsic(addr, val)
+}
+
+pub unsafe fn avx512_splat_epi8(val: u8) -> Array<u8, 64> {
+    X86.avx512.splat_epi8'intrinsic(val).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_splat_epi32(val: i32) -> Array<i32, 16> {
+    X86.avx512.splat_epi32'intrinsic(val).as(Array<i32, 16>)
+}
+
+pub unsafe fn avx512_splat_epi64(val: u64) -> Array<u64, 8> {
+    X86.avx512.splat_epi64'intrinsic(val).as(Array<u64, 8>)
+}
+
+pub unsafe fn vpcmpeqb_mask(a: Array<u8, 64>, b: Array<u8, 64>) -> u64 {
+    X86.avx512.vpcmpeqb_mask'intrinsic(a, b).as(u64)
+}
+
+pub unsafe fn vpcmpltu8_mask(a: Array<u8, 64>, b: Array<u8, 64>) -> u64 {
+    X86.avx512.vpcmpltu8_mask'intrinsic(a, b).as(u64)
+}
+
+pub unsafe fn vpcmpgtu8_mask(a: Array<u8, 64>, b: Array<u8, 64>) -> u64 {
+    X86.avx512.vpcmpgtu8_mask'intrinsic(a, b).as(u64)
+}
+
+pub unsafe fn vpcmpgtb_mask(a: Array<u8, 64>, b: Array<u8, 64>) -> u64 {
+    X86.avx512.vpcmpgtb_mask'intrinsic(a, b).as(u64)
+}
+
+pub unsafe fn vpandq(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpandq'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn vporq(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vporq'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn vpxorq(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpxorq'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpaddb(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpaddb'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpsubb(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpsubb'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpminub(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpminub'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpmaxub(a: Array<u8, 64>, b: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpmaxub'intrinsic(a, b).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpshufb(tbl: Array<u8, 64>, idx: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpshufb'intrinsic(tbl, idx).as(Array<u8, 64>)
+}
+
+pub unsafe fn vmovb2m(a: Array<u8, 64>) -> u64 {
+    X86.avx512.vmovb2m'intrinsic(a).as(u64)
+}
+
+pub unsafe fn avx512_vpsrl_nibble(a: Array<u8, 64>) -> Array<u8, 64> {
+    X86.avx512.vpsrl_nibble'intrinsic(a).as(Array<u8, 64>)
+}
+
+pub unsafe fn avx512_vpaddd(a: Array<i32, 16>, b: Array<i32, 16>) -> Array<i32, 16> {
+    X86.avx512.vpaddd'intrinsic(a, b).as(Array<i32, 16>)
+}
+
+pub unsafe fn avx512_vpsubd(a: Array<i32, 16>, b: Array<i32, 16>) -> Array<i32, 16> {
+    X86.avx512.vpsubd'intrinsic(a, b).as(Array<i32, 16>)
+}
+
+pub unsafe fn avx512_vaddpd(a: Array<f64, 8>, b: Array<f64, 8>) -> Array<f64, 8> {
+    X86.avx512.vaddpd'intrinsic(a, b).as(Array<f64, 8>)
+}
+
+pub unsafe fn avx512_vsubpd(a: Array<f64, 8>, b: Array<f64, 8>) -> Array<f64, 8> {
+    X86.avx512.vsubpd'intrinsic(a, b).as(Array<f64, 8>)
+}
+
+pub unsafe fn avx512_vmulpd(a: Array<f64, 8>, b: Array<f64, 8>) -> Array<f64, 8> {
+    X86.avx512.vmulpd'intrinsic(a, b).as(Array<f64, 8>)
+}
+
+pub unsafe fn avx512_vdivpd(a: Array<f64, 8>, b: Array<f64, 8>) -> Array<f64, 8> {
+    X86.avx512.vdivpd'intrinsic(a, b).as(Array<f64, 8>)
+}
+
+-- ============================================================================
+-- BMI1 & BMI2
+-- ============================================================================
+
+pub unsafe fn tzcnt64(x: u64) -> u64 {
+    X86.bmi1.tzcnt64'intrinsic(x).as(u64)
+}
+
+pub unsafe fn blsr64(x: u64) -> u64 {
+    X86.bmi1.blsr64'intrinsic(x).as(u64)
+}
+
+pub unsafe fn blsi64(x: u64) -> u64 {
+    X86.bmi1.blsi64'intrinsic(x).as(u64)
+}
+
+pub unsafe fn pext64(val: u64, mask: u64) -> u64 {
+    X86.bmi2.pext64'intrinsic(val, mask).as(u64)
+}
+
+pub unsafe fn pdep64(val: u64, mask: u64) -> u64 {
+    X86.bmi2.pdep64'intrinsic(val, mask).as(u64)
+}

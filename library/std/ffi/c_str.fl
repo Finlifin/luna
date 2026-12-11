@@ -1,0 +1,220 @@
+{-
+    C string FFI utilities (`std.ffi`):
+    - `NulErr` / `FromBytesWithNulErr`
+    - `CStr`: zero-copy borrowed NUL-terminated byte slice
+    - `CString<.A, .allocator>`: owned NUL-terminated byte string with
+      runtime-dependent allocator support
+    - `with_cstr`: stack-buffered zero-allocation helper for short C strings
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.text.{Utf8Err, str_data_addr}
+use collections.slice.Slice;
+use collections.vec.Vec;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+
+pub enum NulErr {
+    InteriorNul { pos: usize },
+}
+
+derive Clone, Copy, Eq, Debug for NulErr;
+
+pub enum FromBytesWithNulErr {
+    InteriorNul { pos: usize },
+    NotNulTerminated,
+}
+
+derive Clone, Copy, Eq, Debug for FromBytesWithNulErr;
+
+pub struct CStr {
+    raw_addr: usize,
+    raw_len: usize, -- byte count EXCLUDING the trailing NUL
+}
+
+derive Clone, Copy for CStr;
+
+impl CStr {
+    pub fn from_bytes_with_nul(bytes: Slice<u8>) -> !FromBytesWithNulErr Self {
+        let total = bytes.len();
+        if total == 0usize {
+            return error FromBytesWithNulErr.NotNulTerminated;
+        }
+        let base = bytes.as_addr();
+        let last = unsafe { builtin.mem.raw_read<u8>(base +% (total - 1usize)) };
+        if last != 0u8 {
+            return error FromBytesWithNulErr.NotNulTerminated;
+        }
+        var i: usize = 0usize;
+        let payload_len = total - 1usize;
+        while i < payload_len {
+            let b = unsafe { builtin.mem.raw_read<u8>(base +% i) };
+            if b == 0u8 {
+                return error FromBytesWithNulErr.InteriorNul { pos: i };
+            }
+            i = i + 1usize;
+        }
+        CStr {
+            raw_addr: base,
+            raw_len: payload_len,
+        }
+    }
+
+    pub unsafe fn from_ptr(ptr: *u8) -> Self {
+        let base = builtin.mem.ptr_addr<u8>(ptr);
+        var n: usize = 0usize;
+        while builtin.mem.raw_read<u8>(base +% n) != 0u8 {
+            n = n + 1usize;
+        }
+        CStr {
+            raw_addr: base,
+            raw_len: n,
+        }
+    }
+
+    pub pure fn len(self) -> usize {
+        self.raw_len
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.raw_len == 0usize
+    }
+
+    pub fn as_ptr(self) -> *u8 {
+        unsafe { builtin.mem.raw_ptr<u8>(self.raw_addr) }
+    }
+
+    pub fn as_addr(self) -> usize {
+        self.raw_addr
+    }
+
+    pub fn to_bytes(self) -> Slice<u8> {
+        unsafe { Slice<u8>.from_raw_parts(self.raw_addr, self.raw_len) }
+    }
+
+    pub fn to_bytes_with_nul(self) -> Slice<u8> {
+        unsafe { Slice<u8>.from_raw_parts(self.raw_addr, self.raw_len + 1usize) }
+    }
+
+    pub fn to_str(*self) -> &self !Utf8Err str {
+        let bytes = self.*.to_bytes();
+        builtin.text.validate_utf8(bytes)!;
+        if self.raw_len.* == 0usize {
+            return "";
+        }
+        unsafe { builtin.mem.borrow_str<u8>(self.*.as_ptr(), self.raw_addr.*, self.raw_len.*) }
+    }
+}
+
+pub struct CString
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl CString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_new(text: str) -> ![AllocErr, NulErr] Self {
+        let len = builtin.compiler.str_byte_length(text).as(usize);
+        let src = if len > 0usize { unsafe { str_data_addr(text) } } else { 0usize };
+        var i: usize = 0usize;
+        while i < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(src +% i) };
+            if b == 0u8 {
+                return error NulErr.InteriorNul { pos: i };
+            }
+            i = i + 1usize;
+        }
+        var buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(len + 1usize)!;
+        if len > 0usize {
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, len);
+            }
+        }
+        unsafe {
+            builtin.mem.raw_write<u8>(buf.as_addr() +% len, 0u8);
+            buf.ref.set_len(len + 1usize);
+        }
+        CString<.A = A, .allocator = alloc> { bytes: buf }
+    }
+
+    pub fn new(text: str) -> !DecideAllocErr(alloc) !NulErr Self {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            Self.try_new(text)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            Self.try_new(text)
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        let n = self.bytes.len();
+        if n == 0usize { 0usize } else { n - 1usize }
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.len() == 0usize
+    }
+
+    pub fn as_ptr(*self) -> *u8 {
+        unsafe { builtin.mem.raw_ptr<u8>(self.bytes.as_addr()) }
+    }
+
+    pub fn as_addr(*self) -> usize {
+        self.bytes.as_addr()
+    }
+
+    pub fn as_c_str(*self) -> CStr {
+        CStr {
+            raw_addr: self.bytes.as_addr(),
+            raw_len: self.len(),
+        }
+    }
+
+    pub fn as_bytes(*self) -> Slice<u8> {
+        unsafe { Slice<u8>.from_raw_parts(self.bytes.as_addr(), self.len()) }
+    }
+
+    pub fn into_bytes_with_nul(self) -> Vec<u8, .A = A, .allocator = alloc> {
+        self.bytes
+    }
+}
+
+{-
+    Invoke `f` with a NUL-terminated `*u8` view of `text`.
+    Uses a zero-allocation 4096-byte stack buffer for short strings and falls
+    back to `CString` for longer strings.
+-}
+pub fn with_cstr(text: str, f: %c fn(*u8) -> R) -> !NulErr R
+where
+    R: Type,
+    c: Type.vars.Closure,
+{
+    let len = builtin.compiler.str_byte_length(text).as(usize);
+    let src = if len > 0usize { unsafe { str_data_addr(text) } } else { 0usize };
+    if len < 4096usize {
+        var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+        let dst = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(stack_buf.ref.as_mut_ptr()) };
+        var i: usize = 0usize;
+        while i < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(src +% i) };
+            if b == 0u8 {
+                return error NulErr.InteriorNul { pos: i };
+            }
+            unsafe { builtin.mem.raw_write<u8>(dst +% i, b) };
+            i = i + 1usize;
+        }
+        unsafe { builtin.mem.raw_write<u8>(dst +% len, 0u8) };
+        let ptr = unsafe { builtin.mem.raw_ptr<u8>(dst) };
+        return f(ptr);
+    }
+    let owned = CString.new(text)!;
+    f(owned.as_ptr())
+}

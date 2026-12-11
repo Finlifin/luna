@@ -1,5 +1,5 @@
 use comparison.{Ord, Order}
-use mem_impl.raw;
+use mem.raw;
 use primitives.Type;
 use types.tuple.Tuple;
 

@@ -1,7 +1,7 @@
 use bindings.{str_byte, try_u32_to_char, try_u32_to_char_comptime}
-use mem_impl.array.Array;
-use mem_impl.raw;
-use mem_impl.slice.Slice;
+use mem.array.Array;
+use mem.raw;
+use mem.slice.Slice;
 use numeric.comparison.Eq;
 use numeric.int_methods;
 use numeric.math_ext;

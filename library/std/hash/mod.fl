@@ -1,0 +1,14 @@
+pub use builtin.hash.{BuildHasher, Hash, Hasher}
+pub use rapid.{
+    FastBuildHasher,
+    FastHasher,
+    RapidBuildHasher,
+    RapidHasher,
+    WyBuildHasher,
+    WyHasher,
+    rapid_hash_bytes,
+    rapid_hash_slice,
+    rapid_hash_str,
+    rapid_mix,
+}
+pub use sip.{DefaultHasher, RandomState}

@@ -1,0 +1,6 @@
+pub use binary_heap.BinaryHeap;
+pub use hash_map.{Entry, HashMap, HashMapIter, OccupiedEntry, VacantEntry}
+pub use hash_set.{HashSet, HashSetIter}
+pub use slice.{Slice, SliceBounds}
+pub use vec.{Vec, VecIter}
+pub use vec_deque.{VecDeque, VecDequeIter, VecDequeSlice}

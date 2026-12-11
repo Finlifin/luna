@@ -6,7 +6,7 @@ use bindings.{
     str_slice_comptime,
 }
 use primitives.{MemoryView, Type, bool, str, u64}
-use text_impl.bytes.TextBytes;
+use text.bytes.TextBytes;
 
 {-
     Finite list syntax observes the length before extracting elements in order.

@@ -1,7 +1,7 @@
 use List;
 use builtin.{Symbol, void}
 use definitions.common.{AttributeSpec, BuildErr, ItemHandle, is_reserved_name}
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
     Transactional draft builder for module declarations (`WL-05-19`).

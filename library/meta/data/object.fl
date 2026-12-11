@@ -1,9 +1,9 @@
 use List;
 use bindings;
 use builtin.{ExtendedVariadicCollector, Integer, Symbol, Type, bool, void}
-use ops_impl.ComptimeIndex;
-use reflection_impl.structure.reflect_record;
-use structs_impl;
+use ops.ComptimeIndex;
+use reflection.structure.reflect_record;
+use structs;
 
 pub use bindings.Object;
 

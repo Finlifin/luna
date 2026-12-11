@@ -17,14 +17,19 @@ use numeric.{
     math_intrinsics,
     prim_methods,
 };
-use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice};
+use mem.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice};
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
 use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
 use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, memory as memory_protocol, native_resources, ops, patterns, resources, traits}
 use range;
-use runtime_impl.{atomics as runtime_atomics, continuation as runtime_continuation, control as runtime_control};
-use text_impl.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
+use runtime.continuation as runtime_continuation;
+use text.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
 use types.{equality, error_result_ops, hashing, optional_ops, ordering, tuple}
+
+pub mod atomics;
+pub mod control;
+pub mod mem;
+pub mod text;
 
 pub use capability_effects.{HandleCapturingEffect, HandleEffect};
 pub use capability_errors.HandleError;
@@ -437,104 +442,6 @@ pub mod convert {
     pub use traits.Default;
 }
 
-pub mod mem {
-    pub use mem_impl.align.Align;
-    pub use mem_impl.layout.Layout;
-    pub use mem_impl.manually_drop.ManuallyDrop;
-    pub use mem_impl.marker.{TypeMarker, make_type_marker};
-    pub use mem_impl.maybe_uninit.MaybeUninit;
-    pub use mem_impl.non_null.NonNull;
-    pub use mem_impl.raw.{
-        MemoryView,
-        addresses_disjoint,
-        align_of,
-        align_of_val,
-        align_up_usize,
-        borrow_str,
-        checked_add_usize,
-        checked_mul_usize,
-        checked_stride_of,
-        checked_sub_usize,
-        compare_bytes,
-        copy,
-        copy_bytes,
-        copy_bytes_nonoverlapping,
-        copy_nonoverlapping,
-        drop,
-        drop_in_place,
-        forget,
-        null_ptr,
-        padding_add,
-        padding_offset,
-        padding_sub,
-        ptr_add,
-        ptr_addr,
-        ptr_align_offset,
-        ptr_byte_add,
-        ptr_byte_offset,
-        ptr_byte_offset_from,
-        ptr_byte_sub,
-        ptr_cast,
-        ptr_is_aligned,
-        ptr_is_null,
-        ptr_map_addr,
-        ptr_offset,
-        ptr_offset_from,
-        ptr_sub,
-        ptr_with_addr,
-        ptr_without_provenance,
-        ptr_wrapping_add,
-        ptr_wrapping_byte_offset,
-        ptr_wrapping_offset,
-        ptr_wrapping_sub,
-        raw_ptr,
-        raw_read,
-        raw_read_unaligned,
-        raw_volatile_read,
-        raw_volatile_write,
-        raw_write,
-        raw_write_unaligned,
-        read,
-        read_padding,
-        read_ptr,
-        read_unaligned,
-        replace,
-        set_bytes,
-        size_of,
-        size_of_val,
-        stride_of,
-        swap,
-        target,
-        transmute,
-        uninit_storage,
-        unwrap_manually_drop,
-        usize_max,
-        volatile_read,
-        volatile_write,
-        wrap_manually_drop,
-        write,
-        write_bytes,
-        write_padding,
-        write_ptr,
-        write_unaligned,
-        zeroed,
-        zeroed_storage,
-    };
-    pub use iterator_impl.SliceIter;
-    pub use slice.{
-        BinarySearch,
-        ChunksExactIter,
-        ChunksIter,
-        RChunksExactIter,
-        RChunksIter,
-        Slice,
-        SliceBounds,
-        SliceCopyLenErr,
-        WindowsIter,
-    };
-    pub use array.{Array, ArrayIter, VariadicArrayBuffer};
-}
-
 pub mod iterator {
     pub use iterator_impl.{
         ChainIterator,
@@ -631,63 +538,6 @@ pub mod fmt {
             write_padded_str_truncated,
         };
     }
-}
-
-pub mod text {
-    pub use char_methods.{
-        EncodeUtf16Err,
-        EncodeUtf8Err,
-        EscapeDebugIter,
-        EscapeDefaultIter,
-        EscapeUnicodeIter,
-        ToLowercaseIter,
-        ToUppercaseIter,
-    };
-    pub use text_bytes.{TextBytes, str_data_addr};
-    pub use text_iter.{
-        BytesIter,
-        CharIndicesIter,
-        CharsIter,
-        LinesIter,
-        MatchIndicesIter,
-        MatchesIter,
-        RMatchIndicesIter,
-        RMatchesIter,
-        RSplitIter,
-        RSplitNIter,
-        RSplitTerminatorIter,
-        SplitAsciiWhitespaceIter,
-        SplitInclusiveIter,
-        SplitIter,
-        SplitNIter,
-        SplitTerminatorIter,
-        SplitWhitespaceIter,
-    };
-    pub use text_parse.{
-        FromStr,
-        ParseBoolErr,
-        ParseCharErr,
-        ParseFloatErr,
-        ParseIntErr,
-        parse_bf16,
-        parse_bool,
-        parse_char,
-        parse_f16,
-        parse_f32,
-        parse_f64,
-        parse_i128_radix,
-        parse_u128_radix,
-    };
-    pub use text_utf8.{
-        Utf8Err,
-        decode_utf8_char,
-        decode_utf8_char_back,
-        from_utf8,
-        from_utf8_unchecked,
-        is_ascii_whitespace_byte,
-        is_unicode_whitespace,
-        validate_utf8,
-    };
 }
 
 pub mod math {
@@ -826,29 +676,6 @@ pub mod staging {
 pub mod capabilities {
     pub use capability_effects.{HandleCapturingEffect, HandleEffect};
     pub use capability_errors.HandleError;
-}
-
-pub mod atomics {
-    pub use runtime_atomics.{
-        atomic_cmpxchg,
-        atomic_cmpxchg_weak,
-        atomic_compiler_fence,
-        atomic_fence,
-        atomic_fetch_add,
-        atomic_fetch_and,
-        atomic_fetch_max,
-        atomic_fetch_min,
-        atomic_fetch_or,
-        atomic_fetch_sub,
-        atomic_fetch_xor,
-        atomic_load,
-        atomic_store,
-        atomic_swap,
-    };
-}
-
-pub mod control {
-    pub use runtime_control.{runtime_abort, runtime_panic};
 }
 
 pub mod prelude {

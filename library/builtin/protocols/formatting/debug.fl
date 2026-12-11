@@ -1,5 +1,5 @@
 use bindings.{str_byte, str_byte_length, usize_representation}
-use mem_impl.raw;
+use mem.raw;
 use primitives.*;
 use protocols.formatting.display.Display;
 use protocols.formatting.float;

@@ -1,7 +1,7 @@
 use List;
-use ast_impl.span.SourceSpan;
+use ast.span.SourceSpan;
 use builtin.{Symbol, Type, bool, str}
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 pub use definitions.fields.{
     AttributeSpec,

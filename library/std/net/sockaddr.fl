@@ -1,0 +1,300 @@
+use io.errors.IoErr;
+use net.addr.{Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6}
+use std.os.linux;
+use time.duration.Duration;
+
+{-
+    Low-level Linux x86-64 sockaddr encoding/decoding, errno mapping, and
+    shared socket option/control helpers for `std.net`.
+-}
+
+pub fn errno_to_net_err(res: i64) -> NetErr {
+    if res == -98 {
+        return NetErr.AddrInUse;
+    }
+    if res == -99 {
+        return NetErr.AddrNotAvailable;
+    }
+    if res == -111 {
+        return NetErr.ConnectionRefused;
+    }
+    if res == -104 {
+        return NetErr.ConnectionReset;
+    }
+    if res == -103 {
+        return NetErr.ConnectionAborted;
+    }
+    if res == -107 {
+        return NetErr.NotConnected;
+    }
+    if res == -110 {
+        return NetErr.TimedOut;
+    }
+    if res == -11 {
+        return NetErr.WouldBlock;
+    }
+    if res == -22 {
+        return NetErr.InvalidInput;
+    }
+    NetErr.Io(IoErr.Os(-res))
+}
+
+pub fn check_net(res: i64) -> !NetErr i64 {
+    if linux.is_syscall_err(res) {
+        return error errno_to_net_err(res);
+    }
+    res
+}
+
+pub struct RawSockAddr {
+    raw: Array<u8, 128>,
+}
+
+derive Clone, Copy for RawSockAddr;
+
+impl RawSockAddr {
+    pub fn zeroed() -> Self {
+        RawSockAddr { raw: unsafe { builtin.mem.zeroed<Array<u8, 128>>() } }
+    }
+
+    pub unsafe fn as_addr(*self) -> usize {
+        builtin.mem.ptr_addr<Array<u8, 128>>(self.raw)
+    }
+}
+
+unsafe fn write_be_u16_bytes(base: usize, offset: usize, val: u16) {
+    let hi = val'bitvec[8..16].as(u8);
+    let lo = val'bitvec[0..8].as(u8);
+    builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, offset), hi);
+    builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, offset + 1), lo);
+}
+
+unsafe fn read_be_u16_bytes(base: usize, offset: usize) -> u16 {
+    let hi = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, offset))'bitvec.as(u16);
+    let lo = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, offset + 1))'bitvec.as(u16);
+    builtin.math.bit_or<u16>(builtin.math.wrapping_shl<u16>(hi, 8), lo)
+}
+
+pub fn addr_domain(addr: SocketAddr) -> i32 {
+    addr match {
+        .v4(_) => linux.AF_INET.as(i32),
+        .v6(_) => linux.AF_INET6.as(i32),
+    }
+}
+
+pub fn encode_socket_addr(addr: SocketAddr, out: *RawSockAddr) -> u32 {
+    let base = unsafe { out.as_addr() };
+    unsafe { builtin.mem.set_bytes(base, 0, 128); }
+    addr match {
+        .v4(v4) => {
+            unsafe {
+                builtin.mem.raw_write<u16>(base, linux.AF_INET);
+                write_be_u16_bytes(base, 2, v4.port());
+            }
+            let octs = v4.ip().octets();
+            unsafe {
+                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 4), octs[0].*);
+                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 5), octs[1].*);
+                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 6), octs[2].*);
+                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 7), octs[3].*);
+            }
+            16u32
+        },
+        .v6(v6) => {
+            unsafe {
+                builtin.mem.raw_write<u16>(base, linux.AF_INET6);
+                write_be_u16_bytes(base, 2, v6.port());
+                builtin.mem.raw_write_unaligned<u32>(
+                    builtin.math.wrapping_add<usize>(base, 4),
+                    v6.flowinfo(),
+                );
+            }
+            let segs = v6.ip().segments();
+            var i: usize = 0;
+            while i < 8 {
+                unsafe { write_be_u16_bytes(base, 8 + i * 2, segs[i].*); }
+                i = i + 1;
+            }
+            unsafe {
+                builtin.mem.raw_write_unaligned<u32>(
+                    builtin.math.wrapping_add<usize>(base, 24),
+                    v6.scope_id(),
+                );
+            }
+            28u32
+        },
+    }
+}
+
+pub fn decode_socket_addr(raw: *RawSockAddr, len: u32) -> !NetErr SocketAddr {
+    let base = unsafe { raw.as_addr() };
+    if len < 2 {
+        return error NetErr.InvalidInput;
+    }
+    let family = unsafe { builtin.mem.raw_read<u16>(base) };
+    if family == linux.AF_INET {
+        if len < 16 {
+            return error NetErr.InvalidInput;
+        }
+        let port = unsafe { read_be_u16_bytes(base, 2) };
+        let b0 = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, 4)) };
+        let b1 = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, 5)) };
+        let b2 = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, 6)) };
+        let b3 = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, 7)) };
+        return SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(b0, b1, b2, b3), port));
+    }
+    if family == linux.AF_INET6 {
+        if len < 28 {
+            return error NetErr.InvalidInput;
+        }
+        let port = unsafe { read_be_u16_bytes(base, 2) };
+        let flow = unsafe {
+            builtin.mem.raw_read_unaligned<u32>(builtin.math.wrapping_add<usize>(base, 4))
+        };
+        let s0 = unsafe { read_be_u16_bytes(base, 8) };
+        let s1 = unsafe { read_be_u16_bytes(base, 10) };
+        let s2 = unsafe { read_be_u16_bytes(base, 12) };
+        let s3 = unsafe { read_be_u16_bytes(base, 14) };
+        let s4 = unsafe { read_be_u16_bytes(base, 16) };
+        let s5 = unsafe { read_be_u16_bytes(base, 18) };
+        let s6 = unsafe { read_be_u16_bytes(base, 20) };
+        let s7 = unsafe { read_be_u16_bytes(base, 22) };
+        let scope = unsafe {
+            builtin.mem.raw_read_unaligned<u32>(builtin.math.wrapping_add<usize>(base, 24))
+        };
+        let ip = Ipv6Addr.new(s0, s1, s2, s3, s4, s5, s6, s7);
+        return SocketAddr.v6(SocketAddrV6.new(ip, port, flow, scope));
+    }
+    error NetErr.InvalidInput
+}
+
+pub fn encode_unix_addr(path: str, out: *RawSockAddr) -> !NetErr u32 {
+    let plen = builtin.compiler.str_byte_length(path);
+    if plen == 0 or plen >= 108 {
+        return error NetErr.InvalidInput;
+    }
+    let base = unsafe { out.as_addr() };
+    unsafe {
+        builtin.mem.set_bytes(base, 0, 128);
+        builtin.mem.raw_write<u16>(base, linux.AF_UNIX);
+    }
+    var i: u64 = 0;
+    while i < plen {
+        let b = path.byte(i) match {
+            v? => v,
+            null => return error NetErr.InvalidInput,
+        };
+        if b == 0 {
+            return error NetErr.InvalidInput;
+        }
+        let off = builtin.compiler.try_u64_to_usize(i + 2) match {
+            v? => v,
+            null => return error NetErr.InvalidInput,
+        };
+        unsafe {
+            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, off), b);
+        }
+        i = i + 1;
+    }
+    (plen + 3)'bitvec[0..32].as(u32)
+}
+
+pub fn set_sockopt_i32(fd: i32, level: i32, opt: i32, val: i32) -> !NetErr void {
+    var v: i32 = val;
+    let addr = unsafe { builtin.mem.ptr_addr<i32>(v.ref) };
+    let _ = check_net(unsafe { linux.setsockopt(fd, level, opt, addr, 4u32) })!;
+}
+
+pub fn get_sockopt_i32(fd: i32, level: i32, opt: i32) -> !NetErr i32 {
+    var v: i32 = 0;
+    var vlen: u32 = 4;
+    let val_addr = unsafe { builtin.mem.ptr_addr<i32>(v.ref) };
+    let len_addr = unsafe { builtin.mem.ptr_addr<u32>(vlen.ref) };
+    let _ = check_net(unsafe { linux.getsockopt(fd, level, opt, val_addr, len_addr) })!;
+    v
+}
+
+pub fn set_sock_timeout(fd: i32, opt: i32, dur: ?Duration) -> !NetErr void {
+    var tv = dur match {
+        d? => {
+            if d.is_zero() {
+                return error NetErr.InvalidInput;
+            }
+            let secs = d.as_secs()'bitvec.as(i64);
+            let usecs: i64 = (d.subsec_nanos() / 1000).as(i64);
+            let eff_usecs: i64 = if secs == 0 and usecs == 0 { 1 } else { usecs };
+            linux.Timeval.new(secs, eff_usecs)
+        },
+        null => linux.Timeval.new(0, 0),
+    };
+    let addr = unsafe { builtin.mem.ptr_addr<linux.Timeval>(tv.ref) };
+    let _ = check_net(unsafe { linux.setsockopt(fd, linux.SOL_SOCKET, opt, addr, 16u32) })!;
+}
+
+pub fn get_sock_timeout(fd: i32, opt: i32) -> !NetErr ?Duration {
+    var tv = linux.Timeval.new(0, 0);
+    var vlen: u32 = 16;
+    let val_addr = unsafe { builtin.mem.ptr_addr<linux.Timeval>(tv.ref) };
+    let len_addr = unsafe { builtin.mem.ptr_addr<u32>(vlen.ref) };
+    let _ = check_net(unsafe { linux.getsockopt(fd, linux.SOL_SOCKET, opt, val_addr, len_addr) })!;
+    let secs = tv.secs();
+    let usecs = tv.usecs();
+    if secs <= 0 and usecs <= 0 {
+        return null;
+    }
+    let s_u64: u64 = if secs > 0 { secs'bitvec.as(u64) } else { 0 };
+    let ns_u32: u32 = if usecs > 0 { (usecs * 1000)'bitvec[0..32].as(u32) } else { 0 };
+    Duration.new(s_u64, ns_u32)
+}
+
+pub fn set_fd_nonblocking(fd: i32, nonblocking: bool) -> !NetErr void {
+    let cur = check_net(linux.fcntl(fd, linux.F_GETFL, 0))!;
+    let cur_u64 = cur'bitvec.as(u64);
+    let nb_u64 = linux.nonblock.as(i64)'bitvec.as(u64);
+    let next: u64 = if nonblocking {
+        builtin.math.bit_or<u64>(cur_u64, nb_u64)
+    } else {
+        let inv = builtin.math.bit_xor<u64>(18446744073709551615u64, nb_u64);
+        builtin.math.bit_and<u64>(cur_u64, inv)
+    };
+    let _ = check_net(linux.fcntl(fd, linux.F_SETFL, next))!;
+}
+
+pub fn dup_fd_cloexec(fd: i32) -> !NetErr i64 {
+    check_net(linux.fcntl(fd, linux.F_DUPFD_CLOEXEC, 0))
+}
+
+pub fn take_fd_error(fd: i32) -> !NetErr ?NetErr {
+    let code = get_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_ERROR)!;
+    if code == 0 {
+        return null;
+    }
+    errno_to_net_err(-(code.as(i64)))
+}
+
+pub fn shutdown_fd(fd: i32, how: Shutdown) -> !NetErr void {
+    let flag: i32 = how match {
+        .read => linux.SHUT_RD,
+        .write => linux.SHUT_WR,
+        .both => linux.SHUT_RDWR,
+    };
+    let _ = check_net(linux.shutdown(fd, flag))!;
+}
+
+pub fn get_local_socket_addr(fd: i32) -> !NetErr SocketAddr {
+    var storage = RawSockAddr.zeroed();
+    var slen: u32 = 128;
+    let addr_ptr = unsafe { storage.ref.as_addr() };
+    let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(slen.ref) };
+    let _ = check_net(unsafe { linux.getsockname(fd, addr_ptr, len_ptr) })!;
+    decode_socket_addr(storage.ref, slen)
+}
+
+pub fn get_peer_socket_addr(fd: i32) -> !NetErr SocketAddr {
+    var storage = RawSockAddr.zeroed();
+    var slen: u32 = 128;
+    let addr_ptr = unsafe { storage.ref.as_addr() };
+    let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(slen.ref) };
+    let _ = check_net(unsafe { linux.getpeername(fd, addr_ptr, len_ptr) })!;
+    decode_socket_addr(storage.ref, slen)
+}

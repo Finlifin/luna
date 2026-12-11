@@ -1,5 +1,5 @@
 use List;
-use ast_impl.span.SourceSpan;
+use ast.span.SourceSpan;
 use builtin.{Any, Integer, Symbol, Type, bool, void}
 use code.types.{
     ArmCode,

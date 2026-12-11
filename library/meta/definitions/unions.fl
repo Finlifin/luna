@@ -1,7 +1,7 @@
 use List;
 use builtin.{Integer, Symbol, Type, bool, void}
 use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name, validate_symbol_names}
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
     Transactional draft builder for C-ABI unions (`WL-05-18`).

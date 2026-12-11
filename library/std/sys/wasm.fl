@@ -5,9 +5,9 @@
     over linear memory so collections, `String`, `Box`, `Rc`, `Arc`, and `fmt`
     work cleanly without libc or WASI.
 -}
-use io_impl.errors.IoErr;
-use mem_impl.allocator.AllocErr;
-use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+use io.errors.IoErr;
+use mem.allocator.AllocErr;
+use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
 
 pub pure comptime fn os_page_size() -> usize {
     65536usize

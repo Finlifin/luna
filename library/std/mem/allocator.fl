@@ -1,0 +1,310 @@
+use builtin.fmt.Debug;
+use mem.layout.Layout;
+use mem.slab;
+use sys;
+
+{-
+    Allocator errors, raw memory block metadata, Allocator protocol, and the
+    default OS-backed SystemAllocator.
+
+    On x86-64, SystemAllocator delegates directly to `MimAllocator` (2 MiB
+    aligned segregated slab segments + `PageAllocator` `mmap`/`mremap`) with
+    zero libc dependency. Non-x86-64 targets retain the legacy `linux.alloc`
+    fallback. RawBlock holds an address and Layout without implicit drop so
+    owned wrappers like Box<T> and Vec<T> manage lifetimes explicitly.
+-}
+pub enum AllocErr {
+    OutOfMemory,
+    InvalidLayout,
+}
+
+derive Clone, Copy, Eq, Debug for AllocErr;
+
+pub struct RawBlock {
+    raw_addr: usize,
+    raw_layout: Layout,
+}
+
+derive Clone, Copy for RawBlock;
+
+impl RawBlock {
+    pub pure fn dangling(layout: Layout) -> ?Self {
+        let align = layout.byte_alignment_usize() match {
+            found? => found,
+            null => return null,
+        }
+        if align == 0 {
+            return null;
+        }
+        RawBlock {
+            raw_addr: align,
+            raw_layout: layout,
+        }
+    }
+
+    pub pure fn from_raw_parts(addr: usize, layout: Layout) -> Self {
+        RawBlock {
+            raw_addr: addr,
+            raw_layout: layout,
+        }
+    }
+
+    pub pure fn address(self) -> usize {
+        self.raw_addr
+    }
+
+    pub unsafe fn ptr(self) -> *u8 {
+        builtin.mem.raw_ptr<u8>(self.raw_addr)
+    }
+
+    pub pure fn layout(self) -> Layout {
+        self.raw_layout
+    }
+
+    pub pure fn byte_size(self) -> u64 {
+        self.raw_layout.byte_size()
+    }
+
+    pub pure fn is_empty(self) -> bool {
+        self.raw_layout.byte_size() == 0
+    }
+}
+
+pub trait Allocator {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        self
+    }
+
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system();
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system();
+
+    unsafe fn deallocate(*self, block: RawBlock)
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system();
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock
+    where
+        outcomes
+            modify(Self.as(Allocator).alloc_state_view(self))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system();
+}
+
+pub struct SystemAllocator {
+    const GLOBAL: SystemAllocator = SystemAllocator {};
+    pub const default: *SystemAllocator = GLOBAL.ref;
+}
+
+derive Clone, Copy for SystemAllocator;
+
+impl Splice for SystemAllocator {
+    assoc RuntimeTarget: Type = SystemAllocator;
+
+    fn splice(comptime data: SystemAllocator) -> SystemAllocator {
+        SystemAllocator {}
+    }
+}
+
+pub typealias DefaultAllocator = SystemAllocator;
+
+pub struct Id
+where
+    quote value: lift Type.vars.Any,
+{}
+
+pub pure comptime fn is_default_allocator(quote allocator: lift Type.vars.Any) -> bool {
+    Id<allocator> == Id<DefaultAllocator.default>
+}
+
+pub pure comptime fn DecideAllocErr(quote allocator: lift Type.vars.Any) -> meta.List<Type> {
+    if Id<allocator> == Id<DefaultAllocator.default> {
+        []
+    } else {
+        [AllocErr]
+    }
+}
+
+pub fn deliver_alloc(result: !AllocErr T) -> !DecideAllocErr(allocator) T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result match {
+            value! => value,
+            error _ => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+fn valid_usize_layout(layout: Layout) -> bool {
+    let has_size = layout.byte_size_usize() match {
+        _? => true,
+        null => false,
+    }
+    if not has_size {
+        return false;
+    }
+    layout.byte_alignment_usize() match {
+        align? => align != 0,
+        null => false,
+    }
+}
+
+fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
+    if not valid_usize_layout(layout) {
+        return error AllocErr.InvalidLayout;
+    }
+    if layout.byte_size() == 0 {
+        return RawBlock.dangling(layout) match {
+            empty? => empty,
+            null => error AllocErr.InvalidLayout,
+        }
+    }
+    let size = layout.byte_size_usize() match {
+        s? => s,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let align = layout.byte_alignment_usize() match {
+        a? => a,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let addr = unsafe { sys.heap_alloc(size, align) }
+    if addr == 0 {
+        return error AllocErr.OutOfMemory;
+    }
+    RawBlock {
+        raw_addr: addr,
+        raw_layout: layout,
+    }
+}
+
+fn fallback_deallocate(block: RawBlock) {
+    let size = block.layout().byte_size_usize() match {
+        s? => s,
+        null => return,
+    };
+    if size == 0 or block.address() == 0 {
+        return;
+    }
+    let align = block.layout().byte_alignment_usize() match {
+        a? => a,
+        null => return,
+    };
+    unsafe {
+        sys.heap_dealloc(block.address(), size, align);
+    }
+}
+
+unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
+    if not valid_usize_layout(new_layout) {
+        return error AllocErr.InvalidLayout;
+    }
+    let new_size = new_layout.byte_size_usize() match {
+        bytes? => bytes,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let old_size = block.layout().byte_size_usize() match {
+        bytes? => bytes,
+        null => return error AllocErr.InvalidLayout,
+    };
+    if new_size == 0 {
+        fallback_deallocate(block);
+        return RawBlock.dangling(new_layout) match {
+            empty? => empty,
+            null => error AllocErr.InvalidLayout,
+        };
+    }
+    let new_block = fallback_allocate(new_layout)!;
+    let copy_count = if old_size < new_size {
+        old_size
+    } else {
+        new_size
+    };
+    if copy_count > 0 {
+        builtin
+            .mem
+            .copy_bytes_nonoverlapping(
+                new_block.address(),
+                block.address(),
+                copy_count,
+            );
+    }
+    fallback_deallocate(block);
+    new_block
+}
+
+impl Allocator for SystemAllocator {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            slab.mim_allocate(layout)
+        } else {
+            fallback_allocate(layout)
+        }
+    }
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            slab.mim_allocate_zeroed(layout)
+        } else {
+            let block = fallback_allocate(layout)!;
+            let size = layout.byte_size_usize() match {
+                bytes? => bytes,
+                null => {
+                    fallback_deallocate(block);
+                    return error AllocErr.InvalidLayout;
+                },
+            };
+            if size > 0 {
+                unsafe {
+                    builtin.mem.set_bytes(block.address(), 0, size);
+                }
+            }
+            block
+        }
+    }
+
+    unsafe fn deallocate(*self, block: RawBlock) {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            slab.mim_deallocate(block);
+        } else {
+            fallback_deallocate(block);
+        }
+    }
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            slab.mim_reallocate(block, new_layout)
+        } else {
+            fallback_reallocate(block, new_layout)
+        }
+    }
+}

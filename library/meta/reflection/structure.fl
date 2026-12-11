@@ -1,0 +1,1134 @@
+use List;
+use ast.span.SourceSpan;
+use bindings;
+use bindings.Object;
+use builtin.{Integer, Symbol, Type, bool, str, u128, u64, u8, usize}
+
+{-
+    Observe declaration order through the checked Type value. Reflection grants
+    neither field access nor layout permission and does not unfold opaque heads.
+    Enum paths consist of Symbol segments, not encoded discriminants.
+-}
+pub use bindings.declaration_span;
+pub use bindings.enum_bit_base_type;
+pub use bindings.enum_bit_masks;
+pub use bindings.enum_bit_offsets;
+pub use bindings.enum_bit_values;
+pub use bindings.enum_bit_width;
+pub use bindings.enum_group_paths;
+pub use bindings.enum_symbol_values;
+pub use bindings.enum_variant_attributes;
+pub use bindings.enum_variant_field_names;
+pub use bindings.enum_variant_field_spans;
+pub use bindings.enum_variant_field_types;
+pub use bindings.enum_variant_paths;
+pub use bindings.enum_variant_shapes;
+pub use bindings.enum_variant_spans;
+pub use bindings.record_field_names;
+pub use bindings.record_field_spans;
+pub use bindings.record_field_types;
+pub use bindings.struct_field_attributes;
+pub use bindings.struct_field_names;
+pub use bindings.struct_field_spans;
+pub use bindings.struct_field_types;
+pub use bindings.type_id;
+pub use bindings.type_name;
+
+{-
+    Extract the unqualified head declaration name from a canonical `type_name`
+    string (stripping package/module prefixes and trailing `<...>` arguments).
+-}
+pub pure comptime fn short_name_from_type_name(full: str) -> str {
+    let len = builtin.compiler.str_byte_length_comptime(full);
+    var end: u64 = len;
+    var i: u64 = 0u64;
+    while i < len {
+        builtin.compiler.str_byte_comptime(full, i) match {
+            b? => {
+                if b == 60u8 {
+                    end = i;
+                    break;
+                }
+            },
+            null => break,
+        }
+        i = i + 1u64;
+    }
+    var start: u64 = 0u64;
+    var j: u64 = 0u64;
+    while j < end {
+        builtin.compiler.str_byte_comptime(full, j) match {
+            b? => {
+                if b == 46u8 {
+                    start = j + 1u64;
+                }
+            },
+            null => break,
+        }
+        j = j + 1u64;
+    }
+    builtin.compiler.str_slice_comptime(full, start, end) match {
+        short? => short,
+        null => full,
+    }
+}
+
+pub pure comptime fn type_short_name(subject: Type) -> str {
+    short_name_from_type_name(bindings.type_name(subject))
+}
+
+{- Structured layout representation descriptor returned by Type.repr_of. -}
+pub enum TypeRepr {
+    standard,
+    c_abi,
+    byte_packed,
+    bit_packed(usize),
+    transparent(Type),
+    tagless_enum,
+    tagged_enum {
+        tag_type: Type,
+        tag_offset: usize,
+    },
+    niche_enum {
+        niche_carrier: Type,
+    },
+    custom_aligned(usize),
+}
+
+{- Structured layout query failure categories. -}
+pub enum LayoutErr {
+    NotRuntimeRepresentable,
+    UnsizedType,
+    UnresolvedType,
+    MissingField,
+    BitAlignedFieldNotByteAddressable,
+    NotAnEnum,
+    NoBitFieldLayout,
+}
+
+{- Structured reflection failures returned by reflect_* entry points. -}
+pub enum ReflectErr {
+    NotStruct,
+    NotRecord,
+    NotEnum,
+    NotUnion,
+    NotNewtype,
+    NotTuple,
+    NotFunction,
+    NotTrait,
+    NotImpl,
+    NotModule,
+    GenericTemplate,
+    MissingField,
+    InvalidVariant,
+    ComptimeOnlyType,
+    OpaqueTypeNotInspectable,
+    AttributeNotFound,
+}
+
+{- Three-tier Flurry visibility scope (docs/code-organization/visibility.md). -}
+pub enum Visibility {
+    public,
+    package,
+    module_private,
+}
+
+{- Typed argument value carried by reflected or builder-authored attributes. -}
+pub enum AttributeArg {
+    bool_lit(bool),
+    int_lit(Integer),
+    str_lit(str),
+    symbol_lit(Symbol),
+    type_val(Type),
+    usize_lit(usize),
+    object_val(Object),
+}
+
+{- Single entry from a declaration's merged `target'attribute` Object. -}
+pub struct AttributeInfo {
+    raw_key: ?Symbol,
+    raw_index: Integer,
+    raw_value_type: Type,
+    raw_entry: Object,
+}
+
+impl AttributeInfo {
+    pub pure comptime fn key(self) -> ?Symbol {
+        self.raw_key
+    }
+
+    pub pure comptime fn index(self) -> Integer {
+        self.raw_index
+    }
+
+    pub pure comptime fn ValueType(self) -> Type {
+        self.raw_value_type
+    }
+
+    pub pure comptime fn entry_object(self) -> Object {
+        self.raw_entry
+    }
+
+    pub pure comptime fn as_bool(self) -> ?bool {
+        self.raw_entry.value<bool>(0)
+    }
+
+    pub pure comptime fn as_int(self) -> ?Integer {
+        self.raw_entry.value<Integer>(0)
+    }
+
+    pub pure comptime fn as_str(self) -> ?str {
+        self.raw_entry.value<str>(0)
+    }
+
+    pub pure comptime fn as_symbol(self) -> ?Symbol {
+        self.raw_entry.value<Symbol>(0)
+    }
+
+    pub pure comptime fn as_type(self) -> ?Type {
+        self.raw_entry.value<Type>(0)
+    }
+
+    pub pure comptime fn as_usize(self) -> ?usize {
+        self.raw_entry.value<usize>(0)
+    }
+
+    pub pure comptime fn as_object(self) -> ?Object {
+        self.raw_entry.value<Object>(0)
+    }
+}
+
+{- Declaration-order field descriptor for structs, anonymous records, and enum variants. -}
+pub struct FieldInfo {
+    raw_name: ?Symbol,
+    raw_index: Integer,
+    raw_field_type: Type,
+    raw_byte_offset: ?usize,
+    raw_span: SourceSpan,
+}
+
+impl FieldInfo {
+    pub pure comptime fn FieldType(self) -> Type {
+        self.raw_field_type
+    }
+
+    pub pure comptime fn name(self) -> ?Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn has_name(self) -> bool {
+        self.raw_name match {
+            _? => true,
+            null => false,
+        }
+    }
+
+    pub pure comptime fn index(self) -> Integer {
+        self.raw_index
+    }
+
+    pub pure comptime fn byte_offset(self) -> ?usize {
+        self.raw_byte_offset
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn field_type(self) -> Type {
+        self.raw_field_type
+    }
+}
+
+pub struct RecordInfo {
+    raw_subject: Type,
+    raw_fields: List<FieldInfo>,
+    raw_span: SourceSpan,
+}
+
+impl RecordInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn fields(self) -> List<FieldInfo> {
+        self.raw_fields
+    }
+
+    pub pure comptime fn field_count(self) -> Integer {
+        self.raw_fields.len()
+    }
+
+    pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
+        let count = self.raw_fields.len();
+        for index in 0..count {
+            let field = self.raw_fields[index];
+            field.raw_name match {
+                sym? => {
+                    if sym == target {
+                        return field;
+                    }
+                },
+                null => {},
+            }
+        }
+        null
+    }
+
+    pub pure comptime fn field_names(self) -> List<Symbol> {
+        bindings.record_field_names(self.raw_subject)
+    }
+
+    pub pure comptime fn field_types(self) -> List<Type> {
+        bindings.record_field_types(self.raw_subject)
+    }
+
+    pub pure comptime fn field_offset_of(self, field: Symbol) -> usize {
+        Type.field_offset_of(self.raw_subject, field)
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub struct StructInfo {
+    raw_subject: Type,
+    raw_fields: List<FieldInfo>,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl StructInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn fields(self) -> List<FieldInfo> {
+        self.raw_fields
+    }
+
+    pub pure comptime fn field_count(self) -> Integer {
+        self.raw_fields.len()
+    }
+
+    pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
+        let count = self.raw_fields.len();
+        for index in 0..count {
+            let field = self.raw_fields[index];
+            field.raw_name match {
+                sym? => {
+                    if sym == target {
+                        return field;
+                    }
+                },
+                null => {},
+            }
+        }
+        null
+    }
+
+    pub pure comptime fn field_offset_of(self, field: Symbol) -> usize {
+        Type.field_offset_of(self.raw_subject, field)
+    }
+
+    pub pure comptime fn packed_mode(self) -> ?Symbol {
+        self.raw_subject.packed_mode()
+    }
+
+    pub pure comptime fn explicit_align(self) -> ?usize {
+        self.raw_subject.explicit_align()
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- All six enum variant shapes from docs/type/user-defined-types/enums.md. -}
+pub enum VariantKind {
+    unit,
+    tuple,
+    named,
+    pattern_variant,
+    expr_variant,
+    sub_enum,
+}
+
+pub enum EnumEncoding {
+    ordinary,
+    symbol_enum,
+    fixed_bits,
+}
+
+pub struct VariantInfo {
+    raw_path: List<Symbol>,
+    raw_name: Symbol,
+    raw_index: Integer,
+    raw_kind: VariantKind,
+    raw_fields: List<FieldInfo>,
+    raw_symbol_code: ?Symbol,
+    raw_bit_mask: ?Integer,
+    raw_bit_value: ?Integer,
+    raw_bit_offsets: List<Integer>,
+    raw_sub_enum_type: ?Type,
+    raw_pattern_or_expr_source: ?str,
+    raw_span: SourceSpan,
+}
+
+impl VariantInfo {
+    pub pure comptime fn path(self) -> List<Symbol> {
+        self.raw_path
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.raw_name
+    }
+
+    pub pure comptime fn index(self) -> Integer {
+        self.raw_index
+    }
+
+    pub pure comptime fn kind(self) -> VariantKind {
+        self.raw_kind
+    }
+
+    pub pure comptime fn fields(self) -> List<FieldInfo> {
+        self.raw_fields
+    }
+
+    pub pure comptime fn field_count(self) -> Integer {
+        self.raw_fields.len()
+    }
+
+    pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
+        let count = self.raw_fields.len();
+        for index in 0..count {
+            let field = self.raw_fields[index];
+            field.raw_name match {
+                sym? => {
+                    if sym == target {
+                        return field;
+                    }
+                },
+                null => {},
+            }
+        }
+        null
+    }
+
+    pub pure comptime fn symbol_code(self) -> ?Symbol {
+        self.raw_symbol_code
+    }
+
+    pub pure comptime fn bit_mask(self) -> ?Integer {
+        self.raw_bit_mask
+    }
+
+    pub pure comptime fn bit_value(self) -> ?Integer {
+        self.raw_bit_value
+    }
+
+    pub pure comptime fn bit_offsets(self) -> List<Integer> {
+        self.raw_bit_offsets
+    }
+
+    pub pure comptime fn SubEnumType(self) -> ?Type {
+        self.raw_sub_enum_type
+    }
+
+    pub pure comptime fn pattern_or_expr_source(self) -> ?str {
+        self.raw_pattern_or_expr_source
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+pub struct EnumInfo {
+    raw_subject: Type,
+    raw_groups: List<List<Symbol>>,
+    raw_variants: List<VariantInfo>,
+    raw_encoding: EnumEncoding,
+    raw_bit_width: ?Integer,
+    raw_bit_base_type: ?Type,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl EnumInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn groups(self) -> List<List<Symbol>> {
+        self.raw_groups
+    }
+
+    pub pure comptime fn variants(self) -> List<VariantInfo> {
+        self.raw_variants
+    }
+
+    pub pure comptime fn variant_count(self) -> Integer {
+        self.raw_variants.len()
+    }
+
+    pub pure comptime fn variant_by_name(self, target: Symbol) -> ?VariantInfo {
+        let count = self.raw_variants.len();
+        for index in 0..count {
+            let variant = self.raw_variants[index];
+            if variant.raw_name == target {
+                return variant;
+            }
+        }
+        null
+    }
+
+    pub pure comptime fn encoding(self) -> EnumEncoding {
+        self.raw_encoding
+    }
+
+    pub pure comptime fn bit_width(self) -> ?Integer {
+        self.raw_bit_width
+    }
+
+    pub pure comptime fn BitBaseType(self) -> ?Type {
+        self.raw_bit_base_type
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Reflected nominal newtype descriptor. -}
+pub struct NewtypeInfo {
+    raw_subject: Type,
+    raw_underlying: Type,
+    raw_attributes: List<AttributeInfo>,
+    raw_span: SourceSpan,
+}
+
+impl NewtypeInfo {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn UnderlyingType(self) -> Type {
+        self.raw_underlying
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+}
+
+{- Inspect every entry in `subject'attribute` in declaration/merge order. -}
+pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
+    let raw = subject'attribute;
+    let count = raw.length();
+    var out: List<AttributeInfo> = [];
+    var index: Integer = 0;
+    while index < count {
+        out.append(AttributeInfo {
+            raw_key: raw.key(index),
+            raw_index: index,
+            raw_value_type: raw.EntryType(index),
+            raw_entry: raw.slice(index, index + 1),
+        });
+        index += 1;
+    }
+    out
+}
+
+{- Look up the last merged attribute entry matching `key` on `subject`. -}
+pub pure comptime fn get_attribute(subject: Type, key: Symbol) -> ?AttributeInfo {
+    let attrs = attributes_of(subject);
+    let count = attrs.len();
+    var found: ?AttributeInfo = null;
+    var index: Integer = 0;
+    while index < count {
+        let info = attrs[index];
+        info.raw_key match {
+            sym? => {
+                if sym == key {
+                    found = info;
+                }
+            },
+            null => {},
+        }
+        index += 1;
+    }
+    found
+}
+
+pure comptime fn build_field_list(
+    names: List<Symbol>,
+    types: List<Type>,
+    spans: List<SourceSpan>,
+    fallback_span: SourceSpan,
+) -> List<FieldInfo> {
+    var fields: List<FieldInfo> = [];
+    let count = types.len();
+    for index in 0..count {
+        let span = spans.get(index) match {
+            s? => s,
+            null => fallback_span,
+        };
+        fields.append(FieldInfo {
+            raw_name: names.get(index),
+            raw_index: index,
+            raw_field_type: types[index],
+            raw_byte_offset: null,
+            raw_span: span,
+        });
+    }
+    fields
+}
+
+pub pure comptime fn reflect_record(subject: Type) -> !ReflectErr RecordInfo {
+    if not Type.predicates.is_anonymous_record(subject) {
+        return error ReflectErr.NotRecord;
+    }
+    let decl_span = bindings.declaration_span(subject);
+    let names = bindings.record_field_names(subject);
+    let types = bindings.record_field_types(subject);
+    let spans = bindings.record_field_spans(subject);
+    RecordInfo {
+        raw_subject: subject,
+        raw_fields: build_field_list(names, types, spans, decl_span),
+        raw_span: decl_span,
+    }
+}
+
+pub pure comptime fn reflect_struct(subject: Type) -> !ReflectErr StructInfo {
+    if not Type.predicates.is_struct(subject) {
+        return error ReflectErr.NotStruct;
+    }
+    let decl_span = bindings.declaration_span(subject);
+    let names = bindings.struct_field_names(subject);
+    let types = bindings.struct_field_types(subject);
+    let spans = bindings.struct_field_spans(subject);
+    StructInfo {
+        raw_subject: subject,
+        raw_fields: build_field_list(names, types, spans, decl_span),
+        raw_attributes: attributes_of(subject),
+        raw_span: decl_span,
+    }
+}
+
+pure comptime fn parse_variant_kind(shape: Symbol) -> VariantKind {
+    if shape == .unit {
+        return VariantKind.unit;
+    }
+    if shape == .tuple {
+        return VariantKind.tuple;
+    }
+    if shape == .pattern {
+        return VariantKind.pattern_variant;
+    }
+    if shape == .expr {
+        return VariantKind.expr_variant;
+    }
+    if shape == .sub_enum {
+        return VariantKind.sub_enum;
+    }
+    VariantKind.named
+}
+
+pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
+    if not Type.predicates.is_enum(subject) {
+        return error ReflectErr.NotEnum;
+    }
+    let decl_span = bindings.declaration_span(subject);
+    let groups = bindings.enum_group_paths(subject);
+    let paths = bindings.enum_variant_paths(subject);
+    let shapes = bindings.enum_variant_shapes(subject);
+    let names = bindings.enum_variant_field_names(subject);
+    let types = bindings.enum_variant_field_types(subject);
+    let v_spans = bindings.enum_variant_spans(subject);
+    let vf_spans = bindings.enum_variant_field_spans(subject);
+    var variants: List<VariantInfo> = [];
+    let vcount = paths.len();
+    for v in 0..vcount {
+        let path = paths[v];
+        let vname = path.last() match {
+            sym? => sym,
+            null => .unknown,
+        };
+        let kind = parse_variant_kind(shapes[v]);
+        let vspan = v_spans.get(v) match {
+            s? => s,
+            null => decl_span,
+        };
+        let fspans = vf_spans.get(v) match {
+            ls? => ls,
+            null => [],
+        };
+        variants.append(VariantInfo {
+            raw_path: path,
+            raw_name: vname,
+            raw_index: v,
+            raw_kind: kind,
+            raw_fields: build_field_list(names[v], types[v], fspans, vspan),
+            raw_symbol_code: null,
+            raw_bit_mask: null,
+            raw_bit_value: null,
+            raw_bit_offsets: [],
+            raw_sub_enum_type: null,
+            raw_pattern_or_expr_source: null,
+            raw_span: vspan,
+        });
+    }
+    EnumInfo {
+        raw_subject: subject,
+        raw_groups: groups,
+        raw_variants: variants,
+        raw_encoding: EnumEncoding.ordinary,
+        raw_bit_width: null,
+        raw_bit_base_type: null,
+        raw_attributes: attributes_of(subject),
+        raw_span: decl_span,
+    }
+}
+
+{- Reflect a Symbol-encoded enum, attaching each leaf variant's explicit Symbol code. -}
+pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo {
+    let base = reflect_enum(subject)!;
+    let codes = bindings.enum_symbol_values(subject);
+    var variants: List<VariantInfo> = [];
+    let count = base.raw_variants.len();
+    for v in 0..count {
+        let item = base.raw_variants[v];
+        variants.append(VariantInfo {
+            raw_path: item.raw_path,
+            raw_name: item.raw_name,
+            raw_index: item.raw_index,
+            raw_kind: item.raw_kind,
+            raw_fields: item.raw_fields,
+            raw_symbol_code: codes.get(v),
+            raw_bit_mask: null,
+            raw_bit_value: null,
+            raw_bit_offsets: [],
+            raw_sub_enum_type: item.raw_sub_enum_type,
+            raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
+            raw_span: item.raw_span,
+        });
+    }
+    EnumInfo {
+        raw_subject: base.raw_subject,
+        raw_groups: base.raw_groups,
+        raw_variants: variants,
+        raw_encoding: EnumEncoding.symbol_enum,
+        raw_bit_width: null,
+        raw_bit_base_type: null,
+        raw_attributes: base.raw_attributes,
+        raw_span: base.raw_span,
+    }
+}
+
+{- Reflect a fixed-bit encoded enum, attaching bit width, optional base type, masks, values, and payload offsets. -}
+pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
+    let base = reflect_enum(subject)!;
+    let width = bindings.enum_bit_width(subject);
+    let base_type = bindings.enum_bit_base_type(subject);
+    let masks = bindings.enum_bit_masks(subject);
+    let values = bindings.enum_bit_values(subject);
+    let offsets = bindings.enum_bit_offsets(subject);
+    var variants: List<VariantInfo> = [];
+    let count = base.raw_variants.len();
+    for v in 0..count {
+        let item = base.raw_variants[v];
+        let v_offsets = offsets.get(v) match {
+            ls? => ls,
+            null => [],
+        };
+        variants.append(VariantInfo {
+            raw_path: item.raw_path,
+            raw_name: item.raw_name,
+            raw_index: item.raw_index,
+            raw_kind: item.raw_kind,
+            raw_fields: item.raw_fields,
+            raw_symbol_code: null,
+            raw_bit_mask: masks.get(v),
+            raw_bit_value: values.get(v),
+            raw_bit_offsets: v_offsets,
+            raw_sub_enum_type: item.raw_sub_enum_type,
+            raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
+            raw_span: item.raw_span,
+        });
+    }
+    EnumInfo {
+        raw_subject: base.raw_subject,
+        raw_groups: base.raw_groups,
+        raw_variants: variants,
+        raw_encoding: EnumEncoding.fixed_bits,
+        raw_bit_width: width,
+        raw_bit_base_type: base_type,
+        raw_attributes: base.raw_attributes,
+        raw_span: base.raw_span,
+    }
+}
+
+pub pure comptime fn reflect_newtype(subject: Type) -> !ReflectErr NewtypeInfo {
+    if not Type.predicates.is_newtype(subject) {
+        return error ReflectErr.NotNewtype;
+    }
+    NewtypeInfo {
+        raw_subject: subject,
+        raw_underlying: bindings.NewtypeRepresentation(subject),
+        raw_attributes: attributes_of(subject),
+        raw_span: bindings.declaration_span(subject),
+    }
+}
+
+pub pure comptime fn enum_variant_index(value: E) -> Integer
+where
+    E: Type,
+{
+    bindings.comptime_enum_variant_index(value)
+}
+
+pub pure comptime fn enum_variant_field_values(value: E) -> Object
+where
+    E: Type,
+{
+    bindings.comptime_enum_variant_field_values(value)
+}
+
+{-
+    Observation of an applied callable Type without exposing closure
+    environment storage or executing user code. `Signature()` returns the
+    unwrapped `fn(...) -> ...` signature Type, while `Callable()` retains
+    comptime/unsafe modifiers and resolved closure environment metadata.
+-}
+pub struct CallableReflection {
+    raw_subject: Type,
+    raw_callable: Type,
+    raw_signature: Type,
+    raw_is_comptime: bool,
+    raw_is_unsafe: bool,
+}
+
+impl CallableReflection {
+    pub pure comptime fn Subject(self) -> Type {
+        self.raw_subject
+    }
+
+    pub pure comptime fn Callable(self) -> Type {
+        self.raw_callable
+    }
+
+    pub pure comptime fn Signature(self) -> Type {
+        self.raw_signature
+    }
+
+    pub pure comptime fn is_comptime(self) -> bool {
+        self.raw_is_comptime
+    }
+
+    pub pure comptime fn is_unsafe(self) -> bool {
+        self.raw_is_unsafe
+    }
+}
+
+pure comptime fn build_callable_reflection(subject: Type) -> CallableReflection {
+    let data = bindings.reflect_callable_object(subject);
+    CallableReflection {
+        raw_subject: data.get(.subject, Type).unwrap_or(subject),
+        raw_callable: data.get(.callable, Type).unwrap_or(subject),
+        raw_signature: data.get(.signature, Type).unwrap_or(subject),
+        raw_is_comptime: data.get(.is_comptime, bool).unwrap_or(false),
+        raw_is_unsafe: data.get(.is_unsafe, bool).unwrap_or(false),
+    }
+}
+
+pub pure comptime fn reflect_callable(subject: Type) -> CallableReflection {
+    build_callable_reflection(subject)
+}
+
+{-
+    Compose the checked parallel reflection lists into ordered field entries.
+    Tuple payloads have no names; named payloads retain their original keys.
+    Object stores each field's Type value, without erasing it to Any.
+-}
+pure comptime fn field_object(names: List<Symbol>, types: List<Type>) -> Object {
+    var fields: Object = {}
+    let count = types.len();
+    for index in 0..count {
+        fields = fields.append(types[index], .key = names.get(index));
+    }
+    fields
+}
+
+impl Type {
+    {- Read one declared representation edge without changing nominal identity. -}
+    pub pure comptime fn NewtypeRepresentation(self) -> Type {
+        bindings.NewtypeRepresentation(self)
+    }
+
+    {- Explicit fixed-bit encoding only; no layout or base type is inferred. -}
+    pub pure comptime fn enum_bit_width(self) -> Integer {
+        bindings.enum_bit_width(self)
+    }
+
+    pub pure comptime fn EnumBitBaseType(self) -> ?Type {
+        bindings.enum_bit_base_type(self)
+    }
+
+    pub pure comptime fn enum_bit_base_type(self) -> ?Type {
+        bindings.enum_bit_base_type(self)
+    }
+
+    pub pure comptime fn enum_bit_masks(self) -> List<Integer> {
+        bindings.enum_bit_masks(self)
+    }
+
+    pub pure comptime fn enum_bit_values(self) -> List<Integer> {
+        bindings.enum_bit_values(self)
+    }
+
+    pub pure comptime fn enum_bit_offsets(self) -> List<List<Integer>> {
+        bindings.enum_bit_offsets(self)
+    }
+
+    {-
+        Read explicit Symbol codes in leaf-variant declaration order. Ordinary
+        and fixed-bit enums have no Symbol codes and reject this observation.
+    -}
+    pub pure comptime fn enum_symbol_values(self) -> List<Symbol> {
+        bindings.enum_symbol_values(self)
+    }
+
+    pub pure comptime fn struct_fields(self) -> Object {
+        field_object(self.struct_field_names(), self.struct_field_types())
+    }
+
+    pub pure comptime fn record_field_names(self) -> List<Symbol> {
+        bindings.record_field_names(self)
+    }
+
+    pub pure comptime fn record_field_types(self) -> List<Type> {
+        bindings.record_field_types(self)
+    }
+
+    pub pure comptime fn record_fields(self) -> Object {
+        field_object(self.record_field_names(), self.record_field_types())
+    }
+
+    pub pure comptime fn reflect_callable(self) -> CallableReflection {
+        build_callable_reflection(self)
+    }
+
+    pub pure comptime fn type_id(self) -> u128 {
+        bindings.type_id(self)
+    }
+
+    pub pure comptime fn type_name(self) -> str {
+        bindings.type_name(self)
+    }
+
+    pub pure comptime fn type_short_name(self) -> str {
+        short_name_from_type_name(bindings.type_name(self))
+    }
+
+    {-
+        One Object per variant, in the same order as enum_variant_paths().
+        Unit cases yield an empty Object; tuple fields are positional entries.
+        These descriptions carry fields only, not default code or attributes.
+    -}
+    pub pure comptime fn enum_variant_fields(self) -> List<Object> {
+        let names = self.enum_variant_field_names();
+        let types = self.enum_variant_field_types();
+        var variants: List<Object> = [];
+        let count = types.len();
+        for index in 0..count {
+            variants.append(field_object(names[index], types[index]));
+        }
+        variants
+    }
+
+    pub pure comptime fn struct_field_names(self) -> List<Symbol> {
+        bindings.struct_field_names(self)
+    }
+
+    pub pure comptime fn struct_field_types(self) -> List<Type> {
+        bindings.struct_field_types(self)
+    }
+
+    pub pure comptime fn struct_field_attributes(self) -> List<Object> {
+        bindings.struct_field_attributes(self)
+    }
+
+    pub pure comptime fn enum_group_paths(self) -> List<List<Symbol>> {
+        bindings.enum_group_paths(self)
+    }
+
+    pub pure comptime fn enum_variant_paths(self) -> List<List<Symbol>> {
+        bindings.enum_variant_paths(self)
+    }
+
+    pub pure comptime fn enum_variant_shapes(self) -> List<Symbol> {
+        bindings.enum_variant_shapes(self)
+    }
+
+    pub pure comptime fn enum_variant_attributes(self) -> List<Object> {
+        bindings.enum_variant_attributes(self)
+    }
+
+    pub pure comptime fn enum_variant_field_names(self) -> List<List<Symbol>> {
+        bindings.enum_variant_field_names(self)
+    }
+
+    pub pure comptime fn enum_variant_field_types(self) -> List<List<Type>> {
+        bindings.enum_variant_field_types(self)
+    }
+
+    {- Report the merged packed layout mode (`.byte` or `.bit`), or `null` for default layout. -}
+    pub pure comptime fn packed_mode(self) -> ?Symbol {
+        self'attribute.get(.__flurry_packed_mode, Symbol) match {
+            mode? => {
+                if mode == .byte or mode == .bit {
+                    mode
+                } else {
+                    null
+                }
+            },
+            null => null,
+        }
+    }
+
+    {- Report whether the merged packed attribute enables byte- or bit-packed layout. -}
+    pub pure comptime fn is_packed(self) -> bool {
+        self.packed_mode() match {
+            _? => true,
+            null => false,
+        }
+    }
+
+    pub pure comptime fn is_byte_packed(self) -> bool {
+        self.packed_mode() match {
+            mode? => mode == .byte,
+            null => false,
+        }
+    }
+
+    pub pure comptime fn is_bit_packed(self) -> bool {
+        self.packed_mode() match {
+            mode? => mode == .bit,
+            null => false,
+        }
+    }
+
+    {- Read explicit `^attrs.layout.align(bytes)` (`__flurry_align`) metadata if present. -}
+    pub pure comptime fn explicit_align(self) -> ?usize {
+        self'attribute.get(.__flurry_align, usize)
+    }
+
+    {- Read explicit `^attrs.stable_since(version)` (`__flurry_stable_since`) metadata if present. -}
+    pub pure comptime fn stable_since(self) -> ?str {
+        self'attribute.get(.__flurry_stable_since, str)
+    }
+
+    {- Inspect all merged attribute entries on this type. -}
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        attributes_of(self)
+    }
+
+    {- Look up one merged attribute entry by key on this type. -}
+    pub pure comptime fn attribute(self, key: Symbol) -> ?AttributeInfo {
+        get_attribute(self, key)
+    }
+
+    {- Report whether a concrete runtime-representable type occupies zero bytes. -}
+    pub pure comptime fn is_zst(self) -> bool {
+        Type.size_of(self) == 0usize
+    }
+
+    {- Report whether a concrete runtime-representable type contains internal or trailing padding bytes. -}
+    pub pure comptime fn has_padding(self) -> bool {
+        let total_size = Type.size_of(self).as(Integer);
+        if total_size == 0 {
+            return false;
+        }
+        if Type.predicates.is_newtype(self) {
+            let inner = self.NewtypeRepresentation();
+            return total_size > Type.size_of(inner).as(Integer) or inner.has_padding();
+        }
+        if Type.predicates.is_struct(self) {
+            if self.is_bit_packed() {
+                return false;
+            }
+            let field_types = self.struct_field_types();
+            let count = field_types.len();
+            var sum: Integer = 0;
+            for index in 0..count {
+                let field_ty = field_types[index];
+                if field_ty.has_padding() {
+                    return true;
+                }
+                sum = sum + Type.size_of(field_ty).as(Integer);
+            }
+            return sum < total_size;
+        }
+        if Type.predicates.is_anonymous_record(self) {
+            let field_types = self.record_field_types();
+            let count = field_types.len();
+            var sum: Integer = 0;
+            for index in 0..count {
+                let field_ty = field_types[index];
+                if field_ty.has_padding() {
+                    return true;
+                }
+                sum = sum + Type.size_of(field_ty).as(Integer);
+            }
+            return sum < total_size;
+        }
+        false
+    }
+
+    {- Classify the effective layout representation of a concrete Type. -}
+    pub pure comptime fn repr_of(self) -> TypeRepr {
+        if self.is_byte_packed() {
+            return TypeRepr.byte_packed;
+        }
+        if self.is_bit_packed() {
+            return TypeRepr.bit_packed(Type.bit_width_of(self));
+        }
+        self.explicit_align() match {
+            align? => {
+                return TypeRepr.custom_aligned(align);
+            },
+            null => {},
+        }
+        if Type.predicates.is_newtype(self) {
+            return TypeRepr.transparent(self.NewtypeRepresentation());
+        }
+        TypeRepr.standard
+    }
+}

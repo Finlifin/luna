@@ -1,12 +1,12 @@
 use bindings;
 use primitives.{NoReturn, Symbol, Type, bool, u8, usize, void}
-use runtime_impl.control.runtime_abort;
+use control.runtime_abort;
 
 {-
   Inherent methods for core non-numeric scalar primitives:
   bool, Symbol, and NoReturn.
 
-  Note: Raw pointer `*T` operations live in `builtin.mem` (`mem_impl.raw`)
+  Note: Raw pointer `*T` operations live in `builtin.mem` (`mem.raw`)
   rather than `impl *T`, because Flurry uses `*T` uniformly for `*self`
   receivers and shallowest-deref-first resolution would shadow pointee methods.
 -}

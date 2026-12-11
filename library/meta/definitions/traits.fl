@@ -9,7 +9,7 @@ use definitions.common.{
     is_reserved_name,
 }
 use definitions.functions.FunctionBuilder;
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
     Transactional draft builder for traits (`WL-05-19`).

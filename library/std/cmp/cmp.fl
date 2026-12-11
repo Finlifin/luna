@@ -1,0 +1,156 @@
+use builtin.fmt.{ByteWriter, Debug}
+use sync.thread.panic;
+
+{- Return the smaller of two ordered values (returns `a` on equality). -}
+pub fn min(a: T, b: T) -> T
+where
+    T: Type,
+    requires T :- Ord,
+{
+    a.ref.as(Ord).cmp(b.ref) match {
+        .greater => b,
+        _ => a,
+    }
+}
+
+{- Return the larger of two ordered values (returns `b` on equality). -}
+pub fn max(a: T, b: T) -> T
+where
+    T: Type,
+    requires T :- Ord,
+{
+    a.ref.as(Ord).cmp(b.ref) match {
+        .greater => a,
+        _ => b,
+    }
+}
+
+{-
+    Restrict `value` to the inclusive interval `[min_val, max_val]`.
+    Panics if `min_val > max_val`.
+-}
+pub fn clamp(value: T, min_val: T, max_val: T, implicit __file__: str, implicit __line__: u32) -> T
+where
+    T: Type,
+    requires T :- Ord,
+{
+    min_val.ref.as(Ord).cmp(max_val.ref) match {
+        .greater => panic("min > max in std.cmp.clamp"),
+        _ => {},
+    }
+    value.ref.as(Ord).cmp(min_val.ref) match {
+        .less => return min_val,
+        _ => {},
+    }
+    value.ref.as(Ord).cmp(max_val.ref) match {
+        .greater => max_val,
+        _ => value,
+    }
+}
+
+{- Return the minimum of `a` and `b` according to a custom comparator. -}
+pub fn min_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T where T: Type {
+    compare(a.ref, b.ref) match {
+        .greater => b,
+        _ => a,
+    }
+}
+
+{- Return the maximum of `a` and `b` according to a custom comparator. -}
+pub fn max_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T where T: Type {
+    compare(a.ref, b.ref) match {
+        .greater => a,
+        _ => b,
+    }
+}
+
+{- Wrapper type that reverses the `Ord` ordering of `T`. -}
+pub struct Reverse where T: Type {
+    value: T,
+}
+
+impl Reverse<T> where T: Type {
+    pub pure fn new(value: T) -> Self {
+        Reverse<T> { value }
+    }
+
+    pub pure fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+impl Clone for Reverse<T>
+where
+    T: Type,
+    requires T :- Clone,
+{
+    fn clone(*self) -> Self {
+        Reverse<T> { value: T.clone(self.value) }
+    }
+}
+
+impl Copy for Reverse<T>
+where
+    T: Type,
+    requires T :- Copy,
+{}
+
+impl Default for Reverse<T>
+where
+    T: Type,
+    requires T :- Default,
+{
+    fn default() -> Self {
+        Reverse<T> { value: T.default() }
+    }
+}
+
+impl Eq for Reverse<T>
+where
+    T: Type,
+    requires T :- Eq,
+{
+    fn eq(*self, other: *Self) -> bool {
+        T.eq(self.value, other.value)
+    }
+}
+
+impl Ord for Reverse<T>
+where
+    T: Type,
+    requires T :- Ord,
+{
+    fn cmp(*self, other: *Self) -> Order {
+        T.cmp(other.value, self.value)
+    }
+}
+
+impl Debug for Reverse<T>
+where
+    T: Type,
+    requires T :- Debug,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Reverse(")!;
+        self.value.as(Debug).write_debug(output)!;
+        output.write_byte(41)
+    }
+}
+
+{- Return `T.default()` as a free function (mirroring `std::default::default`). -}
+pub fn default() -> T
+where
+    T: Type,
+    requires T :- Default,
+{
+    T.default()
+}
+
+{- Replace `*dest` with `T.default()`, returning the previous value (mirroring `std::mem::take`). -}
+pub unsafe fn mem_take(dest: *T) -> T
+where
+    T: Type,
+    requires T :- Default,
+{
+    builtin.mem.replace<T>(dest, T.default())
+}

@@ -1,0 +1,1000 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.MaybeUninit;
+use sync.thread.panic;
+use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU32, AtomicUsize}
+use sync.futex.{cpu_spin_hint, futex_wait, futex_wait_timeout, futex_wake_all, futex_wake_one}
+use sync.marker.{Send, Sync}
+use time.duration.Duration;
+
+{-
+    Synchronization primitives:
+    - `TryLockErr` (no lock poisoning — `lock()`/`read()`/`write()` return guards directly)
+    - `Mutex<T>`, `MutexGuard<T>`
+    - `RwLock<T>`, `RwLockReadGuard<T>`, `RwLockWriteGuard<T>`
+    - `Condvar`, `WaitTimeoutResult`
+    - `OnceLock<T>`, `OnceInitErr<T>`, `LazyLock<T, c>`
+    - `Barrier`, `BarrierWaitResult`
+    - `Semaphore`, `SemaphorePermit`
+-}
+pub enum TryLockErr {
+    WouldBlock,
+}
+
+derive Clone, Copy, Eq, Debug for TryLockErr;
+
+impl Send for TryLockErr {}
+impl Sync for TryLockErr {}
+
+-- ── Mutex & MutexGuard ───────────────────────────────────────────────────────
+
+-- state: 0 = unlocked, 1 = locked (uncontended), 2 = locked (contended, waiters sleeping on futex)
+pub struct Mutex
+where
+    T: Type,
+    requires T :- Send,
+{
+    state: AtomicU32,
+    data: T,
+}
+
+-- Affine (`Once`); intentionally does NOT implement Copy, Clone, Send, or Sync.
+pub struct MutexGuard
+where
+    T: Type,
+    requires T :- Send,
+{
+    lock: *Mutex<T>,
+}
+
+impl AsCell for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self.lock
+    }
+}
+
+impl Mutex<T>
+where
+    T: Type,
+    requires T :- Send,
+{
+    pub fn new(value: T) -> Self {
+        Mutex<T> {
+            state: AtomicU32.new(0),
+            data: value,
+        }
+    }
+
+    pub fn try_lock(*self) -> &self !TryLockErr MutexGuard<T> {
+        self.state.compare_exchange(
+            0,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => MutexGuard<T> { lock: self },
+            error _ => error TryLockErr.WouldBlock,
+        }
+    }
+
+    pub fn lock(*self) -> &self MutexGuard<T> {
+        -- Fast path: uncontended 0 -> 1 CAS (zero syscalls).
+        self.state.compare_exchange(
+            0,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => return MutexGuard<T> { lock: self },
+            error _ => {},
+        };
+        -- Contended path: brief spin then park on OS futex (state = 2).
+        var spins: u32 = 0;
+        while spins < 40 {
+            if self.state.load(AtomicOrdering.relaxed) == 0 {
+                self.state.compare_exchange_weak(
+                    0,
+                    1,
+                    AtomicOrdering.acquire,
+                    AtomicOrdering.relaxed,
+                ) match {
+                    _! => return MutexGuard<T> { lock: self },
+                    error _ => {},
+                };
+            }
+            cpu_spin_hint();
+            spins = spins + 1;
+        }
+        while self.state.swap(2, AtomicOrdering.acquire) != 0 {
+            futex_wait(self.state, 2);
+        }
+        MutexGuard<T> { lock: self }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.data
+    }
+
+    pub fn get_mut(*self) -> &self.data *T {
+        self.data
+    }
+
+    pub fn unlock_raw(*self) {
+        if self.state.swap(0, AtomicOrdering.release) == 2 {
+            futex_wake_one(self.state);
+        }
+    }
+}
+
+impl MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{
+    pub fn as_ptr(*self) -> &self.lock.* *T {
+        let lock_ptr = self.lock.*;
+        lock_ptr.data
+    }
+
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> R
+    where
+        R: Type,
+        c: Type.vars.Closure,
+    {
+        let lock_ptr = self.lock.*;
+        f(lock_ptr.data)
+    }
+}
+
+impl Drop for MutexGuard<T>
+where
+    T: Type,
+    requires T :- Send,
+{
+    fn drop(*self) {
+        let lock_ptr = self.lock.*;
+        lock_ptr.unlock_raw();
+    }
+}
+
+impl Send for Mutex<T> where T :- Send {}
+impl Sync for Mutex<T> where T :- Send {}
+
+-- ── RwLock & Guards ──────────────────────────────────────────────────────────
+
+-- state: 0 = unlocked, >0 = reader count, 4294967295 (0xFFFF_FFFF) = writer locked
+const RWLOCK_WRITER_LOCKED: u32 = 4294967295;
+const RWLOCK_MAX_READERS: u32 = 4294967294;
+
+pub struct RwLock
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    state: AtomicU32,
+    writer_waiting: AtomicU32,
+    data: T,
+}
+
+pub struct RwLockReadGuard
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    lock: *RwLock<T>,
+}
+
+impl AsCell for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self.lock
+    }
+}
+
+pub struct RwLockWriteGuard
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    lock: *RwLock<T>,
+}
+
+impl AsCell for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    spec fn as_cell(self) -> MemoryView {
+        self.lock
+    }
+}
+
+impl RwLock<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    pub fn new(value: T) -> Self {
+        RwLock<T> {
+            state: AtomicU32.new(0),
+            writer_waiting: AtomicU32.new(0),
+            data: value,
+        }
+    }
+
+    pub fn try_read(*self) -> &self !TryLockErr RwLockReadGuard<T> {
+        let cur = self.state.load(AtomicOrdering.acquire);
+        if cur >= 4294967294 or cur >= RWLOCK_MAX_READERS {
+            return error TryLockErr.WouldBlock;
+        }
+        self.state.compare_exchange(
+            cur,
+            cur + 1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => RwLockReadGuard<T> { lock: self },
+            error _ => error TryLockErr.WouldBlock,
+        }
+    }
+
+    pub fn read(*self) -> &self RwLockReadGuard<T> {
+        while true {
+            let cur = self.state.load(AtomicOrdering.acquire);
+            if cur >= 4294967294 or cur >= RWLOCK_MAX_READERS {
+                futex_wait(self.state, cur);
+                continue;
+            }
+            self.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                AtomicOrdering.acquire,
+                AtomicOrdering.relaxed,
+            ) match {
+                _! => return RwLockReadGuard<T> { lock: self },
+                error _ => {
+                    cpu_spin_hint();
+                },
+            }
+        }
+        RwLockReadGuard<T> { lock: self }
+    }
+
+    pub fn try_write(*self) -> &self !TryLockErr RwLockWriteGuard<T> {
+        self.state.compare_exchange(
+            0,
+            RWLOCK_WRITER_LOCKED,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => RwLockWriteGuard<T> { lock: self },
+            error _ => error TryLockErr.WouldBlock,
+        }
+    }
+
+    pub fn write(*self) -> &self RwLockWriteGuard<T> {
+        let _ = self.writer_waiting.fetch_add(1, AtomicOrdering.relaxed);
+        while true {
+            let cur = self.state.load(AtomicOrdering.acquire);
+            if cur != 0 {
+                futex_wait(self.state, cur);
+                continue;
+            }
+            self.state.compare_exchange_weak(
+                0,
+                RWLOCK_WRITER_LOCKED,
+                AtomicOrdering.acquire,
+                AtomicOrdering.relaxed,
+            ) match {
+                _! => {
+                    let _ = self.writer_waiting.fetch_sub(1, AtomicOrdering.relaxed);
+                    return RwLockWriteGuard<T> { lock: self };
+                },
+                error _ => {
+                    cpu_spin_hint();
+                },
+            }
+        }
+        RwLockWriteGuard<T> { lock: self }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.data
+    }
+
+    pub fn get_mut(*self) -> &self.data *T {
+        self.data
+    }
+}
+
+impl RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    pub fn as_ptr(*self) -> &self.lock.* *T {
+        let lock_ptr = self.lock.*;
+        lock_ptr.data
+    }
+}
+
+impl Drop for RwLockReadGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    fn drop(*self) {
+        let lock_ptr = self.lock.*;
+        let prev = lock_ptr.state.fetch_sub(1, AtomicOrdering.release);
+        if prev == 1 and lock_ptr.writer_waiting.load(AtomicOrdering.acquire) > 0 {
+            futex_wake_all(lock_ptr.state);
+        }
+    }
+}
+
+impl RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    pub fn as_ptr(*self) -> &self.lock.* *T {
+        let lock_ptr = self.lock.*;
+        lock_ptr.data
+    }
+
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> R
+    where
+        R: Type,
+        c: Type.vars.Closure,
+    {
+        let lock_ptr = self.lock.*;
+        f(lock_ptr.data)
+    }
+}
+
+impl Drop for RwLockWriteGuard<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{
+    fn drop(*self) {
+        let lock_ptr = self.lock.*;
+        lock_ptr.state.store(0, AtomicOrdering.release);
+        futex_wake_all(lock_ptr.state);
+    }
+}
+
+impl Send for RwLock<T> where T :- Send + Sync {}
+impl Sync for RwLock<T> where T :- Send + Sync {}
+
+-- ── Condvar & WaitTimeoutResult ──────────────────────────────────────────────
+
+pub struct WaitTimeoutResult {
+    timed_out_flag: bool,
+}
+
+impl WaitTimeoutResult {
+    pub pure fn new(timed_out: bool) -> Self {
+        WaitTimeoutResult { timed_out_flag: timed_out }
+    }
+
+    pub pure fn timed_out(self) -> bool {
+        self.timed_out_flag
+    }
+}
+
+derive Clone, Copy, Eq for WaitTimeoutResult;
+
+impl Debug for WaitTimeoutResult {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("WaitTimeoutResult { timed_out: ")!;
+        self.timed_out_flag.as(builtin.fmt.Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+impl Send for WaitTimeoutResult {}
+impl Sync for WaitTimeoutResult {}
+
+pub struct Condvar {
+    seq: AtomicU32,
+}
+
+impl Condvar {
+    pub fn new() -> Self {
+        Condvar {
+            seq: AtomicU32.new(0),
+        }
+    }
+
+    pub fn wait(*self, guard: MutexGuard<T>) -> &guard MutexGuard<T>
+    where
+        T: Type,
+        requires T :- Send,
+    {
+        let m = guard.lock;
+        let seen_seq = self.seq.load(AtomicOrdering.relaxed);
+        m.unlock_raw();
+        futex_wait(self.seq, seen_seq);
+        let res = m.lock();
+        builtin.mem.forget<MutexGuard<T>>(guard);
+        res
+    }
+
+    pub fn wait_while(
+        *self,
+        guard: MutexGuard<T>,
+        cond: %c fn(*T) -> bool,
+    ) -> &guard MutexGuard<T>
+    where
+        T: Type,
+        requires T :- Send,
+        c: Type.vars.Closure,
+    {
+        var cur = guard;
+        while cond(cur.ref.as_ptr()) {
+            cur = self.wait(cur);
+        }
+        cur
+    }
+
+    pub fn wait_timeout(
+        *self,
+        guard: MutexGuard<T>,
+        dur: Duration,
+    ) -> &guard Tuple<MutexGuard<T>, WaitTimeoutResult>
+    where
+        T: Type,
+        requires T :- Send,
+    {
+        let m = guard.lock;
+        let seen_seq = self.seq.load(AtomicOrdering.relaxed);
+        m.unlock_raw();
+        let timed_out = futex_wait_timeout(self.seq, seen_seq, dur);
+        let wr = WaitTimeoutResult.new(timed_out);
+        let g = m.lock();
+        builtin.mem.forget<MutexGuard<T>>(guard);
+        (g, wr)
+    }
+
+    pub fn notify_one(*self) {
+        let _ = self.seq.fetch_add(1, AtomicOrdering.release);
+        futex_wake_one(self.seq);
+    }
+
+    pub fn notify_all(*self) {
+        let _ = self.seq.fetch_add(1, AtomicOrdering.release);
+        futex_wake_all(self.seq);
+    }
+}
+
+impl Default for Condvar {
+    fn default() -> Self {
+        Condvar.new()
+    }
+}
+
+impl Send for Condvar {}
+impl Sync for Condvar {}
+
+-- ── OnceLock & LazyLock ──────────────────────────────────────────────────────
+
+pub struct OnceInitErr
+where
+    T: Type,
+{
+    value: T,
+}
+
+impl OnceInitErr<T>
+where
+    T: Type,
+{
+    pub fn new(value: T) -> Self {
+        OnceInitErr<T> { value: value }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+impl Debug for OnceInitErr<T>
+where
+    T: Type,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("OnceInitErr { .. }")
+    }
+}
+
+impl Send for OnceInitErr<T> where T :- Send {}
+impl Sync for OnceInitErr<T> where T :- Sync {}
+
+{-
+    Thread-safe one-time cell `OnceLock<T>`.
+
+    Note on `08-library` dependency (`builtin.mem.MaybeUninit<T>`):
+    Until `builtin.mem.MaybeUninit<T>` lands, `OnceLock` stores `value: ?T`
+    (supporting all affine `Once` types safely for `new`/`set`/`take`/`with_ref`),
+    while `get(*self) -> ?*T` / `get_or_init` / `get_or_try_init` await
+    `MaybeUninit<T>` for in-place `*T` projection.
+-}
+-- state: 0 = uninit, 1 = initializing (no waiters), 2 = initialized, 3 = initializing (waiters)
+pub struct OnceLock
+where
+    T: Type,
+{
+    state: AtomicU32,
+    value: MaybeUninit<T>,
+}
+
+impl OnceLock<T>
+where
+    T: Type,
+{
+    pub fn new() -> Self {
+        OnceLock<T> {
+            state: AtomicU32.new(0),
+            value: unsafe { MaybeUninit<T>.uninit() },
+        }
+    }
+
+    fn wait_initializing(*self) {
+        while true {
+            let st = self.state.load(AtomicOrdering.acquire);
+            if st == 0 or st == 2 {
+                return;
+            }
+            if st == 1 {
+                let _ = self.state.compare_exchange(
+                    1,
+                    3,
+                    AtomicOrdering.relaxed,
+                    AtomicOrdering.relaxed,
+                );
+            }
+            futex_wait(self.state, 3);
+        }
+    }
+
+    fn finish_init(*self, target: u32) {
+        if self.state.swap(target, AtomicOrdering.release) == 3 {
+            futex_wake_all(self.state);
+        }
+    }
+
+    pub fn is_initialized(*self) -> bool {
+        self.state.load(AtomicOrdering.acquire) == 2
+    }
+
+    pub fn set(*self, value: T) -> !OnceInitErr<T> void {
+        self.state.compare_exchange(
+            0,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => {
+                unsafe {
+                    let _ = self.value.write(value);
+                }
+                self.finish_init(2);
+            },
+            error _ => {
+                self.wait_initializing();
+                if self.state.load(AtomicOrdering.acquire) == 2 {
+                    return error OnceInitErr<T>.new(value);
+                }
+                self.set(value)!;
+            },
+        }
+    }
+
+    pub fn take(*self) -> ?T {
+        if self.state.load(AtomicOrdering.acquire) != 2 {
+            return null;
+        }
+        self.state.compare_exchange(
+            2,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => {
+                let taken = unsafe { self.value.assume_init_read() }
+                self.finish_init(0);
+                taken
+            },
+            error _ => null,
+        }
+    }
+
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> ?R
+    where
+        R: Type,
+        c: Type.vars.Closure,
+    {
+        self.get() match {
+            p? => f(p),
+            null => null,
+        }
+    }
+
+    pub fn get(*self) -> &self.value ?*T {
+        if self.state.load(AtomicOrdering.acquire) != 2 {
+            return null;
+        }
+        unsafe { self.value.as_ptr() }
+    }
+
+    pub fn get_or_init(*self, f: %c fn() -> T) -> &self.value *T
+    where
+        c: Type.vars.Closure,
+    {
+        self.get() match {
+            p? => return p,
+            null => {},
+        }
+        self.state.compare_exchange(
+            0,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => {
+                let v = f();
+                unsafe {
+                    let _ = self.value.write(v);
+                }
+                self.finish_init(2);
+                unsafe { self.value.as_ptr() }
+            },
+            error _ => {
+                self.wait_initializing();
+                self.get() match {
+                    p? => p,
+                    null => self.get_or_init(f),
+                }
+            },
+        }
+    }
+
+    pub fn get_or_try_init(*self, f: %c fn() -> !E T) -> &self.value !E *T
+    where
+        E: Type,
+        c: Type.vars.Closure,
+    {
+        self.get() match {
+            p? => return p,
+            null => {},
+        }
+        self.state.compare_exchange(
+            0,
+            1,
+            AtomicOrdering.acquire,
+            AtomicOrdering.relaxed,
+        ) match {
+            _! => {
+                f() match {
+                    v! => {
+                        unsafe {
+                            let _ = self.value.write(v);
+                        }
+                        self.finish_init(2);
+                        unsafe { self.value.as_ptr() }
+                    },
+                    error err => {
+                        self.finish_init(0);
+                        error err
+                    },
+                }
+            },
+            error _ => {
+                self.wait_initializing();
+                self.get() match {
+                    p? => p,
+                    null => self.get_or_try_init(f),
+                }
+            },
+        }
+    }
+}
+
+impl Drop for OnceLock<T>
+where
+    T: Type,
+{
+    fn drop(*self) {
+        if self.state.load(AtomicOrdering.acquire) == 2 {
+            unsafe {
+                self.value.assume_init_drop();
+            }
+            self.state.store(0, AtomicOrdering.release);
+        }
+    }
+}
+
+impl Default for OnceLock<T>
+where
+    T: Type,
+{
+    fn default() -> Self {
+        OnceLock<T>.new()
+    }
+}
+
+impl Send for OnceLock<T> where T :- Send {}
+impl Sync for OnceLock<T> where T :- Send + Sync {}
+
+pub struct LazyLock
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
+    once: OnceLock<T>,
+    init: MaybeUninit<%c fn() -> T>,
+    init_taken: AtomicBool,
+}
+
+impl LazyLock<T, c>
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
+    pub fn new(init_fn: %c fn() -> T) -> Self {
+        LazyLock<T, c> {
+            once: OnceLock<T>.new(),
+            init: MaybeUninit<%c fn() -> T>.new(init_fn),
+            init_taken: AtomicBool.new(false),
+        }
+    }
+
+    pub fn is_initialized(*self) -> bool {
+        self.once.is_initialized()
+    }
+
+    pub fn force(*self) -> &self.once *T {
+        self.once.get() match {
+            p? => return p,
+            null => {},
+        }
+        self.init_taken.compare_exchange(
+            false,
+            true,
+            AtomicOrdering.acq_rel,
+            AtomicOrdering.acquire,
+        ) match {
+            _! => {
+                let cb = unsafe { self.init.assume_init_read() }
+                let val = cb();
+                let _ = self.once.set(val) match {
+                    _! => {},
+                    error _ => {},
+                }
+            },
+            error _ => {
+                while not self.once.is_initialized() {
+                }
+            },
+        }
+        self.once.get() match {
+            p? => p,
+            null => panic("LazyLock.force failed"),
+        }
+    }
+
+    pub fn with_ref(*self, f: %u fn(*T) -> R) -> R
+    where
+        R: Type,
+        u: Type.vars.Closure,
+    {
+        f(self.force())
+    }
+
+    pub fn get(*self) -> &self.once ?*T {
+        self.once.get()
+    }
+}
+
+impl Drop for LazyLock<T, c>
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
+    fn drop(*self) {
+        if not self.init_taken.swap(true, AtomicOrdering.acq_rel) {
+            unsafe {
+                self.init.assume_init_drop();
+            }
+        }
+    }
+}
+
+-- TODO(auto-traits): enforce `Send` on captured closure environment `c` once
+-- compiler auto-trait derivation supports `Type.vars.Closure` captures.
+impl Send for LazyLock<T, c>
+where
+    T :- Send,
+    c: Type.vars.Closure,
+{}
+
+impl Sync for LazyLock<T, c>
+where
+    T :- Send + Sync,
+    c: Type.vars.Closure,
+{}
+
+-- ── Barrier & BarrierWaitResult ──────────────────────────────────────────────
+
+pub struct BarrierWaitResult {
+    is_leader_flag: bool,
+}
+
+impl BarrierWaitResult {
+    pub pure fn new(is_leader: bool) -> Self {
+        BarrierWaitResult { is_leader_flag: is_leader }
+    }
+
+    pub pure fn is_leader(self) -> bool {
+        self.is_leader_flag
+    }
+}
+
+derive Clone, Copy, Eq for BarrierWaitResult;
+
+impl Debug for BarrierWaitResult {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("BarrierWaitResult { is_leader: ")!;
+        self.is_leader_flag.as(builtin.fmt.Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+impl Send for BarrierWaitResult {}
+impl Sync for BarrierWaitResult {}
+
+pub struct Barrier {
+    num_threads: usize,
+    count: AtomicUsize,
+    generation: AtomicU32,
+}
+
+impl Barrier {
+    pub fn new(n: usize) -> Self {
+        Barrier {
+            num_threads: if n == 0 { 1 } else { n },
+            count: AtomicUsize.new(0),
+            generation: AtomicU32.new(0),
+        }
+    }
+
+    pub fn wait(*self) -> BarrierWaitResult {
+        let gen = self.generation.load(AtomicOrdering.acquire);
+        let prev = self.count.fetch_add(1, AtomicOrdering.acq_rel);
+        let arrived = builtin.mem.checked_add_usize(prev, 1) match {
+            v? => v,
+            null => self.num_threads.*,
+        };
+        if arrived >= self.num_threads.* {
+            self.count.store(0, AtomicOrdering.release);
+            let _ = self.generation.fetch_add(1, AtomicOrdering.release);
+            futex_wake_all(self.generation);
+            BarrierWaitResult.new(true)
+        } else {
+            while self.generation.load(AtomicOrdering.acquire) == gen {
+                futex_wait(self.generation, gen);
+            }
+            BarrierWaitResult.new(false)
+        }
+    }
+}
+
+impl Send for Barrier {}
+impl Sync for Barrier {}
+
+-- ── Semaphore & SemaphorePermit ──────────────────────────────────────────────
+
+pub struct Semaphore {
+    permits: AtomicUsize,
+    wait_seq: AtomicU32,
+}
+
+pub struct SemaphorePermit {
+    sem: *Semaphore,
+    raw_count: usize,
+}
+
+impl Semaphore {
+    pub fn new(permits: usize) -> Self {
+        Semaphore {
+            permits: AtomicUsize.new(permits),
+            wait_seq: AtomicU32.new(0),
+        }
+    }
+
+    pub fn available_permits(*self) -> usize {
+        self.permits.load(AtomicOrdering.acquire)
+    }
+
+    pub fn add_permits(*self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let _ = self.permits.fetch_add(n, AtomicOrdering.release);
+        let _ = self.wait_seq.fetch_add(1, AtomicOrdering.release);
+        futex_wake_all(self.wait_seq);
+    }
+
+    pub fn try_acquire_many(*self, n: usize) -> &self ?SemaphorePermit {
+        var cur = self.permits.load(AtomicOrdering.acquire);
+        while true {
+            if cur < n {
+                return null;
+            }
+            self.permits.compare_exchange_weak(
+                cur,
+                cur - n,
+                AtomicOrdering.acquire,
+                AtomicOrdering.relaxed,
+            ) match {
+                _! => return SemaphorePermit { sem: self, raw_count: n },
+                error err => {
+                    cur = err.current();
+                },
+            }
+        }
+        null
+    }
+
+    pub fn try_acquire(*self) -> &self ?SemaphorePermit {
+        self.try_acquire_many(1)
+    }
+
+    pub fn acquire_many(*self, n: usize) -> &self SemaphorePermit {
+        while true {
+            let seq = self.wait_seq.load(AtomicOrdering.acquire);
+            self.try_acquire_many(n) match {
+                permit? => return permit,
+                null => {
+                    futex_wait(self.wait_seq, seq);
+                },
+            }
+        }
+        SemaphorePermit { sem: self, raw_count: n }
+    }
+
+    pub fn acquire(*self) -> &self SemaphorePermit {
+        self.acquire_many(1)
+    }
+}
+
+impl SemaphorePermit {
+    pub fn count(*self) -> usize {
+        self.raw_count.*
+    }
+
+    pub fn forget(self) {
+        var this = self;
+        this.raw_count = 0;
+    }
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(*self) {
+        let n = self.raw_count.*;
+        if n > 0 {
+            self.raw_count.* = 0;
+            self.sem.*.add_permits(n);
+        }
+    }
+}
+
+impl Send for Semaphore {}
+impl Sync for Semaphore {}

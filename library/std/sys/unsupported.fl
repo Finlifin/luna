@@ -1,8 +1,8 @@
 {-
     Unsupported target fallback PAL (`std.sys.unsupported`).
 -}
-use io_impl.errors.IoErr;
-use mem_impl.allocator.AllocErr;
+use io.errors.IoErr;
+use mem.allocator.AllocErr;
 
 pub const OS_PAGE_SIZE: usize = 4096;
 

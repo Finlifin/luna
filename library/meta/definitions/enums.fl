@@ -12,7 +12,7 @@ use definitions.fields.{
     is_reserved_name,
     validate_symbol_names,
 }
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
   A concrete enum draft. Variant paths and groups retain declaration order;

@@ -1,0 +1,473 @@
+use List;
+use ast.span.{ComptimeSourceSpanOps, SourceSpan}
+use bindings;
+use builtin.{Type, bool, str, u8, usize, void}
+use data.text.ComptimeTextBytes;
+
+{- Severity of a compiler diagnostic emitted during comptime elaboration. -}
+pub enum DiagnosticLevel {
+    err,
+    warning,
+    note,
+    help,
+}
+
+{- Visual emphasis for a source span label attached to a diagnostic. -}
+pub enum LabelStyle {
+    primary,
+    secondary,
+}
+
+{- Source-anchored annotation attached to a structured diagnostic. -}
+pub struct SpanLabel {
+    raw_span: SourceSpan,
+    raw_message: str,
+    raw_style: LabelStyle,
+}
+
+impl SpanLabel {
+    pub pure comptime fn new(span: SourceSpan, message: str, style: LabelStyle) -> SpanLabel {
+        SpanLabel {
+            raw_span: span,
+            raw_message: message,
+            raw_style: style,
+        }
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn message(self) -> str {
+        self.raw_message
+    }
+
+    pub pure comptime fn style(self) -> LabelStyle {
+        self.raw_style
+    }
+}
+
+{- Machine-applicable or advisory source replacement suggestion. -}
+pub struct Suggestion {
+    raw_span: SourceSpan,
+    raw_replacement: str,
+    raw_message: str,
+}
+
+impl Suggestion {
+    pub pure comptime fn new(span: SourceSpan, replacement: str, message: str) -> Suggestion {
+        Suggestion {
+            raw_span: span,
+            raw_replacement: replacement,
+            raw_message: message,
+        }
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn replacement(self) -> str {
+        self.raw_replacement
+    }
+
+    pub pure comptime fn message(self) -> str {
+        self.raw_message
+    }
+}
+
+{- Structured machine-applicable or advisory source replacement fix-it. -}
+pub struct FixIt {
+    raw_span: SourceSpan,
+    raw_replacement: str,
+    raw_message: str,
+    raw_machine_applicable: bool,
+}
+
+impl FixIt {
+    pub pure comptime fn new(
+        span: SourceSpan,
+        replacement: str,
+        message: str,
+        .machine_applicable: bool = true,
+    ) -> FixIt {
+        FixIt {
+            raw_span: span,
+            raw_replacement: replacement,
+            raw_message: message,
+            raw_machine_applicable: machine_applicable,
+        }
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn replacement(self) -> str {
+        self.raw_replacement
+    }
+
+    pub pure comptime fn message(self) -> str {
+        self.raw_message
+    }
+
+    pub pure comptime fn is_machine_applicable(self) -> bool {
+        self.raw_machine_applicable
+    }
+
+    pub pure comptime fn to_suggestion(self) -> Suggestion {
+        Suggestion {
+            raw_span: self.raw_span,
+            raw_replacement: self.raw_replacement,
+            raw_message: self.raw_message,
+        }
+    }
+}
+
+{- Structured compiler diagnostic produced by comptime macros and checks. -}
+pub struct Diagnostic {
+    raw_level: DiagnosticLevel,
+    raw_code: ?str,
+    raw_message: str,
+    raw_labels: List<SpanLabel>,
+    raw_notes: List<str>,
+    raw_suggestions: List<Suggestion>,
+}
+
+{- Comptime builder for structured compiler diagnostics (fluent + value-ref mutators). -}
+pub struct DiagnosticBuilder {
+    inner: Diagnostic,
+}
+
+pure comptime fn append_str(base: str, suffix: str) -> str {
+    base.as(ComptimeTextBytes).concat(suffix)
+}
+
+pure comptime fn render_diagnostic(diag: Diagnostic) -> str {
+    var out = diag.raw_code match {
+        code? => append_str(append_str(append_str("[", code), "] "), diag.raw_message),
+        null => diag.raw_message,
+    };
+    let help_prefix = diag.raw_level match {
+        DiagnosticLevel.help => "help: ",
+        _ => "",
+    };
+    out = append_str(help_prefix, out);
+
+    var i = 0;
+    let label_count = diag.raw_labels.len();
+    while i < label_count {
+        let label = diag.raw_labels[i];
+        let tag = label.raw_style match {
+            LabelStyle.primary => " | ",
+            LabelStyle.secondary => " | note: ",
+        };
+        if not label.raw_message.as(ComptimeTextBytes).is_empty() {
+            out = append_str(append_str(out, tag), label.raw_message);
+        }
+        i = i + 1;
+    }
+
+    var n = 0;
+    let note_count = diag.raw_notes.len();
+    while n < note_count {
+        out = append_str(append_str(out, " | note: "), diag.raw_notes[n]);
+        n = n + 1;
+    }
+
+    var s = 0;
+    let sug_count = diag.raw_suggestions.len();
+    while s < sug_count {
+        let sug = diag.raw_suggestions[s];
+        out = append_str(append_str(out, " | help: "), sug.raw_message);
+        if not sug.raw_replacement.as(ComptimeTextBytes).is_empty() {
+            out = append_str(append_str(out, " -> `"), append_str(sug.raw_replacement, "`"));
+        }
+        s = s + 1;
+    }
+    out
+}
+
+pure comptime fn primary_span(diag: Diagnostic) -> ?SourceSpan {
+    var i = 0;
+    let count = diag.raw_labels.len();
+    while i < count {
+        let label = diag.raw_labels[i];
+        let is_primary = label.raw_style match {
+            LabelStyle.primary => true,
+            LabelStyle.secondary => false,
+        };
+        if is_primary {
+            return label.raw_span;
+        }
+        i = i + 1;
+    }
+    if count > 0 {
+        return diag.raw_labels[0].raw_span;
+    }
+    if diag.raw_suggestions.len() > 0 {
+        return diag.raw_suggestions[0].raw_span;
+    }
+    null
+}
+
+impl Diagnostic {
+    pub pure comptime fn new(level: DiagnosticLevel, message: str) -> Diagnostic {
+        Diagnostic {
+            raw_level: level,
+            raw_code: null,
+            raw_message: message,
+            raw_labels: [],
+            raw_notes: [],
+            raw_suggestions: [],
+        }
+    }
+
+    pub pure comptime fn err(message: str) -> Diagnostic {
+        Diagnostic.new(DiagnosticLevel.err, message)
+    }
+
+    pub pure comptime fn warning(message: str) -> Diagnostic {
+        Diagnostic.new(DiagnosticLevel.warning, message)
+    }
+
+    pub pure comptime fn note(message: str) -> Diagnostic {
+        Diagnostic.new(DiagnosticLevel.note, message)
+    }
+
+    pub pure comptime fn help(message: str) -> Diagnostic {
+        Diagnostic.new(DiagnosticLevel.help, message)
+    }
+
+    pub pure comptime fn builder(level: DiagnosticLevel, message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder.new(level, message)
+    }
+
+    pub pure comptime fn level(self) -> DiagnosticLevel {
+        self.raw_level
+    }
+
+    pub pure comptime fn code(self) -> ?str {
+        self.raw_code
+    }
+
+    pub pure comptime fn message(self) -> str {
+        self.raw_message
+    }
+
+    pub pure comptime fn labels(self) -> List<SpanLabel> {
+        self.raw_labels
+    }
+
+    pub pure comptime fn notes(self) -> List<str> {
+        self.raw_notes
+    }
+
+    pub pure comptime fn suggestions(self) -> List<Suggestion> {
+        self.raw_suggestions
+    }
+
+    pub pure comptime fn render(self) -> str {
+        render_diagnostic(self)
+    }
+
+    pub comptime fn emit(self) -> void {
+        let level_code: u8 = self.raw_level match {
+            DiagnosticLevel.err => 0,
+            DiagnosticLevel.warning => 1,
+            DiagnosticLevel.note => 2,
+            DiagnosticLevel.help => 2,
+        };
+        let rendered = render_diagnostic(self);
+        primary_span(self) match {
+            span? => if span.is_synthetic() {
+                bindings.emit_diagnostic_raw(
+                    level_code,
+                    rendered,
+                    "",
+                    0usize,
+                    0usize,
+                );
+            } else {
+                bindings.emit_diagnostic_raw(
+                    level_code,
+                    rendered,
+                    span.as(ComptimeSourceSpanOps).file(),
+                    span.as(ComptimeSourceSpanOps).start(),
+                    span.as(ComptimeSourceSpanOps).end(),
+                );
+            },
+            null => bindings.emit_diagnostic_raw(
+                level_code,
+                rendered,
+                "",
+                0usize,
+                0usize,
+            ),
+        }
+    }
+}
+
+impl DiagnosticBuilder {
+    pub pure comptime fn new(level: DiagnosticLevel, message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder {
+            inner: Diagnostic.new(level, message),
+        }
+    }
+
+    pub pure comptime fn error_msg(message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder.new(DiagnosticLevel.err, message)
+    }
+
+    pub pure comptime fn warning_msg(message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder.new(DiagnosticLevel.warning, message)
+    }
+
+    pub pure comptime fn note_msg(message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder.new(DiagnosticLevel.note, message)
+    }
+
+    pub pure comptime fn help_msg(message: str) -> DiagnosticBuilder {
+        DiagnosticBuilder.new(DiagnosticLevel.help, message)
+    }
+
+    pub comptime fn set_code(self, code: str) -> void {
+        self.inner.raw_code = code;
+    }
+
+    pub comptime fn add_primary_label(self, span: SourceSpan, message: str) -> void {
+        self.inner.raw_labels.append(SpanLabel {
+            raw_span: span,
+            raw_message: message,
+            raw_style: LabelStyle.primary,
+        });
+    }
+
+    pub comptime fn add_secondary_label(self, span: SourceSpan, message: str) -> void {
+        self.inner.raw_labels.append(SpanLabel {
+            raw_span: span,
+            raw_message: message,
+            raw_style: LabelStyle.secondary,
+        });
+    }
+
+    pub comptime fn add_note(self, text: str) -> void {
+        self.inner.raw_notes.append(text);
+    }
+
+    pub comptime fn add_suggestion(self, span: SourceSpan, replacement: str, message: str) -> void {
+        self.inner.raw_suggestions.append(Suggestion {
+            raw_span: span,
+            raw_replacement: replacement,
+            raw_message: message,
+        });
+    }
+
+    pub comptime fn add_fix_it(self, fix: FixIt) -> void {
+        self.inner.raw_suggestions.append(fix.to_suggestion());
+    }
+
+    pub pure comptime fn with_code(self, code: str) -> DiagnosticBuilder {
+        DiagnosticBuilder {
+            inner: Diagnostic {
+                raw_level: self.inner.raw_level,
+                raw_code: code,
+                raw_message: self.inner.raw_message,
+                raw_labels: self.inner.raw_labels,
+                raw_notes: self.inner.raw_notes,
+                raw_suggestions: self.inner.raw_suggestions,
+            },
+        }
+    }
+
+    pub pure comptime fn with_label(
+        self,
+        span: SourceSpan,
+        message: str,
+        style: LabelStyle,
+    ) -> DiagnosticBuilder {
+        var next_labels = self.inner.raw_labels;
+        next_labels.append(SpanLabel {
+            raw_span: span,
+            raw_message: message,
+            raw_style: style,
+        });
+        DiagnosticBuilder {
+            inner: Diagnostic {
+                raw_level: self.inner.raw_level,
+                raw_code: self.inner.raw_code,
+                raw_message: self.inner.raw_message,
+                raw_labels: next_labels,
+                raw_notes: self.inner.raw_notes,
+                raw_suggestions: self.inner.raw_suggestions,
+            },
+        }
+    }
+
+    pub pure comptime fn with_primary_label(
+        self,
+        span: SourceSpan,
+        message: str,
+    ) -> DiagnosticBuilder {
+        self.with_label(span, message, LabelStyle.primary)
+    }
+
+    pub pure comptime fn with_secondary_label(
+        self,
+        span: SourceSpan,
+        message: str,
+    ) -> DiagnosticBuilder {
+        self.with_label(span, message, LabelStyle.secondary)
+    }
+
+    pub pure comptime fn with_note(self, text: str) -> DiagnosticBuilder {
+        var next_notes = self.inner.raw_notes;
+        next_notes.append(text);
+        DiagnosticBuilder {
+            inner: Diagnostic {
+                raw_level: self.inner.raw_level,
+                raw_code: self.inner.raw_code,
+                raw_message: self.inner.raw_message,
+                raw_labels: self.inner.raw_labels,
+                raw_notes: next_notes,
+                raw_suggestions: self.inner.raw_suggestions,
+            },
+        }
+    }
+
+    pub pure comptime fn with_suggestion(
+        self,
+        span: SourceSpan,
+        replacement: str,
+        message: str,
+    ) -> DiagnosticBuilder {
+        var next_suggestions = self.inner.raw_suggestions;
+        next_suggestions.append(Suggestion {
+            raw_span: span,
+            raw_replacement: replacement,
+            raw_message: message,
+        });
+        DiagnosticBuilder {
+            inner: Diagnostic {
+                raw_level: self.inner.raw_level,
+                raw_code: self.inner.raw_code,
+                raw_message: self.inner.raw_message,
+                raw_labels: self.inner.raw_labels,
+                raw_notes: self.inner.raw_notes,
+                raw_suggestions: next_suggestions,
+            },
+        }
+    }
+
+    pub pure comptime fn with_fix_it(self, fix: FixIt) -> DiagnosticBuilder {
+        self.with_suggestion(fix.raw_span, fix.raw_replacement, fix.raw_message)
+    }
+
+    pub pure comptime fn build(self) -> Diagnostic {
+        self.inner
+    }
+
+    pub comptime fn emit(self) -> void {
+        self.inner.emit();
+    }
+}

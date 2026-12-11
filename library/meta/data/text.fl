@@ -30,7 +30,7 @@ use builtin.{
     usize,
 }
 use numeric.bindings as num_bindings;
-use text_impl.bindings as str_bindings;
+use ..text.bindings as str_bindings;
 
 {-
     Comptime UTF-8 text operations and `ComptimeFromStr` parsing protocol.

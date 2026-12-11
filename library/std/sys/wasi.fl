@@ -4,8 +4,8 @@
     via standard C-ABI `wasi-libc` bindings (`^attrs.abi(.c)`).
 -}
 use builtin.text.str_data_addr;
-use io_impl.errors.IoErr;
-use mem_impl.allocator.AllocErr;
+use io.errors.IoErr;
+use mem.allocator.AllocErr;
 
 pub pure comptime fn os_page_size() -> usize {
     65536usize

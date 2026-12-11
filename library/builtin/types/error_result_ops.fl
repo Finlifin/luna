@@ -7,7 +7,7 @@ use numeric.comparison.Eq;
 use primitives.{NoReturn, Type, bool, str}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
-use runtime_impl.control.{runtime_abort, runtime_panic}
+use control.{runtime_abort, runtime_panic}
 
 pub trait ErrorResultOps where T, E {
     fn is_ok(self) -> bool;

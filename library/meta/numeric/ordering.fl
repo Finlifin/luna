@@ -24,7 +24,7 @@ use builtin.{
     usize,
 }
 use equality.ComptimeEq;
-use text_impl.bindings;
+use text.bindings;
 
 {-
     Total ordering has a separate comptime protocol. It shares Order with the

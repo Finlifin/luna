@@ -1,5 +1,5 @@
 use bindings.{str_byte, str_byte_length}
-use mem_impl.raw.{checked_add_usize, raw_read}
+use mem.raw.{checked_add_usize, raw_read}
 use primitives.{MemoryView, char, str, u32, u64, u8, usize, void}
 use protocols.memory.empty_view;
 

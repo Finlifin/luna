@@ -1,0 +1,345 @@
+use List;
+use ast.span.SourceSpan;
+use ast.token.Token;
+use builtin.{Integer, Symbol, Type, bool, str}
+use numeric.equality.ComptimeEq;
+
+{- Error returned by `Parse` implementations over a `TokenBuffer`. -}
+pub struct ParseErr {
+    raw_message: str,
+    raw_span: SourceSpan,
+    raw_expected: List<str>,
+}
+
+impl ParseErr {
+    pub pure comptime fn new(
+        message: str,
+        span: SourceSpan,
+        .expected: List<str> = [],
+    ) -> ParseErr {
+        ParseErr {
+            raw_message: message,
+            raw_span: span,
+            raw_expected: expected,
+        }
+    }
+
+    pub pure comptime fn message(self) -> str {
+        self.raw_message
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan {
+        self.raw_span
+    }
+
+    pub pure comptime fn expected(self) -> List<str> {
+        self.raw_expected
+    }
+}
+
+{- Parsed value paired with the unconsumed suffix of a `TokenBuffer`. -}
+pub struct ParseStep where T: Type {
+    raw_value: T,
+    raw_remaining: TokenBuffer,
+}
+
+impl ParseStep<T> where T: Type {
+    pub pure comptime fn new(value: T, remaining: TokenBuffer) -> Self {
+        Self {
+            raw_value: value,
+            raw_remaining: remaining,
+        }
+    }
+
+    pub pure comptime fn value(self) -> T {
+        self.raw_value
+    }
+
+    pub pure comptime fn remaining(self) -> TokenBuffer {
+        self.raw_remaining
+    }
+}
+
+{- Comptime parsing protocol converting a `TokenBuffer` into a structured AST value. -}
+pub pure comptime trait Parse {
+    pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<Self>;
+}
+
+{-
+    Comptime token sequence produced by `{{ ... }}` literals, AST node views,
+    and macro handlers. Mutating methods use Flurry comptime value-reference
+    `self` semantics; pure concatenators construct independent buffers.
+-}
+pub struct TokenBuffer {
+    tokens: List<Token>,
+}
+
+impl TokenBuffer {
+    pub pure comptime fn empty() -> TokenBuffer {
+        TokenBuffer { tokens: [] }
+    }
+
+    pub pure comptime fn from_token(token: Token) -> TokenBuffer {
+        TokenBuffer { tokens: [token] }
+    }
+
+    pub pure comptime fn from_tokens(tokens: List<Token>) -> TokenBuffer {
+        TokenBuffer { tokens: tokens }
+    }
+
+    pub pure comptime fn from_str_literal(value: str) -> TokenBuffer {
+        TokenBuffer {
+            tokens: [Token.string_literal(value)],
+        }
+    }
+
+    pub pure comptime fn length(self) -> Integer {
+        self.tokens.len()
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        self.tokens.len() == 0
+    }
+
+    pub pure comptime fn get(self, index: Integer) -> ?Token {
+        self.tokens.get(index)
+    }
+
+    pub pure comptime fn first(self) -> ?Token {
+        self.tokens.first()
+    }
+
+    pub pure comptime fn last(self) -> ?Token {
+        self.tokens.last()
+    }
+
+    pub pure comptime fn to_list(self) -> List<Token> {
+        self.tokens
+    }
+
+    pub pure comptime fn slice(self, start: Integer, end: Integer) -> TokenBuffer {
+        let len = self.tokens.len();
+        let lo = if start < 0 { 0 } else if start > len { len } else { start }
+        let hi = if end < lo { lo } else if end > len { len } else { end }
+        var out: List<Token> = [];
+        var i = lo;
+        while i < hi {
+            out.append(self.tokens[i]);
+            i = i + 1;
+        }
+        TokenBuffer { tokens: out }
+    }
+
+    pub pure comptime fn split_first(self) -> ?ParseStep<Token> {
+        let head = self.first() match {
+            tok? => tok,
+            null => return null,
+        }
+        ParseStep<Token>.new(head, self.slice(1, self.tokens.len()))
+    }
+
+    pub pure comptime fn parse_as(self) -> !ParseErr T
+    where
+        T :- Parse,
+    {
+        let step = T.as(Parse).parse(self)!;
+        if not step.remaining().is_empty() {
+            let extra = step.remaining().first() match {
+                tok? => tok.span(),
+                null => SourceSpan.synthetic(),
+            }
+            return error ParseErr.new("unexpected trailing tokens after parsed value", extra);
+        }
+        step.value()
+    }
+
+    pub comptime fn push(self, token: Token) {
+        self.tokens.append(token);
+    }
+
+    pub comptime fn append(self, other: TokenBuffer) {
+        self.tokens.append_all(other.tokens);
+    }
+
+    pub pure comptime fn concat(self, other: TokenBuffer) -> TokenBuffer {
+        TokenBuffer {
+            tokens: self.tokens.concat(other.tokens),
+        }
+    }
+
+    pub pure comptime fn concat_all(parts: List<TokenBuffer>) -> TokenBuffer {
+        var out: List<Token> = [];
+        let count = parts.len();
+        var i: Integer = 0;
+        while i < count {
+            out.append_all(parts[i].tokens);
+            i = i + 1;
+        }
+        TokenBuffer { tokens: out }
+    }
+
+    pub pure comptime fn with_trailing_spacing(self, spacing: Symbol) -> TokenBuffer {
+        let count = self.tokens.len();
+        if count == 0 {
+            return self;
+        }
+        var out: List<Token> = [];
+        var i: Integer = 0;
+        while i < count - 1 {
+            out.append(self.tokens[i]);
+            i = i + 1;
+        }
+        out.append(self.tokens[count - 1].with_spacing(spacing));
+        TokenBuffer { tokens: out }
+    }
+
+    pub pure comptime fn join(
+        parts: List<TokenBuffer>,
+        separator: TokenBuffer,
+    ) -> TokenBuffer {
+        let count = parts.len();
+        if count == 0 {
+            return TokenBuffer.empty();
+        }
+        var out: List<Token> = [];
+        var i: Integer = 0;
+        while i < count {
+            if i > 0 {
+                out.append_all(separator.tokens);
+            }
+            out.append_all(parts[i].tokens);
+            i = i + 1;
+        }
+        TokenBuffer { tokens: out }
+    }
+
+    pub comptime fn foreach(
+        self,
+        visit: %c comptime fn(Token),
+    )
+    where
+        c: Type.vars.Closure,
+    {
+        for i in 0..self.tokens.len() {
+            visit(self.tokens[i]);
+        }
+    }
+
+    pub comptime fn map(
+        self,
+        transform: %c comptime fn(Token) -> U,
+    ) -> List<U>
+    where
+        U,
+        c: Type.vars.Closure,
+    {
+        var out: List<U> = [];
+        for i in 0..self.tokens.len() {
+            out.append(transform(self.tokens[i]));
+        }
+        out
+    }
+
+    pub comptime fn filter(
+        self,
+        pred: %c comptime fn(Token) -> bool,
+    ) -> TokenBuffer
+    where
+        c: Type.vars.Closure,
+    {
+        var out: List<Token> = [];
+        for i in 0..self.tokens.len() {
+            let tok = self.tokens[i];
+            if pred(tok) {
+                out.append(tok);
+            }
+        }
+        TokenBuffer { tokens: out }
+    }
+
+    pub comptime fn fold(
+        self,
+        initial: A,
+        combine: %c comptime fn(A, Token) -> A,
+    ) -> A
+    where
+        A,
+        c: Type.vars.Closure,
+    {
+        var acc = initial;
+        for i in 0..self.tokens.len() {
+            acc = combine(acc, self.tokens[i]);
+        }
+        acc
+    }
+}
+
+comptime impl ComptimeEq for TokenBuffer {
+    comptime fn eq(self, other: Self) -> bool {
+        self.tokens.as(ComptimeEq).eq(other.tokens)
+    }
+}
+
+{- Lowering entrypoints targeted by `{{ ... }}` HIR lowering. -}
+pub pure comptime fn empty_buffer() -> TokenBuffer {
+    TokenBuffer.empty()
+}
+
+pub pure comptime fn token_literal(
+    kind: Symbol,
+    text: str,
+    spacing: Symbol,
+    file: str,
+    start: Integer,
+    end: Integer,
+) -> Token {
+    Token.new(kind, text, spacing, SourceSpan.new(file, start, end, 0))
+}
+
+pub pure comptime fn buffer_from_tokens(tokens: List<Token>) -> TokenBuffer {
+    TokenBuffer.from_tokens(tokens)
+}
+
+pub pure comptime fn concat_buffers(parts: List<TokenBuffer>) -> TokenBuffer {
+    TokenBuffer.concat_all(parts)
+}
+
+comptime impl Parse for Token {
+    pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<Token> {
+        input.split_first() match {
+            step? => step,
+            null => error ParseErr.new("expected token, found end of token buffer", SourceSpan.synthetic()),
+        }
+    }
+}
+
+comptime impl Parse for TokenBuffer {
+    pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<TokenBuffer> {
+        ParseStep<TokenBuffer>.new(input, TokenBuffer.empty())
+    }
+}
+
+comptime impl Parse for bool {
+    pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<bool> {
+        let step = input.split_first() match {
+            s? => s,
+            null => return error ParseErr.new(
+                "expected boolean literal",
+                SourceSpan.synthetic(),
+                .expected = ["true", "false"],
+            ),
+        }
+        let tok = step.value();
+        if tok.kind_symbol() == .kw_true {
+            ParseStep<bool>.new(true, step.remaining())
+        } else if tok.kind_symbol() == .kw_false {
+            ParseStep<bool>.new(false, step.remaining())
+        } else {
+            error ParseErr.new(
+                "expected `true` or `false` token",
+                tok.span(),
+                .expected = ["true", "false"],
+            )
+        }
+    }
+}

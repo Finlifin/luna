@@ -1,0 +1,25 @@
+use builtin.{Symbol, Type};
+use data.object.Object;
+use numeric.conversions.ComptimeDefault;
+use reflection.structure.struct_field_names;
+use structs as structs;
+
+^attrs.derivation.default
+pub derive fn by_fields for ComptimeDefault
+where
+    requires Type.predicates.is_struct(Self),
+{
+    pure comptime fn default() -> Self {
+        const names = struct_field_names(Self);
+        var acc: Object = {}
+        for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            if Type.predicates.has_field(Self, sym) {
+                const fty = structs.FieldType(Self, sym);
+                let val = fty.as(ComptimeDefault).default();
+                acc = acc.append<fty>(val, .key = sym);
+            }
+        }
+        structs.comptime_construct_struct(Self, acc)
+    }
+}

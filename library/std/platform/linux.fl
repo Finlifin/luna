@@ -7,7 +7,7 @@
     `std.asm.X86.syscall0..syscall6` with zero libc dependency. Non-x86-64
     targets retain the `target.System` host-intrinsic fallback.
 -}
-use asm_impl.x86.X86;
+use asm.x86.X86;
 use builtin.text.str_data_addr;
 
 pub mod target {

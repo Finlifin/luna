@@ -3,7 +3,7 @@
     Linux host adapter; another Unix target must supply its own platform ABI.
     No operation retries close: a released descriptor may already be reused.
 -}
-use io_impl.errors.{IoErr, check}
+use io.errors.{IoErr, check}
 use std.os.linux;
 
 pub const stdin: i32 = 0;

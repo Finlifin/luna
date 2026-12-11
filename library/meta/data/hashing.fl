@@ -29,7 +29,7 @@ use numeric.bindings.{
 }
 use numeric.conversions.ComptimeDefault;
 use numeric.ordering.TotalFloat;
-use text_impl.bindings.{
+use ..text.bindings.{
     byte as hash_str_byte,
     byte_length as hash_str_byte_length,
     symbol_byte as hash_symbol_byte,

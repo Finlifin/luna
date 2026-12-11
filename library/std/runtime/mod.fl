@@ -1,0 +1,11 @@
+pub use continuation.TypedContinuation;
+pub use stack_pool.{
+    BoundedStackPool,
+    GuardedStackPool,
+    StackPool,
+    StackPoolErr,
+    StackSlot,
+    bounded_stack_bytes_for,
+    require_bounded_stack_bytes,
+    verify_bounded_stack_bytes,
+}

@@ -1,7 +1,7 @@
 use List;
 use builtin.{Symbol, Type, void}
 use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, is_reserved_name}
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
     Transactional draft builder for transparent type aliases (`WL-05-18`).

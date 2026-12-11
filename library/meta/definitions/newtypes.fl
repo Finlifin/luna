@@ -2,7 +2,7 @@ use List;
 use bindings;
 use builtin.{Symbol, Type, bool}
 use definitions.fields.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name}
-use reflection_impl.structure.Visibility;
+use reflection.structure.Visibility;
 
 {-
     Each Build/TryBuild publishes a fresh nominal identity with the exact supplied

@@ -1,5 +1,5 @@
 use bindings;
-use mem_impl.raw as raw_mem;
+use mem.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
 use primitives.{
     MemoryView,

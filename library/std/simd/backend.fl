@@ -1,0 +1,80 @@
+{-
+    Target-independent SIMD architecture queries and LLVM lowering seam for
+    `std.simd`.
+
+    DIRECT-TO-LLVM ROADMAP (see `issues/0006-std-simd-llvm-and-bitvec-compiler-support.md`):
+    Once the compiler backend lands first-class LLVM vector lowering (`Ty::Vector` /
+    `SimdStorage<T, N>` -> `<N x T>`) and portable `host-intrinsic.simd_*` operations
+    (`LlvmSimd.*'intrinsic`), this module switches its internal lowering calls 1-to-1
+    to portable LLVM vector IR (`add <N x T>`, `icmp`/`fcmp` -> `bitcast <N x i1>`,
+    `select <N x i1>`, `shufflevector`, `@llvm.masked.load`/`store`,
+    `@llvm.vector.reduce.*`, `@llvm.uadd.sat`/`fma`/`abs`/`min`/`max`) with zero
+    public API changes across `std.simd`.
+
+    Today, this seam already lowers hot vector shapes directly to LLVM vector IR via
+    `std.asm.X86.*'intrinsic` (which emit `<16 x i8>`, `<32 x i8>`, `<64 x i8>`,
+    `<4 x i32>`, `<8 x i32>`, `<16 x i32>`, `<2 x double>`, `<4 x double>`,
+    `<8 x double>`) and falls back to LLVM-autovectorizable scalar loops for other
+    element types/targets.
+-}
+use simd.x86;
+
+{- Returns whether the current compile target exposes hardware SIMD registers. -}
+pub pure comptime fn has_hardware_simd() -> bool {
+    x86.has_sse2()
+        or build.target.is_arch(.aarch64)
+        or build.target.has_feature(.neon)
+        or build.target.has_feature(.simd128)
+}
+
+{-
+    Preferred native hardware SIMD vector width in bytes for the current
+    compilation target:
+    - 64 bytes on x86-64 AVX-512BW / AVX-512F
+    - 32 bytes on x86-64 AVX2
+    - 16 bytes on x86-64 SSE2, AArch64 NEON, or WebAssembly SIMD128
+    - 8 bytes fallback (SWAR-width portable vector)
+-}
+pub pure comptime fn native_bytes() -> usize {
+    when {
+        x86.has_avx512bw() => 64usize,
+        x86.has_avx2() => 32usize,
+        x86.has_sse2() => 16usize,
+        build.target.is_arch(.aarch64) => 16usize,
+        build.target.has_feature(.simd128) => 16usize,
+        else => 8usize,
+    }
+}
+
+{-
+    Preferred native SIMD lane count for element type `T` on the current target
+    (e.g. on AVX2: `native_lanes<u8>() == 32`, `native_lanes<i32>() == 8`,
+    `native_lanes<f64>() == 4`). Always at least 1.
+-}
+pub pure comptime fn native_lanes() -> usize where T: Type {
+    let elem = Type.size_of(T);
+    if elem == 0usize {
+        1usize
+    } else {
+        var rem = native_bytes();
+        var n = 0usize;
+        while rem >= elem {
+            rem = rem - elem;
+            n = n + 1usize;
+        }
+        if n == 0usize { 1usize } else { n }
+    }
+}
+
+{-
+    Returns the compile-time active byte-scanning SIMD width:
+    64 for AVX-512BW, 32 for AVX2, 16 for SSE2/NEON/SIMD128, 1 for scalar.
+-}
+pub pure comptime fn simd_lane_bytes() -> usize {
+    when {
+        x86.has_avx512bw() => 64usize,
+        x86.has_avx2() => 32usize,
+        x86.has_sse2() => 16usize,
+        else => 1usize,
+    }
+}

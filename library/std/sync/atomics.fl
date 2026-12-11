@@ -1,0 +1,467 @@
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{TypeMarker, make_type_marker}
+use sync.thread.panic;
+use sync.marker.{Send, Sync}
+
+{-
+    Atomic memory orderings, atomic scalar/pointer types, and memory fences
+    wired to `builtin.atomics` (`host-intrinsic.atomic_*` with `u8` order tag `0..4`).
+    Ordering validation is enforced eagerly before intrinsic dispatch.
+-}
+pub enum AtomicOrdering {
+    relaxed,
+    consume,
+    acquire,
+    release,
+    acq_rel,
+    seq_cst,
+}
+
+derive Clone, Copy, Eq, Debug for AtomicOrdering;
+
+pure fn ordering_rank(order: AtomicOrdering) -> u8 {
+    order match {
+        .relaxed => 0,
+        .consume => 1,
+        .acquire => 2,
+        .release => 3,
+        .acq_rel => 4,
+        .seq_cst => 5,
+    }
+}
+
+pure fn ordering_llvm_tag(order: AtomicOrdering) -> u8 {
+    order match {
+        .relaxed => 0,
+        .consume => 1,
+        .acquire => 1,
+        .release => 2,
+        .acq_rel => 3,
+        .seq_cst => 4,
+    }
+}
+
+impl Send for AtomicOrdering {}
+impl Sync for AtomicOrdering {}
+
+fn validate_load_order(order: AtomicOrdering) {
+    order match {
+        .release => panic("atomic load ordering cannot be release"),
+        .acq_rel => panic("atomic load ordering cannot be acq_rel"),
+        _ => {},
+    }
+}
+
+fn validate_store_order(order: AtomicOrdering) {
+    order match {
+        .consume => panic("atomic store ordering cannot be consume"),
+        .acquire => panic("atomic store ordering cannot be acquire"),
+        .acq_rel => panic("atomic store ordering cannot be acq_rel"),
+        _ => {},
+    }
+}
+
+fn validate_cmpxchg_orders(success: AtomicOrdering, failure: AtomicOrdering) {
+    let bad_failure = failure match {
+        .release => true,
+        .acq_rel => true,
+        _ => false,
+    }
+    if bad_failure {
+        panic("atomic compare_exchange failure ordering cannot be release or acq_rel");
+    }
+    if ordering_rank(failure) > ordering_rank(success) {
+        panic("atomic compare_exchange failure ordering cannot be stronger than success ordering");
+    }
+}
+
+pub struct CompareExchangeErr
+where
+    T: Type,
+{
+    raw_current: T,
+}
+
+impl CompareExchangeErr<T>
+where
+    T: Type,
+{
+    pub fn new(current: T) -> Self {
+        CompareExchangeErr<T> { raw_current: current }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.raw_current
+    }
+}
+
+impl CompareExchangeErr<T>
+where
+    T :- Copy,
+{
+    pub fn current(self) -> T {
+        self.raw_current
+    }
+}
+
+derive Clone for CompareExchangeErr<T> where T :- Clone;
+
+derive Copy for CompareExchangeErr<T> where T :- Copy;
+
+derive Eq for CompareExchangeErr<T> where T :- Eq;
+
+impl Debug for CompareExchangeErr<T> where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("CompareExchangeErr(")!;
+        T.as(Debug).write_debug(self.raw_current, output)!;
+        output.write_byte(41)
+    }
+}
+
+impl Send for CompareExchangeErr<T> where T :- Send {}
+impl Sync for CompareExchangeErr<T> where T :- Sync {}
+
+pub pure comptime fn is_atomic_scalar(t: Type) -> bool {
+    t == bool
+        or t == i8
+        or t == u8
+        or t == i16
+        or t == u16
+        or t == i32
+        or t == u32
+        or t == i64
+        or t == u64
+        or t == isize
+        or t == usize
+}
+
+pub pure comptime fn is_atomic_int(t: Type) -> bool {
+    t == i8
+        or t == u8
+        or t == i16
+        or t == u16
+        or t == i32
+        or t == u32
+        or t == i64
+        or t == u64
+        or t == isize
+        or t == usize
+}
+
+pub trait AtomicScalar :- Copy + Eq {}
+
+impl AtomicScalar for bool {}
+impl AtomicScalar for i8 {}
+impl AtomicScalar for u8 {}
+impl AtomicScalar for i16 {}
+impl AtomicScalar for u16 {}
+impl AtomicScalar for i32 {}
+impl AtomicScalar for u32 {}
+impl AtomicScalar for i64 {}
+impl AtomicScalar for u64 {}
+impl AtomicScalar for isize {}
+impl AtomicScalar for usize {}
+
+pub struct Atomic
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    inner: T,
+}
+
+impl Send for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{}
+
+impl Sync for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{}
+
+impl Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    pub fn new(value: T) -> Self {
+        Atomic<T> { inner: value }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+
+    pub fn get_mut(*self) -> &self.inner *T {
+        self.inner
+    }
+
+    pub fn load(*self, order: AtomicOrdering) -> T {
+        validate_load_order(order);
+        unsafe { builtin.atomics.atomic_load<T>(self.inner, ordering_llvm_tag(order)) }
+    }
+
+    pub fn store(*self, val: T, order: AtomicOrdering) {
+        validate_store_order(order);
+        unsafe {
+            builtin.atomics.atomic_store<T>(self.inner, val, ordering_llvm_tag(order));
+        }
+    }
+
+    pub fn swap(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_swap<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn compare_exchange(
+        *self,
+        current: T,
+        new: T,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> !CompareExchangeErr<T> T
+    {
+        validate_cmpxchg_orders(success, failure);
+        var expected: T = current;
+        let ok = unsafe {
+            builtin.atomics.atomic_cmpxchg<T>(
+                self.inner,
+                expected.ref,
+                new,
+                ordering_llvm_tag(success),
+                ordering_llvm_tag(failure),
+            )
+        };
+        if ok {
+            expected
+        } else {
+            error CompareExchangeErr<T>.new(expected)
+        }
+    }
+
+    pub fn compare_exchange_weak(
+        *self,
+        current: T,
+        new: T,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> !CompareExchangeErr<T> T
+    {
+        validate_cmpxchg_orders(success, failure);
+        var expected: T = current;
+        let ok = unsafe {
+            builtin.atomics.atomic_cmpxchg_weak<T>(
+                self.inner,
+                expected.ref,
+                new,
+                ordering_llvm_tag(success),
+                ordering_llvm_tag(failure),
+            )
+        };
+        if ok {
+            expected
+        } else {
+            error CompareExchangeErr<T>.new(expected)
+        }
+    }
+
+    pub fn fetch_update(
+        *self,
+        set_order: AtomicOrdering,
+        fetch_order: AtomicOrdering,
+        f: %c fn(T) -> ?T,
+    ) -> !CompareExchangeErr<T> T
+    where
+        c: Type.vars.Closure,
+    {
+        validate_load_order(fetch_order);
+        var prev = self.load(fetch_order);
+        while true {
+            let next = f(prev) match {
+                val? => val,
+                null => return error CompareExchangeErr<T>.new(prev),
+            }
+            self.compare_exchange_weak(prev, next, set_order, fetch_order) match {
+                ok! => return ok,
+                error err => {
+                    prev = err.current();
+                },
+            }
+        }
+        error CompareExchangeErr<T>.new(prev)
+    }
+}
+
+impl Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+    requires
+        T == i8
+            or T == u8
+            or T == i16
+            or T == u16
+            or T == i32
+            or T == u32
+            or T == i64
+            or T == u64
+            or T == isize
+            or T == usize,
+{
+    pub fn fetch_add(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_add<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_sub(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_sub<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_and(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_and<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_or(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_or<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_xor(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_xor<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_max(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_max<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_min(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { builtin.atomics.atomic_fetch_min<T>(self.inner, val, ordering_llvm_tag(order)) }
+    }
+}
+
+impl Default for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar + Default,
+{
+    fn default() -> Self {
+        Atomic<T>.new(T.as(Default).default())
+    }
+}
+
+impl Debug for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar + Debug,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        let val = self.load(AtomicOrdering.seq_cst);
+        val.ref.as(Debug).write_debug(output)
+    }
+}
+
+-- Internal comptime helper for `std` static counters; intentionally omitted from `std.sync`.
+pub pure comptime fn static_atomic_u64(value: u64) -> Atomic<u64> {
+    Atomic<u64> { inner: value }
+}
+
+pub struct AtomicPtr
+where
+    T: Type,
+{
+    ptr_addr: Atomic<usize>,
+    marker: TypeMarker<T>,
+}
+
+impl Send for AtomicPtr<T> where T: Type {}
+impl Sync for AtomicPtr<T> where T: Type {}
+
+impl AtomicPtr<T>
+where
+    T: Type,
+{
+    pub fn new(ptr: *T) -> Self {
+        AtomicPtr<T> {
+            ptr_addr: Atomic<usize>.new(unsafe { builtin.mem.ptr_addr(ptr) }),
+            marker: make_type_marker<T>(),
+        }
+    }
+
+    pub fn load(*self, order: AtomicOrdering) -> *T {
+        unsafe { builtin.mem.raw_ptr<T>(self.ptr_addr.load(order)) }
+    }
+
+    pub fn store(*self, ptr: *T, order: AtomicOrdering) {
+        self.ptr_addr.store(unsafe { builtin.mem.ptr_addr(ptr) }, order);
+    }
+
+    pub fn swap(*self, ptr: *T, order: AtomicOrdering) -> *T {
+        let old = self.ptr_addr.swap(unsafe { builtin.mem.ptr_addr(ptr) }, order);
+        unsafe { builtin.mem.raw_ptr<T>(old) }
+    }
+
+    pub fn compare_exchange(
+        *self,
+        current: *T,
+        new: *T,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> !CompareExchangeErr<*T> *T
+    {
+        let cur_addr = unsafe { builtin.mem.ptr_addr(current) }
+        let new_addr = unsafe { builtin.mem.ptr_addr(new) }
+        self.ptr_addr.compare_exchange(cur_addr, new_addr, success, failure) match {
+            ok! => unsafe { builtin.mem.raw_ptr<T>(ok) },
+            error err => error CompareExchangeErr<*T>.new(unsafe { builtin.mem.raw_ptr<T>(err.current()) }),
+        }
+    }
+
+    pub fn compare_exchange_weak(
+        *self,
+        current: *T,
+        new: *T,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> !CompareExchangeErr<*T> *T
+    {
+        let cur_addr = unsafe { builtin.mem.ptr_addr(current) }
+        let new_addr = unsafe { builtin.mem.ptr_addr(new) }
+        self.ptr_addr.compare_exchange_weak(cur_addr, new_addr, success, failure) match {
+            ok! => unsafe { builtin.mem.raw_ptr<T>(ok) },
+            error err => error CompareExchangeErr<*T>.new(unsafe { builtin.mem.raw_ptr<T>(err.current()) }),
+        }
+    }
+}
+
+fn validate_fence_order(order: AtomicOrdering) {
+    order match {
+        .relaxed => panic("atomic fence ordering cannot be relaxed"),
+        _ => {},
+    }
+}
+
+pub fn fence(order: AtomicOrdering) {
+    validate_fence_order(order);
+    unsafe {
+        builtin.atomics.atomic_fence(ordering_llvm_tag(order));
+    }
+}
+
+pub fn compiler_fence(order: AtomicOrdering) {
+    validate_fence_order(order);
+    unsafe {
+        builtin.atomics.atomic_compiler_fence(ordering_llvm_tag(order));
+    }
+}
+
+pub typealias AtomicBool = Atomic<bool>;
+pub typealias AtomicI8 = Atomic<i8>;
+pub typealias AtomicU8 = Atomic<u8>;
+pub typealias AtomicI16 = Atomic<i16>;
+pub typealias AtomicU16 = Atomic<u16>;
+pub typealias AtomicI32 = Atomic<i32>;
+pub typealias AtomicU32 = Atomic<u32>;
+pub typealias AtomicI64 = Atomic<i64>;
+pub typealias AtomicU64 = Atomic<u64>;
+pub typealias AtomicIsize = Atomic<isize>;
+pub typealias AtomicUsize = Atomic<usize>;

@@ -1,0 +1,4 @@
+pub const for_match_arms = { __flurry_quote_fn_template_for_match_arms: true }
+pub const allow_non_exhaustive_instance = {
+    __flurry_quote_fn_template_allow_non_exhaustive_instance: true
+}

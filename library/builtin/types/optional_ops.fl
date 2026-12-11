@@ -3,12 +3,12 @@
     preserves the complete `T` value; no library enum or declaration binding
     defines this type.
 -}
-use mem_impl.raw;
+use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
-use runtime_impl.control.{runtime_abort, runtime_panic}
+use control.{runtime_abort, runtime_panic}
 use types.tuple.Tuple;
 
 pub trait OptionalOps where T {

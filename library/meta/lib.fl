@@ -4,9 +4,7 @@ use builtin.{Type, bool}
 pub const List: pure comptime fn<T: Type> -> Type = .List'builtin;
 
 {- Comptime data, arithmetic, reflection, AST tokens, and checked definition builders. -}
-use ast_impl;
 use code.{combinators as code_combinators, types as code_types};
-use compilation_impl;
 use data.{
     errors,
     hashing,
@@ -21,7 +19,7 @@ use data.{
     patterns as data_patterns,
     resources,
     set,
-    text,
+    text as data_text,
 }
 use data.float as data_float;
 use definitions.{enums as enum_builders, newtypes, structs as struct_builders}
@@ -34,22 +32,14 @@ use definitions.{
     type_aliases as def_type_aliases,
     unions as def_unions,
 }
-use deriving_impl;
-use diagnostics_impl;
-use enums_impl;
 use formatting;
-use iterator_impl;
-use macros_impl;
 use numeric.{consts as math_consts, conversions, equality, math_ext, ordering, scalar_math}
-use ops_impl;
 use range;
-use reflection_impl.structure;
-use reflection_impl.items as reflection_items;
-use runtime_impl;
-use structs_impl;
+use reflection.structure;
+use reflection.items as reflection_items;
 use types.equality as type_equality;
 
-pub use ast_impl.{
+pub use ast.{
     AstAttr,
     AstFieldDef,
     AstIdent,
@@ -145,7 +135,7 @@ pub use integer.{
     rem_trunc,
     usize_representation,
 };
-pub use iterator_impl.{
+pub use iterator.{
     ComptimeChainIterator,
     ComptimeCycleIterator,
     ComptimeEmptyIterator,
@@ -201,7 +191,7 @@ pub use iterator_impl.{
 pub use map.{Map, MapEntry}
 pub use newtypes.NewtypeBuilder;
 pub use object.Object;
-pub use ops_impl.{
+pub use ops.{
     ComptimeAdd,
     ComptimeAddAssign,
     ComptimeConcat,
@@ -304,7 +294,7 @@ pub use reflection_items.{
     reflect_tuple,
     reflect_union,
 };
-pub use text.{
+pub use data_text.{
     ComptimeFromStr,
     ComptimeTextBytes,
     decode_utf8_char,
@@ -312,330 +302,17 @@ pub use text.{
     str_from_char,
 };
 
-pub mod structs {
-    pub use structs_impl.{
-        FieldType,
-        StructBuilder,
-        TupleAppend,
-        comptime_construct_struct,
-        comptime_tuple_append,
-        construct_struct,
-        field_ptr,
-        field_value,
-        tuple_append,
-    };
-}
-
-pub mod enums {
-    pub use enums_impl.{
-        EnumBuilder,
-        VariantFieldType,
-        comptime_construct_enum,
-        comptime_enum_variant_field_values,
-        comptime_enum_variant_index,
-        construct_enum,
-        enum_variant_field_ptr,
-        enum_variant_index,
-    };
-}
-
-pub mod reflection {
-    pub use structure.{
-        AttributeArg,
-        AttributeInfo,
-        CallableReflection,
-        EnumEncoding,
-        EnumInfo,
-        FieldInfo,
-        LayoutErr,
-        NewtypeInfo,
-        RecordInfo,
-        ReflectErr,
-        StructInfo,
-        TypeRepr,
-        VariantInfo,
-        VariantKind,
-        Visibility,
-        attributes_of,
-        declaration_span,
-        enum_bit_base_type,
-        enum_bit_masks,
-        enum_bit_offsets,
-        enum_bit_values,
-        enum_bit_width,
-        enum_group_paths,
-        enum_symbol_values,
-        enum_variant_attributes,
-        enum_variant_field_names,
-        enum_variant_field_spans,
-        enum_variant_field_types,
-        enum_variant_field_values,
-        enum_variant_index,
-        enum_variant_paths,
-        enum_variant_shapes,
-        enum_variant_spans,
-        get_attribute,
-        record_field_names,
-        record_field_spans,
-        record_field_types,
-        reflect_bits_enum,
-        reflect_callable,
-        reflect_enum,
-        reflect_newtype,
-        reflect_record,
-        reflect_struct,
-        reflect_symbol_enum,
-        short_name_from_type_name,
-        struct_field_attributes,
-        struct_field_names,
-        struct_field_spans,
-        struct_field_types,
-        type_id,
-        type_name,
-        type_short_name,
-    };
-    pub use reflection_items.{
-        AssocItemInfo,
-        AssocItemKind,
-        ClauseInfo,
-        ClauseKind,
-        ContractInfo,
-        ExportInfo,
-        ExportKind,
-        FunctionInfo,
-        FunctionStage,
-        ImplInfo,
-        ModuleInfo,
-        ParamInfo,
-        TraitInfo,
-        TraitPhaseKind,
-        TupleInfo,
-        UnionFieldInfo,
-        UnionInfo,
-        reflect_function,
-        reflect_impls_of,
-        reflect_module,
-        reflect_trait,
-        reflect_tuple,
-        reflect_union,
-    };
-}
-
-pub mod iterator {
-    pub use iterator_impl.{
-        ComptimeChainIterator,
-        ComptimeCycleIterator,
-        ComptimeEmptyIterator,
-        ComptimeEnumerateIterator,
-        ComptimeErrorResultIterator,
-        ComptimeFilterIterator,
-        ComptimeFilterMapIterator,
-        ComptimeFlatMapIterator,
-        ComptimeFlattenIterator,
-        ComptimeFromFnIterator,
-        ComptimeFuseIterator,
-        ComptimeInspectIterator,
-        ComptimeIntersperseIterator,
-        ComptimeIntersperseWithIterator,
-        ComptimeListIterator,
-        ComptimeMapIterator,
-        ComptimeMapWhileIterator,
-        ComptimeOnceIterator,
-        ComptimeOnceWithIterator,
-        ComptimeOptionalIterator,
-        ComptimePeekableIterator,
-        ComptimeRepeatIterator,
-        ComptimeRepeatNIterator,
-        ComptimeRepeatWithIterator,
-        ComptimeScanIterator,
-        ComptimeSkipIterator,
-        ComptimeSkipWhileIterator,
-        ComptimeStepByIterator,
-        ComptimeStrBytesIterator,
-        ComptimeStrCharsIterator,
-        ComptimeSuccessorsIterator,
-        ComptimeTakeIterator,
-        ComptimeTakeWhileIterator,
-        ComptimeZipIterator,
-        ComptimeExtend,
-        ComptimeFromIterator,
-        ComptimeIntoIterator,
-        ComptimeIterator,
-        ComptimeProduct,
-        ComptimeSum,
-        empty,
-        from_fn,
-        once,
-        once_with,
-        repeat,
-        repeat_n,
-        repeat_with,
-        str_bytes,
-        str_chars,
-        successors,
-        zip,
-    };
-}
-
-pub mod ops {
-    pub use ops_impl.{
-        ComptimeAdd,
-        ComptimeAddAssign,
-        ComptimeConcat,
-        ComptimeDiv,
-        ComptimeDivAssign,
-        ComptimeImplies,
-        ComptimeIndex,
-        ComptimeMul,
-        ComptimeMulAssign,
-        ComptimeNeg,
-        ComptimeNot,
-        ComptimeRem,
-        ComptimeRemAssign,
-        ComptimeSub,
-        ComptimeSubAssign,
-    };
-}
-
-pub mod ast {
-    pub use ast_impl.{
-        AstAttr,
-        AstFieldDef,
-        AstIdent,
-        AstLiteral,
-        AstParamDecl,
-        AstPath,
-        AstVariantDef,
-        AstVariantShape,
-        ComptimeSourceSpanOps,
-        FlurryBlock,
-        FlurryExpr,
-        FlurryExtendedStatement,
-        FlurryIdent,
-        FlurryItem,
-        FlurryLiteral,
-        FlurryPath,
-        FlurryPattern,
-        FlurryStatement,
-        FlurryType,
-        LiteralKind,
-        Parse,
-        ParseErr,
-        ParseStep,
-        PegNode,
-        PegTreeNode,
-        Repetition,
-        SourceSpan,
-        SourceSpanOps,
-        SyntaxNode,
-        SyntaxTree,
-        ToTokens,
-        Token,
-        TokenBuffer,
-        TokenKind,
-        TokenSpacing,
-        buffer_from_tokens,
-        concat_buffers,
-        empty_buffer,
-        into_tokens,
-        into_tokens_with_spacing,
-        token_literal,
-    };
-}
-
-pub mod macros {
-    pub use macros_impl.{
-        MacroErr,
-        Parse,
-        ParseErr,
-        ParseStep,
-        PegExpr,
-        PegGrammar,
-        PegNode,
-        PegRule,
-        PegTreeNode,
-        Repetition,
-        ToTokens,
-        Token,
-        TokenBuffer,
-        ast,
-        macro3,
-        macro4,
-        peg,
-    };
-}
-
-pub mod deriving {
-    pub mod clone {
-        pub use ..deriving_impl.clone.by_fields;
-    }
-    pub mod debug {
-        pub use ..formatting.debug.deriving.by_fields;
-    }
-    pub mod defaults {
-        pub use ..deriving_impl.defaults.by_fields;
-    }
-    pub mod display {
-        pub use ..formatting.display.deriving.by_fields;
-    }
-    pub mod eq {
-        pub use ..deriving_impl.eq.by_fields;
-    }
-    pub mod hash {
-        pub use ..deriving_impl.hash.by_fields;
-    }
-    pub mod ord {
-        pub use ..deriving_impl.ord.by_fields;
-    }
-    pub mod to_tokens {
-        pub use ..deriving_impl.to_tokens.by_fields;
-    }
-}
-
-pub mod diagnostics {
-    pub use diagnostics_impl.{
-        Diagnostic,
-        DiagnosticBuilder,
-        DiagnosticLevel,
-        FixIt,
-        LabelStyle,
-        SpanLabel,
-        Suggestion,
-    };
-}
-
-pub mod compilation {
-    pub use compilation_impl.{
-        CompileErr,
-        FuelCounter,
-        IIR,
-        SourceLocationInfo,
-        TargetCfg,
-        cfg,
-        cfg_flag,
-        emit_at,
-        emit_diagnostic,
-        err,
-        err_at,
-        note,
-        note_at,
-        source_info,
-        warn,
-        warn_at,
-    };
-}
-
-pub mod runtime {
-    pub use runtime_impl.{
-        HostCapability,
-        HostInvocationPolicy,
-        HostInvokeErr,
-        HostOutput,
-        bounded_stack_bytes,
-        invoke,
-        invoke_host_command,
-    };
-}
+pub mod ast;
+pub mod compilation;
+pub mod deriving;
+pub mod diagnostics;
+pub mod enums;
+pub mod iterator;
+pub mod macros;
+pub mod ops;
+pub mod reflection;
+pub mod runtime;
+pub mod structs;
 
 pub mod math {
     pub mod consts {
@@ -831,14 +508,14 @@ pub mod prelude {
     pub use .MapEntry;
     pub use .Object;
     pub use .Set;
-    pub use ast_impl.{ComptimeSourceSpanOps, SourceSpanOps}
+    pub use ast.{ComptimeSourceSpanOps, SourceSpanOps}
     pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
     pub use equality.ComptimeEq;
     pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap};
     pub use formatting.debug.ComptimeDebug;
     pub use formatting.display.ComptimeDisplay;
     pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher};
-    pub use iterator_impl.{
+    pub use iterator.{
         ComptimeExtend,
         ComptimeFromIterator,
         ComptimeIntoIterator,
@@ -846,7 +523,7 @@ pub mod prelude {
         ComptimeProduct,
         ComptimeSum,
     };
-    pub use ops_impl.{
+    pub use ops.{
         ComptimeAdd,
         ComptimeAddAssign,
         ComptimeConcat,
@@ -868,5 +545,5 @@ pub mod prelude {
     pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
     pub use range.ComptimeRangeBounds;
     pub use resources.ComptimeClone;
-    pub use text.{ComptimeFromStr, ComptimeTextBytes};
+    pub use data_text.{ComptimeFromStr, ComptimeTextBytes};
 }

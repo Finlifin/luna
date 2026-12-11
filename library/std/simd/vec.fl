@@ -1,0 +1,2975 @@
+{-
+    Typed generic SIMD vector `Simd<T, N>` with full Flurry protocol integration
+    (`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`/`Not`/`*Assign`, `Index<usize>`,
+    `IndexMut<usize>`, masked & swizzle `SpaceApply`, `Debug`, `Hash`, `Default`),
+    pointer & slice I/O, rich comparisons, reductions, shuffles, compaction, and
+    compile-time target-width dispatch (`NativeSimd<T>`, `NativeMask<T>`).
+
+    Lowering goes through the LLVM vector intrinsics seam (`simd.backend` /
+    `simd.x86`), ready for 1-to-1 switch to portable `<N x T>` LLVM IR once
+    compiler `issues/0006` lands.
+-}
+use asm.x86.X86;
+use builtin.fmt.{ByteWriter, Debug};
+use builtin.math;
+use builtin.mem as raw_mem;
+use simd.backend;
+use simd.mask.Mask;
+use simd.x86;
+
+pub struct Simd
+where
+    T: Type,
+    N: usize,
+{
+    data: Array<T, N>,
+}
+
+-- Width-parametric native vector & mask aliases for the current compile target.
+pub typealias NativeSimd<T: Type> = Simd<T, backend.native_lanes<T>()>;
+pub typealias NativeMask<T: Type> = Mask<backend.native_lanes<T>()>;
+
+-- Standard fixed-width SIMD vector aliases across all numeric element types.
+pub typealias u8x8 = Simd<u8, 8>;
+pub typealias u8x16 = Simd<u8, 16>;
+pub typealias u8x32 = Simd<u8, 32>;
+pub typealias u8x64 = Simd<u8, 64>;
+
+pub typealias i8x8 = Simd<i8, 8>;
+pub typealias i8x16 = Simd<i8, 16>;
+pub typealias i8x32 = Simd<i8, 32>;
+pub typealias i8x64 = Simd<i8, 64>;
+
+pub typealias u16x4 = Simd<u16, 4>;
+pub typealias u16x8 = Simd<u16, 8>;
+pub typealias u16x16 = Simd<u16, 16>;
+pub typealias u16x32 = Simd<u16, 32>;
+
+pub typealias i16x4 = Simd<i16, 4>;
+pub typealias i16x8 = Simd<i16, 8>;
+pub typealias i16x16 = Simd<i16, 16>;
+pub typealias i16x32 = Simd<i16, 32>;
+
+pub typealias u32x2 = Simd<u32, 2>;
+pub typealias u32x4 = Simd<u32, 4>;
+pub typealias u32x8 = Simd<u32, 8>;
+pub typealias u32x16 = Simd<u32, 16>;
+
+pub typealias i32x2 = Simd<i32, 2>;
+pub typealias i32x4 = Simd<i32, 4>;
+pub typealias i32x8 = Simd<i32, 8>;
+pub typealias i32x16 = Simd<i32, 16>;
+
+pub typealias u64x2 = Simd<u64, 2>;
+pub typealias u64x4 = Simd<u64, 4>;
+pub typealias u64x8 = Simd<u64, 8>;
+
+pub typealias i64x2 = Simd<i64, 2>;
+pub typealias i64x4 = Simd<i64, 4>;
+pub typealias i64x8 = Simd<i64, 8>;
+
+pub typealias f32x2 = Simd<f32, 2>;
+pub typealias f32x4 = Simd<f32, 4>;
+pub typealias f32x8 = Simd<f32, 8>;
+pub typealias f32x16 = Simd<f32, 16>;
+
+pub typealias f64x2 = Simd<f64, 2>;
+pub typealias f64x4 = Simd<f64, 4>;
+pub typealias f64x8 = Simd<f64, 8>;
+
+-- ============================================================================
+-- Internal Zero-Cost Bit Reinterpretation & Scalar Lane Helpers
+-- ============================================================================
+
+unsafe fn reinterpret(val: A) -> B
+where
+    A: Type,
+    B: Type,
+    requires A :- Copy,
+    requires B :- Copy,
+{
+    var tmp = val;
+    let addr = raw_mem.ptr_addr<A>(tmp.ref);
+    raw_mem.raw_read<B>(addr)
+}
+
+pure fn elem_bytes() -> usize where T: Type {
+    Type.size_of(T)
+}
+
+fn zero_elem() -> T where T: Type, requires T :- Copy {
+    unsafe { raw_mem.zeroed<T>() }
+}
+
+fn elem_add(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(lhs).wrapping_add(reinterpret<T, u8>(rhs))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(lhs).wrapping_add(reinterpret<T, i8>(rhs))) },
+        T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(lhs).wrapping_add(reinterpret<T, u16>(rhs))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(lhs).wrapping_add(reinterpret<T, i16>(rhs))) },
+        T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(lhs).wrapping_add(reinterpret<T, u32>(rhs))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(lhs).wrapping_add(reinterpret<T, i32>(rhs))) },
+        T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(lhs).wrapping_add(reinterpret<T, u64>(rhs))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(lhs).wrapping_add(reinterpret<T, i64>(rhs))) },
+        T == f32 => unsafe { reinterpret<f32, T>(reinterpret<T, f32>(lhs) + reinterpret<T, f32>(rhs)) },
+        T == f64 => unsafe { reinterpret<f64, T>(reinterpret<T, f64>(lhs) + reinterpret<T, f64>(rhs)) },
+        else => lhs,
+    }
+}
+
+fn elem_sub(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(lhs).wrapping_sub(reinterpret<T, u8>(rhs))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(lhs).wrapping_sub(reinterpret<T, i8>(rhs))) },
+        T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(lhs).wrapping_sub(reinterpret<T, u16>(rhs))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(lhs).wrapping_sub(reinterpret<T, i16>(rhs))) },
+        T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(lhs).wrapping_sub(reinterpret<T, u32>(rhs))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(lhs).wrapping_sub(reinterpret<T, i32>(rhs))) },
+        T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(lhs).wrapping_sub(reinterpret<T, u64>(rhs))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(lhs).wrapping_sub(reinterpret<T, i64>(rhs))) },
+        T == f32 => unsafe { reinterpret<f32, T>(reinterpret<T, f32>(lhs) - reinterpret<T, f32>(rhs)) },
+        T == f64 => unsafe { reinterpret<f64, T>(reinterpret<T, f64>(lhs) - reinterpret<T, f64>(rhs)) },
+        else => lhs,
+    }
+}
+
+fn elem_mul(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(lhs).wrapping_mul(reinterpret<T, u8>(rhs))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(lhs).wrapping_mul(reinterpret<T, i8>(rhs))) },
+        T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(lhs).wrapping_mul(reinterpret<T, u16>(rhs))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(lhs).wrapping_mul(reinterpret<T, i16>(rhs))) },
+        T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(lhs).wrapping_mul(reinterpret<T, u32>(rhs))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(lhs).wrapping_mul(reinterpret<T, i32>(rhs))) },
+        T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(lhs).wrapping_mul(reinterpret<T, u64>(rhs))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(lhs).wrapping_mul(reinterpret<T, i64>(rhs))) },
+        T == f32 => unsafe { reinterpret<f32, T>(reinterpret<T, f32>(lhs) * reinterpret<T, f32>(rhs)) },
+        T == f64 => unsafe { reinterpret<f64, T>(reinterpret<T, f64>(lhs) * reinterpret<T, f64>(rhs)) },
+        else => lhs,
+    }
+}
+
+fn elem_div(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe {
+            let b = reinterpret<T, u8>(rhs);
+            reinterpret<u8, T>(if b == 0u8 { 0u8 } else { reinterpret<T, u8>(lhs).wrapping_div(b) })
+        },
+        T == i8 => unsafe {
+            let b = reinterpret<T, i8>(rhs);
+            reinterpret<i8, T>(if b == 0i8 { 0i8 } else { reinterpret<T, i8>(lhs).wrapping_div(b) })
+        },
+        T == u16 => unsafe {
+            let b = reinterpret<T, u16>(rhs);
+            reinterpret<u16, T>(if b == 0u16 { 0u16 } else { reinterpret<T, u16>(lhs).wrapping_div(b) })
+        },
+        T == i16 => unsafe {
+            let b = reinterpret<T, i16>(rhs);
+            reinterpret<i16, T>(if b == 0i16 { 0i16 } else { reinterpret<T, i16>(lhs).wrapping_div(b) })
+        },
+        T == u32 => unsafe {
+            let b = reinterpret<T, u32>(rhs);
+            reinterpret<u32, T>(if b == 0u32 { 0u32 } else { reinterpret<T, u32>(lhs).wrapping_div(b) })
+        },
+        T == i32 => unsafe {
+            let b = reinterpret<T, i32>(rhs);
+            reinterpret<i32, T>(if b == 0i32 { 0i32 } else { reinterpret<T, i32>(lhs).wrapping_div(b) })
+        },
+        T == u64 => unsafe {
+            let b = reinterpret<T, u64>(rhs);
+            reinterpret<u64, T>(if b == 0u64 { 0u64 } else { reinterpret<T, u64>(lhs).wrapping_div(b) })
+        },
+        T == i64 => unsafe {
+            let b = reinterpret<T, i64>(rhs);
+            reinterpret<i64, T>(if b == 0i64 { 0i64 } else { reinterpret<T, i64>(lhs).wrapping_div(b) })
+        },
+        T == f32 => unsafe { reinterpret<f32, T>(reinterpret<T, f32>(lhs) / reinterpret<T, f32>(rhs)) },
+        T == f64 => unsafe { reinterpret<f64, T>(reinterpret<T, f64>(lhs) / reinterpret<T, f64>(rhs)) },
+        else => lhs,
+    }
+}
+
+fn elem_rem(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe {
+            let b = reinterpret<T, u8>(rhs);
+            reinterpret<u8, T>(if b == 0u8 { 0u8 } else { reinterpret<T, u8>(lhs).wrapping_rem(b) })
+        },
+        T == i8 => unsafe {
+            let b = reinterpret<T, i8>(rhs);
+            reinterpret<i8, T>(if b == 0i8 { 0i8 } else { reinterpret<T, i8>(lhs).wrapping_rem(b) })
+        },
+        T == u16 => unsafe {
+            let b = reinterpret<T, u16>(rhs);
+            reinterpret<u16, T>(if b == 0u16 { 0u16 } else { reinterpret<T, u16>(lhs).wrapping_rem(b) })
+        },
+        T == i16 => unsafe {
+            let b = reinterpret<T, i16>(rhs);
+            reinterpret<i16, T>(if b == 0i16 { 0i16 } else { reinterpret<T, i16>(lhs).wrapping_rem(b) })
+        },
+        T == u32 => unsafe {
+            let b = reinterpret<T, u32>(rhs);
+            reinterpret<u32, T>(if b == 0u32 { 0u32 } else { reinterpret<T, u32>(lhs).wrapping_rem(b) })
+        },
+        T == i32 => unsafe {
+            let b = reinterpret<T, i32>(rhs);
+            reinterpret<i32, T>(if b == 0i32 { 0i32 } else { reinterpret<T, i32>(lhs).wrapping_rem(b) })
+        },
+        T == u64 => unsafe {
+            let b = reinterpret<T, u64>(rhs);
+            reinterpret<u64, T>(if b == 0u64 { 0u64 } else { reinterpret<T, u64>(lhs).wrapping_rem(b) })
+        },
+        T == i64 => unsafe {
+            let b = reinterpret<T, i64>(rhs);
+            reinterpret<i64, T>(if b == 0i64 { 0i64 } else { reinterpret<T, i64>(lhs).wrapping_rem(b) })
+        },
+        T == f32 => unsafe { reinterpret<f32, T>(reinterpret<T, f32>(lhs) % reinterpret<T, f32>(rhs)) },
+        T == f64 => unsafe { reinterpret<f64, T>(reinterpret<T, f64>(lhs) % reinterpret<T, f64>(rhs)) },
+        else => lhs,
+    }
+}
+
+fn elem_neg(val: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(0u8.wrapping_sub(reinterpret<T, u8>(val))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(val).wrapping_neg()) },
+        T == u16 => unsafe { reinterpret<u16, T>(0u16.wrapping_sub(reinterpret<T, u16>(val))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(val).wrapping_neg()) },
+        T == u32 => unsafe { reinterpret<u32, T>(0u32.wrapping_sub(reinterpret<T, u32>(val))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(val).wrapping_neg()) },
+        T == u64 => unsafe { reinterpret<u64, T>(0u64.wrapping_sub(reinterpret<T, u64>(val))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(val).wrapping_neg()) },
+        T == f32 => unsafe { reinterpret<f32, T>(-reinterpret<T, f32>(val)) },
+        T == f64 => unsafe { reinterpret<f64, T>(-reinterpret<T, f64>(val)) },
+        else => val,
+    }
+}
+
+fn elem_sat_add(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(lhs).saturating_add(reinterpret<T, u8>(rhs))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(lhs).saturating_add(reinterpret<T, i8>(rhs))) },
+        T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(lhs).saturating_add(reinterpret<T, u16>(rhs))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(lhs).saturating_add(reinterpret<T, i16>(rhs))) },
+        T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(lhs).saturating_add(reinterpret<T, u32>(rhs))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(lhs).saturating_add(reinterpret<T, i32>(rhs))) },
+        T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(lhs).saturating_add(reinterpret<T, u64>(rhs))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(lhs).saturating_add(reinterpret<T, i64>(rhs))) },
+        else => elem_add<T>(lhs, rhs),
+    }
+}
+
+fn elem_sat_sub(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(lhs).saturating_sub(reinterpret<T, u8>(rhs))) },
+        T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(lhs).saturating_sub(reinterpret<T, i8>(rhs))) },
+        T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(lhs).saturating_sub(reinterpret<T, u16>(rhs))) },
+        T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(lhs).saturating_sub(reinterpret<T, i16>(rhs))) },
+        T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(lhs).saturating_sub(reinterpret<T, u32>(rhs))) },
+        T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(lhs).saturating_sub(reinterpret<T, i32>(rhs))) },
+        T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(lhs).saturating_sub(reinterpret<T, u64>(rhs))) },
+        T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(lhs).saturating_sub(reinterpret<T, i64>(rhs))) },
+        else => elem_sub<T>(lhs, rhs),
+    }
+}
+
+fn elem_min(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe {
+            let x = reinterpret<T, u8>(lhs);
+            let y = reinterpret<T, u8>(rhs);
+            reinterpret<u8, T>(if x < y { x } else { y })
+        },
+        T == i8 => unsafe {
+            let x = reinterpret<T, i8>(lhs);
+            let y = reinterpret<T, i8>(rhs);
+            reinterpret<i8, T>(if x < y { x } else { y })
+        },
+        T == u16 => unsafe {
+            let x = reinterpret<T, u16>(lhs);
+            let y = reinterpret<T, u16>(rhs);
+            reinterpret<u16, T>(if x < y { x } else { y })
+        },
+        T == i16 => unsafe {
+            let x = reinterpret<T, i16>(lhs);
+            let y = reinterpret<T, i16>(rhs);
+            reinterpret<i16, T>(if x < y { x } else { y })
+        },
+        T == u32 => unsafe {
+            let x = reinterpret<T, u32>(lhs);
+            let y = reinterpret<T, u32>(rhs);
+            reinterpret<u32, T>(if x < y { x } else { y })
+        },
+        T == i32 => unsafe {
+            let x = reinterpret<T, i32>(lhs);
+            let y = reinterpret<T, i32>(rhs);
+            reinterpret<i32, T>(if x < y { x } else { y })
+        },
+        T == u64 => unsafe {
+            let x = reinterpret<T, u64>(lhs);
+            let y = reinterpret<T, u64>(rhs);
+            reinterpret<u64, T>(if x < y { x } else { y })
+        },
+        T == i64 => unsafe {
+            let x = reinterpret<T, i64>(lhs);
+            let y = reinterpret<T, i64>(rhs);
+            reinterpret<i64, T>(if x < y { x } else { y })
+        },
+        T == f32 => unsafe {
+            let x = reinterpret<T, f32>(lhs);
+            let y = reinterpret<T, f32>(rhs);
+            reinterpret<f32, T>(math.minimumnum(x, y))
+        },
+        T == f64 => unsafe {
+            let x = reinterpret<T, f64>(lhs);
+            let y = reinterpret<T, f64>(rhs);
+            reinterpret<f64, T>(math.minimumnum(x, y))
+        },
+        else => lhs,
+    }
+}
+
+fn elem_max(lhs: T, rhs: T) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe {
+            let x = reinterpret<T, u8>(lhs);
+            let y = reinterpret<T, u8>(rhs);
+            reinterpret<u8, T>(if x > y { x } else { y })
+        },
+        T == i8 => unsafe {
+            let x = reinterpret<T, i8>(lhs);
+            let y = reinterpret<T, i8>(rhs);
+            reinterpret<i8, T>(if x > y { x } else { y })
+        },
+        T == u16 => unsafe {
+            let x = reinterpret<T, u16>(lhs);
+            let y = reinterpret<T, u16>(rhs);
+            reinterpret<u16, T>(if x > y { x } else { y })
+        },
+        T == i16 => unsafe {
+            let x = reinterpret<T, i16>(lhs);
+            let y = reinterpret<T, i16>(rhs);
+            reinterpret<i16, T>(if x > y { x } else { y })
+        },
+        T == u32 => unsafe {
+            let x = reinterpret<T, u32>(lhs);
+            let y = reinterpret<T, u32>(rhs);
+            reinterpret<u32, T>(if x > y { x } else { y })
+        },
+        T == i32 => unsafe {
+            let x = reinterpret<T, i32>(lhs);
+            let y = reinterpret<T, i32>(rhs);
+            reinterpret<i32, T>(if x > y { x } else { y })
+        },
+        T == u64 => unsafe {
+            let x = reinterpret<T, u64>(lhs);
+            let y = reinterpret<T, u64>(rhs);
+            reinterpret<u64, T>(if x > y { x } else { y })
+        },
+        T == i64 => unsafe {
+            let x = reinterpret<T, i64>(lhs);
+            let y = reinterpret<T, i64>(rhs);
+            reinterpret<i64, T>(if x > y { x } else { y })
+        },
+        T == f32 => unsafe {
+            let x = reinterpret<T, f32>(lhs);
+            let y = reinterpret<T, f32>(rhs);
+            reinterpret<f32, T>(math.maximumnum(x, y))
+        },
+        T == f64 => unsafe {
+            let x = reinterpret<T, f64>(lhs);
+            let y = reinterpret<T, f64>(rhs);
+            reinterpret<f64, T>(math.maximumnum(x, y))
+        },
+        else => lhs,
+    }
+}
+
+fn elem_eq(lhs: T, rhs: T) -> bool where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<T, u8>(lhs) == reinterpret<T, u8>(rhs) },
+        T == i8 => unsafe { reinterpret<T, i8>(lhs) == reinterpret<T, i8>(rhs) },
+        T == u16 => unsafe { reinterpret<T, u16>(lhs) == reinterpret<T, u16>(rhs) },
+        T == i16 => unsafe { reinterpret<T, i16>(lhs) == reinterpret<T, i16>(rhs) },
+        T == u32 => unsafe { reinterpret<T, u32>(lhs) == reinterpret<T, u32>(rhs) },
+        T == i32 => unsafe { reinterpret<T, i32>(lhs) == reinterpret<T, i32>(rhs) },
+        T == u64 => unsafe { reinterpret<T, u64>(lhs) == reinterpret<T, u64>(rhs) },
+        T == i64 => unsafe { reinterpret<T, i64>(lhs) == reinterpret<T, i64>(rhs) },
+        T == f32 => unsafe { reinterpret<T, f32>(lhs) == reinterpret<T, f32>(rhs) },
+        T == f64 => unsafe { reinterpret<T, f64>(lhs) == reinterpret<T, f64>(rhs) },
+        else => false,
+    }
+}
+
+fn elem_lt(lhs: T, rhs: T) -> bool where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<T, u8>(lhs) < reinterpret<T, u8>(rhs) },
+        T == i8 => unsafe { reinterpret<T, i8>(lhs) < reinterpret<T, i8>(rhs) },
+        T == u16 => unsafe { reinterpret<T, u16>(lhs) < reinterpret<T, u16>(rhs) },
+        T == i16 => unsafe { reinterpret<T, i16>(lhs) < reinterpret<T, i16>(rhs) },
+        T == u32 => unsafe { reinterpret<T, u32>(lhs) < reinterpret<T, u32>(rhs) },
+        T == i32 => unsafe { reinterpret<T, i32>(lhs) < reinterpret<T, i32>(rhs) },
+        T == u64 => unsafe { reinterpret<T, u64>(lhs) < reinterpret<T, u64>(rhs) },
+        T == i64 => unsafe { reinterpret<T, i64>(lhs) < reinterpret<T, i64>(rhs) },
+        T == f32 => unsafe { reinterpret<T, f32>(lhs) < reinterpret<T, f32>(rhs) },
+        T == f64 => unsafe { reinterpret<T, f64>(lhs) < reinterpret<T, f64>(rhs) },
+        else => false,
+    }
+}
+
+fn elem_gt(lhs: T, rhs: T) -> bool where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<T, u8>(lhs) > reinterpret<T, u8>(rhs) },
+        T == i8 => unsafe { reinterpret<T, i8>(lhs) > reinterpret<T, i8>(rhs) },
+        T == u16 => unsafe { reinterpret<T, u16>(lhs) > reinterpret<T, u16>(rhs) },
+        T == i16 => unsafe { reinterpret<T, i16>(lhs) > reinterpret<T, i16>(rhs) },
+        T == u32 => unsafe { reinterpret<T, u32>(lhs) > reinterpret<T, u32>(rhs) },
+        T == i32 => unsafe { reinterpret<T, i32>(lhs) > reinterpret<T, i32>(rhs) },
+        T == u64 => unsafe { reinterpret<T, u64>(lhs) > reinterpret<T, u64>(rhs) },
+        T == i64 => unsafe { reinterpret<T, i64>(lhs) > reinterpret<T, i64>(rhs) },
+        T == f32 => unsafe { reinterpret<T, f32>(lhs) > reinterpret<T, f32>(rhs) },
+        T == f64 => unsafe { reinterpret<T, f64>(lhs) > reinterpret<T, f64>(rhs) },
+        else => false,
+    }
+}
+
+pure fn u64_to_f64_approx(v: u64) -> f64 {
+    let lo: u32 = v'bitvec[0..32].as(u32);
+    let hi: u32 = v'bitvec[32..64].as(u32);
+    hi.as(f64) * 4294967296.0 + lo.as(f64)
+}
+
+pure fn i64_to_f64_approx(v: i64) -> f64 {
+    if v < 0i64 {
+        -u64_to_f64_approx(0u64.wrapping_sub(v'bitvec.as(u64)))
+    } else {
+        u64_to_f64_approx(v'bitvec.as(u64))
+    }
+}
+
+pure fn u64_to_f32_approx(v: u64) -> f32 {
+    let b0: u16 = v'bitvec[0..16].as(u16);
+    let b1: u16 = v'bitvec[16..32].as(u16);
+    let b2: u16 = v'bitvec[32..48].as(u16);
+    let b3: u16 = v'bitvec[48..64].as(u16);
+    let lo_f: f32 = b1.as(f32) * 65536.0f32 + b0.as(f32);
+    if b2 == 0u16 and b3 == 0u16 {
+        lo_f
+    } else {
+        let hi_f: f32 = b3.as(f32) * 65536.0f32 + b2.as(f32);
+        hi_f * 4294967296.0f32 + lo_f
+    }
+}
+
+pure fn i64_to_f32_approx(v: i64) -> f32 {
+    if v < 0i64 {
+        -u64_to_f32_approx(0u64.wrapping_sub(v'bitvec.as(u64)))
+    } else {
+        u64_to_f32_approx(v'bitvec.as(u64))
+    }
+}
+
+pure fn f64_to_i64_trunc(x: f64) -> i64 {
+    let bits: u64 = x.to_bits();
+    let sign: bool = bits'bitvec[63..64].as(u8) != 0u8;
+    let exp_raw: u16 = bits'bitvec[52..63].as(u16);
+    if exp_raw < 1023u16 {
+        return 0i64;
+    }
+    let exp: u32 = (exp_raw - 1023u16).as(u32);
+    if exp >= 63u32 {
+        return if sign { i64.MIN } else { i64.MAX };
+    }
+    let mant: u64 = math.bit_or(bits'bitvec[0..52].as(u64), 0x0010_0000_0000_0000u64);
+    let mag: u64 = if exp >= 52u32 {
+        mant.wrapping_shl(exp - 52u32)
+    } else {
+        mant.wrapping_shr(52u32 - exp)
+    };
+    if sign {
+        0u64.wrapping_sub(mag)'bitvec.as(i64)
+    } else {
+        mag'bitvec.as(i64)
+    }
+}
+
+pure fn f64_to_f32_ieee(x: f64) -> f32 {
+    let bits: u64 = x.to_bits();
+    let sign: u32 = bits'bitvec[63..64].as(u32).wrapping_shl(31u32);
+    let exp_raw: u32 = bits'bitvec[52..63].as(u32);
+    let mant: u64 = bits'bitvec[0..52].as(u64);
+    if exp_raw == 0u32 {
+        return f32.from_bits(sign);
+    }
+    if exp_raw == 2047u32 {
+        let nan_bit: u32 = if mant != 0u64 { 0x0040_0000u32 } else { 0u32 };
+        return f32.from_bits(math.bit_or(sign, math.bit_or(0x7F80_0000u32, nan_bit)));
+    }
+    let unb: i32 = exp_raw'bitvec.as(i32) - 1023i32;
+    let f32_exp: i32 = unb + 127i32;
+    if f32_exp >= 255i32 {
+        return f32.from_bits(math.bit_or(sign, 0x7F80_0000u32));
+    }
+    if f32_exp <= 0i32 {
+        return f32.from_bits(sign);
+    }
+    let m23: u32 = mant.wrapping_shr(29u32)'bitvec[0..32].as(u32);
+    let e8: u32 = f32_exp'bitvec.as(u32).wrapping_shl(23u32);
+    f32.from_bits(math.bit_or(sign, math.bit_or(e8, m23)))
+}
+
+fn elem_from_usize(i: usize) -> T where T: Type, requires T :- Copy {
+    inline when {
+        T == u8 => unsafe { reinterpret<u8, T>(i'bitvec[0..8].as(u8)) },
+        T == i8 => unsafe { reinterpret<i8, T>(i'bitvec[0..8].as(i8)) },
+        T == u16 => unsafe { reinterpret<u16, T>(i'bitvec[0..16].as(u16)) },
+        T == i16 => unsafe { reinterpret<i16, T>(i'bitvec[0..16].as(i16)) },
+        T == u32 => unsafe { reinterpret<u32, T>(i'bitvec[0..32].as(u32)) },
+        T == i32 => unsafe { reinterpret<i32, T>(i'bitvec[0..32].as(i32)) },
+        T == u64 => unsafe { reinterpret<u64, T>(i'bitvec[0..64].as(u64)) },
+        T == i64 => unsafe { reinterpret<i64, T>(i'bitvec[0..64].as(i64)) },
+        T == f32 => unsafe { reinterpret<f32, T>(i'bitvec[0..16].as(u16).as(f32)) },
+        T == f64 => unsafe { reinterpret<f64, T>(i'bitvec[0..32].as(u32).as(f64)) },
+        else => zero_elem<T>(),
+    }
+}
+
+fn elem_cast(val: A) -> B
+where
+    A: Type,
+    B: Type,
+    requires A :- Copy,
+    requires B :- Copy,
+{
+    let same_type: bool = inline when {
+        A == B => true,
+        else => false,
+    };
+    if same_type {
+        return unsafe { reinterpret<A, B>(val) };
+    }
+    let as_i64: i64 = inline when {
+        A == u8 => unsafe { reinterpret<A, u8>(val).as(i64) },
+        A == i8 => unsafe { reinterpret<A, i8>(val).as(i64) },
+        A == u16 => unsafe { reinterpret<A, u16>(val).as(i64) },
+        A == i16 => unsafe { reinterpret<A, i16>(val).as(i64) },
+        A == u32 => unsafe { reinterpret<A, u32>(val).as(i64) },
+        A == i32 => unsafe { reinterpret<A, i32>(val).as(i64) },
+        A == u64 => unsafe { reinterpret<A, u64>(val)'bitvec.as(i64) },
+        A == i64 => unsafe { reinterpret<A, i64>(val) },
+        A == f32 => unsafe { f64_to_i64_trunc(reinterpret<A, f32>(val).as(f64)) },
+        A == f64 => unsafe { f64_to_i64_trunc(reinterpret<A, f64>(val)) },
+        else => 0i64,
+    };
+    inline when {
+        B == u8 => unsafe { reinterpret<u8, B>(as_i64'bitvec[0..8].as(u8)) },
+        B == i8 => unsafe { reinterpret<i8, B>(as_i64'bitvec[0..8].as(i8)) },
+        B == u16 => unsafe { reinterpret<u16, B>(as_i64'bitvec[0..16].as(u16)) },
+        B == i16 => unsafe { reinterpret<i16, B>(as_i64'bitvec[0..16].as(i16)) },
+        B == u32 => unsafe { reinterpret<u32, B>(as_i64'bitvec[0..32].as(u32)) },
+        B == i32 => unsafe { reinterpret<i32, B>(as_i64'bitvec[0..32].as(i32)) },
+        B == u64 => unsafe { reinterpret<u64, B>(as_i64'bitvec.as(u64)) },
+        B == i64 => unsafe { reinterpret<i64, B>(as_i64) },
+        B == f32 => inline when {
+            A == f64 => unsafe { reinterpret<f32, B>(f64_to_f32_ieee(reinterpret<A, f64>(val))) },
+            A == u64 => unsafe { reinterpret<f32, B>(u64_to_f32_approx(reinterpret<A, u64>(val))) },
+            else => unsafe { reinterpret<f32, B>(i64_to_f32_approx(as_i64)) },
+        },
+        B == f64 => inline when {
+            A == f32 => unsafe { reinterpret<f64, B>(reinterpret<A, f32>(val).as(f64)) },
+            A == u64 => unsafe { reinterpret<f64, B>(u64_to_f64_approx(reinterpret<A, u64>(val))) },
+            else => unsafe { reinterpret<f64, B>(i64_to_f64_approx(as_i64)) },
+        },
+        else => zero_elem<B>(),
+    }
+}
+
+fn scalar_eq(a: Array<T, N>, b: Array<T, N>) -> Mask<N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var bits: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < N {
+        if elem_eq<T>(a[i].*, b[i].*) {
+            bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+        }
+        i = i + 1usize;
+    }
+    Mask<N>.from_bits(bits)
+}
+
+fn scalar_lt(a: Array<T, N>, b: Array<T, N>) -> Mask<N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var bits: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < N {
+        if elem_lt<T>(a[i].*, b[i].*) {
+            bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+        }
+        i = i + 1usize;
+    }
+    Mask<N>.from_bits(bits)
+}
+
+fn scalar_gt(a: Array<T, N>, b: Array<T, N>) -> Mask<N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var bits: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < N {
+        if elem_gt<T>(a[i].*, b[i].*) {
+            bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+        }
+        i = i + 1usize;
+    }
+    Mask<N>.from_bits(bits)
+}
+
+fn scalar_bitop(a: Array<T, N>, b: Array<T, N>, op: u8) -> Array<T, N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var lhs = a;
+    var rhs = b;
+    var out = a;
+    let total_bytes = elem_bytes<T>() * N;
+    let lhs_addr = unsafe { raw_mem.ptr_addr<Array<T, N>>(lhs.ref) };
+    let rhs_addr = unsafe { raw_mem.ptr_addr<Array<T, N>>(rhs.ref) };
+    let out_addr = unsafe { raw_mem.ptr_addr<Array<T, N>>(out.ref) };
+    var i: usize = 0usize;
+    while i < total_bytes {
+        let ba = unsafe { raw_mem.raw_read<u8>(lhs_addr + i) };
+        let bb = unsafe { raw_mem.raw_read<u8>(rhs_addr + i) };
+        let r = if op == 0u8 {
+            math.bit_and(ba, bb)
+        } else if op == 1u8 {
+            math.bit_or(ba, bb)
+        } else if op == 2u8 {
+            math.bit_xor(ba, bb)
+        } else {
+            ((not ba'bitvec) and bb'bitvec).as(u8)
+        };
+        unsafe { raw_mem.raw_write<u8>(out_addr + i, r) };
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_splat(value: T) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out: Array<T, N> = unsafe { raw_mem.zeroed<Array<T, N>>() };
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = value;
+        i = i + 1usize;
+    }
+    out
+}
+
+unsafe fn scalar_load(addr: usize) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out: Array<T, N> = raw_mem.zeroed<Array<T, N>>();
+    let stride = elem_bytes<T>();
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = raw_mem.raw_read<T>(addr + i * stride);
+        i = i + 1usize;
+    }
+    out
+}
+
+unsafe fn scalar_store(data: Array<T, N>, addr: usize) where T: Type, N: usize, requires T :- Copy {
+    let stride = elem_bytes<T>();
+    var i: usize = 0usize;
+    while i < N {
+        raw_mem.raw_write<T>(addr + i * stride, data[i].*);
+        i = i + 1usize;
+    }
+}
+
+fn scalar_add(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_add<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_sub(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_sub<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_mul(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_mul<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_div(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_div<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_min(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_min<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_max(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    var out = a;
+    var i: usize = 0usize;
+    while i < N {
+        out[i].* = elem_max<T>(a[i].*, b[i].*);
+        i = i + 1usize;
+    }
+    out
+}
+
+fn scalar_bitnot(a: Array<T, N>) -> Array<T, N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var lhs = a;
+    var out = a;
+    let total_bytes = elem_bytes<T>() * N;
+    let lhs_addr = unsafe { raw_mem.ptr_addr<Array<T, N>>(lhs.ref) };
+    let out_addr = unsafe { raw_mem.ptr_addr<Array<T, N>>(out.ref) };
+    var i: usize = 0usize;
+    while i < total_bytes {
+        let ba = unsafe { raw_mem.raw_read<u8>(lhs_addr + i) };
+        unsafe { raw_mem.raw_write<u8>(out_addr + i, (not ba'bitvec).as(u8)) };
+        i = i + 1usize;
+    }
+    out
+}
+
+-- ============================================================================
+-- Target-Guarded Hardware SIMD Dispatch Helpers (LLVM x86 Vector Seam)
+--
+-- Keeping `inline if x86.has_*()` in top-level helpers outside `inline when`
+-- guarantees compile-time ISA pruning before static-flow verification.
+-- ============================================================================
+
+fn hw_splat_b8(value: T) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe { reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.splat_epi8'intrinsic(reinterpret<T, u8>(value)).as(Array<u8, 64>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe { reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.splat_epi8'intrinsic(reinterpret<T, u8>(value)).as(Array<u8, 32>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe { reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.splat_epi8'intrinsic(reinterpret<T, u8>(value)).as(Array<u8, 16>)) }
+        } else { scalar_splat<T, N>(value) },
+        else => scalar_splat<T, N>(value),
+    }
+}
+
+fn hw_splat_b32(value: T) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 16 => inline if x86.has_avx512f() {
+            unsafe { reinterpret<Array<i32, 16>, Array<T, N>>(X86.avx512.splat_epi32'intrinsic(reinterpret<T, i32>(value)).as(Array<i32, 16>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 8 => inline if x86.has_avx2() {
+            unsafe { reinterpret<Array<i32, 8>, Array<T, N>>(X86.avx2.splat_epi32'intrinsic(reinterpret<T, i32>(value)).as(Array<i32, 8>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 4 => inline if x86.has_sse2() {
+            unsafe { reinterpret<Array<i32, 4>, Array<T, N>>(X86.sse2.splat_epi32'intrinsic(reinterpret<T, i32>(value)).as(Array<i32, 4>)) }
+        } else { scalar_splat<T, N>(value) },
+        else => scalar_splat<T, N>(value),
+    }
+}
+
+fn hw_splat_b64(value: T) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 8 => inline if x86.has_avx512f() {
+            unsafe { reinterpret<Array<u64, 8>, Array<T, N>>(X86.avx512.splat_epi64'intrinsic(reinterpret<T, u64>(value)).as(Array<u64, 8>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 4 => inline if x86.has_avx2() {
+            unsafe { reinterpret<Array<u64, 4>, Array<T, N>>(X86.avx2.splat_epi64'intrinsic(reinterpret<T, u64>(value)).as(Array<u64, 4>)) }
+        } else { scalar_splat<T, N>(value) },
+        N == 2 => inline if x86.has_sse2() {
+            unsafe { reinterpret<Array<u64, 2>, Array<T, N>>(X86.sse2.splat_epi64'intrinsic(reinterpret<T, u64>(value)).as(Array<u64, 2>)) }
+        } else { scalar_splat<T, N>(value) },
+        else => scalar_splat<T, N>(value),
+    }
+}
+
+fn hw_eq_b8(lhs: Array<T, N>, rhs: Array<T, N>) -> Mask<N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                Mask<N>.from_bits(X86.avx512.vpcmpeqb_mask'intrinsic(a, b).as(u64))
+            }
+        } else { scalar_eq<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                let c = X86.avx2.vpcmpeqb'intrinsic(a, b).as(Array<u8, 32>);
+                Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_eq<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                let c = X86.sse2.pcmpeqb'intrinsic(a, b).as(Array<u8, 16>);
+                Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_eq<T, N>(lhs, rhs) },
+        else => scalar_eq<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_lt_u8(lhs: Array<T, N>, rhs: Array<T, N>) -> Mask<N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                Mask<N>.from_bits(X86.avx512.vpcmpltu8_mask'intrinsic(a, b).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                let c = X86.avx2.vpcmpltu8'intrinsic(a, b).as(Array<u8, 32>);
+                Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                let c = X86.sse2.pcmpltu8'intrinsic(a, b).as(Array<u8, 16>);
+                Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        else => scalar_lt<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_lt_i8(lhs: Array<T, N>, rhs: Array<T, N>) -> Mask<N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                Mask<N>.from_bits(X86.avx512.vpcmpgtb_mask'intrinsic(b, a).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                let c = X86.avx2.vpcmpgtb'intrinsic(b, a).as(Array<u8, 32>);
+                Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                let c = X86.sse2.pcmpgtb'intrinsic(b, a).as(Array<u8, 16>);
+                Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_lt<T, N>(lhs, rhs) },
+        else => scalar_lt<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_gt_u8(lhs: Array<T, N>, rhs: Array<T, N>) -> Mask<N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                Mask<N>.from_bits(X86.avx512.vpcmpgtu8_mask'intrinsic(a, b).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                let c = X86.avx2.vpcmpltu8'intrinsic(b, a).as(Array<u8, 32>);
+                Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                let c = X86.sse2.pcmpltu8'intrinsic(b, a).as(Array<u8, 16>);
+                Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        else => scalar_gt<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_gt_i8(lhs: Array<T, N>, rhs: Array<T, N>) -> Mask<N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                Mask<N>.from_bits(X86.avx512.vpcmpgtb_mask'intrinsic(a, b).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                let c = X86.avx2.vpcmpgtb'intrinsic(a, b).as(Array<u8, 32>);
+                Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                let c = X86.sse2.pcmpgtb'intrinsic(a, b).as(Array<u8, 16>);
+                Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(c).as(u32).as(u64))
+            }
+        } else { scalar_gt<T, N>(lhs, rhs) },
+        else => scalar_gt<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_add_b8(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpaddb'intrinsic(a, b).as(Array<u8, 64>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpaddb'intrinsic(a, b).as(Array<u8, 32>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.paddb'intrinsic(a, b).as(Array<u8, 16>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        else => scalar_add<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_add_b32(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 16 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 16>>(rhs);
+                reinterpret<Array<i32, 16>, Array<T, N>>(X86.avx512.vpaddd'intrinsic(a, b).as(Array<i32, 16>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 8 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 8>>(rhs);
+                reinterpret<Array<i32, 8>, Array<T, N>>(X86.avx2.vpaddd'intrinsic(a, b).as(Array<i32, 8>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 4>>(rhs);
+                reinterpret<Array<i32, 4>, Array<T, N>>(X86.sse2.paddd'intrinsic(a, b).as(Array<i32, 4>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        else => scalar_add<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_add_f64(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 8 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 8>>(rhs);
+                reinterpret<Array<f64, 8>, Array<T, N>>(X86.avx512.vaddpd'intrinsic(a, b).as(Array<f64, 8>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 4>>(rhs);
+                reinterpret<Array<f64, 4>, Array<T, N>>(X86.avx2.vaddpd'intrinsic(a, b).as(Array<f64, 4>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        N == 2 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 2>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 2>>(rhs);
+                reinterpret<Array<f64, 2>, Array<T, N>>(X86.sse2.addpd'intrinsic(a, b).as(Array<f64, 2>))
+            }
+        } else { scalar_add<T, N>(lhs, rhs) },
+        else => scalar_add<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_sub_b8(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpsubb'intrinsic(a, b).as(Array<u8, 64>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpsubb'intrinsic(a, b).as(Array<u8, 32>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.psubb'intrinsic(a, b).as(Array<u8, 16>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        else => scalar_sub<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_sub_b32(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 16 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 16>>(rhs);
+                reinterpret<Array<i32, 16>, Array<T, N>>(X86.avx512.vpsubd'intrinsic(a, b).as(Array<i32, 16>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 8 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 8>>(rhs);
+                reinterpret<Array<i32, 8>, Array<T, N>>(X86.avx2.vpsubd'intrinsic(a, b).as(Array<i32, 8>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<i32, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<i32, 4>>(rhs);
+                reinterpret<Array<i32, 4>, Array<T, N>>(X86.sse2.psubd'intrinsic(a, b).as(Array<i32, 4>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        else => scalar_sub<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_sub_f64(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 8 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 8>>(rhs);
+                reinterpret<Array<f64, 8>, Array<T, N>>(X86.avx512.vsubpd'intrinsic(a, b).as(Array<f64, 8>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 4>>(rhs);
+                reinterpret<Array<f64, 4>, Array<T, N>>(X86.avx2.vsubpd'intrinsic(a, b).as(Array<f64, 4>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        N == 2 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 2>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 2>>(rhs);
+                reinterpret<Array<f64, 2>, Array<T, N>>(X86.sse2.subpd'intrinsic(a, b).as(Array<f64, 2>))
+            }
+        } else { scalar_sub<T, N>(lhs, rhs) },
+        else => scalar_sub<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_mul_f64(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 8 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 8>>(rhs);
+                reinterpret<Array<f64, 8>, Array<T, N>>(X86.avx512.vmulpd'intrinsic(a, b).as(Array<f64, 8>))
+            }
+        } else { scalar_mul<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 4>>(rhs);
+                reinterpret<Array<f64, 4>, Array<T, N>>(X86.avx2.vmulpd'intrinsic(a, b).as(Array<f64, 4>))
+            }
+        } else { scalar_mul<T, N>(lhs, rhs) },
+        N == 2 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 2>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 2>>(rhs);
+                reinterpret<Array<f64, 2>, Array<T, N>>(X86.sse2.mulpd'intrinsic(a, b).as(Array<f64, 2>))
+            }
+        } else { scalar_mul<T, N>(lhs, rhs) },
+        else => scalar_mul<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_div_f64(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 8 => inline if x86.has_avx512f() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 8>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 8>>(rhs);
+                reinterpret<Array<f64, 8>, Array<T, N>>(X86.avx512.vdivpd'intrinsic(a, b).as(Array<f64, 8>))
+            }
+        } else { scalar_div<T, N>(lhs, rhs) },
+        N == 4 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 4>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 4>>(rhs);
+                reinterpret<Array<f64, 4>, Array<T, N>>(X86.avx2.vdivpd'intrinsic(a, b).as(Array<f64, 4>))
+            }
+        } else { scalar_div<T, N>(lhs, rhs) },
+        N == 2 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<f64, 2>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<f64, 2>>(rhs);
+                reinterpret<Array<f64, 2>, Array<T, N>>(X86.sse2.divpd'intrinsic(a, b).as(Array<f64, 2>))
+            }
+        } else { scalar_div<T, N>(lhs, rhs) },
+        else => scalar_div<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_min_u8(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpminub'intrinsic(a, b).as(Array<u8, 64>))
+            }
+        } else { scalar_min<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpminub'intrinsic(a, b).as(Array<u8, 32>))
+            }
+        } else { scalar_min<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pminub'intrinsic(a, b).as(Array<u8, 16>))
+            }
+        } else { scalar_min<T, N>(lhs, rhs) },
+        else => scalar_min<T, N>(lhs, rhs),
+    }
+}
+
+fn hw_max_u8(lhs: Array<T, N>, rhs: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 64>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 64>>(rhs);
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpmaxub'intrinsic(a, b).as(Array<u8, 64>))
+            }
+        } else { scalar_max<T, N>(lhs, rhs) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 32>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 32>>(rhs);
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpmaxub'intrinsic(a, b).as(Array<u8, 32>))
+            }
+        } else { scalar_max<T, N>(lhs, rhs) },
+        N == 16 => inline if x86.has_sse2() {
+            unsafe {
+                let a = reinterpret<Array<T, N>, Array<u8, 16>>(lhs);
+                let b = reinterpret<Array<T, N>, Array<u8, 16>>(rhs);
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pmaxub'intrinsic(a, b).as(Array<u8, 16>))
+            }
+        } else { scalar_max<T, N>(lhs, rhs) },
+        else => scalar_max<T, N>(lhs, rhs),
+    }
+}
+
+fn scalar_swizzle_u8_lane16(data: Array<T, N>, indices: Array<u8, N>) -> Array<T, N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    var out: Array<T, N> = unsafe { raw_mem.zeroed<Array<T, N>>() };
+    var i: usize = 0usize;
+    while i < N {
+        let raw_idx = indices[i].*;
+        if math.bit_and(raw_idx, 0x80u8) == 0u8 {
+            let lane_base = math.bit_and(i, (not 15usize'bitvec).as(usize));
+            let local_i = math.bit_and(raw_idx, 0x0Fu8).as(usize);
+            if lane_base + local_i < N {
+                out[i].* = data[lane_base + local_i].*;
+            }
+        }
+        i = i + 1usize;
+    }
+    out
+}
+
+fn hw_swizzle_u8(data: Array<T, N>, indices: Array<u8, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
+    when {
+        N == 64 => inline if x86.has_avx512bw() {
+            unsafe {
+                let tbl = reinterpret<Array<T, N>, Array<u8, 64>>(data);
+                let idx = reinterpret<Array<u8, N>, Array<u8, 64>>(indices);
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpshufb'intrinsic(tbl, idx).as(Array<u8, 64>))
+            }
+        } else { scalar_swizzle_u8_lane16<T, N>(data, indices) },
+        N == 32 => inline if x86.has_avx2() {
+            unsafe {
+                let tbl = reinterpret<Array<T, N>, Array<u8, 32>>(data);
+                let idx = reinterpret<Array<u8, N>, Array<u8, 32>>(indices);
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpshufb'intrinsic(tbl, idx).as(Array<u8, 32>))
+            }
+        } else { scalar_swizzle_u8_lane16<T, N>(data, indices) },
+        N == 16 => inline if x86.has_ssse3() {
+            unsafe {
+                let tbl = reinterpret<Array<T, N>, Array<u8, 16>>(data);
+                let idx = reinterpret<Array<u8, N>, Array<u8, 16>>(indices);
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.ssse3.pshufb'intrinsic(tbl, idx).as(Array<u8, 16>))
+            }
+        } else { scalar_swizzle_u8_lane16<T, N>(data, indices) },
+        else => {
+            var out: Array<T, N> = unsafe { raw_mem.zeroed<Array<T, N>>() };
+            var i: usize = 0usize;
+            while i < N {
+                let idx_u = indices[i].*.as(usize);
+                if idx_u < N {
+                    out[i].* = data[idx_u].*;
+                }
+                i = i + 1usize;
+            }
+            out
+        },
+    }
+}
+
+-- ============================================================================
+-- Core Protocols: Clone, Copy, Eq, Default, Hash, Debug
+-- ============================================================================
+
+impl Clone for Simd<T, N> where T :- Clone, N: usize {
+    fn clone(*self) -> Self {
+        Simd<T, N> { data: Array<T, N>.as(Clone).clone(self.data) }
+    }
+}
+
+impl Copy for Simd<T, N> where T :- Copy, N: usize {}
+
+impl Eq for Simd<T, N> where T :- Eq, N: usize {
+    fn eq(*self, other: *Self) -> bool {
+        Array<T, N>.as(Eq).eq(self.data, other.data)
+    }
+}
+
+impl Default for Simd<T, N> where T :- Copy, N: usize {
+    fn default() -> Self {
+        Simd<T, N>.zero()
+    }
+}
+
+impl Hash for Simd<T, N> where T :- Hash, N: usize {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        Array<T, N>.as(Hash).hash(self.data, state);
+    }
+}
+
+impl Debug for Simd<T, N> where T :- Debug, N: usize {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("Simd[")!;
+        var i: usize = 0usize;
+        while i < N {
+            if i > 0usize {
+                output.write_str(", ")!;
+            }
+            self.data[i].as(Debug).write_debug(output)!;
+            i = i + 1usize;
+        }
+        output.write_str("]")
+    }
+}
+
+-- ============================================================================
+-- Arithmetic & Bitwise Operator Protocols (+, -, *, /, %, unary -, not, *=)
+-- ============================================================================
+
+impl Add for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn add(self, rhs: Simd<T, N>) -> Simd<T, N> {
+        self.add(rhs)
+    }
+}
+
+impl Sub for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn sub(self, rhs: Simd<T, N>) -> Simd<T, N> {
+        self.sub(rhs)
+    }
+}
+
+impl Mul for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn mul(self, rhs: Simd<T, N>) -> Simd<T, N> {
+        self.mul(rhs)
+    }
+}
+
+impl Div for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn div(self, rhs: Simd<T, N>) -> Simd<T, N> {
+        self.div(rhs)
+    }
+}
+
+impl Rem for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn rem(self, rhs: Simd<T, N>) -> Simd<T, N> {
+        self.rem(rhs)
+    }
+}
+
+impl Neg for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn neg(self) -> Simd<T, N> {
+        self.neg()
+    }
+}
+
+impl Not for Simd<T, N> where T :- Copy, N: usize {
+    assoc Output: Type = Simd<T, N>;
+
+    fn invert(self) -> Simd<T, N> {
+        self.bit_not()
+    }
+}
+
+impl AddAssign for Simd<T, N> where T :- Copy, N: usize {
+    fn add_assign(*self, rhs: Simd<T, N>) {
+        self.* = self.*.add(rhs);
+    }
+}
+
+impl SubAssign for Simd<T, N> where T :- Copy, N: usize {
+    fn sub_assign(*self, rhs: Simd<T, N>) {
+        self.* = self.*.sub(rhs);
+    }
+}
+
+impl MulAssign for Simd<T, N> where T :- Copy, N: usize {
+    fn mul_assign(*self, rhs: Simd<T, N>) {
+        self.* = self.*.mul(rhs);
+    }
+}
+
+impl DivAssign for Simd<T, N> where T :- Copy, N: usize {
+    fn div_assign(*self, rhs: Simd<T, N>) {
+        self.* = self.*.div(rhs);
+    }
+}
+
+impl RemAssign for Simd<T, N> where T :- Copy, N: usize {
+    fn rem_assign(*self, rhs: Simd<T, N>) {
+        self.* = self.*.rem(rhs);
+    }
+}
+
+-- ============================================================================
+-- Direct Lane Indexing (`v[i].*`, `v[i].* = x`) via Index / IndexMut
+-- ============================================================================
+
+impl Index<usize> for Simd<T, N> where T, N: usize {
+    assoc Output: Type = T;
+
+    spec fn index_view(*self) -> MemoryView {
+        self.data
+    }
+
+    fn index(*self, idx: usize) -> *T {
+        self.data.index(idx)
+    }
+}
+
+impl IndexMut<usize> for Simd<T, N> where T, N: usize {
+    fn index_mut(*self, idx: usize) -> *T {
+        self.data.index_mut(idx)
+    }
+}
+
+-- ============================================================================
+-- Masked Selection, Merge-Blend, & LUT Swizzle via `SpaceApply`!
+--
+--   v[mask]                  -- zero-masked vector (AVX-512 `{k1}{z}`)
+--   v[mask, fallback_vec]    -- merge-masked blend (AVX-512 `{k1}` / `select`)
+--   v[mask, fallback_scalar] -- scalar-fallback merge-mask
+--   v[bitvec]                -- zero-masked directly by `BitVec<N>`
+--   table[idx_vec]           -- LUT vector swizzle (`pshufb` / byte gather!)
+-- ============================================================================
+
+pub struct SimdSelector
+where
+    T: Type,
+    N: usize,
+{
+    -- 0 = zero-mask, 1 = blend-with-fallback, 2 = swizzle-by-u8-indices
+    mode: u8,
+    mask: Mask<N>,
+    fallback: Simd<T, N>,
+    indices: Simd<u8, N>,
+}
+
+impl VariadicCollector for SimdSelector<T, N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+
+    fn variadic_init() -> void where _S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *void, args: S) -> SimdSelector<T, N> where S {
+        let zero_fb = Simd<T, N>.zero();
+        let zero_idx = Simd<u8, N>.zero();
+        inline when {
+            S == Tuple<Mask<N>> => {
+                let p: Tuple<Mask<N>> = args;
+                let (m,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: m,
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<Mask<N>, Simd<T, N>> => {
+                let p: Tuple<Mask<N>, Simd<T, N>> = args;
+                let (m, fb) = p;
+                SimdSelector<T, N> {
+                    mode: 1u8,
+                    mask: m,
+                    fallback: fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<Mask<N>, T> => {
+                let p: Tuple<Mask<N>, T> = args;
+                let (m, scalar) = p;
+                SimdSelector<T, N> {
+                    mode: 1u8,
+                    mask: m,
+                    fallback: Simd<T, N>.splat(scalar),
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<Simd<u8, N>> => {
+                let p: Tuple<Simd<u8, N>> = args;
+                let (idx,) = p;
+                SimdSelector<T, N> {
+                    mode: 2u8,
+                    mask: Mask<N>.empty(),
+                    fallback: zero_fb,
+                    indices: idx,
+                }
+            },
+            S == Tuple<BitVec<2>> => {
+                let p: Tuple<BitVec<2>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<BitVec<4>> => {
+                let p: Tuple<BitVec<4>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<BitVec<8>> => {
+                let p: Tuple<BitVec<8>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<BitVec<16>> => {
+                let p: Tuple<BitVec<16>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<BitVec<32>> => {
+                let p: Tuple<BitVec<32>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            S == Tuple<BitVec<64>> => {
+                let p: Tuple<BitVec<64>> = args;
+                let (bv,) = p;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.from_bits(bv.as(u64)),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+            else => {
+                assumes false;
+                SimdSelector<T, N> {
+                    mode: 0u8,
+                    mask: Mask<N>.empty(),
+                    fallback: zero_fb,
+                    indices: zero_idx,
+                }
+            },
+        }
+    }
+}
+
+impl SpaceApply for Simd<T, N>
+where
+    T: Type,
+    N: usize,
+    requires T :- Copy,
+{
+    assoc CollectTo: Type = SimdSelector<T, N>;
+    assoc Target: Type = Simd<T, N>;
+
+    fn space_apply(*self, selector: SimdSelector<T, N>) -> Simd<T, N> {
+        if selector.mode == 0u8 {
+            self.*.mask_zero(selector.mask)
+        } else if selector.mode == 1u8 {
+            self.*.select(selector.mask, selector.fallback)
+        } else {
+            self.*.swizzle(selector.indices)
+        }
+    }
+}
+
+-- ============================================================================
+-- Simd<T, N> Inherent Methods
+-- ============================================================================
+
+impl Simd<T, N>
+where
+    T: Type,
+    N: usize,
+{
+    pub pure fn lanes() -> usize {
+        N
+    }
+
+    pub fn from_array(arr: Array<T, N>) -> Self {
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn to_array(self) -> Array<T, N> {
+        self.data
+    }
+
+    pub fn zero() -> Self where requires T :- Copy {
+        Simd<T, N> { data: unsafe { raw_mem.zeroed<Array<T, N>>() } }
+    }
+
+    {- Constructs `[start, start + 1, start + 2, ..., start + N - 1]`. -}
+    pub fn iota(start: T) -> Self where requires T :- Copy {
+        var out: Array<T, N> = unsafe { raw_mem.zeroed<Array<T, N>>() };
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_add<T>(start, elem_from_usize<T>(i));
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn lane(self, idx: usize) -> ?T where requires T :- Copy {
+        self.data.get(idx)
+    }
+
+    pub fn first(self) -> T where requires T :- Copy {
+        self.data[0].*
+    }
+
+    pub fn last(self) -> T where requires T :- Copy {
+        self.data[N - 1usize].*
+    }
+
+    pub fn with_lane(self, idx: usize, val: T) -> Self where requires T :- Copy {
+        var out = self.data;
+        if idx < N {
+            out[idx].* = val;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn splat(value: T) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_splat_b8<T, N>(value),
+            T == i8 => hw_splat_b8<T, N>(value),
+            T == i32 => hw_splat_b32<T, N>(value),
+            T == u32 => hw_splat_b32<T, N>(value),
+            T == u64 => hw_splat_b64<T, N>(value),
+            T == i64 => hw_splat_b64<T, N>(value),
+            else => scalar_splat<T, N>(value),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    -- ========================================================================
+    -- Pointer & Slice Memory I/O (preferred) + Legacy Address I/O
+    -- ========================================================================
+
+    {- Unaligned vector load from typed pointer `ptr`. -}
+    pub unsafe fn load(ptr: *T) -> Self where requires T :- Copy {
+        Self.load_unaligned(raw_mem.ptr_addr<T>(ptr))
+    }
+
+    {- Naturally-aligned vector load from typed pointer `ptr`. -}
+    pub unsafe fn load_aligned_ptr(ptr: *T) -> Self where requires T :- Copy {
+        Self.load_aligned(raw_mem.ptr_addr<T>(ptr))
+    }
+
+    {-
+        Predicated load: reads lane `i` from `ptr + i` ONLY where `mask.is_set(i)`,
+        taking `passthru[i]` otherwise. Safe for buffer tails without reading
+        out-of-bounds memory!
+    -}
+    pub unsafe fn load_masked(ptr: *T, mask: Mask<N>, passthru: Self) -> Self
+    where
+        requires T :- Copy,
+    {
+        if mask.all() {
+            return Self.load(ptr);
+        }
+        var out = passthru.data;
+        let base = raw_mem.ptr_addr<T>(ptr);
+        let stride = elem_bytes<T>();
+        var it = mask.set_bits();
+        while true {
+            it.next() match {
+                i? => {
+                    if i < N {
+                        out[i].* = raw_mem.raw_read<T>(base + i * stride);
+                    }
+                },
+                null => break,
+            }
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {- Predicated load zero-filling inactive lanes. -}
+    pub unsafe fn load_masked_or_zero(ptr: *T, mask: Mask<N>) -> Self
+    where
+        requires T :- Copy,
+    {
+        Self.load_masked(ptr, mask, Self.zero())
+    }
+
+    {- Unaligned vector store to typed pointer `ptr`. -}
+    pub unsafe fn store(self, ptr: *T) where requires T :- Copy {
+        self.store_unaligned(raw_mem.ptr_addr<T>(ptr));
+    }
+
+    {- Naturally-aligned vector store to typed pointer `ptr`. -}
+    pub unsafe fn store_aligned_ptr(self, ptr: *T) where requires T :- Copy {
+        self.store_aligned(raw_mem.ptr_addr<T>(ptr));
+    }
+
+    {-
+        Predicated store: writes lane `i` to `ptr + i` ONLY where `mask.is_set(i)`.
+        Safe for buffer tails without overwriting past-the-end memory!
+    -}
+    pub unsafe fn store_masked(self, ptr: *T, mask: Mask<N>)
+    where
+        requires T :- Copy,
+    {
+        if mask.all() {
+            self.store(ptr);
+            return;
+        }
+        let base = raw_mem.ptr_addr<T>(ptr);
+        let stride = elem_bytes<T>();
+        var it = mask.set_bits();
+        while true {
+            it.next() match {
+                i? => {
+                    if i < N {
+                        raw_mem.raw_write<T>(base + i * stride, self.data[i].*);
+                    }
+                },
+                null => break,
+            }
+        }
+    }
+
+    {- Safe bounds-checked load of the first `N` elements from `slice`, or `null` if `slice.len() < N`. -}
+    pub fn from_slice(slice: Slice<T>) -> ?Self where requires T :- Copy {
+        if slice.len() < N {
+            return null;
+        }
+        unsafe { Self.load_unaligned(slice.as_addr()) }
+    }
+
+    {- Safe partial load from `slice`, filling lanes `>= slice.len()` with `default`. -}
+    pub fn from_slice_or(slice: Slice<T>, default: T) -> Self where requires T :- Copy {
+        let len = slice.len();
+        if len >= N {
+            return unsafe { Self.load_unaligned(slice.as_addr()) };
+        }
+        let filled = Self.splat(default);
+        var out = filled.data;
+        let base = slice.as_addr();
+        let stride = elem_bytes<T>();
+        var i: usize = 0usize;
+        while i < len {
+            out[i].* = unsafe { raw_mem.raw_read<T>(base + i * stride) };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {- Safe partial/full store into `slice`, returning the number of lanes written (`min(N, slice.len())`). -}
+    pub fn write_to_slice(self, slice: Slice<T>) -> usize where requires T :- Copy {
+        let len = slice.len();
+        if len >= N {
+            unsafe { self.store_unaligned(slice.as_addr()) };
+            return N;
+        }
+        let base = slice.as_addr();
+        let stride = elem_bytes<T>();
+        var i: usize = 0usize;
+        while i < len {
+            unsafe { raw_mem.raw_write<T>(base + i * stride, self.data[i].*) };
+            i = i + 1usize;
+        }
+        len
+    }
+
+    pub unsafe fn load_unaligned(addr: usize) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.loadu_512'intrinsic(addr).as(Array<u8, 64>))
+            } else { scalar_load<T, N>(addr) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.loadu_256'intrinsic(addr).as(Array<u8, 32>))
+            } else { scalar_load<T, N>(addr) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>))
+            } else { scalar_load<T, N>(addr) },
+            else => scalar_load<T, N>(addr),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub unsafe fn load_aligned(addr: usize) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.loada_512'intrinsic(addr).as(Array<u8, 64>))
+            } else { scalar_load<T, N>(addr) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.loada_256'intrinsic(addr).as(Array<u8, 32>))
+            } else { scalar_load<T, N>(addr) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.loada_128'intrinsic(addr).as(Array<u8, 16>))
+            } else { scalar_load<T, N>(addr) },
+            else => scalar_load<T, N>(addr),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub unsafe fn store_unaligned(self, addr: usize) where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                X86.avx512.storeu_512'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                X86.avx2.storeu_256'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                X86.sse2.storeu_128'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            else => scalar_store<T, N>(self.data, addr),
+        }
+    }
+
+    pub unsafe fn store_aligned(self, addr: usize) where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                X86.avx512.storea_512'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                X86.avx2.storea_256'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                let raw = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                X86.sse2.storea_128'intrinsic(addr, raw);
+            } else { scalar_store<T, N>(self.data, addr); },
+            else => scalar_store<T, N>(self.data, addr),
+        }
+    }
+
+    -- ========================================================================
+    -- Lane-wise Comparisons -> Mask<N>
+    -- ========================================================================
+
+    pub fn eq(self, other: Self) -> Mask<N> where requires T :- Copy {
+        inline when {
+            T == u8 => hw_eq_b8<T, N>(self.data, other.data),
+            T == i8 => hw_eq_b8<T, N>(self.data, other.data),
+            else => scalar_eq<T, N>(self.data, other.data),
+        }
+    }
+
+    pub fn ne(self, other: Self) -> Mask<N> where requires T :- Copy {
+        self.eq(other).bit_not()
+    }
+
+    pub fn lt(self, other: Self) -> Mask<N> where requires T :- Copy {
+        inline when {
+            T == u8 => hw_lt_u8<T, N>(self.data, other.data),
+            T == i8 => hw_lt_i8<T, N>(self.data, other.data),
+            else => scalar_lt<T, N>(self.data, other.data),
+        }
+    }
+
+    pub fn le(self, other: Self) -> Mask<N> where requires T :- Copy {
+        self.gt(other).bit_not()
+    }
+
+    pub fn gt(self, other: Self) -> Mask<N> where requires T :- Copy {
+        inline when {
+            T == u8 => hw_gt_u8<T, N>(self.data, other.data),
+            T == i8 => hw_gt_i8<T, N>(self.data, other.data),
+            else => scalar_gt<T, N>(self.data, other.data),
+        }
+    }
+
+    pub fn ge(self, other: Self) -> Mask<N> where requires T :- Copy {
+        self.lt(other).bit_not()
+    }
+
+    -- Scalar-splat comparison shorthands (eliminating verbose `Simd.splat(...)`).
+    pub fn eq_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.eq(Self.splat(val))
+    }
+
+    pub fn ne_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.ne(Self.splat(val))
+    }
+
+    pub fn lt_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.lt(Self.splat(val))
+    }
+
+    pub fn le_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.le(Self.splat(val))
+    }
+
+    pub fn gt_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.gt(Self.splat(val))
+    }
+
+    pub fn ge_splat(self, val: T) -> Mask<N> where requires T :- Copy {
+        self.ge(Self.splat(val))
+    }
+
+    {- Returns mask of lanes satisfying `lo <= lane <= hi`. -}
+    pub fn in_range(self, lo: T, hi: T) -> Mask<N> where requires T :- Copy {
+        self.ge_splat(lo).bit_and(self.le_splat(hi))
+    }
+
+    {- Returns mask of lanes satisfying `lo <= lane < hi`. -}
+    pub fn in_half_open(self, lo: T, hi: T) -> Mask<N> where requires T :- Copy {
+        self.ge_splat(lo).bit_and(self.lt_splat(hi))
+    }
+
+    {- Returns mask of lanes matching either `a` or `b`. -}
+    pub fn is_any_of2(self, a: T, b: T) -> Mask<N> where requires T :- Copy {
+        self.eq_splat(a).bit_or(self.eq_splat(b))
+    }
+
+    {- Returns mask of lanes matching any of `a`, `b`, or `c`. -}
+    pub fn is_any_of3(self, a: T, b: T, c: T) -> Mask<N> where requires T :- Copy {
+        self.eq_splat(a).bit_or(self.eq_splat(b)).bit_or(self.eq_splat(c))
+    }
+
+    {- Returns mask of lanes matching any of `a`, `b`, `c`, or `d`. -}
+    pub fn is_any_of4(self, a: T, b: T, c: T, d: T) -> Mask<N> where requires T :- Copy {
+        self.eq_splat(a).bit_or(self.eq_splat(b)).bit_or(self.eq_splat(c)).bit_or(self.eq_splat(d))
+    }
+
+    pub fn is_zero(self) -> Mask<N> where requires T :- Copy {
+        self.eq(Self.zero())
+    }
+
+    pub fn is_nonzero(self) -> Mask<N> where requires T :- Copy {
+        self.ne(Self.zero())
+    }
+
+    -- ========================================================================
+    -- Bitwise Operations
+    -- ========================================================================
+
+    pub fn bit_and(self, other: Self) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 64>>(other.data);
+                    reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpandq'intrinsic(a, b).as(Array<u8, 64>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 0u8) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 32>>(other.data);
+                    reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpand'intrinsic(a, b).as(Array<u8, 32>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 0u8) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 16>>(other.data);
+                    reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pand'intrinsic(a, b).as(Array<u8, 16>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 0u8) },
+            else => scalar_bitop<T, N>(self.data, other.data, 0u8),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn bit_or(self, other: Self) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 64>>(other.data);
+                    reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vporq'intrinsic(a, b).as(Array<u8, 64>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 1u8) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 32>>(other.data);
+                    reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpor'intrinsic(a, b).as(Array<u8, 32>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 1u8) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 16>>(other.data);
+                    reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.por'intrinsic(a, b).as(Array<u8, 16>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 1u8) },
+            else => scalar_bitop<T, N>(self.data, other.data, 1u8),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn bit_xor(self, other: Self) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 64>>(other.data);
+                    reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpxorq'intrinsic(a, b).as(Array<u8, 64>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 2u8) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 32>>(other.data);
+                    reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpxor'intrinsic(a, b).as(Array<u8, 32>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 2u8) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 16>>(other.data);
+                    reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pxor'intrinsic(a, b).as(Array<u8, 16>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 2u8) },
+            else => scalar_bitop<T, N>(self.data, other.data, 2u8),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn bit_not(self) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 64usize => inline if x86.has_avx512f() {
+                unsafe {
+                    let ones = X86.avx512.splat_epi8'intrinsic(0xFFu8).as(Array<u8, 64>);
+                    let a = reinterpret<Array<T, N>, Array<u8, 64>>(self.data);
+                    reinterpret<Array<u8, 64>, Array<T, N>>(X86.avx512.vpxorq'intrinsic(a, ones).as(Array<u8, 64>))
+                }
+            } else { scalar_bitnot<T, N>(self.data) },
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                unsafe {
+                    let ones = X86.avx2.splat_epi8'intrinsic(0xFFu8).as(Array<u8, 32>);
+                    let a = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                    reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpxor'intrinsic(a, ones).as(Array<u8, 32>))
+                }
+            } else { scalar_bitnot<T, N>(self.data) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                unsafe {
+                    let ones = X86.sse2.splat_epi8'intrinsic(0xFFu8).as(Array<u8, 16>);
+                    let a = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                    reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pxor'intrinsic(a, ones).as(Array<u8, 16>))
+                }
+            } else { scalar_bitnot<T, N>(self.data) },
+            else => scalar_bitnot<T, N>(self.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    {- Returns `(~self) & other` (hardware `pandn` / `vpandn`). -}
+    pub fn andnot(self, other: Self) -> Self where requires T :- Copy {
+        let total_bytes = elem_bytes<T>().wrapping_mul(N);
+        let arr: Array<T, N> = when {
+            total_bytes == 32usize => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 32>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 32>>(other.data);
+                    reinterpret<Array<u8, 32>, Array<T, N>>(X86.avx2.vpandn'intrinsic(a, b).as(Array<u8, 32>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 3u8) },
+            total_bytes == 16usize => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<T, N>, Array<u8, 16>>(self.data);
+                    let b = reinterpret<Array<T, N>, Array<u8, 16>>(other.data);
+                    reinterpret<Array<u8, 16>, Array<T, N>>(X86.sse2.pandn'intrinsic(a, b).as(Array<u8, 16>))
+                }
+            } else { scalar_bitop<T, N>(self.data, other.data, 3u8) },
+            else => scalar_bitop<T, N>(self.data, other.data, 3u8),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    -- ========================================================================
+    -- Arithmetic, Saturation, Shifts, & Math
+    -- ========================================================================
+
+    pub fn add(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_add_b8<T, N>(self.data, other.data),
+            T == i8 => hw_add_b8<T, N>(self.data, other.data),
+            T == i32 => hw_add_b32<T, N>(self.data, other.data),
+            T == u32 => hw_add_b32<T, N>(self.data, other.data),
+            T == f64 => hw_add_f64<T, N>(self.data, other.data),
+            else => scalar_add<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn sub(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_sub_b8<T, N>(self.data, other.data),
+            T == i8 => hw_sub_b8<T, N>(self.data, other.data),
+            T == i32 => hw_sub_b32<T, N>(self.data, other.data),
+            T == u32 => hw_sub_b32<T, N>(self.data, other.data),
+            T == f64 => hw_sub_f64<T, N>(self.data, other.data),
+            else => scalar_sub<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn mul(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == f64 => hw_mul_f64<T, N>(self.data, other.data),
+            else => scalar_mul<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn div(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == f64 => hw_div_f64<T, N>(self.data, other.data),
+            else => scalar_div<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn rem(self, other: Self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_rem<T>(self.data[i].*, other.data[i].*);
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn neg(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_neg<T>(self.data[i].*);
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn saturating_add(self, other: Self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_sat_add<T>(self.data[i].*, other.data[i].*);
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn saturating_sub(self, other: Self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_sat_sub<T>(self.data[i].*, other.data[i].*);
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn min(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_min_u8<T, N>(self.data, other.data),
+            else => scalar_min<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn max(self, other: Self) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_max_u8<T, N>(self.data, other.data),
+            else => scalar_max<T, N>(self.data, other.data),
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn clamp(self, lo: Self, hi: Self) -> Self where requires T :- Copy {
+        self.max(lo).min(hi)
+    }
+
+    pub fn abs(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(v).wrapping_abs()) },
+                T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(v).wrapping_abs()) },
+                T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(v).wrapping_abs()) },
+                T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(v).wrapping_abs()) },
+                T == f32 => unsafe { reinterpret<f32, T>(math.abs(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.abs(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {- Fused multiply-add: `self * mul_rhs + add_rhs` (exact FMA for `f32`/`f64`). -}
+    pub fn fma(self, mul_rhs: Self, add_rhs: Self) -> Self where requires T :- Copy {
+        inline when {
+            T == f32 => {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = unsafe {
+                        reinterpret<f32, T>(math.fma(
+                            reinterpret<T, f32>(self.data[i].*),
+                            reinterpret<T, f32>(mul_rhs.data[i].*),
+                            reinterpret<T, f32>(add_rhs.data[i].*),
+                        ))
+                    };
+                    i = i + 1usize;
+                }
+                Simd<T, N> { data: out }
+            },
+            T == f64 => {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = unsafe {
+                        reinterpret<f64, T>(math.fma(
+                            reinterpret<T, f64>(self.data[i].*),
+                            reinterpret<T, f64>(mul_rhs.data[i].*),
+                            reinterpret<T, f64>(add_rhs.data[i].*),
+                        ))
+                    };
+                    i = i + 1usize;
+                }
+                Simd<T, N> { data: out }
+            },
+            else => self.mul(mul_rhs).add(add_rhs),
+        }
+    }
+
+    pub fn sqrt(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == f32 => unsafe { reinterpret<f32, T>(math.sqrt(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.sqrt(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn floor(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == f32 => unsafe { reinterpret<f32, T>(math.floor(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.floor(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn ceil(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == f32 => unsafe { reinterpret<f32, T>(math.ceil(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.ceil(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn trunc(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == f32 => unsafe { reinterpret<f32, T>(math.trunc(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.trunc(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn round(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == f32 => unsafe { reinterpret<f32, T>(math.round(reinterpret<T, f32>(v))) },
+                T == f64 => unsafe { reinterpret<f64, T>(math.round(reinterpret<T, f64>(v))) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn shl(self, shift: u32) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(v).wrapping_shl(shift)) },
+                T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(v).wrapping_shl(shift)) },
+                T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(v).wrapping_shl(shift)) },
+                T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(v).wrapping_shl(shift)) },
+                T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(v).wrapping_shl(shift)) },
+                T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(v).wrapping_shl(shift)) },
+                T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(v).wrapping_shl(shift)) },
+                T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(v).wrapping_shl(shift)) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn shr(self, shift: u32) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(v).wrapping_shr(shift)) },
+                T == i8 => unsafe { reinterpret<i8, T>(reinterpret<T, i8>(v).wrapping_shr(shift)) },
+                T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(v).wrapping_shr(shift)) },
+                T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(v).wrapping_shr(shift)) },
+                T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(v).wrapping_shr(shift)) },
+                T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(v).wrapping_shr(shift)) },
+                T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(v).wrapping_shr(shift)) },
+                T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(v).wrapping_shr(shift)) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn rotl(self, shift: u32) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(v).rotate_left(shift)) },
+                T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(v).rotate_left(shift)) },
+                T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(v).rotate_left(shift)) },
+                T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(v).rotate_left(shift)) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn rotr(self, shift: u32) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(reinterpret<T, u8>(v).rotate_right(shift)) },
+                T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(v).rotate_right(shift)) },
+                T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(v).rotate_right(shift)) },
+                T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(v).rotate_right(shift)) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn swap_bytes(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let v = self.data[i].*;
+            out[i].* = inline when {
+                T == u16 => unsafe { reinterpret<u16, T>(reinterpret<T, u16>(v).swap_bytes()) },
+                T == i16 => unsafe { reinterpret<i16, T>(reinterpret<T, i16>(v).swap_bytes()) },
+                T == u32 => unsafe { reinterpret<u32, T>(reinterpret<T, u32>(v).swap_bytes()) },
+                T == i32 => unsafe { reinterpret<i32, T>(reinterpret<T, i32>(v).swap_bytes()) },
+                T == u64 => unsafe { reinterpret<u64, T>(reinterpret<T, u64>(v).swap_bytes()) },
+                T == i64 => unsafe { reinterpret<i64, T>(reinterpret<T, i64>(v).swap_bytes()) },
+                else => v,
+            };
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    -- ========================================================================
+    -- Selection, Masking, Shuffles, Compaction, & Casting
+    -- ========================================================================
+
+    {- Lane-wise select: lane `i` takes `self[i]` when `mask[i]` is true, else `other[i]`. -}
+    pub fn select(self, mask: Mask<N>, other: Self) -> Self where requires T :- Copy {
+        var out = other.data;
+        var it = mask.set_bits();
+        while true {
+            it.next() match {
+                i? => {
+                    if i < N {
+                        out[i].* = self.data[i].*;
+                    }
+                },
+                null => break,
+            }
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {- Zero-masking: keeps active lanes in `mask` and zeros inactive lanes (`{k1}{z}`). -}
+    pub fn mask_zero(self, mask: Mask<N>) -> Self where requires T :- Copy {
+        self.select(mask, Self.zero())
+    }
+
+    {-
+        Dynamic lane permutation / LUT lookup: lane `i` reads `self[indices[i]]`.
+        For `u8x16` / `u8x32` / `u8x64` on SSSE3/AVX2/AVX-512, dispatches
+        directly to hardware `pshufb` / `vpshufb` (with indices >= 128 zeroing
+        the lane and 128-bit in-lane LUT indexing). For other element types,
+        indexes into `0..N` with out-of-range lanes zeroed.
+    -}
+    pub fn swizzle(self, indices: Simd<u8, N>) -> Self where requires T :- Copy {
+        let arr: Array<T, N> = inline when {
+            T == u8 => hw_swizzle_u8<T, N>(self.data, indices.data),
+            else => {
+                var out: Array<T, N> = unsafe { raw_mem.zeroed<Array<T, N>>() };
+                var i: usize = 0usize;
+                while i < N {
+                    let idx_u = indices.data[i].*.as(usize);
+                    if idx_u < N {
+                        out[i].* = self.data[idx_u].*;
+                    }
+                    i = i + 1usize;
+                }
+                out
+            },
+        };
+        Simd<T, N> { data: arr }
+    }
+
+    pub fn reverse_lanes(self) -> Self where requires T :- Copy {
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = self.data[N - 1usize - i].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn rotate_lanes_left(self, count: usize) -> Self where requires T :- Copy {
+        if N == 0usize {
+            return self;
+        }
+        var rot = count;
+        while rot >= N {
+            rot = rot - N;
+        }
+        var out = self.data;
+        var i: usize = 0usize;
+        while i < N {
+            let sum = i + rot;
+            let src = if sum >= N { sum - N } else { sum };
+            out[i].* = self.data[src].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn rotate_lanes_right(self, count: usize) -> Self where requires T :- Copy {
+        if N == 0usize {
+            return self;
+        }
+        var rot = count;
+        while rot >= N {
+            rot = rot - N;
+        }
+        let left_rot = if rot == 0usize { 0usize } else { N - rot };
+        self.rotate_lanes_left(left_rot)
+    }
+
+    pub fn shift_lanes_left(self, count: usize, fill: T) -> Self where requires T :- Copy {
+        let filled = Self.splat(fill);
+        var out = filled.data;
+        var i: usize = 0usize;
+        while i + count < N {
+            out[i + count].* = self.data[i].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn shift_lanes_right(self, count: usize, fill: T) -> Self where requires T :- Copy {
+        let filled = Self.splat(fill);
+        var out = filled.data;
+        var i: usize = count;
+        while i < N {
+            out[i - count].* = self.data[i].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {-
+        AVX-512 `vpcompress` semantics: compacts all lanes active in `mask`
+        contiguously to the front, fills the remainder with `fill`, and returns
+        `(compacted_vec, active_count)`.
+    -}
+    pub fn compress(self, mask: Mask<N>, fill: T) -> Tuple<Self, usize> where requires T :- Copy {
+        let filled = Self.splat(fill);
+        var out = filled.data;
+        var dst: usize = 0usize;
+        var it = mask.set_bits();
+        while true {
+            it.next() match {
+                src? => {
+                    if src < N and dst < N {
+                        out[dst].* = self.data[src].*;
+                        dst = dst + 1usize;
+                    }
+                },
+                null => break,
+            }
+        }
+        (Simd<T, N> { data: out }, dst)
+    }
+
+    {-
+        AVX-512 `vpexpand` semantics: scatters contiguous front lanes of `self`
+        into positions active in `mask`, filling inactive lanes with `fill`.
+    -}
+    pub fn expand(self, mask: Mask<N>, fill: T) -> Self where requires T :- Copy {
+        let filled = Self.splat(fill);
+        var out = filled.data;
+        var src: usize = 0usize;
+        var it = mask.set_bits();
+        while true {
+            it.next() match {
+                dst? => {
+                    if dst < N and src < N {
+                        out[dst].* = self.data[src].*;
+                        src = src + 1usize;
+                    }
+                },
+                null => break,
+            }
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn interleave_lo(self, other: Self) -> Self where requires T :- Copy {
+        var out = self.data;
+        let half = N.wrapping_shr(1u32);
+        var i: usize = 0usize;
+        while i < half {
+            out[i * 2usize].* = self.data[i].*;
+            out[i * 2usize + 1usize].* = other.data[i].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    pub fn interleave_hi(self, other: Self) -> Self where requires T :- Copy {
+        var out = self.data;
+        let half = N.wrapping_shr(1u32);
+        var i: usize = 0usize;
+        while i < half {
+            out[i * 2usize].* = self.data[half + i].*;
+            out[i * 2usize + 1usize].* = other.data[half + i].*;
+            i = i + 1usize;
+        }
+        Simd<T, N> { data: out }
+    }
+
+    {- Element-wise numeric cast to `Simd<U, N>`. -}
+    pub fn cast(self) -> Simd<U, N>
+    where
+        U: Type,
+        requires T :- Copy,
+        requires U :- Copy,
+    {
+        var out: Array<U, N> = unsafe { raw_mem.zeroed<Array<U, N>>() };
+        var i: usize = 0usize;
+        while i < N {
+            out[i].* = elem_cast<T, U>(self.data[i].*);
+            i = i + 1usize;
+        }
+        Simd<U, N> { data: out }
+    }
+
+    -- ========================================================================
+    -- Horizontal Reductions & Dot Product
+    -- ========================================================================
+
+    pub fn reduce_sum(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            acc = elem_add<T>(acc, self.data[i].*);
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_product(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            acc = elem_mul<T>(acc, self.data[i].*);
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_min(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            acc = elem_min<T>(acc, self.data[i].*);
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_max(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            acc = elem_max<T>(acc, self.data[i].*);
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_and(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            let b = self.data[i].*;
+            acc = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(math.bit_and(reinterpret<T, u8>(acc), reinterpret<T, u8>(b))) },
+                T == u16 => unsafe { reinterpret<u16, T>(math.bit_and(reinterpret<T, u16>(acc), reinterpret<T, u16>(b))) },
+                T == u32 => unsafe { reinterpret<u32, T>(math.bit_and(reinterpret<T, u32>(acc), reinterpret<T, u32>(b))) },
+                T == u64 => unsafe { reinterpret<u64, T>(math.bit_and(reinterpret<T, u64>(acc), reinterpret<T, u64>(b))) },
+                T == i8 => unsafe { reinterpret<i8, T>(math.bit_and(reinterpret<T, i8>(acc), reinterpret<T, i8>(b))) },
+                T == i16 => unsafe { reinterpret<i16, T>(math.bit_and(reinterpret<T, i16>(acc), reinterpret<T, i16>(b))) },
+                T == i32 => unsafe { reinterpret<i32, T>(math.bit_and(reinterpret<T, i32>(acc), reinterpret<T, i32>(b))) },
+                T == i64 => unsafe { reinterpret<i64, T>(math.bit_and(reinterpret<T, i64>(acc), reinterpret<T, i64>(b))) },
+                else => acc,
+            };
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_or(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            let b = self.data[i].*;
+            acc = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(math.bit_or(reinterpret<T, u8>(acc), reinterpret<T, u8>(b))) },
+                T == u16 => unsafe { reinterpret<u16, T>(math.bit_or(reinterpret<T, u16>(acc), reinterpret<T, u16>(b))) },
+                T == u32 => unsafe { reinterpret<u32, T>(math.bit_or(reinterpret<T, u32>(acc), reinterpret<T, u32>(b))) },
+                T == u64 => unsafe { reinterpret<u64, T>(math.bit_or(reinterpret<T, u64>(acc), reinterpret<T, u64>(b))) },
+                T == i8 => unsafe { reinterpret<i8, T>(math.bit_or(reinterpret<T, i8>(acc), reinterpret<T, i8>(b))) },
+                T == i16 => unsafe { reinterpret<i16, T>(math.bit_or(reinterpret<T, i16>(acc), reinterpret<T, i16>(b))) },
+                T == i32 => unsafe { reinterpret<i32, T>(math.bit_or(reinterpret<T, i32>(acc), reinterpret<T, i32>(b))) },
+                T == i64 => unsafe { reinterpret<i64, T>(math.bit_or(reinterpret<T, i64>(acc), reinterpret<T, i64>(b))) },
+                else => acc,
+            };
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn reduce_xor(self) -> T where requires T :- Copy {
+        if N == 0usize {
+            return zero_elem<T>();
+        }
+        var acc = self.data[0].*;
+        var i: usize = 1usize;
+        while i < N {
+            let b = self.data[i].*;
+            acc = inline when {
+                T == u8 => unsafe { reinterpret<u8, T>(math.bit_xor(reinterpret<T, u8>(acc), reinterpret<T, u8>(b))) },
+                T == u16 => unsafe { reinterpret<u16, T>(math.bit_xor(reinterpret<T, u16>(acc), reinterpret<T, u16>(b))) },
+                T == u32 => unsafe { reinterpret<u32, T>(math.bit_xor(reinterpret<T, u32>(acc), reinterpret<T, u32>(b))) },
+                T == u64 => unsafe { reinterpret<u64, T>(math.bit_xor(reinterpret<T, u64>(acc), reinterpret<T, u64>(b))) },
+                T == i8 => unsafe { reinterpret<i8, T>(math.bit_xor(reinterpret<T, i8>(acc), reinterpret<T, i8>(b))) },
+                T == i16 => unsafe { reinterpret<i16, T>(math.bit_xor(reinterpret<T, i16>(acc), reinterpret<T, i16>(b))) },
+                T == i32 => unsafe { reinterpret<i32, T>(math.bit_xor(reinterpret<T, i32>(acc), reinterpret<T, i32>(b))) },
+                T == i64 => unsafe { reinterpret<i64, T>(math.bit_xor(reinterpret<T, i64>(acc), reinterpret<T, i64>(b))) },
+                else => acc,
+            };
+            i = i + 1usize;
+        }
+        acc
+    }
+
+    pub fn dot(self, other: Self) -> T where requires T :- Copy {
+        self.mul(other).reduce_sum()
+    }
+}
+
+-- ============================================================================
+-- Byte-Vector Specialized Methods (u8xN: pshufb LUT, pmovmskb, ASCII, nibbles)
+-- ============================================================================
+
+impl Simd<u8, N> where N: usize {
+    {- Backwards-compatible alias for `swizzle` (hardware `pshufb`). -}
+    pub fn shuffle_bytes(self, idx: Self) -> Self {
+        self.swizzle(idx)
+    }
+
+    {-
+        Broadcasts a 16-byte lookup table `lut16` across every 128-bit lane and
+        evaluates `lut16[self & 0x0F]` in one `pshufb` instruction (or zero where
+        bit 7 of `self` is set). The canonical simdjson/UTF-8 nibble-LUT idiom!
+    -}
+    pub fn lookup_table_16(self, lut16: Simd<u8, 16>) -> Self {
+        var tiled: Array<u8, N> = unsafe { raw_mem.zeroed<Array<u8, N>>() };
+        var i: usize = 0usize;
+        while i < N {
+            tiled[i].* = lut16.data[math.bit_and(i, 15usize)].*;
+            i = i + 1usize;
+        }
+        Simd<u8, N> { data: tiled }.swizzle(self)
+    }
+
+    {- Extracts the MSB (bit 7) of each byte lane into a compact `Mask<N>` (`pmovmskb`). -}
+    pub fn msb_mask(self) -> Mask<N> {
+        when {
+            N == 64 => inline if x86.has_avx512bw() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 64>>(self.data);
+                    Mask<N>.from_bits(X86.avx512.vmovb2m'intrinsic(a).as(u64))
+                }
+            } else {
+                var bits: u64 = 0u64;
+                var i: usize = 0usize;
+                while i < N {
+                    if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
+                        bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+                    }
+                    i = i + 1usize;
+                }
+                Mask<N>.from_bits(bits)
+            },
+            N == 32 => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 32>>(self.data);
+                    Mask<N>.from_bits(X86.avx2.vpmovmskb'intrinsic(a).as(u32).as(u64))
+                }
+            } else {
+                var bits: u64 = 0u64;
+                var i: usize = 0usize;
+                while i < N {
+                    if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
+                        bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+                    }
+                    i = i + 1usize;
+                }
+                Mask<N>.from_bits(bits)
+            },
+            N == 16 => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 16>>(self.data);
+                    Mask<N>.from_bits(X86.sse2.pmovmskb'intrinsic(a).as(u32).as(u64))
+                }
+            } else {
+                var bits: u64 = 0u64;
+                var i: usize = 0usize;
+                while i < N {
+                    if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
+                        bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+                    }
+                    i = i + 1usize;
+                }
+                Mask<N>.from_bits(bits)
+            },
+            else => {
+                var bits: u64 = 0u64;
+                var i: usize = 0usize;
+                while i < N {
+                    if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
+                        bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
+                    }
+                    i = i + 1usize;
+                }
+                Mask<N>.from_bits(bits)
+            },
+        }
+    }
+
+    {- Mask of ASCII byte lanes (`b < 0x80`). -}
+    pub fn is_ascii(self) -> Mask<N> {
+        self.msb_mask().bit_not()
+    }
+
+    {- True when every lane is ASCII (`b < 0x80`). -}
+    pub fn all_ascii(self) -> bool {
+        self.msb_mask().none()
+    }
+
+    {- High nibble (`(b >> 4) & 0x0F`) of every byte lane. -}
+    pub fn shr4_nibble(self) -> Self {
+        let arr: Array<u8, N> = when {
+            N == 64 => inline if x86.has_avx512bw() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 64>>(self.data);
+                    reinterpret<Array<u8, 64>, Array<u8, N>>(X86.avx512.vpsrl_nibble'intrinsic(a).as(Array<u8, 64>))
+                }
+            } else {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    i = i + 1usize;
+                }
+                out
+            },
+            N == 32 => inline if x86.has_avx2() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 32>>(self.data);
+                    reinterpret<Array<u8, 32>, Array<u8, N>>(X86.avx2.vpsrl_nibble'intrinsic(a).as(Array<u8, 32>))
+                }
+            } else {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    i = i + 1usize;
+                }
+                out
+            },
+            N == 16 => inline if x86.has_sse2() {
+                unsafe {
+                    let a = reinterpret<Array<u8, N>, Array<u8, 16>>(self.data);
+                    reinterpret<Array<u8, 16>, Array<u8, N>>(X86.sse2.psrl_nibble'intrinsic(a).as(Array<u8, 16>))
+                }
+            } else {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    i = i + 1usize;
+                }
+                out
+            },
+            else => {
+                var out = self.data;
+                var i: usize = 0usize;
+                while i < N {
+                    out[i].* = math.bit_and(self.data[i].*.wrapping_shr(4), 0x0Fu8);
+                    i = i + 1usize;
+                }
+                out
+            },
+        };
+        Simd<u8, N> { data: arr }
+    }
+
+    {- Low nibble (`b & 0x0F`) of every byte lane. -}
+    pub fn low_nibble(self) -> Self {
+        self.bit_and(Self.splat(0x0Fu8))
+    }
+}

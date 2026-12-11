@@ -1,6 +1,6 @@
 use bindings.{try_u128_to_usize, usize_representation}
-use mem_impl.array.Array;
-use mem_impl.raw;
+use mem.array.Array;
+use mem.raw;
 use numeric.math_ext;
 use numeric.math_intrinsics;
 use primitives.{
@@ -19,7 +19,7 @@ use primitives.{
     u8,
     usize,
 }
-use runtime_impl.control.runtime_panic;
+use control.runtime_panic;
 use types.tuple.Tuple;
 
 {-

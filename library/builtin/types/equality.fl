@@ -1,5 +1,5 @@
 use comparison.Eq;
-use mem_impl.raw;
+use mem.raw;
 use primitives.{Type, bool}
 use types.tuple.Tuple;
 
