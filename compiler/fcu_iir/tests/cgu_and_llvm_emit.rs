@@ -505,6 +505,7 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
                 arguments: ExtraSlice::EMPTY,
             },
             abi: EffectAbi::Direct,
+            is_inline: false,
             fallback: None,
             signature: TypeRef::from_closed(TermId::VOID),
             arms: &[MatchArmRef {

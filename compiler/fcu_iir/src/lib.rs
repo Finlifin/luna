@@ -10,6 +10,7 @@
 
 pub mod cgu;
 pub mod display;
+pub mod inline_effects;
 pub mod llvm_emit;
 pub mod lower;
 pub mod mono;
@@ -24,6 +25,9 @@ pub use cgu::{
     TargetConfig, compute_cgu_cache_key, plan_cgus,
 };
 pub use display::{CguPlanDisplay, IirUnitDisplay, MonoKeyDisplay, PhysicalCodegenKeyDisplay};
+pub use inline_effects::{
+    InlineEffectsStats, optimize_inline_effects, populate_callee_effect_rows,
+};
 pub use llvm_emit::{
     EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred, LlvmFnAttr, LlvmFnId,
     LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId, PhysicalLlvmType,
@@ -41,13 +45,14 @@ pub use mono::{
 };
 pub use unit::{
     AffineParamDisposition, BehaviorAttributes, CallConv, CallsiteBehaviorEntry, CleanupActionKind,
-    EnvDeliverySource, FunctionLinkAttrs, IirBitSelection, IirCapture, IirEffectHandler,
-    IirEnvParam, IirId, IirInst, IirInstView, IirLocalMeta, IirMatchArm, IirOp, IirParam, IirUnit,
-    InlineHint, LoweredCleanupSite, ParamContractsSummary, PointerParamAttrs, RawIirOp,
-    RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan, ScalarCmpOp, SummaryCleanupPlan,
-    SummaryCleanupSite, convert_bit_selection, decode_callsite_behaviors, decode_cleanup_plan,
-    decode_cleanup_sites, decode_iir_bit_selections, decode_param_contracts,
-    encode_callsite_behaviors, encode_cleanup_plan, encode_cleanup_sites, encode_flow_elisions,
-    encode_iir_bit_selections, encode_param_contracts, is_flow_check_elided,
+    EnvDeliverySource, EvidenceSlot, FunctionLinkAttrs, IirBitSelection, IirCapture,
+    IirEffectHandler, IirEnvParam, IirId, IirInst, IirInstView, IirLocalMeta, IirMatchArm, IirOp,
+    IirParam, IirUnit, InlineHint, LoweredCleanupSite, ParamContractsSummary, PointerParamAttrs,
+    RawIirOp, RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan, ScalarCmpOp, SummaryCleanupPlan,
+    SummaryCleanupSite, collect_evidence_slots, convert_bit_selection, decode_callsite_behaviors,
+    decode_cleanup_plan, decode_cleanup_sites, decode_iir_bit_selections, decode_param_contracts,
+    effect_decl_abi, encode_callsite_behaviors, encode_cleanup_plan, encode_cleanup_sites,
+    encode_flow_elisions, encode_iir_bit_selections, encode_param_contracts, evidence_key,
+    hash_effect_op_args, is_flow_check_elided,
 };
 pub use verify::{IirVerifyError, verify_iir_unit, verify_iir_unit_and_emit};

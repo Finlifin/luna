@@ -389,6 +389,8 @@ bitflags! {
         const STDCALL_ABI                = 1 << 21;
         const WIN64_ABI                  = 1 << 22;
         const SYSV64_ABI                 = 1 << 23;
+        const IS_DIRECT_PASSING          = 1 << 24;
+        const IS_ASYNC_EFFECT            = 1 << 25;
     }
 }
 

@@ -107,6 +107,7 @@ fn roundtrip_all_expr_op_families() {
         &[EffectHandlerInput {
             operation: eff_op,
             abi: EffectAbi::Capturing,
+            is_inline: false,
             fallback: Some(1),
             signature: ty_i64,
             arms: &[arm_h],

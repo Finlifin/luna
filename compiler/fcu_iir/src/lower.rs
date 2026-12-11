@@ -207,6 +207,7 @@ impl<'a> UnitLowerer<'a> {
             match_plans: Vec::with_capacity(body.match_plans.len()),
             root: IirId::NONE,
             callees: Vec::new(),
+            callee_effect_rows: Vec::new(),
             drop_glues: Vec::new(),
             vtables: Vec::new(),
             nominals: Vec::new(),
@@ -408,7 +409,10 @@ impl<'a> UnitLowerer<'a> {
                     ret_ty = TypeRef::new(sig_ret, ret_ty.env);
                 }
             }
-            if matches!(self.fcu.pool.view(ret_ty.core), TermData::Computation { .. }) {
+            if matches!(
+                self.fcu.pool.view(ret_ty.core),
+                TermData::Computation { .. }
+            ) {
                 let mut flat_effects: Vec<(DeclId, Vec<TermId>)> = Vec::new();
                 let mut cur = ret_ty.core;
                 for _ in 0..8 {
@@ -2728,12 +2732,13 @@ impl<'a> UnitLowerer<'a> {
                         let b = self.lower_expr(arm.body)?;
                         lowered_arms.push((arm.pattern, g, b));
                     }
+                    let abi_word = (hd.abi as u32) | ((hd.is_inline as u32) << 8);
                     let off = self.unit.extra.len() as u32;
                     self.unit.extra.extend_from_slice(&[
                         hd.operation.declaration.0,
                         op_args.start,
                         op_args.len,
-                        hd.abi as u32,
+                        abi_word,
                         hd.fallback.unwrap_or(u32::MAX),
                         sig.core.0,
                         sig.env.0,

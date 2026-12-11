@@ -532,14 +532,7 @@ pub fn check_path_fcu_for_target(
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
     let sess = prepare_fcu_session(
-        entry,
-        sysroot,
-        cache_dir,
-        jobs,
-        false,
-        false,
-        None,
-        eff_target,
+        entry, sysroot, cache_dir, jobs, false, false, None, eff_target,
     )?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
@@ -2019,7 +2012,10 @@ fn collect_primary_exported_fn_decls(
             continue;
         }
         let is_extern_decl = exec.load_decl_hir(fcu, decl).is_none_or(|(_, item)| {
-            matches!(item.kind, fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_))
+            matches!(
+                item.kind,
+                fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
+            )
         });
         if !is_extern_decl {
             out.push(decl);
@@ -2593,6 +2589,11 @@ fn lower_reachable_mono_units(
         }
     }
 
+    // Run closed `inline effect` joint inlining & handler elimination before CGU planning,
+    // then populate callee effect rows for Evidence Passing ABI.
+    let _ = fcu_iir::optimize_inline_effects(fcu, &mut units);
+    fcu_iir::populate_callee_effect_rows(fcu, &mut units);
+
     Ok(LoweredMonoBatch {
         units,
         drop_glue_count,
@@ -2741,6 +2742,7 @@ fn synthesize_drop_glue_unit(
         match_plans: Vec::new(),
         root: fcu_iir::IirId::NONE,
         callees: Vec::new(),
+        callee_effect_rows: Vec::new(),
         drop_glues: Vec::new(),
         vtables: Vec::new(),
         nominals: Vec::new(),
@@ -3632,6 +3634,7 @@ fn synthesize_c_main_wrapper(
         match_plans: Vec::new(),
         root: fcu_iir::IirId::NONE,
         callees: vec![flurry_main],
+        callee_effect_rows: Vec::new(),
         drop_glues: Vec::new(),
         vtables: Vec::new(),
         nominals: Vec::new(),
@@ -3789,6 +3792,7 @@ fn synthesize_test_dispatcher_main(
         match_plans: Vec::new(),
         root: fcu_iir::IirId::NONE,
         callees,
+        callee_effect_rows: Vec::new(),
         drop_glues: Vec::new(),
         vtables: Vec::new(),
         nominals: Vec::new(),

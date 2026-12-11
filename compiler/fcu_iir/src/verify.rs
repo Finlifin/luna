@@ -2055,6 +2055,7 @@ mod capturing_tests {
             &[EffectHandlerInput {
                 operation: op,
                 abi: EffectAbi::Capturing,
+                is_inline: false,
                 signature: TypeRef::from_closed(TermId::U32),
                 fallback: None,
                 arms: &[MatchArmRef {
@@ -2155,6 +2156,7 @@ mod capturing_tests {
             &[EffectHandlerInput {
                 operation: eff_dp,
                 abi: EffectAbi::DirectPassing,
+                is_inline: false,
                 signature: TypeRef::from_closed(TermId::U32),
                 fallback: None,
                 arms: &[MatchArmRef {
@@ -2241,6 +2243,7 @@ mod capturing_tests {
             &[EffectHandlerInput {
                 operation: eff_cap,
                 abi: EffectAbi::Capturing,
+                is_inline: false,
                 signature: TypeRef::from_closed(TermId::U32),
                 fallback: None,
                 arms: &[MatchArmRef {

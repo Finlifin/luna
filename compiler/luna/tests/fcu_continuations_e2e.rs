@@ -701,5 +701,185 @@ fn runtime_cgu_guard_page_and_custom_pool_oom_native() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// (g) Closed `inline effect` joint inlining & handler elimination + Evidence Passing ABI:
+/// verifies `inline effect` iterators (basic, chained adapters, early `return`, `resume`)
+/// execute natively with zero `flurry_cont_rt` linkage and zero TLS symbols in `-O3` output.
+#[test]
+fn inline_effect_iterator_and_evidence_passing_zero_tls_e2e() {
+    let source = r#"
+inline effect yield_u64(x: u64);
+
+inline fn range_iter(n: u64) -> #[yield_u64] void {
+    var i: u64 = 0u64;
+    while i < n {
+        yield_u64(i)#;
+        i = i + 1u64;
+    }
+}
+
+inline fn filter_even_iter(n: u64) -> #[yield_u64] void {
+    range_iter(n)# {
+        yield_u64(x) => {
+            if (x % 2u64) == 0u64 {
+                yield_u64(x)#;
+            }
+        },
+    }
+}
+
+fn sum_range(n: u64) -> u64 {
+    var acc: u64 = 0u64;
+    range_iter(n)# {
+        yield_u64(x) => {
+            acc = acc + x;
+        },
+    };
+    acc
+}
+
+fn sum_even(n: u64) -> u64 {
+    var acc: u64 = 0u64;
+    filter_even_iter(n)# {
+        yield_u64(x) => {
+            acc = acc + x;
+        },
+    };
+    acc
+}
+
+fn find_first_gt(n: u64, target: u64) -> u64 {
+    range_iter(n)# {
+        yield_u64(x) => {
+            if x > target {
+                return x;
+            }
+        },
+    };
+    0u64
+}
+
+inline effect transform(x: u64) -> u64;
+
+inline fn map_sum(n: u64) -> #[transform] u64 {
+    var s: u64 = 0u64;
+    var i: u64 = 0u64;
+    while i < n {
+        s = s + transform(i)#;
+        i = i + 1u64;
+    }
+    s
+}
+
+fn run_resume_test(n: u64) -> u64 {
+    map_sum(n)# {
+        transform(x) => {
+            if x == 3u64 {
+                resume 100u64;
+            }
+            x * 2u64
+        },
+    }
+}
+
+-- Non-inline Direct effect (Evidence Passing ABI, zero TLS)
+effect emit_val(x: u64);
+
+fn produce_non_inline(n: u64) -> #[emit_val] void {
+    var i: u64 = 0u64;
+    while i < n {
+        emit_val(i)#;
+        i = i + 1u64;
+    }
+}
+
+fn middle_forward(n: u64) -> #[emit_val] void {
+    produce_non_inline(n)# {
+        emit_val(x) => {
+            emit_val(x * 2u64)#;
+        },
+    }
+}
+
+fn non_inline_early_return(n: u64, stop: u64) -> u64 {
+    middle_forward(n)# {
+        emit_val(x) => {
+            if x >= stop {
+                return x + 1000u64;
+            }
+        },
+    };
+    0u64
+}
+
+-- Non-inline DirectPassing effect (Evidence Passing ABI, zero TLS)
+^attrs.effects.direct_passing
+effect config_mul() -> u64;
+
+fn apply_mul(x: u64) -> #[config_mul] u64 {
+    x * config_mul()#
+}
+
+fn nested_dp(x: u64) -> #[config_mul] u64 {
+    let a = apply_mul(x);
+    let b = apply_mul(x)# {
+        config_mul() => 10u64,
+    };
+    let c = apply_mul(x);
+    a + b + c
+}
+
+pub fn main() -> i32 {
+    if sum_range(10u64) != 45u64 { return 1i32; }
+    if sum_even(10u64) != 20u64 { return 2i32; }
+    if find_first_gt(10u64, 5u64) != 6u64 { return 3i32; }
+    if find_first_gt(10u64, 99u64) != 0u64 { return 4i32; }
+    if run_resume_test(5u64) != 114u64 { return 5i32; }
+
+    var sum: u64 = 0u64;
+    middle_forward(5u64)# {
+        emit_val(x) => { sum = sum + x; },
+    };
+    if sum != 20u64 { return 6i32; }
+    if non_inline_early_return(10u64, 6u64) != 1006u64 { return 7i32; }
+
+    var installs: u64 = 0u64;
+    let dp_res = nested_dp(3u64)# {
+        config_mul() => {
+            installs = installs + 1u64;
+            2u64
+        },
+    };
+    if dp_res != 42u64 or installs != 1u64 { return 8i32; }
+    0i32
+}
+"#;
+
+    let proj = TempFcuProject::new("inline_eff_ev", source);
+    let rep = proj.build(
+        "inline_eff_ev_o3",
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O3,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert!(
+        rep.codegen.find_by_cgu_name("flurry_cont_rt").is_none(),
+        "Inline, Direct, and DirectPassing effects must not link flurry_cont_rt"
+    );
+    // Verify the compiled binary has zero `_FL_eff_` or `__flurry_direct_abort_flag` TLS symbols!
+    let bin_bytes = fs::read(&rep.output_path).expect("read built binary");
+    let bin_text = String::from_utf8_lossy(&bin_bytes);
+    assert!(
+        !bin_text.contains("_FL_eff_fn_")
+            && !bin_text.contains("_FL_eff_env_")
+            && !bin_text.contains("__flurry_direct_abort_flag"),
+        "Evidence Passing ABI & inline effect elimination must emit ZERO effect TLS globals!"
+    );
+    assert_exit_code(&proj.run("inline_eff_ev_o3"), 0, "inline_eff_ev -O3");
+}
+
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}

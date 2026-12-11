@@ -2010,6 +2010,7 @@ pub struct MatchArmRef {
 pub struct EffectHandlerInput<'a> {
     pub operation: EffectOp,
     pub abi: EffectAbi,
+    pub is_inline: bool,
     pub fallback: Option<u32>,
     pub signature: TypeRef,
     pub arms: &'a [MatchArmRef],
@@ -2020,6 +2021,7 @@ pub struct EffectHandlerInput<'a> {
 pub struct EffectHandlerView<'a> {
     pub operation: EffectOp,
     pub abi: EffectAbi,
+    pub is_inline: bool,
     pub fallback: Option<u32>,
     pub signature: TypeRef,
     arms_raw: &'a [u32],
@@ -2316,11 +2318,12 @@ pub fn encode_bit_selections(extra: &mut Vec<u32>, selections: &[BitSelection]) 
 /// Encode an [`EffectHandlerInput`] into `extra`, returning its [`ExtraIdx`].
 pub fn encode_effect_handler(extra: &mut Vec<u32>, handler: &EffectHandlerInput<'_>) -> ExtraIdx {
     let idx = ExtraIdx::from_usize(extra.len());
+    let abi_word = (handler.abi as u32) | ((handler.is_inline as u32) << 8);
     extra.extend_from_slice(&[
         handler.operation.declaration.0,
         handler.operation.arguments.start,
         handler.operation.arguments.len,
-        handler.abi as u32,
+        abi_word,
         handler.fallback.unwrap_or(SENTINEL_U32),
         handler.signature.core.0,
         handler.signature.env.0,
@@ -3150,6 +3153,7 @@ impl<'a> EffectHandlersSlice<'a> {
 fn decode_effect_handler<'a>(extra: &'a [u32], idx: ExtraIdx) -> EffectHandlerView<'a> {
     let base = idx.index();
     let arms_len = extra[base + 7] as usize;
+    let abi_word = extra[base + 3];
     EffectHandlerView {
         operation: EffectOp {
             declaration: DeclId(extra[base]),
@@ -3158,7 +3162,8 @@ fn decode_effect_handler<'a>(extra: &'a [u32], idx: ExtraIdx) -> EffectHandlerVi
                 len: extra[base + 2],
             },
         },
-        abi: EffectAbi::from_u8(extra[base + 3] as u8).unwrap_or(EffectAbi::Direct),
+        abi: EffectAbi::from_u8((abi_word & 0xFF) as u8).unwrap_or(EffectAbi::Direct),
+        is_inline: (abi_word & (1 << 8)) != 0,
         fallback: (extra[base + 4] != SENTINEL_U32).then_some(extra[base + 4]),
         signature: TypeRef {
             core: TermId(extra[base + 5]),

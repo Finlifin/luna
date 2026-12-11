@@ -655,7 +655,8 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             f.write_str("(effect-handle ")?;
             fmt_inst(f, fcu, u, computation)?;
             for hd in handlers {
-                write!(f, " (handler {} {}", hd.op_decl.0, hd.abi.as_str())?;
+                let inl = if hd.is_inline { " :inline" } else { "" };
+                write!(f, " (handler {} {}{}", hd.op_decl.0, hd.abi.as_str(), inl)?;
                 for arm in hd.arms {
                     write!(f, " (arm p{} ", arm.pattern.0)?;
                     fmt_inst(f, fcu, u, arm.body)?;

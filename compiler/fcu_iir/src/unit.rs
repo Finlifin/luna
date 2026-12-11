@@ -1089,6 +1089,7 @@ pub struct IirEffectHandler {
     pub op_decl: DeclId,
     pub op_args: ExtraSlice,
     pub abi: EffectAbi,
+    pub is_inline: bool,
     pub fallback: Option<u32>,
     pub signature: TypeRef,
     pub arms: Vec<IirMatchArm>,
@@ -1485,6 +1486,9 @@ pub struct IirUnit {
 
     // ── Outgoing Transitive Codegen Dependencies ─────────────────────────────
     pub callees: Vec<MonoKey>,
+    /// Concrete `effect_row` for each entry in `callees` (populated after monomorphization
+    /// for Evidence Passing ABI; defaults to `TermId::EMPTY_ROW` when empty/unpopulated).
+    pub callee_effect_rows: Vec<TermId>,
     pub drop_glues: Vec<DropGlueRoot>,
     pub vtables: Vec<DynVtableKey>,
     pub nominals: Vec<TermId>,
@@ -1561,8 +1565,13 @@ impl IirUnit {
             if let semantic_pool::TermData::Computation { effects, .. } =
                 fcu.pool.view(self.effect_row)
             {
-                if !effects.is_empty() {
-                    return true;
+                for op in effects {
+                    if matches!(
+                        effect_decl_abi(fcu, op.decl),
+                        EffectAbi::Direct | EffectAbi::Async
+                    ) {
+                        return true;
+                    }
                 }
             }
         }
@@ -2238,7 +2247,9 @@ impl IirUnit {
                     let hb = off as usize;
                     let op_decl = DeclId(*extra.get(hb)?);
                     let op_args = ExtraSlice::new(*extra.get(hb + 1)?, *extra.get(hb + 2)?);
-                    let abi = EffectAbi::from_u8(*extra.get(hb + 3)? as u8)?;
+                    let abi_word = *extra.get(hb + 3)?;
+                    let abi = EffectAbi::from_u8((abi_word & 0xFF) as u8)?;
+                    let is_inline = (abi_word & (1 << 8)) != 0;
                     let fb_raw = *extra.get(hb + 4)?;
                     let fallback = (fb_raw != u32::MAX).then_some(fb_raw);
                     let signature = TypeRef {
@@ -2259,6 +2270,7 @@ impl IirUnit {
                         op_decl,
                         op_args,
                         abi,
+                        is_inline,
                         fallback,
                         signature,
                         arms,
@@ -3049,4 +3061,107 @@ pub fn effect_decl_is_capturing(fcu: &Fcu, op_decl: DeclId) -> bool {
         }
     }
     false
+}
+
+/// Canonical effect ABI classification for an effect operation declaration.
+pub fn effect_decl_abi(fcu: &Fcu, op_decl: DeclId) -> EffectAbi {
+    if let Some(meta) = fcu.decls.meta(op_decl) {
+        if meta.flags.contains(fcu::DeclFlags::IS_ASYNC_EFFECT) {
+            return EffectAbi::Async;
+        }
+        if meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING) {
+            return EffectAbi::DirectPassing;
+        }
+    }
+    if effect_decl_is_capturing(fcu, op_decl) {
+        return EffectAbi::Capturing;
+    }
+    EffectAbi::Direct
+}
+
+/// Canonical hash of an effect operation's generic argument slice for Evidence Passing keys.
+pub fn hash_effect_op_args(fcu: &Fcu, op_args: ExtraSlice) -> u64 {
+    let slice = fcu.pool.term_slice(op_args);
+    if slice.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for t in slice {
+        h ^= fcu.pool.stable_hash(t);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Canonical key identifying an active evidence slot for `(op_decl, op_args)`.
+#[inline]
+pub fn evidence_key(fcu: &Fcu, op_decl: DeclId, op_args: ExtraSlice) -> (DeclId, u64) {
+    (op_decl, hash_effect_op_args(fcu, op_args))
+}
+
+/// One canonically ordered hidden evidence parameter slot in the Evidence Passing ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EvidenceSlot {
+    pub op_decl: DeclId,
+    pub op_args_hash: u64,
+    pub abi: EffectAbi,
+}
+
+impl EvidenceSlot {
+    /// Number of hidden LLVM `ptr` parameters for this evidence slot:
+    /// - `DirectPassing`: 1 (`val_ptr`)
+    /// - `Direct`: 2 (`fn_ptr`, `env_ptr`)
+    #[inline]
+    pub const fn param_count(self) -> usize {
+        match self.abi {
+            EffectAbi::DirectPassing => 1,
+            EffectAbi::Direct => 2,
+            EffectAbi::Capturing | EffectAbi::Async => 0,
+        }
+    }
+}
+
+/// Extract the canonically sorted, deduplicated list of `Direct` / `DirectPassing`
+/// evidence slots required by `effect_row` for the Evidence Passing ABI.
+pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot> {
+    if effect_row == TermId::EMPTY_ROW {
+        return Vec::new();
+    }
+    let mut slots: Vec<EvidenceSlot> = Vec::new();
+    let mut cur = effect_row;
+    for _ in 0..8 {
+        match fcu.pool.view(cur) {
+            semantic_pool::TermData::Computation { effects, result } => {
+                for op in effects {
+                    let abi = effect_decl_abi(fcu, op.decl);
+                    if !matches!(abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
+                        continue;
+                    }
+                    let mut h: u64 = 0;
+                    if !op.args.is_empty() {
+                        h = 0xcbf29ce484222325;
+                        for t in op.args {
+                            h ^= fcu.pool.stable_hash(t);
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    let slot = EvidenceSlot {
+                        op_decl: op.decl,
+                        op_args_hash: h,
+                        abi,
+                    };
+                    if !slots
+                        .iter()
+                        .any(|s| s.op_decl == slot.op_decl && s.op_args_hash == slot.op_args_hash)
+                    {
+                        slots.push(slot);
+                    }
+                }
+                cur = result;
+            }
+            _ => break,
+        }
+    }
+    slots.sort_by_key(|s| (s.op_decl.0, s.op_args_hash));
+    slots
 }

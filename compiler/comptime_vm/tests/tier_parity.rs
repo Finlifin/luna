@@ -801,6 +801,7 @@ fn parity_normal_form_head_never_unfolds_and_effects_work() {
                 arguments: ExtraSlice::EMPTY,
             },
             abi: EffectAbi::Direct,
+            is_inline: false,
             fallback: None,
             signature: TypeRef::from_closed(TermId::I64),
             arms: &[MatchArmRef {

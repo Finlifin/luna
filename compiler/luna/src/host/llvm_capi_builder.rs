@@ -147,12 +147,22 @@ impl CguSymbolResolver {
             let key = mono_lookup_key(fcu, u.key);
             mono_to_unit.entry(key).or_insert(idx);
 
-            let mut param_tys = Vec::with_capacity(u.params.len() + u.env_params.len());
+            let ev_slots = if u.link_attrs.abi == fcu_iir::CallConv::FlurryFast {
+                fcu_iir::collect_evidence_slots(fcu, u.effect_row)
+            } else {
+                Vec::new()
+            };
+            let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
+            let mut param_tys =
+                Vec::with_capacity(u.params.len() + u.env_params.len() + ev_param_count);
             for p in &u.params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
             }
             for ep in &u.env_params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
+            }
+            for _ in 0..ev_param_count {
+                param_tys.push(ResolvedLlvmType::Ptr);
             }
             let ret_ty = ResolvedLlvmType::from_term(fcu, u.return_ty.core);
             by_symbol
@@ -286,7 +296,10 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                                 .filter(|p| p.sort == fcu::Sort::Runtime)
                                 .map(|p| ResolvedLlvmType::from_term(fcu, p.ty))
                                 .collect();
-                            return Some((Some(ptys), Some(ResolvedLlvmType::from_term(fcu, result))));
+                            return Some((
+                                Some(ptys),
+                                Some(ResolvedLlvmType::from_term(fcu, result)),
+                            ));
                         }
                         TermData::PureFunction(inner)
                         | TermData::UnsafeFunction(inner)
@@ -470,8 +483,11 @@ mod imp {
     const LLVM_VERIFIER_RETURN_STATUS: c_int = 2;
 
     const LLVM_C_CALL_CONV: c_uint = 0;
+
     const LLVM_X86_STDCALL_CALL_CONV: c_uint = 64;
+
     const LLVM_X86_64_SYSV_CALL_CONV: c_uint = 78;
+
     const LLVM_WIN64_CALL_CONV: c_uint = 79;
 
     const LLVM_FAST_CALL_CONV: c_uint = 8;

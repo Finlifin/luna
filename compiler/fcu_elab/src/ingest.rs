@@ -236,6 +236,7 @@ pub fn ingest_packages_into(
                     let mut win64_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut sysv64_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut direct_passing_owners: FxHashSet<u32> = FxHashSet::default();
                     for attr in &file_in.hir.definition_attributes {
                         if let hir::AttributeTarget::Definition(def_ow) = attr.target {
                             let s = attr.expression.as_str();
@@ -265,6 +266,9 @@ pub fn ingest_packages_into(
                             }
                             if s.contains("volatile") {
                                 volatile_owners.insert(def_ow.def_id.raw());
+                            }
+                            if s.contains("direct_passing") {
+                                direct_passing_owners.insert(def_ow.def_id.raw());
                             }
                         }
                     }
@@ -306,15 +310,17 @@ pub fn ingest_packages_into(
                         }
                         if flags.contains(DeclFlags::C_ABI)
                             && let hir::ItemKind::FnDeclaration(fn_sig) = &item.kind
-                            && fn_sig
-                                .params
-                                .last()
-                                .is_some_and(|p| matches!(p.ty.kind, hir::common::TyParamKind::Varadic(..)))
+                            && fn_sig.params.last().is_some_and(|p| {
+                                matches!(p.ty.kind, hir::common::TyParamKind::Varadic(..))
+                            })
                         {
                             flags |= DeclFlags::C_VARIADIC;
                         }
                         if volatile_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::VOLATILE;
+                        }
+                        if direct_passing_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::IS_DIRECT_PASSING;
                         }
 
                         let parent_decl = owner_parent_raw
@@ -1050,7 +1056,18 @@ fn classify_hir_item(
             DeclKind::Function
         }
         hir::ItemKind::TestTemplateInstance { .. } => DeclKind::Test,
-        hir::ItemKind::Effect(..) => DeclKind::EffectOp,
+        hir::ItemKind::Effect(_, mods) => {
+            if mods.is_inline {
+                flags |= DeclFlags::IS_INLINE;
+            }
+            if mods.is_direct_passing {
+                flags |= DeclFlags::IS_DIRECT_PASSING;
+            }
+            if mods.is_async {
+                flags |= DeclFlags::IS_ASYNC_EFFECT;
+            }
+            DeclKind::EffectOp
+        }
         hir::ItemKind::EffectGroup(..) => DeclKind::Effect,
         hir::ItemKind::Struct(s) => {
             if !s.clause_params.is_empty() {

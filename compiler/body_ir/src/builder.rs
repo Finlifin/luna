@@ -2617,18 +2617,21 @@ impl BodyIrBuilder {
                             })
                             .collect();
                         owned_arms.push(arms);
-                        meta.push((h.operation, h.abi, h.fallback, h.signature));
+                        meta.push((h.operation, h.abi, h.is_inline, h.fallback, h.signature));
                     }
                     let h_inputs: Vec<EffectHandlerInput<'_>> = meta
                         .iter()
                         .zip(&owned_arms)
                         .map(
-                            |(&(operation, abi, fallback, signature), arms)| EffectHandlerInput {
-                                operation,
-                                abi,
-                                fallback,
-                                signature,
-                                arms,
+                            |(&(operation, abi, is_inline, fallback, signature), arms)| {
+                                EffectHandlerInput {
+                                    operation,
+                                    abi,
+                                    is_inline,
+                                    fallback,
+                                    signature,
+                                    arms,
+                                }
                             },
                         )
                         .collect();

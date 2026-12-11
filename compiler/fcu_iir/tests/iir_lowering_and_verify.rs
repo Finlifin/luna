@@ -629,6 +629,7 @@ fn error_handling_and_direct_effect_handling_preserve_strict_abi_separation() {
                 arguments: ExtraSlice::EMPTY,
             },
             abi: EffectAbi::Direct,
+            is_inline: false,
             fallback: None,
             signature: TypeRef::from_closed(TermId::U32),
             arms: &[MatchArmRef {
