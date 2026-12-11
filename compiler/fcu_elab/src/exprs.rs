@@ -20118,7 +20118,8 @@ pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
 }
 
 fn is_type_level_expr(
-    elab: &UnitElab<'_, '_, '_>,
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
 ) -> bool {
@@ -20134,7 +20135,22 @@ fn is_type_level_expr(
         | OwnedExprKind::EffectQualifiedType(..) => true,
         OwnedExprKind::Builtin(b) => crate::ingest::builtin_name_to_primitive(b).is_some(),
         OwnedExprKind::UnresolvedIdent(name) => {
-            name == "Self" || crate::ingest::builtin_name_to_primitive(name).is_some()
+            if name == "Self" || crate::ingest::builtin_name_to_primitive(name).is_some() {
+                return true;
+            }
+            let sym = elab.intern_sym(name);
+            if elab.clause_scope.iter().any(|&(s, _, term, dom)| {
+                s == sym
+                    && !matches!(elab.pool().view(dom), TermData::Lift(_))
+                    && (dom == TermId::TYPE || elab.pool().sort(term) == Sort::Type)
+            }) {
+                return true;
+            }
+            if let Some(decl) = lookup_module_or_prelude_export(elab.pt, elab.module, elab.pkg, sym)
+            {
+                return is_type_level_decl(exec, elab, decl);
+            }
+            false
         }
         OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
             let sym = elab.intern_sym(name);
@@ -20172,7 +20188,7 @@ fn is_type_level_expr(
         }
         OwnedExprKind::ResolvedDef { def_id, .. } => {
             if let Some(decl) = file.resolve_def(def_id.0, def_id.1) {
-                is_type_level_decl(elab, decl)
+                is_type_level_decl(exec, elab, decl)
             } else {
                 false
             }
@@ -20180,14 +20196,14 @@ fn is_type_level_expr(
         OwnedExprKind::Path { segments, res } => {
             if let Some((p, i)) = res {
                 if let Some(decl) = file.resolve_def(*p, *i) {
-                    return is_type_level_decl(elab, decl);
+                    return is_type_level_decl(exec, elab, decl);
                 }
             }
             segments.last().is_some_and(|s| {
                 s.name == "Self" || crate::ingest::builtin_name_to_primitive(&s.name).is_some()
             })
         }
-        OwnedExprKind::NFApplication(head, _) => is_type_level_expr(elab, file, *head),
+        OwnedExprKind::NFApplication(head, _) => is_type_level_expr(exec, elab, file, *head),
         OwnedExprKind::Application(head, _) => {
             // `StructName { field: val }` and `Newtype(val)` are value-level construction
             // expressions, NOT type-level expressions! Only applications of type-producing
@@ -20218,13 +20234,17 @@ fn is_type_level_expr(
                     }
                 }
             }
-            is_type_level_expr(elab, file, *head)
+            is_type_level_expr(exec, elab, file, *head)
         }
         _ => false,
     }
 }
 
-fn is_type_level_decl(elab: &UnitElab<'_, '_, '_>, decl: DeclId) -> bool {
+fn is_type_level_decl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+) -> bool {
     let Some(m) = elab.pt.fcu.decls.meta(decl) else {
         return false;
     };
@@ -20238,19 +20258,27 @@ fn is_type_level_decl(elab: &UnitElab<'_, '_, '_>, decl: DeclId) -> bool {
         | DeclKind::Trait
         | DeclKind::AssocType
         | DeclKind::NormalFormHead => true,
-        DeclKind::Const => elab.pt.fcu.decls.sigs.get(decl.0).is_some_and(|s| {
-            let mut cur = s.sig;
-            for _ in 0..4 {
-                match elab.pool().view(cur) {
-                    TermData::PureFunction(i)
-                    | TermData::ComptimeFunction(i)
-                    | TermData::NormalFormFunction { inner: i, .. } => cur = i,
-                    TermData::Function { result, .. } => return result == TermId::TYPE,
-                    _ => return cur == TermId::TYPE,
+        DeclKind::Const => {
+            if elab.pt.fcu.decls.sigs.get(decl.0).is_some_and(|s| {
+                let mut cur = s.sig;
+                for _ in 0..4 {
+                    match elab.pool().view(cur) {
+                        TermData::PureFunction(i)
+                        | TermData::ComptimeFunction(i)
+                        | TermData::NormalFormFunction { inner: i, .. } => cur = i,
+                        TermData::Function { result, .. } => return result == TermId::TYPE,
+                        _ => return cur == TermId::TYPE,
+                    }
                 }
+                false
+            }) {
+                return true;
+            }
+            if let Ok(cv) = elab.pt.ensure_const_val(decl, exec) {
+                return cv.ty == TermId::TYPE || elab.pool().sort(cv.val) == Sort::Type;
             }
             false
-        }),
+        }
         _ => false,
     }
 }
@@ -20261,7 +20289,7 @@ fn try_eval_type_receiver(
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
 ) -> ElabResult<Option<TermId>> {
-    if !is_type_level_expr(elab, file, expr_id) {
+    if !is_type_level_expr(exec, elab, file, expr_id) {
         return Ok(None);
     }
     let scope = current_type_scope(elab);

@@ -66,10 +66,10 @@ pub use slots::{
     SlotRefMeta, SlotsCheckpoint,
 };
 pub use synth::{
-    STAGED_DECL_BIT, StagedLocalDef, StagedNominalDef, StagedSynthDefs, SynthCheckpoint,
-    SynthCommit, SynthDeclKey, SynthDeclKind, SynthFieldSpec, SynthVariantSpec,
-    decode_nominal_fields, decode_nominal_variants, encode_synth_fields, encode_synth_variants,
-    is_staged_decl,
+    STAGED_DECL_BIT, StagedImplDef, StagedLocalDef, StagedMethodDef, StagedNominalDef,
+    StagedSynthDefs, SynthCheckpoint, SynthCommit, SynthDeclKey, SynthDeclKind, SynthFieldSpec,
+    SynthVariantSpec, decode_nominal_fields, decode_nominal_variants, encode_synth_fields,
+    encode_synth_variants, is_staged_decl,
 };
 pub use val_ops::{FloatDomain, IntDomain};
 pub use value::{

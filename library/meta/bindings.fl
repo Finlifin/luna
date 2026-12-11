@@ -7,6 +7,7 @@ use builtin.{
     NoReturn,
     Symbol,
     Type,
+    bool,
     i8,
     i16,
     i32,
@@ -68,6 +69,14 @@ const CompilerNewtypeRepresentation: comptime fn(Type) -> Type = .newtype_repres
 const CompilerBuildNewtype: comptime fn(Symbol, Type) -> Type = .build_newtype'builtin;
 const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>) -> Type =
     .build_struct'builtin;
+const compiler_link_library: comptime fn(str) -> void = .link_library'builtin;
+const compiler_symbol_to_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin;
+const compiler_str_to_symbol: comptime fn(str) -> Symbol = .str_to_symbol'builtin;
+const compiler_int_to_str: comptime fn(Integer) -> str = .int_to_str'builtin;
+const compiler_abi_fn_type: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type =
+    .abi_fn_type'builtin;
+const compiler_value_type: comptime fn(Any) -> Type = .value_type'builtin;
+const compiler_build_impl: comptime fn(Type, Any) -> bool = .build_impl'builtin;
 const CompilerBuildEnumPaths: comptime fn(
     Symbol,
     List<List<Symbol>>,
@@ -179,6 +188,44 @@ pub pure comptime fn enum_variant_field_types(subject: Type) -> List<List<Type>>
 }
 
 pub const BuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>) -> Type = CompilerBuildStruct;
+
+pub comptime fn BuildImpl(target_type: Type, methods: Any) -> bool {
+    compiler_build_impl(target_type, methods)
+}
+
+pub comptime fn link_library(lib: str) -> void {
+    compiler_link_library(lib)
+}
+
+pub pure comptime fn symbol_to_str(sym: Symbol) -> str {
+    compiler_symbol_to_str(sym)
+}
+
+pub pure comptime fn str_to_symbol(s: str) -> Symbol {
+    compiler_str_to_symbol(s)
+}
+
+pub pure comptime fn int_to_str(n: Integer) -> str {
+    compiler_int_to_str(n)
+}
+
+pub pure comptime fn abi_fn_type(
+    ret_ty: Type,
+    arg_tys: List<Type>,
+    callconv: Symbol,
+    is_unsafe: bool,
+    is_variadic: bool,
+) -> Type {
+    compiler_abi_fn_type(ret_ty, arg_tys, callconv, is_unsafe, is_variadic)
+}
+
+pub pure comptime fn value_type(value: Any) -> Type {
+    compiler_value_type(value)
+}
+
+pub pure comptime fn value_as(value: Any, comptime T: Type) -> T {
+    .value_as'builtin(value, T)
+}
 
 pub comptime fn BuildEnum(
     name: Symbol,

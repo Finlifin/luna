@@ -97,6 +97,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         local_slots: &mut [ComptimeVal],
         pc: usize,
     ) -> Option<JitExit> {
+        // The native JIT loads `bc.consts` directly without calling `resolve_active_type_term`
+        // or lazily dereferencing `Const` `ValFunction` handles. Stay in Tier 1 when any
+        // constant in this frame needs active generic type-arg substitution.
+        if !self.call_type_args.is_empty()
+            && bc.consts.iter().any(|c| {
+                c.as_term()
+                    .is_some_and(|t| self.resolve_active_type_term(t) != t)
+            })
+        {
+            return None;
+        }
         let deopts = bc.deopt_count.load(AtomicOrdering::Relaxed);
         let hot = bc.hotness.load(AtomicOrdering::Relaxed);
 

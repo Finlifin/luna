@@ -115,6 +115,17 @@ pub use code_types.{
 }
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 pub use data_float.Float;
+pub use bindings.{
+    abi_fn_type,
+    int_to_str,
+    link_library,
+    reflect_callable_object,
+    str_to_symbol,
+    symbol_to_str,
+    value_as,
+    value_type,
+};
+pub use text.bindings.concat as str_concat;
 pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec};
 pub use def_functions.FunctionBuilder;
 pub use def_impls.ImplBuilder;

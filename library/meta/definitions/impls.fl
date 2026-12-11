@@ -1,4 +1,5 @@
 use List;
+use bindings;
 use bindings.Object;
 use builtin.{Integer, Symbol, Type, void}
 use definitions.common.{
@@ -88,7 +89,13 @@ impl ImplBuilder {
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Compiler item-level impl publication hook (with orphan & coherence checking) is not yet wired.
-        error BuildErr.ConflictingImpl
+        if self.trait_type != null {
+            return error BuildErr.ConflictingImpl;
+        }
+        let ok = bindings.BuildImpl(self.target_type, self.methods);
+        if not ok {
+            return error BuildErr.ConflictingImpl;
+        }
+        ItemHandle.new([])
     }
 }

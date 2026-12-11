@@ -1,4 +1,5 @@
 use List;
+use bindings;
 use builtin.{Integer, Symbol, Type, bool, str, void}
 use definitions.common.{
     AttributeSpec,
@@ -29,6 +30,11 @@ pub struct FunctionBuilder {
     effect_row: ?Type,
     body_source: ?str,
     attributes: List<AttributeSpec>,
+    is_variadic: bool,
+    is_weak: bool,
+    link_name: ?str,
+    type_binding_names: List<Symbol>,
+    type_binding_values: List<Type>,
 }
 
 impl FunctionBuilder {
@@ -47,6 +53,11 @@ impl FunctionBuilder {
             effect_row: null,
             body_source: null,
             attributes: [],
+            is_variadic: false,
+            is_weak: false,
+            link_name: null,
+            type_binding_names: [],
+            type_binding_values: [],
         }
     }
 
@@ -102,6 +113,23 @@ impl FunctionBuilder {
         self.body_source = body;
     }
 
+    pub comptime fn set_variadic(self, variadic_flag: bool) {
+        self.is_variadic = variadic_flag;
+    }
+
+    pub comptime fn set_weak(self, weak_flag: bool) {
+        self.is_weak = weak_flag;
+    }
+
+    pub comptime fn set_link_name(self, name: ?str) {
+        self.link_name = name;
+    }
+
+    pub comptime fn add_type_binding(self, name: Symbol, ty: Type) {
+        self.type_binding_names.append(name);
+        self.type_binding_values.append(ty);
+    }
+
     pub pure comptime fn validate(self) -> !BuildErr void {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
@@ -111,7 +139,8 @@ impl FunctionBuilder {
         var i: Integer = 0;
         while i < count {
             let param_name = self.params[i].name;
-            if is_reserved_name(param_name) {
+            let is_receiver_self = i == 0 and param_name == bindings.str_to_symbol("self");
+            if not is_receiver_self and is_reserved_name(param_name) {
                 return error BuildErr.ReservedName;
             }
             param_names.append(param_name);

@@ -4953,16 +4953,62 @@ pub fn resolve_expr_to_decl(
         }
         OwnedExprKind::NFApplication(head, _) => resolve_expr_to_decl(pt, file, *head),
         OwnedExprKind::Projection(base, name) => {
-            // Module-qualified declaration path (e.g. `meta.structs.tuple_append`):
-            // only resolve when the base is a module/package path (not a value receiver).
-            let is_mod_chain = matches!(
-                file.expr(*base).kind,
-                OwnedExprKind::UnresolvedIdent(_)
-                    | OwnedExprKind::Path { .. }
-                    | OwnedExprKind::Projection(..)
-                    | OwnedExprKind::ResolvedDef { .. }
-            );
+            // Module-qualified declaration path (e.g. `builtin.mem.transmute`, `meta.structs.tuple_append`):
+            // collect dotted identifier chain and walk `packages` -> `modules` -> `exports` first,
+            // falling back to module/prelude export lookup.
+            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
+            segs.push(name.as_str());
+            let mut cur_e = *base;
+            let mut is_mod_chain = false;
+            loop {
+                match &file.expr(cur_e).kind {
+                    OwnedExprKind::Projection(inner, seg) => {
+                        segs.push(seg.as_str());
+                        cur_e = *inner;
+                    }
+                    OwnedExprKind::UnresolvedIdent(root) => {
+                        segs.push(root.as_str());
+                        is_mod_chain = true;
+                        break;
+                    }
+                    OwnedExprKind::Path { segments, .. } => {
+                        for s in segments.iter().rev() {
+                            segs.push(s.name.as_str());
+                        }
+                        is_mod_chain = true;
+                        break;
+                    }
+                    OwnedExprKind::ResolvedDef { name: rname, .. } => {
+                        segs.push(rname.as_str());
+                        is_mod_chain = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
             if is_mod_chain {
+                segs.reverse();
+                if segs.len() >= 2 {
+                    let root_sym = pt.fcu.pool.intern_sym(pt.tid, segs[0]);
+                    if let Some((_, mut cur_mod)) = pt.fcu.packages.find_by_name(root_sym) {
+                        let mut ok = true;
+                        for mid in &segs[1..segs.len() - 1] {
+                            let ms = pt.fcu.pool.intern_sym(pt.tid, mid);
+                            if let Some(child) = pt.fcu.modules.find_child(cur_mod, ms) {
+                                cur_mod = child;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let leaf_sym = pt.fcu.pool.intern_sym(pt.tid, segs[segs.len() - 1]);
+                            if let Some(d) = pt.fcu.modules.lookup_export(cur_mod, leaf_sym) {
+                                return Some(d);
+                            }
+                        }
+                    }
+                }
                 let sym = pt.fcu.pool.intern_sym(pt.tid, name);
                 if let Some(d) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
                     return Some(d);

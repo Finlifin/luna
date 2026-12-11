@@ -270,6 +270,14 @@ impl PackageTable {
             entry.mounted_flimg = Some(flimg);
         }
     }
+
+    pub fn find_by_name(&self, name: SymId) -> Option<(PackageId, ModuleId)> {
+        self.entries
+            .read()
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| (p.id, p.root_module))
+    }
 }
 
 impl Default for PackageTable {
@@ -366,6 +374,14 @@ impl ModuleTree {
             .read()
             .get(module.0 as usize)
             .and_then(|m| m.parent)
+    }
+
+    pub fn find_child(&self, parent: ModuleId, name: SymId) -> Option<ModuleId> {
+        self.modules
+            .read()
+            .iter()
+            .find(|m| m.parent == Some(parent) && m.name == name)
+            .map(|m| m.id)
     }
 }
 
@@ -681,25 +697,38 @@ impl InherentBucketKey {
 /// Head-indexed inherent method/const index keyed by `(TypeHeadKey, SymId)`.
 pub struct FrozenInherentIndex {
     dynamic: RwLock<FxHashMap<InherentBucketKey, SmallVec<[DeclId; 2]>>>,
+    post_freeze: RwLock<FxHashMap<InherentBucketKey, SmallVec<[DeclId; 2]>>>,
     frozen_table: RwLock<FrozenSwissTable<InherentBucketKey, (u32, u32)>>,
     frozen_decls: RwLock<Box<[DeclId]>>,
+    is_frozen: std::sync::atomic::AtomicBool,
 }
 
 impl FrozenInherentIndex {
     pub fn new() -> Self {
         Self {
             dynamic: RwLock::new(FxHashMap::default()),
+            post_freeze: RwLock::new(FxHashMap::default()),
             frozen_table: RwLock::new(FrozenSwissTable::empty()),
             frozen_decls: RwLock::new(Box::new([])),
+            is_frozen: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn insert(&self, head: TypeHeadKey, name: SymId, decl: DeclId) {
         let key = InherentBucketKey { head, name };
-        let mut map = self.dynamic.write();
-        let list = map.entry(key).or_default();
-        if !list.contains(&decl) {
-            list.push(decl);
+        {
+            let mut map = self.dynamic.write();
+            let list = map.entry(key).or_default();
+            if !list.contains(&decl) {
+                list.push(decl);
+            }
+        }
+        if self.is_frozen.load(Ordering::Acquire) {
+            let mut pf = self.post_freeze.write();
+            let list = pf.entry(key).or_default();
+            if !list.contains(&decl) {
+                list.push(decl);
+            }
         }
     }
 
@@ -721,10 +750,12 @@ impl FrozenInherentIndex {
         );
         *self.frozen_decls.write() = flat.into_boxed_slice();
         *self.frozen_table.write() = FrozenSwissTable::build(&entries, empty);
+        self.is_frozen.store(true, Ordering::Release);
     }
 
     pub fn lookup(&self, head: TypeHeadKey, name: SymId) -> Vec<DeclId> {
         let key = InherentBucketKey { head, name };
+        let mut out = Vec::new();
         let table = self.frozen_table.read();
         if table.capacity() > 0 {
             if let Some((start, len)) = table.get(key.stable_hash(), key) {
@@ -732,9 +763,18 @@ impl FrozenInherentIndex {
                 let s = start as usize;
                 let e = s + len as usize;
                 if e <= decls.len() {
-                    return decls[s..e].to_vec();
+                    out.extend_from_slice(&decls[s..e]);
                 }
             }
+            drop(table);
+            if let Some(extra) = self.post_freeze.read().get(&key) {
+                for &d in extra {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+            }
+            return out;
         }
         drop(table);
         self.dynamic

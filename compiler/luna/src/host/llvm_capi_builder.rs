@@ -245,7 +245,9 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         || attrs.contains(DeclAttrBits::EXPORT_C)
         || attrs.contains(DeclAttrBits::NO_MANGLE);
 
-    let symbol = if is_c {
+    let symbol = if let Some(explicit) = fcu.decls.external_link_names.read().get(&key.decl) {
+        explicit.clone()
+    } else if is_c {
         fcu.decls
             .meta(key.decl)
             .map(|m| fcu.pool.sym_str(m.name).to_string())

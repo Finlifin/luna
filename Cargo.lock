@@ -292,6 +292,8 @@ dependencies = [
 name = "fcu_elab"
 version = "0.1.0"
 dependencies = [
+ "ast",
+ "ast_lowering",
  "bitflags 2.9.4",
  "body_ir",
  "comptime_runtime",
@@ -303,12 +305,16 @@ dependencies = [
  "fcu_verify",
  "flurry_hash",
  "hir",
+ "lex",
+ "parse",
  "pattern_automata",
+ "resolve",
  "rustc-hash",
  "rustc_span",
  "semantic_pool",
  "smallvec",
  "symbol",
+ "vfs",
 ]
 
 [[package]]

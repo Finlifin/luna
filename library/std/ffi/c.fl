@@ -420,36 +420,256 @@ impl DynamicLib {
         let addr? = self.symbol_addr(name) else { return error LinkErr.SymbolNotFound; };
         builtin.mem.transmute(addr, FnTy)
     }
+
+    {- Checks an external weak C symbol address and returns `?FnTy` (`null` if absent). -}
+    ^inline_always
+    pub fn check_weak_symbol(raw_fn: F, comptime FnTy: Type) -> ?FnTy where F: Type {
+        let addr = unsafe { builtin.mem.transmute(raw_fn, usize) };
+        return null while addr == 0usize;
+        unsafe { builtin.mem.transmute(addr, FnTy) }
+    }
 }
 
 -- ============================================================================
 -- Comptime Library Type Builders (`StaticLink` & `DynamicLink`)
 -- ============================================================================
 
+pure comptime fn callconv_to_symbol(cc: CallConv) -> Symbol {
+    cc match {
+        .c => .c,
+        .system => .system,
+        .stdcall => .stdcall,
+        .win64 => .win64,
+        .sysv64 => .sysv64,
+    }
+}
+
+pure comptime fn symbol_to_callconv(sym: Symbol) -> CallConv {
+    if sym == .system {
+        CallConv.system
+    } else if sym == .stdcall {
+        CallConv.stdcall
+    } else if sym == .win64 {
+        CallConv.win64
+    } else if sym == .sysv64 {
+        CallConv.sysv64
+    } else {
+        CallConv.c
+    }
+}
+
+pure comptime fn needs_null_ptr_wrap(raw_ret: Type, non_null: bool) -> bool {
+    if non_null {
+        return false;
+    }
+    raw_ret match {
+        'Ptr<_> => true,
+        'ConstPtr<_> => true,
+        _ => false,
+    }
+}
+
+pure comptime fn abi_raw_return_type(raw_ret: Type, wrap_null: bool) -> Type {
+    if wrap_null { usize } else { raw_ret }
+}
+
+pure comptime fn normalize_fn_descriptor(entry_val: Any) -> !LinkErr FunctionDescriptor {
+    let vt = meta.value_type(entry_val);
+    if vt == FunctionDescriptor {
+        return meta.value_as(entry_val, FunctionDescriptor);
+    }
+    if vt == Type {
+        let fty = meta.value_as(entry_val, Type);
+        let info = meta.reflect_callable_object(fty);
+        let is_call = info.get(.is_callable, bool) match {
+            b? => b,
+            null => false,
+        };
+        if not is_call {
+            return error LinkErr.InvalidDescriptor;
+        }
+        let ret = info.get(.return_type, Type) match {
+            t? => t,
+            null => void,
+        };
+        let args = info.get(.param_types, meta.List<Type>) match {
+            ps? => ps,
+            null => [],
+        };
+        let is_var = info.get(.is_variadic, bool) match {
+            v? => v,
+            null => false,
+        };
+        let abi_sym = info.get(.abi, Symbol) match {
+            s? => s,
+            null => .c,
+        };
+        return FunctionDescriptor {
+            pub_return_type: ret,
+            pub_arg_types: args,
+            pub_callconv: symbol_to_callconv(abi_sym),
+            pub_weak: false,
+            pub_variadic: is_var,
+            pub_non_null_return: false,
+            pub_link_name: null,
+        };
+    }
+    error LinkErr.InvalidDescriptor
+}
+
+pure comptime fn format_arg_list(count: Integer) -> str {
+    var out = "";
+    var i: Integer = 0;
+    while i < count {
+        if i > 0 {
+            out = meta.str_concat(out, ", ");
+        }
+        out = meta.str_concat(out, "__a");
+        out = meta.str_concat(out, meta.int_to_str(i));
+        i += 1;
+    }
+    out
+}
+
 {-
     Builds a compile-time static C library namespace type from a list of library
     names (`...paths`) and named symbol descriptors (`...symbols`, accepting bare
     function types `fn(...) -> ...`, `c.FunctionDescriptor`, or `c.GlobalDescriptor`).
 
+    - Emits native linker directives (`-l<lib>`) for each library in `paths`.
     - Return types of `c.Ptr<T>` / `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` /
-      `?c.ConstPtr<T>` by default unless `.non_null_return = true`.
-    - Weak symbols (`.weak = true`) are exposed as optional function pointer
-      fields (`?FnTy`).
+      `?c.ConstPtr<T>` with automatic null checks unless `.non_null_return = true`.
+    - Weak symbols (`.weak = true`) use `ExternalWeakLinkage` and expose a safe
+      nullable function-pointer accessor returning `?FnTy`.
 -}
 pub pure comptime fn StaticLink(
     ...paths: meta.List<str>,
     ...symbols: meta.Map<Symbol, Any>,
 ) -> !LinkErr Type {
     return error LinkErr.InvalidDescriptor while paths.len() == 0;
+    for lib_path in paths {
+        meta.link_library(lib_path);
+    }
+
     var draft = meta.StructBuilder.new(.name = .StaticCLibrary);
+    let lib_ty = draft.TryBuild() match {
+        ty! => ty,
+        error _ => return error LinkErr.InvalidDescriptor,
+    };
+
+    var impl_b = meta.ImplBuilder.new_inherent(lib_ty);
     let entries = symbols.entries();
     for entry in entries {
-        draft.add_field(entry.key, usize);
+        let desc = normalize_fn_descriptor(entry.value)!;
+        let sym_name = meta.symbol_to_str(entry.key);
+        let cname = desc.pub_link_name match {
+            s? => s,
+            null => sym_name,
+        };
+        let cc_sym = callconv_to_symbol(desc.pub_callconv);
+        let wrap_null = needs_null_ptr_wrap(desc.pub_return_type, desc.pub_non_null_return);
+        let abi_ret = abi_raw_return_type(desc.pub_return_type, wrap_null);
+        let arg_count = desc.pub_arg_types.len();
+
+        if desc.pub_weak {
+            -- 1. External weak C symbol declaration (`LLVMExternalWeakLinkage`)
+            let ext_sym_str = meta.str_concat("__ext_", sym_name);
+            let ext_sym = meta.str_to_symbol(ext_sym_str);
+            var ext_m = meta.FunctionBuilder.new(ext_sym, abi_ret);
+            ext_m.set_unsafe(true);
+            ext_m.set_abi(cc_sym);
+            ext_m.set_variadic(desc.pub_variadic);
+            ext_m.set_weak(true);
+            ext_m.set_link_name(cname);
+            var ai: Integer = 0;
+            while ai < arg_count {
+                let p_name = meta.str_to_symbol(
+                    meta.str_concat("__a", meta.int_to_str(ai)),
+                );
+                ext_m.add_param(meta.ParamSpec.new(p_name, desc.pub_arg_types[ai]));
+                ai += 1;
+            }
+            impl_b.add_method(ext_m);
+
+            -- 2. Safe nullable accessor returning `?FnPtrTy` (`null` if weak symbol is absent)
+            let fn_ptr_ty = meta.abi_fn_type(
+                abi_ret,
+                desc.pub_arg_types,
+                cc_sym,
+                true,
+                desc.pub_variadic,
+            );
+            var acc_m = meta.FunctionBuilder.new(entry.key, ?fn_ptr_ty);
+            acc_m.add_type_binding(.__DynLib, DynamicLib);
+            acc_m.add_type_binding(.__FnTy, fn_ptr_ty);
+            var body = "__DynLib.check_weak_symbol(Self.";
+            body = meta.str_concat(body, ext_sym_str);
+            body = meta.str_concat(body, ", __FnTy)");
+            acc_m.set_body_source(body);
+            impl_b.add_method(acc_m);
+        } else if not wrap_null {
+            -- Direct zero-overhead external C declaration (supports fixed & C variadic calls)
+            var ext_m = meta.FunctionBuilder.new(entry.key, desc.pub_return_type);
+            ext_m.set_unsafe(true);
+            ext_m.set_abi(cc_sym);
+            ext_m.set_variadic(desc.pub_variadic);
+            ext_m.set_link_name(cname);
+            var ai: Integer = 0;
+            while ai < arg_count {
+                let p_name = meta.str_to_symbol(
+                    meta.str_concat("__a", meta.int_to_str(ai)),
+                );
+                ext_m.add_param(meta.ParamSpec.new(p_name, desc.pub_arg_types[ai]));
+                ai += 1;
+            }
+            impl_b.add_method(ext_m);
+        } else {
+            -- 1. Raw external C declaration returning `usize`
+            let ext_sym_str = meta.str_concat("__ext_", sym_name);
+            let ext_sym = meta.str_to_symbol(ext_sym_str);
+            var ext_m = meta.FunctionBuilder.new(ext_sym, usize);
+            ext_m.set_unsafe(true);
+            ext_m.set_abi(cc_sym);
+            ext_m.set_link_name(cname);
+            var ai: Integer = 0;
+            while ai < arg_count {
+                let p_name = meta.str_to_symbol(
+                    meta.str_concat("__a", meta.int_to_str(ai)),
+                );
+                ext_m.add_param(meta.ParamSpec.new(p_name, desc.pub_arg_types[ai]));
+                ai += 1;
+            }
+            impl_b.add_method(ext_m);
+
+            -- 2. Null-checking Flurry wrapper returning `?Ptr<T>` / `?ConstPtr<T>`
+            let eff_ret = EffectiveReturnType(desc.pub_return_type, .non_null_return = false);
+            var wrap_m = meta.FunctionBuilder.new(entry.key, eff_ret);
+            wrap_m.set_unsafe(true);
+            wrap_m.set_inline(true);
+            wrap_m.add_type_binding(.__PtrTy, desc.pub_return_type);
+            var wi: Integer = 0;
+            while wi < arg_count {
+                let p_name = meta.str_to_symbol(
+                    meta.str_concat("__a", meta.int_to_str(wi)),
+                );
+                wrap_m.add_param(meta.ParamSpec.new(p_name, desc.pub_arg_types[wi]));
+                wi += 1;
+            }
+            var body = "let __raw = Self.";
+            body = meta.str_concat(body, ext_sym_str);
+            body = meta.str_concat(body, "(");
+            body = meta.str_concat(body, format_arg_list(arg_count));
+            body = meta.str_concat(body, ");\n__PtrTy.from_raw(__raw)");
+            wrap_m.set_body_source(body);
+            impl_b.add_method(wrap_m);
+        }
     }
-    draft.TryBuild() match {
-        ty! => ty,
-        error _ => error LinkErr.InvalidDescriptor,
-    }
+
+    impl_b.publish() match {
+        _! => {},
+        error _ => return error LinkErr.InvalidDescriptor,
+    };
+    lib_ty
 }
 
 {-
@@ -457,25 +677,172 @@ pub pure comptime fn StaticLink(
     Uses `..._ignore: Tuple<>` to reject positional library paths at declaration
     time; the shared library path is supplied at runtime via `instantiate(path: str)`.
 
-    - Required symbols are resolved eagerly on `instantiate(path)` into non-null
-      function pointer fields.
+    - Required symbols are resolved eagerly on `instantiate(path)` into typed
+      C-ABI function pointer fields and exposed as callable methods (or direct
+      variadic function pointer fields when `.variadic = true`).
     - Weak symbols (`.weak = true`) are stored as optional function pointer fields
       (`?FnTy`) on the library instance so missing symbols yield `null`.
     - Return types of `c.Ptr<T>` / `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` /
-      `?c.ConstPtr<T>` by default.
+      `?c.ConstPtr<T>` with automatic null checks by default.
 -}
 pub pure comptime fn DynamicLink(
     ..._ignore: Tuple<>,
     ...symbols: meta.Map<Symbol, Any>,
 ) -> !LinkErr Type {
+    let entries = symbols.entries();
+    var descs: meta.List<FunctionDescriptor> = [];
+    var sym_names: meta.List<str> = [];
+    var fn_ptr_tys: meta.List<Type> = [];
+    var wrap_flags: meta.List<bool> = [];
+
     var draft = meta.StructBuilder.new(.name = .DynamicCLibrary);
     draft.add_field(.__handle, DynamicLib);
-    let entries = symbols.entries();
+
     for entry in entries {
-        draft.add_field(entry.key, usize);
+        let desc = normalize_fn_descriptor(entry.value)!;
+        let sym_name = meta.symbol_to_str(entry.key);
+        let cc_sym = callconv_to_symbol(desc.pub_callconv);
+        let wrap_null = needs_null_ptr_wrap(desc.pub_return_type, desc.pub_non_null_return);
+        let abi_ret = abi_raw_return_type(desc.pub_return_type, wrap_null);
+        let fn_ptr_ty = meta.abi_fn_type(
+            abi_ret,
+            desc.pub_arg_types,
+            cc_sym,
+            true,
+            desc.pub_variadic,
+        );
+
+        descs.append(desc);
+        sym_names.append(sym_name);
+        fn_ptr_tys.append(fn_ptr_ty);
+        wrap_flags.append(wrap_null);
+
+        if desc.pub_weak {
+            draft.add_field(entry.key, ?fn_ptr_ty);
+        } else if desc.pub_variadic {
+            draft.add_field(entry.key, fn_ptr_ty);
+        } else {
+            let backing_sym = meta.str_to_symbol(
+                meta.str_concat("__sym_", sym_name),
+            );
+            draft.add_field(backing_sym, fn_ptr_ty);
+        }
     }
-    draft.TryBuild() match {
+
+    let lib_ty = draft.TryBuild() match {
         ty! => ty,
-        error _ => error LinkErr.InvalidDescriptor,
+        error _ => return error LinkErr.InvalidDescriptor,
+    };
+
+    var impl_b = meta.ImplBuilder.new_inherent(lib_ty);
+
+    -- 1. Synthesize `pub fn instantiate(path: str) -> !LinkErr Self`
+    var inst_m = meta.FunctionBuilder.new(.instantiate, lib_ty);
+    inst_m.add_param(meta.ParamSpec.new(.path, str));
+    inst_m.set_error_row(LinkErr);
+    inst_m.add_type_binding(.__DynLib, DynamicLib);
+
+    var inst_body = "var __h = __DynLib.open(path)!;\n";
+    var struct_init = "Self { __handle: __h";
+    let count = entries.len();
+    var i: Integer = 0;
+    while i < count {
+        let idx_s = meta.int_to_str(i);
+        let fn_bind_str = meta.str_concat("__Fn_", idx_s);
+        let fn_bind_sym = meta.str_to_symbol(fn_bind_str);
+        inst_m.add_type_binding(fn_bind_sym, fn_ptr_tys[i]);
+
+        let desc = descs[i];
+        let sym_name = sym_names[i];
+        let cname = desc.pub_link_name match {
+            s? => s,
+            null => sym_name,
+        };
+        let local_var = meta.str_concat("__f_", idx_s);
+
+        inst_body = meta.str_concat(inst_body, "let ");
+        inst_body = meta.str_concat(inst_body, local_var);
+        if desc.pub_weak {
+            inst_body = meta.str_concat(inst_body, " = unsafe { __h.weak_symbol(\"");
+            inst_body = meta.str_concat(inst_body, cname);
+            inst_body = meta.str_concat(inst_body, "\", ");
+            inst_body = meta.str_concat(inst_body, fn_bind_str);
+            inst_body = meta.str_concat(inst_body, ") };\n");
+        } else {
+            inst_body = meta.str_concat(inst_body, " = unsafe { __h.require_symbol(\"");
+            inst_body = meta.str_concat(inst_body, cname);
+            inst_body = meta.str_concat(inst_body, "\", ");
+            inst_body = meta.str_concat(inst_body, fn_bind_str);
+            inst_body = meta.str_concat(inst_body, ")! };\n");
+        }
+
+        struct_init = meta.str_concat(struct_init, ", ");
+        if desc.pub_weak or desc.pub_variadic {
+            struct_init = meta.str_concat(struct_init, sym_name);
+        } else {
+            struct_init = meta.str_concat(struct_init, "__sym_");
+            struct_init = meta.str_concat(struct_init, sym_name);
+        }
+        struct_init = meta.str_concat(struct_init, ": ");
+        struct_init = meta.str_concat(struct_init, local_var);
+        i += 1;
     }
+    struct_init = meta.str_concat(struct_init, " }");
+    inst_body = meta.str_concat(inst_body, struct_init);
+    inst_m.set_body_source(inst_body);
+    impl_b.add_method(inst_m);
+
+    -- 2. Synthesize callable methods on `*self` for required non-variadic symbols
+    var mi: Integer = 0;
+    while mi < count {
+        let desc = descs[mi];
+        if not desc.pub_weak and not desc.pub_variadic {
+            let sym_name = sym_names[mi];
+            let wrap_null = wrap_flags[mi];
+            let eff_ret = EffectiveReturnType(
+                desc.pub_return_type,
+                .non_null_return = desc.pub_non_null_return,
+            );
+            var m = meta.FunctionBuilder.new(entries[mi].key, eff_ret);
+            m.set_unsafe(true);
+            m.set_inline(true);
+            m.add_param(meta.ParamSpec.new(meta.str_to_symbol("self"), *lib_ty));
+            let arg_count = desc.pub_arg_types.len();
+            var ai: Integer = 0;
+            while ai < arg_count {
+                let p_name = meta.str_to_symbol(
+                    meta.str_concat("__a", meta.int_to_str(ai)),
+                );
+                m.add_param(meta.ParamSpec.new(p_name, desc.pub_arg_types[ai]));
+                ai += 1;
+            }
+            let call_expr = meta.str_concat(
+                meta.str_concat(
+                    meta.str_concat("(self.__sym_", sym_name),
+                    ".*)(",
+                ),
+                meta.str_concat(format_arg_list(arg_count), ")"),
+            );
+            if wrap_null {
+                m.add_type_binding(.__PtrTy, desc.pub_return_type);
+                let body = meta.str_concat(
+                    meta.str_concat("let __raw = ", call_expr),
+                    ";\n__PtrTy.from_raw(__raw)",
+                );
+                m.set_body_source(body);
+            } else if desc.pub_return_type == void {
+                m.set_body_source(meta.str_concat(call_expr, ";"));
+            } else {
+                m.set_body_source(call_expr);
+            }
+            impl_b.add_method(m);
+        }
+        mi += 1;
+    }
+
+    impl_b.publish() match {
+        _! => {},
+        error _ => return error LinkErr.InvalidDescriptor,
+    };
+    lib_ty
 }

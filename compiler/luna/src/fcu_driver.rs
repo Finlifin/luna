@@ -1486,6 +1486,7 @@ pub fn build_path_fcu(
     if effective_lto == LtoMode::ThinLto {
         cg_cfg.thinlto_cache_dir = Some(cache_dir.join("thinlto"));
     }
+    append_fcu_link_libs(&sess.fcu, &mut cg_cfg.extra_link_args);
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
     let planner_cfg = cg_cfg.planner_config(engine)?;
     let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
@@ -1639,6 +1640,25 @@ pub fn emit_artifact_path_fcu(
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
     }
     crate::host::fcu_codegen::emit_single_module_artifact(&sess.fcu, &lowered.units, &cg_cfg, kind)
+}
+
+fn append_fcu_link_libs(fcu: &Fcu, extra_link_args: &mut Vec<std::ffi::OsString>) {
+    for lib in fcu.link_libs.read().iter() {
+        let arg = if lib.starts_with('-')
+            || lib.contains('/')
+            || lib.ends_with(".a")
+            || lib.ends_with(".so")
+            || lib.ends_with(".dylib")
+            || lib.ends_with(".lib")
+        {
+            std::ffi::OsString::from(lib)
+        } else {
+            std::ffi::OsString::from(format!("-l{lib}"))
+        };
+        if !extra_link_args.contains(&arg) {
+            extra_link_args.push(arg);
+        }
+    }
 }
 
 /// Dump lowered FCU `IirUnit`s for `entry` as formatted text (`luna dump --emit iir`).
@@ -1810,6 +1830,7 @@ pub fn test_path_fcu(
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
     }
+    append_fcu_link_libs(&sess.fcu, &mut cg_cfg.extra_link_args);
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
     let mut planner_cfg = cg_cfg.planner_config(engine)?;
     // Keep all primary-package tests + synthesized `main` dispatcher in one test shard so every
@@ -2371,8 +2392,16 @@ fn lower_reachable_mono_units(
                                 .cold_meta
                                 .decl_path(target_decl)
                                 .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                            let diag_detail = fcu
+                                .diags
+                                .sorted_diagnostics()
+                                .into_iter()
+                                .filter(|d| d.severity == fcu::Severity::Error)
+                                .map(|d| d.message)
+                                .collect::<Vec<_>>()
+                                .join("; ");
                             return Err(format!(
-                                "failed to elaborate body of `{path}` during mono lowering: {e:?}"
+                                "failed to elaborate body of `{path}` during mono lowering: {e:?} ({diag_detail})"
                             ));
                         }
                     },

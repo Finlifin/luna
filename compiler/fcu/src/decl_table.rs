@@ -585,6 +585,19 @@ pub enum SynthDeclKey {
     StructuralHash(StableDefHash128),
 }
 
+/// Metadata for a comptime-synthesized inherent/trait method (e.g. published via `meta.ImplBuilder`).
+#[derive(Clone, Debug)]
+pub struct SynthMethodData {
+    pub target_ty: TermId,
+    pub params: Vec<(SymId, TermId)>,
+    pub return_type: TermId,
+    pub body_source: String,
+    pub type_bindings: Vec<(SymId, TermId)>,
+    pub scope_pkg: PackageId,
+    pub scope_file: FileId,
+    pub scope_module: ModuleId,
+}
+
 /// Dense SoA declaration catalog indexed by `DeclId(u32)` (`02-fcu-and-concurrency.md` §2.2.2).
 pub struct DenseDeclTable {
     next_decl: AtomicU32,
@@ -607,6 +620,10 @@ pub struct DenseDeclTable {
     pub verify_summaries: ChunkedOnceSlab<FnSummaryId>,
     pub contracts: ChunkedOnceSlab<ContractData>,
     pub cold_diag: ChunkedOnceSlab<ColdDeclDiag>,
+    /// Synthesized method bodies published at comptime (`meta.ImplBuilder.publish`).
+    pub synth_methods: RwLock<FxHashMap<DeclId, SynthMethodData>>,
+    /// Explicit physical C link symbol names overriding `DeclMeta.name` (e.g. `.link_name`).
+    pub external_link_names: RwLock<FxHashMap<DeclId, String>>,
 }
 
 impl DenseDeclTable {
@@ -631,6 +648,8 @@ impl DenseDeclTable {
             verify_summaries: ChunkedOnceSlab::new(),
             contracts: ChunkedOnceSlab::new(),
             cold_diag: ChunkedOnceSlab::new(),
+            synth_methods: RwLock::new(FxHashMap::default()),
+            external_link_names: RwLock::new(FxHashMap::default()),
         }
     }
 

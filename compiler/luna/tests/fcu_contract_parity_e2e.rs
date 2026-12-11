@@ -3498,12 +3498,14 @@ pub fn main() -> i32 {
     if dual_score_extended != 115i32 { return 11i32; }
 
     -- Verify DynamicLink & StaticLink synthesized struct layouts from `symbols: meta.Map<Symbol, Any>`
-    -- DynLibM: __handle (DynamicLib = 8B) + sin (usize = 8B) + sqrt (usize = 8B) = 24B
+    -- DynLibM: __handle (DynamicLib = 8B) + __sym_sin (fn ptr = 8B) + __sym_sqrt (fn ptr = 8B) = 24B
     if Type.size_of(DynLibM) != 24usize { return 20i32; }
-    -- StaticLibM: sin (8B) + cos (8B) = 16B
-    if Type.size_of(StaticLibM) != 16usize { return 21i32; }
-    -- StaticLibMExtended: sin (8B) = 8B
-    if Type.size_of(StaticLibMExtended) != 8usize { return 22i32; }
+    -- StaticLibM / StaticLibMExtended: zero-sized static namespace types with direct C methods
+    if Type.size_of(StaticLibM) != 0usize { return 21i32; }
+    if Type.size_of(StaticLibMExtended) != 0usize { return 22i32; }
+    let cos_fn? = StaticLibM.cos() else { return 23i32; };
+    if unsafe { cos_fn(0.0) } < 0.99 { return 24i32; }
+    if unsafe { StaticLibMExtended.sin(0.0) } > 0.01 { return 25i32; }
 
     0i32
 }
@@ -3741,6 +3743,102 @@ pub fn main() -> i32 {
             &["E2202", "mismatch"],
         );
     });
+}
+
+#[test]
+fn issue_0009_static_and_dynamic_link_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.ffi.c;
+
+const DynLibM = c.DynamicLink {
+    sin: fn(f64) -> f64,
+    cos: c.func(f64, f64),
+    missing_sym: c.func(i32, .weak = true),
+}.expect("valid dynamic libm descriptor");
+
+const DynLibC = c.DynamicLink {
+    malloc: fn(usize) -> c.Ptr<c.void>,
+    free: fn(c.Ptr<c.void>) -> void,
+    getenv: c.func(c.ConstPtr<u8>, c.ConstPtr<u8>),
+}.expect("valid dynamic libc descriptor");
+
+const StaticLibM = c.StaticLink("m") {
+    sin: fn(f64) -> f64,
+    c_cos: c.func(f64, f64, .link_name = "cos"),
+    missing_weak: c.func(i32, .weak = true),
+}.expect("valid static libm descriptor");
+
+const StaticLibC = c.StaticLink("c") {
+    malloc: fn(usize) -> c.Ptr<c.void>,
+    free: fn(c.Ptr<c.void>) -> void,
+    getenv: c.func(c.ConstPtr<u8>, c.ConstPtr<u8>),
+    snprintf: c.func(i32, c.Ptr<u8>, usize, c.ConstPtr<u8>, .variadic = true),
+}.expect("valid static libc descriptor");
+
+pub fn main() -> i32 {
+    -- 1. DynamicLink: instantiate("libm.so.6"), call sin/cos, verify weak symbol is null
+    var lm = DynLibM.instantiate("libm.so.6") match {
+        l! => l,
+        error _ => return 1i32,
+    };
+    let s1 = unsafe { lm.sin(0.5) };
+    if s1 < 0.47 or s1 > 0.49 { return 2i32; }
+    let c1 = unsafe { lm.cos(0.0) };
+    if c1 < 0.99 or c1 > 1.01 { return 3i32; }
+    if lm.missing_sym != null { return 4i32; }
+
+    -- 2. DynamicLink: auto ?c.Ptr<T> / ?c.ConstPtr<T> null check on malloc & getenv
+    var lc = DynLibC.instantiate("libc.so.6") match {
+        l! => l,
+        error _ => return 5i32,
+    };
+    let mp = unsafe { lc.malloc(64usize) } match {
+        p? => p,
+        null => return 6i32,
+    };
+    unsafe { lc.free(mp) };
+
+    let miss_env = "__FLURRY_DEFINITELY_MISSING_ENV_VAR_999__\0";
+    let env_p = unsafe {
+        c.ConstPtr<u8>.from_raw_unchecked(builtin.text.str_data_addr(miss_env))
+    };
+    let got_env = unsafe { lc.getenv(env_p) };
+    if got_env != null { return 7i32; }
+
+    -- 3. StaticLink("m"): -lm directive, direct sin, custom link_name cos, ExternalWeakLinkage null
+    let s2 = unsafe { StaticLibM.sin(0.5) };
+    if s2 < 0.47 or s2 > 0.49 { return 8i32; }
+    let c2 = unsafe { StaticLibM.c_cos(0.0) };
+    if c2 < 0.99 or c2 > 1.01 { return 9i32; }
+    if StaticLibM.missing_weak() != null { return 10i32; }
+
+    -- 4. StaticLink("c"): auto ?Ptr<T> null check + C variadic snprintf
+    let smp = unsafe { StaticLibC.malloc(32usize) } match {
+        p? => p,
+        null => return 11i32,
+    };
+    unsafe { StaticLibC.free(smp) };
+    if unsafe { StaticLibC.getenv(env_p) } != null { return 12i32; }
+
+    var buf = Array<u8, 64usize>.from_repeat(0u8);
+    let fmt = "k=%d\0";
+    let n = unsafe {
+        let bp = c.Ptr<u8>.from_flurry_ptr(buf.as_mut_ptr());
+        let fp = c.ConstPtr<u8>.from_raw_unchecked(builtin.text.str_data_addr(fmt));
+        StaticLibC.snprintf(bp, 64usize, fp, 77i32)
+    };
+    if n != 4i32 { return 13i32; }
+    let out = unsafe {
+        let sl = Slice<u8>.from_raw_parts(buf.as_ptr().addr(), n.as(usize));
+        builtin.text.from_utf8_unchecked(sl.ref)
+    };
+    if out != "k=77" { return 14i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0009_static_and_dynamic_link_pos", positive_source);
 }
 
 #[allow(dead_code)]

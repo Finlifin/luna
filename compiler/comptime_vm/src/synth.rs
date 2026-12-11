@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use body_ir::{BodyIr, LocalIdx};
 use fcu::{
-    AnalUnit, ContractBoundary, DeclFlags, DeclKind, DeclMeta, Fcu, FileId, ModuleId,
-    NominalHeaderData, NominalLayoutData, PackageId, StableDefHash128,
-    SynthDeclKey as FcuSynthDeclKey,
+    AnalUnit, ContractBoundary, DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData, Fcu,
+    FileId, ImplHeaderData, ImplPhase, ModuleId, NominalHeaderData, NominalLayoutData, PackageId,
+    SafetyLevel, StableDefHash128, SynthDeclKey as FcuSynthDeclKey, SynthMethodData, TypeHeadKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{
-    DeclId, ExtraSlice, OptDeclId, OptTermId, PackedMode, SemanticPool, StableHasher, SymId,
-    TermId, ThreadId, VariantShape,
+    AbiKind, DeclId, ExtraSlice, OptDeclId, OptSymId, OptTermId, PackedMode, ParamSpec,
+    SemanticPool, Sort, StableHasher, SymId, TermData, TermId, TermKey, ThreadId, VariantShape,
 };
 use smallvec::SmallVec;
 
@@ -107,12 +107,40 @@ pub struct StagedLocalDef {
     pub body: Option<Arc<BodyIr>>,
 }
 
+/// Staged method inside a comptime-synthesized inherent `impl` block (`meta.ImplBuilder`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedMethodDef {
+    pub name: SymId,
+    pub is_unsafe: bool,
+    pub is_inline: bool,
+    pub is_variadic: bool,
+    pub is_weak: bool,
+    pub abi: Option<AbiKind>,
+    pub link_name: Option<String>,
+    pub params: Vec<(SymId, TermId)>,
+    pub return_type: TermId,
+    pub error_row: Option<TermId>,
+    pub body_source: Option<String>,
+    pub type_bindings: Vec<(SymId, TermId)>,
+}
+
+/// Staged inherent `impl` block published via `meta.ImplBuilder.publish`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedImplDef {
+    pub staged_id: DeclId,
+    pub key: SynthDeclKey,
+    pub target_ty: TermId,
+    pub methods: Vec<StagedMethodDef>,
+}
+
 /// O(1) rollback checkpoint for speculative elaboration (`LocalUndoLog`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SynthCheckpoint {
     pub next_seq: u32,
     pub nominals_len: usize,
     pub locals_len: usize,
+    pub impls_len: usize,
+    pub link_libs_len: usize,
 }
 
 /// Result of atomically committing [`StagedSynthDefs`] into an [`Fcu`].
@@ -136,6 +164,8 @@ pub struct StagedSynthDefs {
     next_seq: u32,
     nominals: Vec<StagedNominalDef>,
     locals: Vec<StagedLocalDef>,
+    impls: Vec<StagedImplDef>,
+    link_libs: Vec<String>,
     nominal_index: FxHashMap<DeclId, usize>,
     local_index: FxHashMap<DeclId, usize>,
 }
@@ -150,6 +180,8 @@ impl StagedSynthDefs {
             next_seq: 0,
             nominals: Vec::new(),
             locals: Vec::new(),
+            impls: Vec::new(),
+            link_libs: Vec::new(),
             nominal_index: FxHashMap::default(),
             local_index: FxHashMap::default(),
         }
@@ -162,12 +194,15 @@ impl StagedSynthDefs {
 
     #[inline]
     pub fn total_staged(&self) -> usize {
-        self.nominals.len() + self.locals.len()
+        self.nominals.len() + self.locals.len() + self.impls.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.nominals.is_empty() && self.locals.is_empty()
+        self.nominals.is_empty()
+            && self.locals.is_empty()
+            && self.impls.is_empty()
+            && self.link_libs.is_empty()
     }
 
     #[inline]
@@ -187,6 +222,8 @@ impl StagedSynthDefs {
             next_seq: self.next_seq,
             nominals_len: self.nominals.len(),
             locals_len: self.locals.len(),
+            impls_len: self.impls.len(),
+            link_libs_len: self.link_libs.len(),
         }
     }
 
@@ -203,6 +240,8 @@ impl StagedSynthDefs {
                 self.local_index.remove(&removed.staged_id);
             }
         }
+        self.impls.truncate(cp.impls_len);
+        self.link_libs.truncate(cp.link_libs_len);
     }
 
     /// Discard all staged definitions cleanly (e.g. on comptime error or budget exhaustion).
@@ -210,8 +249,60 @@ impl StagedSynthDefs {
         self.next_seq = 0;
         self.nominals.clear();
         self.locals.clear();
+        self.impls.clear();
+        self.link_libs.clear();
         self.nominal_index.clear();
         self.local_index.clear();
+    }
+
+    /// Stage a native link library directive (e.g. `"m"`, `"z"`).
+    pub fn stage_link_library(&mut self, lib: String) {
+        if !lib.is_empty() && !self.link_libs.iter().any(|l| l == &lib) {
+            self.link_libs.push(lib);
+        }
+    }
+
+    /// Stage a synthesized inherent `impl` block (`meta.ImplBuilder.publish`).
+    pub fn stage_impl(
+        &mut self,
+        pool: &SemanticPool,
+        target_ty: TermId,
+        methods: Vec<StagedMethodDef>,
+        max_synth_defs: usize,
+    ) -> VmResult<DeclId> {
+        self.check_limit(max_synth_defs)?;
+        let mut h1 = StableHasher::new(0x5359_4E54_4849_4D50);
+        let mut h2 = StableHasher::new(0x5359_4E54_4849_4D51);
+        h1.write_u64(pool.stable_hash(target_ty));
+        h2.write_u64(pool.stable_hash(target_ty).rotate_left(17));
+        h1.write_u32(methods.len() as u32);
+        for m in &methods {
+            h1.write_u64(pool.sym_hash(m.name));
+            h2.write_u64(pool.stable_hash(m.return_type));
+            if let Some(ref src) = m.body_source {
+                h2.write_u32(src.len() as u32);
+                for b in src.bytes() {
+                    h2.write_u8(b);
+                }
+            }
+        }
+        let canonical_hash =
+            StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64));
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::LocalImpl,
+            canonical_hash,
+        };
+        self.impls.push(StagedImplDef {
+            staged_id,
+            key,
+            target_ty,
+            methods,
+        });
+        Ok(staged_id)
     }
 
     #[inline]
@@ -523,6 +614,215 @@ impl StagedSynthDefs {
             commit.committed.push((local.key, decl_id));
         }
 
+        for lib in &self.link_libs {
+            fcu.add_link_library(lib);
+        }
+
+        for imp in &self.impls {
+            let target_ty =
+                remap_staged_term(&fcu.pool, tid, imp.target_ty, &commit.staged_to_committed);
+            let target_head = match fcu.pool.view(target_ty) {
+                TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
+                _ => None,
+            };
+            let impl_fcu_key = FcuSynthDeclKey::Provenance {
+                parent: imp.key.owner_unit,
+                site_seq: imp.key.site_seq,
+            };
+            let impl_meta = DeclMeta {
+                pkg: self.pkg,
+                kind: DeclKind::Impl,
+                boundary: ContractBoundary::Public,
+                file: self.file,
+                module: self.module,
+                flags: DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC,
+                hir_item: 0,
+                name: SymId::EMPTY,
+                parent: OptDeclId::NONE,
+                stable_hash: imp.key.canonical_hash,
+            };
+            let impl_decl = fcu.decls.intern_synth_decl(impl_fcu_key, impl_meta);
+            let mut method_decls: Vec<u32> = Vec::with_capacity(imp.methods.len());
+
+            for (mi, m) in imp.methods.iter().enumerate() {
+                let remapped_params: Vec<(SymId, TermId)> = m
+                    .params
+                    .iter()
+                    .map(|&(pn, pt)| {
+                        (
+                            pn,
+                            remap_staged_term(&fcu.pool, tid, pt, &commit.staged_to_committed),
+                        )
+                    })
+                    .collect();
+                let raw_ret =
+                    remap_staged_term(&fcu.pool, tid, m.return_type, &commit.staged_to_committed);
+                let final_ret = if let Some(err_ty) = m.error_row {
+                    let remapped_err =
+                        remap_staged_term(&fcu.pool, tid, err_ty, &commit.staged_to_committed);
+                    if matches!(fcu.pool.view(raw_ret), TermData::ErrorResult { .. }) {
+                        raw_ret
+                    } else {
+                        fcu.pool.intern_term(
+                            tid,
+                            &TermKey::ErrorResult {
+                                errors: &[remapped_err],
+                                result: raw_ret,
+                            },
+                        )
+                    }
+                } else {
+                    raw_ret
+                };
+                let remapped_bindings: Vec<(SymId, TermId)> = m
+                    .type_bindings
+                    .iter()
+                    .map(|&(bn, bt)| {
+                        (
+                            bn,
+                            remap_staged_term(&fcu.pool, tid, bt, &commit.staged_to_committed),
+                        )
+                    })
+                    .collect();
+
+                let param_specs: Vec<ParamSpec> = remapped_params
+                    .iter()
+                    .map(|&(_, ty)| ParamSpec {
+                        ty,
+                        sort: Sort::Runtime,
+                    })
+                    .collect();
+                let param_domains: Vec<TermId> = remapped_params.iter().map(|&(_, ty)| ty).collect();
+                let mut sig_term = fcu.pool.intern_term(
+                    tid,
+                    &TermKey::Function {
+                        params: &param_specs,
+                        result: final_ret,
+                    },
+                );
+                if m.is_unsafe {
+                    sig_term = fcu.pool.intern_term(tid, &TermKey::UnsafeFunction(sig_term));
+                }
+
+                let mut m_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
+                if m.is_unsafe {
+                    m_flags |= DeclFlags::IS_UNSAFE;
+                }
+                if m.is_inline {
+                    m_flags |= DeclFlags::IS_INLINE;
+                }
+                if m.is_variadic {
+                    m_flags |= DeclFlags::C_VARIADIC;
+                }
+                if m.is_weak {
+                    m_flags |= DeclFlags::WEAK_LINKAGE;
+                }
+                if let Some(abi) = m.abi {
+                    m_flags |= DeclFlags::C_ABI;
+                    match abi {
+                        AbiKind::C => {}
+                        AbiKind::System => m_flags |= DeclFlags::SYSTEM_ABI,
+                        AbiKind::Stdcall => m_flags |= DeclFlags::STDCALL_ABI,
+                        AbiKind::Win64 => m_flags |= DeclFlags::WIN64_ABI,
+                        AbiKind::Sysv64 => m_flags |= DeclFlags::SYSV64_ABI,
+                    }
+                }
+
+                let mut m_attrs = DeclAttrBits::empty();
+                if m.is_inline {
+                    m_attrs |= DeclAttrBits::INLINE_ALWAYS;
+                }
+                if m.abi.is_some() && m.body_source.is_none() {
+                    m_attrs |= DeclAttrBits::NO_MANGLE;
+                }
+
+                let base_hash = u128::from_le_bytes(imp.key.canonical_hash.0);
+                let mut mh = StableHasher::new(0x5359_4E54_484D_4554);
+                mh.write_u64(base_hash as u64);
+                mh.write_u32(mi as u32);
+                mh.write_u64(fcu.pool.sym_hash(m.name));
+                let m_hash = StableDefHash128::from_u128(
+                    (mh.finish() as u128) | ((base_hash >> 64) << 64),
+                );
+                let method_fcu_key = FcuSynthDeclKey::StructuralHash(m_hash);
+                let method_meta = DeclMeta {
+                    pkg: self.pkg,
+                    kind: DeclKind::Function,
+                    boundary: ContractBoundary::Public,
+                    file: self.file,
+                    module: self.module,
+                    flags: m_flags,
+                    hir_item: 0,
+                    name: m.name,
+                    parent: impl_decl.some(),
+                    stable_hash: m_hash,
+                };
+                let method_decl = fcu.decls.intern_synth_decl(method_fcu_key, method_meta);
+                let domains_slice = fcu.pool.alloc_term_slice(tid, &param_domains);
+                let sig_data = DeclSigData {
+                    sig: sig_term,
+                    type_params: ExtraSlice::EMPTY,
+                    normal_params: domains_slice,
+                    param_domains: domains_slice,
+                    capabilities: ExtraSlice::EMPTY,
+                    requirements: ExtraSlice::EMPTY,
+                    result_guarantees: ExtraSlice::EMPTY,
+                    defaults: ExtraSlice::EMPTY,
+                    lexical_plan_id: 0,
+                    safety_level: if m.is_unsafe {
+                        SafetyLevel::Unsafe
+                    } else {
+                        SafetyLevel::Safe
+                    },
+                    attrs: m_attrs,
+                };
+                fcu.decls.sigs.publish(method_decl.0, sig_data);
+
+                if let Some(ref lname) = m.link_name {
+                    fcu.decls
+                        .external_link_names
+                        .write()
+                        .insert(method_decl, lname.clone());
+                }
+                if let Some(ref src) = m.body_source {
+                    fcu.decls.synth_methods.write().insert(
+                        method_decl,
+                        SynthMethodData {
+                            target_ty,
+                            params: remapped_params,
+                            return_type: final_ret,
+                            body_source: src.clone(),
+                            type_bindings: remapped_bindings,
+                            scope_pkg: self.pkg,
+                            scope_file: self.file,
+                            scope_module: self.module,
+                        },
+                    );
+                }
+                if let Some(head) = target_head {
+                    fcu.inherent_index.insert(head, m.name, method_decl);
+                }
+                method_decls.push(method_decl.0);
+            }
+
+            let methods_slice = fcu.pool.alloc_extra(tid, &method_decls);
+            fcu.decls.impls.publish(
+                impl_decl.0,
+                ImplHeaderData {
+                    trait_decl: DeclId(u32::MAX),
+                    subject: target_ty,
+                    type_params: ExtraSlice::EMPTY,
+                    clauses: ExtraSlice::EMPTY,
+                    phase: ImplPhase::Runtime,
+                    named_impl: OptSymId::NONE,
+                    assoc_recipes: ExtraSlice::EMPTY,
+                    methods: methods_slice,
+                },
+            );
+            commit.staged_to_committed.insert(imp.staged_id, impl_decl);
+            commit.committed.push((imp.key, impl_decl));
+        }
+
         commit
     }
 
@@ -544,6 +844,128 @@ impl StagedSynthDefs {
             });
         }
         Ok(())
+    }
+}
+
+/// Recursively remap unit-local staged `DeclId`s into their committed `Fcu` `DeclId`s.
+fn remap_staged_term(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    term: TermId,
+    map: &FxHashMap<DeclId, DeclId>,
+) -> TermId {
+    if map.is_empty() || term.is_preinterned() {
+        return term;
+    }
+    match pool.view(term) {
+        TermData::Nominal { decl, args } => {
+            let new_decl = map.get(&decl).copied().unwrap_or(decl);
+            let new_args: SmallVec<[TermId; 4]> = args
+                .iter()
+                .map(|&a| remap_staged_term(pool, tid, a, map))
+                .collect();
+            if new_decl == decl && new_args.as_slice() == args.as_slice() {
+                term
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: new_decl,
+                        args: &new_args,
+                    },
+                )
+            }
+        }
+        TermData::Pointer(inner) => {
+            let ni = remap_staged_term(pool, tid, inner, map);
+            if ni == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Pointer(ni))
+            }
+        }
+        TermData::Optional(inner) => {
+            let ni = remap_staged_term(pool, tid, inner, map);
+            if ni == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Optional(ni))
+            }
+        }
+        TermData::ErrorResult { errors, result } => {
+            let nr = remap_staged_term(pool, tid, result, map);
+            let ne: SmallVec<[TermId; 4]> = errors
+                .into_iter()
+                .map(|e| remap_staged_term(pool, tid, e, map))
+                .collect();
+            pool.intern_term(
+                tid,
+                &TermKey::ErrorResult {
+                    errors: &ne,
+                    result: nr,
+                },
+            )
+        }
+        TermData::Function { params, result } => {
+            let nr = remap_staged_term(pool, tid, result, map);
+            let np: SmallVec<[ParamSpec; 8]> = params
+                .into_iter()
+                .map(|p| ParamSpec {
+                    ty: remap_staged_term(pool, tid, p.ty, map),
+                    sort: p.sort,
+                })
+                .collect();
+            pool.intern_term(
+                tid,
+                &TermKey::Function {
+                    params: &np,
+                    result: nr,
+                },
+            )
+        }
+        TermData::UnsafeFunction(inner) => {
+            let ni = remap_staged_term(pool, tid, inner, map);
+            if ni == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::UnsafeFunction(ni))
+            }
+        }
+        TermData::PureFunction(inner) => {
+            let ni = remap_staged_term(pool, tid, inner, map);
+            if ni == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::PureFunction(ni))
+            }
+        }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            let ni = remap_staged_term(pool, tid, inner, map);
+            if ni == inner {
+                term
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: ni,
+                    },
+                )
+            }
+        }
+        TermData::Tuple(elems) => {
+            let ne: SmallVec<[TermId; 4]> = elems
+                .into_iter()
+                .map(|e| remap_staged_term(pool, tid, e, map))
+                .collect();
+            pool.intern_term(tid, &TermKey::Tuple(&ne))
+        }
+        _ => term,
     }
 }
 

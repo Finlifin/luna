@@ -739,6 +739,10 @@ impl FcuElabExecutor {
         let sig_data = *pt.ensure_decl_sig(decl, self)?;
         let meta = pt.fcu.decls.meta(decl).copied();
 
+        if let Some(sm) = pt.fcu.decls.synth_methods.read().get(&decl).cloned() {
+            return self.elaborate_synth_method_body(pt, decl, unit, meta.as_ref(), &sm);
+        }
+
         let Some((file, item)) = self.load_decl_hir(pt.fcu, decl) else {
             return Ok(BodyIrHandle::NONE.0);
         };
@@ -1503,6 +1507,204 @@ impl FcuElabExecutor {
         Ok(handle.0)
     }
 
+    /// Parse, lower, and elaborate a comptime-synthesized method body (`meta.ImplBuilder.publish`).
+    fn elaborate_synth_method_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        unit: AnalUnit,
+        meta: Option<&fcu::DeclMeta>,
+        sm: &fcu::SynthMethodData,
+    ) -> ElabResult<u32> {
+        let wrapped_src = format!("fn __synth_body() {{\n{}\n}}\n", sm.body_source);
+        let source_map = std::sync::Arc::new(rustc_span::SourceMap::new(
+            rustc_span::source_map::FilePathMapping::empty(),
+        ));
+        let sf = source_map.new_source_file(
+            rustc_span::FileName::Custom(format!("<synth_method_{}>", decl.0)),
+            wrapped_src.clone(),
+        );
+        let diag = diagnostic::DiagnosticContext::new_silent(&source_map);
+        let (tokens, symbols, lex_errors) =
+            lex::lex(sf.src.as_deref().unwrap_or(&wrapped_src), sf.start_pos);
+        if !lex_errors.is_empty() {
+            let d = pt.fcu.diags.emit(
+                unit,
+                sm.scope_file,
+                fcu::SourceSpan::DUMMY,
+                Severity::Error,
+                Some(2510),
+                format!("failed to lex synthesized method body: {lex_errors:?}"),
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let mut parser = parse::parser::Parser::new(&source_map, tokens, symbols, sf.start_pos);
+        if !parser.parse(&diag) || diag.has_errors() {
+            let d = pt.fcu.diags.emit(
+                unit,
+                sm.scope_file,
+                fcu::SourceSpan::DUMMY,
+                Severity::Error,
+                Some(2510),
+                "failed to parse synthesized method body",
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let parsed_ast = parser.finalize();
+        let mut vfs = vfs::Vfs::new("__synth", std::path::PathBuf::from("."));
+        let fid = vfs.add_file(std::path::PathBuf::from("__synth_method.fl"), sf);
+        vfs.selected_root = Some(fid);
+        vfs.set_ast(fid, parsed_ast);
+        let mut vfs_refs = vec![(0u32, &mut vfs)];
+        let resolved = match resolve::build_package_set_with_preludes(
+            &source_map,
+            &diag,
+            &mut vfs_refs,
+            &[],
+            None,
+            &[],
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let d = pt.fcu.diags.emit(
+                    unit,
+                    sm.scope_file,
+                    fcu::SourceSpan::DUMMY,
+                    Severity::Error,
+                    Some(2510),
+                    format!("failed to resolve synthesized method body: {e:?}"),
+                );
+                return Err(ElabError::Failed(d));
+            }
+        };
+        let Some(&file_scope) = resolved.tree.file_scopes.get(&fid) else {
+            return Ok(BodyIrHandle::NONE.0);
+        };
+        let Some(ast_ref) = vfs.get_ast(fid) else {
+            return Ok(BodyIrHandle::NONE.0);
+        };
+        let sm_ref = &source_map;
+        let diag_ref = &diag;
+        let tree_ref = &resolved.tree;
+        let hir_box = hir::HirPackageBox::new(|arena| {
+            let mut hir_pkg = hir::Package::new();
+            let mut resolver = resolve::Resolver::new(tree_ref);
+            ast_lowering::lower_to_hir(
+                ast_ref,
+                fid,
+                arena,
+                sm_ref,
+                diag_ref,
+                &mut hir_pkg,
+                &mut resolver,
+                file_scope,
+            );
+            hir_pkg
+        });
+        let pkg_hir = hir_box.package();
+        let ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> = pkg_hir
+            .owners()
+            .map(|(ow, _)| (ow, decl, None))
+            .collect();
+        let empty_defs = FxHashMap::default();
+        let owned_file = std::sync::Arc::new(crate::hir_repr::FileHirLowerer::lower(
+            sm.scope_file,
+            sm.scope_pkg,
+            sm.scope_module,
+            format!("<synth_method_{}>", decl.0),
+            pkg_hir,
+            &ordered_owners,
+            &empty_defs,
+        ));
+        let Some(body_id) = owned_file.items.iter().find_map(|it| match &it.kind {
+            OwnedItemKind::Fn(_, b) => Some(*b),
+            _ => None,
+        }) else {
+            return Ok(BodyIrHandle::NONE.0);
+        };
+
+        let is_unsafe = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_UNSAFE));
+        let is_inline = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_INLINE));
+        let safety = if is_unsafe {
+            SafetyLevel::Unsafe
+        } else {
+            SafetyLevel::Safe
+        };
+        let inf_bump = semantic_pool::BumpArena::new();
+        let mut elab = UnitElab::new(
+            pt,
+            &inf_bump,
+            unit,
+            decl,
+            sm.scope_pkg,
+            sm.scope_file,
+            sm.scope_module,
+            FunctionPhase::Runtime,
+            safety,
+            ContractBoundary::Public,
+            UnitElab::to_range(fcu::SourceSpan::DUMMY),
+        );
+        if is_inline {
+            elab.body.header.flags |= BodyFlags::INLINE | BodyFlags::TRANSPARENT_BODY;
+        }
+        elab.expected_return_ty = Some(TypeRef::from_closed(sm.return_type));
+        let self_cap_sym = elab.intern_sym("Self");
+        elab.clause_scope
+            .push((self_cap_sym, None, sm.target_ty, TermId::TYPE));
+        for &(pname, pterm) in &[
+            ("bool", TermId::BOOL),
+            ("char", TermId::CHAR),
+            ("str", TermId::STR),
+            ("void", TermId::VOID),
+            ("u8", TermId::U8),
+            ("u16", TermId::U16),
+            ("u32", TermId::U32),
+            ("u64", TermId::U64),
+            ("u128", TermId::U128),
+            ("usize", TermId::USIZE),
+            ("i8", TermId::I8),
+            ("i16", TermId::I16),
+            ("i32", TermId::I32),
+            ("i64", TermId::I64),
+            ("i128", TermId::I128),
+            ("isize", TermId::ISIZE),
+            ("f32", TermId::F32),
+            ("f64", TermId::F64),
+            ("Type", TermId::TYPE),
+            ("Symbol", TermId::SYMBOL),
+            ("Integer", TermId::INTEGER),
+        ] {
+            let psym = elab.intern_sym(pname);
+            elab.clause_scope.push((psym, None, pterm, TermId::TYPE));
+        }
+        for &(bsym, bty) in &sm.type_bindings {
+            elab.clause_scope.push((bsym, None, bty, TermId::TYPE));
+        }
+        for &(psym, pty) in &sm.params {
+            let _ = elab.alloc_param(
+                TypeRef::from_closed(pty),
+                false,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::some(psym),
+            );
+        }
+
+        let root_expr = elaborate_body_in_unit(self, &mut elab, &owned_file, body_id)?;
+        if let Some(first_diag) = elab.had_body_error {
+            elab.flush_warnings();
+            return Err(ElabError::Failed(first_diag));
+        }
+        let _ = elab.drive_comptime_continuations(self);
+        elab.validate_and_emit_freeze_boundary()?;
+        elab.flush_warnings();
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
+
+        let body_ir = Arc::new(elab.body.finish(root_expr));
+        let handle = elab.pt.fcu.body_store.insert(body_ir);
+        elab.pt.fcu.decls.bodies.set(decl.0, handle);
+        Ok(handle.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn elaborate_case_arm_fn_declaration_body(
@@ -2104,10 +2306,17 @@ impl FcuElabExecutor {
                 .get(idx)
                 .copied()
                 .unwrap_or(fcu_tyres::ParamDecl::ty());
-            let supplied = type_args
-                .get(arg_idx)
-                .copied()
-                .filter(|&t| t != TermId::ANY_TYPE);
+            let raw_supplied = type_args.get(arg_idx).copied();
+            let is_comptime_any = raw_supplied == Some(TermId::ANY_TYPE)
+                && (phase == FunctionPhase::Comptime
+                    || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME)))
+                && pd.default_val == TermId::ANY_TYPE
+                && pd.sort != fcu::Sort::Runtime;
+            let supplied = if is_comptime_any {
+                Some(TermId::ANY_TYPE)
+            } else {
+                raw_supplied.filter(|&t| t != TermId::ANY_TYPE)
+            };
             let mut bound_term = if let Some(t) = supplied {
                 t
             } else if pd.default_val != TermId::ANY_TYPE {

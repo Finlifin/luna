@@ -318,6 +318,8 @@ pub struct Fcu {
     pub param_refinements: parking_lot::RwLock<
         rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
     >,
+    /// Native libraries requested at comptime (e.g. via `meta.bindings.link_library` / `StaticLink`).
+    pub link_libs: parking_lot::RwLock<Vec<String>>,
 
     // ── Parallel single-flight execution & incremental dependency engine ─────
     pub units: UnitTable,
@@ -369,6 +371,7 @@ impl Fcu {
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            link_libs: parking_lot::RwLock::new(Vec::new()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
             deps: DepGraph::new(config.track_deps),
@@ -384,6 +387,17 @@ impl Fcu {
     #[inline]
     pub fn num_threads(&self) -> usize {
         self.thread_scratches.len()
+    }
+
+    /// Record a native link library directive (deduplicated, preserving insertion order).
+    pub fn add_link_library(&self, lib: &str) {
+        if lib.is_empty() {
+            return;
+        }
+        let mut libs = self.link_libs.write();
+        if !libs.iter().any(|l| l == lib) {
+            libs.push(lib.to_string());
+        }
     }
 
     #[inline]
