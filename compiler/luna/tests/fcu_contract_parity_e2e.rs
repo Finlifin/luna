@@ -3424,6 +3424,116 @@ pub fn main() -> i32 {
     });
 }
 
+#[test]
+fn issue_0009_dual_variadic_and_c_abi_struct_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.ffi.c;
+
+-- #4: C-ABI struct layout (`^attrs.abi(.c)` on `struct`) + `__flurry_export` reserved key
+^attrs.abi(.c)
+struct CNode {
+    tag: u8,
+    val: u64,
+    flag: u8,
+}
+
+const my_export_attr = { __flurry_export: true };
+
+^my_export_attr
+fn exported_helper(x: i32) -> i32 {
+    x + 1i32
+}
+
+-- #1: Dual variadic routing (`VariadicCollector` + `ExtendedVariadicCollector`)
+pure comptime fn count_dual(
+    ...items: meta.List<str>,
+    ...props: meta.Map<Symbol, i32>,
+) -> i32 {
+    var acc: i32 = items.len().as(i32) * 100i32;
+    let entries = props.entries();
+    for entry in entries {
+        acc = acc + entry.value;
+    }
+    acc
+}
+
+const dual_score_chained: i32 = count_dual("a", "b") { alpha: 10i32, beta: 25i32 };
+const dual_score_extended: i32 = count_dual { "only", x: 7i32, y: 8i32 };
+
+const DynLibM: Type = c.DynamicLink {
+    sin: fn(f64) -> f64,
+    sqrt: fn(f64) -> f64,
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+const StaticLibM: Type = c.StaticLink("m") {
+    sin: fn(f64) -> f64,
+    cos: c.func(f64, f64, .weak = true),
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+const StaticLibMExtended: Type = c.StaticLink {
+    "m",
+    sin: fn(f64) -> f64,
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+pub fn main() -> i32 {
+    -- Verify C-ABI struct layout preserves declared field order & C padding
+    if Type.size_of(CNode) != 24usize { return 1i32; }
+    if Type.align_of(CNode) != 8usize { return 2i32; }
+    if Type.field_offset_of(CNode, .tag) != 0usize { return 3i32; }
+    if Type.field_offset_of(CNode, .val) != 8usize { return 4i32; }
+    if Type.field_offset_of(CNode, .flag) != 16usize { return 5i32; }
+    if exported_helper(41i32) != 42i32 { return 6i32; }
+
+    -- Verify dual variadic collection (both chained `f(...) { ... }` and extended `f { ..., k: v }`)
+    if dual_score_chained != 235i32 { return 10i32; }
+    if dual_score_extended != 115i32 { return 11i32; }
+
+    -- Verify DynamicLink & StaticLink synthesized struct layouts from `symbols: meta.Map<Symbol, Any>`
+    -- DynLibM: __handle (DynamicLib = 8B) + sin (usize = 8B) + sqrt (usize = 8B) = 24B
+    if Type.size_of(DynLibM) != 24usize { return 20i32; }
+    -- StaticLibM: sin (8B) + cos (8B) = 16B
+    if Type.size_of(StaticLibM) != 16usize { return 21i32; }
+    -- StaticLibMExtended: sin (8B) = 8B
+    if Type.size_of(StaticLibMExtended) != 8usize { return 22i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0009_dual_variadic_pos", positive_source);
+
+    with_reject_batch("issue_0009_dual_variadic_rej", || {
+        assert_rejects_semantic(
+            "dynamic_link_rejects_positional_arg",
+            r#"
+use std.ffi.c;
+
+const BadDyn: Type = c.DynamicLink("libm.so.6") {
+    sin: fn(f64) -> f64,
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+pub fn main() -> i32 {
+    let _ = Type.size_of(BadDyn);
+    0i32
+}
+"#,
+            &["E2267", "0 positional arguments"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

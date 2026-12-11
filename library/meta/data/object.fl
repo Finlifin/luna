@@ -372,11 +372,14 @@ impl Object {
 
 comptime impl ExtendedVariadicCollector for Object {
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Object where Ps {
+        if Ps == Object {
+            return properties;
+        }
         var out: Object = {}
         if Type.predicates.is_anonymous_record(Ps) {
             reflect_record(Ps) match {
                 info! => {
-                    let count = info.fields().length();
+                    let count = info.fields().len();
                     var index: Integer = 0;
                     while index < count {
                         let field = info.fields()[index];

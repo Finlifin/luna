@@ -27,6 +27,15 @@ use crate::wait_graph::{WaitDecision, WaitEdge, canonicalize_intra_thread_cycle}
 /// slot to `Failed(diag)` / `TransitiveFail` accordingly.
 pub trait UnitExecutor: Sync {
     fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32>;
+
+    fn elaborate_specialized_comptime_body(
+        &self,
+        _pt: &mut PerThread<'_>,
+        _decl: DeclId,
+        _type_args: &[crate::TermId],
+    ) -> ElabResult<Option<std::sync::Arc<body_ir::BodyIr>>> {
+        Ok(None)
+    }
 }
 
 impl<F> UnitExecutor for F

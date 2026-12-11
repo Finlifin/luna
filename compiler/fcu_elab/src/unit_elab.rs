@@ -1288,6 +1288,15 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.ensure_comptime_body(decl)
     }
 
+    fn ensure_specialized_comptime_body(
+        &mut self,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> VmResult<Option<Arc<BodyIr>>> {
+        self.inner
+            .ensure_specialized_comptime_body(decl, type_args)
+    }
+
     fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<fcu::ConstValData> {
         self.inner.ensure_const_val(decl)
     }

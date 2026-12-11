@@ -59,6 +59,14 @@ pub trait ComptimeHost {
 
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>>;
 
+    fn ensure_specialized_comptime_body(
+        &mut self,
+        _decl: DeclId,
+        _type_args: &[TermId],
+    ) -> VmResult<Option<Arc<BodyIr>>> {
+        Ok(None)
+    }
+
     fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<ConstValData>;
 
     fn ensure_nominal_header(&mut self, decl: DeclId) -> VmResult<NominalHeaderData>;
@@ -421,6 +429,29 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
             });
         }
         Ok(body)
+    }
+
+    fn ensure_specialized_comptime_body(
+        &mut self,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> VmResult<Option<Arc<BodyIr>>> {
+        if type_args.is_empty() {
+            return Ok(None);
+        }
+        match self
+            .exec
+            .elaborate_specialized_comptime_body(self.pt, decl, type_args)
+        {
+            Ok(Some(body)) => {
+                if body.header.phase() == Some(body_ir::FunctionPhase::Runtime) {
+                    return Ok(None);
+                }
+                Ok(Some(body))
+            }
+            Ok(None) => Ok(None),
+            Err(_) => Ok(None),
+        }
     }
 
     fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<ConstValData> {

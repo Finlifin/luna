@@ -72,8 +72,10 @@ pub enum ParamRole {
     Quote {
         default_global: Option<GlobalRuntimeId>,
     },
-    /// Generic variadic collector `...items: C` (ZERO special-casing for `Tuple` or `meta.List`!).
+    /// Generic positional variadic collector `...items: C` (ZERO special-casing for `Tuple` or `meta.List`!).
     VariadicCollector { collector_ty_template: TermId },
+    /// Extended named-property variadic collector `...props: C` (`ExtendedVariadicCollector`).
+    ExtendedVariadicCollector { collector_ty_template: TermId },
 }
 
 /// Specification of one ordinary parameter of a callable signature.
@@ -194,23 +196,55 @@ pub fn route_call_arguments(
     let mut assigned: Vec<Option<RoutedParamSource>> = vec![None; params.len()];
     let mut eval_order: Vec<EvalPlanStep> = Vec::with_capacity(args.len());
 
-    // 1. Named arguments claim their target parameter slots first.
+    // Identify extended named-property variadic collector slot (if any).
+    let ext_variadic_slots: SmallVec<[usize; 2]> = params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            matches!(p.role, ParamRole::ExtendedVariadicCollector { .. }).then_some(i)
+        })
+        .collect();
+    let single_ext_variadic = if ext_variadic_slots.len() == 1 {
+        Some(ext_variadic_slots[0])
+    } else {
+        None
+    };
+    let mut ext_collected_indices: SmallVec<[usize; 4]> = SmallVec::new();
+
+    // 1. Named arguments claim their target parameter slots first; unmatched named arguments
+    //    route to the unique `ExtendedVariadicCollector` slot if present.
     for arg in args {
         if let ArgPassing::Named(name) = arg.passing {
-            let Some(p_idx) = params.iter().position(|p| p.name == name) else {
+            if let Some(p_idx) = params.iter().position(|p| p.name == name) {
+                if assigned[p_idx].is_some() {
+                    return Err(CallError::DuplicateArg(name));
+                }
+                assigned[p_idx] = Some(RoutedParamSource::Direct {
+                    source_index: arg.source_index,
+                });
+                eval_order.push(EvalPlanStep {
+                    source_index: arg.source_index,
+                    target_param: p_idx,
+                });
+            } else if let Some(ext_idx) = single_ext_variadic {
+                ext_collected_indices.push(arg.source_index);
+                eval_order.push(EvalPlanStep {
+                    source_index: arg.source_index,
+                    target_param: ext_idx,
+                });
+            } else if ext_variadic_slots.len() > 1 {
+                return Err(CallError::AmbiguousVariadicTarget);
+            } else {
                 return Err(CallError::UnknownNamedArg(name));
-            };
-            if assigned[p_idx].is_some() {
-                return Err(CallError::DuplicateArg(name));
             }
-            assigned[p_idx] = Some(RoutedParamSource::Direct {
-                source_index: arg.source_index,
-            });
-            eval_order.push(EvalPlanStep {
-                source_index: arg.source_index,
-                target_param: p_idx,
-            });
         }
+    }
+    if let Some(ext_idx) = single_ext_variadic
+        && !ext_collected_indices.is_empty()
+    {
+        assigned[ext_idx] = Some(RoutedParamSource::Collected {
+            source_indices: ext_collected_indices,
+        });
     }
 
     // 2. Trailing `post do` routes to `ParamRole::Lambda` first, else last anchored parameter.
@@ -234,7 +268,9 @@ pub fn route_call_arguments(
                     .find(|(_, p)| {
                         !matches!(
                             p.role,
-                            ParamRole::Implicit | ParamRole::VariadicCollector { .. }
+                            ParamRole::Implicit
+                                | ParamRole::VariadicCollector { .. }
+                                | ParamRole::ExtendedVariadicCollector { .. }
                         )
                     })
                     .map(|(i, _)| i)
@@ -279,10 +315,13 @@ pub fn route_call_arguments(
     let mut collected_indices: SmallVec<[usize; 4]> = SmallVec::new();
 
     while pos_cursor < positional_args.len() {
-        // Advance past already-assigned or implicit params.
+        // Advance past already-assigned, implicit, or extended-variadic params.
         while param_cursor < params.len()
             && (assigned[param_cursor].is_some()
-                || matches!(params[param_cursor].role, ParamRole::Implicit))
+                || matches!(
+                    params[param_cursor].role,
+                    ParamRole::Implicit | ParamRole::ExtendedVariadicCollector { .. }
+                ))
         {
             param_cursor += 1;
         }
@@ -357,7 +396,8 @@ pub fn route_call_arguments(
                 } => {
                     param_sources.push(RoutedParamSource::DefaultGlobalRuntime(*g));
                 }
-                ParamRole::VariadicCollector { .. } => {
+                ParamRole::VariadicCollector { .. }
+                | ParamRole::ExtendedVariadicCollector { .. } => {
                     param_sources.push(RoutedParamSource::Collected {
                         source_indices: SmallVec::new(),
                     });

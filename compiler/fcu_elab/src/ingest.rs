@@ -239,8 +239,11 @@ pub fn ingest_packages_into(
                             if (s.contains("abi(")
                                 && (s.contains(".c")
                                     || s.contains(".system")
+                                    || s.contains(".stdcall")
                                     || s.contains(".win64")
                                     || s.contains(".sysv64")))
+                                || s.contains("abi.c")
+                                || s.contains("abi.export")
                                 || s.contains("export_c")
                             {
                                 c_abi_owners.insert(def_ow.def_id.raw());

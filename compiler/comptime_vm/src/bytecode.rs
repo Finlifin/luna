@@ -1274,7 +1274,11 @@ impl<'a> BcCompiler<'a> {
                 inputs,
                 ..
             } => {
-                let op_id = binding.map_or(variant, |b| b.operation_id);
+                let op_id = if family == DeclId(0x4249_4C54) || family == DeclId(0x494E_5452) {
+                    variant
+                } else {
+                    binding.map_or(variant, |b| b.operation_id)
+                };
                 let is_host_obs = family != DeclId(0x4249_4C54)
                     && family != DeclId(0x494E_5452)
                     && family != DeclId(0xFFFF_FFFE)

@@ -2,6 +2,7 @@ use List;
 use builtin.{ExtendedVariadicCollector, Integer, MapPatternView, StableMapPatternView, Symbol, Type, bool, u64, void}
 use hashing.{ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
 use numeric.equality.ComptimeEq;
+use object.Object;
 
 {-
     Ordered comptime key-value pair exposed by Map.entries. Both fields hold
@@ -308,6 +309,24 @@ comptime impl StableMapPatternView for Map<Symbol, V> where V {}
 
 comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Map<Symbol, V> where Ps {
-        Map<Symbol, V>.empty()
+        var out = Map<Symbol, V>.empty();
+        let obj = Object.as(ExtendedVariadicCollector).comptime_extended_variadic_collect(properties);
+        let count = obj.length();
+        var index: Integer = 0;
+        while index < count {
+            obj.key(index) match {
+                sym? => {
+                    obj.value(index, V) match {
+                        val? => {
+                            let _ = out.insert(sym, val);
+                        },
+                        null => {},
+                    };
+                },
+                null => {},
+            };
+            index = index + 1;
+        }
+        out
     }
 }

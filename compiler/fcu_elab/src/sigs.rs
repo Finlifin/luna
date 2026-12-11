@@ -4417,6 +4417,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_derivation_default",
     "__flurry_direct_passing",
     "__flurry_effect_strategy",
+    "__flurry_export",
     "__flurry_inline_always",
     "__flurry_inline_never",
     "__flurry_intrinsic_enum",
@@ -4649,17 +4650,25 @@ pub(crate) fn validate_item_attrs(
                             OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
                                 if !sig.modifiers.is_comptime
                         );
-                        if !is_runtime_fn {
+                        let is_struct = matches!(&item.kind, OwnedItemKind::Struct(_));
+                        if !is_runtime_fn && !is_struct {
                             return Err(sig_error(
                                 pt.fcu,
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                "`^attrs.abi` attribute is only valid on runtime function declarations",
+                                "`^attrs.abi` attribute is only valid on runtime function or struct declarations",
                             ));
                         }
                         let abi_ok = match pt.fcu.pool.view(vterm) {
-                            TermData::ValSymbol(asym) => pt.fcu.pool.sym_str(asym) == "c",
+                            TermData::ValSymbol(asym) => {
+                                let name = pt.fcu.pool.sym_str(asym);
+                                if is_struct {
+                                    name == "c"
+                                } else {
+                                    matches!(name, "c" | "system" | "stdcall" | "win64" | "sysv64")
+                                }
+                            }
                             _ => false,
                         };
                         if !abi_ok {
@@ -4668,7 +4677,40 @@ pub(crate) fn validate_item_attrs(
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                "unsupported calling convention in `^attrs.abi` (expected `.c`)",
+                                if is_struct {
+                                    "unsupported layout ABI in `^attrs.abi` on struct (expected `.c`)"
+                                } else {
+                                    "unsupported calling convention in `^attrs.abi` (expected `.c`, `.system`, `.stdcall`, `.win64`, or `.sysv64`)"
+                                },
+                            ));
+                        }
+                    }
+                    if k == "__flurry_export" {
+                        let is_exportable = matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                                if !sig.modifiers.is_comptime
+                        ) || matches!(&item.kind, OwnedItemKind::Const { .. });
+                        if !is_exportable {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_export` attribute is only valid on runtime functions or constants",
+                            ));
+                        }
+                        let export_ok = matches!(
+                            pt.fcu.pool.view(vterm),
+                            TermData::ValBool(_) | TermData::ValString(_) | TermData::ValSymbol(_)
+                        );
+                        if !export_ok {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_export` value must be a `bool`, `str`, or `Symbol`",
                             ));
                         }
                     }
@@ -4703,10 +4745,10 @@ pub fn parse_item_attrs(file: &OwnedFileHir, item_idx: u32) -> DeclAttrBits {
         if s.contains("cold") {
             bits |= DeclAttrBits::COLD;
         }
-        if s.contains("no_mangle") {
+        if s.contains("no_mangle") || s.contains("abi.export") {
             bits |= DeclAttrBits::NO_MANGLE;
         }
-        if s.contains("export_c") {
+        if s.contains("export_c") || s.contains("abi.export") {
             bits |= DeclAttrBits::EXPORT_C;
         }
         if s.contains("comptime_phase") {

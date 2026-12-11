@@ -218,7 +218,7 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     /// Collected `Dependee`s for nested memoized calls.
     recorded_deps_stack: Vec<Vec<Dependee>>,
     /// Active generic type arguments pushed by `call_vm_value` for polymorphic `pure fn` calls.
-    call_type_args: Vec<SmallVec<[TermId; 4]>>,
+    call_type_args: Vec<(DeclId, SmallVec<[TermId; 4]>)>,
 }
 
 impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
@@ -709,8 +709,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         // Extract closed `TermId`s if all arguments can be closed cleanly (no `SlotRef`/`Code`/`AbstractParam`).
         // Notice: pure memo lookup is one of the 3 sanctioned `freeze_to_term` boundaries!
         let mut closed_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-        let mut all_closed =
-            is_pure_comptime_decl && self.implicit_call_site.is_none() && self.allow_memoize;
+        let mut all_closed = is_pure_comptime_decl
+            && self.call_type_args.is_empty()
+            && self.implicit_call_site.is_none()
+            && self.allow_memoize;
         if all_closed {
             for &a in args {
                 if a.is_slot_ref()
@@ -760,8 +762,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
 
-        // 2. Load `BodyIr` on-demand via `ComptimeHost` (`pt.ensure_comptime_body`)
+        // 2. Load `BodyIr` on-demand via `ComptimeHost` (`pt.ensure_comptime_body`),
+        //    specialized generic comptime body when concrete `call_type_args` are active,
         //    or staged `PublishLocalDef` (falling back to template body + binding captures).
+        let mut is_specialized_body = false;
         let (body, staged_captures) = if is_staged_decl(decl) {
             let local_def = self
                 .staged_synth
@@ -774,7 +778,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             };
             (resolved_body, local_def.captures)
         } else {
-            (self.host.ensure_comptime_body(decl)?, Vec::new())
+            let spec_body_opt = if let Some((call_decl, top_tys)) = self.call_type_args.last().cloned()
+                && call_decl == decl
+                && !top_tys.is_empty()
+                && top_tys
+                    .iter()
+                    .all(|&t| !self.term_has_symbolic_type_param(t))
+            {
+                self.host.ensure_specialized_comptime_body(decl, &top_tys)?
+            } else {
+                None
+            };
+            if let Some(sb) = spec_body_opt {
+                is_specialized_body = true;
+                (sb, Vec::new())
+            } else {
+                (self.host.ensure_comptime_body(decl)?, Vec::new())
+            }
         };
 
         let body_is_pure_comptime = !is_staged_decl(decl)
@@ -835,6 +855,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let eval_res = if use_tier1 {
             let tid = self.host.tid();
             let bc = if !is_staged_decl(decl)
+                && !is_specialized_body
                 && let Some(cache) = self.host.bytecode_cache()
             {
                 cache.get_or_compile(decl, &body, self.host.pool(), tid)?
@@ -1448,7 +1469,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(VmVal::term(term)))
             }
             ExprView::TypeValue(tr) | ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
-                Ok(EvalFlow::Value(VmVal::term(tr.core)))
+                let resolved = self.resolve_active_type_term(tr.core);
+                Ok(EvalFlow::Value(VmVal::term(resolved)))
             }
             _ => Err(VmError::UnsupportedOp(body.op(expr))),
         }
@@ -3354,10 +3376,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .host
                     .ensure_comptime_body(decl)
                     .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                let b_args: SmallVec<[TermId; 4]> = bound_args.into_iter().collect();
+                let b_args: SmallVec<[TermId; 4]> = bound_args
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
                 let pushed_ty_args = !b_args.is_empty();
                 if pushed_ty_args {
-                    self.call_type_args.push(b_args.clone());
+                    self.call_type_args.push((decl, b_args.clone()));
                 }
                 let call_res =
                     if b_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
@@ -3787,11 +3812,158 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
+    /// Substitute active generic `call_type_args` into `Rigid` / `Bound(0, i)` type terms
+    /// encountered while executing an unspecialized polymorphic `comptime fn`.
+    pub(crate) fn resolve_active_type_term(&self, term: TermId) -> TermId {
+        if self.call_type_args.is_empty() {
+            return term;
+        }
+        self.resolve_type_term_with(term, 0)
+    }
+
+    fn resolve_type_term_with(&self, term: TermId, depth: u32) -> TermId {
+        if depth > 16 {
+            return term;
+        }
+        let tid = self.host.tid();
+        match self.pool().view(term) {
+            TermData::Rigid { decl: rdecl, .. } => {
+                for (fn_decl, top) in self.call_type_args.iter().rev() {
+                    let base = fn_decl.0.wrapping_mul(1024);
+                    if rdecl.0 > base && rdecl.0 - base <= 1024 {
+                        let idx = (rdecl.0 - base - 1) as usize;
+                        if let Some(&mapped) = top.get(idx) {
+                            return mapped;
+                        }
+                    }
+                }
+                term
+            }
+            TermData::Bound {
+                depth: 0, index, ..
+            } => self
+                .call_type_args
+                .last()
+                .and_then(|(_, top)| top.get(index as usize).copied())
+                .unwrap_or(term),
+            TermData::Nominal { decl, args } => {
+                let mut changed = false;
+                let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    let ra = self.resolve_type_term_with(a, depth + 1);
+                    changed |= ra != a;
+                    new_args.push(ra);
+                }
+                if changed {
+                    self.pool().intern_term(
+                        tid,
+                        &TermKey::Nominal {
+                            decl,
+                            args: &new_args,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::NormalForm { head, args, sort } => {
+                let mut changed = false;
+                let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    let ra = self.resolve_type_term_with(a, depth + 1);
+                    changed |= ra != a;
+                    new_args.push(ra);
+                }
+                if changed {
+                    self.pool().intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head,
+                            args: &new_args,
+                            sort,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::ValFunction { decl, args } => {
+                let mut changed = false;
+                let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    let ra = self.resolve_type_term_with(a, depth + 1);
+                    changed |= ra != a;
+                    new_args.push(ra);
+                }
+                if changed {
+                    self.pool().intern_term(
+                        tid,
+                        &TermKey::ValFunction {
+                            decl,
+                            args: &new_args,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::Optional(inner) => {
+                let r = self.resolve_type_term_with(inner, depth + 1);
+                if r != inner {
+                    self.pool().intern_term(tid, &TermKey::Optional(r))
+                } else {
+                    term
+                }
+            }
+            TermData::Pointer(inner) => {
+                let r = self.resolve_type_term_with(inner, depth + 1);
+                if r != inner {
+                    self.pool().intern_term(tid, &TermKey::Pointer(r))
+                } else {
+                    term
+                }
+            }
+            TermData::Tuple(elems) => {
+                let mut changed = false;
+                let mut new_elems: SmallVec<[TermId; 4]> = SmallVec::with_capacity(elems.len());
+                for e in elems {
+                    let re = self.resolve_type_term_with(e, depth + 1);
+                    changed |= re != e;
+                    new_elems.push(re);
+                }
+                if changed {
+                    self.pool().intern_term(tid, &TermKey::Tuple(&new_elems))
+                } else {
+                    term
+                }
+            }
+            _ => term,
+        }
+    }
+
+    pub(crate) fn term_has_symbolic_type_param(&self, term: TermId) -> bool {
+        match self.pool().view(term) {
+            TermData::Rigid { .. }
+            | TermData::Bound { .. }
+            | TermData::Hole { .. }
+            | TermData::DomainMarker(_) => true,
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+                args.into_iter().any(|a| self.term_has_symbolic_type_param(a))
+            }
+            TermData::Optional(i) | TermData::Pointer(i) => self.term_has_symbolic_type_param(i),
+            TermData::Tuple(es) => es.into_iter().any(|e| self.term_has_symbolic_type_param(e)),
+            TermData::Record(fs) => fs
+                .into_iter()
+                .any(|(_, ft)| self.term_has_symbolic_type_param(ft)),
+            _ => false,
+        }
+    }
+
     /// Recover a concrete machine integer `IntDomain` from active polymorphic type arguments
     /// when a wrapping arithmetic instruction inside a generic `comptime fn` has an unresolved
     /// `Rigid`/`Bound` expression type.
     pub(crate) fn resolve_active_int_domain(&self) -> Option<IntDomain> {
-        for frame_tys in self.call_type_args.iter().rev() {
+        for (_, frame_tys) in self.call_type_args.iter().rev() {
             for &t in frame_tys {
                 let d = IntDomain::from_type_term(self.pool(), t);
                 if d != IntDomain::BigInt {
@@ -3827,7 +3999,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
             }
             if found.is_none() {
-                for frame_tys in self.call_type_args.iter().rev() {
+                for (_, frame_tys) in self.call_type_args.iter().rev() {
                     for &t in frame_tys {
                         if let TermData::Primitive(p) = self.pool().view(t) {
                             found = Some(p);
@@ -5362,6 +5534,110 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
+            "record_field_names" => {
+                let mut names: SmallVec<[TermId; 8]> = SmallVec::new();
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "record_field_names requires a record type argument".into(),
+                    ));
+                };
+                match self.pool().view(t) {
+                    TermData::Record(entries) => {
+                        let syms: SmallVec<[SymId; 8]> =
+                            entries.into_iter().map(|(s, _)| s).collect();
+                        for sym in syms {
+                            names.push(self.pool().intern_term(tid, &TermKey::ValSymbol(sym)));
+                        }
+                    }
+                    _ => {
+                        return Err(VmError::InvalidOperation(
+                            "record_field_names requires an anonymous record type".into(),
+                        ));
+                    }
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: _result_ty,
+                        variant: None,
+                        fields: &names,
+                    },
+                ))
+            }
+            "record_field_types" => {
+                let mut ftypes: SmallVec<[TermId; 8]> = SmallVec::new();
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "record_field_types requires a record type argument".into(),
+                    ));
+                };
+                match self.pool().view(t) {
+                    TermData::Record(entries) => {
+                        for (_, ft) in entries {
+                            ftypes.push(ft);
+                        }
+                    }
+                    _ => {
+                        return Err(VmError::InvalidOperation(
+                            "record_field_types requires an anonymous record type".into(),
+                        ));
+                    }
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: _result_ty,
+                        variant: None,
+                        fields: &ftypes,
+                    },
+                ))
+            }
+            "record_field_spans" | "struct_field_spans" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "field_spans requires a type argument".into(),
+                    ));
+                };
+                let count = match self.pool().view(t) {
+                    TermData::Record(entries) => entries.len(),
+                    TermData::Nominal { decl, .. } => {
+                        if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                            staged.fields.len()
+                        } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                            self.pool().extra_slice(hdr.fields).len() / 2
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+                let span_elem_ty = match self.pool().view(_result_ty) {
+                    TermData::NormalForm { args: rargs, .. } => {
+                        rargs.first().copied().unwrap_or(TermId::ANY_TYPE)
+                    }
+                    _ => TermId::ANY_TYPE,
+                };
+                let fsym = self.pool().intern_sym(tid, "<synthetic>");
+                let f_t = self.pool().intern_term(tid, &TermKey::ValString(fsym));
+                let z_t = self.pool().intern_term(tid, &TermKey::ValIntI32(0));
+                let span_val = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: span_elem_ty,
+                        variant: None,
+                        fields: &[f_t, z_t, z_t, z_t],
+                    },
+                );
+                let spans: SmallVec<[TermId; 8]> = SmallVec::from_elem(span_val, count);
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: _result_ty,
+                        variant: None,
+                        fields: &spans,
+                    },
+                ))
+            }
             "enum_variant_paths" => {
                 let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
                 crate::reflection::eval_enum_structure(
@@ -5817,6 +6093,39 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(self
                     .pool()
                     .intern_term(tid, &TermKey::ValRecord(&entries[start..end])))
+            }
+            "declaration_span" => {
+                let file_s = if let Some(&subj) = args.first()
+                    && let TermData::Nominal { decl, .. } = self.pool().view(subj)
+                    && let Ok(meta) = self.host.ensure_decl_meta(decl)
+                {
+                    format!("file#{}", meta.file.0)
+                } else {
+                    "<synthetic>".to_string()
+                };
+                let fsym = self.pool().intern_sym(tid, &file_s);
+                let f_t = self.pool().intern_term(tid, &TermKey::ValString(fsym));
+                let z_t = self.pool().intern_term(tid, &TermKey::ValIntI32(0));
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: _result_ty,
+                        variant: None,
+                        fields: &[f_t, z_t, z_t, z_t],
+                    },
+                ))
+            }
+            "comptime_field_entry" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "comptime_field_entry expects (value, Symbol, Type)".into(),
+                    ));
+                }
+                let sym = crate::reflection::extract_sym(self.pool(), args[1])?;
+                let field_val = self.read_named_field_resolved(args[0], sym)?;
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValRecord(&[(sym, field_val)])))
             }
             "build_struct" => {
                 self.allow_memoize = false;

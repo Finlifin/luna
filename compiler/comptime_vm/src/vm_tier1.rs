@@ -1049,6 +1049,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
                 // Resolve `const` declarations lazily if constant is a `ValFunction` pointing to a Const.
                 if let Some(t) = val.as_term() {
+                    let rt = self.resolve_active_type_term(t);
+                    if rt != t {
+                        regs[dst] = ComptimeVal::term(rt);
+                        return Ok(());
+                    }
                     if let TermData::ValFunction { decl, args } = self.pool().view(t) {
                         if args.is_empty() {
                             if let Ok(meta) = self.host.ensure_decl_meta(decl) {

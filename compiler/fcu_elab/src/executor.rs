@@ -237,6 +237,15 @@ impl FcuElabExecutor {
 }
 
 impl UnitExecutor for FcuElabExecutor {
+    fn elaborate_specialized_comptime_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        type_args: &[TermId],
+    ) -> ElabResult<Option<Arc<body_ir::BodyIr>>> {
+        self.elaborate_specialized_fn_body(pt, decl, type_args, false)
+    }
+
     fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
         match unit.kind {
             AnalUnitKind::PackageAttributes => {
