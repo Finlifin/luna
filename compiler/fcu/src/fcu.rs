@@ -52,6 +52,8 @@ impl FcuTargetSpec {
             s if s.starts_with("armv") || s.starts_with("thumb") || s == "arm" => "arm".to_string(),
             s if s.starts_with("riscv64") => "riscv64".to_string(),
             s if s.starts_with("riscv32") => "riscv32".to_string(),
+            "wasm" | "wasm32" => "wasm32".to_string(),
+            "wasm64" => "wasm64".to_string(),
             _ => lower,
         }
     }
@@ -68,6 +70,8 @@ impl FcuTargetSpec {
             || lower.starts_with("cygwin")
         {
             "windows".to_string()
+        } else if lower.starts_with("wasi") {
+            "wasi".to_string()
         } else if lower.starts_with("freebsd") {
             "freebsd".to_string()
         } else if lower.starts_with("openbsd") {
@@ -76,6 +80,8 @@ impl FcuTargetSpec {
             "netbsd".to_string()
         } else if lower == "unix" || lower == "posix" {
             "unix".to_string()
+        } else if lower == "freestanding" || lower == "none" {
+            "unknown".to_string()
         } else {
             lower
         }
@@ -102,13 +108,19 @@ impl FcuTargetSpec {
             let norm = Self::normalize_os(part);
             if matches!(
                 norm.as_str(),
-                "linux" | "macos" | "windows" | "freebsd" | "openbsd" | "netbsd" | "unix"
+                "linux" | "macos" | "windows" | "wasi" | "freebsd" | "openbsd" | "netbsd" | "unix"
             ) {
                 os = Some(norm);
                 break;
             }
         }
-        let os = os.unwrap_or_else(|| Self::normalize_os(std::env::consts::OS));
+        let os = os.unwrap_or_else(|| {
+            if matches!(arch.as_str(), "wasm32" | "wasm64") {
+                "unknown".to_string()
+            } else {
+                Self::normalize_os(std::env::consts::OS)
+            }
+        });
         let pointer_bits = Self::default_pointer_bits_for_arch(&arch);
         Self {
             arch,
@@ -125,8 +137,20 @@ impl FcuTargetSpec {
         )
     }
 
+    pub fn is_wasm(&self) -> bool {
+        matches!(self.arch.as_str(), "wasm32" | "wasm64")
+    }
+
+    pub fn is_wasi(&self) -> bool {
+        self.os == "wasi"
+    }
+
     pub fn canonical_llvm_triple(&self) -> String {
         match (self.arch.as_str(), self.os.as_str(), self.pointer_bits) {
+            ("wasm32", "wasi", _) => "wasm32-wasip1".to_string(),
+            ("wasm64", "wasi", _) => "wasm64-wasip1".to_string(),
+            ("wasm32", "unknown", _) => "wasm32-unknown-unknown".to_string(),
+            ("wasm64", "unknown", _) => "wasm64-unknown-unknown".to_string(),
             ("x86_64", "windows", _) => "x86_64-pc-windows-gnu".to_string(),
             ("x86", "windows", _) => "i686-pc-windows-gnu".to_string(),
             ("aarch64", "windows", _) => "aarch64-pc-windows-gnullvm".to_string(),

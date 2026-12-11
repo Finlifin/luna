@@ -46,6 +46,14 @@ impl Target {
         self.os == .windows
     }
 
+    pub pure comptime fn is_wasi(self) -> bool {
+        self.os == .wasi
+    }
+
+    pub pure comptime fn is_wasm(self) -> bool {
+        self.arch == .wasm32 or self.arch == .wasm64
+    }
+
     pub pure comptime fn is_unix(self) -> bool {
         self.os == .linux
             or self.os == .macos

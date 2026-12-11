@@ -712,6 +712,121 @@ pub fn link_cgu_artifacts(
         .target_triple
         .as_deref()
         .is_some_and(|t| TargetTripleInfo::parse(t).is_windows);
+    let target_is_wasm = config
+        .toolchain
+        .target_triple
+        .as_deref()
+        .is_some_and(|t| TargetTripleInfo::parse(t).is_wasm);
+
+    if target_is_wasm {
+        let triple = config
+            .toolchain
+            .target_triple
+            .as_deref()
+            .unwrap_or("wasm32-wasip1");
+        let spec = fcu::FcuTargetSpec::from_triple(triple);
+        let is_wasi = spec.is_wasi();
+        let is_wasm64 = spec.arch == "wasm64";
+
+        let wasm_link_dir = cache_dir.join("wasm_link");
+        let _ = std::fs::create_dir_all(&wasm_link_dir);
+        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
+        let mut obj_args: Vec<OsString> = Vec::with_capacity(artifacts.len());
+        for (idx, art) in artifacts.iter().enumerate() {
+            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "o" | "obj" | "a") {
+                obj_args.push(art.as_os_str().to_owned());
+            } else {
+                let stem = art
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cgu");
+                let staged = wasm_link_dir.join(format!("{stem}_{idx}.o"));
+                let _ = std::fs::remove_file(&staged);
+                if std::fs::hard_link(art, &staged).is_err() {
+                    std::fs::copy(art, &staged).map_err(|e| {
+                        format!(
+                            "cannot stage Wasm object {} -> {}: {e}",
+                            art.display(),
+                            staged.display()
+                        )
+                    })?;
+                }
+                obj_args.push(staged.as_os_str().to_owned());
+                staged_objs.push(staged);
+            }
+        }
+
+        let default_linker = config.toolchain.linker == Path::new("cc");
+        let (prog, mut args): (PathBuf, Vec<OsString>) = if is_wasi
+            && !is_wasm64
+            && default_linker
+            && has_executable_on_path("zig")
+        {
+            (
+                PathBuf::from("zig"),
+                vec!["cc".into(), "-target".into(), "wasm32-wasi".into()],
+            )
+        } else if !is_wasi && default_linker && has_executable_on_path("zig") {
+            let zt = if is_wasm64 {
+                "wasm64-freestanding"
+            } else {
+                "wasm32-freestanding"
+            };
+            (
+                PathBuf::from("zig"),
+                vec![
+                    "cc".into(),
+                    "-target".into(),
+                    zt.into(),
+                    "-Wl,--no-entry".into(),
+                    "-Wl,--export-dynamic".into(),
+                ],
+            )
+        } else if has_executable_on_path("wasm-ld") {
+            let mut a: Vec<OsString> = Vec::new();
+            if is_wasm64 {
+                a.push("-mwasm64".into());
+            }
+            a.push("--no-entry".into());
+            a.push("--export-dynamic".into());
+            a.push("--allow-undefined".into());
+            (PathBuf::from("wasm-ld"), a)
+        } else {
+            (config.toolchain.linker.clone(), Vec::new())
+        };
+        args.extend(obj_args);
+        for extra in &config.extra_link_args {
+            args.push(extra.clone());
+        }
+        args.push("-o".into());
+        args.push(output_path.as_os_str().to_owned());
+        let output = Command::new(&prog)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("failed to invoke WebAssembly linker `{}`: {e}", prog.display()))?;
+        for staged in staged_objs {
+            let _ = std::fs::remove_file(staged);
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "WebAssembly linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+                prog.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let linked_bytes = std::fs::read(output_path)
+            .map_err(|e| format!("cannot read linked Wasm output {}: {e}", output_path.display()))?;
+        if linked_bytes.len() < 8 || !linked_bytes.starts_with(b"\0asm") {
+            return Err(format!(
+                "linked Wasm output {} does not have a valid WebAssembly magic header",
+                output_path.display()
+            ));
+        }
+        return Ok(output_path.to_path_buf());
+    }
 
     if target_is_windows {
         let triple = config

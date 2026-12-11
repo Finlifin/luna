@@ -94,6 +94,8 @@ pub(crate) struct TargetTripleInfo<'a> {
     pub arch: &'a str,
     pub is_linux: bool,
     pub is_windows: bool,
+    pub is_wasm: bool,
+    pub is_wasi: bool,
     pub is_64bit_arch: bool,
 }
 
@@ -110,6 +112,10 @@ impl<'a> TargetTripleInfo<'a> {
                 || part.starts_with("windows")
                 || part.starts_with("mingw")
         });
+        let is_wasm = matches!(arch, "wasm32" | "wasm64" | "wasm");
+        let is_wasi = rest
+            .iter()
+            .any(|part| *part == "wasi" || part.starts_with("wasi"));
         let is_64bit_arch = matches!(
             arch,
             "x86_64"
@@ -133,6 +139,8 @@ impl<'a> TargetTripleInfo<'a> {
             arch,
             is_linux,
             is_windows,
+            is_wasm,
+            is_wasi,
             is_64bit_arch,
         }
     }
@@ -1103,6 +1111,10 @@ impl Toolchain {
             "linux".to_owned()
         } else if triple_info.is_windows {
             "windows".to_owned()
+        } else if triple_info.is_wasi {
+            "wasi".to_owned()
+        } else if triple_info.is_wasm {
+            "unknown".to_owned()
         } else if layout_info.triple.contains("darwin") || layout_info.triple.contains("macos") {
             "macos".to_owned()
         } else {
@@ -1886,6 +1898,10 @@ fn validate_binary_format(
 ) -> Result<(), String> {
     if bytes.starts_with(b"\x7fELF") {
         return validate_elf_header(bytes, expect_object, description);
+    }
+    // WebAssembly binary module / relocatable object (`\0asm` + version 1).
+    if bytes.len() >= 8 && bytes.starts_with(b"\0asm") {
+        return Ok(());
     }
     if bytes.len() >= 28 {
         let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);

@@ -15635,6 +15635,15 @@ fn try_eval_comptime_bool(
                 if canon.ends_with("is_windows") && args.is_empty() {
                     return Some(elab.pt.fcu.target_os == "windows");
                 }
+                if canon.ends_with("is_wasi") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_os == "wasi");
+                }
+                if canon.ends_with("is_wasm") && args.is_empty() {
+                    return Some(matches!(
+                        elab.pt.fcu.target_arch.as_str(),
+                        "wasm32" | "wasm64"
+                    ));
+                }
                 if canon.ends_with("is_64_bit") && args.is_empty() {
                     return Some(elab.pt.fcu.target_pointer_bits == 64);
                 }

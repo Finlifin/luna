@@ -1393,49 +1393,70 @@ pub fn build_path_fcu(
     }
 
     let entry_name = options.entry_fn.as_deref().unwrap_or("main");
-    let main_decl = find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, entry_name)
-        .ok_or_else(|| {
-            format!(
-                "no `{entry_name}` entry function found in primary package `{}`",
-                sess.primary_package
-            )
-        })?;
+    let main_decl = find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, entry_name);
+    let exported_roots =
+        collect_primary_exported_fn_decls(&sess.fcu, &sess.exec, sess.primary_fcu_id);
+    let allow_reactor_without_main =
+        target_spec.is_wasm() && !target_spec.is_wasi() && entry_name == "main";
+
+    let mut mono_roots: Vec<MonoKey> = Vec::new();
+    if let Some(md) = main_decl {
+        mono_roots.push(MonoKey::monomorphic(md));
+    } else if !allow_reactor_without_main || exported_roots.is_empty() {
+        return Err(format!(
+            "no `{entry_name}` entry function found in primary package `{}`",
+            sess.primary_package
+        ));
+    }
+    for ed in exported_roots {
+        if main_decl != Some(ed) {
+            mono_roots.push(MonoKey::monomorphic(ed));
+        }
+    }
 
     let t_mono = Instant::now();
-    let main_key = MonoKey::monomorphic(main_decl);
-    let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &[main_key], false)?;
+    let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &mono_roots, false)?;
 
-    // Synthesize a C-ABI `extern "C" fn main() -> i32` wrapper if Flurry's `main` is mangled
-    // or uses FlurryFast calling convention or returns `void` / `!E T`.
-    let main_unit_idx = lowered
-        .units
-        .iter()
-        .position(|u| u.key.decl == main_decl && u.key.type_args.is_empty())
-        .ok_or_else(|| "lowered `main` unit missing after monomorphization".to_string())?;
-    let main_needs_wrapper = lowered.units[main_unit_idx].symbol != "main"
-        || lowered.units[main_unit_idx].link_attrs.abi != CallConv::C
-        || lowered.units[main_unit_idx].return_ty.core != TermId::I32;
-    if main_needs_wrapper {
-        let main_ret = lowered.units[main_unit_idx].return_ty;
-        let main_owner_pkg = lowered.units[main_unit_idx].owner_pkg;
-        let main_owner_mod = lowered.units[main_unit_idx].owner_module;
-        let wrapper = synthesize_c_main_wrapper(
-            &sess.fcu,
-            main_key,
-            main_ret,
-            main_owner_pkg,
-            main_owner_mod,
-            lowered.next_synth_decl_id(),
-        );
-        lowered.units.push(wrapper);
+    // Synthesize a C-ABI `extern "C" fn main() -> i32` (or `__main_void` on WASI) wrapper
+    // if Flurry's `main` is mangled or uses FlurryFast calling convention or returns `void` / `!E T`.
+    if let Some(main_decl) = main_decl {
+        let main_key = MonoKey::monomorphic(main_decl);
+        let main_unit_idx = lowered
+            .units
+            .iter()
+            .position(|u| u.key.decl == main_decl && u.key.type_args.is_empty())
+            .ok_or_else(|| "lowered `main` unit missing after monomorphization".to_string())?;
+        let expected_entry_sym = if sess.fcu.target_os == "wasi" {
+            "__main_void"
+        } else {
+            "main"
+        };
+        let main_needs_wrapper = lowered.units[main_unit_idx].symbol != expected_entry_sym
+            || lowered.units[main_unit_idx].link_attrs.abi != CallConv::C
+            || lowered.units[main_unit_idx].return_ty.core != TermId::I32;
+        if main_needs_wrapper {
+            let main_ret = lowered.units[main_unit_idx].return_ty;
+            let main_owner_pkg = lowered.units[main_unit_idx].owner_pkg;
+            let main_owner_mod = lowered.units[main_unit_idx].owner_module;
+            let wrapper = synthesize_c_main_wrapper(
+                &sess.fcu,
+                main_key,
+                main_ret,
+                main_owner_pkg,
+                main_owner_mod,
+                lowered.next_synth_decl_id(),
+            );
+            lowered.units.push(wrapper);
+        }
     }
     let mono_lower_ms = elapsed_ms(t_mono);
 
     let t_cg = Instant::now();
-    let effective_lto = if options
-        .target_triple
-        .as_deref()
-        .is_some_and(|t| t.contains("windows") || t.contains("mingw") || t.contains("msvc"))
+    let effective_lto = if target_spec.is_wasm()
+        || options
+            .target_triple
+            .as_deref()
+            .is_some_and(|t| t.contains("windows") || t.contains("mingw") || t.contains("msvc"))
     {
         LtoMode::None
     } else {
@@ -1907,6 +1928,46 @@ fn find_primary_entry_decl(fcu: &Fcu, primary_pkg: PackageId, entry_name: &str) 
         }
     }
     fallback
+}
+
+fn collect_primary_exported_fn_decls(
+    fcu: &Fcu,
+    exec: &FcuElabExecutor,
+    primary_pkg: PackageId,
+) -> Vec<DeclId> {
+    let mut out = Vec::new();
+    for raw in 0..fcu.decls.decl_count() {
+        let decl = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(decl) else {
+            continue;
+        };
+        if meta.pkg != primary_pkg
+            || meta.kind != DeclKind::Function
+            || meta.parent.is_some()
+            || meta.flags.contains(DeclFlags::IS_COMPTIME)
+        {
+            continue;
+        }
+        let attrs = fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .map(|s| s.attrs)
+            .unwrap_or_else(fcu::DeclAttrBits::empty);
+        let is_exported = meta.flags.contains(DeclFlags::C_ABI)
+            || attrs.contains(fcu::DeclAttrBits::EXPORT_C)
+            || attrs.contains(fcu::DeclAttrBits::NO_MANGLE);
+        if !is_exported {
+            continue;
+        }
+        let is_extern_decl = exec.load_decl_hir(fcu, decl).is_none_or(|(_, item)| {
+            matches!(item.kind, fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_))
+        });
+        if !is_extern_decl {
+            out.push(decl);
+        }
+    }
+    out
 }
 
 fn format_test_display_name(raw_name: &str, decl_path: Option<&str>) -> String {
@@ -3431,7 +3492,11 @@ fn synthesize_c_main_wrapper(
         physical_key: pkey,
         owner_pkg,
         owner_module,
-        symbol: "main".to_string(),
+        symbol: if fcu.target_os == "wasi" {
+            "__main_void".to_string()
+        } else {
+            "main".to_string()
+        },
         content_hash: [0u8; 32],
         abi_signature_hash: [0u8; 16],
         params: Vec::new(),
@@ -3555,7 +3620,11 @@ fn synthesize_test_dispatcher_main(
         physical_key: pkey,
         owner_pkg,
         owner_module,
-        symbol: "main".to_string(),
+        symbol: if fcu.target_os == "wasi" {
+            "__main_void".to_string()
+        } else {
+            "main".to_string()
+        },
         content_hash: [0u8; 32],
         abi_signature_hash: [0u8; 16],
         params: vec![

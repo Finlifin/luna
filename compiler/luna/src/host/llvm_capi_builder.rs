@@ -259,24 +259,38 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         mangle_physical_symbol(fcu, &pkey)
     };
 
-    // If the declaration has a concrete `TermData::Function` signature in `fcu.decls.sigs`,
-    // extract its parameter and return types; otherwise infer at the callsite.
-    let (param_tys, ret_ty) = fcu
-        .decls
-        .sigs
-        .get(key.decl.0)
-        .map(|sig| match fcu.pool.view(sig.sig) {
-            TermData::Function { params, result } => {
-                let ptys = params
-                    .into_iter()
-                    .filter(|p| p.sort == fcu::Sort::Runtime)
-                    .map(|p| ResolvedLlvmType::from_term(fcu, p.ty))
-                    .collect();
-                (Some(ptys), Some(ResolvedLlvmType::from_term(fcu, result)))
-            }
-            _ => (None, None),
-        })
-        .unwrap_or((None, None));
+    // If the declaration has a concrete function signature in `fcu.decls.sigs`
+    // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
+    // runtime parameter and return types; otherwise infer at the callsite.
+    let (param_tys, ret_ty) = if fcu.pool.term_slice(key.type_args).is_empty() {
+        fcu.decls
+            .sigs
+            .get(key.decl.0)
+            .and_then(|sig| {
+                let mut cur = sig.sig;
+                for _ in 0..4 {
+                    match fcu.pool.view(cur) {
+                        TermData::Function { params, result } => {
+                            let ptys = params
+                                .into_iter()
+                                .filter(|p| p.sort == fcu::Sort::Runtime)
+                                .map(|p| ResolvedLlvmType::from_term(fcu, p.ty))
+                                .collect();
+                            return Some((Some(ptys), Some(ResolvedLlvmType::from_term(fcu, result))));
+                        }
+                        TermData::PureFunction(inner)
+                        | TermData::UnsafeFunction(inner)
+                        | TermData::ComptimeFunction(inner)
+                        | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                        _ => break,
+                    }
+                }
+                None
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
 
     ResolvedCalleeSpec {
         symbol,
@@ -2593,7 +2607,11 @@ mod imp {
             self.current_fn_ret_ty = Some(ret_llvm);
             self.current_fn_ret_is_void = ret_is_void;
 
-            let eff_abi = if symbol == "main" { CallConv::C } else { abi };
+            let eff_abi = if symbol == "main" || symbol == "__main_void" {
+                CallConv::C
+            } else {
+                abi
+            };
             let param_llvm: Vec<LLVMTypeRef> =
                 param_tys.iter().map(|&p| self.get_value_type(p)).collect();
             let info = self
@@ -4094,12 +4112,12 @@ mod imp {
                             let rid = self.intern_resolved_type(rty);
                             (self.get_raw_type(rid), self.is_void_type(rid))
                         } else {
-                            let eff = if self.is_void_type(ret_ty) {
-                                fallback_ret_ty
-                            } else {
-                                ret_ty
-                            };
-                            (self.get_raw_type(eff), self.is_void_type(eff))
+                            // Never substitute `fallback_ret_ty` from a cached `callee_N`
+                            // placeholder: `callee_idx` is per-caller, whereas `fn_cache`
+                            // is per-CGU, so another caller's `callee_0` fallback would
+                            // corrupt a legitimate `void` return (e.g. C `free`).
+                            let _ = fallback_ret_ty;
+                            (self.get_raw_type(ret_ty), self.is_void_type(ret_ty))
                         };
                         self.get_or_declare_concrete_fn(
                             &spec.symbol,

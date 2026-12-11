@@ -1,0 +1,348 @@
+{-
+    WASI Platform Abstraction Layer (`std.sys.wasi`).
+    Supports `wasm32-wasip1` (`wasm32-wasi`) and `wasm64-wasip1` (`wasm64-wasi`)
+    via standard C-ABI `wasi-libc` bindings (`^attrs.abi(.c)`).
+-}
+use builtin.text.str_data_addr;
+use io_impl.errors.IoErr;
+use mem_impl.allocator.AllocErr;
+
+pub pure comptime fn os_page_size() -> usize {
+    65536usize
+}
+
+const WASI_O_WRONLY: i32 = 1;
+const WASI_O_RDWR: i32 = 2;
+const WASI_O_CREAT: i32 = 16;
+const WASI_O_TRUNC: i32 = 32;
+const WASI_O_APPEND: i32 = 64;
+
+mod c {
+    ^attrs.abi(.c)
+    pub struct WasiTimeval {
+        tv_sec: i64,
+        tv_usec: isize,
+    }
+
+    ^attrs.abi(.c)
+    pub struct WasiTimespec {
+        tv_sec: i64,
+        tv_nsec: isize,
+    }
+
+    ^attrs.abi(.c)
+    pub unsafe fn write(fd: i32, buf: usize, count: usize) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn read(fd: i32, buf: usize, count: usize) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn close(fd: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn fsync(fd: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+
+    ^attrs.abi(.c)
+    pub unsafe fn ftruncate(fd: i32, length: i64) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn unlink(path: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn mkdir(path: usize, mode: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn rmdir(path: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn rename(oldpath: usize, newpath: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn getcwd(buf: usize, size: usize) -> usize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn chdir(path: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn getenv(name: usize) -> usize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn sched_yield() -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn gettimeofday(tv: *WasiTimeval, tz: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn nanosleep(req: *WasiTimespec, rem: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn posix_memalign(memptr: *usize, alignment: usize, size: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn calloc(nmemb: usize, size: usize) -> usize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn free(ptr: usize) -> void;
+
+    ^attrs.abi(.c)
+    pub unsafe fn _exit(status: i32) -> NoReturn;
+}
+
+unsafe fn fill_cstr_buf(s: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
+    let n = s.byte_length().as(usize);
+    if n >= buf_cap {
+        return error IoErr.Os(36);
+    }
+    let src = str_data_addr(s);
+    var i: usize = 0usize;
+    while i < n {
+        let b = builtin.mem.raw_read<u8>(src +% i);
+        if b == 0u8 {
+            return error IoErr.Os(22);
+        }
+        builtin.mem.raw_write<u8>(buf_addr +% i, b);
+        i = i + 1usize;
+    }
+    builtin.mem.raw_write<u8>(buf_addr +% n, 0u8);
+    n
+}
+
+pub fn stdin_handle() -> i64 {
+    0
+}
+
+pub fn stdout_handle() -> i64 {
+    1
+}
+
+pub fn stderr_handle() -> i64 {
+    2
+}
+
+pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    if count == 0usize {
+        return 0usize;
+    }
+    let n = c.write(handle.as(i32), addr, count);
+    if n < 0isize {
+        return error IoErr.Os(5);
+    }
+    n.as(usize)
+}
+
+pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    if count == 0usize {
+        return 0usize;
+    }
+    let n = c.read(handle.as(i32), addr, count);
+    if n < 0isize {
+        return error IoErr.Os(5);
+    }
+    n.as(usize)
+}
+
+pub fn open_file(
+    _path: str,
+    _read_flag: bool,
+    _write_flag: bool,
+    _create_flag: bool,
+    _truncate_flag: bool,
+    _append_flag: bool,
+) -> !IoErr i64 {
+    -- Opening paths under WASI requires a preopened directory descriptor (`openat`).
+    error IoErr.Os(38)
+}
+
+pub fn close_handle(handle: i64) -> !IoErr void {
+    if handle < 0 {
+        return;
+    }
+    if unsafe { c.close(handle.as(i32)) } < 0 {
+        return error IoErr.Os(9);
+    }
+}
+
+pub fn flush_handle(handle: i64) -> !IoErr void {
+    if unsafe { c.fsync(handle.as(i32)) } < 0 {
+        return error IoErr.Os(5);
+    }
+}
+
+pub fn seek_handle(handle: i64, offset: i64, whence: i32) -> !IoErr u64 {
+    let r = unsafe { c.lseek(handle.as(i32), offset, whence) };
+    if r < 0 {
+        return error IoErr.Os(29);
+    }
+    r.as(u64)
+}
+
+pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
+    if unsafe { c.ftruncate(handle.as(i32), size.as(i64)) } < 0 {
+        return error IoErr.Os(22);
+    }
+}
+
+pub fn unlink_file(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
+    if unsafe { c.unlink(buf_addr) } < 0 {
+        return error IoErr.Os(2);
+    }
+}
+
+pub fn create_dir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
+    if unsafe { c.mkdir(buf_addr, 493u32) } < 0 {
+        return error IoErr.Os(17);
+    }
+}
+
+pub fn remove_dir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
+    if unsafe { c.rmdir(buf_addr) } < 0 {
+        return error IoErr.Os(2);
+    }
+}
+
+pub fn rename_path(from: str, to: str) -> !IoErr void {
+    var from_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    var to_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let from_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(from_buf.ref.as_mut_ptr()) };
+    let to_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(to_buf.ref.as_mut_ptr()) };
+    let _ = unsafe { fill_cstr_buf(from, from_addr, 4096usize) }!;
+    let _ = unsafe { fill_cstr_buf(to, to_addr, 4096usize) }!;
+    if unsafe { c.rename(from_addr, to_addr) } < 0 {
+        return error IoErr.Os(2);
+    }
+}
+
+pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
+    if bytes == 0usize {
+        return error AllocErr.InvalidLayout;
+    }
+    let addr = heap_alloc(bytes, os_page_size());
+    if addr == 0usize {
+        return error AllocErr.OutOfMemory;
+    }
+    addr
+}
+
+pub unsafe fn free_pages(addr: usize, _bytes: usize) {
+    if addr != 0usize {
+        c.free(addr);
+    }
+}
+
+pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
+    let eff_size = if size == 0usize { 1usize } else { size };
+    let ptr_sz = Type.size_of(usize);
+    if align <= ptr_sz {
+        return c.calloc(1usize, eff_size);
+    }
+    var out: usize = 0usize;
+    let rc = c.posix_memalign(out.ref, align, eff_size);
+    if rc != 0 {
+        return 0usize;
+    }
+    out
+}
+
+pub unsafe fn heap_dealloc(addr: usize, _size: usize, _align: usize) {
+    if addr != 0usize {
+        c.free(addr);
+    }
+}
+
+pub fn pid() -> u32 {
+    1u32
+}
+
+pub fn exit(code: i32) -> NoReturn {
+    unsafe { c._exit(code) }
+}
+
+pub fn yield_now() {
+    let _ = unsafe { c.sched_yield() };
+}
+
+pub fn sleep_ns(secs: u64, nanos: u32) {
+    var req = c.WasiTimespec {
+        tv_sec: secs.as(i64),
+        tv_nsec: nanos.as(isize),
+    };
+    let _ = unsafe { c.nanosleep(req.ref, 0usize) };
+}
+
+pub fn monotonic_now() -> Tuple<u64, u32> {
+    realtime_now()
+}
+
+pub fn realtime_now() -> Tuple<u64, u32> {
+    var tv = c.WasiTimeval {
+        tv_sec: 0i64,
+        tv_usec: 0isize,
+    };
+    if unsafe { c.gettimeofday(tv.ref, 0usize) } != 0 or tv.tv_sec < 0 {
+        return (0u64, 0u32);
+    }
+    let nanos = (tv.tv_usec.as(u64) * 1000u64).as(u32);
+    (tv.tv_sec.as(u64), nanos)
+}
+
+pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
+    if cap == 0usize {
+        return error IoErr.Os(22);
+    }
+    let res = c.getcwd(buf_addr, cap);
+    if res == 0usize {
+        return error IoErr.Os(38);
+    }
+    var len: usize = 0usize;
+    while len < cap {
+        if builtin.mem.raw_read<u8>(buf_addr +% len) == 0u8 {
+            return len;
+        }
+        len = len + 1usize;
+    }
+    len
+}
+
+pub fn chdir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
+    if unsafe { c.chdir(buf_addr) } < 0 {
+        return error IoErr.Os(2);
+    }
+}
+
+pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
+    var name_buf = builtin.mem.MaybeUninit<Array<u8, 512>>.uninit();
+    let name_addr = builtin.mem.ptr_addr<Array<u8, 512>>(name_buf.ref.as_mut_ptr());
+    fill_cstr_buf(name, name_addr, 512usize) match {
+        _! => {},
+        error _ => return null,
+    };
+    let val_addr = c.getenv(name_addr);
+    if val_addr == 0usize {
+        return null;
+    }
+    var len: usize = 0usize;
+    while len < cap {
+        let b = builtin.mem.raw_read<u8>(val_addr +% len);
+        if b == 0u8 {
+            return len;
+        }
+        builtin.mem.raw_write<u8>(buf_addr +% len, b);
+        len = len + 1usize;
+    }
+    null
+}

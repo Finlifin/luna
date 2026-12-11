@@ -137,7 +137,7 @@ mod c {
     pub fn posix_memalign(memptr: *usize, alignment: usize, size: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn free(ptr: usize);
+    pub fn free(ptr: usize) -> void;
 
     ^attrs.abi(.c)
     pub fn getpid() -> i32;

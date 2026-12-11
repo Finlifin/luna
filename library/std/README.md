@@ -1,6 +1,6 @@
 # std
 
-`std.prelude` 显式导入，仅导出 `std` 自身核心类型与宏函数（不再重复导出 `builtin.prelude`）。底层平台适配统一通过包私有 `std.sys` 分派至 Linux / macOS / Unix / Windows（支持 x86/x86_64/arm/aarch64/riscv32/riscv64）；宿主 I/O 与线程原语不能在 comptime 或 reference interpreter 中执行。
+`std.prelude` 显式导入，仅导出 `std` 自身核心类型与宏函数（不再重复导出 `builtin.prelude`）。底层平台适配统一通过包私有 `std.sys` 分派至 Linux / macOS / Unix / Windows / WASI / Freestanding WebAssembly（支持 x86/x86_64/arm/aarch64/riscv32/riscv64/wasm32/wasm64）；宿主 I/O 与线程原语不能在 comptime 或 reference interpreter 中执行。
 
 | 入口 | 当前内容 |
 | --- | --- |
