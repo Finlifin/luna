@@ -412,6 +412,15 @@ impl SlotChunk {
     }
 }
 
+const UNIT_INDEX_SHARDS: usize = 64;
+
+#[inline]
+fn unit_shard_idx(unit: AnalUnit) -> usize {
+    let raw = ((unit.kind as u64) << 48) | ((unit.sub as u64) << 32) | (unit.id as u64);
+    let h = raw.wrapping_mul(0x517cc1b727220a95);
+    ((h >> 32) as usize ^ h as usize) & (UNIT_INDEX_SHARDS - 1)
+}
+
 /// Concurrent single-flight table mapping every `AnalUnit` to a pointer-stable 16B `UnitSlot`
 /// and a dense `UnitSlotIdx(u32)` shared with `DepGraph`.
 pub struct UnitTable {
@@ -419,13 +428,13 @@ pub struct UnitTable {
     len: AtomicU32,
     next_gen: AtomicU64,
     epoch: AtomicU32,
-    /// Map from `AnalUnit` -> dense `UnitSlotIdx`.
-    /// Read-heavy; once populated, fast lookups take a shared read lock or direct `UnitSlotIdx`.
-    index: RwLock<FxHashMap<AnalUnit, UnitSlotIdx>>,
+    /// Sharded map from `AnalUnit` -> dense `UnitSlotIdx` (64 shards to eliminate cross-core
+    /// `RwLock` contention during parallel elaboration).
+    shards: Box<[RwLock<FxHashMap<AnalUnit, UnitSlotIdx>>; UNIT_INDEX_SHARDS]>,
 }
 
 // SAFETY: `chunks` are write-once append-only pointers freed only in `Drop`;
-// `units[idx]` is written before publishing `idx` in `index` or incrementing `len` (Release).
+// `units[idx]` is written before publishing `idx` in `shards`.
 unsafe impl Send for UnitTable {}
 
 unsafe impl Sync for UnitTable {}
@@ -440,12 +449,20 @@ impl UnitTable {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact MAX_SLOT_CHUNKS"));
+        let mut shards_vec = Vec::with_capacity(UNIT_INDEX_SHARDS);
+        for _ in 0..UNIT_INDEX_SHARDS {
+            shards_vec.push(RwLock::new(FxHashMap::default()));
+        }
+        let shards: Box<[RwLock<FxHashMap<AnalUnit, UnitSlotIdx>>; UNIT_INDEX_SHARDS]> = shards_vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact UNIT_INDEX_SHARDS"));
         Self {
             chunks,
             len: AtomicU32::new(0),
             next_gen: AtomicU64::new(1),
             epoch: AtomicU32::new(1),
-            index: RwLock::new(FxHashMap::default()),
+            shards,
         }
     }
 
@@ -476,17 +493,18 @@ impl UnitTable {
 
     /// Look up or allocate a dense `UnitSlotIdx` for `unit`.
     pub fn get_or_alloc(&self, unit: AnalUnit) -> UnitSlotIdx {
+        let shard = &self.shards[unit_shard_idx(unit)];
         {
-            let map = self.index.read();
+            let map = shard.read();
             if let Some(&idx) = map.get(&unit) {
                 return idx;
             }
         }
-        let mut map = self.index.write();
+        let mut map = shard.write();
         if let Some(&idx) = map.get(&unit) {
             return idx;
         }
-        let raw_idx = self.len.load(Ordering::Relaxed);
+        let raw_idx = self.len.fetch_add(1, Ordering::AcqRel);
         let chunk_idx = (raw_idx as usize) >> SLOT_CHUNK_SHIFT;
         let in_chunk = (raw_idx as usize) & (SLOT_CHUNK_LEN - 1);
         assert!(
@@ -495,13 +513,12 @@ impl UnitTable {
         );
 
         let chunk_ptr = self.ensure_chunk(chunk_idx);
-        // SAFETY: Holding `index` write lock guarantees unique writer to `raw_idx`
-        // before it is published via `len.store(Release)` and `index.insert`.
+        // SAFETY: `raw_idx` was uniquely claimed by `fetch_add`; `units[in_chunk]` is written
+        // before `slot_idx` is published in `shard`.
         unsafe {
             *(*chunk_ptr).units[in_chunk].get() = unit;
         }
         let slot_idx = UnitSlotIdx(raw_idx);
-        self.len.store(raw_idx + 1, Ordering::Release);
         map.insert(unit, slot_idx);
         slot_idx
     }
@@ -509,7 +526,7 @@ impl UnitTable {
     /// Lookup an existing `UnitSlotIdx` without allocating.
     #[inline]
     pub fn lookup(&self, unit: AnalUnit) -> Option<UnitSlotIdx> {
-        self.index.read().get(&unit).copied()
+        self.shards[unit_shard_idx(unit)].read().get(&unit).copied()
     }
 
     /// Lock-free O(1) access to the `UnitSlot` at `idx`.

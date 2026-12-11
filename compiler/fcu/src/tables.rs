@@ -280,10 +280,7 @@ impl PackageTable {
     }
 
     pub fn package_name(&self, pkg: PackageId) -> Option<SymId> {
-        self.entries
-            .read()
-            .get(pkg.0 as usize)
-            .map(|p| p.name)
+        self.entries.read().get(pkg.0 as usize).map(|p| p.name)
     }
 }
 
@@ -307,15 +304,58 @@ pub struct ModuleEntry {
     pub exported_traits: RwLock<SmallVec<[DeclId; 8]>>,
 }
 
+struct FrozenModuleEntry {
+    parent: Option<ModuleId>,
+    is_pkg_root: bool,
+    exported_traits: Box<[DeclId]>,
+}
+
+struct FrozenModuleTree {
+    entries: Box<[FrozenModuleEntry]>,
+    all_exported_traits: Box<[DeclId]>,
+}
+
 pub struct ModuleTree {
     modules: RwLock<Vec<Arc<ModuleEntry>>>,
+    /// Optional immutable snapshot populated via [`Self::freeze`] after ingestion completes,
+    /// allowing lock-free, allocation-free lookups during parallel elaboration.
+    frozen: std::sync::OnceLock<FrozenModuleTree>,
 }
 
 impl ModuleTree {
     pub fn new() -> Self {
         Self {
             modules: RwLock::new(Vec::new()),
+            frozen: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Freeze module hierarchy & exported traits into a lock-free read-only snapshot.
+    /// Safe to call once after all packages/modules have been ingested or mounted.
+    pub fn freeze(&self) {
+        let _ = self.frozen.get_or_init(|| {
+            let mods = self.modules.read();
+            let mut entries = Vec::with_capacity(mods.len());
+            let mut all_traits: Vec<DeclId> = Vec::new();
+            let mut seen: rustc_hash::FxHashSet<DeclId> = rustc_hash::FxHashSet::default();
+            for m in mods.iter() {
+                let traits = m.exported_traits.read();
+                for &t in traits.iter() {
+                    if seen.insert(t) {
+                        all_traits.push(t);
+                    }
+                }
+                entries.push(FrozenModuleEntry {
+                    parent: m.parent,
+                    is_pkg_root: m.is_pkg_root,
+                    exported_traits: traits.as_slice().into(),
+                });
+            }
+            FrozenModuleTree {
+                entries: entries.into_boxed_slice(),
+                all_exported_traits: all_traits.into_boxed_slice(),
+            }
+        });
     }
 
     pub fn add_module(
@@ -361,6 +401,13 @@ impl ModuleTree {
     }
 
     pub fn exported_traits(&self, module: ModuleId) -> Vec<DeclId> {
+        if let Some(frozen) = self.frozen.get() {
+            return frozen
+                .entries
+                .get(module.0 as usize)
+                .map(|m| m.exported_traits.to_vec())
+                .unwrap_or_default();
+        }
         self.modules
             .read()
             .get(module.0 as usize)
@@ -368,7 +415,51 @@ impl ModuleTree {
             .unwrap_or_default()
     }
 
+    /// Zero-allocation, lock-free (when frozen) iteration over a module's exported traits.
+    #[inline]
+    pub fn for_each_exported_trait(&self, module: ModuleId, mut f: impl FnMut(DeclId)) {
+        if let Some(frozen) = self.frozen.get() {
+            if let Some(m) = frozen.entries.get(module.0 as usize) {
+                for &t in m.exported_traits.iter() {
+                    f(t);
+                }
+            }
+            return;
+        }
+        if let Some(m) = self.modules.read().get(module.0 as usize) {
+            for &t in m.exported_traits.read().iter() {
+                f(t);
+            }
+        }
+    }
+
+    /// Zero-allocation, lock-free (when frozen) iteration over all unique exported traits
+    /// across every registered module.
+    #[inline]
+    pub fn for_each_all_exported_trait(&self, mut f: impl FnMut(DeclId)) {
+        if let Some(frozen) = self.frozen.get() {
+            for &t in frozen.all_exported_traits.iter() {
+                f(t);
+            }
+            return;
+        }
+        let mods = self.modules.read();
+        for m in mods.iter() {
+            for &t in m.exported_traits.read().iter() {
+                f(t);
+            }
+        }
+    }
+
+    #[inline]
     pub fn is_pkg_root(&self, module: ModuleId) -> bool {
+        if let Some(frozen) = self.frozen.get() {
+            return frozen
+                .entries
+                .get(module.0 as usize)
+                .map(|m| m.is_pkg_root)
+                .unwrap_or(false);
+        }
         self.modules
             .read()
             .get(module.0 as usize)
@@ -376,7 +467,11 @@ impl ModuleTree {
             .unwrap_or(false)
     }
 
+    #[inline]
     pub fn parent(&self, module: ModuleId) -> Option<ModuleId> {
+        if let Some(frozen) = self.frozen.get() {
+            return frozen.entries.get(module.0 as usize).and_then(|m| m.parent);
+        }
         self.modules
             .read()
             .get(module.0 as usize)

@@ -112,7 +112,8 @@ impl<'fcu> PerThread<'fcu> {
     /// Drive single-flight execution of `unit` with automatic cycle detection, cooperative
     /// work-stealing, unwind-safe poisoning, and `DepGraph` edge flushing.
     pub fn drive_unit<E: UnitExecutor>(&mut self, unit: AnalUnit, exec: &E) -> ElabResult<u32> {
-        let slot_idx = self.fcu.units.get_or_alloc(unit);
+        // SAFETY: `PerThread` has exclusive thread-affine access to `self.scratch`.
+        let slot_idx = unsafe { self.scratch.get_or_alloc_unit_slot(&self.fcu.units, unit) };
         let slot = self.fcu.units.slot(slot_idx);
 
         loop {

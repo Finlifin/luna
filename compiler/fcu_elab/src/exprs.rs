@@ -20374,31 +20374,22 @@ pub(crate) fn find_trait_method_for_receiver(
             }
         }
     }
-    let mut push_traits = |ts: Vec<DeclId>| {
-        for t in ts {
+    let mut cur_mod = Some(elab.module);
+    while let Some(m) = cur_mod {
+        elab.pt.fcu.modules.for_each_exported_trait(m, |t| {
             if !traits.contains(&t) {
                 traits.push(t);
             }
-        }
-    };
-    let mut cur_mod = Some(elab.module);
-    while let Some(m) = cur_mod {
-        push_traits(elab.pt.fcu.modules.exported_traits(m));
+        });
         cur_mod = elab.pt.fcu.modules.parent(m);
     }
     // Scan all registered modules (package roots AND submodules so `use submod.MyTrait;`
     // resolves traits declared in sibling/nested submodules as well as upstream packages).
-    let mut mod_idx = 0u32;
-    loop {
-        let m = fcu::ModuleId(mod_idx);
-        let is_root = elab.pt.fcu.modules.is_pkg_root(m);
-        let has_parent = elab.pt.fcu.modules.parent(m).is_some();
-        if !is_root && !has_parent {
-            break;
+    elab.pt.fcu.modules.for_each_all_exported_trait(|t| {
+        if !traits.contains(&t) {
+            traits.push(t);
         }
-        push_traits(elab.pt.fcu.modules.exported_traits(m));
-        mod_idx += 1;
-    }
+    });
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
         QueryPhase::Comptime
     } else {

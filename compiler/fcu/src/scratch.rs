@@ -276,6 +276,9 @@ pub struct ThreadScratch {
     bump_pool: UnsafeCell<Vec<BumpArena>>,
     dep_sink_pool: UnsafeCell<Vec<LocalDepSink>>,
     active_stack: UnsafeCell<SmallVec<[AnalUnit; 16]>>,
+    /// Thread-local cache of `AnalUnit -> UnitSlotIdx` (immutable once allocated in `UnitTable`),
+    /// avoiding repeated sharded `RwLock` lookups on hot `PerThread::drive_unit` paths.
+    unit_slot_cache: UnsafeCell<rustc_hash::FxHashMap<AnalUnit, crate::UnitSlotIdx>>,
 }
 
 // SAFETY: Each `ThreadScratch` slot in `Fcu::thread_scratches[tid]` is exclusively accessed
@@ -290,7 +293,27 @@ impl ThreadScratch {
             bump_pool: UnsafeCell::new(Vec::with_capacity(4)),
             dep_sink_pool: UnsafeCell::new(Vec::with_capacity(4)),
             active_stack: UnsafeCell::new(SmallVec::new()),
+            unit_slot_cache: UnsafeCell::new(rustc_hash::FxHashMap::default()),
         }
+    }
+
+    /// Lock-free thread-local lookup/insert for `UnitTable::get_or_alloc`.
+    ///
+    /// # Safety
+    /// Must only be called by the worker thread owning this `ThreadScratch`.
+    #[inline]
+    pub unsafe fn get_or_alloc_unit_slot(
+        &self,
+        units: &crate::UnitTable,
+        unit: AnalUnit,
+    ) -> crate::UnitSlotIdx {
+        let cache = unsafe { &mut *self.unit_slot_cache.get() };
+        if let Some(&idx) = cache.get(&unit) {
+            return idx;
+        }
+        let idx = units.get_or_alloc(unit);
+        cache.insert(unit, idx);
+        idx
     }
 
     /// Lease a reset `BumpArena` (reused from pool if available, else created fresh).

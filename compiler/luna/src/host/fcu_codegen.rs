@@ -407,6 +407,7 @@ pub fn compile_cgus_parallel(
     cache_dir: &Path,
     config: &FcuCodegenConfig,
 ) -> Result<CguCodegenReport, String> {
+    let _t_cgus = crate::timings::phase("fcu.compile_cgus_parallel");
     let engine = LlvmBuilderEngine::load_for_toolchain(&config.toolchain)?;
     let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
     let disk_cache = CguDiskCache::new(cache_dir);
@@ -445,7 +446,21 @@ pub fn compile_cgus_parallel(
     };
 
     // 2. Parallel per-CGU compilation of all misses (isolated LLVMContext + TargetMachine per thread!).
+    // Sort misses largest-first (LPT scheduling by total IIR ops) to minimize tail latency.
     if !misses.is_empty() {
+        misses.sort_by(|&a, &b| {
+            let ops_a: usize = cgu_plan.cgus[a]
+                .unit_indices
+                .iter()
+                .map(|&u| all_units[u].ops.len())
+                .sum();
+            let ops_b: usize = cgu_plan.cgus[b]
+                .unit_indices
+                .iter()
+                .map(|&u| all_units[u].ops.len())
+                .sum();
+            ops_b.cmp(&ops_a)
+        });
         let next_miss = AtomicUsize::new(0);
         let compiled_out: Mutex<Vec<(usize, Result<CompiledCguArtifact, String>)>> =
             Mutex::new(Vec::with_capacity(misses.len()));
@@ -482,11 +497,11 @@ pub fn compile_cgus_parallel(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push((cgu_idx, res));
-                        release_allocator_pages();
                     }
                 });
             }
         });
+        release_allocator_pages();
 
         let pairs = compiled_out.into_inner().unwrap_or_else(|e| e.into_inner());
         for (cgu_idx, res) in pairs {
@@ -657,6 +672,7 @@ pub fn link_cgu_artifacts(
     config: &FcuCodegenConfig,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
+    let _t_link = crate::timings::phase("fcu.link_cgu_artifacts");
     if artifacts.is_empty() {
         return Err("cannot link empty CGU artifact list".into());
     }
@@ -737,10 +753,7 @@ pub fn link_cgu_artifacts(
             if matches!(ext, "o" | "obj" | "a") {
                 obj_args.push(art.as_os_str().to_owned());
             } else {
-                let stem = art
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("cgu");
+                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
                 let staged = wasm_link_dir.join(format!("{stem}_{idx}.o"));
                 let _ = std::fs::remove_file(&staged);
                 if std::fs::hard_link(art, &staged).is_err() {
@@ -758,53 +771,52 @@ pub fn link_cgu_artifacts(
         }
 
         let default_linker = config.toolchain.linker == Path::new("cc");
-        let (prog, mut args): (PathBuf, Vec<OsString>) = if is_wasi
-            && !is_wasm64
-            && default_linker
-            && has_executable_on_path("zig")
-        {
-            (
-                PathBuf::from("zig"),
-                vec!["cc".into(), "-target".into(), "wasm32-wasi".into()],
-            )
-        } else if !is_wasi && default_linker && has_executable_on_path("zig") {
-            let zt = if is_wasm64 {
-                "wasm64-freestanding"
+        let (prog, mut args): (PathBuf, Vec<OsString>) =
+            if is_wasi && !is_wasm64 && default_linker && has_executable_on_path("zig") {
+                (
+                    PathBuf::from("zig"),
+                    vec!["cc".into(), "-target".into(), "wasm32-wasi".into()],
+                )
+            } else if !is_wasi && default_linker && has_executable_on_path("zig") {
+                let zt = if is_wasm64 {
+                    "wasm64-freestanding"
+                } else {
+                    "wasm32-freestanding"
+                };
+                (
+                    PathBuf::from("zig"),
+                    vec![
+                        "cc".into(),
+                        "-target".into(),
+                        zt.into(),
+                        "-Wl,--no-entry".into(),
+                        "-Wl,--export-dynamic".into(),
+                    ],
+                )
+            } else if has_executable_on_path("wasm-ld") {
+                let mut a: Vec<OsString> = Vec::new();
+                if is_wasm64 {
+                    a.push("-mwasm64".into());
+                }
+                a.push("--no-entry".into());
+                a.push("--export-dynamic".into());
+                a.push("--allow-undefined".into());
+                (PathBuf::from("wasm-ld"), a)
             } else {
-                "wasm32-freestanding"
+                (config.toolchain.linker.clone(), Vec::new())
             };
-            (
-                PathBuf::from("zig"),
-                vec![
-                    "cc".into(),
-                    "-target".into(),
-                    zt.into(),
-                    "-Wl,--no-entry".into(),
-                    "-Wl,--export-dynamic".into(),
-                ],
-            )
-        } else if has_executable_on_path("wasm-ld") {
-            let mut a: Vec<OsString> = Vec::new();
-            if is_wasm64 {
-                a.push("-mwasm64".into());
-            }
-            a.push("--no-entry".into());
-            a.push("--export-dynamic".into());
-            a.push("--allow-undefined".into());
-            (PathBuf::from("wasm-ld"), a)
-        } else {
-            (config.toolchain.linker.clone(), Vec::new())
-        };
         args.extend(obj_args);
         for extra in &config.extra_link_args {
             args.push(extra.clone());
         }
         args.push("-o".into());
         args.push(output_path.as_os_str().to_owned());
-        let output = Command::new(&prog)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("failed to invoke WebAssembly linker `{}`: {e}", prog.display()))?;
+        let output = Command::new(&prog).args(&args).output().map_err(|e| {
+            format!(
+                "failed to invoke WebAssembly linker `{}`: {e}",
+                prog.display()
+            )
+        })?;
         for staged in staged_objs {
             let _ = std::fs::remove_file(staged);
         }
@@ -817,8 +829,12 @@ pub fn link_cgu_artifacts(
                 String::from_utf8_lossy(&output.stderr)
             ));
         }
-        let linked_bytes = std::fs::read(output_path)
-            .map_err(|e| format!("cannot read linked Wasm output {}: {e}", output_path.display()))?;
+        let linked_bytes = std::fs::read(output_path).map_err(|e| {
+            format!(
+                "cannot read linked Wasm output {}: {e}",
+                output_path.display()
+            )
+        })?;
         if linked_bytes.len() < 8 || !linked_bytes.starts_with(b"\0asm") {
             return Err(format!(
                 "linked Wasm output {} does not have a valid WebAssembly magic header",
@@ -840,17 +856,15 @@ pub fn link_cgu_artifacts(
             "aarch64" => "aarch64-windows-gnu",
             _ => "x86_64-windows-gnu",
         };
-        let (prog, mut args): (PathBuf, Vec<OsString>) = if config.toolchain.linker
-            == Path::new("cc")
-            && has_executable_on_path("zig")
-        {
-            (
-                PathBuf::from("zig"),
-                vec!["cc".into(), "-target".into(), zig_target.into()],
-            )
-        } else {
-            (config.toolchain.linker.clone(), Vec::new())
-        };
+        let (prog, mut args): (PathBuf, Vec<OsString>) =
+            if config.toolchain.linker == Path::new("cc") && has_executable_on_path("zig") {
+                (
+                    PathBuf::from("zig"),
+                    vec!["cc".into(), "-target".into(), zig_target.into()],
+                )
+            } else {
+                (config.toolchain.linker.clone(), Vec::new())
+            };
         if kind == LinkOutputKind::SharedLibrary {
             args.push("-shared".into());
         }
@@ -864,10 +878,7 @@ pub fn link_cgu_artifacts(
             if matches!(ext, "o" | "obj" | "a" | "lib") {
                 args.push(art.as_os_str().to_owned());
             } else {
-                let stem = art
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("cgu");
+                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
                 let staged = win_link_dir.join(format!("{stem}_{idx}.o"));
                 let _ = std::fs::remove_file(&staged);
                 if std::fs::hard_link(art, &staged).is_err() {

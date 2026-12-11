@@ -88,7 +88,7 @@ pub fn populate_callee_effect_rows(fcu: &Fcu, units: &mut [IirUnit]) {
 /// monomorphized [`IirUnit`]s.
 pub fn optimize_inline_effects(fcu: &Fcu, units: &mut [IirUnit]) -> InlineEffectsStats {
     let mut stats = InlineEffectsStats::default();
-    if units.is_empty() {
+    if units.is_empty() || !units.iter().any(unit_has_inline_direct_handler) {
         return stats;
     }
 

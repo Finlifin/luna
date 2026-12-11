@@ -50,6 +50,18 @@ impl Drop for PhaseGuard {
     }
 }
 
+/// Record a pre-measured duration in milliseconds when `LUNA_TIMINGS=1` is set.
+#[inline]
+pub fn record_ms(name: &'static str, ms: f64) {
+    if enabled()
+        && let Ok(mut rec) = recorder().lock()
+    {
+        let entry = rec.phases.entry(name).or_insert((Duration::ZERO, 0));
+        entry.0 += Duration::from_secs_f64((ms / 1000.0).max(0.0));
+        entry.1 += 1;
+    }
+}
+
 /// Start timing a named compilation phase if `LUNA_TIMINGS=1` is set.
 #[inline]
 pub fn phase(name: &'static str) -> PhaseGuard {

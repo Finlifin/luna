@@ -1220,6 +1220,9 @@ fn prepare_fcu_session_once(
         decl_to_def.insert(decl_id, def_id);
     }
 
+    // Freeze ModuleTree for lock-free, allocation-free trait & module lookups during parallel elaboration.
+    fcu.modules.freeze();
+
     // ── Phase 6: Demand-Driven Parallel `fcu_elab` + `fcu_verify` ──────────────────────
     // And atomic `.flimg` emission for every freshly verified upstream package!
     let t_elab = Instant::now();
@@ -1254,6 +1257,11 @@ fn prepare_fcu_session_once(
     let mut flimg_write_ms = 0.0f64;
     let mut written_flimg_paths = Vec::new();
 
+    let is_ephemeral_nocache = cache_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("luna-nocache-"));
+
     // 6a. Elaborate & verify each uncached upstream package in topological order, then write its `.flimg`.
     for pkg_idx in 0..upstream_count {
         if upstream_flimg_paths[pkg_idx].is_some() {
@@ -1271,24 +1279,30 @@ fn prepare_fcu_session_once(
         }
 
         // Write immutable `.flimg` atomically via `FlimgBuilder::write_content_addressed(...)`
-        // if this upstream package verified cleanly!
-        if !rep.has_errors() {
+        // if this upstream package verified cleanly and caching is enabled!
+        if !rep.has_errors() && !is_ephemeral_nocache {
             let t_w = Instant::now();
-            let mut builder = export_package_to_flimg_with_options(
-                &fcu,
-                fcu_pkg_id,
-                pkg_merkles[pkg_idx],
-                &decl_to_def,
-                true,
-            );
-            let (obj_path, _digest) = builder
-                .write_content_addressed(&flimg_objects_dir)
-                .map_err(|e| {
-                    format!(
-                        "failed to write .flimg for upstream package '{}': {e}",
-                        graph.packages[pkg_idx].name
-                    )
-                })?;
+            let mut builder = {
+                let _t = crate::timings::phase("fcu.flimg_export");
+                export_package_to_flimg_with_options(
+                    &fcu,
+                    fcu_pkg_id,
+                    pkg_merkles[pkg_idx],
+                    &decl_to_def,
+                    true,
+                )
+            };
+            let (obj_path, _digest) = {
+                let _t = crate::timings::phase("fcu.flimg_write_disk");
+                builder
+                    .write_content_addressed(&flimg_objects_dir)
+                    .map_err(|e| {
+                        format!(
+                            "failed to write .flimg for upstream package '{}': {e}",
+                            graph.packages[pkg_idx].name
+                        )
+                    })?
+            };
             let merkle_path = flimg_merkle_path(&flimg_dir, &pkg_merkles[pkg_idx]);
             link_or_copy_atomic(&obj_path, &merkle_path)?;
             written_flimg_paths.push(merkle_path);
@@ -1349,6 +1363,13 @@ fn prepare_fcu_session_once(
 
     let primary_summaries_published = count_package_summaries(&fcu, primary_fcu_id);
     let elab_and_verify_ms = (elapsed_ms(t_elab) - flimg_write_ms).max(0.0);
+    crate::timings::record_ms("fcu.discover", discover_ms);
+    crate::timings::record_ms("fcu.frontend_parse", frontend_parse_ms);
+    crate::timings::record_ms("fcu.frontend_resolve", frontend_resolve_ms);
+    crate::timings::record_ms("fcu.frontend_hir", frontend_hir_ms);
+    crate::timings::record_ms("fcu.ingest_and_mount", ingest_and_mount_ms);
+    crate::timings::record_ms("fcu.elab_and_verify", elab_and_verify_ms);
+    crate::timings::record_ms("fcu.flimg_write", flimg_write_ms);
 
     let sorted_diags = fcu.diags.sorted_diagnostics();
     let error_count = sorted_diags
@@ -1480,6 +1501,7 @@ pub fn build_path_fcu(
         }
     }
     let mono_lower_ms = elapsed_ms(t_mono);
+    crate::timings::record_ms("fcu.mono_lower_total", mono_lower_ms);
 
     let t_cg = Instant::now();
     let effective_lto = if target_spec.is_wasm()
@@ -1511,7 +1533,10 @@ pub fn build_path_fcu(
     append_fcu_link_libs(&sess.fcu, &mut cg_cfg.extra_link_args);
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
     let planner_cfg = cg_cfg.planner_config(engine)?;
-    let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
+    let cgu_plan = {
+        let _t = crate::timings::phase("fcu.plan_cgus");
+        plan_cgus(&sess.fcu, &lowered.units, &planner_cfg)
+    };
     let cgu_cache_dir = cache_dir.join("cgu");
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1528,6 +1553,7 @@ pub fn build_path_fcu(
         &cg_cfg,
     )?;
     let codegen_and_link_ms = elapsed_ms(t_cg);
+    crate::timings::record_ms("fcu.codegen_and_link_total", codegen_and_link_ms);
 
     Ok(FcuBuildReport {
         entry_path: entry.to_path_buf(),
@@ -1840,6 +1866,7 @@ pub fn test_path_fcu(
     );
     lowered.units.push(dispatcher);
     let mono_lower_ms = elapsed_ms(t_mono);
+    crate::timings::record_ms("fcu.mono_lower_total", mono_lower_ms);
 
     let t_cg = Instant::now();
     let mut cg_cfg = FcuCodegenConfig {
@@ -1858,7 +1885,10 @@ pub fn test_path_fcu(
     // Keep all primary-package tests + synthesized `main` dispatcher in one test shard so every
     // library module stays in cached `.flobj` + `libflurry_deps_<hash16>.so` across test edits.
     planner_cfg.tests_per_shard = test_entries.len().saturating_add(4);
-    let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
+    let cgu_plan = {
+        let _t = crate::timings::phase("fcu.plan_cgus");
+        plan_cgus(&sess.fcu, &lowered.units, &planner_cfg)
+    };
     let cgu_cache_dir = cache_dir.join("cgu");
     let link_res = build_test_suite_with_shared_libs(
         &sess.fcu,
@@ -1870,6 +1900,7 @@ pub fn test_path_fcu(
         true,
     )?;
     let codegen_and_link_ms = elapsed_ms(t_cg);
+    crate::timings::record_ms("fcu.codegen_and_link_total", codegen_and_link_ms);
 
     let shard_exe = link_res
         .test_shard_outputs
@@ -1911,6 +1942,7 @@ pub fn test_path_fcu(
         });
     }
     let run_tests_ms = elapsed_ms(t_run);
+    crate::timings::record_ms("fcu.run_tests", run_tests_ms);
 
     Ok(FcuTestReport {
         entry_path: entry.to_path_buf(),
@@ -2312,16 +2344,238 @@ fn lower_reachable_mono_units(
         }
     }
 
+    let mono_jobs = fcu.num_threads().clamp(1, fcu::MAX_THREADS);
+
+    let lower_one_key = |pt: &mut PerThread<'_>, key: MonoKey| -> Result<Option<IirUnit>, String> {
+        let orig_meta = fcu.decls.meta(key.decl).copied();
+        let orig_type_args: Vec<TermId> = fcu.pool.term_slice(key.type_args).into_iter().collect();
+
+        // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
+        let (target_decl, concrete_type_args, is_trait_redirect) =
+            if let Some((impl_method, impl_args)) =
+                resolve_trait_method_target(pt, exec, key.decl, &orig_type_args)
+            {
+                (impl_method, impl_args, impl_method != key.decl)
+            } else {
+                (key.decl, orig_type_args, false)
+            };
+
+        let target_meta = fcu.decls.meta(target_decl).copied().or(orig_meta);
+        let Some(meta) = target_meta else {
+            return Ok(None);
+        };
+
+        // Skip non-function declarations (types, consts, statics) and bodyless C-ABI externs.
+        if !matches!(
+            meta.kind,
+            DeclKind::Function | DeclKind::Method | DeclKind::Test | DeclKind::OpenFn
+        ) {
+            return Ok(None);
+        }
+        if meta.flags.contains(DeclFlags::C_ABI)
+            && exec
+                .load_decl_hir(fcu, target_decl)
+                .is_none_or(|(_, item)| {
+                    matches!(
+                        item.kind,
+                        fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
+                    )
+                })
+        {
+            return Ok(None);
+        }
+
+        let is_default_alloc = env_shape_is_default_allocator(key.env_shape);
+        let use_cached_mono = !is_trait_redirect
+            && concrete_type_args.is_empty()
+            && key.env_shape == RuntimeEnvShapeId::EMPTY;
+
+        // Obtain concrete `BodyIr` and `FnVerificationSummary` for this specialization.
+        let (body_arc, summary) = if use_cached_mono {
+            let live_handle = fcu.decls.bodies.get(target_decl.0);
+            let body_opt = if live_handle.is_live() {
+                fcu.body_store.get(live_handle)
+            } else {
+                None
+            };
+            let body = match body_opt {
+                Some(b) => b,
+                None => match pt.drive_unit(fcu::AnalUnit::fn_body(target_decl), exec) {
+                    Ok(raw_h) => {
+                        let h = fcu::BodyIrHandle(raw_h);
+                        if h.is_live() {
+                            match fcu.body_store.get(h) {
+                                Some(b) => b,
+                                None => return Ok(None),
+                            }
+                        } else {
+                            return Ok(None); // bodyless extern / declaration
+                        }
+                    }
+                    Err(e) => {
+                        let path = fcu
+                            .cold_meta
+                            .decl_path(target_decl)
+                            .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                        let diag_detail = fcu
+                            .diags
+                            .sorted_diagnostics()
+                            .into_iter()
+                            .filter(|d| d.severity == fcu::Severity::Error)
+                            .map(|d| d.message)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(format!(
+                            "failed to elaborate body of `{path}` during mono lowering: {e:?} ({diag_detail})"
+                        ));
+                    }
+                },
+            };
+            let sum = fcu
+                .decls
+                .verify_summaries
+                .get(target_decl.0)
+                .and_then(|sid| fcu.summaries.get(*sid))
+                .copied()
+                .unwrap_or_else(|| {
+                    let sid = exec.verify_specialized_body(pt, target_decl, &body);
+                    fcu.summaries
+                        .get(sid)
+                        .copied()
+                        .unwrap_or_else(FnVerificationSummary::zeroed)
+                });
+            (body, sum)
+        } else {
+            let body = {
+                let _t = crate::timings::phase("mono.elab_spec");
+                match exec.elaborate_specialized_fn_body(
+                    pt,
+                    target_decl,
+                    &concrete_type_args,
+                    is_default_alloc,
+                ) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return Ok(None),
+                    Err(e) => {
+                        let path = fcu
+                            .cold_meta
+                            .decl_path(target_decl)
+                            .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                        let diag_msg = if let fcu::ElabError::Failed(did) = e {
+                            fcu.diags
+                                .sorted_diagnostics()
+                                .into_iter()
+                                .rev()
+                                .find(|d| d.id == did)
+                                .map(|d| format!(" ({})", d.message))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!(
+                            "failed to specialize `{path}` with {} type arg(s): {e:?}{diag_msg}",
+                            concrete_type_args.len()
+                        ));
+                    }
+                }
+            };
+            let sid = {
+                let _t = crate::timings::phase("mono.verify_spec");
+                exec.verify_specialized_body(pt, target_decl, &body)
+            };
+            let sum = fcu
+                .summaries
+                .get(sid)
+                .copied()
+                .unwrap_or_else(FnVerificationSummary::zeroed);
+            (body, sum)
+        };
+
+        // Skip comptime/normal-form/spec bodies if accidentally enqueued.
+        if matches!(
+            body_arc.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        ) || body_arc.header.safety() == Some(body_ir::SafetyLevel::Spec)
+        {
+            return Ok(None);
+        }
+
+        let is_test_unit = meta.kind == DeclKind::Test || seed_decls.contains(&key.decl);
+        let lower_key = if is_trait_redirect {
+            let args_slice = if concrete_type_args.is_empty() {
+                fcu::ExtraSlice::EMPTY
+            } else {
+                fcu.pool.alloc_term_slice(pt.tid, &concrete_type_args)
+            };
+            MonoKey::new(target_decl, args_slice, key.env_shape)
+        } else {
+            key
+        };
+
+        let mut unit = {
+            let _t = crate::timings::phase("mono.lower_iir");
+            lower_mono_unit(pt, lower_key, (*body_arc).as_ref(), &summary).map_err(|diag_id| {
+                let path = fcu
+                    .cold_meta
+                    .decl_path(target_decl)
+                    .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                let msg = fcu
+                    .diags
+                    .sorted_diagnostics()
+                    .into_iter()
+                    .rev()
+                    .find(|d| d.id == diag_id)
+                    .map(|d| d.message)
+                    .unwrap_or_else(|| format!("diag#{}", diag_id.0));
+                format!("fcu_iir lowering failed for `{path}`: {msg}")
+            })?
+        };
+
+        // Ensure `is_test` flag matches owner so tests stay in `CguKind::TestShard`.
+        if is_test_unit {
+            unit.link_attrs.is_test = true;
+        }
+
+        // Rewrite trait-method callees in-place to their concrete `impl` method `MonoKey`s
+        // so `plan_cgus` and `CguSymbolResolver` link directly against the lowered `IirUnit`!
+        {
+            let _t_callees = crate::timings::phase("mono.resolve_callees");
+            let mut callees_rewritten = false;
+            for callee in &mut unit.callees {
+                let c_args: Vec<TermId> =
+                    fcu.pool.term_slice(callee.type_args).into_iter().collect();
+                if let Some((impl_method, impl_args)) =
+                    resolve_trait_method_target(pt, exec, callee.decl, &c_args)
+                {
+                    if impl_method != callee.decl {
+                        let args_slice = if impl_args.is_empty() {
+                            fcu::ExtraSlice::EMPTY
+                        } else {
+                            fcu.pool.alloc_term_slice(pt.tid, &impl_args)
+                        };
+                        *callee = MonoKey::new(impl_method, args_slice, callee.env_shape);
+                        callees_rewritten = true;
+                    }
+                }
+            }
+            if callees_rewritten {
+                unit.recompute_hashes(fcu);
+            }
+        }
+        Ok(Some(unit))
+    };
+
     loop {
         let mut progressed = false;
 
+        // Drain the entire current wave deterministically, checking recursion & instantiation limits.
+        let mut wave: Vec<MonoKey> = Vec::new();
         while let Some(key) = worklist.pop_mono() {
             progressed = true;
             let orig_meta = fcu.decls.meta(key.decl).copied();
             let orig_type_args: Vec<TermId> =
                 fcu.pool.term_slice(key.type_args).into_iter().collect();
 
-            // Guard against unbounded polymorphic recursion (`fn boom<T>(x: T) { boom<*T>(x.ref) }`).
             let max_arg_depth = orig_type_args
                 .iter()
                 .map(|&t| term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1))
@@ -2349,216 +2603,71 @@ fn lower_reachable_mono_units(
                     "monomorphization limit exceeded for `{fn_name}`: generated more than {MAX_MONO_PER_DECL} distinct instantiations (possible infinite polymorphic recursion)"
                 ));
             }
+            wave.push(key);
+        }
 
-            // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
-            let (target_decl, concrete_type_args, is_trait_redirect) =
-                if let Some((impl_method, impl_args)) =
-                    resolve_trait_method_target(&mut pt, exec, key.decl, &orig_type_args)
-                {
-                    (impl_method, impl_args, impl_method != key.decl)
+        if !wave.is_empty() {
+            let worker_count = mono_jobs.min(wave.len());
+            let wave_results: Vec<Result<Option<IirUnit>, String>> =
+                if worker_count <= 1 || wave.len() <= 2 {
+                    wave.iter().map(|&k| lower_one_key(&mut pt, k)).collect()
                 } else {
-                    (key.decl, orig_type_args, false)
-                };
-
-            let target_meta = fcu.decls.meta(target_decl).copied().or(orig_meta);
-            let Some(meta) = target_meta else {
-                continue;
-            };
-
-            // Skip non-function declarations (types, consts, statics) and bodyless C-ABI externs.
-            if !matches!(
-                meta.kind,
-                DeclKind::Function | DeclKind::Method | DeclKind::Test | DeclKind::OpenFn
-            ) {
-                continue;
-            }
-            if meta.flags.contains(DeclFlags::C_ABI)
-                && exec
-                    .load_decl_hir(fcu, target_decl)
-                    .is_none_or(|(_, item)| {
-                        matches!(
-                            item.kind,
-                            fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
-                        )
-                    })
-            {
-                continue;
-            }
-
-            let is_default_alloc = env_shape_is_default_allocator(key.env_shape);
-            let use_cached_mono = !is_trait_redirect
-                && concrete_type_args.is_empty()
-                && key.env_shape == RuntimeEnvShapeId::EMPTY;
-
-            // Obtain concrete `BodyIr` and `FnVerificationSummary` for this specialization.
-            let (body_arc, summary) = if use_cached_mono {
-                let live_handle = fcu.decls.bodies.get(target_decl.0);
-                let body_opt = if live_handle.is_live() {
-                    fcu.body_store.get(live_handle)
-                } else {
-                    None
-                };
-                let body = match body_opt {
-                    Some(b) => b,
-                    None => match pt.drive_unit(fcu::AnalUnit::fn_body(target_decl), exec) {
-                        Ok(raw_h) => {
-                            let h = fcu::BodyIrHandle(raw_h);
-                            if h.is_live() {
-                                match fcu.body_store.get(h) {
-                                    Some(b) => b,
-                                    None => continue,
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    let next_idx = AtomicUsize::new(0);
+                    let slots: Vec<std::sync::Mutex<Option<Result<Option<IirUnit>, String>>>> = (0
+                        ..wave.len())
+                        .map(|_| std::sync::Mutex::new(None))
+                        .collect();
+                    let wave_ref = &wave;
+                    let slots_ref = &slots;
+                    let lower_ref = &lower_one_key;
+                    std::thread::scope(|scope| {
+                        for w in 1..worker_count {
+                            let next_ref = &next_idx;
+                            scope.spawn(move || {
+                                let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
+                                loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= wave_ref.len() {
+                                        break;
+                                    }
+                                    let res = lower_ref(&mut w_pt, wave_ref[idx]);
+                                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(res);
                                 }
-                            } else {
-                                continue; // bodyless extern / declaration
+                            });
+                        }
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= wave_ref.len() {
+                                break;
                             }
+                            let res = lower_ref(&mut pt, wave_ref[idx]);
+                            *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                         }
-                        Err(e) => {
-                            let path = fcu
-                                .cold_meta
-                                .decl_path(target_decl)
-                                .unwrap_or_else(|| format!("decl#{}", target_decl.0));
-                            let diag_detail = fcu
-                                .diags
-                                .sorted_diagnostics()
-                                .into_iter()
-                                .filter(|d| d.severity == fcu::Severity::Error)
-                                .map(|d| d.message)
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            return Err(format!(
-                                "failed to elaborate body of `{path}` during mono lowering: {e:?} ({diag_detail})"
-                            ));
-                        }
-                    },
-                };
-                let sum = fcu
-                    .decls
-                    .verify_summaries
-                    .get(target_decl.0)
-                    .and_then(|sid| fcu.summaries.get(*sid))
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let sid = exec.verify_specialized_body(&mut pt, target_decl, &body);
-                        fcu.summaries
-                            .get(sid)
-                            .copied()
-                            .unwrap_or_else(FnVerificationSummary::zeroed)
                     });
-                (body, sum)
-            } else {
-                let body = match exec.elaborate_specialized_fn_body(
-                    &mut pt,
-                    target_decl,
-                    &concrete_type_args,
-                    is_default_alloc,
-                ) {
-                    Ok(Some(b)) => b,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        let path = fcu
-                            .cold_meta
-                            .decl_path(target_decl)
-                            .unwrap_or_else(|| format!("decl#{}", target_decl.0));
-                        let diag_msg = if let fcu::ElabError::Failed(did) = e {
-                            fcu.diags
-                                .sorted_diagnostics()
-                                .into_iter()
-                                .rev()
-                                .find(|d| d.id == did)
-                                .map(|d| format!(" ({})", d.message))
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        return Err(format!(
-                            "failed to specialize `{path}` with {} type arg(s): {e:?}{diag_msg}",
-                            concrete_type_args.len()
-                        ));
-                    }
-                };
-                let sid = exec.verify_specialized_body(&mut pt, target_decl, &body);
-                let sum = fcu
-                    .summaries
-                    .get(sid)
-                    .copied()
-                    .unwrap_or_else(FnVerificationSummary::zeroed);
-                (body, sum)
-            };
-
-            // Skip comptime/normal-form/spec bodies if accidentally enqueued.
-            if matches!(
-                body_arc.header.phase(),
-                Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
-            ) || body_arc.header.safety() == Some(body_ir::SafetyLevel::Spec)
-            {
-                continue;
-            }
-
-            let is_test_unit = meta.kind == DeclKind::Test || seed_decls.contains(&key.decl);
-            let lower_key = if is_trait_redirect {
-                let args_slice = if concrete_type_args.is_empty() {
-                    fcu::ExtraSlice::EMPTY
-                } else {
-                    fcu.pool.alloc_term_slice(pt.tid, &concrete_type_args)
-                };
-                MonoKey::new(target_decl, args_slice, key.env_shape)
-            } else {
-                key
-            };
-
-            let mut unit = lower_mono_unit(&mut pt, lower_key, (*body_arc).as_ref(), &summary)
-                .map_err(|diag_id| {
-                    let path = fcu
-                        .cold_meta
-                        .decl_path(target_decl)
-                        .unwrap_or_else(|| format!("decl#{}", target_decl.0));
-                    let msg = fcu
-                        .diags
-                        .sorted_diagnostics()
+                    slots
                         .into_iter()
-                        .rev()
-                        .find(|d| d.id == diag_id)
-                        .map(|d| d.message)
-                        .unwrap_or_else(|| format!("diag#{}", diag_id.0));
-                    format!("fcu_iir lowering failed for `{path}`: {msg}")
-                })?;
+                        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap())
+                        .collect()
+                };
 
-            // Ensure `is_test` flag matches owner so tests stay in `CguKind::TestShard`.
-            if is_test_unit {
-                unit.link_attrs.is_test = true;
-            }
-
-            // Rewrite trait-method callees in-place to their concrete `impl` method `MonoKey`s
-            // so `plan_cgus` and `CguSymbolResolver` link directly against the lowered `IirUnit`!
-            let mut callees_rewritten = false;
-            for callee in &mut unit.callees {
-                let c_args: Vec<TermId> =
-                    fcu.pool.term_slice(callee.type_args).into_iter().collect();
-                if let Some((impl_method, impl_args)) =
-                    resolve_trait_method_target(&mut pt, exec, callee.decl, &c_args)
-                {
-                    if impl_method != callee.decl {
-                        let args_slice = if impl_args.is_empty() {
-                            fcu::ExtraSlice::EMPTY
-                        } else {
-                            fcu.pool.alloc_term_slice(pt.tid, &impl_args)
-                        };
-                        *callee = MonoKey::new(impl_method, args_slice, callee.env_shape);
-                        callees_rewritten = true;
-                    }
+            // Commit wave results in exact deterministic wave order!
+            for res in wave_results {
+                let Some(unit) = res? else {
+                    continue;
+                };
+                for &callee in &unit.callees {
+                    worklist.enqueue_mono(&fcu.pool, callee);
                 }
-                worklist.enqueue_mono(&fcu.pool, *callee);
+                for &dg in &unit.drop_glues {
+                    worklist.record_drop_glue(&fcu.pool, dg);
+                }
+                for &vt in &unit.vtables {
+                    worklist.record_vtable(&fcu.pool, vt);
+                }
+                units.push(unit);
             }
-            if callees_rewritten {
-                unit.recompute_hashes(fcu);
-            }
-            for &dg in &unit.drop_glues {
-                worklist.record_drop_glue(&fcu.pool, dg);
-            }
-            for &vt in &unit.vtables {
-                worklist.record_vtable(&fcu.pool, vt);
-            }
-            units.push(unit);
         }
 
         // Drain newly discovered `DropGlueRoot`s and synthesize their `_FL_drop_glue_<hex16>` units
@@ -2591,8 +2700,14 @@ fn lower_reachable_mono_units(
 
     // Run closed `inline effect` joint inlining & handler elimination before CGU planning,
     // then populate callee effect rows for Evidence Passing ABI.
-    let _ = fcu_iir::optimize_inline_effects(fcu, &mut units);
-    fcu_iir::populate_callee_effect_rows(fcu, &mut units);
+    {
+        let _t = crate::timings::phase("fcu.inline_effects");
+        let _ = fcu_iir::optimize_inline_effects(fcu, &mut units);
+    }
+    {
+        let _t = crate::timings::phase("fcu.populate_callee_effect_rows");
+        fcu_iir::populate_callee_effect_rows(fcu, &mut units);
+    }
 
     Ok(LoweredMonoBatch {
         units,
