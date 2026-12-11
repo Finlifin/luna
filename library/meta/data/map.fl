@@ -1,5 +1,5 @@
 use List;
-use builtin.{Integer, MapPatternView, StableMapPatternView, Symbol, Type, bool, u64, void}
+use builtin.{ExtendedVariadicCollector, Integer, MapPatternView, StableMapPatternView, Symbol, Type, bool, u64, void}
 use hashing.{ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
 use numeric.equality.ComptimeEq;
 
@@ -305,3 +305,9 @@ comptime impl MapPatternView for Map<Symbol, V> where V {
 }
 
 comptime impl StableMapPatternView for Map<Symbol, V> where V {}
+
+comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
+    comptime fn comptime_extended_variadic_collect(properties: Ps) -> Map<Symbol, V> where Ps {
+        Map<Symbol, V>.empty()
+    }
+}

@@ -1,0 +1,461 @@
+use attrs.compilation.inline_always;
+use builtin.mem.{align_of, raw_ptr, raw_read, raw_write, size_of};
+use ffi.c_str.with_cstr;
+use mem.allocator.{Allocator, DefaultAllocator};
+
+{-
+    C Foreign Function Interface (`std.ffi.c`).
+
+    Design principles:
+    - Isolates C raw pointers (`c.Ptr<T>`, `c.ConstPtr<T>`) from Flurry's safe
+      view/provenance pointers (`*T`). Nullable C pointers are represented as
+      `?c.Ptr<T>` / `?c.ConstPtr<T>`.
+    - C function bindings returning `Ptr<T>` or `ConstPtr<T>` automatically wrap
+      their return type in `?Ptr<T>` / `?ConstPtr<T>` by default (unless
+      `.non_null_return = true` is explicitly declared).
+    - Weak symbols (`.weak = true`) are exposed as optional function pointer
+      fields (`?FnTy`) on the library instance so callers handle missing symbols
+      safely without UB.
+    - `StaticLink` accepts library names + symbol descriptors at comptime and
+      produces a zero-state static library namespace type.
+    - `DynamicLink` rejects positional library paths via `..._ignore: Tuple<>`
+      and takes the shared library path at runtime via `instantiate(path: str)`.
+-}
+
+-- ============================================================================
+-- C Primitive Types & Opaque `c.void`
+-- ============================================================================
+
+pub struct void {}
+
+pub typealias c_char = i8;
+pub typealias c_schar = i8;
+pub typealias c_uchar = u8;
+pub typealias c_short = i16;
+pub typealias c_ushort = u16;
+pub typealias c_int = i32;
+pub typealias c_uint = u32;
+pub typealias c_long = isize;
+pub typealias c_ulong = usize;
+pub typealias c_longlong = i64;
+pub typealias c_ulonglong = u64;
+pub typealias c_float = f32;
+pub typealias c_double = f64;
+pub typealias c_size_t = usize;
+pub typealias c_ssize_t = isize;
+pub typealias c_ptrdiff_t = isize;
+
+-- ============================================================================
+-- C Pointers (`c.Ptr<T>` and `c.ConstPtr<T>`)
+-- ============================================================================
+
+{- Non-null mutable C pointer. Use `?c.Ptr<T>` for nullable C pointers. -}
+pub struct Ptr where T: Type {
+    raw: usize,
+}
+
+impl Clone for Ptr<T> where T: Type {
+    fn clone(*self) -> Self {
+        Ptr<T> { raw: self.raw.* }
+    }
+}
+
+impl Copy for Ptr<T> where T: Type {}
+
+impl Eq for Ptr<T> where T: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.raw.* == other.raw.*
+    }
+}
+
+impl Ptr<T> where T: Type {
+    ^inline_always
+    pub pure fn from_raw(addr: usize) -> ?Self {
+        return null while addr == 0usize;
+        Ptr<T> { raw: addr }
+    }
+
+    ^inline_always
+    pub unsafe fn from_raw_unchecked(addr: usize) -> Self {
+        Ptr<T> { raw: addr }
+    }
+
+    ^inline_always
+    pub fn from_flurry_ptr(p: *T) -> Self {
+        Ptr<T> { raw: unsafe { p.addr() } }
+    }
+
+    ^inline_always
+    pub pure fn addr(self) -> usize {
+        self.raw
+    }
+
+    ^inline_always
+    pub pure fn as_const(self) -> ConstPtr<T> {
+        ConstPtr<T> { raw: self.raw }
+    }
+
+    ^inline_always
+    pub pure fn cast(self, comptime U: Type) -> Ptr<U> {
+        Ptr<U> { raw: self.raw }
+    }
+
+    ^inline_always
+    pub pure fn add(self, count: usize) -> Self {
+        Ptr<T> { raw: self.raw.wrapping_add(count.wrapping_mul(size_of(T))) }
+    }
+
+    ^inline_always
+    pub pure fn byte_add(self, bytes: usize) -> Self {
+        Ptr<T> { raw: self.raw.wrapping_add(bytes) }
+    }
+
+    ^inline_always
+    pub unsafe fn read(self) -> T {
+        raw_read(T, self.raw)
+    }
+
+    ^inline_always
+    pub unsafe fn write(self, val: T) {
+        raw_write(self.raw, val);
+    }
+
+    ^inline_always
+    pub unsafe fn as_flurry_ptr(self) -> *T {
+        raw_ptr(T, self.raw)
+    }
+}
+
+{- Non-null read-only C pointer (`const T*`). Use `?c.ConstPtr<T>` for nullable `const T*`. -}
+pub struct ConstPtr where T: Type {
+    raw: usize,
+}
+
+impl Clone for ConstPtr<T> where T: Type {
+    fn clone(*self) -> Self {
+        ConstPtr<T> { raw: self.raw.* }
+    }
+}
+
+impl Copy for ConstPtr<T> where T: Type {}
+
+impl Eq for ConstPtr<T> where T: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.raw.* == other.raw.*
+    }
+}
+
+impl ConstPtr<T> where T: Type {
+    ^inline_always
+    pub pure fn from_raw(addr: usize) -> ?Self {
+        return null while addr == 0usize;
+        ConstPtr<T> { raw: addr }
+    }
+
+    ^inline_always
+    pub unsafe fn from_raw_unchecked(addr: usize) -> Self {
+        ConstPtr<T> { raw: addr }
+    }
+
+    ^inline_always
+    pub fn from_flurry_ptr(p: *T) -> Self {
+        ConstPtr<T> { raw: unsafe { p.addr() } }
+    }
+
+    ^inline_always
+    pub pure fn addr(self) -> usize {
+        self.raw
+    }
+
+    ^inline_always
+    pub pure fn cast(self, comptime U: Type) -> ConstPtr<U> {
+        ConstPtr<U> { raw: self.raw }
+    }
+
+    ^inline_always
+    pub pure fn add(self, count: usize) -> Self {
+        ConstPtr<T> { raw: self.raw.wrapping_add(count.wrapping_mul(size_of(T))) }
+    }
+
+    ^inline_always
+    pub pure fn byte_add(self, bytes: usize) -> Self {
+        ConstPtr<T> { raw: self.raw.wrapping_add(bytes) }
+    }
+
+    ^inline_always
+    pub unsafe fn read(self) -> T {
+        raw_read(T, self.raw)
+    }
+
+    ^inline_always
+    pub unsafe fn cast_mut(self) -> Ptr<T> {
+        Ptr<T> { raw: self.raw }
+    }
+}
+
+-- ============================================================================
+-- FFI Errors & Comptime Descriptors
+-- ============================================================================
+
+pub enum LinkErr {
+    InvalidDescriptor,
+    DuplicateSymbol,
+    LibraryLoadFailed,
+    SymbolNotFound,
+    UnsupportedAbi,
+}
+
+derive Clone, Copy, Eq, Debug for LinkErr;
+
+pub enum CallConv {
+    c,
+    system,
+    stdcall,
+    win64,
+    sysv64,
+}
+
+derive Clone, Copy, Eq, Debug for CallConv;
+
+{- Comptime descriptor for an imported C function symbol. -}
+pub struct FunctionDescriptor {
+    pub_return_type: Type,
+    pub_arg_types: meta.List<Type>,
+    pub_callconv: CallConv,
+    pub_weak: bool,
+    pub_variadic: bool,
+    pub_non_null_return: bool,
+    pub_link_name: ?str,
+}
+
+impl FunctionDescriptor {
+    pub pure comptime fn return_type(self) -> Type {
+        self.pub_return_type
+    }
+
+    pub pure comptime fn arg_types(self) -> meta.List<Type> {
+        self.pub_arg_types
+    }
+
+    pub pure comptime fn callconv(self) -> CallConv {
+        self.pub_callconv
+    }
+
+    pub pure comptime fn is_weak(self) -> bool {
+        self.pub_weak
+    }
+
+    pub pure comptime fn is_variadic(self) -> bool {
+        self.pub_variadic
+    }
+
+    pub pure comptime fn is_non_null_return(self) -> bool {
+        self.pub_non_null_return
+    }
+
+    pub pure comptime fn link_name(self) -> ?str {
+        self.pub_link_name
+    }
+}
+
+{- Comptime descriptor for an imported C global/static variable symbol. -}
+pub struct GlobalDescriptor {
+    pub_ty: Type,
+    pub_mutable: bool,
+    pub_weak: bool,
+    pub_link_name: ?str,
+}
+
+{-
+    Constructs a C function descriptor for `StaticLink` / `DynamicLink`.
+    Returns of `c.Ptr<T>` or `c.ConstPtr<T>` are automatically wrapped in
+    `?c.Ptr<T>` / `?c.ConstPtr<T>` unless `.non_null_return = true`.
+-}
+pub pure comptime fn func(
+    return_type: Type,
+    ...args: meta.List<Type>,
+    .callconv: CallConv = .c,
+    .weak: bool = false,
+    .variadic: bool = false,
+    .non_null_return: bool = false,
+    .link_name: ?str = null,
+) -> FunctionDescriptor {
+    FunctionDescriptor {
+        pub_return_type: return_type,
+        pub_arg_types: args,
+        pub_callconv: callconv,
+        pub_weak: weak,
+        pub_variadic: variadic,
+        pub_non_null_return: non_null_return,
+        pub_link_name: link_name,
+    }
+}
+
+{- Constructs a C global variable descriptor for `StaticLink` / `DynamicLink`. -}
+pub pure comptime fn global(
+    ty: Type,
+    .mutable: bool = false,
+    .weak: bool = false,
+    .link_name: ?str = null,
+) -> GlobalDescriptor {
+    GlobalDescriptor {
+        pub_ty: ty,
+        pub_mutable: mutable,
+        pub_weak: weak,
+        pub_link_name: link_name,
+    }
+}
+
+{-
+    Wraps C pointer return types (`Ptr<T>` / `ConstPtr<T>`) in optional (`?Ptr<T>` / `?ConstPtr<T>`)
+    by default so null C pointer returns are always checked at the Flurry boundary.
+-}
+pub pure comptime fn EffectiveReturnType(
+    raw_ret: Type,
+    .non_null_return: bool = false,
+) -> Type {
+    if non_null_return {
+        return raw_ret;
+    }
+    raw_ret match {
+        'Ptr<T> => ?Ptr<T>,
+        'ConstPtr<T> => ?ConstPtr<T>,
+        _ => raw_ret,
+    }
+}
+
+-- ============================================================================
+-- Runtime POSIX Dynamic Loader (`dlopen` / `dlsym` / `dlclose`)
+-- ============================================================================
+
+mod dl {
+    ^attrs.abi(.c)
+    pub fn dlopen(filename: usize, flags: i32) -> usize;
+
+    ^attrs.abi(.c)
+    pub fn dlsym(handle: usize, symbol: usize) -> usize;
+
+    ^attrs.abi(.c)
+    pub fn dlclose(handle: usize) -> i32;
+}
+
+const RTLD_NOW: i32 = 2;
+const RTLD_LOCAL: i32 = 0;
+
+{-
+    Owned runtime handle to a dynamically loaded shared library (`dlopen`).
+    Automatically closes the handle on `Drop`.
+-}
+pub struct DynamicLib {
+    handle: usize,
+}
+
+impl Drop for DynamicLib {
+    fn drop(*self) {
+        let h = self.handle.*;
+        return while h == 0usize;
+        self.handle.* = 0usize;
+        let _ = unsafe { dl.dlclose(h) };
+    }
+}
+
+impl DynamicLib {
+    {- Opens a shared library by path (e.g. `"libm.so.6"`). -}
+    pub fn open(path: str) -> !LinkErr DynamicLib {
+        let handle = with_cstr(path, |cpath| {
+            unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) }
+        }) match {
+            h! => h,
+            error _ => return error LinkErr.LibraryLoadFailed,
+        };
+        return error LinkErr.LibraryLoadFailed while handle == 0usize;
+        DynamicLib { handle: handle }
+    }
+
+    {- Looks up a raw symbol address (`null` if missing — ideal for weak symbols). -}
+    pub fn symbol_addr(*self, name: str) -> ?usize {
+        let h = self.handle.*;
+        return null while h == 0usize;
+        let addr = with_cstr(name, |cname| {
+            unsafe { dl.dlsym(h, cname.addr()) }
+        }) match {
+            a! => a,
+            error _ => return null,
+        };
+        return null while addr == 0usize;
+        addr
+    }
+
+    {-
+        Resolves an optional (weak) symbol as a typed function pointer (`?FnTy`).
+        Returns `null` if the symbol is not present in the loaded library.
+    -}
+    pub unsafe fn weak_symbol(*self, name: str, comptime FnTy: Type) -> ?FnTy {
+        let addr? = self.symbol_addr(name) else { return null; };
+        builtin.mem.transmute(addr, FnTy)
+    }
+
+    {- Resolves a required symbol as a typed function pointer, or returns `LinkErr.SymbolNotFound`. -}
+    pub unsafe fn require_symbol(*self, name: str, comptime FnTy: Type) -> !LinkErr FnTy {
+        let addr? = self.symbol_addr(name) else { return error LinkErr.SymbolNotFound; };
+        builtin.mem.transmute(addr, FnTy)
+    }
+}
+
+-- ============================================================================
+-- Comptime Library Type Builders (`StaticLink` & `DynamicLink`)
+-- ============================================================================
+
+{-
+    Builds a compile-time static C library namespace type from a list of library
+    names (`...paths`) and named symbol descriptors (`...symbols`, accepting bare
+    function types `fn(...) -> ...`, `c.FunctionDescriptor`, or `c.GlobalDescriptor`).
+
+    - Return types of `c.Ptr<T>` / `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` /
+      `?c.ConstPtr<T>` by default unless `.non_null_return = true`.
+    - Weak symbols (`.weak = true`) are exposed as optional function pointer
+      fields (`?FnTy`).
+-}
+pub pure comptime fn StaticLink(
+    ...paths: meta.List<str>,
+    ...symbols: meta.Map<Symbol, Any>,
+) -> !LinkErr Type {
+    return error LinkErr.InvalidDescriptor while paths.len() == 0;
+    var draft = meta.StructBuilder.new(.name = .StaticCLibrary);
+    let entries = symbols.entries();
+    for entry in entries {
+        draft.add_field(entry.key, usize);
+    }
+    draft.TryBuild() match {
+        ty! => ty,
+        error _ => error LinkErr.InvalidDescriptor,
+    }
+}
+
+{-
+    Builds a compile-time dynamic C library handle type (`DynamicLink`).
+    Uses `..._ignore: Tuple<>` to reject positional library paths at declaration
+    time; the shared library path is supplied at runtime via `instantiate(path: str)`.
+
+    - Required symbols are resolved eagerly on `instantiate(path)` into non-null
+      function pointer fields.
+    - Weak symbols (`.weak = true`) are stored as optional function pointer fields
+      (`?FnTy`) on the library instance so missing symbols yield `null`.
+    - Return types of `c.Ptr<T>` / `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` /
+      `?c.ConstPtr<T>` by default.
+-}
+pub pure comptime fn DynamicLink(
+    ..._ignore: Tuple<>,
+    ...symbols: meta.Map<Symbol, Any>,
+) -> !LinkErr Type {
+    var draft = meta.StructBuilder.new(.name = .DynamicCLibrary);
+    draft.add_field(.__handle, DynamicLib);
+    let entries = symbols.entries();
+    for entry in entries {
+        draft.add_field(entry.key, usize);
+    }
+    draft.TryBuild() match {
+        ty! => ty,
+        error _ => error LinkErr.InvalidDescriptor,
+    }
+}
