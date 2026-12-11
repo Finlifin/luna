@@ -1202,6 +1202,12 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     vals.ref.push(179.99999999999997)! {
         _ => fail(),
     }
+    vals.ref.push(10024691.267802468)! {
+        _ => fail(),
+    } -- dp == 8 (17-digit decimal point at byte 8 boundary)
+    vals.ref.push(10000000.12345678)! {
+        _ => fail(),
+    } -- dp == 8 (16-digit decimal point at byte 8 boundary)
     vals.ref.push(1.0e20)! {
         _ => fail(),
     }

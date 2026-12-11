@@ -668,6 +668,11 @@ unsafe fn write_sci_exp(cur_in: *u8, sci_exp: i32) -> *u8 {
 
 ^inline_always
 unsafe fn write_8digits_with_dot(dst: *u8, w: u64, dp: usize) {
+    if dp == 8usize {
+        dst.write_padding(0, w, .aligned = false);
+        dst.padding_add(8usize).* = 46u8;
+        return;
+    }
     let sh = dp.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
     let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64)'bitvec;
     let hi_mask = not lo_mask;
