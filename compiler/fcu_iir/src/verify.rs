@@ -1028,12 +1028,25 @@ impl<'a> VerifyCtx<'a> {
                 arms,
             } => {
                 self.check_inst_ref(id, *value);
-                // Strictly verify ErrorElim never consumes an algebraic effect Computation!
+                // Strictly verify ErrorElim never consumes a pure algebraic effect Computation
+                // (effect-wrapped error results like `#Clock !IdErr Uuid` share the inner ErrorResult ABI).
                 if value.is_some() && value.index() < u.tys.len() {
-                    if matches!(
-                        pool.view(u.tys[value.index()].core),
-                        TermData::Computation { .. }
-                    ) {
+                    let mut cur = u.tys[value.index()].core;
+                    let mut was_comp = false;
+                    for _ in 0..8 {
+                        if let TermData::Computation { result, .. } = pool.view(cur) {
+                            was_comp = true;
+                            cur = result;
+                        } else {
+                            break;
+                        }
+                    }
+                    if was_comp
+                        && !matches!(
+                            pool.view(cur),
+                            TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
+                        )
+                    {
                         self.errors
                             .push(IirVerifyError::ErrorEffectAbiContamination {
                                 location: format!("inst[{}] (error-elim)", id.0),
@@ -1768,10 +1781,23 @@ impl<'a> VerifyCtx<'a> {
     }
 
     fn effect_in_unit_row(&self, op_decl: DeclId) -> bool {
-        match self.fcu.pool.view(self.unit.effect_row) {
-            TermData::Computation { effects, .. } => effects.iter().any(|op| op.decl == op_decl),
-            _ => false,
+        let parent_eff = self.fcu.decls.meta(op_decl).and_then(|m| m.parent.get());
+        let mut cur = self.unit.effect_row;
+        for _ in 0..8 {
+            match self.fcu.pool.view(cur) {
+                TermData::Computation { effects, result } => {
+                    if effects
+                        .iter()
+                        .any(|op| op.decl == op_decl || parent_eff == Some(op.decl))
+                    {
+                        return true;
+                    }
+                    cur = result;
+                }
+                _ => break,
+            }
         }
+        false
     }
 }
 

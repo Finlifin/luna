@@ -5622,13 +5622,21 @@ fn elaborate_effect_handle_expr(
     let (comp_e, comp_ty) = comp_res?;
     let (handled_res_ty, comp_effects): (TypeRef, SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>) =
         match elab.pool().view(comp_ty.core) {
-            TermData::Computation { effects, result } => (
-                TypeRef::new(result, comp_ty.env),
-                effects
-                    .into_iter()
-                    .map(|op| (op.decl, op.args.iter().copied().collect()))
-                    .collect(),
-            ),
+            TermData::Computation { .. } => {
+                let mut effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+                let mut cur = comp_ty.core;
+                for _ in 0..8 {
+                    if let TermData::Computation { effects, result } = elab.pool().view(cur) {
+                        for op in effects {
+                            effs.push((op.decl, op.args.iter().copied().collect()));
+                        }
+                        cur = result;
+                    } else {
+                        break;
+                    }
+                }
+                (TypeRef::new(cur, comp_ty.env), effs)
+            }
             TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. } => {
                 let diag = elab.emit_error(
                     span,

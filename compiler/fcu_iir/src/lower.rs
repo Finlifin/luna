@@ -408,11 +408,51 @@ impl<'a> UnitLowerer<'a> {
                     ret_ty = TypeRef::new(sig_ret, ret_ty.env);
                 }
             }
-            if let TermData::Computation { effects, result } = self.fcu.pool.view(ret_ty.core) {
-                if self.unit.effect_row == TermId::EMPTY_ROW && !effects.is_empty() {
-                    self.unit.effect_row = ret_ty.core;
+            if matches!(self.fcu.pool.view(ret_ty.core), TermData::Computation { .. }) {
+                let mut flat_effects: Vec<(DeclId, Vec<TermId>)> = Vec::new();
+                let mut cur = ret_ty.core;
+                for _ in 0..8 {
+                    if let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+                        for op in effects {
+                            let op_args: Vec<TermId> = op.args.into_iter().collect();
+                            let entry = (op.decl, op_args);
+                            if !flat_effects.contains(&entry) {
+                                flat_effects.push(entry);
+                            }
+                        }
+                        cur = result;
+                    } else {
+                        break;
+                    }
                 }
-                ret_ty = TypeRef::new(result, ret_ty.env);
+                if !flat_effects.is_empty() {
+                    if let TermData::Computation { effects, .. } =
+                        self.fcu.pool.view(self.unit.effect_row)
+                    {
+                        for op in effects {
+                            let op_args: Vec<TermId> = op.args.into_iter().collect();
+                            let entry = (op.decl, op_args);
+                            if !flat_effects.contains(&entry) {
+                                flat_effects.push(entry);
+                            }
+                        }
+                    }
+                    let eff_refs: Vec<semantic_pool::EffectOpRef<'_>> = flat_effects
+                        .iter()
+                        .map(|(decl, args)| semantic_pool::EffectOpRef {
+                            decl: *decl,
+                            args: args.as_slice(),
+                        })
+                        .collect();
+                    self.unit.effect_row = self.fcu.pool.intern_term(
+                        self.tid,
+                        &TermKey::Computation {
+                            effects: &eff_refs,
+                            result: cur,
+                        },
+                    );
+                }
+                ret_ty = TypeRef::new(cur, ret_ty.env);
             }
             self.unit.return_ty = ret_ty;
         } else {

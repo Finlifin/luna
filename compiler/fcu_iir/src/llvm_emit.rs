@@ -3938,7 +3938,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let lt = ctx.unit.tys[left.index()].core;
                 if matches!(
                     self.fcu.pool.view(lt),
-                    TermData::Primitive(Primitive::Str) | TermData::Optional(_)
+                    TermData::Primitive(Primitive::Str)
+                        | TermData::Optional(_)
+                        | TermData::Tuple(_)
+                        | TermData::Record(_)
+                        | TermData::Nominal { .. }
                 ) && matches!(op, IntegerOp::Equal | IntegerOp::NotEqual)
                 {
                     let eq = self.emit_term_eq(ctx, l, r, lt)?;
@@ -3978,6 +3982,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     });
                 }
+                if matches!(
+                    op,
+                    IntegerOp::Less
+                        | IntegerOp::LessEqual
+                        | IntegerOp::Greater
+                        | IntegerOp::GreaterEqual
+                ) && let PhysicalLlvmType::Struct { fields, .. } =
+                    lower_term_with_subst(self.fcu, lt, &[], 0)
+                    && fields.len() == 1
+                {
+                    let fl = self.sink.build_extract_value(l, 0, "scmp_l");
+                    let fr = self.sink.build_extract_value(r, 0, "scmp_r");
+                    let unsigned = self.is_single_field_unsigned(lt);
+                    return Ok(self
+                        .sink
+                        .build_int_binop_signedness(op, fl, fr, unsigned, "scmp"));
+                }
                 let unsigned = is_unsigned_term(self.fcu, lt);
                 Ok(self
                     .sink
@@ -3998,7 +4019,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let lt = ctx.unit.tys[left.index()].core;
                 if matches!(
                     self.fcu.pool.view(lt),
-                    TermData::Primitive(Primitive::Str) | TermData::Optional(_)
+                    TermData::Primitive(Primitive::Str)
+                        | TermData::Optional(_)
+                        | TermData::Tuple(_)
+                        | TermData::Record(_)
+                        | TermData::Nominal { .. }
                 ) && matches!(op, ScalarCmpOp::Eq | ScalarCmpOp::Ne)
                 {
                     let eq = self.emit_term_eq(ctx, l, r, lt)?;
@@ -5329,10 +5354,79 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     "opt_eq",
                 ))
             }
+            TermData::Tuple(es) => {
+                let elems: Vec<TermId> = es.into_iter().collect();
+                let mut acc = self.sink.const_int(i1_ty, 1, false);
+                for (i, et) in elems.into_iter().enumerate() {
+                    let lv = self.sink.build_extract_value(l, i as u32, "teq_l");
+                    let rv = self.sink.build_extract_value(r, i as u32, "teq_r");
+                    let feq = self.emit_term_eq(ctx, lv, rv, et)?;
+                    acc = self.sink.build_and(acc, feq, "teq_and");
+                }
+                Ok(acc)
+            }
+            TermData::Record(fields) => {
+                let ftys: Vec<TermId> = fields.into_iter().map(|(_, t)| t).collect();
+                let mut acc = self.sink.const_int(i1_ty, 1, false);
+                for (i, ft) in ftys.into_iter().enumerate() {
+                    let lv = self.sink.build_extract_value(l, i as u32, "req_l");
+                    let rv = self.sink.build_extract_value(r, i as u32, "req_r");
+                    let feq = self.emit_term_eq(ctx, lv, rv, ft)?;
+                    acc = self.sink.build_and(acc, feq, "req_and");
+                }
+                Ok(acc)
+            }
+            TermData::Nominal { .. } => {
+                let phys = lower_term_with_subst(self.fcu, ty_term, &[], 0);
+                Ok(self.emit_phys_eq(l, r, &phys))
+            }
             _ if is_float_term(self.fcu, ty_term) => {
                 Ok(self.sink.build_icmp(LlvmCmpPred::Oeq, l, r, "feq"))
             }
             _ => Ok(self.sink.build_icmp(LlvmCmpPred::Eq, l, r, "eq")),
+        }
+    }
+
+    fn is_single_field_unsigned(&self, ty_term: TermId) -> bool {
+        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty_term)
+            && let Some(hdr) = self.fcu.decls.nominals.get(decl.0)
+        {
+            let words = self.fcu.pool.extra_slice(hdr.fields);
+            if words.len() >= 2 {
+                return is_unsigned_term(self.fcu, TermId(words[1]));
+            }
+        }
+        is_unsigned_term(self.fcu, ty_term)
+    }
+
+    fn emit_phys_eq(&mut self, l: LlvmValId, r: LlvmValId, phys: &PhysicalLlvmType) -> LlvmValId {
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        match phys {
+            PhysicalLlvmType::Void => self.sink.const_int(i1_ty, 1, false),
+            PhysicalLlvmType::Float32 | PhysicalLlvmType::Float64 => {
+                self.sink.build_icmp(LlvmCmpPred::Oeq, l, r, "pfeq")
+            }
+            PhysicalLlvmType::Struct { fields, .. } => {
+                let mut acc = self.sink.const_int(i1_ty, 1, false);
+                for (i, f) in fields.iter().enumerate() {
+                    let lv = self.sink.build_extract_value(l, i as u32, "peq_l");
+                    let rv = self.sink.build_extract_value(r, i as u32, "peq_r");
+                    let feq = self.emit_phys_eq(lv, rv, f);
+                    acc = self.sink.build_and(acc, feq, "peq_and");
+                }
+                acc
+            }
+            PhysicalLlvmType::Array { elem, len } => {
+                let mut acc = self.sink.const_int(i1_ty, 1, false);
+                for i in 0..(*len as u32) {
+                    let lv = self.sink.build_extract_value(l, i, "aeq_l");
+                    let rv = self.sink.build_extract_value(r, i, "aeq_r");
+                    let feq = self.emit_phys_eq(lv, rv, elem);
+                    acc = self.sink.build_and(acc, feq, "aeq_and");
+                }
+                acc
+            }
+            _ => self.sink.build_icmp(LlvmCmpPred::Eq, l, r, "peq"),
         }
     }
 
@@ -5856,7 +5950,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::ErrorResult { label, inner } => {
-                match self.fcu.pool.view(scrut_ty_term) {
+                let mut eff_scrut_ty = scrut_ty_term;
+                for _ in 0..8 {
+                    if let TermData::Computation { result, .. } = self.fcu.pool.view(eff_scrut_ty) {
+                        eff_scrut_ty = result;
+                    } else {
+                        break;
+                    }
+                }
+                match self.fcu.pool.view(eff_scrut_ty) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {
                         let tag_repr = self.error_tag_repr(&errors);
                         let canon_errs = self.canonical_error_order(errors);
