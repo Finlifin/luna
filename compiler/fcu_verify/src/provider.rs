@@ -175,11 +175,23 @@ impl CalleeContractView {
             } else {
                 AffineParamDisposition::Move
             };
-            let ptr_attrs = if is_ptr && is_pure {
+            let mut ptr_attrs = if is_ptr && is_pure {
                 PointerParamAttrs::READONLY
             } else {
                 PointerParamAttrs::empty()
             };
+            let is_callable_param = matches!(
+                fcu.pool.view(pty),
+                TermData::ContextualClosure { .. }
+                    | TermData::Closure { .. }
+                    | TermData::Function { .. }
+                    | TermData::PureFunction(_)
+                    | TermData::UnsafeFunction(_)
+                    | TermData::AbiFunction { .. }
+            );
+            if is_callable_param {
+                ptr_attrs |= PointerParamAttrs::CALLABLE_MULTI;
+            }
             param_contracts.push(ParamContractEntry {
                 param_index: i as u16,
                 disposition,

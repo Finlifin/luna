@@ -105,6 +105,8 @@ struct LocalTrack {
     is_oneshot_closure: bool,
     /// True if this local holds a closure that captures a `Linear` value (must be called once).
     is_linear_closure: bool,
+    /// Saturated count of invocations on this local when called as a callable parameter (`>= 2` => multi-call).
+    callable_invocations: u8,
 }
 
 impl Default for LocalTrack {
@@ -121,6 +123,7 @@ impl Default for LocalTrack {
             holds_borrow: None,
             is_oneshot_closure: false,
             is_linear_closure: false,
+            callable_invocations: 0,
         }
     }
 }
@@ -252,6 +255,7 @@ struct AffineChecker<'a, 'fcu> {
     proven_copy_rigids: SmallVec<[TermId; 4]>,
     proven_linear_rigids: SmallVec<[TermId; 4]>,
     param_dispositions: Vec<AffineParamDisposition>,
+    param_callable_multi: Vec<bool>,
     cleanup_sites: Vec<CleanupSite>,
     drop_glue_roots: Vec<TermId>,
     loop_stack: Vec<LoopFrame>,
@@ -1404,13 +1408,75 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // Calling a closure/fn value borrows the callee rather than consuming/moving it.
                 if let Some((local, field)) = self.resolve_root_local(callee) {
                     self.check_local_readable(state, local, field, callee);
+                    if field.is_none() {
+                        if let Some(track) = state.locals.get_mut(local.index()) {
+                            track.callable_invocations = if !self.loop_stack.is_empty() {
+                                2
+                            } else {
+                                track.callable_invocations.saturating_add(1)
+                            };
+                            if track.callable_invocations >= 2
+                                && local.index() < self.param_callable_multi.len()
+                            {
+                                self.param_callable_multi[local.index()] = true;
+                            }
+                        }
+                    }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
                 }
+                let callee_decl = crate::provider::extract_direct_callee_decl(self.body, callee);
+                let is_async_spawn = callee_decl.is_some()
+                    && self.pt.fcu.protocols.async_spawn_task_fn == callee_decl;
+                let caller_module = self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(fcu::DeclId(self.unit.id))
+                    .map_or(fcu::ModuleId(0), |m| m.module);
+                let callee_contract = if !is_async_spawn {
+                    callee_decl
+                        .and_then(|cd| self.oracle.resolve_callee(self.pt, caller_module, cd).ok())
+                } else {
+                    None
+                };
                 let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
-                for arg in arguments.iter() {
+                for (arg_idx, arg) in arguments.iter().enumerate() {
+                    let arg_local_root = self.resolve_root_local(arg.value);
+                    let arg_local_is_oneshot = arg_local_root.is_some_and(|(l, f)| {
+                        f.is_none()
+                            && state
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|t| t.is_oneshot_closure)
+                    });
+                    self.last_expr_is_oneshot_closure = false;
                     if let Some(bt) = self.check_expr(state, arg.value) {
                         temp_borrows.push(bt);
+                    }
+                    let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    let param_is_multi = if is_async_spawn {
+                        false
+                    } else if let Some(ref contract) = callee_contract {
+                        contract.param_contracts.get(arg_idx).is_some_and(|pc| {
+                            pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
+                        })
+                    } else {
+                        true
+                    };
+                    if param_is_multi {
+                        if let Some((l, None)) = arg_local_root
+                            && l.index() < self.param_callable_multi.len()
+                        {
+                            self.param_callable_multi[l.index()] = true;
+                        }
+                        if arg_is_oneshot {
+                            self.emit_error(
+                                arg.value,
+                                diag_code::USE_AFTER_MOVE,
+                                "cannot pass closure consuming an affine capture to multi-callable parameter",
+                            );
+                        }
                     }
                 }
                 for env_arg in env_arguments.iter() {
@@ -1446,25 +1512,78 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // that consumes an affine capture by move, in which case calling it consumes it!
                 if let Some((local, field)) = self.resolve_root_local(callee) {
                     self.check_local_readable(state, local, field, callee);
-                    if field.is_none()
-                        && state
-                            .locals
-                            .get(local.index())
-                            .is_some_and(|t| t.is_oneshot_closure)
-                    {
-                        if let Some(track) = state.locals.get_mut(local.index())
-                            && matches!(track.state, InitState::Live)
-                        {
-                            track.state = InitState::Moved { move_expr: expr };
+                    if field.is_none() {
+                        if let Some(track) = state.locals.get_mut(local.index()) {
+                            track.callable_invocations = if !self.loop_stack.is_empty() {
+                                2
+                            } else {
+                                track.callable_invocations.saturating_add(1)
+                            };
+                            if track.callable_invocations >= 2
+                                && local.index() < self.param_callable_multi.len()
+                            {
+                                self.param_callable_multi[local.index()] = true;
+                            }
+                            if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
+                                track.state = InitState::Moved { move_expr: expr };
+                            }
                         }
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
                 }
+                let callee_decl = crate::provider::extract_direct_callee_decl(self.body, callee);
+                let is_async_spawn = callee_decl.is_some()
+                    && self.pt.fcu.protocols.async_spawn_task_fn == callee_decl;
+                let caller_module = self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(fcu::DeclId(self.unit.id))
+                    .map_or(fcu::ModuleId(0), |m| m.module);
+                let callee_contract = if !is_async_spawn {
+                    callee_decl
+                        .and_then(|cd| self.oracle.resolve_callee(self.pt, caller_module, cd).ok())
+                } else {
+                    None
+                };
                 let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
-                for arg in arguments.iter() {
+                for (arg_idx, arg) in arguments.iter().enumerate() {
+                    let arg_local_root = self.resolve_root_local(arg);
+                    let arg_local_is_oneshot = arg_local_root.is_some_and(|(l, f)| {
+                        f.is_none()
+                            && state
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|t| t.is_oneshot_closure)
+                    });
+                    self.last_expr_is_oneshot_closure = false;
                     if let Some(bt) = self.check_expr(state, arg) {
                         temp_borrows.push(bt);
+                    }
+                    let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    let param_is_multi = if is_async_spawn {
+                        false
+                    } else if let Some(ref contract) = callee_contract {
+                        contract.param_contracts.get(arg_idx).is_some_and(|pc| {
+                            pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
+                        })
+                    } else {
+                        true
+                    };
+                    if param_is_multi {
+                        if let Some((l, None)) = arg_local_root
+                            && l.index() < self.param_callable_multi.len()
+                        {
+                            self.param_callable_multi[l.index()] = true;
+                        }
+                        if arg_is_oneshot {
+                            self.emit_error(
+                                arg,
+                                diag_code::USE_AFTER_MOVE,
+                                "cannot pass closure consuming an affine capture to multi-callable parameter",
+                            );
+                        }
                     }
                 }
                 if self.body.ty(expr).core == TermId::NEVER {
@@ -2402,6 +2521,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 .max(other.locals[i].shared_borrows);
             acc.locals[i].mut_borrows = acc.locals[i].mut_borrows.max(other.locals[i].mut_borrows);
             acc.locals[i].drop_flag_emitted |= other.locals[i].drop_flag_emitted;
+            acc.locals[i].callable_invocations = acc.locals[i]
+                .callable_invocations
+                .max(other.locals[i].callable_invocations);
         }
     }
 
@@ -2975,6 +3097,7 @@ pub fn verify_affine_and_cleanup(
         proven_copy_rigids,
         proven_linear_rigids,
         param_dispositions,
+        param_callable_multi: vec![false; param_count],
         cleanup_sites: Vec::new(),
         drop_glue_roots: Vec::new(),
         loop_stack: Vec::new(),
@@ -3003,7 +3126,16 @@ pub fn verify_affine_and_cleanup(
             .map(|(i, disposition)| ParamContractEntry {
                 param_index: i as u16,
                 disposition,
-                ptr_attrs: PointerParamAttrs::empty(),
+                ptr_attrs: if checker
+                    .param_callable_multi
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    PointerParamAttrs::CALLABLE_MULTI
+                } else {
+                    PointerParamAttrs::empty()
+                },
             })
             .collect(),
         first_error: checker.first_error,

@@ -3157,8 +3157,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 arguments,
                 ..
             } => {
+                let mut arg_deps = DepSet::new();
                 for a in arguments.iter() {
-                    self.eval_expr(state, a);
+                    let d = self.eval_expr(state, a);
+                    union_deps(&mut arg_deps, &d);
                 }
                 if !self
                     .output
@@ -3189,8 +3191,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 //    kills discovered in that handler's arms (zero false positives for pure handlers!).
                 // 2. Otherwise (unhandled effect escaping to an unknown outer handler), unless the
                 //    effect is `DirectPassing`, `pure`, or declares `outcomes empty_effect()`,
-                //    conservatively invalidate `interior_generation` on external `Param` and
-                //    `GlobalStatic` nodes (leaving unescaped private `Local`s intact).
+                //    conservatively invalidate `interior_generation` and `layout_epoch` on external
+                //    `GlobalStatic` nodes and `Param` nodes that may grant mutable access (direct
+                //    pointers, `*Enum`, or by-value pointer-wrapper structs).
                 if let Some(kills) = self
                     .active_handler_kills
                     .get(&operation.declaration)
@@ -3218,10 +3221,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     .locals
                                     .get(p_slot as usize)
                                     .map_or(TermId::ANY_TYPE, |m| m.ty.core);
-                                if let semantic_pool::TermData::Pointer(inner) =
-                                    self.pt.fcu.pool.view(p_ty)
-                                    && type_may_own_drop_resource(self.pt.fcu, inner, 0)
-                                {
+                                if type_may_mutate_via_arg(self.pt.fcu, p_ty, 0) {
                                     Some(ResourceNodeId(ni as u32))
                                 } else {
                                     None
@@ -3232,9 +3232,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .collect();
                     for nid in external_nodes {
                         state.bump_interior_generation(nid, expr);
+                        state.invalidate_layout(nid, expr);
                     }
                 }
-                DepSet::new()
+                if abi == EffectAbi::Async {
+                    arg_deps
+                } else {
+                    DepSet::new()
+                }
             }
 
             ExprView::EffectHandle {
@@ -3728,9 +3733,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 for nid in nodes_to_inval {
                     state.bump_interior_generation(nid, call_expr);
-                    if state.nodes.get(nid.0 as usize).is_some_and(|n| n.is_enum) {
-                        state.invalidate_layout(nid, call_expr);
-                    }
+                    state.invalidate_layout(nid, call_expr);
                 }
             }
             self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
@@ -4106,9 +4109,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     // A zero-sized `*void` temporary (e.g. `VariadicCollector` with `Tmp = void`)
                     // carries no backing storage and cannot alias a non-`*void` returned value.
-                    let arg_is_void_ptr = arg_exprs
-                        .get(edge.param_slot as usize)
-                        .is_some_and(|&ae| {
+                    let arg_is_void_ptr =
+                        arg_exprs.get(edge.param_slot as usize).is_some_and(|&ae| {
                             ae.is_some()
                                 && ae.index() < self.body.node_count()
                                 && matches!(
@@ -5624,7 +5626,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .get(i)
                 .map(|p| p.disposition)
                 .unwrap_or_default();
-            let mut attrs = PointerParamAttrs::empty();
+            let mut attrs = affine_params
+                .get(i)
+                .map(|p| p.ptr_attrs & PointerParamAttrs::CALLABLE_MULTI)
+                .unwrap_or_default();
             let is_ptr = type_is_pointer(self.pt.fcu, self.body.locals[i].ty.core);
             if is_ptr {
                 let rd = self.param_read.get(i).copied().unwrap_or(false);
@@ -5952,10 +5957,11 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
         // rather than borrowing the caller's stack frame via an undeclared `&param` view.
         TermData::Closure { .. } | TermData::ContextualClosure { .. } => false,
         TermData::Nominal { decl, args } => {
-            if fcu
-                .decls
-                .meta(decl)
-                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
+            if fcu.protocols.async_handle_type == Some(decl)
+                || fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
             {
                 return true;
             }
@@ -6201,31 +6207,184 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
 }
 
 /// Returns `true` iff `kill(p.buffer())` on pointer param `p_ty` can destroy the backing storage
-/// pointed to by pointer param `q_ty` itself (e.g., `p: *Vec<u64>` and `q: *u64` where `q` may
-/// point directly into `p`'s freed heap buffer), requiring a whole-slot `generation` bump on `q`.
-/// Inspects `Pointer(elem)` fields of `p_inner` (with `Bound` substitution) so phantom allocator
-/// type parameters (`A` in `Vec<u8, A>`) and header fields (`len: usize`) are ignored.
+/// pointed to by pointer param `q_ty` itself (e.g., `p: *Vec<u64>` and `q: *u64`,
+/// `p: *Holder` holding `buf: Vec<u64>` and `q: *u64`, `p: *Vec<u8>` and `q: *u8`, or
+/// generic `p: *Vec<T>` and `q: *T`), requiring a whole-slot `generation` bump on `q`.
 fn pointer_kill_buffer_invalidates_target_slot(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool {
     use semantic_pool::TermData;
     let (p_inner, q_inner) = match (fcu.pool.view(p_ty), fcu.pool.view(q_ty)) {
         (TermData::Pointer(a), TermData::Pointer(b)) => (a, b),
         _ => return false,
     };
-    if types_directly_may_alias(fcu, p_inner, q_inner, true) {
+    if p_inner == q_inner {
         return false;
     }
-    let TermData::Nominal { args, .. } = fcu.pool.view(p_inner) else {
-        return false;
+    container_owns_buffer_of_elem(fcu, p_inner, q_inner, &[], 0)
+}
+
+/// Resolve a `TermId` against a local `Bound` substitution environment (read-only, zero interning).
+#[inline]
+fn resolve_bound_in_env(fcu: &fcu::Fcu, t: TermId, env: &[TermId]) -> TermId {
+    match fcu.pool.view(t) {
+        semantic_pool::TermData::Bound { index, .. } => {
+            env.get(index as usize).copied().unwrap_or(t)
+        }
+        _ => t,
+    }
+}
+
+/// Extract generic parameter indices of nominal `decl` that are constrained as an `Allocator`
+/// (phantom allocator params like `A` in `Vec<T, A, alloc>` are not element payload types).
+fn nominal_allocator_param_indices(fcu: &fcu::Fcu, decl: DeclId) -> SmallVec<[u32; 2]> {
+    let mut out = SmallVec::new();
+    let Some(sig) = fcu.decls.sigs.get(decl.0) else {
+        return out;
     };
-    // Check concrete element type arguments (e.g. `u64` in `Vec<u64, A>` or `Box<u64, A>`),
-    // skipping unresolved `Bound`/`Rigid` arguments (such as generic allocator parameter `A`
-    // in `Vec<u8, A>`) so a phantom allocator param never wildcard-matches unrelated structs.
-    args.iter().any(|&a| {
-        !matches!(
-            fcu.pool.view(a),
-            TermData::Bound { .. } | TermData::Rigid { .. }
-        ) && type_contains_aliasing_subobject(fcu, a, q_inner, 1)
-    })
+    if sig.capabilities.is_empty() {
+        return out;
+    }
+    let words = fcu.pool.extra_slice(sig.capabilities);
+    let mut i = 0usize;
+    while i < words.len() {
+        match words[i] {
+            1 => i += 2,
+            2 | 6 if i + 3 < words.len() => {
+                let subj = TermId(words[i + 1]);
+                let trait_id = DeclId(words[i + 2]);
+                let arg_len = words[i + 3] as usize;
+                if words[i] == 2
+                    && fcu
+                        .decls
+                        .meta(trait_id)
+                        .is_some_and(|m| fcu.pool.sym_str(m.name) == "Allocator")
+                    && let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subj)
+                {
+                    out.push(index);
+                }
+                i += 4 + arg_len;
+            }
+            3..=5 | 7 => i += 3,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `container` (with active `Bound` substitution `env`) is or transitively
+/// contains by value a heap-owning container whose element type can alias `target`.
+fn container_owns_buffer_of_elem(
+    fcu: &fcu::Fcu,
+    container: TermId,
+    target: TermId,
+    env: &[TermId],
+    depth: usize,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 8 {
+        return false;
+    }
+    let resolved = resolve_bound_in_env(fcu, container, env);
+    match fcu.pool.view(resolved) {
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => {
+            container_owns_buffer_of_elem(fcu, inner, target, env, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| container_owns_buffer_of_elem(fcu, e, target, env, depth + 1)),
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1
+                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
+            {
+                return elems
+                    .iter()
+                    .any(|&e| container_owns_buffer_of_elem(fcu, e, target, env, depth + 1));
+            }
+            args.iter()
+                .any(|&a| container_owns_buffer_of_elem(fcu, a, target, env, depth + 1))
+        }
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| container_owns_buffer_of_elem(fcu, fty, target, env, depth + 1)),
+        TermData::Nominal { decl, args } => {
+            let resolved_args: SmallVec<[TermId; 8]> = args
+                .iter()
+                .map(|&a| resolve_bound_in_env(fcu, a, env))
+                .collect();
+            // 1. Inspect non-allocator, non-runtime-dependent generic type args (e.g. `T` in
+            //    `Vec<T, A, alloc>`, `Box<T, A, alloc>`, `HashMap<K, V, ...>`).
+            let alloc_indices = nominal_allocator_param_indices(fcu, decl);
+            for (idx, &a) in resolved_args.iter().enumerate() {
+                if alloc_indices.contains(&(idx as u32)) {
+                    continue;
+                }
+                if matches!(
+                    fcu.pool.view(a),
+                    TermData::Pointer(_)
+                        | TermData::RuntimeGlobal(_)
+                        | TermData::Hole { .. }
+                        | TermData::Lift(_)
+                ) {
+                    continue;
+                }
+                let matches_elem = if matches!(
+                    fcu.pool.view(a),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                ) || matches!(
+                    fcu.pool.view(target),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                ) {
+                    a == target
+                } else {
+                    a == target || type_contains_aliasing_subobject(fcu, a, target, 1)
+                };
+                if matches_elem {
+                    return true;
+                }
+            }
+            // 2. Recurse transitively into by-value struct fields & enum variant payloads
+            //    (e.g. `Holder { buf: Vec<u64> }`, `String { bytes: Vec<u8> }`).
+            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                return false;
+            };
+            if !hdr.fields.is_empty() {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for pair in words.chunks_exact(2) {
+                    let fty = TermId(pair[1]);
+                    if container_owns_buffer_of_elem(fcu, fty, target, &resolved_args, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            if !hdr.variants.is_empty() {
+                let words = fcu.pool.extra_slice(hdr.variants);
+                let mut i = 1usize;
+                while i + 2 < words.len() {
+                    let fcount = words[i + 2] as usize;
+                    i += 3;
+                    for _ in 0..fcount {
+                        if i + 1 < words.len() {
+                            let fty = TermId(words[i + 1]);
+                            if container_owns_buffer_of_elem(
+                                fcu,
+                                fty,
+                                target,
+                                &resolved_args,
+                                depth + 1,
+                            ) {
+                                return true;
+                            }
+                        }
+                        i += 2;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` iff an argument of type `ty` passed to an unannotated impure indirect call
@@ -6386,10 +6545,14 @@ fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool
             .iter()
             .any(|&e| type_can_hold_pointer_or_view(fcu, e, depth + 1)),
         TermData::Nominal { decl, args } => {
-            if !args.is_empty() {
-                return args
-                    .iter()
-                    .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1));
+            if fcu.protocols.async_handle_type == Some(decl) {
+                return true;
+            }
+            if args
+                .iter()
+                .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1))
+            {
+                return true;
             }
             if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {

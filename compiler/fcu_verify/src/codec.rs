@@ -423,6 +423,9 @@ bitflags! {
         const NOCAPTURE       = 1 << 3;
         const NONNULL         = 1 << 4;
         const DEREFERENCEABLE = 1 << 5;
+        /// Callable parameter (`%c fn(...)` / `fn(...)`) that may be invoked more than once
+        /// or escaped by the callee (rejects passing a one-shot closure consuming an affine capture).
+        const CALLABLE_MULTI  = 1 << 6;
     }
 }
 
