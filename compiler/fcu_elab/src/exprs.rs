@@ -21329,7 +21329,7 @@ pub(crate) fn term_contains_hole(
     }
 }
 
-fn build_lexical_capability_env(
+pub(crate) fn build_lexical_capability_env(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     phase: QueryPhase,

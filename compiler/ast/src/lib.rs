@@ -481,6 +481,7 @@ pub enum NodeKind {
     // patterns
     IfGuardPattern,                   // a, b
     AndIsPattern,                     // a, b, c
+    HandlerBindPattern,               // a, b (pattern handles expr)
     AsBindPattern,                    // a, b
     OrPattern,                        // a, b
     ConcatPattern,                    // a ++ b
@@ -980,6 +981,7 @@ impl NodeKind {
             ForStatement,
             IfGuardPattern,
             AndIsPattern,
+            HandlerBindPattern,
             AsBindPattern,
             OrPattern,
             ConcatPattern,
@@ -1238,6 +1240,7 @@ impl NodeKind {
             | OrPattern
             | ConcatPattern
             | IfGuardPattern
+            | HandlerBindPattern
             | AsBindPattern
             | RangeFromToPattern
             | RangeFromToInclusivePattern

@@ -2575,7 +2575,7 @@ impl<'a> IndexBuilder<'a> {
                 self.walk_pattern_inner(ctx, left, None, prefix, "", is_mutable);
                 self.walk_pattern_inner(ctx, right, None, prefix, "", is_mutable);
             }
-            PatternKind::Typed(inner, ty) => {
+            PatternKind::Typed(inner, ty) | PatternKind::HandlerBind(inner, ty) => {
                 self.walk_pattern_inner(ctx, inner, nominal_hint, prefix, ty_suffix, is_mutable);
                 self.walk_expr(ctx, ty, false);
             }

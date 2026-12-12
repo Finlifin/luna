@@ -2132,6 +2132,11 @@ impl<'a> HashCtx<'a> {
                 self.hash_pattern(p);
                 self.hash_expr(ty);
             }
+            PatternKind::HandlerBind(p, cap) => {
+                self.tag(b"pat:handler_bind");
+                self.hash_pattern(p);
+                self.hash_expr(cap);
+            }
             PatternKind::Not(p) => {
                 self.tag(b"pat:not");
                 self.hash_pattern(p);

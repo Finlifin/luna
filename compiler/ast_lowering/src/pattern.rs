@@ -457,6 +457,20 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 }
             }
 
+            // `pat handles Cap` (handler capability binding annotation)
+            NodeKind::HandlerBindPattern => {
+                let inner = self.lower_pattern(children[0]);
+                let cap = self.lower_expr(ExprContext::Type, children[1]);
+                Pattern {
+                    hir_id: self.next_hir_id(),
+                    kind: PatternKind::HandlerBind(
+                        self.arena.alloc_pattern(inner),
+                        self.arena.alloc_expr(cap),
+                    ),
+                    span,
+                }
+            }
+
             // `pat as name`
             NodeKind::AsBindPattern => {
                 let name_ident = self.node_to_ident(children[1]);
@@ -902,6 +916,7 @@ fn pattern_output_names(pattern: &Pattern<'_>) -> Vec<hir::common::Ident> {
             PatternKind::Concat(lhs, rhs) => pending.extend([*lhs, *rhs]),
             PatternKind::Guard(inner, _)
             | PatternKind::Typed(inner, _)
+            | PatternKind::HandlerBind(inner, _)
             | PatternKind::OptionSome(inner)
             | PatternKind::ErrorOk(inner)
             | PatternKind::ErrorErr(inner)

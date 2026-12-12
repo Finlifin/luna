@@ -908,6 +908,7 @@ pub enum OwnedPatternKind {
     Guard(OwnedPatId, OwnedExprId),
     Then(OwnedPatId, OwnedExprId, OwnedPatId),
     Typed(OwnedPatId, OwnedExprId),
+    HandlerBind(OwnedPatId, OwnedExprId),
     Range {
         start: Option<OwnedExprId>,
         end: Option<OwnedExprId>,
@@ -1957,6 +1958,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             }
             hir::PatternKind::Typed(p, ty) => {
                 OwnedPatternKind::Typed(self.lower_pat(p), self.lower_expr(ty))
+            }
+            hir::PatternKind::HandlerBind(p, cap) => {
+                OwnedPatternKind::HandlerBind(self.lower_pat(p), self.lower_expr(cap))
             }
             hir::PatternKind::Range(s, e, bt) => OwnedPatternKind::Range {
                 start: s.map(|x| self.lower_expr(x)),
@@ -5146,6 +5150,11 @@ fn enc_pat(e: &mut Enc, p: &OwnedPattern) {
             e.u32(lhs.0);
             e.u32(rhs.0);
         }
+        OwnedPatternKind::HandlerBind(pat, cap) => {
+            e.u8(27);
+            e.u32(pat.0);
+            e.u32(cap.0);
+        }
         OwnedPatternKind::Invalid => e.u8(22),
     }
 }
@@ -5266,6 +5275,7 @@ fn dec_pat(d: &mut Dec<'_>) -> Result<OwnedPattern, String> {
         24 => OwnedPatternKind::Async(OwnedPatId(d.u32()?)),
         25 => OwnedPatternKind::Not(OwnedPatId(d.u32()?)),
         26 => OwnedPatternKind::Concat(OwnedPatId(d.u32()?), OwnedPatId(d.u32()?)),
+        27 => OwnedPatternKind::HandlerBind(OwnedPatId(d.u32()?), OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid pat tag {tag}")),
     };
     Ok(OwnedPattern {

@@ -1462,6 +1462,13 @@ impl Parser<'_> {
                     Ok(())
                 }
             }
+            NodeKind::HandlerBindPattern => {
+                let children = self.ast.get_children(node);
+                if let Some(&pat_child) = children.first() {
+                    self.check_reserved_binding_in_pattern(pat_child)?;
+                }
+                Ok(())
+            }
             NodeKind::AsBindPattern => {
                 let children = self.ast.get_children(node);
                 for &c in children {

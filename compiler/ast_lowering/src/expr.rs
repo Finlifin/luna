@@ -3289,6 +3289,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
             PatternKind::Guard(pattern, _)
             | PatternKind::Typed(pattern, _)
+            | PatternKind::HandlerBind(pattern, _)
             | PatternKind::OptionSome(pattern)
             | PatternKind::ErrorOk(pattern)
             | PatternKind::ErrorErr(pattern)

@@ -1848,6 +1848,7 @@ impl Parser<'_> {
             let inner_kind = self.ast.get_node_kind(inner);
             let inner_desc = match inner_kind {
                 Some(NodeKind::OrPattern) => Some("or"),
+                Some(NodeKind::HandlerBindPattern) => Some("handles"),
                 Some(NodeKind::AsBindPattern) => Some("as"),
                 Some(NodeKind::IfGuardPattern) => Some("if"),
                 Some(NodeKind::AndIsPattern) => Some("and ... is"),

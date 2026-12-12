@@ -487,6 +487,22 @@ impl<'a> Formatter<'a> {
                 let ty_doc = self.format_expr(ch[1], ty_slot);
                 Doc::concat([pat_doc, Doc::str(": "), ty_doc])
             }
+            NodeKind::HandlerBindPattern => {
+                let lhs_slot = slot.child_slot_from(self.parsed, slot.first, ch[0]);
+                let handles_tok = self
+                    .parsed
+                    .find_depth_zero_token(
+                        lhs_slot.last + 1,
+                        slot.last,
+                        |k| k == TokenKind::Handles,
+                        false,
+                    )
+                    .unwrap_or(lhs_slot.last + 1);
+                let cap_slot = slot.child_slot_from(self.parsed, handles_tok + 1, ch[1]);
+                let lhs_doc = self.format_pattern_with_mode(ch[0], lhs_slot, mode);
+                let cap_doc = self.format_expr(ch[1], cap_slot);
+                Doc::concat([lhs_doc, Doc::str(" handles "), cap_doc])
+            }
             NodeKind::AsBindPattern => {
                 let lhs_slot = slot.child_slot_from(self.parsed, slot.first, ch[0]);
                 let lhs_doc = self.format_pattern_with_mode(ch[0], lhs_slot, mode);

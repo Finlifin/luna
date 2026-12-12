@@ -3270,6 +3270,7 @@ fn check_case_param_duplicate_binders(
             }
             PK::Guard(inner, _)
             | PK::Typed(inner, _)
+            | PK::HandlerBind(inner, _)
             | PK::Projection(inner, _)
             | PK::OptionSome(inner)
             | PK::ErrorOk(inner)

@@ -493,6 +493,30 @@ impl Parser<'_> {
                     )
                 }
 
+                TokenKind::Handles => {
+                    // `pattern handles expr` capability binding annotation
+                    p.eat_tokens(1);
+                    let mut cap_options = super::expressions::ExprOption::new()
+                        .with_no_extended_call(option.no_extended_call);
+                    cap_options.stop_at_do = true;
+                    let cap_expr = match p.try_expr_with_option(cap_options)? {
+                        0 => {
+                            return Err(ParseError::invalid_syntax(
+                                "Expected a capability expression after `handles`".to_string(),
+                                p.peek_next_token().kind,
+                                p.next_token_span(),
+                            ));
+                        }
+                        node => node,
+                    };
+                    Ok(
+                        NodeBuilder::new(NodeKind::HandlerBindPattern, p.current_span())
+                            .add_single_child(left)
+                            .add_single_child(cap_expr)
+                            .build(&mut p.ast),
+                    )
+                }
+
                 TokenKind::As => {
                     // as 绑定
                     p.eat_tokens(1);

@@ -85,6 +85,7 @@ pub fn get_pattern_op_info(token_kind: TokenKind) -> ExprOpInfo {
         // pattern postfix operators (low precedence)
         TokenKind::If => ExprOpInfo::new(10, NodeKind::IfGuardPattern), // if guard
         TokenKind::And => ExprOpInfo::new(10, NodeKind::AndIsPattern),  // and ... is ...
+        TokenKind::Handles => ExprOpInfo::new(15, NodeKind::HandlerBindPattern), // handles cap
         TokenKind::As => ExprOpInfo::new(20, NodeKind::AsBindPattern),  // as bind
         TokenKind::Or => ExprOpInfo::new(30, NodeKind::OrPattern),      // or
         TokenKind::PlusPlus => ExprOpInfo::new(35, NodeKind::ConcatPattern), // ++

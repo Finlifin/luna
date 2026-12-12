@@ -65,6 +65,7 @@ pub enum PatternKind<'hir> {
     Or(&'hir [Pattern<'hir>]),
     Concat(&'hir Pattern<'hir>, &'hir Pattern<'hir>),
     Typed(&'hir Pattern<'hir>, &'hir Expr<'hir>),
+    HandlerBind(&'hir Pattern<'hir>, &'hir Expr<'hir>),
     Not(&'hir Pattern<'hir>),
     Ref(&'hir Pattern<'hir>),
     Range(
