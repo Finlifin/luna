@@ -180,7 +180,7 @@ where
     F: Type,
     In: Type,
 {
-    let (status, out_bytes, msg) = bindings.runtime_invoke_fn(target_fn, input, max_fuel);
+    let (status, out_bytes, msg) = bindings.runtime_invoke_fn(target_fn, input, max_fuel, Out);
     if status == 2i32 {
         return error HostInvokeErr.InvalidArtifact;
     }

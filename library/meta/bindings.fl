@@ -445,12 +445,13 @@ pub comptime fn runtime_invoke_fn(
     target_fn: F,
     input: In,
     max_fuel: Integer,
+    comptime Out: Type,
 ) -> builtin.Tuple<i32, List<u8>, str>
 where
     F: Type,
     In: Type,
 {
-    .meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel)
+    .meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel, In, Out)
 }
 
 pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S
