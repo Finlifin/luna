@@ -1259,6 +1259,9 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "async_spawn_task", DeclKind::Function) => {
             fcu.protocols.async_spawn_task_fn = Some(decl);
         }
+        ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.tuple_nf_decl = Some(decl);
+        }
         ("std", "DefaultAllocator", _) => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }

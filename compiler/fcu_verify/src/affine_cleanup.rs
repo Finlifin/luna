@@ -423,16 +423,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
-    /// Emit per-field `DropPartialField` cleanup sites for every remaining initialized field of a
-    /// partially moved struct/tuple in reverse declaration order (`docs/resource-management/moves-and-initialization.md`).
-    fn emit_partial_field_drops(
-        &mut self,
-        exit_expr: ExprId,
-        local: LocalIdx,
+    /// Extract `(optional_field_sym, field_ty)` for tuple / non-opaque struct / anonymous record
+    /// aggregates, along with whether the nominal type declares a custom `impl Drop`.
+    fn extract_aggregate_field_tys(
+        &self,
         ty: TermId,
-        moved_fields: &[u32],
-    ) {
-        let mut field_tys: SmallVec<[(u32, TermId); 8]> = SmallVec::new();
+    ) -> (SmallVec<[(Option<fcu::SymId>, TermId); 8]>, bool) {
+        let mut field_tys: SmallVec<[(Option<fcu::SymId>, TermId); 8]> = SmallVec::new();
+        let mut has_custom_drop = false;
         match self.pt.fcu.pool.view(ty) {
             semantic_pool::TermData::Nominal { decl, args } => {
                 if let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0)
@@ -441,9 +439,18 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
                     )
                 {
+                    has_custom_drop = self.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                        !self
+                            .pt
+                            .fcu
+                            .impl_index
+                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
+                            .is_empty()
+                    });
                     let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
                     let words = self.pt.fcu.pool.extra_slice(hdr.fields);
-                    for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                    for chunk in words.chunks_exact(2) {
+                        let fsym = fcu::SymId(chunk[0]);
                         let raw_ft = TermId(chunk[1]);
                         let ft = if arg_vec.is_empty() {
                             raw_ft
@@ -456,22 +463,65 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 &arg_vec,
                             )
                         };
-                        field_tys.push((fi as u32, ft));
+                        field_tys.push((Some(fsym), ft));
                     }
                 }
             }
             semantic_pool::TermData::Tuple(elems) => {
-                for (fi, e) in elems.into_iter().enumerate() {
-                    field_tys.push((fi as u32, e));
+                for e in elems {
+                    field_tys.push((None, e));
+                }
+            }
+            semantic_pool::TermData::NormalForm { head, args, .. }
+                if self.pt.fcu.protocols.tuple_nf_decl == Some(head) =>
+            {
+                let mut elems: SmallVec<[TermId; 8]> = SmallVec::new();
+                if args.len() == 1 {
+                    match self.pt.fcu.pool.view(args[0]) {
+                        semantic_pool::TermData::ValNominal {
+                            variant: None,
+                            fields,
+                            ..
+                        } => elems.extend(fields.into_iter()),
+                        semantic_pool::TermData::ValTuple(ts)
+                        | semantic_pool::TermData::ValListConcat { parts: ts, .. } => {
+                            elems.extend(ts.into_iter())
+                        }
+                        _ => elems.push(args[0]),
+                    }
+                } else {
+                    elems.extend(args.into_iter());
+                }
+                for e in elems {
+                    field_tys.push((None, e));
+                }
+            }
+            semantic_pool::TermData::Record(entries) => {
+                for (fsym, ft) in entries {
+                    field_tys.push((Some(fsym), ft));
                 }
             }
             _ => {}
         }
-        if field_tys.is_empty() {
+        (field_tys, has_custom_drop)
+    }
+
+    /// Emit per-field `DropPartialField` cleanup sites for every remaining initialized field of a
+    /// partially moved struct/tuple in reverse declaration order (`docs/resource-management/moves-and-initialization.md`).
+    fn emit_partial_field_drops(
+        &mut self,
+        exit_expr: ExprId,
+        local: LocalIdx,
+        ty: TermId,
+        moved_fields: &[u32],
+    ) {
+        let (agg_fields, _) = self.extract_aggregate_field_tys(ty);
+        if agg_fields.is_empty() {
             self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
             return;
         }
-        for (fi, ft) in field_tys.into_iter().rev() {
+        for (fi_usize, (_, ft)) in agg_fields.into_iter().enumerate().rev() {
+            let fi = fi_usize as u32;
             if moved_fields.contains(&fi) {
                 continue;
             }
@@ -682,6 +732,76 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 kept_drop_parent_live = true;
                             } else {
                                 immediate_drop_local = Some((src_local, src_ty));
+                            }
+                        }
+                    } else if src_idx < self.local_needs_drop.len()
+                        && self.local_needs_drop[src_idx]
+                        && let Some((pat_sub_count, has_wild)) = pat_sub_info
+                    {
+                        // Partial destructuring of a local aggregate (tuple / non-Drop struct /
+                        // anonymous record) with at least one wildcard `_` or omitted field:
+                        // move only the fields bound to non-wildcard subpatterns so unmoved
+                        // droppable fields remain owned by `src_local` (`InitState::PartialMoved`)
+                        // and are dropped in reverse declaration order at scope exit.
+                        let src_ty = self.body.locals[src_idx].ty.core;
+                        let (agg_fields, has_custom_drop) =
+                            self.extract_aggregate_field_tys(src_ty);
+                        if !has_custom_drop
+                            && !agg_fields.is_empty()
+                            && (has_wild || pat_sub_count < agg_fields.len())
+                        {
+                            let mut moved_any_field = false;
+                            match self.body.pat_view(pattern) {
+                                PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
+                                    let sub_pats: SmallVec<[PatId; 8]> = fs.iter().collect();
+                                    for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&sp) = sub_pats.get(fi)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                        {
+                                            let f_copy = is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            );
+                                            self.use_local_field(
+                                                state, src_local, fi as u32, f_copy, expr,
+                                            );
+                                            if !f_copy {
+                                                moved_any_field = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                PatView::AnonRecord(fs) => {
+                                    let named_pats: SmallVec<[(fcu::SymId, PatId); 8]> =
+                                        fs.iter().collect();
+                                    for (fi, &(fsym, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&(_, sp)) =
+                                            named_pats.iter().find(|&&(s, _)| Some(s) == fsym)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                        {
+                                            let f_copy = is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            );
+                                            self.use_local_field(
+                                                state, src_local, fi as u32, f_copy, expr,
+                                            );
+                                            if !f_copy {
+                                                moved_any_field = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if moved_any_field {
+                                kept_drop_parent_live = true;
                             }
                         }
                     }

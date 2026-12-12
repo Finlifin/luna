@@ -2490,18 +2490,20 @@ impl<'a> UnitCloner<'a> {
                 value: self.clone_inst(value),
             },
             IirInstView::Block { stmts, result } => {
-                // If this handler-arm block ends in an outer `Break(lbl)` (jumping out of an
-                // enclosing loop outside the inlined handler) and the inlined callee has live
-                // `CleanupScope` drops, splice `callee_drops` in LIFO order right between
-                // arm-local drops and outer-loop drops so destruction order is strictly LIFO.
-                let is_outer_break = self.in_handler_arm
+                // If this handler-arm block ends in an outer `Break(lbl)` or `Continue(lbl)`
+                // (jumping out of or continuing an enclosing loop outside the inlined handler)
+                // and the inlined callee has live `CleanupScope` drops, splice `callee_drops` in
+                // LIFO order right between arm-local drops and outer-loop drops so destruction
+                // order is strictly LIFO.
+                let is_outer_loop_jump = self.in_handler_arm
                     && !self.callee_drops.is_empty()
                     && !self.pending_callee_drops_for_break
                     && matches!(
                         self.src.inst_view(result),
-                        Some(IirInstView::Break(l)) if !self.label_remap.contains_key(&l)
+                        Some(IirInstView::Break(l) | IirInstView::Continue(l))
+                            if !self.label_remap.contains_key(&l)
                     );
-                if is_outer_break {
+                if is_outer_loop_jump {
                     self.pending_callee_drops_for_break = true;
                     let mut new_stmts: SmallVec<[IirId; 8]> =
                         stmts.into_iter().map(|s| self.clone_inst(s)).collect();
@@ -2509,10 +2511,16 @@ impl<'a> UnitCloner<'a> {
                         self.pending_callee_drops_for_break = false;
                         self.push_dst_drops_lifo(self.callee_drops, &mut new_stmts);
                     }
-                    let mapped_brk = match self.src.inst_view(result) {
+                    let mapped_jmp = match self.src.inst_view(result) {
                         Some(IirInstView::Break(l)) => push_inst_view(
                             self.dst,
                             IirInstView::Break(self.map_label(l)),
+                            TypeRef::from_closed(TermId::NEVER),
+                            span,
+                        ),
+                        Some(IirInstView::Continue(l)) => push_inst_view(
+                            self.dst,
+                            IirInstView::Continue(self.map_label(l)),
                             TypeRef::from_closed(TermId::NEVER),
                             span,
                         ),
@@ -2520,7 +2528,7 @@ impl<'a> UnitCloner<'a> {
                     };
                     IirInstView::Block {
                         stmts: new_stmts,
-                        result: mapped_brk,
+                        result: mapped_jmp,
                     }
                 } else {
                     IirInstView::Block {
@@ -2624,7 +2632,31 @@ impl<'a> UnitCloner<'a> {
                 }
                 IirInstView::Break(self.map_label(l))
             }
-            IirInstView::Continue(l) => IirInstView::Continue(self.map_label(l)),
+            IirInstView::Continue(l) => {
+                if self.in_handler_arm
+                    && !self.callee_drops.is_empty()
+                    && !self.label_remap.contains_key(&l)
+                {
+                    let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+                    self.push_dst_drops_lifo(self.callee_drops, &mut stmts);
+                    let cont = push_inst_view(
+                        self.dst,
+                        IirInstView::Continue(self.map_label(l)),
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                    return push_inst_view(
+                        self.dst,
+                        IirInstView::Block {
+                            stmts,
+                            result: cont,
+                        },
+                        TypeRef::from_closed(TermId::NEVER),
+                        span,
+                    );
+                }
+                IirInstView::Continue(self.map_label(l))
+            }
             IirInstView::Return(v) => {
                 let nv = self.clone_inst(v);
                 if let Some((lbl, slot_opt)) = self.return_target {

@@ -1343,6 +1343,7 @@ pub struct Protocols {
     pub async_scope_guard_type: Option<DeclId>,
     pub async_runtime_ops_effect: Option<DeclId>,
     pub async_spawn_task_fn: Option<DeclId>,
+    pub tuple_nf_decl: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,
 }
 
