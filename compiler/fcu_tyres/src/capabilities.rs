@@ -471,6 +471,18 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     }
                 }
             }
+            ClauseItem::ComptimePred { expr, expected } => {
+                let e = if core_args.is_empty() {
+                    *expr
+                } else {
+                    subst_term(pool, pt.tid, *expr, 0, &core_args)
+                };
+                if let semantic_pool::TermData::ValBool(actual) = pool.view(e) {
+                    if actual != *expected {
+                        return Err(CapabilityOutcome::Unsatisfied);
+                    }
+                }
+            }
         }
     }
     Ok(witnesses)

@@ -111,6 +111,9 @@ pub mod clause_tag {
 
     /// `[6, subject_term_id, trait_decl_id, arg_count, arg_0, ...]` — `requires not (subject :- Trait<args>)`.
     pub const NOT_TRAIT_BOUND: u32 = 6;
+
+    /// `[7, expr_term_id, expected_bool]` — `requires <comptime_bool_expr>` (`expected_bool` 1 or 0).
+    pub const COMPTIME_PRED: u32 = 7;
 }
 
 /// Decoded clause entry from `ImplHeaderData::clauses` or `TraitHeaderData::super_capabilities`.
@@ -136,6 +139,8 @@ pub enum ClauseItem {
     TypeNeq { left: TermId, right: TermId },
     /// Subtype requirement `requires sub <: sup`.
     Subtype { sub: TermId, sup: TermId },
+    /// Comptime boolean predicate requirement `requires expr` (`expected = true`) or `requires not expr` (`expected = false`).
+    ComptimePred { expr: TermId, expected: bool },
 }
 
 /// Structured decoded view of `ImplHeaderData::clauses`.
@@ -197,6 +202,11 @@ pub fn encode_clauses(pool: &SemanticPool, tid: ThreadId, items: &[ClauseItem]) 
                 for a in trait_args {
                     words.push(a.0);
                 }
+            }
+            ClauseItem::ComptimePred { expr, expected } => {
+                words.push(clause_tag::COMPTIME_PRED);
+                words.push(expr.0);
+                words.push(u32::from(*expected));
             }
         }
     }
@@ -270,6 +280,13 @@ pub fn decode_clauses(pool: &SemanticPool, slice: ExtraSlice) -> SmallVec<[Claus
                     trait_args,
                 });
                 i += 4 + arg_len;
+            }
+            clause_tag::COMPTIME_PRED if i + 2 < words.len() => {
+                out.push(ClauseItem::ComptimePred {
+                    expr: TermId(words[i + 1]),
+                    expected: words[i + 2] != 0,
+                });
+                i += 3;
             }
             _ => break,
         }

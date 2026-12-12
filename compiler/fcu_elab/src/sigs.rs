@@ -1316,10 +1316,38 @@ fn extract_type_clauses(
                     let right = eval_type_expr(exec, pt, file, *r, scope)?;
                     out.push(ClauseItem::TypeEq { left, right });
                 }
-                _ => {}
+                _ => {
+                    let pred = eval_type_expr(exec, pt, file, *inner, scope)?;
+                    if !term_contains_any_marker(&pt.fcu.pool, pred, 0)
+                        && matches!(
+                            pt.fcu.pool.view(pred),
+                            TermData::ComptimeCall { .. }
+                                | TermData::Bound { .. }
+                                | TermData::ValBool(_)
+                        )
+                    {
+                        out.push(ClauseItem::ComptimePred {
+                            expr: pred,
+                            expected: false,
+                        });
+                    }
+                }
             }
         }
-        _ => {}
+        _ => {
+            let pred = eval_type_expr(exec, pt, file, expr_id, scope)?;
+            if !term_contains_any_marker(&pt.fcu.pool, pred, 0)
+                && matches!(
+                    pt.fcu.pool.view(pred),
+                    TermData::ComptimeCall { .. } | TermData::Bound { .. } | TermData::ValBool(_)
+                )
+            {
+                out.push(ClauseItem::ComptimePred {
+                    expr: pred,
+                    expected: true,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -3095,7 +3123,7 @@ pub(crate) fn normalize_deferred_error_result(
     normalize_error_result_rec(exec, pt, ty, 0)
 }
 
-fn normalize_error_result_rec(
+pub(crate) fn normalize_error_result_rec(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     ty: TermId,

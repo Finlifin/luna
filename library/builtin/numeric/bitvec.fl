@@ -10,6 +10,8 @@
     (`1, 2, 4, 8, 16, 32, 64, 128`) provide the complete inherent & trait API.
 -}
 use bindings;
+use mem.array.Array;
+use mem.raw;
 use numeric.comparison.Eq;
 use numeric.math_ext;
 use numeric.math_intrinsics;
@@ -55,6 +57,30 @@ use types.tuple.Tuple;
 -- ============================================================================
 -- Dependent Bit-Width Type Calculators
 -- ============================================================================
+
+{-
+    Returns `true` when every bit pattern of `E` is a valid, self-contained
+    scalar representation without pointers, provenance, niches, padding, or
+    resource obligations (per `docs/program-synthesis/bitvec-algebra.md` §转换).
+-}
+pure comptime fn is_bitcast_scalar(E: Type) -> bool {
+    E == u8
+        or E == u16
+        or E == u32
+        or E == u64
+        or E == u128
+        or E == usize
+        or E == i8
+        or E == i16
+        or E == i32
+        or E == i64
+        or E == i128
+        or E == isize
+        or E == f16
+        or E == bf16
+        or E == f32
+        or E == f64
+}
 
 {-
     Maps a comptime bit-width `width` (`1..=128`) to the narrowest standard
@@ -863,6 +889,13 @@ impl BitVec<16> {
     pub pure fn swap_bytes(self) -> Self { self.as(u16).swap_bytes()'bitvec }
     pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
     pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+    pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
+    where
+        requires is_bitcast_scalar(E),
+        requires Type.size_of(Self) == Type.size_of(Array<E, N>),
+    {
+        unsafe { raw.transmute(self, Array<E, N>) }
+    }
 }
 
 -- ── BitVec<32> ───────────────────────────────────────────────────────────────
@@ -936,6 +969,13 @@ impl BitVec<32> {
     pub pure fn swap_bytes(self) -> Self { self.as(u32).swap_bytes()'bitvec }
     pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
     pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+    pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
+    where
+        requires is_bitcast_scalar(E),
+        requires Type.size_of(Self) == Type.size_of(Array<E, N>),
+    {
+        unsafe { raw.transmute(self, Array<E, N>) }
+    }
 }
 
 -- ── BitVec<64> ───────────────────────────────────────────────────────────────
@@ -1009,6 +1049,13 @@ impl BitVec<64> {
     pub pure fn swap_bytes(self) -> Self { self.as(u64).swap_bytes()'bitvec }
     pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
     pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+    pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
+    where
+        requires is_bitcast_scalar(E),
+        requires Type.size_of(Self) == Type.size_of(Array<E, N>),
+    {
+        unsafe { raw.transmute(self, Array<E, N>) }
+    }
 }
 
 -- ── BitVec<128> ──────────────────────────────────────────────────────────────
@@ -1082,4 +1129,11 @@ impl BitVec<128> {
     pub pure fn swap_bytes(self) -> Self { self.as(u128).swap_bytes()'bitvec }
     pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u128(self.as(u128)) }
     pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u128(self.as(u128)) }
+    pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
+    where
+        requires is_bitcast_scalar(E),
+        requires Type.size_of(Self) == Type.size_of(Array<E, N>),
+    {
+        unsafe { raw.transmute(self, Array<E, N>) }
+    }
 }

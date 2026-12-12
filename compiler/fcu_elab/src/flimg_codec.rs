@@ -1769,6 +1769,11 @@ impl BlobWriter {
                         self.put_u32(enc.encode_term(a, 0));
                     }
                 }
+                ClauseItem::ComptimePred { expr, expected } => {
+                    self.put_u8(7);
+                    self.put_u32(enc.encode_term(expr, 0));
+                    self.put_u8(u8::from(expected));
+                }
             }
         }
     }
@@ -1893,6 +1898,11 @@ impl<'a> BlobReader<'a> {
                         args,
                     });
                 }
+                7 => {
+                    let expr = self.get_u32()?;
+                    let expected = self.get_u8()? != 0;
+                    out.push(RawClause::ComptimePred(expr, expected));
+                }
                 _ => return Err(FlimgError::CorruptSection("FSM1 invalid clause tag")),
             }
         }
@@ -1922,6 +1932,7 @@ enum RawClause {
         trait_disk: u32,
         args: Vec<u32>,
     },
+    ComptimePred(u32, bool),
 }
 
 struct RawSigExtras {
@@ -2408,6 +2419,13 @@ fn materialize_clauses(
                     trait_args,
                 });
             }
+            RawClause::ComptimePred(expr, expected) => items.push(ClauseItem::ComptimePred {
+                expr: terms
+                    .get(*expr as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE),
+                expected: *expected,
+            }),
         }
     }
     encode_clauses(pool, ThreadId::MAIN, &items)

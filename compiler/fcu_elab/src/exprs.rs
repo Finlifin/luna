@@ -9173,11 +9173,13 @@ fn elaborate_call_expr(
                             let fsym = field_sym?;
                             let fname = elab.pool().try_sym_str(fsym);
                             match elab.pool().view(t) {
-                                TermData::Record(entries) => Some(entries.into_iter().any(|(ns, _)| {
-                                    ns == fsym
-                                        || (fname.is_some()
-                                            && elab.pool().try_sym_str(ns) == fname)
-                                })),
+                                TermData::Record(entries) => {
+                                    Some(entries.into_iter().any(|(ns, _)| {
+                                        ns == fsym
+                                            || (fname.is_some()
+                                                && elab.pool().try_sym_str(ns) == fname)
+                                    }))
+                                }
                                 TermData::Nominal { decl, .. } => {
                                     if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec) {
                                         let words = elab.pool().extra_slice(hdr.fields);
@@ -17125,8 +17127,10 @@ fn enforce_instantiated_capabilities(
             fcu_tyres::ClauseItem::TypeEq { left, right } => {
                 let sl = subst(elab, left);
                 let sr = subst(elab, right);
-                let l = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
-                let r = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
+                let nl = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
+                let l = crate::sigs::normalize_error_result_rec(exec, elab.pt, nl, 0);
+                let nr = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
+                let r = crate::sigs::normalize_error_result_rec(exec, elab.pt, nr, 0);
                 if is_closed_concrete_term(elab.pool(), l)
                     && is_closed_concrete_term(elab.pool(), r)
                     && l != r
@@ -17144,8 +17148,10 @@ fn enforce_instantiated_capabilities(
             fcu_tyres::ClauseItem::TypeNeq { left, right } => {
                 let sl = subst(elab, left);
                 let sr = subst(elab, right);
-                let l = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
-                let r = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
+                let nl = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
+                let l = crate::sigs::normalize_error_result_rec(exec, elab.pt, nl, 0);
+                let nr = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
+                let r = crate::sigs::normalize_error_result_rec(exec, elab.pt, nr, 0);
                 if is_closed_concrete_term(elab.pool(), l)
                     && is_closed_concrete_term(elab.pool(), r)
                     && l == r
@@ -17155,6 +17161,23 @@ fn enforce_instantiated_capabilities(
                         span,
                         Some(2237),
                         format!("requires clause violated: `{ls} != {ls}` is false"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+            fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                let se = subst(elab, expr);
+                let ne = crate::sigs::normalize_assoc_field_type(exec, elab.pt, se);
+                let evaled = crate::sigs::normalize_error_result_rec(exec, elab.pt, ne, 0);
+                if let TermData::ValBool(actual) = elab.pool().view(evaled)
+                    && actual != expected
+                {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2237),
+                        format!(
+                            "requires clause violated: comptime predicate evaluated to `{actual}` (expected `{expected}`)"
+                        ),
                     );
                     return Err(ElabError::Failed(diag));
                 }
