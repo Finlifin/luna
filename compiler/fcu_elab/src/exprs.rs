@@ -7900,20 +7900,24 @@ fn elaborate_handler_application_expr(
     let run_async_sym = elab.intern_sym("run_async");
     let mut rt_search_ty = handler_ty.core;
     let mut run_async_method = None;
-    for _ in 0..4 {
-        let search_inf = elab.inf.frozen(TypeRef::from_closed(rt_search_ty));
-        let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, run_async_sym);
-        if let Some(m) = select_inherent_member(exec, elab, &inherent, rt_search_ty) {
-            run_async_method = Some(m);
-            break;
-        }
-        if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, run_async_sym) {
-            run_async_method = Some(m);
-            break;
-        }
-        match elab.pool().view(rt_search_ty) {
-            TermData::Pointer(inner) | TermData::Lift(inner) => rt_search_ty = inner,
-            _ => break,
+    if let Some(async_rt_trait) = elab.pt.fcu.protocols.async_runtime_trait {
+        for _ in 0..4 {
+            let search_inf = elab.inf.frozen(TypeRef::from_closed(rt_search_ty));
+            if let Some(m) = find_specific_trait_method_for_receiver(
+                exec,
+                elab,
+                search_inf,
+                async_rt_trait,
+                &[],
+                run_async_sym,
+            ) {
+                run_async_method = Some(m);
+                break;
+            }
+            match elab.pool().view(rt_search_ty) {
+                TermData::Pointer(inner) | TermData::Lift(inner) => rt_search_ty = inner,
+                _ => break,
+            }
         }
     }
     if let Some(run_decl) = run_async_method {
@@ -7945,13 +7949,55 @@ fn elaborate_handler_application_expr(
     }
 
     let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, None)?;
+    let method_sym = elab.intern_sym("handle_error");
+    let handle_err_trait = elab.pt.fcu.protocols.handle_error_trait;
+
+    // Resolve `builtin.HandleError<err_t, _>` strictly through the `HandleError` protocol trait
+    // (never duck-typing unrelated inherent `handle_error` methods).
+    let find_handle_error_for =
+        |elab: &mut UnitElab<'_, '_, '_>, err_t_opt: Option<TermId>| -> Option<DeclId> {
+            let trait_id = handle_err_trait?;
+            let mut explicit_args: SmallVec<[semantic_pool::InferTermId; 2]> = SmallVec::new();
+            if let Some(et) = err_t_opt {
+                explicit_args.push(elab.inf.frozen(TypeRef::from_closed(et)));
+            }
+            let mut search_ty = handler_ty.core;
+            for _ in 0..4 {
+                let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
+                if let Some(m) = find_specific_trait_method_for_receiver(
+                    exec,
+                    elab,
+                    search_inf,
+                    trait_id,
+                    &explicit_args,
+                    method_sym,
+                ) {
+                    return Some(m);
+                }
+                match elab.pool().view(search_ty) {
+                    TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
+                    _ => break,
+                }
+            }
+            None
+        };
 
     let (mut errors, result_ty): (SmallVec<[TermId; 4]>, TermId) =
         match elab.pool().view(comp_ty.core) {
             TermData::ErrorResult { errors, result } if !errors.is_empty() => {
                 (errors.into_iter().collect(), result)
             }
-            TermData::DeferredErrorResult { .. } => return Ok((comp_e, comp_ty)),
+            TermData::DeferredErrorResult { .. } => {
+                if find_handle_error_for(elab, None).is_none() {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2221),
+                        "handler does not implement `HandleError` for the error row",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Ok((comp_e, comp_ty));
+            }
             _ => {
                 let diag = elab.emit_error(
                     span,
@@ -7964,49 +8010,19 @@ fn elaborate_handler_application_expr(
     sort_errors_canonical(elab.pt.fcu, &mut errors);
 
     let ok_ty = TypeRef::new(result_ty, comp_ty.env);
-    let method_sym = elab.intern_sym("handle_error");
 
-    // Look up `handle_error` on `handler_ty` (inherent or `impl HandleError<E, R> for Handler`).
-    let mut search_ty = handler_ty.core;
-    let mut handle_method = None;
-    for _ in 0..4 {
-        let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
-        let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, method_sym);
-        if let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty) {
-            handle_method = Some(m);
-            break;
-        }
-        if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, method_sym) {
-            handle_method = Some(m);
-            break;
-        }
-        match elab.pool().view(search_ty) {
-            TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
-            _ => break,
-        }
-    }
-
-    let Some(method_decl) = handle_method else {
-        let diag = elab.emit_error(
-            span,
-            Some(2221),
-            "handler does not implement `HandleError` for the error row",
-        );
-        return Err(ElabError::Failed(diag));
-    };
-
-    // Determine which concrete error type `E` this `handle_error(*self, err: E)` method handles.
-    let handled_err_ty = elab
-        .pt
-        .ensure_decl_sig(method_decl, exec)
-        .ok()
-        .and_then(|msig| {
-            let (params, _) = extract_callable_sig(elab.pool(), msig.sig);
-            params.get(1).copied()
-        });
-
-    // Evaluate `handler_e` once into a synthetic local so `*self` adaptation takes a valid address
-    // and multi-error rows never re-evaluate `handler_expr`.
+    // Evaluate `comp_e` FIRST, then `handler_e` SECOND (left-to-right postfix evaluation order
+    // per `docs/traits/protocols.md:207`), binding each once into synthetic locals so `*self`
+    // adaptation has a stable address and multi-error rows never re-evaluate either operand.
+    let c_loc = elab.alloc_local(
+        comp_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        u32::MAX,
+        OptSymId::NONE,
+    );
+    let c_let = elab
+        .body
+        .emit_let(c_loc, comp_e, TypeRef::from_closed(TermId::VOID), range);
     let h_loc = elab.alloc_local(
         handler_ty,
         LocalSlotFlags::SYNTHETIC,
@@ -8016,48 +8032,6 @@ fn elaborate_handler_application_expr(
     let h_let = elab
         .body
         .emit_let(h_loc, handler_e, TypeRef::from_closed(TermId::VOID), range);
-
-    let handler_exp = elab
-        .pt
-        .ensure_decl_sig(method_decl, exec)
-        .ok()
-        .and_then(|msig| {
-            let mut cur = msig.sig;
-            for _ in 0..4 {
-                match elab.pool().view(cur) {
-                    TermData::Function { result, .. } => {
-                        if let TermData::ErrorResult { errors: herrs, .. } =
-                            elab.pool().view(result)
-                        {
-                            let errs_vec: SmallVec<[TermId; 4]> = herrs.into_iter().collect();
-                            if !errs_vec.is_empty()
-                                && errs_vec.iter().all(|&e| {
-                                    !matches!(elab.pool().view(e), TermData::Bound { .. })
-                                })
-                            {
-                                let er_core = elab.pool().intern_term(
-                                    elab.tid(),
-                                    &TermKey::ErrorResult {
-                                        errors: &errs_vec,
-                                        result: ok_ty.core,
-                                    },
-                                );
-                                return Some(TypeRef::new(er_core, ok_ty.env));
-                            }
-                        }
-                        break;
-                    }
-                    TermData::PureFunction(inner)
-                    | TermData::UnsafeFunction(inner)
-                    | TermData::ComptimeFunction(inner)
-                    | TermData::NormalFormFunction { inner, .. } => cur = inner,
-                    _ => break,
-                }
-            }
-            None
-        })
-        .or_else(|| expected.filter(|e| e.core != TermId::ANY_TYPE))
-        .unwrap_or(ok_ty);
 
     let mut handled_arms: SmallVec<[(body_ir::PatId, ExprId, TypeRef); 4]> = SmallVec::new();
     let mut residual_arms: SmallVec<[(body_ir::PatId, ExprId, TermId); 4]> = SmallVec::new();
@@ -8079,18 +8053,56 @@ fn elaborate_handler_application_expr(
             .pat_error_result(OptTermId::some(err_t), eb, range);
         let ev = elab.body.emit_local(err_loc, err_tr, range);
 
-        let matches_handler = match handled_err_ty {
-            Some(ht)
-                if ht != TermId::ANY_TYPE
-                    && !matches!(elab.pool().view(ht), TermData::Bound { .. }) =>
-            {
-                ht == err_t
-            }
-            _ => true,
-        };
+        // Per-error-member dispatch: a multi-capability handler may implement multiple
+        // `HandleError<Ei, R>` impls on the same type (e.g. `HandleError<IoErr, u32>` AND
+        // `HandleError<ParseErr, u32>`).
+        let method_for_err = find_handle_error_for(elab, Some(err_t));
 
-        if matches_handler {
+        if let Some(method_decl) = method_for_err {
             any_matched = true;
+            let handler_exp = elab
+                .pt
+                .ensure_decl_sig(method_decl, exec)
+                .ok()
+                .and_then(|msig| {
+                    let mut cur = msig.sig;
+                    for _ in 0..4 {
+                        match elab.pool().view(cur) {
+                            TermData::Function { result, .. } => {
+                                if let TermData::ErrorResult { errors: herrs, .. } =
+                                    elab.pool().view(result)
+                                {
+                                    let errs_vec: SmallVec<[TermId; 4]> =
+                                        herrs.into_iter().collect();
+                                    if !errs_vec.is_empty()
+                                        && errs_vec.iter().all(|&e| {
+                                            !matches!(elab.pool().view(e), TermData::Bound { .. })
+                                        })
+                                    {
+                                        let er_core = elab.pool().intern_term(
+                                            elab.tid(),
+                                            &TermKey::ErrorResult {
+                                                errors: &errs_vec,
+                                                result: ok_ty.core,
+                                            },
+                                        );
+                                        return Some(TypeRef::new(er_core, ok_ty.env));
+                                    }
+                                }
+                                break;
+                            }
+                            TermData::PureFunction(inner)
+                            | TermData::UnsafeFunction(inner)
+                            | TermData::ComptimeFunction(inner)
+                            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                            _ => break,
+                        }
+                    }
+                    None
+                })
+                .or_else(|| expected.filter(|e| e.core != TermId::ANY_TYPE))
+                .unwrap_or(ok_ty);
+
             let h_val = elab.body.emit_local(h_loc, handler_ty, range);
             let (adapted_h, adapted_h_ty) =
                 adapt_method_receiver(exec, elab, method_decl, h_val, handler_ty, range);
@@ -8109,12 +8121,29 @@ fn elaborate_handler_application_expr(
                 None,
                 span,
             )?;
-            if let TermData::ErrorResult { errors: herrs, .. } = elab.pool().view(call_ty.core) {
-                for he in herrs {
-                    if !out_errors.contains(&he) {
-                        out_errors.push(he);
+            // Enforce `HandleError<E, R>` result type compatibility (`docs/type/handlers.md:31`,
+            // `docs/traits/protocols.md:197`): the non-error result type of `R` MUST match `ok_ty`
+            // (or diverge as `NoReturn`).
+            let call_ok_core = match elab.pool().view(call_ty.core) {
+                TermData::ErrorResult {
+                    errors: herrs,
+                    result,
+                } => {
+                    for he in herrs {
+                        if !out_errors.contains(&he) {
+                            out_errors.push(he);
+                        }
                     }
+                    result
                 }
+                TermData::DeferredErrorResult { result, .. } => result,
+                _ => call_ty.core,
+            };
+            if call_ok_core != TermId::NEVER
+                && call_ok_core != TermId::ANY_TYPE
+                && ok_ty.core != TermId::ANY_TYPE
+            {
+                unify_expected(elab, TypeRef::new(call_ok_core, call_ty.env), ok_ty, span)?;
             }
             handled_arms.push((ep, call_e, call_ty));
         } else {
@@ -8187,10 +8216,13 @@ fn elaborate_handler_application_expr(
         });
     }
 
-    let match_e =
-        elab.body
-            .emit_match(comp_e, body_ir::MatchPlanIdx::NONE, &ir_arms, out_ty, range);
-    let blk_e = elab.body.emit_block(&[h_let], match_e, out_ty, range);
+    let c_val = elab.body.emit_local(c_loc, comp_ty, range);
+    let match_e = elab
+        .body
+        .emit_match(c_val, body_ir::MatchPlanIdx::NONE, &ir_arms, out_ty, range);
+    let blk_e = elab
+        .body
+        .emit_block(&[c_let, h_let], match_e, out_ty, range);
     Ok((blk_e, out_ty))
 }
 
@@ -21798,6 +21830,17 @@ fn extract_runtime_identity_of_expr(
         ) {
             return tr;
         }
+    }
+    if let body_ir::ExprView::StaticAddress(static_decl) = elab.body.expr_view(ir_expr) {
+        let gid = elab
+            .pt
+            .fcu
+            .runtime_origins
+            .get_or_intern(GlobalRuntimeOrigin::StaticAddr(static_decl));
+        return TypeRef::from_closed(
+            elab.pool()
+                .intern_term(elab.tid(), &TermKey::RuntimeGlobal(gid)),
+        );
     }
     // Check if this is `&local` or `local` with a tracked `RuntimeAtom`!
     let target_expr = match &file.expr(expr_id).kind {

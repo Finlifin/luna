@@ -1527,6 +1527,22 @@ pub fn eval_type_expr(
             let t = eval_type_expr(exec, pt, file, *inner, scope)?;
             Ok(pool.intern_term(tid, &TermKey::Pointer(t)))
         }
+        OwnedExprKind::Ref(inner) => {
+            if let Some(d) = resolve_expr_to_decl(pt, file, *inner)
+                && pt
+                    .fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| m.kind == DeclKind::Static)
+            {
+                let gid = pt
+                    .fcu
+                    .runtime_origins
+                    .get_or_intern(fcu::GlobalRuntimeOrigin::StaticAddr(d));
+                return Ok(pool.intern_term(tid, &TermKey::RuntimeGlobal(gid)));
+            }
+            Ok(TermId::ANY_TYPE)
+        }
         OwnedExprKind::TyClosure(ctx_e, sig_e) => {
             let context = eval_type_expr(exec, pt, file, *ctx_e, scope)?;
             let signature = eval_type_expr(exec, pt, file, *sig_e, scope)?;

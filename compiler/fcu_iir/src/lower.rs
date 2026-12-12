@@ -2401,10 +2401,61 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    fn extract_static_global_singleton(&self, term: TermId, depth: u32) -> Option<GlobalRuntimeId> {
+        if depth > 8 {
+            return None;
+        }
+        match self.fcu.pool.view(term) {
+            TermData::RuntimeGlobal(gid) => {
+                if matches!(
+                    self.fcu.runtime_origins.origin(gid),
+                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(_))
+                ) {
+                    Some(gid)
+                } else {
+                    None
+                }
+            }
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+                .into_iter()
+                .find_map(|a| self.extract_static_global_singleton(a, depth + 1)),
+            TermData::Optional(inner)
+            | TermData::Pointer(inner)
+            | TermData::Lift(inner)
+            | TermData::Computation { result: inner, .. } => {
+                self.extract_static_global_singleton(inner, depth + 1)
+            }
+            TermData::Tuple(items) => items
+                .into_iter()
+                .find_map(|a| self.extract_static_global_singleton(a, depth + 1)),
+            TermData::ErrorResult { errors, result } => self
+                .extract_static_global_singleton(result, depth + 1)
+                .or_else(|| {
+                    errors
+                        .into_iter()
+                        .find_map(|e| self.extract_static_global_singleton(e, depth + 1))
+                }),
+            _ => None,
+        }
+    }
+
     fn infer_env_shape_for_type(&self, ty: TypeRef) -> RuntimeEnvShapeId {
         if ty.env.is_empty() {
             if self.term_has_runtime_hole(ty.core, 0) {
                 return RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
+            }
+            if let Some(gid) = self.extract_static_global_singleton(ty.core, 0) {
+                let mut slots = SmallVec::new();
+                slots.push(crate::mono::RuntimeEnvSlotSpec::global_singleton(
+                    0,
+                    gid,
+                    TermId::TY_PTR_VOID,
+                ));
+                return intern_runtime_env_shape(RuntimeEnvShape {
+                    slots,
+                    eliminates_alloc_err: false,
+                    alloc_err_ty: None,
+                });
             }
             return RuntimeEnvShapeId::EMPTY;
         }
@@ -2631,6 +2682,20 @@ impl<'a> UnitLowerer<'a> {
             ExprView::Local(l) => {
                 if let Some(&ct_val) = self.comptime_param_values.get(&l) {
                     return self.lower_const_term_value(ct_val, ty, span);
+                }
+                if let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
+                    && let Some(entry) = self.unit.env_delivery_plan.find_by_hole(ep.hole_id)
+                    && let EnvDeliverySource::GlobalSingleton(gid) = entry.source
+                    && let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
+                        self.fcu.runtime_origins.origin(gid)
+                {
+                    self.register_static(static_decl);
+                    return Ok(self.unit.push_inst(
+                        IirOp::StaticAddr,
+                        static_decl.0 as u64,
+                        ty,
+                        span,
+                    ));
                 }
                 Ok(self.unit.push_inst(IirOp::Local, l.0 as u64, ty, span))
             }
@@ -4827,6 +4892,22 @@ impl<'a> UnitLowerer<'a> {
                 let has_runtime_hole = subst_args.iter().any(|&a| self.term_has_runtime_hole(a, 0));
                 if has_default_alloc && !has_runtime_hole {
                     callee_env_shape = RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
+                } else if !has_runtime_hole
+                    && let Some(gid) = subst_args
+                        .iter()
+                        .find_map(|&a| self.extract_static_global_singleton(a, 0))
+                {
+                    let mut slots = SmallVec::new();
+                    slots.push(crate::mono::RuntimeEnvSlotSpec::global_singleton(
+                        0,
+                        gid,
+                        TermId::TY_PTR_VOID,
+                    ));
+                    callee_env_shape = intern_runtime_env_shape(RuntimeEnvShape {
+                        slots,
+                        eliminates_alloc_err: false,
+                        alloc_err_ty: None,
+                    });
                 }
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &subst_args);
                 Some(MonoKey::new(declaration, arg_slice, callee_env_shape))
@@ -4850,6 +4931,24 @@ impl<'a> UnitLowerer<'a> {
                 if !ct_arg_vals.is_empty() {
                     combined.extend_from_slice(&ct_arg_vals);
                 }
+                let has_runtime_hole = combined.iter().any(|&a| self.term_has_runtime_hole(a, 0));
+                if !has_runtime_hole
+                    && let Some(gid) = combined
+                        .iter()
+                        .find_map(|&a| self.extract_static_global_singleton(a, 0))
+                {
+                    let mut slots = SmallVec::new();
+                    slots.push(crate::mono::RuntimeEnvSlotSpec::global_singleton(
+                        0,
+                        gid,
+                        TermId::TY_PTR_VOID,
+                    ));
+                    callee_env_shape = intern_runtime_env_shape(RuntimeEnvShape {
+                        slots,
+                        eliminates_alloc_err: false,
+                        alloc_err_ty: None,
+                    });
+                }
                 self.dispatch_hasher.update(b"TRAIT_CALL");
                 crate::mono::hash_decl_canonical(self.fcu, interface, &mut self.dispatch_hasher);
                 crate::mono::hash_decl_canonical(self.fcu, member, &mut self.dispatch_hasher);
@@ -4865,8 +4964,18 @@ impl<'a> UnitLowerer<'a> {
         };
 
         let mut env_args: SmallVec<[IirId; 2]> = SmallVec::new();
-        // Zero-size DefaultAllocator env args are omitted from physical call arguments!
-        if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR {
+        // Zero-size DefaultAllocator / GlobalSingleton env args are omitted from physical call arguments!
+        let callee_takes_phys_env = {
+            let shape = resolve_runtime_env_shape(callee_env_shape);
+            shape.slots.is_empty()
+                || shape.slots.iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
+                    )
+                })
+        };
+        if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR && callee_takes_phys_env {
             for &ea in raw_env_args {
                 env_args.push(self.lower_expr(ea)?);
             }
@@ -4928,7 +5037,11 @@ impl<'a> UnitLowerer<'a> {
                     });
             let needs_forwarded_env =
                 key_has_hole || (callee_decl_has_runtime_clause && !key_is_default_alloc);
-            if env_args.is_empty() && needs_forwarded_env && !self.unit.env_params.is_empty() {
+            if callee_takes_phys_env
+                && env_args.is_empty()
+                && needs_forwarded_env
+                && !self.unit.env_params.is_empty()
+            {
                 let ep = self.unit.env_params[0];
                 let load_ep = self
                     .unit
@@ -5082,6 +5195,20 @@ impl<'a> UnitLowerer<'a> {
                 Ok(self
                     .unit
                     .push_inst(IirOp::VariantUnit, pack2(decl.0, vidx), ty, span))
+            }
+            TermData::RuntimeGlobal(gid) => {
+                if let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
+                    self.fcu.runtime_origins.origin(gid)
+                {
+                    self.register_static(static_decl);
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::StaticAddr, static_decl.0 as u64, ty, span))
+                } else {
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::LitConstTerm, concrete.0 as u64, ty, span))
+                }
             }
             TermData::Hole {
                 index,
