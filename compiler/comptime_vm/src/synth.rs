@@ -547,6 +547,12 @@ impl StagedSynthDefs {
                 parent: nom.key.owner_unit,
                 site_seq: nom.key.site_seq,
             };
+            let nom_stable_hash = provenance_stable_hash(
+                fcu,
+                nom.key.owner_unit,
+                nom.key.site_seq,
+                nom.key.canonical_hash,
+            );
             let meta = DeclMeta {
                 pkg: self.pkg,
                 kind: nom.key.kind.to_decl_kind(),
@@ -562,7 +568,7 @@ impl StagedSynthDefs {
                 hir_item: 0,
                 name: nom.name,
                 parent: OptDeclId::NONE,
-                stable_hash: nom.key.canonical_hash,
+                stable_hash: nom_stable_hash,
             };
             let decl_id = fcu.decls.intern_synth_decl(fcu_key, meta);
 
@@ -593,6 +599,12 @@ impl StagedSynthDefs {
                 parent: local.key.owner_unit,
                 site_seq: local.key.site_seq,
             };
+            let local_stable_hash = provenance_stable_hash(
+                fcu,
+                local.key.owner_unit,
+                local.key.site_seq,
+                local.key.canonical_hash,
+            );
             let meta = DeclMeta {
                 pkg: self.pkg,
                 kind: local.key.kind.to_decl_kind(),
@@ -603,7 +615,7 @@ impl StagedSynthDefs {
                 hir_item: 0,
                 name: SymId::EMPTY,
                 parent: local.template.some(),
-                stable_hash: local.key.canonical_hash,
+                stable_hash: local_stable_hash,
             };
             let decl_id = fcu.decls.intern_synth_decl(fcu_key, meta);
             if let Some(body) = &local.body {
@@ -629,6 +641,12 @@ impl StagedSynthDefs {
                 parent: imp.key.owner_unit,
                 site_seq: imp.key.site_seq,
             };
+            let impl_stable_hash = provenance_stable_hash(
+                fcu,
+                imp.key.owner_unit,
+                imp.key.site_seq,
+                imp.key.canonical_hash,
+            );
             let impl_meta = DeclMeta {
                 pkg: self.pkg,
                 kind: DeclKind::Impl,
@@ -639,7 +657,7 @@ impl StagedSynthDefs {
                 hir_item: 0,
                 name: SymId::EMPTY,
                 parent: OptDeclId::NONE,
-                stable_hash: imp.key.canonical_hash,
+                stable_hash: impl_stable_hash,
             };
             let impl_decl = fcu.decls.intern_synth_decl(impl_fcu_key, impl_meta);
             let mut method_decls: Vec<u32> = Vec::with_capacity(imp.methods.len());
@@ -692,7 +710,8 @@ impl StagedSynthDefs {
                         sort: Sort::Runtime,
                     })
                     .collect();
-                let param_domains: Vec<TermId> = remapped_params.iter().map(|&(_, ty)| ty).collect();
+                let param_domains: Vec<TermId> =
+                    remapped_params.iter().map(|&(_, ty)| ty).collect();
                 let mut sig_term = fcu.pool.intern_term(
                     tid,
                     &TermKey::Function {
@@ -701,7 +720,9 @@ impl StagedSynthDefs {
                     },
                 );
                 if m.is_unsafe {
-                    sig_term = fcu.pool.intern_term(tid, &TermKey::UnsafeFunction(sig_term));
+                    sig_term = fcu
+                        .pool
+                        .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
                 }
 
                 let mut m_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
@@ -736,15 +757,18 @@ impl StagedSynthDefs {
                     m_attrs |= DeclAttrBits::NO_MANGLE;
                 }
 
-                let base_hash = u128::from_le_bytes(imp.key.canonical_hash.0);
+                let base_hash = u128::from_le_bytes(impl_stable_hash.0);
                 let mut mh = StableHasher::new(0x5359_4E54_484D_4554);
                 mh.write_u64(base_hash as u64);
+                mh.write_u64((base_hash >> 64) as u64);
                 mh.write_u32(mi as u32);
                 mh.write_u64(fcu.pool.sym_hash(m.name));
-                let m_hash = StableDefHash128::from_u128(
-                    (mh.finish() as u128) | ((base_hash >> 64) << 64),
-                );
-                let method_fcu_key = FcuSynthDeclKey::StructuralHash(m_hash);
+                let m_hash =
+                    StableDefHash128::from_u128((mh.finish() as u128) | ((base_hash >> 64) << 64));
+                let method_fcu_key = FcuSynthDeclKey::ImplMethod {
+                    impl_decl,
+                    method_idx: mi as u32,
+                };
                 let method_meta = DeclMeta {
                     pkg: self.pkg,
                     kind: DeclKind::Function,
@@ -845,6 +869,38 @@ impl StagedSynthDefs {
         }
         Ok(())
     }
+}
+
+/// Mix `(owner_unit, site_seq)` provenance into a synthesized definition's structural
+/// `StableDefHash128` so identically-shaped synthesized types/impls from distinct call sites
+/// (e.g. two modules each invoking `std.ffi.c.DynamicLink` with identical symbol sets) receive
+/// distinct `DeclMeta.stable_hash` entries in `stable_hash_map` and `.flimg` images.
+fn provenance_stable_hash(
+    fcu: &Fcu,
+    owner_unit: AnalUnit,
+    site_seq: u32,
+    canonical_hash: StableDefHash128,
+) -> StableDefHash128 {
+    let base = u128::from_le_bytes(canonical_hash.0);
+    let mut h1 = StableHasher::new(0x5359_4E54_4850_5231);
+    let mut h2 = StableHasher::new(0x5359_4E54_4850_5232);
+    h1.write_u64(base as u64);
+    h2.write_u64((base >> 64) as u64);
+    h1.write_u32(owner_unit.kind as u32);
+    h2.write_u32(site_seq);
+    h1.write_u32(owner_unit.sub as u32);
+    if !owner_unit.is_none()
+        && let Some(owner_meta) = fcu.decls.meta(DeclId(owner_unit.id))
+        && owner_meta.stable_hash != StableDefHash128::ZERO
+    {
+        let oh = u128::from_le_bytes(owner_meta.stable_hash.0);
+        h1.write_u64(oh as u64);
+        h2.write_u64((oh >> 64) as u64);
+    } else {
+        h1.write_u64(owner_unit.pack_u64());
+        h2.write_u64(owner_unit.pack_u64().rotate_left(23));
+    }
+    StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64))
 }
 
 /// Recursively remap unit-local staged `DeclId`s into their committed `Fcu` `DeclId`s.

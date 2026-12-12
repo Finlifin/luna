@@ -583,6 +583,8 @@ pub struct ColdDeclDiag {
 pub enum SynthDeclKey {
     /// Produced inside a single-flight `parent` unit at deterministic `site_seq`.
     Provenance { parent: AnalUnit, site_seq: u32 },
+    /// Synthesized method owned by a specific committed synthesized `impl_decl`.
+    ImplMethod { impl_decl: DeclId, method_idx: u32 },
     /// Pure structural content hash of a synthesized descriptor.
     StructuralHash(StableDefHash128),
 }
