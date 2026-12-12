@@ -5608,10 +5608,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     "type_predicate_is_pointer" => {
                         matches!(self.pool().view(t), TermData::Pointer(_))
                     }
-                    "type_predicate_is_tuple" => matches!(
-                        self.pool().view(t),
-                        TermData::Tuple(_) | TermData::NormalForm { .. }
-                    ),
+                    "type_predicate_is_tuple" => match self.pool().view(t) {
+                        TermData::Tuple(_) => true,
+                        TermData::NormalForm { head, .. } => {
+                            self.host.normal_form_role(head)
+                                == Some(semantic_pool::NormalFormRole::Tuple)
+                                || self
+                                    .host
+                                    .fcu()
+                                    .is_some_and(|f| f.protocols.tuple_nf_decl == Some(head))
+                        }
+                        _ => false,
+                    },
                     "type_predicate_is_record" | "type_predicate_is_anonymous_record" => {
                         matches!(self.pool().view(t), TermData::Record(_))
                     }

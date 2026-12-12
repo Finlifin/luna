@@ -51,7 +51,7 @@ where
     assoc Output: Type = T;
 
     fn await_value(self) -> #AsyncRuntimeOps T {
-        self.await_value()
+        AsyncHandle<T>.await_value(self)#
     }
 }
 

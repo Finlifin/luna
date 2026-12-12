@@ -533,6 +533,7 @@ pub fn elaborate_decl_sig(
             )
         }
         OwnedItemKind::Deriver {
+            params,
             trait_ref,
             clause_params,
             clause_constraints,
@@ -562,16 +563,44 @@ pub fn elaborate_decl_sig(
                 default_val: TermId::ANY_TYPE,
                 sort: Sort::Type,
             });
-            let (tp, caps) = elaborate_clauses(
-                exec,
-                pt,
-                &file,
-                decl,
-                clause_params,
-                clause_constraints,
-                &mut scope,
-            )?;
+            let (tp, mut caps) =
+                elaborate_clauses(exec, pt, &file, decl, clause_params, &[], &mut scope)?;
             all_tparams.extend(tp);
+            let mut deriver_param_decls: SmallVec<[ParamDecl; 4]> =
+                SmallVec::with_capacity(params.len());
+            for (p_idx, p) in params.iter().enumerate() {
+                let (pty, sort) = elaborate_ty_param(exec, pt, &file, &p.ty, &scope)?;
+                let p_sym = pt.fcu.pool.intern_sym(pt.tid, &p.name);
+                let bound_idx = all_tparams.len() as u32 + p_idx as u32;
+                let p_bound = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: bound_idx,
+                        sort: Sort::ComptimeValue,
+                    },
+                );
+                scope
+                    .params
+                    .push((p.name.clone(), None, p_bound, pty, Sort::ComptimeValue));
+                let default_val = match &p.ty.kind {
+                    OwnedTyParamKind::Optional(_, _, def_e) => {
+                        eval_type_expr(exec, pt, &file, *def_e, &scope).unwrap_or(TermId::ANY_TYPE)
+                    }
+                    _ => TermId::ANY_TYPE,
+                };
+                deriver_param_decls.push(ParamDecl {
+                    name: OptSymId::some(p_sym),
+                    domain: pty,
+                    default_val,
+                    sort,
+                });
+            }
+            for c in clause_constraints {
+                if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
+                    extract_type_clauses(exec, pt, &file, expr_id, &scope, &mut caps)?;
+                }
+            }
             let target_sig = if let Some((td, targs)) =
                 eval_trait_application(exec, pt, &file, *trait_ref, &scope)?
             {
@@ -627,7 +656,7 @@ pub fn elaborate_decl_sig(
                 DeclSigData {
                     sig: target_sig,
                     type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &all_tparams),
-                    normal_params: ExtraSlice::EMPTY,
+                    normal_params: encode_param_decls(&pt.fcu.pool, pt.tid, &deriver_param_decls),
                     param_domains: ExtraSlice::EMPTY,
                     capabilities: encode_clauses(&pt.fcu.pool, pt.tid, &caps),
                     requirements: ExtraSlice::EMPTY,
@@ -920,6 +949,18 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    if is_effect_decl && eff_mods.is_async && is_type_linear(pt.fcu, result_ty, 0) {
+        let rt_str = crate::type_display::format_term(pt.fcu, result_ty);
+        return Err(sig_error(
+            pt.fcu,
+            sig_unit,
+            item_file,
+            item.span,
+            format!(
+                "async effect cannot return `Linear` type `{rt_str}`: `AsyncHandle<T>` implements `Drop` and requires an affine (`Once`) result type"
+            ),
+        ));
+    }
 
     let base_fn = pt.fcu.pool.intern_term(
         pt.tid,
@@ -4398,14 +4439,25 @@ pub fn elaborate_impl_header(
     // matching `Deriver`'s generated methods directly into `ImplHeaderData.methods` so calls
     // resolve to the deriver's real method implementations rather than bodiless trait declarations!
     if methods.is_empty() && matches!(item.kind, OwnedItemKind::Derive { .. }) {
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+        let mut explicit_strat_args: SmallVec<[TermId; 4]> = SmallVec::new();
         let deriver_decl = if let Some(strat_expr) = derive_strategy_opt {
-            let head_expr = match &file.expr(strat_expr).kind {
-                OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
-                    *head
-                }
-                _ => strat_expr,
+            let (head_expr, raw_call_args) = match &file.expr(strat_expr).kind {
+                OwnedExprKind::Application(head, call_args)
+                | OwnedExprKind::NFApplication(head, call_args) => (*head, call_args.as_slice()),
+                _ => (strat_expr, &[][..]),
             };
-            resolve_expr_to_decl(pt, &file, head_expr).or_else(|| {
+            for a in raw_call_args {
+                let ae = match a {
+                    OwnedArg::Positional(e)
+                    | OwnedArg::Named(_, e)
+                    | OwnedArg::Implicit(e)
+                    | OwnedArg::Expand(e)
+                    | OwnedArg::PostLambda(e) => *e,
+                };
+                explicit_strat_args.push(eval_type_expr(exec, pt, &file, ae, &scope)?);
+            }
+            let resolved_strat = resolve_expr_to_decl(pt, &file, head_expr).or_else(|| {
                 // Fallback for `pub use`-reexported derivers (e.g. `derive Schema<.json>.use(json_schema)`):
                 // locate the `DeclKind::CodeGenerator` matching the strategy's name.
                 let strat_name = match &file.expr(head_expr).kind {
@@ -4433,7 +4485,83 @@ pub fn elaborate_impl_header(
                     }
                 }
                 fallback
-            })
+            });
+            let Some(strat_decl) = resolved_strat else {
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    file.expr(strat_expr).span,
+                    "unresolved derivation strategy in `derive ...use(...)`",
+                ));
+            };
+            let strat_meta = pt.fcu.decls.meta(strat_decl).copied();
+            if !strat_meta.is_some_and(|m| m.kind == DeclKind::CodeGenerator) {
+                let sname = strat_meta
+                    .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                    .unwrap_or_else(|| format!("decl#{}", strat_decl.0));
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    file.expr(strat_expr).span,
+                    format!(
+                        "`{sname}` is not a `derive fn` strategy and cannot be used with `derive ...use(...)`"
+                    ),
+                ));
+            }
+            if trait_decl != DeclId(u32::MAX) {
+                let csig = *pt.ensure_decl_sig(strat_decl, exec)?;
+                let (targets_trait, args_match) = match pt.fcu.pool.view(csig.sig) {
+                    TermData::TraitObject {
+                        interface: td,
+                        args: cand_args,
+                    } if td == trait_decl => {
+                        let cvec: SmallVec<[TermId; 4]> = cand_args.into_iter().collect();
+                        if cvec.len() != derive_trait_args.len() {
+                            (true, false)
+                        } else {
+                            let mut all_ok = true;
+                            for (&ca, &da) in cvec.iter().zip(derive_trait_args.iter()) {
+                                if ca == da
+                                    || matches!(
+                                        pt.fcu.pool.view(ca),
+                                        TermData::Bound { .. } | TermData::Rigid { .. }
+                                    )
+                                    || ca == TermId::ANY_TYPE
+                                {
+                                    continue;
+                                }
+                                all_ok = false;
+                                break;
+                            }
+                            (true, all_ok)
+                        }
+                    }
+                    _ => (false, false),
+                };
+                if !targets_trait || !args_match {
+                    let sname = strat_meta
+                        .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("decl#{}", strat_decl.0));
+                    let tname = pt
+                        .fcu
+                        .decls
+                        .meta(trait_decl)
+                        .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        file.expr(strat_expr).span,
+                        format!(
+                            "derive strategy `{sname}` does not match target trait `{tname}` and its arguments"
+                        ),
+                    ));
+                }
+            }
+            Some(strat_decl)
         } else if trait_decl != DeclId(u32::MAX) {
             // Default deriver lookup (`derive SoaRecord for Particle;` / `derive FormatLabel<.json> for Tagged;`):
             // locate all matching `DeclKind::CodeGenerator` targeting `trait_decl` with compatible
@@ -4552,6 +4680,138 @@ pub fn elaborate_impl_header(
             None
         };
         if let Some(deriver_decl) = deriver_decl {
+            // Enforce deriver `where requires` clauses against `(Self = subject, ...trait_args, ...strat_args)`
+            // at derivation construction time (`docs/traits/derivation.md` §策略前置条件).
+            if let Ok(dsig) = pt.ensure_decl_sig(deriver_decl, exec).copied()
+                && !dsig.capabilities.is_empty()
+            {
+                let d_tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, dsig.type_params);
+                let d_nparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, dsig.normal_params);
+                let mut inst_args: SmallVec<[TermId; 8]> = SmallVec::new();
+                inst_args.push(subject);
+                for tp_idx in 1..d_tparams.len() {
+                    let val = derive_trait_args
+                        .get(tp_idx - 1)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    inst_args.push(val);
+                }
+                for (np_idx, np) in d_nparams.iter().enumerate() {
+                    let val = explicit_strat_args
+                        .get(np_idx)
+                        .copied()
+                        .unwrap_or(np.default_val);
+                    inst_args.push(val);
+                }
+                let caps = fcu_tyres::decode_clauses(&pt.fcu.pool, dsig.capabilities);
+                let strat_span = derive_strategy_opt
+                    .map(|e| file.expr(e).span)
+                    .unwrap_or(item.span);
+                for cap in caps {
+                    match cap {
+                        ClauseItem::ComptimePred { expr, expected } => {
+                            let se = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                expr,
+                                0,
+                                &inst_args,
+                            );
+                            let ne = normalize_assoc_field_type(exec, pt, se);
+                            let evaled = normalize_error_result_rec(exec, pt, ne, 0);
+                            if let TermData::ValBool(actual) = pt.fcu.pool.view(evaled)
+                                && actual != expected
+                            {
+                                return Err(sig_error(
+                                    pt.fcu,
+                                    AnalUnit::impl_header(decl),
+                                    impl_file,
+                                    strat_span,
+                                    format!(
+                                        "derive strategy `requires` clause violated: predicate evaluated to `{actual}` (expected `{expected}`)"
+                                    ),
+                                ));
+                            }
+                        }
+                        ClauseItem::TypeEq { left, right } => {
+                            let sl = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                left,
+                                0,
+                                &inst_args,
+                            );
+                            let sr = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                right,
+                                0,
+                                &inst_args,
+                            );
+                            let nl = normalize_assoc_field_type(exec, pt, sl);
+                            let l = normalize_error_result_rec(exec, pt, nl, 0);
+                            let nr = normalize_assoc_field_type(exec, pt, sr);
+                            let r = normalize_error_result_rec(exec, pt, nr, 0);
+                            if !term_contains_any_marker(&pt.fcu.pool, l, 0)
+                                && !term_contains_symbolic(&pt.fcu.pool, l, 0)
+                                && !term_contains_any_marker(&pt.fcu.pool, r, 0)
+                                && !term_contains_symbolic(&pt.fcu.pool, r, 0)
+                                && l != r
+                            {
+                                let ls = crate::type_display::format_term(pt.fcu, l);
+                                let rs = crate::type_display::format_term(pt.fcu, r);
+                                return Err(sig_error(
+                                    pt.fcu,
+                                    AnalUnit::impl_header(decl),
+                                    impl_file,
+                                    strat_span,
+                                    format!(
+                                        "derive strategy `requires` clause violated: `{ls} == {rs}` is false"
+                                    ),
+                                ));
+                            }
+                        }
+                        ClauseItem::TypeNeq { left, right } => {
+                            let sl = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                left,
+                                0,
+                                &inst_args,
+                            );
+                            let sr = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                right,
+                                0,
+                                &inst_args,
+                            );
+                            let nl = normalize_assoc_field_type(exec, pt, sl);
+                            let l = normalize_error_result_rec(exec, pt, nl, 0);
+                            let nr = normalize_assoc_field_type(exec, pt, sr);
+                            let r = normalize_error_result_rec(exec, pt, nr, 0);
+                            if !term_contains_any_marker(&pt.fcu.pool, l, 0)
+                                && !term_contains_symbolic(&pt.fcu.pool, l, 0)
+                                && !term_contains_any_marker(&pt.fcu.pool, r, 0)
+                                && !term_contains_symbolic(&pt.fcu.pool, r, 0)
+                                && l == r
+                            {
+                                let ls = crate::type_display::format_term(pt.fcu, l);
+                                return Err(sig_error(
+                                    pt.fcu,
+                                    AnalUnit::impl_header(decl),
+                                    impl_file,
+                                    strat_span,
+                                    format!(
+                                        "derive strategy `requires` clause violated: `{ls} != {ls}` is false"
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // Collect the deriver's child declarations directly from `fcu.decls` via
             // `DeclMeta.parent` (already rebased for both local and upstream `.flimg` packages!).
             let target_parent = OptDeclId::some(deriver_decl);

@@ -5573,20 +5573,24 @@ fn elaborate_await_expr(
     let method_sym = elab.intern_sym("await_value");
     let mut search_ty = inner_ty.core;
     let mut await_method = None;
-    for _ in 0..4 {
-        let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
-        let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, method_sym);
-        if let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty) {
-            await_method = Some(m);
-            break;
-        }
-        if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, method_sym) {
-            await_method = Some(m);
-            break;
-        }
-        match elab.pool().view(search_ty) {
-            TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
-            _ => break,
+    if let Some(await_trait) = elab.pt.fcu.protocols.await_trait {
+        for _ in 0..4 {
+            let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
+            if let Some(m) = find_specific_trait_method_for_receiver(
+                exec,
+                elab,
+                search_inf,
+                await_trait,
+                &[],
+                method_sym,
+            ) {
+                await_method = Some(m);
+                break;
+            }
+            match elab.pool().view(search_ty) {
+                TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
+                _ => break,
+            }
         }
     }
     let Some(method_decl) = await_method else {
@@ -5980,6 +5984,30 @@ fn is_effect_handler_group_exhaustive(
     false
 }
 
+fn collect_comp_effects_from_term(
+    pool: &semantic_pool::SemanticPool,
+    mut ty: TermId,
+    out: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+) {
+    for _ in 0..8 {
+        match pool.view(ty) {
+            TermData::Computation { effects, result } => {
+                for op in effects {
+                    let op_args: SmallVec<[TermId; 4]> = op.args.into_iter().collect();
+                    if !out
+                        .iter()
+                        .any(|(d, a)| *d == op.decl && a.as_slice() == op_args.as_slice())
+                    {
+                        out.push((op.decl, op_args));
+                    }
+                }
+                ty = result;
+            }
+            _ => break,
+        }
+    }
+}
+
 fn collect_body_unhandled_effects(
     body: &body_ir::BodyIrBuilder,
     pool: &semantic_pool::SemanticPool,
@@ -6093,6 +6121,7 @@ fn collect_body_unhandled_effects(
                 }
             }
             body_ir::ExprView::CallSimple { callee, arguments } => {
+                collect_comp_effects_from_term(pool, body.expr_ty(e).core, out);
                 stack.push(callee);
                 for a in arguments.iter() {
                     stack.push(a);
@@ -6104,6 +6133,7 @@ fn collect_body_unhandled_effects(
                 env_arguments,
                 ..
             } => {
+                collect_comp_effects_from_term(pool, body.expr_ty(e).core, out);
                 stack.push(callee);
                 for a in arguments.iter() {
                     stack.push(a.value);
@@ -6111,6 +6141,30 @@ fn collect_body_unhandled_effects(
                 for a in env_arguments.iter() {
                     stack.push(a);
                 }
+            }
+            body_ir::ExprView::DynCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                collect_comp_effects_from_term(pool, body.expr_ty(e).core, out);
+                stack.push(receiver);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+            }
+            body_ir::ExprView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                stack.push(value);
+                stack.push(guard);
+                stack.push(otherwise);
+            }
+            body_ir::ExprView::OptionalPresent(init) => {
+                stack.push(init);
             }
             body_ir::ExprView::IntBinary { left, right, .. }
             | body_ir::ExprView::FloatBinary { left, right, .. }
@@ -6356,6 +6410,18 @@ fn elaborate_effect_handle_expr(
                     return Err(e);
                 }
             };
+            if crate::sigs::is_type_linear(elab.pt.fcu, op_ret_ty.core, 0) {
+                elab.locals.pop_scope();
+                let rt_str = elab.format_type_ref(op_ret_ty);
+                let diag = elab.emit_error(
+                    arm.span,
+                    Some(2237),
+                    format!(
+                        "async effect cannot yield `Linear` type `{rt_str}`: `AsyncHandle<T>` implements `Drop` and requires an affine (`Once`) type"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let handle_ty = wrap_async_handle_ty(elab, op_ret_ty);
             let async_sig = wrap_async_sig_return(elab, inst_sig, handle_ty.core);
             let spawn_e = if let (Some(spawn_decl), Some(sid_loc)) = (
@@ -9096,8 +9162,25 @@ fn elaborate_call_expr(
                     };
                     let (ir_a, _) = elaborate_expr(exec, elab, file, ae, None)?;
                     ir_args.push(ir_a);
-                    let tv =
-                        eval_type_expr(exec, elab.pt, file, ae, &scope).unwrap_or(TermId::ANY_TYPE);
+                    let tv = match elab.body.expr_view(ir_a) {
+                        body_ir::ExprView::TypeValue(tr) => tr.core,
+                        body_ir::ExprView::Intrinsic {
+                            family,
+                            variant,
+                            inputs,
+                            ..
+                        } if family == DeclId(0)
+                            && variant == comptime_vm::comptime_intrinsic::TYPE_OF =>
+                        {
+                            inputs
+                                .iter()
+                                .next()
+                                .map(|inner_arg| elab.body.expr_ty(inner_arg).core)
+                                .unwrap_or(TermId::ANY_TYPE)
+                        }
+                        _ => eval_type_expr(exec, elab.pt, file, ae, &scope)
+                            .unwrap_or(TermId::ANY_TYPE),
+                    };
                     eval_args.push(tv);
                 }
                 if method_name == "eq" && ir_args.len() >= 2 {
@@ -9139,10 +9222,13 @@ fn elaborate_call_expr(
                             TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
                         )),
                         "is_pointer" => Some(matches!(elab.pool().view(t), TermData::Pointer(_))),
-                        "is_tuple" => Some(matches!(
-                            elab.pool().view(t),
-                            TermData::Tuple(_) | TermData::NormalForm { .. }
-                        )),
+                        "is_tuple" => Some(match elab.pool().view(t) {
+                            TermData::Tuple(_) => true,
+                            TermData::NormalForm { head, .. } => {
+                                elab.pt.fcu.protocols.tuple_nf_decl == Some(head)
+                            }
+                            _ => false,
+                        }),
                         "is_record" | "is_anonymous_record" => {
                             Some(matches!(elab.pool().view(t), TermData::Record(_)))
                         }
@@ -14040,6 +14126,17 @@ pub(crate) fn finish_decl_call_full(
         };
         let op_abi = effect_op_abi(exec, elab, decl, inst_sig);
         let (req_sig, req_ret) = if op_abi == body_ir::EffectAbi::Async {
+            if crate::sigs::is_type_linear(elab.pt.fcu, eff_ret.core, 0) {
+                let rt_str = elab.format_type_ref(eff_ret);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2237),
+                    format!(
+                        "async effect cannot return `Linear` type `{rt_str}`: `AsyncHandle<T>` implements `Drop` and requires an affine (`Once`) type"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let h_ret = wrap_async_handle_ty(elab, eff_ret);
             let h_sig = wrap_async_sig_return(elab, inst_sig, h_ret.core);
             (h_sig, h_ret)
@@ -14883,21 +14980,19 @@ fn eval_type_refinement_pred(
                     "is_pointer" => {
                         Some(matches!(elab.pool().view(target_t), TermData::Pointer(_)))
                     }
-                    "is_tuple" => Some(matches!(
-                        elab.pool().view(target_t),
-                        TermData::Tuple(_)
-                            | TermData::NormalForm { .. }
-                                if matches!(elab.pool().view(target_t), TermData::Tuple(_))
-                                    || match elab.pool().view(target_t) {
-                                        TermData::NormalForm { head, .. } => elab
-                                            .pt
-                                            .fcu
-                                            .cold_meta
-                                            .decl_path(head)
-                                            .is_some_and(|p| p == "builtin.Tuple"),
-                                        _ => false,
-                                    }
-                    )),
+                    "is_tuple" => Some(match elab.pool().view(target_t) {
+                        TermData::Tuple(_) => true,
+                        TermData::NormalForm { head, .. } => {
+                            elab.pt.fcu.protocols.tuple_nf_decl == Some(head)
+                                || elab
+                                    .pt
+                                    .fcu
+                                    .cold_meta
+                                    .decl_path(head)
+                                    .is_some_and(|p| p == "builtin.Tuple")
+                        }
+                        _ => false,
+                    }),
                     "eq" => {
                         let second_arg = args.get(1).map(|a| match a {
                             OwnedArg::Positional(e)
@@ -21443,6 +21538,238 @@ pub(crate) fn find_trait_method_for_receiver(
                 }
             }
         }
+    }
+    None
+}
+
+/// Resolve a method `method_sym` exclusively through implementations (or lexical capability
+/// assumptions) of a specific protocol trait `trait_id`, rejecting duck-typed inherent methods
+/// or unrelated traits with the same method name.
+pub(crate) fn find_specific_trait_method_for_receiver(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    recv_inf: semantic_pool::InferTermId,
+    trait_id: DeclId,
+    explicit_trait_args: &[semantic_pool::InferTermId],
+    method_sym: fcu::SymId,
+) -> Option<DeclId> {
+    let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
+        return None;
+    };
+    let tr_members = decode_decl_slice(elab.pool(), tr_hdr.members);
+    let trait_member_decl = tr_members.iter().copied().find(|&m| {
+        elab.pt
+            .fcu
+            .decls
+            .meta(m)
+            .is_some_and(|meta| meta.name == method_sym)
+    })?;
+    let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
+    let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+        QueryPhase::Comptime
+    } else {
+        QueryPhase::Runtime
+    };
+    let caps = build_lexical_capability_env(exec, elab, phase);
+
+    // Check if the receiver satisfies `trait_id` via an in-scope lexical capability (`requires T :- Trait`).
+    if let semantic_pool::InferTerm::Frozen(tr) = elab.inf.term(recv_inf)
+        && matches!(
+            elab.pool().view(tr.core),
+            TermData::Rigid { .. } | TermData::Bound { .. }
+        )
+    {
+        let mut lex_goal_args: SmallVec<[TermId; 4]> = SmallVec::new();
+        for &a in explicit_trait_args {
+            if let semantic_pool::InferTerm::Frozen(atr) = elab.inf.term(a) {
+                lex_goal_args.push(atr.core);
+            }
+        }
+        let qctx_lex = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world_lex = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_lex = FcuPtcAdapter::new(&elab.ptc, &mut world_lex, elab.tid());
+        let mut budget_lex = TyBudget::default();
+        let goal = fcu_tyres::TraitGoal::new(tr, trait_id, lex_goal_args, phase);
+        if matches!(
+            fcu_tyres::discharge_trait_goal(
+                elab.pt,
+                Some(exec),
+                &qctx_lex,
+                &caps,
+                &goal,
+                &mut ptc_lex,
+                &mut budget_lex,
+            ),
+            fcu_tyres::CapabilityOutcome::Satisfied(_)
+        ) {
+            return Some(trait_member_decl);
+        }
+    }
+
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+    let mut budget = TyBudget::default();
+    let mut query_trait_args: SmallVec<[semantic_pool::InferTermId; 4]> =
+        explicit_trait_args.iter().copied().collect();
+    let mut used_fresh_trait_args = false;
+    let mut sel = if explicit_trait_args.len() == tr_params.len() || tr_params.is_empty() {
+        select_impl_driving(
+            elab.pt,
+            exec,
+            &mut elab.inf,
+            &qctx,
+            &caps,
+            trait_id,
+            recv_inf,
+            &query_trait_args,
+            phase,
+            &mut ptc_adapter,
+            &mut budget,
+        )
+    } else {
+        ImplSelection::NotFound
+    };
+    if matches!(sel, ImplSelection::NotFound) && query_trait_args.len() < tr_params.len() {
+        for pd in tr_params.iter().skip(query_trait_args.len()) {
+            let m = elab.fresh_meta(pd.sort, false);
+            query_trait_args.push(elab.inf.meta_term(m));
+        }
+        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
+        let mut budget2 = TyBudget::default();
+        sel = select_impl_driving(
+            elab.pt,
+            exec,
+            &mut elab.inf,
+            &qctx2,
+            &caps,
+            trait_id,
+            recv_inf,
+            &query_trait_args,
+            phase,
+            &mut ptc_adapter2,
+            &mut budget2,
+        );
+        used_fresh_trait_args = true;
+    }
+    let selected_impl = match sel {
+        ImplSelection::Selected(s) => Some(s.impl_decl),
+        ImplSelection::Pending { .. } if used_fresh_trait_args => {
+            let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
+            let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
+            if cands.is_empty() {
+                cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
+            }
+            let mut matched = None;
+            for impl_decl in cands {
+                let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
+                    continue;
+                };
+                if !phase.satisfied_by(hdr.phase) {
+                    continue;
+                }
+                let impl_params = decode_param_decls(elab.pool(), hdr.type_params);
+                let cp = elab.inf.checkpoint();
+                let mut p_metas: SmallVec<[semantic_pool::InferTermId; 4]> =
+                    SmallVec::with_capacity(impl_params.len());
+                for ip in &impl_params {
+                    let m = elab.fresh_meta(ip.sort, false);
+                    p_metas.push(elab.inf.meta_term(m));
+                }
+                let inst_subj = if p_metas.is_empty() {
+                    elab.inf.frozen(TypeRef::from_closed(hdr.subject))
+                } else {
+                    elab.inf
+                        .instantiate(hdr.subject, fcu::RuntimeEnvId::EMPTY, &p_metas)
+                };
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
+                let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
+                let mut b2 = TyBudget::default();
+                let mut ok = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    inst_subj,
+                    recv_inf,
+                    &mut p2,
+                    UnifyOptions::default(),
+                    &mut b2,
+                )
+                .is_ok();
+                if ok && !explicit_trait_args.is_empty() {
+                    let decoded_clauses = fcu_tyres::decode_impl_clauses(elab.pool(), hdr.clauses);
+                    if decoded_clauses.trait_args.len() < explicit_trait_args.len() {
+                        ok = false;
+                    } else {
+                        for (&raw_ta, &req_ta) in decoded_clauses
+                            .trait_args
+                            .iter()
+                            .zip(explicit_trait_args.iter())
+                        {
+                            let inst_ta = if p_metas.is_empty() {
+                                elab.inf.frozen(TypeRef::from_closed(raw_ta))
+                            } else {
+                                elab.inf
+                                    .instantiate(raw_ta, fcu::RuntimeEnvId::EMPTY, &p_metas)
+                            };
+                            let pool2 = elab.pool();
+                            let tid2 = elab.tid();
+                            let mut w3 = FcuPtcWorld::new(elab.pt.fcu);
+                            let mut p3 = FcuPtcAdapter::new(&elab.ptc, &mut w3, tid2);
+                            let mut b3 = TyBudget::default();
+                            if unify_with_ptc(
+                                &mut elab.inf,
+                                pool2,
+                                tid2,
+                                inst_ta,
+                                req_ta,
+                                &mut p3,
+                                UnifyOptions::default(),
+                                &mut b3,
+                            )
+                            .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                elab.inf.rollback(cp);
+                if ok {
+                    matched = Some(impl_decl);
+                    break;
+                }
+            }
+            matched
+        }
+        _ => None,
+    };
+    if let Some(impl_decl) = selected_impl {
+        if let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) {
+            if fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf)
+                == fcu::TypeHeadKey::pointer()
+                && matches!(
+                    elab.pool().view(hdr.subject),
+                    TermData::Bound { index: 0, .. }
+                )
+            {
+                return None;
+            }
+            let methods = decode_decl_slice(elab.pool(), hdr.methods);
+            for m_decl in methods {
+                if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
+                    if meta.name == method_sym {
+                        return Some(m_decl);
+                    }
+                }
+            }
+        }
+        return Some(trait_member_decl);
     }
     None
 }

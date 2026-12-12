@@ -1525,16 +1525,17 @@ impl<'a> UnitLowerer<'a> {
         // when `eliminates_alloc_err` is known (`DefaultAllocator.default` -> `T`).
         if let TermData::DeferredErrorResult { errors, result } = pool.view(term) {
             let is_decide_alloc = match pool.view(errors) {
-                TermData::ComptimeCall { decl: head, .. } | TermData::NormalForm { head, .. } => self
-                    .fcu
-                    .cold_meta
-                    .decl_path(head)
-                    .is_some_and(|p| p.ends_with(".DecideAllocErr") || p == "DecideAllocErr")
-                    || self
-                        .fcu
-                        .decls
-                        .meta(head)
-                        .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr")),
+                TermData::ComptimeCall { decl: head, .. } | TermData::NormalForm { head, .. } => {
+                    self.fcu
+                        .cold_meta
+                        .decl_path(head)
+                        .is_some_and(|p| p.ends_with(".DecideAllocErr") || p == "DecideAllocErr")
+                        || self
+                            .fcu
+                            .decls
+                            .meta(head)
+                            .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr"))
+                }
                 _ => false,
             };
             if is_decide_alloc {
@@ -3302,13 +3303,52 @@ impl<'a> UnitLowerer<'a> {
                                     "is_pointer" => {
                                         Some(matches!(self.fcu.pool.view(t), TermData::Pointer(_)))
                                     }
-                                    "is_tuple" => Some(matches!(
-                                        self.fcu.pool.view(t),
-                                        TermData::Tuple(_) | TermData::NormalForm { .. }
-                                    )),
+                                    "is_tuple" => Some(match self.fcu.pool.view(t) {
+                                        TermData::Tuple(_) => true,
+                                        TermData::NormalForm { head, .. } => {
+                                            self.fcu.protocols.tuple_nf_decl == Some(head)
+                                        }
+                                        _ => false,
+                                    }),
                                     "is_record" | "is_anonymous_record" => {
                                         Some(matches!(self.fcu.pool.view(t), TermData::Record(_)))
                                     }
+                                    "has_field" => inputs.iter().nth(1).and_then(|f_inp| {
+                                        let fsym =
+                                            self.extract_comptime_arg_term(f_inp).and_then(|ft| {
+                                                match self.fcu.pool.view(ft) {
+                                                    TermData::ValSymbol(s) => Some(s),
+                                                    _ => None,
+                                                }
+                                            })?;
+                                        let fname = self.fcu.pool.try_sym_str(fsym);
+                                        match self.fcu.pool.view(t) {
+                                            TermData::Record(entries) => {
+                                                Some(entries.into_iter().any(|(ns, _)| {
+                                                    ns == fsym
+                                                        || (fname.is_some()
+                                                            && self.fcu.pool.try_sym_str(ns)
+                                                                == fname)
+                                                }))
+                                            }
+                                            TermData::Nominal { decl, .. } => {
+                                                self.fcu.decls.nominals.get(decl.0).map(|hdr| {
+                                                    self.fcu
+                                                        .pool
+                                                        .extra_slice(hdr.fields)
+                                                        .chunks_exact(2)
+                                                        .any(|chunk| {
+                                                            let ns = fcu::SymId(chunk[0]);
+                                                            ns == fsym
+                                                                || (fname.is_some()
+                                                                    && self.fcu.pool.try_sym_str(ns)
+                                                                        == fname)
+                                                        })
+                                                })
+                                            }
+                                            _ => Some(false),
+                                        }
+                                    }),
                                     _ => None,
                                 };
                                 if let Some(b) = res {
@@ -4520,6 +4560,15 @@ impl<'a> UnitLowerer<'a> {
             ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) | ExprView::TypeValue(tr) => {
                 Some(self.subst_term_concrete(tr.core))
             }
+            ExprView::Intrinsic {
+                family,
+                variant,
+                inputs,
+                ..
+            } if family == DeclId(0) && variant == 109 => inputs
+                .iter()
+                .next()
+                .map(|inp| self.subst_term_concrete(self.body.ty(inp).core)),
             ExprView::Local(l) => {
                 if let Some(&ct_val) = self.comptime_param_values.get(&l) {
                     return Some(ct_val);
