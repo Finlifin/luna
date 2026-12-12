@@ -1638,12 +1638,13 @@ impl IirUnit {
                         if fam_is_cont {
                             return true;
                         }
-                        let vname = fcu.pool.sym_str(SymId(variant));
-                        if matches!(
-                            vname,
-                            "resume_raw" | "abort_raw" | "crosses_c_frame" | "origin_thread_id"
-                        ) {
-                            return true;
+                        if let Some(vname) = fcu.pool.try_sym_str(SymId(variant)) {
+                            if matches!(
+                                vname,
+                                "resume_raw" | "abort_raw" | "crosses_c_frame" | "origin_thread_id"
+                            ) {
+                                return true;
+                            }
                         }
                     }
                 }

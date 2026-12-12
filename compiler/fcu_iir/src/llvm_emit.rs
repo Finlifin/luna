@@ -3805,7 +3805,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 binding,
                 inputs,
             } => {
-                let canon_name = self.fcu.pool.sym_str(SymId(variant));
+                let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                 if family == DeclId(0x4249_4C54)
                     && canon_name == "enum_variant_index"
                     && inputs.len() == 1

@@ -5612,23 +5612,39 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         self.pool().view(t),
                         TermData::Tuple(_) | TermData::NormalForm { .. }
                     ),
+                    "type_predicate_is_record" | "type_predicate_is_anonymous_record" => {
+                        matches!(self.pool().view(t), TermData::Record(_))
+                    }
                     _ => false,
                 };
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
             "type_predicate_has_field" => {
                 let res = if args.len() >= 2 {
-                    if let (TermData::Nominal { decl, .. }, TermData::ValSymbol(fname)) =
-                        (self.pool().view(args[0]), self.pool().view(args[1]))
-                    {
-                        self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
-                            self.pool()
-                                .extra_slice(hdr.fields)
-                                .chunks_exact(2)
-                                .any(|p| SymId(p[0]) == fname)
-                        })
-                    } else {
-                        false
+                    match (self.pool().view(args[0]), self.pool().view(args[1])) {
+                        (TermData::Nominal { decl, .. }, TermData::ValSymbol(fname)) => {
+                            self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
+                                let target_name = self.pool().try_sym_str(fname);
+                                self.pool()
+                                    .extra_slice(hdr.fields)
+                                    .chunks_exact(2)
+                                    .any(|p| {
+                                        let ns = SymId(p[0]);
+                                        ns == fname
+                                            || (target_name.is_some()
+                                                && self.pool().try_sym_str(ns) == target_name)
+                                    })
+                            })
+                        }
+                        (TermData::Record(entries), TermData::ValSymbol(fname)) => {
+                            let target_name = self.pool().try_sym_str(fname);
+                            entries.into_iter().any(|(ns, _)| {
+                                ns == fname
+                                    || (target_name.is_some()
+                                        && self.pool().try_sym_str(ns) == target_name)
+                            })
+                        }
+                        _ => false,
                     }
                 } else {
                     false

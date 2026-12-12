@@ -6258,7 +6258,10 @@ mod imp {
             // Fallback: report clear compile-time error instead of silently linking broken `_FL_intrinsic_*`!
             let _ = ret_raw;
             self.record_error(format!(
-                "unsupported runtime intrinsic `{canonical_name}` (op `{op_short}`, {} args)",
+                "unsupported runtime intrinsic `{canonical_name}` (op `{op_short}`, family={:#x}, variant={:#x}, op_id={}, {} args)",
+                _family.0,
+                _variant,
+                _op_id,
                 vals.len()
             ));
             self.const_undef(ret_ty)

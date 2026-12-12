@@ -1490,10 +1490,65 @@ impl<'a> UnitLowerer<'a> {
     fn apply_alloc_err_policy(&self, term: TermId) -> TermId {
         let pool: &SemanticPool = &self.fcu.pool;
         let tid = self.tid;
+        // Recurse through algebraic effect `Computation` wrappers so inner
+        // `!DecideAllocErr(alloc) T` results are normalized cleanly too.
+        if let TermData::Computation { effects, result } = pool.view(term) {
+            let norm_res = self.apply_alloc_err_policy(result);
+            if norm_res != result {
+                let eff_owned: SmallVec<[(DeclId, SmallVec<[TermId; 2]>); 4]> = effects
+                    .into_iter()
+                    .map(|e| (e.decl, e.args.into_iter().collect()))
+                    .collect();
+                let eff_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = eff_owned
+                    .iter()
+                    .map(|(decl, args)| semantic_pool::EffectOpRef {
+                        decl: *decl,
+                        args: args.as_slice(),
+                    })
+                    .collect();
+                return pool.intern_term(
+                    tid,
+                    &TermKey::Computation {
+                        effects: &eff_refs,
+                        result: norm_res,
+                    },
+                );
+            }
+        }
         // Empty error row `![] T` ALWAYS collapses to `T` (`AGENTS.md` §5).
         if let TermData::ErrorResult { errors, result } = pool.view(term) {
             if errors.is_empty() {
                 return result;
+            }
+        }
+        // Normalize deferred `!DecideAllocErr(alloc) T` on cross-package specializations
+        // when `eliminates_alloc_err` is known (`DefaultAllocator.default` -> `T`).
+        if let TermData::DeferredErrorResult { errors, result } = pool.view(term) {
+            let is_decide_alloc = match pool.view(errors) {
+                TermData::ComptimeCall { decl: head, .. } | TermData::NormalForm { head, .. } => self
+                    .fcu
+                    .cold_meta
+                    .decl_path(head)
+                    .is_some_and(|p| p.ends_with(".DecideAllocErr") || p == "DecideAllocErr")
+                    || self
+                        .fcu
+                        .decls
+                        .meta(head)
+                        .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr")),
+                _ => false,
+            };
+            if is_decide_alloc {
+                if self.shape.eliminates_alloc_err {
+                    return self.apply_alloc_err_policy(result);
+                } else if let Some(ae) = self.shape.alloc_err_ty {
+                    return pool.intern_term(
+                        tid,
+                        &TermKey::ErrorResult {
+                            errors: &[ae],
+                            result,
+                        },
+                    );
+                }
             }
         }
         // Only strip explicit `AllocErr` when the shape carries an explicit `alloc_err_ty` policy
@@ -3208,6 +3263,66 @@ impl<'a> UnitLowerer<'a> {
                 binding,
                 inputs,
             } => {
+                // Constant-fold deferred `Type.predicates.*` (`family == DeclId(0xFFFF_FFFE)`)
+                // after generic monomorphization!
+                if family == DeclId(u32::MAX - 1) && (variant & 0x2000_0000) != 0 {
+                    let sym = fcu::SymId(variant & !0x2000_0000);
+                    if let Some(pname) = self.fcu.pool.try_sym_str(sym) {
+                        if let Some(method_name) = pname.strip_prefix("type_predicate_") {
+                            let target_ty = inputs.iter().next().and_then(|inp| {
+                                self.extract_comptime_arg_term(inp)
+                                    .map(|t| self.subst_term_concrete(t))
+                            });
+                            if let Some(t) = target_ty {
+                                let res = match method_name {
+                                    "is_struct" => Some(matches!(
+                                        self.fcu.pool.view(t),
+                                        TermData::Nominal { decl, .. }
+                                            if self.fcu.decls.meta(decl).is_some_and(|m| matches!(
+                                                m.kind,
+                                                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                                            ))
+                                    )),
+                                    "is_enum" => Some(matches!(
+                                        self.fcu.pool.view(t),
+                                        TermData::Nominal { decl, .. }
+                                            if self.fcu.decls.meta(decl).is_some_and(|m| matches!(
+                                                m.kind,
+                                                fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
+                                            ))
+                                    )),
+                                    "is_optional" => {
+                                        Some(matches!(self.fcu.pool.view(t), TermData::Optional(_)))
+                                    }
+                                    "is_error" => Some(matches!(
+                                        self.fcu.pool.view(t),
+                                        TermData::ErrorResult { .. }
+                                            | TermData::DeferredErrorResult { .. }
+                                    )),
+                                    "is_pointer" => {
+                                        Some(matches!(self.fcu.pool.view(t), TermData::Pointer(_)))
+                                    }
+                                    "is_tuple" => Some(matches!(
+                                        self.fcu.pool.view(t),
+                                        TermData::Tuple(_) | TermData::NormalForm { .. }
+                                    )),
+                                    "is_record" | "is_anonymous_record" => {
+                                        Some(matches!(self.fcu.pool.view(t), TermData::Record(_)))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(b) = res {
+                                    return Ok(self.unit.push_inst(
+                                        IirOp::LitBool,
+                                        b as u64,
+                                        ty,
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 // Constant-fold compile-time `Type.*` layout queries (`family == DeclId(0)`,
                 // `variant` in `101..=108`) directly from the concrete lowered LLVM physical layout!
                 if family == DeclId(0) && (101..=108).contains(&variant) {
@@ -3366,6 +3481,26 @@ impl<'a> UnitLowerer<'a> {
                                         ty,
                                         span,
                                     ));
+                                } else if let TermData::Record(fields) = self.fcu.pool.view(inner) {
+                                    let target_name = self.fcu.pool.try_sym_str(fsym);
+                                    let found = fields.into_iter().enumerate().find(|(_, (fn_sym, _))| {
+                                        *fn_sym == fsym
+                                            || (target_name.is_some()
+                                                && self.fcu.pool.try_sym_str(*fn_sym) == target_name)
+                                    });
+                                    if let Some((fidx, _)) = found {
+                                        let op = if bname == "field_ptr" {
+                                            IirOp::PtrAnonField
+                                        } else {
+                                            IirOp::AnonField
+                                        };
+                                        return Ok(self.unit.push_inst(
+                                            op,
+                                            pack2(v.0, fidx as u32),
+                                            ty,
+                                            span,
+                                        ));
+                                    }
                                 }
                             }
                         }

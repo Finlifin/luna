@@ -9143,6 +9143,57 @@ fn elaborate_call_expr(
                             elab.pool().view(t),
                             TermData::Tuple(_) | TermData::NormalForm { .. }
                         )),
+                        "is_record" | "is_anonymous_record" => {
+                            Some(matches!(elab.pool().view(t), TermData::Record(_)))
+                        }
+                        "has_field" => {
+                            let field_sym = eval_args
+                                .get(1)
+                                .and_then(|&f| match elab.pool().view(f) {
+                                    TermData::ValSymbol(s) => Some(s),
+                                    _ => None,
+                                })
+                                .or_else(|| {
+                                    args.get(1).and_then(|a| {
+                                        let ae = match a {
+                                            OwnedArg::Positional(e)
+                                            | OwnedArg::Named(_, e)
+                                            | OwnedArg::Implicit(e)
+                                            | OwnedArg::Expand(e)
+                                            | OwnedArg::PostLambda(e) => *e,
+                                        };
+                                        match &file.expr(ae).kind {
+                                            OwnedExprKind::Lit(OwnedLit::Symbol(s)) => {
+                                                Some(elab.intern_sym(s))
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                });
+                            let fsym = field_sym?;
+                            let fname = elab.pool().try_sym_str(fsym);
+                            match elab.pool().view(t) {
+                                TermData::Record(entries) => Some(entries.into_iter().any(|(ns, _)| {
+                                    ns == fsym
+                                        || (fname.is_some()
+                                            && elab.pool().try_sym_str(ns) == fname)
+                                })),
+                                TermData::Nominal { decl, .. } => {
+                                    if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec) {
+                                        let words = elab.pool().extra_slice(hdr.fields);
+                                        Some(words.chunks_exact(2).any(|chunk| {
+                                            let ns = fcu::SymId(chunk[0]);
+                                            ns == fsym
+                                                || (fname.is_some()
+                                                    && elab.pool().try_sym_str(ns) == fname)
+                                        }))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => Some(false),
+                            }
+                        }
                         _ => None,
                     }
                 });
@@ -12939,8 +12990,37 @@ pub(crate) fn finish_decl_call_full(
                         && matches!(elab.pool().view(tail[0].1.core), TermData::Record(_))
                     {
                         // Single anonymous record literal (`f { a: true, b: false }`) already
-                        // carries its collected record type; do not double-wrap in a 1-tuple.
-                        pre_args.push(tail[0]);
+                        // carries its collected record type; invoke `ExtendedVariadicCollector`
+                        // when the target variadic parameter is a non-record collector type!
+                        let mut pushed = false;
+                        if !use_comptime_collector
+                            && let Some(target_ty) = resolve_var_param_ty(elab, first_v_idx)
+                            && !matches!(
+                                elab.pool().view(target_ty),
+                                TermData::Record(_)
+                                    | TermData::Bound { .. }
+                                    | TermData::Rigid { .. }
+                            )
+                            && let Some(collected) = invoke_runtime_variadic_collector(
+                                exec,
+                                elab,
+                                file,
+                                target_ty,
+                                &[],
+                                tail[0].0,
+                                tail[0].1,
+                                "extended_variadic_init",
+                                "extended_variadic_collect",
+                                span,
+                                range,
+                            )?
+                        {
+                            pre_args.push(collected);
+                            pushed = true;
+                        }
+                        if !pushed {
+                            pre_args.push(tail[0]);
+                        }
                     } else if tail.is_empty() && !ext_named_args.is_empty() {
                         let ext_arg = build_ext_arg(exec, elab, first_v_idx, &ext_named_args)?;
                         pre_args.push(ext_arg);

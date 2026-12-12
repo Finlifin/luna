@@ -4104,6 +4104,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if !type_may_carry_view(self.pt.fcu, call_ret_ty) {
                         continue;
                     }
+                    // A zero-sized `*void` temporary (e.g. `VariadicCollector` with `Tmp = void`)
+                    // carries no backing storage and cannot alias a non-`*void` returned value.
+                    let arg_is_void_ptr = arg_exprs
+                        .get(edge.param_slot as usize)
+                        .is_some_and(|&ae| {
+                            ae.is_some()
+                                && ae.index() < self.body.node_count()
+                                && matches!(
+                                    self.pt.fcu.pool.view(self.body.ty(ae).core),
+                                    semantic_pool::TermData::Pointer(inner) if inner == TermId::VOID
+                                )
+                        });
+                    if arg_is_void_ptr
+                        && !matches!(
+                            self.pt.fcu.pool.view(call_ret_ty),
+                            semantic_pool::TermData::Pointer(inner) if inner == TermId::VOID
+                        )
+                    {
+                        continue;
+                    }
                     let is_deref_elem = edge.field_index == DEREF_VALUE_PROVENANCE_FIELD
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
