@@ -1,0 +1,202 @@
+{-
+    Dynamic `libwayland-client.so.0` loader with zero-niche `OptionCase`
+    `WlDisplay`, affine RAII disconnect on `Drop`, and clean registry seam
+    for future custom Silver Wayland acceleration protocols.
+-}
+use std.ffi.c.DynamicLib;
+use std.prelude.*;
+use window.WindowErr;
+
+typealias PfnWlDisplayConnect = ^attrs.abi(.c) fn(usize) -> u64;
+typealias PfnWlDisplayDisconnect = ^attrs.abi(.c) fn(u64) -> void;
+typealias PfnWlDisplayFlush = ^attrs.abi(.c) fn(u64) -> i32;
+typealias PfnWlDisplayDispatchPending = ^attrs.abi(.c) fn(u64) -> i32;
+typealias PfnWlDisplayRoundtrip = ^attrs.abi(.c) fn(u64) -> i32;
+
+{-
+    Zero-niche opaque Wayland display handle (`?WlDisplay` == 8 bytes).
+-}
+pub struct WlDisplay {
+    raw: u64,
+}
+
+derive Clone, Copy, Eq, Debug for WlDisplay;
+
+impl OptionCase for WlDisplay {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0u64
+    }
+
+    unsafe fn option_case_null() -> Self {
+        WlDisplay { raw: 0u64 }
+    }
+}
+
+impl WlDisplay {
+    pub pure fn from_raw(raw: u64) -> Self {
+        WlDisplay { raw: raw }
+    }
+
+    pub pure fn raw_handle(self) -> u64 {
+        self.raw
+    }
+}
+
+{-
+    Clean protocol advertisement seam for future Silver Wayland extensions:
+    - `silver_anim_v1`: compositor-offloaded spring/keyframe animations
+    - `silver_prim_stream_v1`: direct primitive-stream / shared-PSO submission
+    - `silver_glyph_atlas_v1`: dma-buf shared cross-app glyph atlas
+-}
+^attrs.packed.bit
+pub struct WaylandExtensionRegistry {
+    has_xdg_wm_base: bool,
+    has_fractional_scale_v1: bool,
+    has_viewporter: bool,
+    has_silver_anim_v1: bool,
+    has_silver_prim_stream_v1: bool,
+    has_silver_glyph_atlas_v1: bool,
+}
+
+derive Clone, Copy, Eq for WaylandExtensionRegistry;
+
+impl WaylandExtensionRegistry {
+    pub pure fn empty() -> Self {
+        WaylandExtensionRegistry {
+            has_xdg_wm_base: false,
+            has_fractional_scale_v1: false,
+            has_viewporter: false,
+            has_silver_anim_v1: false,
+            has_silver_prim_stream_v1: false,
+            has_silver_glyph_atlas_v1: false,
+        }
+    }
+}
+
+{-
+    Dynamically loaded Wayland client runtime (`libwayland-client.so.0`).
+    Connects lazily to the active compositor socket (if present) and disconnects
+    deterministically on `Drop`.
+-}
+pub struct WaylandClient {
+    lib: DynamicLib,
+    display: ?WlDisplay,
+    connect_fn: PfnWlDisplayConnect,
+    disconnect_fn: PfnWlDisplayDisconnect,
+    flush_fn: PfnWlDisplayFlush,
+    dispatch_pending_fn: PfnWlDisplayDispatchPending,
+    roundtrip_fn: PfnWlDisplayRoundtrip,
+    extensions: WaylandExtensionRegistry,
+}
+
+impl WaylandClient {
+    pub fn probe_default() -> !WindowErr Self {
+        Self.probe_library("libwayland-client.so.0")
+    }
+
+    pub fn probe_library(library_path: str) -> !WindowErr Self {
+        let lib = DynamicLib.open(library_path) match {
+            l! => l,
+            error _ => return error WindowErr.DisplayUnavailable,
+        };
+        let connect_fn = unsafe {
+            lib.require_symbol("wl_display_connect", PfnWlDisplayConnect)
+        } match {
+            f! => f,
+            error _ => return error WindowErr.SymbolNotFound,
+        };
+        let disconnect_fn = unsafe {
+            lib.require_symbol("wl_display_disconnect", PfnWlDisplayDisconnect)
+        } match {
+            f! => f,
+            error _ => return error WindowErr.SymbolNotFound,
+        };
+        let flush_fn = unsafe {
+            lib.require_symbol("wl_display_flush", PfnWlDisplayFlush)
+        } match {
+            f! => f,
+            error _ => return error WindowErr.SymbolNotFound,
+        };
+        let dispatch_pending_fn = unsafe {
+            lib.require_symbol("wl_display_dispatch_pending", PfnWlDisplayDispatchPending)
+        } match {
+            f! => f,
+            error _ => return error WindowErr.SymbolNotFound,
+        };
+        let roundtrip_fn = unsafe {
+            lib.require_symbol("wl_display_roundtrip", PfnWlDisplayRoundtrip)
+        } match {
+            f! => f,
+            error _ => return error WindowErr.SymbolNotFound,
+        };
+        WaylandClient {
+            lib: lib,
+            display: null,
+            connect_fn: connect_fn,
+            disconnect_fn: disconnect_fn,
+            flush_fn: flush_fn,
+            dispatch_pending_fn: dispatch_pending_fn,
+            roundtrip_fn: roundtrip_fn,
+            extensions: WaylandExtensionRegistry.empty(),
+        }
+    }
+
+    {-
+        Attempt to connect to the host's active Wayland compositor (`WAYLAND_DISPLAY`).
+        Returns `WindowErr.DisplayUnavailable` cleanly on headless hosts without crashing.
+    -}
+    pub fn connect_default_display(*self) -> !WindowErr WlDisplay {
+        let f = self.connect_fn.*;
+        let raw = f(0usize);
+        if raw == 0u64 {
+            return error WindowErr.DisplayUnavailable;
+        }
+        let d = WlDisplay.from_raw(raw);
+        self.display.* = d;
+        d
+    }
+
+    pub fn is_connected(*self) -> bool {
+        self.display.* match {
+            _? => true,
+            null => false,
+        }
+    }
+
+    pub fn extensions(*self) -> WaylandExtensionRegistry {
+        self.extensions.*
+    }
+
+    pub fn flush(*self) -> i32 {
+        self.display.* match {
+            d? => {
+                let f = self.flush_fn.*;
+                f(d.raw_handle())
+            },
+            null => 0i32,
+        }
+    }
+
+    pub fn dispatch_pending(*self) -> i32 {
+        self.display.* match {
+            d? => {
+                let f = self.dispatch_pending_fn.*;
+                f(d.raw_handle())
+            },
+            null => 0i32,
+        }
+    }
+}
+
+impl Drop for WaylandClient {
+    fn drop(*self) {
+        self.display.* match {
+            d? => {
+                self.display.* = null;
+                let disconnect = self.disconnect_fn.*;
+                disconnect(d.raw_handle());
+            },
+            null => {},
+        }
+    }
+}

@@ -1,0 +1,46 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_draw`.
+    Silver GUI Draw & Dual-Backend Render Engine: zero-pointer POD
+    PrimitiveStream, Track-1 damped-spring compositor animations,
+    Vulkan-first (`vk_kit` Vulkan 1.3 Dynamic Rendering & Sync2) with
+    automatic WGPU fallback (`wgpu_kit` RenderGraph + `silver_raster`),
+    and clean architectural seams for Wayland acceleration extensions.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_draw",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI Draw: POD PrimitiveStream, Track-1 spring animator, and Vulkan-first / WGPU-fallback dual render backend",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        vk_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../vk_kit",
+        },
+        wgpu_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../wgpu_kit",
+        },
+        silver_layout: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_layout",
+        },
+        silver_text: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_text",
+        },
+        silver_raster: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_raster",
+        },
+    },
+}

@@ -1,0 +1,253 @@
+{-
+    Layer 1 Silver Runtime: Stack-as-Instance Coroutine Widgets.
+
+    A Silver interactive widget is a normal Flurry function whose live stack
+    frame IS the component instance:
+    - Suspends between frames via `pull_event()#` (`^attrs.effects.stack_strategy(.bounded_pool)`)
+    - Holds local state on its own stack frame (zero heap-allocated state enums!)
+    - RAII `Drop` of `StackInstance` aborts the suspended `TypedContinuation`,
+      unwinding the live stack frame so every local guard's `Drop` IS Unmount.
+-}
+use silver_layout.Vec2;
+use silver_window.KeyCode;
+use std.prelude.*;
+use std.runtime.TypedContinuation;
+
+-- ── Zero-Niche Widget Handle (`?WidgetId` == 4 bytes) ────────────────────────
+
+pub struct WidgetId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for WidgetId;
+
+impl OptionCase for WidgetId {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        WidgetId { raw: 0u32 }
+    }
+}
+
+impl WidgetId {
+    pub pure fn from_index(idx: usize) -> Self {
+        WidgetId { raw: idx.as(u32) + 1u32 }
+    }
+
+    pub pure fn index(self) -> usize {
+        (self.raw - 1u32).as(usize)
+    }
+
+    pub pure fn raw_id(self) -> u32 {
+        self.raw
+    }
+}
+
+-- ── Packed 1-Byte WidgetFlags (`^attrs.packed.bit`) ──────────────────────────
+
+^attrs.packed.bit
+pub struct WidgetFlags {
+    mounted: bool,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    dirty_layout: bool,
+    dirty_paint: bool,
+    uses_squircle: bool,
+    is_interactive: bool,
+}
+
+derive Clone, Copy, Eq for WidgetFlags;
+
+impl WidgetFlags {
+    pub pure fn standard(interactive: bool) -> Self {
+        WidgetFlags {
+            mounted: true,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            dirty_layout: true,
+            dirty_paint: true,
+            uses_squircle: true,
+            is_interactive: interactive,
+        }
+    }
+}
+
+-- ── Layer-1 WidgetEvent & Bounded-Stack `pull_event` Effect ──────────────────
+
+pub enum WidgetEvent {
+    pointer_enter,
+    pointer_leave,
+    pointer_down(Vec2),
+    pointer_move(Vec2),
+    pointer_up(Vec2),
+    click,
+    key_press(KeyCode),
+    frame_tick(f32),
+    state_changed,
+    unmount,
+}
+
+derive Clone, Copy, Debug for WidgetEvent;
+
+^attrs.effects.stack_strategy(.bounded_pool)
+pub effect pull_event(catch k: builtin.Continuation) -> WidgetEvent;
+
+pub enum CoroutineStep {
+    done,
+    waiting(TypedContinuation<WidgetEvent, CoroutineStep>),
+}
+
+{-
+    Owned handle to a mounted Layer-1 coroutine component instance.
+    Affine (`Once`): sending events resumes its suspended stack frame; dropping
+    `StackInstance` aborts the continuation and runs all stack-local `Drop` guards!
+-}
+pub struct StackInstance {
+    id: WidgetId,
+    state: CoroutineStep,
+    events_delivered: u64,
+}
+
+fn resume_pull_step(
+    k: TypedContinuation<WidgetEvent, CoroutineStep>,
+    ev: WidgetEvent,
+) -> #pull_event CoroutineStep {
+    k.resume_with(ev)
+}
+
+impl StackInstance {
+    pub fn from_step(id: WidgetId, initial: CoroutineStep) -> &initial Self {
+        StackInstance {
+            id: id,
+            state: initial,
+            events_delivered: 0u64,
+        }
+    }
+
+    pub fn spawn(
+        id: WidgetId,
+        entry: %c fn() -> #pull_event CoroutineStep,
+    ) -> Self
+    where
+        c: Type.vars.Closure,
+    {
+        let initial = entry()# {
+            pull_event(k) => CoroutineStep.waiting(
+                unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
+            ),
+        };
+        StackInstance {
+            id: id,
+            state: initial,
+            events_delivered: 0u64,
+        }
+    }
+
+    pub fn id(*self) -> WidgetId { self.id.* }
+    pub fn events_delivered(*self) -> u64 { self.events_delivered.* }
+
+    pub fn is_alive(*self) -> bool {
+        self.state match {
+            .waiting(_) => true,
+            .done => false,
+        }
+    }
+
+    {-
+        Deliver a `WidgetEvent` to this component instance, resuming its live
+        stack frame until its next `pull_event()#` suspension or completion.
+    -}
+    pub fn send(*self, ev: WidgetEvent) -> bool {
+        let prev = unsafe { builtin.mem.replace(self.state, CoroutineStep.done) };
+        prev match {
+            .waiting(k) => {
+                self.events_delivered.* = self.events_delivered.* + 1u64;
+                let next = resume_pull_step(k, ev)# {
+                    pull_event(k2) => CoroutineStep.waiting(
+                        unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
+                    ),
+                };
+                self.state.* = next;
+                self.is_alive()
+            },
+            .done => false,
+        }
+    }
+
+    pub fn unmount(*self) {
+        let prev = unsafe { builtin.mem.replace(self.state, CoroutineStep.done) };
+        prev match {
+            .waiting(k) => {
+                let next = resume_pull_step(k, WidgetEvent.unmount)# {
+                    pull_event(k2) => CoroutineStep.waiting(
+                        unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
+                    ),
+                };
+                next match {
+                    .waiting(rem) => rem.abort(),
+                    .done => {},
+                }
+            },
+            .done => {},
+        }
+    }
+}
+
+impl Drop for StackInstance {
+    fn drop(*self) {
+        self.unmount();
+    }
+}
+
+-- ── Layer-1 Coroutine Example: Sequential Drag Gesture Controller ────────────
+--
+-- Notice zero state-machine enums or heap closures: `origin` and `total_delta`
+-- live directly on the coroutine's bounded stack frame across frames!
+
+pub struct DragSummary {
+    drag_count: u32,
+    last_delta: Vec2,
+    active: bool,
+}
+
+derive Clone, Copy, Debug for DragSummary;
+
+pub fn drag_controller(summary: *DragSummary) -> #pull_event CoroutineStep {
+    while true {
+        let ev = pull_event()#;
+        ev match {
+            .pointer_down(start_pos) => {
+                summary.active.* = true;
+                var origin = start_pos;
+                var cur = start_pos;
+                while true {
+                    let drag_ev = pull_event()#;
+                    drag_ev match {
+                        .pointer_move(pos) => {
+                            cur = pos;
+                            summary.last_delta.* = cur.sub(origin);
+                        },
+                        .pointer_up(end_pos) => {
+                            summary.last_delta.* = end_pos.sub(origin);
+                            summary.drag_count.* = summary.drag_count.* + 1u32;
+                            summary.active.* = false;
+                            break;
+                        },
+                        .unmount => {
+                            summary.active.* = false;
+                            return CoroutineStep.done;
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .unmount => return CoroutineStep.done,
+            _ => {},
+        }
+    }
+    CoroutineStep.done
+}

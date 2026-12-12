@@ -1,0 +1,299 @@
+{-
+    Zero-pointer POD `PrimitiveStream`, `^attrs.packed.bit LayerFlags`,
+    and Track-1 damped-spring compositor animations with `PresentationState`
+    read-back for accurate hit-testing of moving UI layers.
+-}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp};
+use silver_raster.FillStyle;
+use silver_text.TextLayout;
+use std.collections.Vec;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+^attrs.packed.bit
+pub struct LayerFlags {
+    use_squircle: bool,
+    has_border: bool,
+    has_shadow: bool,
+    compositor_track1: bool,
+    occluded: bool,
+    hdr_bloom: bool,
+}
+
+derive Clone, Copy, Eq for LayerFlags;
+
+impl LayerFlags {
+    pub pure fn standard() -> Self {
+        LayerFlags {
+            use_squircle: false,
+            has_border: false,
+            has_shadow: false,
+            compositor_track1: false,
+            occluded: false,
+            hdr_bloom: false,
+        }
+    }
+}
+
+pub struct QuadPrimitive {
+    bounds: Rect,
+    radii: CornerRadii,
+    fill: FillStyle,
+    border_width: f32,
+    border_color: LinearColor,
+    flags: LayerFlags,
+    spring_slot: ?u32,
+}
+
+derive Clone, Copy, Debug for QuadPrimitive;
+
+pub struct ShadowPrimitive {
+    bounds: Rect,
+    radii: CornerRadii,
+    offset: Vec2,
+    blur_radius: f32,
+    spread: f32,
+    color: LinearColor,
+}
+
+derive Clone, Copy, Debug for ShadowPrimitive;
+
+pub struct BezierPrimitive {
+    a: Vec2,
+    b: Vec2,
+    c: Vec2,
+    stroke_width: f32,
+    color: LinearColor,
+}
+
+derive Clone, Copy, Debug for BezierPrimitive;
+
+pub enum DrawCmd {
+    clear(LinearColor),
+    push_clip(Rect),
+    pop_clip,
+    shadow(ShadowPrimitive),
+    quad(QuadPrimitive),
+    text_run(usize, Vec2, LinearColor),
+    bezier(BezierPrimitive),
+}
+
+derive Clone, Copy, Debug for DrawCmd;
+
+-- ── Track-1 Compositor Damped-Spring Animator ────────────────────────────────
+
+pub struct SpringTrack {
+    position: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    settled: bool,
+}
+
+derive Clone, Copy, Debug for SpringTrack;
+
+impl SpringTrack {
+    pub pure fn new(initial: f32, target: f32, stiffness: f32, damping: f32) -> Self {
+        SpringTrack {
+            position: initial,
+            velocity: 0.0f32,
+            target: target,
+            stiffness: stiffness,
+            damping: damping,
+            settled: f32_abs(target - initial) < 0.001f32,
+        }
+    }
+
+    pub fn set_target(*self, target: f32) {
+        self.target.* = target;
+        self.settled.* = false;
+    }
+
+    pub fn value(*self) -> f32 { self.position.* }
+    pub fn is_settled(*self) -> bool { self.settled.* }
+
+    {-
+        Semi-implicit Euler integration step (`dt_sec` clamped to 33ms for stability).
+        Returns `true` while still animating, `false` once settled.
+    -}
+    pub fn step(*self, dt_sec: f32) -> bool {
+        if self.settled.* {
+            return false;
+        }
+        let dt = f32_clamp(dt_sec, 0.0001f32, 0.0333f32);
+        let disp = self.position.* - self.target.*;
+        let accel = (0.0f32 - self.stiffness.* * disp) - (self.damping.* * self.velocity.*);
+        let new_v = self.velocity.* + accel * dt;
+        let new_p = self.position.* + new_v * dt;
+        if f32_abs(new_p - self.target.*) < 0.05f32 and f32_abs(new_v) < 0.05f32 {
+            self.position.* = self.target.*;
+            self.velocity.* = 0.0f32;
+            self.settled.* = true;
+            false
+        } else {
+            self.position.* = new_p;
+            self.velocity.* = new_v;
+            true
+        }
+    }
+}
+
+{-
+    Compositor-to-UI read-back snapshot of Track-1 animated visual transforms,
+    so hit-testing matches the rendered frame rather than stale layout coordinates.
+-}
+pub struct PresentationState {
+    offset_x: f32,
+    offset_y: f32,
+    opacity: f32,
+    frame_number: u64,
+}
+
+derive Clone, Copy, Debug for PresentationState;
+
+impl PresentationState {
+    pub pure fn identity() -> Self {
+        PresentationState {
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            opacity: 1.0f32,
+            frame_number: 0u64,
+        }
+    }
+
+    pub pure fn transform_rect(self, r: Rect) -> Rect {
+        Rect.new(r.x + self.offset_x, r.y + self.offset_y, r.width, r.height)
+    }
+}
+
+-- ── PrimitiveStream (Allocator-Parameterized Per-Frame Command List) ─────────
+
+pub struct PrimitiveStream
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    commands: Vec<DrawCmd, .A = A, .allocator = allocator>,
+    text_runs: Vec<TextLayout>,
+    springs: Vec<SpringTrack>,
+    quad_count: usize,
+    shadow_count: usize,
+    text_count: usize,
+}
+
+impl PrimitiveStream<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        PrimitiveStream<.A = A, .allocator = alloc> {
+            commands: Vec<DrawCmd, .A = A, .allocator = alloc>.new(),
+            text_runs: Vec<TextLayout>.new(),
+            springs: Vec<SpringTrack>.new(),
+            quad_count: 0usize,
+            shadow_count: 0usize,
+            text_count: 0usize,
+        }
+    }
+
+    pub fn clear_commands(*self) {
+        self.commands.clear();
+        self.text_runs.clear();
+        self.quad_count.* = 0usize;
+        self.shadow_count.* = 0usize;
+        self.text_count.* = 0usize;
+    }
+
+    pub fn command_count(*self) -> usize { self.commands.len() }
+    pub fn quad_count(*self) -> usize { self.quad_count.* }
+    pub fn shadow_count(*self) -> usize { self.shadow_count.* }
+    pub fn text_count(*self) -> usize { self.text_count.* }
+
+    pub fn command_at(*self, idx: usize) -> DrawCmd {
+        self.commands[idx].*
+    }
+
+    pub fn text_run_at(*self, idx: usize) -> &self *TextLayout {
+        self.text_runs[idx]
+    }
+
+    pub fn add_spring(*self, spring: SpringTrack) -> u32 {
+        let id = self.springs.len().as(u32);
+        self.springs.push(spring);
+        id
+    }
+
+    pub fn step_springs(*self, dt_sec: f32) -> bool {
+        var any_active = false;
+        for i in 0usize..self.springs.len() {
+            if self.springs[i].step(dt_sec) {
+                any_active = true;
+            }
+        }
+        any_active
+    }
+
+    pub fn spring_value(*self, slot: u32) -> f32 {
+        let idx = slot.as(usize);
+        if idx >= self.springs.len() {
+            return 0.0f32;
+        }
+        self.springs[idx].value()
+    }
+
+    pub fn presentation_for_slot(*self, slot: ?u32, frame: u64) -> PresentationState {
+        let ox = slot match {
+            s? => self.spring_value(s),
+            null => 0.0f32,
+        };
+        PresentationState {
+            offset_x: ox,
+            offset_y: 0.0f32,
+            opacity: 1.0f32,
+            frame_number: frame,
+        }
+    }
+
+    pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.clear(color))!;
+    }
+
+    pub fn emit_push_clip(*self, rect: Rect) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.push_clip(rect))!;
+    }
+
+    pub fn emit_pop_clip(*self) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.pop_clip)!;
+    }
+
+    pub fn emit_shadow(*self, shadow: ShadowPrimitive) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.shadow(shadow))!;
+        self.shadow_count.* = self.shadow_count.* + 1usize;
+    }
+
+    pub fn emit_quad(*self, quad: QuadPrimitive) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.quad(quad))!;
+        self.quad_count.* = self.quad_count.* + 1usize;
+    }
+
+    pub fn emit_bezier(*self, bezier: BezierPrimitive) -> !DecideAllocErr(alloc) void {
+        self.commands.push(DrawCmd.bezier(bezier))!;
+    }
+
+    pub fn emit_text(
+        *self,
+        layout: TextLayout,
+        origin: Vec2,
+        color: LinearColor,
+    ) -> !DecideAllocErr(alloc) void {
+        let run_idx = self.text_runs.len();
+        self.text_runs.push(layout);
+        self.commands.push(DrawCmd.text_run(run_idx, origin, color))!;
+        self.text_count.* = self.text_count.* + 1usize;
+    }
+}

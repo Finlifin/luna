@@ -1,0 +1,444 @@
+{-
+    Dual-channel `GlyphAtlas` (R8 alpha mask + RGBA8 color emoji/bitmap channel)
+    with shelf packing, 1/4-pixel horizontal subpixel quantization, and
+    analytic stem darkening for thin strokes on linear-light displays.
+-}
+use builtin.math.{floor, sqrt};
+use sfnt.{FontErr, GlyphId};
+use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min};
+use std.collections.Vec;
+use std.mem.{Allocator, DefaultAllocator};
+use std.prelude.*;
+
+pub enum GlyphChannel {
+    alpha_r8,
+    color_rgba8,
+}
+
+derive Clone, Copy, Eq, Debug for GlyphChannel;
+
+{-
+    Compact 1-byte bitfield describing a rasterized glyph entry in the atlas.
+-}
+^attrs.packed.bit
+pub struct GlyphEntryFlags {
+    is_color: bool,
+    stem_darkened: bool,
+    subpixel_bit0: bool,
+    subpixel_bit1: bool,
+    valid: bool,
+}
+
+derive Clone, Copy, Eq for GlyphEntryFlags;
+
+impl GlyphEntryFlags {
+    pub pure fn new(is_color: bool, stem_darkened: bool, subpixel_phase: u8) -> Self {
+        let p = subpixel_phase % 4u8;
+        GlyphEntryFlags {
+            is_color: is_color,
+            stem_darkened: stem_darkened,
+            subpixel_bit0: (p % 2u8) != 0u8,
+            subpixel_bit1: (p / 2u8) != 0u8,
+            valid: true,
+        }
+    }
+
+    pub pure fn subpixel_phase(self) -> u8 {
+        let lo: u8 = if self.subpixel_bit0 { 1u8 } else { 0u8 };
+        let hi: u8 = if self.subpixel_bit1 { 2u8 } else { 0u8 };
+        lo + hi
+    }
+}
+
+{-
+    Quantize a fractional horizontal glyph origin into 4 subpixel phases
+    (`0`, `1`, `2`, `3` representing 0.00, 0.25, 0.50, 0.75 px offsets).
+-}
+pub pure fn quantize_subpixel_x(x: f32) -> u8 {
+    let frac = x - floor(x);
+    let q = floor(frac * 4.0f32).as(i32);
+    if q < 0i32 {
+        0u8
+    } else if q > 3i32 {
+        3u8
+    } else {
+        q.as(u8)
+    }
+}
+
+{-
+    Analytic stem darkening for linear-light alpha coverage: slightly boosts
+    mid-tone coverage at small pixel sizes (`<= 24px`) to prevent washed-out
+    thin stems without losing anti-aliasing smoothness.
+-}
+pub pure fn apply_stem_darkening(coverage: f32, font_px: f32) -> f32 {
+    let c = f32_clamp(coverage, 0.0f32, 1.0f32);
+    if font_px >= 24.0f32 or c <= 0.0f32 or c >= 1.0f32 {
+        return c;
+    }
+    let strength = f32_clamp((24.0f32 - font_px) / 24.0f32, 0.0f32, 1.0f32) * 0.22f32;
+    f32_clamp(c + strength * c * (1.0f32 - c) * 4.0f32, 0.0f32, 1.0f32)
+}
+
+pub struct GlyphEntry {
+    codepoint: u32,
+    glyph_id: GlyphId,
+    font_px: u16,
+    atlas_x: u32,
+    atlas_y: u32,
+    width: u32,
+    height: u32,
+    bearing_x: f32,
+    bearing_y: f32,
+    advance: f32,
+    flags: GlyphEntryFlags,
+}
+
+derive Clone, Copy, Debug for GlyphEntry;
+
+struct ShelfPacker {
+    width: u32,
+    height: u32,
+    cursor_x: u32,
+    cursor_y: u32,
+    row_height: u32,
+}
+
+derive Clone, Copy for ShelfPacker;
+
+impl ShelfPacker {
+    pure fn new(width: u32, height: u32) -> Self {
+        ShelfPacker {
+            width: width,
+            height: height,
+            cursor_x: 1u32,
+            cursor_y: 1u32,
+            row_height: 0u32,
+        }
+    }
+
+    fn allocate(*self, w: u32, h: u32) -> ?Tuple<u32, u32> {
+        let pad_w = w + 1u32;
+        let pad_h = h + 1u32;
+        if pad_w + 1u32 > self.width.* or pad_h + 1u32 > self.height.* {
+            return null;
+        }
+        if self.cursor_x.* + pad_w > self.width.* {
+            let next_y = self.cursor_y.* + self.row_height.* + 1u32;
+            if next_y + pad_h > self.height.* {
+                return null;
+            }
+            self.cursor_x.* = 1u32;
+            self.cursor_y.* = next_y;
+            self.row_height.* = 0u32;
+        }
+        if self.cursor_y.* + pad_h > self.height.* {
+            return null;
+        }
+        let x = self.cursor_x.*;
+        let y = self.cursor_y.*;
+        self.cursor_x.* = x + pad_w;
+        if pad_h > self.row_height.* {
+            self.row_height.* = pad_h;
+        }
+        (x, y)
+    }
+}
+
+{-
+    Dual-channel shelf-packed glyph atlas:
+    - `r8_pixels`: 1-byte-per-pixel anti-aliased alpha coverage channel
+    - `rgba_pixels`: 4-byte-per-pixel color glyph / emoji channel
+    - Parameterized over Flurry's runtime-dependent allocator.
+-}
+pub struct GlyphAtlas
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    r8_packer: ShelfPacker,
+    r8_pixels: Vec<u8, .A = A, .allocator = allocator>,
+    rgba_packer: ShelfPacker,
+    rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
+    entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
+}
+
+-- Analytic distance to a line segment `ab` for crisp vector glyph strokes
+pure fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        f32_clamp((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32)
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    sqrt(dx * dx + dy * dy)
+}
+
+{-
+    Analytic signed distance for normalized glyph coordinates `(u, v) in [0, 1]^2`
+    providing crisp scalable vector outlines for common UI glyphs & CJK boxes
+    when no external `.ttf` outline is loaded.
+-}
+pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
+    -- Circular/rounded glyphs ('O', 'o', '0', 'C', 'c', 'e')
+    if cp == 79u32 or cp == 111u32 or cp == 48u32 {
+        let dx = (u - 0.5f32) * 1.15f32;
+        let dy = v - 0.5f32;
+        return f32_abs(sqrt(dx * dx + dy * dy) - 0.34f32);
+    }
+    -- Vertical stems ('I', 'l', '1', '|')
+    if cp == 73u32 or cp == 108u32 or cp == 49u32 or cp == 124u32 {
+        return sd_segment(u, v, 0.5f32, 0.14f32, 0.5f32, 0.86f32);
+    }
+    -- Dash / minus / underscore
+    if cp == 45u32 {
+        return sd_segment(u, v, 0.2f32, 0.5f32, 0.8f32, 0.5f32);
+    }
+    if cp == 95u32 {
+        return sd_segment(u, v, 0.12f32, 0.86f32, 0.88f32, 0.86f32);
+    }
+    -- Period / comma
+    if cp == 46u32 or cp == 44u32 {
+        let dx = u - 0.5f32;
+        let dy = v - 0.80f32;
+        return sqrt(dx * dx + dy * dy) - 0.06f32;
+    }
+    -- 'H'
+    if cp == 72u32 or cp == 104u32 {
+        let d1 = sd_segment(u, v, 0.22f32, 0.14f32, 0.22f32, 0.86f32);
+        let d2 = sd_segment(u, v, 0.78f32, 0.14f32, 0.78f32, 0.86f32);
+        let d3 = sd_segment(u, v, 0.22f32, 0.50f32, 0.78f32, 0.50f32);
+        return f32_min(d1, f32_min(d2, d3));
+    }
+    -- 'S' / 's'
+    if cp == 83u32 or cp == 115u32 {
+        let d1 = sd_segment(u, v, 0.78f32, 0.18f32, 0.22f32, 0.18f32);
+        let d2 = sd_segment(u, v, 0.22f32, 0.18f32, 0.22f32, 0.50f32);
+        let d3 = sd_segment(u, v, 0.22f32, 0.50f32, 0.78f32, 0.50f32);
+        let d4 = sd_segment(u, v, 0.78f32, 0.50f32, 0.78f32, 0.82f32);
+        let d5 = sd_segment(u, v, 0.78f32, 0.82f32, 0.22f32, 0.82f32);
+        return f32_min(d1, f32_min(d2, f32_min(d3, f32_min(d4, d5))));
+    }
+    -- CJK / wide ideograph stylized double-frame stroke
+    if cp >= 0x3000u32 {
+        let top = sd_segment(u, v, 0.16f32, 0.18f32, 0.84f32, 0.18f32);
+        let mid = sd_segment(u, v, 0.22f32, 0.50f32, 0.78f32, 0.50f32);
+        let bot = sd_segment(u, v, 0.16f32, 0.82f32, 0.84f32, 0.82f32);
+        let stem = sd_segment(u, v, 0.50f32, 0.14f32, 0.50f32, 0.86f32);
+        return f32_min(f32_min(top, bot), f32_min(mid, stem));
+    }
+    -- Deterministic multi-stroke vector glyph keyed on codepoint bits
+    let top = sd_segment(u, v, 0.20f32, 0.18f32, 0.80f32, 0.18f32);
+    let left = sd_segment(u, v, 0.22f32, 0.18f32, 0.22f32, 0.84f32);
+    let mid = sd_segment(u, v, 0.22f32, 0.52f32, 0.74f32, 0.52f32);
+    let diag = sd_segment(u, v, 0.24f32, 0.20f32, 0.76f32, 0.82f32);
+    if (cp % 3u32) == 0u32 {
+        f32_min(left, f32_min(top, mid))
+    } else if (cp % 3u32) == 1u32 {
+        f32_min(left, diag)
+    } else {
+        f32_min(top, f32_min(left, sd_segment(u, v, 0.78f32, 0.18f32, 0.78f32, 0.84f32)))
+    }
+}
+
+pub pure fn is_color_emoji(cp: u32) -> bool {
+    (cp >= 0x1F300u32 and cp <= 0x1FAFFu32) or (cp >= 0x2600u32 and cp <= 0x27BFu32)
+}
+
+pub pure fn is_wide_codepoint(cp: u32) -> bool {
+    (cp >= 0x3000u32 and cp <= 0x9FFFu32)
+        or (cp >= 0xAC00u32 and cp <= 0xD7AFu32)
+        or (cp >= 0xFF00u32 and cp <= 0xFFEFu32)
+        or is_color_emoji(cp)
+}
+
+impl GlyphAtlas<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(r8_w: u32, r8_h: u32, rgba_w: u32, rgba_h: u32) -> !FontErr Self {
+        var r8_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
+        let r8_len = r8_w.as(usize) * r8_h.as(usize);
+        for _ in 0usize..r8_len {
+            r8_pixels.push(0u8)! { _ => return error FontErr.OutOfMemory };
+        }
+        var rgba_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
+        let rgba_len = rgba_w.as(usize) * rgba_h.as(usize) * 4usize;
+        for _ in 0usize..rgba_len {
+            rgba_pixels.push(0u8)! { _ => return error FontErr.OutOfMemory };
+        }
+        GlyphAtlas<.A = A, .allocator = alloc> {
+            r8_packer: ShelfPacker.new(r8_w, r8_h),
+            r8_pixels: r8_pixels,
+            rgba_packer: ShelfPacker.new(rgba_w, rgba_h),
+            rgba_pixels: rgba_pixels,
+            entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn r8_width(*self) -> u32 { self.r8_packer.*.width }
+    pub fn r8_height(*self) -> u32 { self.r8_packer.*.height }
+    pub fn rgba_width(*self) -> u32 { self.rgba_packer.*.width }
+    pub fn rgba_height(*self) -> u32 { self.rgba_packer.*.height }
+    pub fn entry_count(*self) -> usize { self.entries.len() }
+
+    pub fn sample_r8(*self, x: u32, y: u32) -> u8 {
+        let w = self.r8_packer.*.width;
+        let h = self.r8_packer.*.height;
+        if x >= w or y >= h {
+            return 0u8;
+        }
+        self.r8_pixels[y.as(usize) * w.as(usize) + x.as(usize)].*
+    }
+
+    pub fn sample_rgba(*self, x: u32, y: u32) -> Array<u8, 4> {
+        let w = self.rgba_packer.*.width;
+        let h = self.rgba_packer.*.height;
+        if x >= w or y >= h {
+            return [0u8, 0u8, 0u8, 0u8];
+        }
+        let base = (y.as(usize) * w.as(usize) + x.as(usize)) * 4usize;
+        [
+            self.rgba_pixels[base].*,
+            self.rgba_pixels[base + 1usize].*,
+            self.rgba_pixels[base + 2usize].*,
+            self.rgba_pixels[base + 3usize].*,
+        ]
+    }
+
+    pub fn get_or_rasterize(
+        *self,
+        codepoint: u32,
+        font_px: u16,
+        subpixel_phase: u8,
+    ) -> !FontErr GlyphEntry {
+        let phase = subpixel_phase % 4u8;
+        let color = is_color_emoji(codepoint);
+        let eff_phase = if color { 0u8 } else { phase };
+
+        -- Fast lookup in cached entries
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i].*;
+            if e.codepoint == codepoint
+                and e.font_px == font_px
+                and e.flags.subpixel_phase() == eff_phase
+            {
+                return e;
+            }
+        }
+
+        let px_f = f32_max(6.0f32, font_px.as(f32));
+        let wide = is_wide_codepoint(codepoint);
+
+        -- Whitespace produces zero-area advance-only entry
+        if codepoint == 32u32 or codepoint == 9u32 or codepoint == 10u32 or codepoint == 13u32 {
+            let adv = if codepoint == 9u32 { px_f * 2.4f32 } else { px_f * 0.34f32 };
+            let entry = GlyphEntry {
+                codepoint: codepoint,
+                glyph_id: GlyphId.from_index(codepoint),
+                font_px: font_px,
+                atlas_x: 0u32,
+                atlas_y: 0u32,
+                width: 0u32,
+                height: 0u32,
+                bearing_x: 0.0f32,
+                bearing_y: px_f * 0.8f32,
+                advance: adv,
+                flags: GlyphEntryFlags.new(false, false, eff_phase),
+            };
+            self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
+            return entry;
+        }
+
+        let gw_f = if wide { px_f * 0.92f32 } else { px_f * 0.62f32 };
+        let gw = f32_max(4.0f32, gw_f).as(u32);
+        let gh = f32_max(6.0f32, px_f).as(u32);
+        let advance = if wide { px_f * 1.0f32 } else { px_f * 0.60f32 };
+
+        if color {
+            let pos = self.rgba_packer.allocate(gw, gh) match {
+                p? => p,
+                null => return error FontErr.AtlasFull,
+            };
+            let (ax, ay) = pos;
+            let aw = self.rgba_packer.*.width;
+            -- Render warm color badge/emoji disc into RGBA8 channel
+            for py in 0u32..gh {
+                for px in 0u32..gw {
+                    let u = (px.as(f32) + 0.5f32) / gw.as(f32) - 0.5f32;
+                    let v = (py.as(f32) + 0.5f32) / gh.as(f32) - 0.5f32;
+                    let dist = sqrt(u * u + v * v) - 0.42f32;
+                    let cov = f32_clamp(0.5f32 - dist * gw.as(f32), 0.0f32, 1.0f32);
+                    let base = ((ay + py).as(usize) * aw.as(usize) + (ax + px).as(usize)) * 4usize;
+                    self.rgba_pixels[base].* = 250u8;
+                    self.rgba_pixels[base + 1usize].* = 204u8;
+                    self.rgba_pixels[base + 2usize].* = 64u8;
+                    self.rgba_pixels[base + 3usize].* = (cov * 255.0f32).as(u8);
+                }
+            }
+            let entry = GlyphEntry {
+                codepoint: codepoint,
+                glyph_id: GlyphId.from_index(codepoint),
+                font_px: font_px,
+                atlas_x: ax,
+                atlas_y: ay,
+                width: gw,
+                height: gh,
+                bearing_x: 0.0f32,
+                bearing_y: px_f * 0.85f32,
+                advance: advance,
+                flags: GlyphEntryFlags.new(true, false, 0u8),
+            };
+            self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
+            return entry;
+        }
+
+        let pos = self.r8_packer.allocate(gw, gh) match {
+            p? => p,
+            null => return error FontErr.AtlasFull,
+        };
+        let (ax, ay) = pos;
+        let aw = self.r8_packer.*.width;
+        let sub_shift = eff_phase.as(f32) * 0.25f32;
+        let stroke_half = 0.095f32;
+        let aa_width = 1.15f32 / f32_max(6.0f32, px_f);
+        let darkened = px_f < 24.0f32;
+
+        for py in 0u32..gh {
+            for px in 0u32..gw {
+                let u = (px.as(f32) + 0.5f32 - sub_shift) / gw.as(f32);
+                let v = (py.as(f32) + 0.5f32) / gh.as(f32);
+                let d = analytic_glyph_dist(codepoint, u, v) - stroke_half;
+                let raw_cov = f32_clamp(0.5f32 - d / aa_width, 0.0f32, 1.0f32);
+                let cov = apply_stem_darkening(raw_cov, px_f);
+                let idx = (ay + py).as(usize) * aw.as(usize) + (ax + px).as(usize);
+                self.r8_pixels[idx].* = (cov * 255.0f32).as(u8);
+            }
+        }
+
+        let entry = GlyphEntry {
+            codepoint: codepoint,
+            glyph_id: GlyphId.from_index(codepoint),
+            font_px: font_px,
+            atlas_x: ax,
+            atlas_y: ay,
+            width: gw,
+            height: gh,
+            bearing_x: 0.0f32,
+            bearing_y: px_f * 0.82f32,
+            advance: advance,
+            flags: GlyphEntryFlags.new(false, darkened, eff_phase),
+        };
+        self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
+        entry
+    }
+}

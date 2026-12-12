@@ -1,0 +1,215 @@
+{-
+    Pure-Flurry bounds-checked SFNT / TrueType / OpenType table directory
+    parser and zero-niche `OptionCase` `GlyphId`.
+-}
+use std.collections.Vec;
+use std.prelude.*;
+
+pub const SFNT_TRUETYPE_MAGIC: u32 = 0x00010000u32;
+pub const SFNT_OPENTYPE_MAGIC: u32 = 0x4F54544Fu32; -- 'OTTO'
+pub const SFNT_APPLE_TRUE_MAGIC: u32 = 0x74727565u32; -- 'true'
+
+pub enum FontErr {
+    InvalidHeader,
+    TruncatedTable,
+    InvalidTableOffset,
+    MissingTable,
+    AtlasFull,
+    InvalidUtf8,
+    OutOfMemory,
+}
+
+derive Clone, Copy, Eq, Debug for FontErr;
+
+{-
+    Zero-niche 32-bit glyph handle (`?GlyphId` == 4 bytes).
+    Raw 0 is reserved for `OptionCase` null; actual glyph index is `raw - 1`.
+-}
+pub struct GlyphId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for GlyphId;
+
+impl OptionCase for GlyphId {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        GlyphId { raw: 0u32 }
+    }
+}
+
+impl GlyphId {
+    pub pure fn from_index(index: u32) -> Self {
+        GlyphId { raw: index + 1u32 }
+    }
+
+    pub pure fn index(self) -> u32 {
+        self.raw - 1u32
+    }
+}
+
+pub pure fn sfnt_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.as(u32) * 16777216u32)
+        + (b.as(u32) * 65536u32)
+        + (c.as(u32) * 256u32)
+        + d.as(u32)
+}
+
+fn read_be_u16(data: Slice<u8>, off: usize) -> ?u16 {
+    if off + 2usize > data.len() {
+        return null;
+    }
+    let hi = data[off].*.as(u16);
+    let lo = data[off + 1usize].*.as(u16);
+    hi * 256u16 + lo
+}
+
+fn read_be_i16(data: Slice<u8>, off: usize) -> ?i16 {
+    read_be_u16(data, off) match {
+        v? => v.as(i16),
+        null => null,
+    }
+}
+
+fn read_be_u32(data: Slice<u8>, off: usize) -> ?u32 {
+    if off + 4usize > data.len() {
+        return null;
+    }
+    let b0 = data[off].*.as(u32);
+    let b1 = data[off + 1usize].*.as(u32);
+    let b2 = data[off + 2usize].*.as(u32);
+    let b3 = data[off + 3usize].*.as(u32);
+    b0 * 16777216u32 + b1 * 65536u32 + b2 * 256u32 + b3
+}
+
+pub struct SfntTableRecord {
+    tag: u32,
+    checksum: u32,
+    offset: u32,
+    length: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SfntTableRecord;
+
+pub struct FontHeadMetrics {
+    units_per_em: u16,
+    x_min: i16,
+    y_min: i16,
+    x_max: i16,
+    y_max: i16,
+    index_to_loc_format: i16,
+}
+
+derive Clone, Copy, Eq, Debug for FontHeadMetrics;
+
+pub struct SfntDirectory {
+    sfnt_version: u32,
+    tables: Vec<SfntTableRecord>,
+}
+
+impl SfntDirectory {
+    pub fn parse(data: Slice<u8>) -> !FontErr Self {
+        if data.len() < 12usize {
+            return error FontErr.InvalidHeader;
+        }
+        let magic = read_be_u32(data, 0usize) match {
+            v? => v,
+            null => return error FontErr.InvalidHeader,
+        };
+        if magic != SFNT_TRUETYPE_MAGIC
+            and magic != SFNT_OPENTYPE_MAGIC
+            and magic != SFNT_APPLE_TRUE_MAGIC
+        {
+            return error FontErr.InvalidHeader;
+        }
+        let num_tables = read_be_u16(data, 4usize) match {
+            v? => v.as(usize),
+            null => return error FontErr.InvalidHeader,
+        };
+        if num_tables == 0usize {
+            return error FontErr.InvalidHeader;
+        }
+        let dir_end = 12usize + num_tables * 16usize;
+        if dir_end > data.len() {
+            return error FontErr.TruncatedTable;
+        }
+
+        var tables = Vec<SfntTableRecord>.new();
+        for i in 0usize..num_tables {
+            let rec_off = 12usize + i * 16usize;
+            let tag = read_be_u32(data, rec_off) match { v? => v, null => return error FontErr.TruncatedTable };
+            let checksum = read_be_u32(data, rec_off + 4usize) match { v? => v, null => return error FontErr.TruncatedTable };
+            let offset = read_be_u32(data, rec_off + 8usize) match { v? => v, null => return error FontErr.TruncatedTable };
+            let length = read_be_u32(data, rec_off + 12usize) match { v? => v, null => return error FontErr.TruncatedTable };
+            let end_u64 = offset.as(u64) + length.as(u64);
+            if end_u64 > data.len().as(u64) {
+                return error FontErr.TruncatedTable;
+            }
+            tables.push(SfntTableRecord {
+                tag: tag,
+                checksum: checksum,
+                offset: offset,
+                length: length,
+            });
+        }
+
+        SfntDirectory {
+            sfnt_version: magic,
+            tables: tables,
+        }
+    }
+
+    pub fn sfnt_version(*self) -> u32 {
+        self.sfnt_version.*
+    }
+
+    pub fn table_count(*self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn find_table(*self, tag: u32) -> ?SfntTableRecord {
+        for i in 0usize..self.tables.len() {
+            let rec = self.tables[i].*;
+            if rec.tag == tag {
+                return rec;
+            }
+        }
+        null
+    }
+
+    {-
+        Parse the SFNT `head` table (54 bytes) to extract `units_per_em`,
+        font bounding box, and `loca` table format.
+    -}
+    pub fn parse_head(*self, data: Slice<u8>) -> !FontErr FontHeadMetrics {
+        let head_tag = sfnt_tag(104u8, 101u8, 97u8, 100u8); -- "head"
+        let rec = self.find_table(head_tag) match {
+            r? => r,
+            null => return error FontErr.MissingTable,
+        };
+        if rec.length < 54u32 {
+            return error FontErr.TruncatedTable;
+        }
+        let base = rec.offset.as(usize);
+        if base + 54usize > data.len() {
+            return error FontErr.InvalidTableOffset;
+        }
+        let upem = read_be_u16(data, base + 18usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        let x_min = read_be_i16(data, base + 36usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        let y_min = read_be_i16(data, base + 38usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        let x_max = read_be_i16(data, base + 40usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        let y_max = read_be_i16(data, base + 42usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        let loc_fmt = read_be_i16(data, base + 50usize) match { v? => v, null => return error FontErr.TruncatedTable };
+        FontHeadMetrics {
+            units_per_em: upem,
+            x_min: x_min,
+            y_min: y_min,
+            x_max: x_max,
+            y_max: y_max,
+            index_to_loc_format: loc_fmt,
+        }
+    }
+}

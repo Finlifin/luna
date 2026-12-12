@@ -1,0 +1,28 @@
+{-
+    `silver_draw` — Independent scene drawing, Track-1 spring animation, and
+    Vulkan-first / WGPU-fallback dual-backend render package for Silver GUI.
+-}
+pub mod backend;
+pub mod primitives;
+mod tests;
+
+pub use backend.{
+    BackendCapabilities,
+    BackendFeatures,
+    BackendKind,
+    DualRenderBackend,
+    FrameSubmission,
+    RenderErr,
+    WaylandAccelCaps,
+    WaylandAccelFlags,
+};
+pub use primitives.{
+    BezierPrimitive,
+    DrawCmd,
+    LayerFlags,
+    PresentationState,
+    PrimitiveStream,
+    QuadPrimitive,
+    ShadowPrimitive,
+    SpringTrack,
+};

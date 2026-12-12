@@ -1,0 +1,129 @@
+use backend.{
+    BackendFeatures,
+    BackendKind,
+    DualRenderBackend,
+    WaylandAccelFlags,
+};
+use primitives.{LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack};
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs};
+use silver_raster.{FillStyle, OklchColor};
+use silver_text.{GlyphAtlas, TextShaper, TextStyle};
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_near(a: f32, b: f32, eps: f32) {
+    if f32_abs(a - b) > eps {
+        builtin.control.runtime_abort();
+    }
+}
+
+test silver_draw_packed_flags_and_track1_spring_animator {
+    check(Type.size_of(LayerFlags) == 1usize);
+    check(Type.size_of(BackendFeatures) == 1usize);
+    check(Type.size_of(WaylandAccelFlags) == 1usize);
+
+    var spring = SpringTrack.new(0.0f32, 100.0f32, 220.0f32, 26.0f32);
+    check(not spring.is_settled());
+    for _ in 0usize..120usize {
+        let _ = spring.step(0.0166f32);
+    }
+    check(spring.is_settled());
+    check_near(spring.value(), 100.0f32, 0.1f32);
+}
+
+test silver_draw_vulkan_first_and_wgpu_fallback_dispatch {
+    -- 1. Automatic fallback: when Vulkan loader library is unavailable, MUST select `wgpu_fallback`
+    var fallback = DualRenderBackend.create_with_vulkan_path(
+        "libvulkan_nonexistent_test_only.so.99",
+        96u32,
+        64u32,
+    )! { _ => { check(false); return; } };
+    check(fallback.backend_kind() == BackendKind.wgpu_fallback);
+    let fb_caps = fallback.capabilities();
+    let fb_feat = fb_caps.features;
+    check(not fb_feat.dynamic_rendering_1_3);
+
+    -- 2. Preferred host probe: selects `vulkan_native` if Vulkan 1.3+ ICD is present,
+    --    or transparently degrades to `wgpu_fallback` on headless/non-Vulkan hosts
+    var preferred = DualRenderBackend.create_preferred(96u32, 64u32)! {
+        _ => { check(false); return; },
+    };
+    let pref_kind = preferred.backend_kind();
+    let pref_feat = preferred.capabilities().features;
+    if pref_kind == BackendKind.vulkan_native {
+        check(pref_feat.dynamic_rendering_1_3 and pref_feat.sync2_barriers);
+        check(preferred.capabilities().vulkan_api_version >= vk_kit.VK_API_VERSION_1_3);
+    } else {
+        check(pref_kind == BackendKind.wgpu_fallback);
+    }
+
+    -- 3. Record POD PrimitiveStream with Track-1 spring + shadow + squircle + text and submit!
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! { _ => { check(false); return; } };
+    var shaper = TextShaper.new(64usize)! { _ => { check(false); return; } };
+    var stream = PrimitiveStream.new();
+    let slot = stream.add_spring(SpringTrack.new(0.0f32, 12.0f32, 300.0f32, 30.0f32));
+    for _ in 0usize..90usize {
+        let _ = stream.step_springs(0.0166f32);
+    }
+    let pres = stream.presentation_for_slot(slot, 1u64);
+    check_near(pres.offset_x, 12.0f32, 0.1f32);
+
+    stream.emit_clear(LinearColor.from_srgb_u8(14u8, 18u8, 26u8, 255u8));
+    stream.emit_shadow(ShadowPrimitive {
+        bounds: Rect.new(20.0f32, 12.0f32, 56.0f32, 40.0f32),
+        radii: CornerRadii.uniform(10.0f32),
+        offset: Vec2.new(0.0f32, 3.0f32),
+        blur_radius: 8.0f32,
+        spread: 0.0f32,
+        color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.45f32),
+    });
+    var qflags = LayerFlags.standard();
+    qflags.use_squircle = true;
+    qflags.has_border = true;
+    qflags.compositor_track1 = true;
+    stream.emit_quad(QuadPrimitive {
+        bounds: Rect.new(8.0f32, 12.0f32, 56.0f32, 40.0f32),
+        radii: CornerRadii.uniform(10.0f32),
+        fill: FillStyle.oklch_gradient(
+            OklchColor.new(0.65f32, 0.16f32, 230.0f32, 1.0f32),
+            OklchColor.new(0.72f32, 0.16f32, 275.0f32, 1.0f32),
+            Vec2.new(20.0f32, 12.0f32),
+            Vec2.new(76.0f32, 52.0f32),
+        ),
+        border_width: 1.5f32,
+        border_color: LinearColor.new(0.95f32, 0.97f32, 1.0f32, 0.8f32),
+        flags: qflags,
+        spring_slot: slot,
+    });
+    let tl = shaper.layout_text(atlas.ref, "VK", TextStyle.new(12u16), 50.0f32)! {
+        _ => { check(false); return; },
+    };
+    stream.emit_text(tl, Vec2.new(28.0f32, 24.0f32), LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32));
+
+    let sub = preferred.submit_frame(stream.ref, atlas.ref, null)! {
+        _ => { check(false); return; },
+    };
+    check(sub.frame_number == 1u64);
+    check(sub.pass_count == 3usize);
+    check(sub.sync2_barrier_count >= 2usize);
+    check(sub.draw_commands_executed == 4usize);
+
+    -- Verify the Track-1 spring shifted the quad from x=8..64 to x=20..76!
+    let bg_px = preferred.pixel_srgb(2u32, 2u32);
+    let shifted_px = preferred.pixel_srgb(70u32, 32u32);
+    check(shifted_px[2usize].* > bg_px[2usize].*);
+
+    -- Also submit the same stream to the explicit WGPU fallback backend
+    let fb_sub = fallback.submit_frame(stream.ref, atlas.ref, null)! {
+        _ => { check(false); return; },
+    };
+    check(fb_sub.backend_kind == BackendKind.wgpu_fallback);
+    check(not fb_sub.dynamic_rendering_active);
+    check(fallback.pixel_srgb(70u32, 32u32)[2usize].* > fallback.pixel_srgb(2u32, 2u32)[2usize].*);
+}

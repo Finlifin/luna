@@ -1,0 +1,138 @@
+use color.{FillStyle, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear};
+use rasterizer.{RasterCanvas, RasterErr, RasterFlags};
+use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle};
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs};
+use silver_text.{GlyphAtlas, TextShaper, TextStyle};
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_near(a: f32, b: f32, eps: f32) {
+    if f32_abs(a - b) > eps {
+        builtin.control.runtime_abort();
+    }
+}
+
+test silver_raster_flags_oklch_hdr_and_sdf_invariants {
+    check(Type.size_of(RasterFlags) == 1usize);
+
+    -- OKLCH shortest-arc hue interpolation (350 deg -> 10 deg crosses 0 deg!)
+    let a = OklchColor.new(0.7f32, 0.15f32, 350.0f32, 1.0f32);
+    let b = OklchColor.new(0.7f32, 0.15f32, 10.0f32, 1.0f32);
+    let mid = a.lerp(b, 0.5f32);
+    check_near(mid.h_deg, 360.0f32, 0.1f32);
+
+    -- ACES Filmic compresses HDR > 1.0 luminance cleanly into (0, 1]
+    let hdr = LinearColor.new(4.0f32, 2.0f32, 0.5f32, 1.0f32);
+    let mapped = tone_map_linear(hdr, ToneMapping.aces_filmic);
+    check(mapped.r > mapped.g and mapped.g > mapped.b and mapped.r <= 1.0f32);
+    check(aces_filmic_channel(0.0f32) < 0.25f32);
+
+    -- SDF invariants: center negative, boundary ~0, far outside positive
+    let r = CornerRadii.uniform(10.0f32);
+    check(sd_rounded_box(0.0f32, 0.0f32, 40.0f32, 20.0f32, r) < -15.0f32);
+    check_near(sd_rounded_box(40.0f32, 0.0f32, 40.0f32, 20.0f32, r), 0.0f32, 0.001f32);
+    check(sd_rounded_box(50.0f32, 0.0f32, 40.0f32, 20.0f32, r) > 9.0f32);
+
+    -- Squircle SDF is smooth and negative at center, positive outside
+    check(sd_squircle(0.0f32, 0.0f32, 40.0f32, 20.0f32, 10.0f32, 4.0f32) < -15.0f32);
+    check(sd_squircle(45.0f32, 25.0f32, 40.0f32, 20.0f32, 10.0f32, 4.0f32) > 0.0f32);
+
+    -- Quadratic Bezier & capsule SDF
+    check(sd_capsule(5.0f32, 0.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 2.0f32) < -1.5f32);
+    check(sd_quad_bezier(10.0f32, 10.0f32, 0.0f32, 0.0f32, 10.0f32, 20.0f32, 20.0f32, 0.0f32) < 0.5f32);
+
+    -- Shadow falloff decreases monotonically with positive distance
+    check(analytic_shadow_alpha(-5.0f32, 8.0f32) > analytic_shadow_alpha(0.0f32, 8.0f32));
+    check(analytic_shadow_alpha(0.0f32, 8.0f32) > analytic_shadow_alpha(12.0f32, 8.0f32));
+}
+
+test silver_raster_canvas_shapes_damage_clip_text_and_ppm {
+    -- Zero dimensions rejected
+    check(RasterCanvas.new(0u32, 64u32) match {
+        _! => false,
+        error RasterErr.InvalidDimensions => true,
+        error _ => false,
+    });
+
+    var canvas = RasterCanvas.new(128u32, 96u32)! { _ => { check(false); return; } };
+    let bg = LinearColor.from_srgb_u8(16u8, 20u8, 30u8, 255u8);
+    canvas.clear(bg);
+
+    -- Draw elevated squircle card with OKLCH gradient + soft shadow
+    let card = Rect.new(16.0f32, 16.0f32, 96.0f32, 64.0f32);
+    let radii = CornerRadii.uniform(12.0f32);
+    canvas.fill_box_shadow(
+        card,
+        radii,
+        Vec2.new(0.0f32, 4.0f32),
+        10.0f32,
+        0.0f32,
+        LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.45f32),
+    );
+    let grad = FillStyle.oklch_gradient(
+        OklchColor.new(0.65f32, 0.16f32, 240.0f32, 1.0f32),
+        OklchColor.new(0.70f32, 0.16f32, 290.0f32, 1.0f32),
+        Vec2.new(16.0f32, 16.0f32),
+        Vec2.new(112.0f32, 80.0f32),
+    );
+    canvas.fill_rounded_rect(
+        card,
+        radii,
+        grad,
+        1.5f32,
+        LinearColor.from_srgb_u8(240u8, 244u8, 255u8, 200u8),
+        true,
+    );
+
+    -- Verify center pixel was painted brighter than background
+    let bg_px = canvas.pixel_srgb(2u32, 2u32);
+    let center_px = canvas.pixel_srgb(64u32, 48u32);
+    check(center_px[2usize].* > bg_px[2usize].*);
+
+    -- Damage-rect isolation: painting bright red over whole canvas with damage rect
+    -- restricted to [0..8, 0..8] must NOT alter pixel (64, 48)
+    let before_r = center_px[0usize].*;
+    canvas.set_damage_rect(Rect.new(0.0f32, 0.0f32, 8.0f32, 8.0f32));
+    canvas.fill_rounded_rect(
+        Rect.new(0.0f32, 0.0f32, 128.0f32, 96.0f32),
+        CornerRadii.zero(),
+        FillStyle.solid(LinearColor.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)),
+        0.0f32,
+        LinearColor.transparent(),
+        false,
+    );
+    canvas.clear_damage_rect();
+    check(canvas.pixel_srgb(64u32, 48u32)[0usize].* == before_r);
+    check(canvas.pixel_srgb(4u32, 4u32)[0usize].* > 180u8);
+
+    -- Blit shaped text (R8 + emoji) and stroke Bezier
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! { _ => { check(false); return; } };
+    var shaper = TextShaper.new(64usize)! { _ => { check(false); return; } };
+    let tl = shaper.layout_text(atlas.ref, "Hi 🚀", TextStyle.new(14u16), 90.0f32)! {
+        _ => { check(false); return; },
+    };
+    canvas.blit_text_layout(
+        atlas.ref,
+        tl.ref,
+        Vec2.new(24.0f32, 32.0f32),
+        LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+    );
+    canvas.stroke_quad_bezier(
+        Vec2.new(20.0f32, 70.0f32),
+        Vec2.new(64.0f32, 55.0f32),
+        Vec2.new(104.0f32, 70.0f32),
+        2.0f32,
+        LinearColor.new(1.0f32, 0.9f32, 0.4f32, 1.0f32),
+    );
+
+    -- Verify PPM export size: header + 128*96*3 = 36864 bytes of RGB data
+    let ppm = canvas.encode_ppm_rgb();
+    check(ppm[0usize].* == 80u8 and ppm[1usize].* == 54u8); -- "P6"
+    check(ppm.len() > 36864usize);
+}

@@ -1,0 +1,410 @@
+{-
+    BCP-47 locale parsing, writing direction, CLDR plural category selection,
+    packed `LocaleFlags`, and logical-to-physical RTL coordinate mirroring.
+-}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pub enum I18nErr {
+    InvalidLocaleTag,
+    EmptyMessage,
+    MissingMessage(u32),
+    InvalidPlaceholder,
+    ArgumentOutOfRange(usize),
+    UnclosedBrace,
+    OutOfMemory,
+}
+
+derive Clone, Copy, Eq, Debug for I18nErr;
+
+pub enum Direction {
+    ltr,
+    rtl,
+}
+
+derive Clone, Copy, Eq, Debug for Direction;
+
+impl Direction {
+    pub pure fn is_rtl(self) -> bool {
+        self match {
+            .rtl => true,
+            .ltr => false,
+        }
+    }
+
+    pub pure fn flipped(self) -> Self {
+        self match {
+            .ltr => Direction.rtl,
+            .rtl => Direction.ltr,
+        }
+    }
+}
+
+pub enum PluralCategory {
+    zero,
+    one,
+    two,
+    few,
+    many,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for PluralCategory;
+
+{-
+    Compact 1-byte bitfield controlling locale rendering and diagnostic behavior.
+-}
+^attrs.packed.bit
+pub struct LocaleFlags {
+    is_rtl: bool,
+    pseudolocalize: bool,
+    mirror_icons: bool,
+    expand_metrics: bool,
+    use_cjk_kinsoku: bool,
+    prefer_tabular_digits: bool,
+}
+
+derive Clone, Copy, Eq for LocaleFlags;
+
+impl LocaleFlags {
+    pub pure fn standard(dir: Direction, cjk_kinsoku: bool) -> Self {
+        let rtl = dir.is_rtl();
+        LocaleFlags {
+            is_rtl: rtl,
+            pseudolocalize: false,
+            mirror_icons: rtl,
+            expand_metrics: false,
+            use_cjk_kinsoku: cjk_kinsoku,
+            prefer_tabular_digits: false,
+        }
+    }
+
+    pub pure fn with_pseudolocale(self) -> Self {
+        LocaleFlags {
+            is_rtl: self.is_rtl,
+            pseudolocalize: true,
+            mirror_icons: self.mirror_icons,
+            expand_metrics: true,
+            use_cjk_kinsoku: self.use_cjk_kinsoku,
+            prefer_tabular_digits: self.prefer_tabular_digits,
+        }
+    }
+}
+
+pure fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+}
+
+pure fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) or (b >= 48u8 and b <= 57u8)
+}
+
+pure fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 and b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pure fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 and b <= 122u8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+fn push_ascii_byte(out: *String, b: u8) -> !I18nErr void {
+    let ch = char.from_u32(b.as(u32)) match {
+        c? => c,
+        null => return error I18nErr.InvalidLocaleTag,
+    };
+    out.push_char(ch)! {
+        _ => return error I18nErr.OutOfMemory,
+    };
+}
+
+{-
+    Parsed BCP-47 locale tag (`language[-script][-region]`).
+    Normalized to lowercase language, Titlecase script, UPPERCASE region.
+-}
+pub struct LocaleTag {
+    language: String,
+    script: ?String,
+    region: ?String,
+    dir: Direction,
+    cjk_kinsoku: bool,
+}
+
+impl LocaleTag {
+    pub fn parse(raw: str) -> !I18nErr Self {
+        let total = raw.byte_length();
+        if total < 2u64 {
+            return error I18nErr.InvalidLocaleTag;
+        }
+
+        var lang_end: u64 = total;
+        var second_start: ?u64 = null;
+        var second_end: u64 = 0u64;
+        var third_start: ?u64 = null;
+        var third_end: u64 = 0u64;
+
+        var sep_count: u8 = 0u8;
+        var idx: u64 = 0u64;
+        while idx < total {
+            let b = raw.byte(idx) match {
+                v? => v,
+                null => return error I18nErr.InvalidLocaleTag,
+            };
+            if b == 45u8 or b == 95u8 {
+                if sep_count == 0u8 {
+                    lang_end = idx;
+                    second_start = idx + 1u64;
+                    second_end = total;
+                    sep_count = 1u8;
+                } else if sep_count == 1u8 {
+                    second_end = idx;
+                    third_start = idx + 1u64;
+                    third_end = total;
+                    sep_count = 2u8;
+                } else {
+                    return error I18nErr.InvalidLocaleTag;
+                }
+            } else if not is_ascii_alnum(b) {
+                return error I18nErr.InvalidLocaleTag;
+            }
+            idx = idx + 1u64;
+        }
+
+        if lang_end < 2u64 or lang_end > 3u64 {
+            return error I18nErr.InvalidLocaleTag;
+        }
+        var language = String.new();
+        var li: u64 = 0u64;
+        while li < lang_end {
+            let b = raw.byte(li) match {
+                v? => v,
+                null => return error I18nErr.InvalidLocaleTag,
+            };
+            if not is_ascii_alpha(b) {
+                return error I18nErr.InvalidLocaleTag;
+            }
+            push_ascii_byte(language.ref, ascii_lower(b))!;
+            li = li + 1u64;
+        }
+
+        var script: ?String = null;
+        var region: ?String = null;
+        var is_rtl_script = false;
+
+        second_start match {
+            s0? => {
+                if second_end <= s0 {
+                    return error I18nErr.InvalidLocaleTag;
+                }
+                let slen = second_end - s0;
+                if slen == 4u64 {
+                    var sc = String.new();
+                    var si = s0;
+                    while si < second_end {
+                        let b = raw.byte(si) match {
+                            v? => v,
+                            null => return error I18nErr.InvalidLocaleTag,
+                        };
+                        if not is_ascii_alpha(b) {
+                            return error I18nErr.InvalidLocaleTag;
+                        }
+                        if si == s0 {
+                            push_ascii_byte(sc.ref, ascii_upper(b))!;
+                        } else {
+                            push_ascii_byte(sc.ref, ascii_lower(b))!;
+                        }
+                        si = si + 1u64;
+                    }
+                    let sc_s = sc.as_str();
+                    if sc_s.eq_ignore_ascii_case("Arab") or sc_s.eq_ignore_ascii_case("Hebr") {
+                        is_rtl_script = true;
+                    }
+                    script = sc;
+                } else if slen == 2u64 or slen == 3u64 {
+                    var rg = String.new();
+                    var ri = s0;
+                    while ri < second_end {
+                        let b = raw.byte(ri) match {
+                            v? => v,
+                            null => return error I18nErr.InvalidLocaleTag,
+                        };
+                        push_ascii_byte(rg.ref, ascii_upper(b))!;
+                        ri = ri + 1u64;
+                    }
+                    region = rg;
+                } else {
+                    return error I18nErr.InvalidLocaleTag;
+                }
+            },
+            null => {},
+        };
+
+        third_start match {
+            t0? => {
+                let already_has_region = region match {
+                    _? => true,
+                    null => false,
+                };
+                if third_end <= t0 or already_has_region {
+                    return error I18nErr.InvalidLocaleTag;
+                }
+                let tlen = third_end - t0;
+                if tlen != 2u64 and tlen != 3u64 {
+                    return error I18nErr.InvalidLocaleTag;
+                }
+                var rg = String.new();
+                var ti = t0;
+                while ti < third_end {
+                    let b = raw.byte(ti) match {
+                        v? => v,
+                        null => return error I18nErr.InvalidLocaleTag,
+                    };
+                    push_ascii_byte(rg.ref, ascii_upper(b))!;
+                    ti = ti + 1u64;
+                }
+                region = rg;
+            },
+            null => {},
+        };
+
+        let lang_str = language.as_str();
+        let is_rtl_lang = lang_str.eq_ignore_ascii_case("ar")
+            or lang_str.eq_ignore_ascii_case("he")
+            or lang_str.eq_ignore_ascii_case("fa")
+            or lang_str.eq_ignore_ascii_case("ur")
+            or lang_str.eq_ignore_ascii_case("yi")
+            or lang_str.eq_ignore_ascii_case("dv");
+
+        let dir = if is_rtl_lang or is_rtl_script {
+            Direction.rtl
+        } else {
+            Direction.ltr
+        };
+
+        let cjk = lang_str.eq_ignore_ascii_case("zh")
+            or lang_str.eq_ignore_ascii_case("ja")
+            or lang_str.eq_ignore_ascii_case("ko");
+
+        LocaleTag {
+            language: language,
+            script: script,
+            region: region,
+            dir: dir,
+            cjk_kinsoku: cjk,
+        }
+    }
+
+    pub fn language(*self) -> &self str {
+        self.language.as_str()
+    }
+
+    pub fn direction(*self) -> Direction {
+        self.dir.*
+    }
+
+    pub fn is_rtl(*self) -> bool {
+        self.dir.*.is_rtl()
+    }
+
+    pub fn uses_cjk_kinsoku(*self) -> bool {
+        self.cjk_kinsoku.*
+    }
+
+    pub fn flags(*self) -> LocaleFlags {
+        LocaleFlags.standard(self.dir.*, self.cjk_kinsoku.*)
+    }
+
+    {-
+        CLDR cardinal plural category for integer counts across major language families:
+        - CJK (`zh`, `ja`, `ko`): invariant `.other`
+        - Arabic (`ar`): full 6-way (`zero`, `one`, `two`, `few`, `many`, `other`)
+        - East Slavic (`ru`, `uk`): `one` / `few` / `many`
+        - Romance (`fr`): `0` and `1` map to `one`
+        - Germanic & default (`en`, `de`, `es`, ...): `1` -> `one`, else `other`
+    -}
+    pub fn plural_category(*self, count: u64) -> PluralCategory {
+        let lang = self.language.as_str();
+        if lang.eq_ignore_ascii_case("zh")
+            or lang.eq_ignore_ascii_case("ja")
+            or lang.eq_ignore_ascii_case("ko")
+        {
+            return PluralCategory.other;
+        }
+        if lang.eq_ignore_ascii_case("ar") {
+            if count == 0u64 {
+                return PluralCategory.zero;
+            }
+            if count == 1u64 {
+                return PluralCategory.one;
+            }
+            if count == 2u64 {
+                return PluralCategory.two;
+            }
+            let mod100 = count % 100u64;
+            if mod100 >= 3u64 and mod100 <= 10u64 {
+                return PluralCategory.few;
+            }
+            if mod100 >= 11u64 and mod100 <= 99u64 {
+                return PluralCategory.many;
+            }
+            return PluralCategory.other;
+        }
+        if lang.eq_ignore_ascii_case("ru") or lang.eq_ignore_ascii_case("uk") {
+            let mod10 = count % 10u64;
+            let mod100 = count % 100u64;
+            if mod10 == 1u64 and mod100 != 11u64 {
+                return PluralCategory.one;
+            }
+            if mod10 >= 2u64 and mod10 <= 4u64 and (mod100 < 12u64 or mod100 > 14u64) {
+                return PluralCategory.few;
+            }
+            return PluralCategory.many;
+        }
+        if lang.eq_ignore_ascii_case("fr") {
+            if count == 0u64 or count == 1u64 {
+                return PluralCategory.one;
+            }
+            return PluralCategory.other;
+        }
+        if count == 1u64 {
+            PluralCategory.one
+        } else {
+            PluralCategory.other
+        }
+    }
+}
+
+-- ── Logical-to-Physical RTL Coordinate Mirroring ─────────────────────────────
+
+pub pure fn resolve_inline_span(
+    dir: Direction,
+    container_x: f32,
+    container_w: f32,
+    logical_start: f32,
+    item_w: f32,
+) -> f32 {
+    dir match {
+        .ltr => container_x + logical_start,
+        .rtl => container_x + container_w - logical_start - item_w,
+    }
+}
+
+pub pure fn mirror_x(
+    dir: Direction,
+    container_x: f32,
+    container_w: f32,
+    child_x: f32,
+    child_w: f32,
+) -> f32 {
+    dir match {
+        .ltr => child_x,
+        .rtl => container_x + container_w - (child_x - container_x) - child_w,
+    }
+}

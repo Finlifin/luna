@@ -1,0 +1,30 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_layout`.
+    Silver GUI Layout Engine: SoA-backed scene tree (`soa_kit.SoaVec`),
+    zero-niche `NodeId`, `^attrs.packed.bit` node/dirty flags, `LiteralInto`
+    px/pct dimensions, `ExtendedVariadicCollector` style builders, RTL-aware
+    Flexbox & Grid constraint solver, RelayoutBoundary, and HiDPI snapping.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_layout",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI Layout: SoA Flexbox/Grid constraint solver, RTL logical geometry, packed flags, and zero-macro style builders",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        soa_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../soa_kit",
+        },
+        silver_i18n: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_i18n",
+        },
+    },
+}

@@ -1,0 +1,39 @@
+{-
+    `silver_text` — Independent typography, SFNT parsing, glyph atlas,
+    6-stage BiDi/Kinsoku shaping, and viewport Rope buffer package.
+-}
+pub mod atlas;
+pub mod pipeline;
+pub mod rope;
+pub mod sfnt;
+mod tests;
+
+pub use atlas.{
+    GlyphAtlas,
+    GlyphChannel,
+    GlyphEntry,
+    GlyphEntryFlags,
+    apply_stem_darkening,
+    quantize_subpixel_x,
+};
+pub use pipeline.{
+    ClusterEntry,
+    PositionedGlyph,
+    ScriptKind,
+    TextLayout,
+    TextLineMetrics,
+    TextRunFlags,
+    TextShaper,
+    TextStyle,
+};
+pub use rope.TextRope;
+pub use sfnt.{
+    FontErr,
+    FontHeadMetrics,
+    GlyphId,
+    SFNT_OPENTYPE_MAGIC,
+    SFNT_TRUETYPE_MAGIC,
+    SfntDirectory,
+    SfntTableRecord,
+    sfnt_tag,
+};

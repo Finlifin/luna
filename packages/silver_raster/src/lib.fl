@@ -1,0 +1,26 @@
+{-
+    `silver_raster` — Independent 2D analytic SDF, perceptual OKLCH/HDR color,
+    and reference linear-light rasterization package for Silver GUI.
+-}
+pub mod color;
+pub mod rasterizer;
+pub mod sdf;
+mod tests;
+
+pub use color.{
+    ColorGamut,
+    FillStyle,
+    OklchColor,
+    ToneMapping,
+    aces_filmic_channel,
+    tone_map_linear,
+};
+pub use rasterizer.{RasterCanvas, RasterErr, RasterFlags};
+pub use sdf.{
+    analytic_shadow_alpha,
+    sd_capsule,
+    sd_circle,
+    sd_quad_bezier,
+    sd_rounded_box,
+    sd_squircle,
+};

@@ -1,0 +1,30 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_text`.
+    Silver GUI Text Engine: pure-Flurry SFNT/TrueType parser, dual-channel
+    R8/RGBA shelf-packed GlyphAtlas with 1/4px subpixel quantization and
+    stem darkening, 6-stage BiDi + CJK Kinsoku text layout pipeline with
+    ClusterMap caret hit-testing, and chunked TextRope editor buffer.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_text",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI Text: SFNT parser, dual-channel GlyphAtlas, 6-stage BiDi/Kinsoku layout, ClusterMap, and TextRope",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        silver_i18n: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_i18n",
+        },
+        silver_layout: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_layout",
+        },
+    },
+}

@@ -1,0 +1,119 @@
+{-
+    Pure analytic 2D signed distance field (SDF) kernels for resolution-
+    independent UI geometry: rounded boxes, continuous-curvature squircles,
+    circles, capsules, quadratic Bezier curves, and analytic soft shadows.
+-}
+use builtin.math.{exp, pow, sqrt};
+use silver_layout.{CornerRadii, f32_abs, f32_clamp, f32_max, f32_min};
+use std.prelude.*;
+
+pub pure fn sd_circle(px: f32, py: f32, radius: f32) -> f32 {
+    sqrt(px * px + py * py) - radius
+}
+
+{-
+    Exact signed distance to an axis-aligned box centered at the origin with
+    half-extents `(hx, hy)` and independent per-corner radii.
+    Negative inside, 0 on boundary, positive outside.
+-}
+pub pure fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, radii: CornerRadii) -> f32 {
+    let r = if px >= 0.0f32 {
+        if py >= 0.0f32 { radii.bottom_right } else { radii.top_right }
+    } else {
+        if py >= 0.0f32 { radii.bottom_left } else { radii.top_left }
+    };
+    let qx = f32_abs(px) - hx + r;
+    let qy = f32_abs(py) - hy + r;
+    let outside_x = f32_max(qx, 0.0f32);
+    let outside_y = f32_max(qy, 0.0f32);
+    let outside = sqrt(outside_x * outside_x + outside_y * outside_y);
+    let inside = f32_min(f32_max(qx, qy), 0.0f32);
+    outside + inside - r
+}
+
+{-
+    Continuous-curvature superellipse (Squircle) SDF using L_p corner norm
+    (typical Apple-style exponent `p = 4.0` or `5.0`) for smooth highlight transitions.
+-}
+pub pure fn sd_squircle(px: f32, py: f32, hx: f32, hy: f32, radius: f32, exponent: f32) -> f32 {
+    let r = f32_clamp(radius, 0.0f32, f32_min(hx, hy));
+    if r <= 0.001f32 {
+        return sd_rounded_box(px, py, hx, hy, CornerRadii.zero());
+    }
+    let p = f32_max(2.0f32, exponent);
+    let qx = f32_abs(px) - (hx - r);
+    let qy = f32_abs(py) - (hy - r);
+    let ox = f32_max(qx, 0.0f32);
+    let oy = f32_max(qy, 0.0f32);
+    let outside = if ox <= 0.0f32 and oy <= 0.0f32 {
+        0.0f32
+    } else {
+        pow(pow(ox, p) + pow(oy, p), 1.0f32 / p)
+    };
+    let inside = f32_min(f32_max(qx, qy), 0.0f32);
+    outside + inside - r
+}
+
+pub pure fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, radius: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom <= 1.0e-6f32 {
+        0.0f32
+    } else {
+        f32_clamp((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32)
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    sqrt(dx * dx + dy * dy) - radius
+}
+
+{-
+    Distance to a quadratic Bezier curve `B(t) = (1-t)^2 A + 2(1-t)t B + t^2 C`
+    evaluated via 12-segment piecewise capsule envelope for crisp vector paths.
+-}
+pub pure fn sd_quad_bezier(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+) -> f32 {
+    var best: f32 = 1.0e30f32;
+    var prev_x = ax;
+    var prev_y = ay;
+    let steps: usize = 12usize;
+    for i in 1usize..13usize {
+        let t = i.as(f32) / steps.as(f32);
+        let u = 1.0f32 - t;
+        let nx = u * u * ax + 2.0f32 * u * t * bx + t * t * cx;
+        let ny = u * u * ay + 2.0f32 * u * t * by + t * t * cy;
+        let d = sd_capsule(px, py, prev_x, prev_y, nx, ny, 0.0f32);
+        if d < best {
+            best = d;
+        }
+        prev_x = nx;
+        prev_y = ny;
+    }
+    best
+}
+
+{-
+    Analytic soft elevation shadow falloff from signed distance `d` and `blur_radius`.
+    Uses a smooth logistic/Gaussian falloff so soft shadows require zero multi-pass blurs.
+-}
+pub pure fn analytic_shadow_alpha(signed_dist: f32, blur_radius: f32) -> f32 {
+    if blur_radius <= 0.5f32 {
+        return f32_clamp(0.5f32 - signed_dist, 0.0f32, 1.0f32);
+    }
+    let sigma = blur_radius * 0.45f32;
+    let z = signed_dist / sigma;
+    -- Smooth complementary-error approximation: 1 / (1 + exp(1.65 * z))
+    let clamped_arg = f32_clamp(1.65f32 * z, -20.0f32, 20.0f32);
+    1.0f32 / (1.0f32 + exp(clamped_arg))
+}

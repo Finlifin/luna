@@ -1,0 +1,439 @@
+{-
+    Linear-light 2D `RasterCanvas` with clip-rect stack, damage-rect isolation,
+    `^attrs.packed.bit RasterFlags`, analytic SDF shape & shadow rasterization,
+    dual-channel glyph blitting, and P6 PPM export.
+-}
+use color.{FillStyle, ToneMapping, tone_map_linear};
+use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle};
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp, f32_max, f32_min};
+use silver_text.{GlyphAtlas, TextLayout};
+use std.collections.Vec;
+use std.prelude.*;
+use wgpu_kit.{Framebuffer, LinearColor};
+
+pub enum RasterErr {
+    InvalidDimensions,
+    OutOfMemory,
+}
+
+derive Clone, Copy, Eq, Debug for RasterErr;
+
+^attrs.packed.bit
+pub struct RasterFlags {
+    linear_light_blend: bool,
+    hdr_tone_map: bool,
+    anti_alias: bool,
+    damage_clipped: bool,
+    squircle_corners: bool,
+}
+
+derive Clone, Copy, Eq for RasterFlags;
+
+impl RasterFlags {
+    pub pure fn high_quality() -> Self {
+        RasterFlags {
+            linear_light_blend: true,
+            hdr_tone_map: true,
+            anti_alias: true,
+            damage_clipped: false,
+            squircle_corners: false,
+        }
+    }
+}
+
+pub struct RasterCanvas {
+    fb: Framebuffer,
+    width: u32,
+    height: u32,
+    flags: RasterFlags,
+    tone_mapping: ToneMapping,
+    clip_stack: Vec<Rect>,
+    damage_rect: ?Rect,
+}
+
+fn push_u32_ascii(out: *Vec<u8>, value: u32) {
+    if value == 0u32 {
+        out.push(48u8);
+        return;
+    }
+    var buf: Array<u8, 12> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    var len: usize = 0usize;
+    var n = value;
+    while n > 0u32 {
+        buf[len].* = 48u8 + (n % 10u32).as(u8);
+        n = n / 10u32;
+        len = len + 1usize;
+    }
+    var i = len;
+    while i > 0usize {
+        i = i - 1usize;
+        out.push(buf[i].*);
+    }
+}
+
+impl RasterCanvas {
+    pub fn new(width: u32, height: u32) -> !RasterErr Self {
+        if width == 0u32 or height == 0u32 {
+            return error RasterErr.InvalidDimensions;
+        }
+        RasterCanvas {
+            fb: Framebuffer.new(width, height),
+            width: width,
+            height: height,
+            flags: RasterFlags.high_quality(),
+            tone_mapping: ToneMapping.aces_filmic,
+            clip_stack: Vec<Rect>.new(),
+            damage_rect: null,
+        }
+    }
+
+    pub fn width(*self) -> u32 { self.width.* }
+    pub fn height(*self) -> u32 { self.height.* }
+    pub fn flags(*self) -> RasterFlags { self.flags.* }
+    pub fn set_flags(*self, flags: RasterFlags) { self.flags.* = flags; }
+    pub fn framebuffer(*self) -> &self *Framebuffer { self.fb }
+
+    pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> {
+        let (r, g, b, a) = self.fb.pixel_rgba(x, y);
+        [r, g, b, a]
+    }
+
+    pub fn set_damage_rect(*self, rect: Rect) {
+        self.damage_rect.* = rect;
+        var f = self.flags.*;
+        f.damage_clipped = true;
+        self.flags.* = f;
+    }
+
+    pub fn clear_damage_rect(*self) {
+        self.damage_rect.* = null;
+        var f = self.flags.*;
+        f.damage_clipped = false;
+        self.flags.* = f;
+    }
+
+    pub fn push_clip(*self, clip: Rect) {
+        let next = self.active_clip().intersect(clip) match {
+            r? => r,
+            null => Rect.zero(),
+        };
+        self.clip_stack.push(next);
+    }
+
+    pub fn pop_clip(*self) {
+        let _ = self.clip_stack.pop();
+    }
+
+    pub fn active_clip(*self) -> Rect {
+        let base = if self.clip_stack.len() > 0usize {
+            self.clip_stack[self.clip_stack.len() - 1usize].*
+        } else {
+            Rect.new(0.0f32, 0.0f32, self.width.*.as(f32), self.height.*.as(f32))
+        };
+        self.damage_rect.* match {
+            dmg? => base.intersect(dmg) match { r? => r, null => Rect.zero() },
+            null => base,
+        }
+    }
+
+    fn effective_color(*self, c: LinearColor) -> LinearColor {
+        let f = self.flags.*;
+        if f.hdr_tone_map {
+            tone_map_linear(c, self.tone_mapping.*)
+        } else {
+            c
+        }
+    }
+
+    pub fn clear(*self, color: LinearColor) {
+        let c = self.effective_color(color);
+        let clip = self.active_clip();
+        if clip.is_empty() {
+            return;
+        }
+        let x0 = f32_max(0.0f32, clip.x).as(u32);
+        let y0 = f32_max(0.0f32, clip.y).as(u32);
+        let x1 = f32_min(self.width.*.as(f32), clip.right()).as(u32);
+        let y1 = f32_min(self.height.*.as(f32), clip.bottom()).as(u32);
+        if x0 == 0u32 and y0 == 0u32 and x1 == self.width.* and y1 == self.height.* {
+            self.fb.clear(c);
+            return;
+        }
+        let solid_c = LinearColor.new(c.r, c.g, c.b, 1.0f32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.fb.blend_pixel(px.as(i32), py.as(i32), solid_c);
+            }
+        }
+    }
+
+    pub fn fill_box_shadow(
+        *self,
+        rect: Rect,
+        radii: CornerRadii,
+        offset: Vec2,
+        blur_radius: f32,
+        spread: f32,
+        color: LinearColor,
+    ) {
+        let pad = blur_radius * 2.2f32 + f32_max(0.0f32, spread) + 2.0f32;
+        let shifted = Rect.new(
+            rect.x + offset.x - spread,
+            rect.y + offset.y - spread,
+            f32_max(0.0f32, rect.width + spread * 2.0f32),
+            f32_max(0.0f32, rect.height + spread * 2.0f32),
+        );
+        let dirty = Rect.new(
+            shifted.x - pad,
+            shifted.y - pad,
+            shifted.width + pad * 2.0f32,
+            shifted.height + pad * 2.0f32,
+        );
+        let bounds = dirty.intersect(self.active_clip()) match {
+            r? => r,
+            null => return,
+        };
+        let x0 = f32_max(0.0f32, bounds.x).as(u32);
+        let y0 = f32_max(0.0f32, bounds.y).as(u32);
+        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
+        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+
+        let cx = shifted.x + shifted.width * 0.5f32;
+        let cy = shifted.y + shifted.height * 0.5f32;
+        let hx = shifted.width * 0.5f32;
+        let hy = shifted.height * 0.5f32;
+        let clamped_r = radii.clamped_to(shifted.width, shifted.height);
+        let c = self.effective_color(color);
+
+        for py in y0..y1 {
+            let fy = py.as(f32) + 0.5f32;
+            for px in x0..x1 {
+                let fx = px.as(f32) + 0.5f32;
+                let d = sd_rounded_box(fx - cx, fy - cy, hx, hy, clamped_r);
+                let cov = analytic_shadow_alpha(d, blur_radius);
+                let a = cov * c.a;
+                if a > 0.002f32 {
+                    self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(c.r, c.g, c.b, a));
+                }
+            }
+        }
+    }
+
+    pub fn fill_rounded_rect(
+        *self,
+        rect: Rect,
+        radii: CornerRadii,
+        fill: FillStyle,
+        border_width: f32,
+        border_color: LinearColor,
+        use_squircle: bool,
+    ) {
+        let expanded = Rect.new(rect.x - 1.0f32, rect.y - 1.0f32, rect.width + 2.0f32, rect.height + 2.0f32);
+        let bounds = expanded.intersect(self.active_clip()) match {
+            r? => r,
+            null => return,
+        };
+        let x0 = f32_max(0.0f32, bounds.x).as(u32);
+        let y0 = f32_max(0.0f32, bounds.y).as(u32);
+        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
+        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+
+        let cx = rect.x + rect.width * 0.5f32;
+        let cy = rect.y + rect.height * 0.5f32;
+        let hx = rect.width * 0.5f32;
+        let hy = rect.height * 0.5f32;
+        let clamped_r = radii.clamped_to(rect.width, rect.height);
+        let f = self.flags.*;
+        let squircle = use_squircle or f.squircle_corners;
+        let bc = self.effective_color(border_color);
+
+        for py in y0..y1 {
+            let fy = py.as(f32) + 0.5f32;
+            for px in x0..x1 {
+                let fx = px.as(f32) + 0.5f32;
+                let d = if squircle {
+                    sd_squircle(fx - cx, fy - cy, hx, hy, clamped_r.top_left, 4.0f32)
+                } else {
+                    sd_rounded_box(fx - cx, fy - cy, hx, hy, clamped_r)
+                };
+                let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
+                if cov <= 0.001f32 {
+                    continue;
+                }
+                let sample = self.effective_color(fill.sample(fx, fy));
+                if border_width > 0.0f32 and d > (0.0f32 - border_width) {
+                    let inner_cov = f32_clamp(0.5f32 - (d + border_width), 0.0f32, 1.0f32);
+                    let border_cov = f32_clamp(cov - inner_cov, 0.0f32, 1.0f32);
+                    if inner_cov > 0.001f32 {
+                        self.fb.blend_pixel(
+                            px.as(i32),
+                            py.as(i32),
+                            LinearColor.new(sample.r, sample.g, sample.b, sample.a * inner_cov),
+                        );
+                    }
+                    if border_cov > 0.001f32 {
+                        self.fb.blend_pixel(
+                            px.as(i32),
+                            py.as(i32),
+                            LinearColor.new(bc.r, bc.g, bc.b, bc.a * border_cov),
+                        );
+                    }
+                } else {
+                    self.fb.blend_pixel(
+                        px.as(i32),
+                        py.as(i32),
+                        LinearColor.new(sample.r, sample.g, sample.b, sample.a * cov),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn stroke_capsule(*self, a: Vec2, b: Vec2, radius: f32, color: LinearColor) {
+        let pad = radius + 2.0f32;
+        let min_x = f32_min(a.x, b.x) - pad;
+        let min_y = f32_min(a.y, b.y) - pad;
+        let max_x = f32_max(a.x, b.x) + pad;
+        let max_y = f32_max(a.y, b.y) + pad;
+        let bounds = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y).intersect(self.active_clip()) match {
+            r? => r,
+            null => return,
+        };
+        let x0 = f32_max(0.0f32, bounds.x).as(u32);
+        let y0 = f32_max(0.0f32, bounds.y).as(u32);
+        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
+        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let c = self.effective_color(color);
+
+        for py in y0..y1 {
+            let fy = py.as(f32) + 0.5f32;
+            for px in x0..x1 {
+                let fx = px.as(f32) + 0.5f32;
+                let d = sd_capsule(fx, fy, a.x, a.y, b.x, b.y, radius);
+                let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
+                if cov > 0.002f32 {
+                    self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(c.r, c.g, c.b, c.a * cov));
+                }
+            }
+        }
+    }
+
+    pub fn stroke_quad_bezier(*self, a: Vec2, b: Vec2, c_pt: Vec2, stroke_width: f32, color: LinearColor) {
+        let half = f32_max(0.5f32, stroke_width * 0.5f32);
+        let pad = half + 2.0f32;
+        let min_x = f32_min(a.x, f32_min(b.x, c_pt.x)) - pad;
+        let min_y = f32_min(a.y, f32_min(b.y, c_pt.y)) - pad;
+        let max_x = f32_max(a.x, f32_max(b.x, c_pt.x)) + pad;
+        let max_y = f32_max(a.y, f32_max(b.y, c_pt.y)) + pad;
+        let bounds = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y).intersect(self.active_clip()) match {
+            r? => r,
+            null => return,
+        };
+        let x0 = f32_max(0.0f32, bounds.x).as(u32);
+        let y0 = f32_max(0.0f32, bounds.y).as(u32);
+        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
+        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let col = self.effective_color(color);
+
+        for py in y0..y1 {
+            let fy = py.as(f32) + 0.5f32;
+            for px in x0..x1 {
+                let fx = px.as(f32) + 0.5f32;
+                let d = sd_quad_bezier(fx, fy, a.x, a.y, b.x, b.y, c_pt.x, c_pt.y) - half;
+                let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
+                if cov > 0.002f32 {
+                    self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(col.r, col.g, col.b, col.a * cov));
+                }
+            }
+        }
+    }
+
+    pub fn blit_text_layout(
+        *self,
+        atlas: *GlyphAtlas,
+        layout: *TextLayout,
+        origin: Vec2,
+        color: LinearColor,
+    ) {
+        let clip = self.active_clip();
+        if clip.is_empty() {
+            return;
+        }
+        let c = self.effective_color(color);
+        let gcount = layout.glyph_count();
+        for gi in 0usize..gcount {
+            let g = layout.glyph_at(gi);
+            let e = g.entry;
+            let dst_x0 = (origin.x + g.x).as(i32);
+            let dst_y0 = (origin.y + g.y).as(i32);
+            for gy in 0u32..e.height {
+                let py_i = dst_y0 + gy.as(i32);
+                if py_i < 0i32 or py_i.as(u32) >= self.height.* {
+                    continue;
+                }
+                let py_f = py_i.as(f32);
+                if py_f < clip.y or py_f >= clip.bottom() {
+                    continue;
+                }
+                for gx in 0u32..e.width {
+                    let px_i = dst_x0 + gx.as(i32);
+                    if px_i < 0i32 or px_i.as(u32) >= self.width.* {
+                        continue;
+                    }
+                    let px_f = px_i.as(f32);
+                    if px_f < clip.x or px_f >= clip.right() {
+                        continue;
+                    }
+                    if e.flags.is_color {
+                        let rgba = atlas.sample_rgba(e.atlas_x + gx, e.atlas_y + gy);
+                        if rgba[3usize].* > 0u8 {
+                            let lc = LinearColor.from_srgb_u8(
+                                rgba[0usize].*,
+                                rgba[1usize].*,
+                                rgba[2usize].*,
+                                rgba[3usize].*,
+                            );
+                            self.fb.blend_pixel(px_i, py_i, lc);
+                        }
+                    } else {
+                        let cov = atlas.sample_r8(e.atlas_x + gx, e.atlas_y + gy);
+                        if cov > 0u8 {
+                            let alpha = (cov.as(f32) / 255.0f32) * c.a;
+                            self.fb.blend_pixel(
+                                px_i,
+                                py_i,
+                                LinearColor.new(c.r, c.g, c.b, alpha),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {-
+        Encode the rasterized sRGB framebuffer as a binary P6 PPM image
+        (`P6\n<w> <h>\n255\n<RGB bytes>`).
+    -}
+    pub fn encode_ppm_rgb(*self) -> Vec<u8> {
+        var out = Vec<u8>.new();
+        out.push(80u8); -- 'P'
+        out.push(54u8); -- '6'
+        out.push(10u8); -- '\n'
+        push_u32_ascii(out.ref, self.width.*);
+        out.push(32u8); -- ' '
+        push_u32_ascii(out.ref, self.height.*);
+        out.push(10u8); -- '\n'
+        out.push(50u8); out.push(53u8); out.push(53u8); -- "255"
+        out.push(10u8); -- '\n'
+        for py in 0u32..self.height.* {
+            for px in 0u32..self.width.* {
+                let (r, g, b, _) = self.fb.pixel_rgba(px, py);
+                out.push(r);
+                out.push(g);
+                out.push(b);
+            }
+        }
+        out
+    }
+}

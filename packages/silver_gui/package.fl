@@ -1,8 +1,12 @@
 {-
     Package manifest for `lang.flurry.packages.silver_gui`.
-    Silver GUI First Edition: modern GPU-first 2D analytic-SDF scene renderer,
-    pure-Flurry SFNT/TrueType font parser + shelf-packed glyph atlas,
-    Flexbox layout engine, and algebraic-effect declarative UI framework.
+    Silver GUI Framework: idiomatic Flurry stack-as-instance coroutine widgets
+    (`pull_event` + `TypedContinuation` + `BoundedStackPool` + RAII unmount),
+    zero-macro dual-variadic declarative DSL (`VariadicCollector` +
+    `ExtendedVariadicCollector`), reactive `State<T>` + `DirtyMask` coalescing,
+    direct-passing `#theme_ctx` & `#locale_ctx`, and end-to-end integration of
+    `silver_i18n`, `silver_layout`, `silver_text`, `silver_raster`,
+    `silver_draw` (Vulkan-first -> WGPU fallback), `silver_window`, and `async_rt`.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry.packages",
@@ -10,20 +14,50 @@ pub const PACKAGE = {
     version: "0.1.0",
     entry: "src/lib.fl",
     implicit_prelude: false,
-    description: "Silver GUI First Edition: analytic SDF renderer, SFNT font & glyph atlas, Flexbox layout, and algebraic-effect declarative UI",
+    description: "Silver GUI: idiomatic Flurry stack-instance coroutines, zero-macro variadic DSL, and dual-backend Vulkan-first rendering",
     dependencies: {
         std: {
             namespace: "lang.flurry",
+        },
+        async_rt: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../async_rt",
         },
         wgpu_kit: {
             namespace: "lang.flurry.packages",
             version: "^0.1.0",
             path: "../wgpu_kit",
         },
-        async_rt: {
+        silver_i18n: {
             namespace: "lang.flurry.packages",
             version: "^0.1.0",
-            path: "../async_rt",
+            path: "../silver_i18n",
+        },
+        silver_layout: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_layout",
+        },
+        silver_text: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_text",
+        },
+        silver_raster: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_raster",
+        },
+        silver_draw: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_draw",
+        },
+        silver_window: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_window",
         },
     },
 }

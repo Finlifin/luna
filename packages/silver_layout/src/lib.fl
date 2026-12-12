@@ -1,0 +1,35 @@
+{-
+    `silver_layout` — Independent layout & 2D geometry package for Silver GUI.
+-}
+pub mod geometry;
+pub mod scene;
+pub mod style;
+mod tests;
+
+pub use geometry.{
+    Affine2D,
+    CornerRadii,
+    Dimension,
+    Insets,
+    LogicalInsets,
+    Rect,
+    Size,
+    Vec2,
+    f32_abs,
+    f32_clamp,
+    f32_max,
+    f32_min,
+    f32_round,
+    snap_rect_to_device_pixels,
+    snap_to_device_pixel,
+};
+pub use scene.{LayoutNodeRow, LayoutScene, NodeDirtyFlags, NodeFlags, NodeId};
+pub use style.{
+    AlignItems,
+    FlexDirection,
+    JustifyContent,
+    LayoutErr,
+    LayoutMode,
+    LayoutStyle,
+    layout_style,
+};

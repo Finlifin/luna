@@ -46,6 +46,12 @@ pub const UMBRELLA = {
         "async_rt",
         "vk_kit",
         "wgpu_kit",
+        "silver_i18n",
+        "silver_layout",
+        "silver_text",
+        "silver_raster",
+        "silver_draw",
+        "silver_window",
         "silver_gui",
     ],
 }

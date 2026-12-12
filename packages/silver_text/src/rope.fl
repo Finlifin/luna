@@ -1,0 +1,196 @@
+{-
+    Chunked `TextRope` buffer for large-document editors and viewport-only
+    line extraction without copying entire multi-megabyte files on every edit.
+-}
+use sfnt.FontErr;
+use std.collections.Vec;
+use std.prelude.*;
+
+const ROPE_CHUNK_TARGET: usize = 256usize;
+
+struct RopeChunk {
+    text: String,
+    newline_count: usize,
+}
+
+fn count_newlines(s: str) -> usize {
+    var count: usize = 0usize;
+    let total = s.byte_length();
+    var i: u64 = 0u64;
+    while i < total {
+        s.byte(i) match {
+            b? => {
+                if b == 10u8 {
+                    count = count + 1usize;
+                }
+            },
+            null => break,
+        };
+        i = i + 1u64;
+    }
+    count
+}
+
+fn make_chunk(s: str) -> !FontErr RopeChunk {
+    let owned = String.from_str(s)! { _ => return error FontErr.OutOfMemory };
+    let nl = count_newlines(s);
+    RopeChunk { text: owned, newline_count: nl }
+}
+
+pub struct TextRope {
+    chunks: Vec<RopeChunk>,
+    total_bytes: usize,
+    total_newlines: usize,
+}
+
+impl TextRope {
+    pub fn new() -> Self {
+        TextRope {
+            chunks: Vec<RopeChunk>.new(),
+            total_bytes: 0usize,
+            total_newlines: 0usize,
+        }
+    }
+
+    pub fn from_str(source: str) -> !FontErr Self {
+        var rope = Self.new();
+        if source.len() == 0usize {
+            return rope;
+        }
+        let total = source.byte_length();
+        var start: u64 = 0u64;
+        while start < total {
+            var end = start + ROPE_CHUNK_TARGET.as(u64);
+            if end >= total {
+                end = total;
+            } else {
+                end = source.floor_char_boundary(end);
+                if end <= start {
+                    end = source.ceil_char_boundary(start + 1u64);
+                }
+            }
+            let piece = source.slice(start, end) match {
+                p? => p,
+                null => return error FontErr.InvalidUtf8,
+            };
+            let chunk = make_chunk(piece)!;
+            rope.total_bytes = rope.total_bytes + chunk.text.len();
+            rope.total_newlines = rope.total_newlines + chunk.newline_count;
+            rope.chunks.push(chunk);
+            start = end;
+        }
+        rope
+    }
+
+    pub fn byte_len(*self) -> usize { self.total_bytes.* }
+    pub fn line_count(*self) -> usize { self.total_newlines.* + 1usize }
+    pub fn chunk_count(*self) -> usize { self.chunks.len() }
+
+    pub fn to_string(*self) -> !FontErr String {
+        var out = String.new();
+        for i in 0usize..self.chunks.len() {
+            out.push_str(self.chunks[i].text.as_str())! {
+                _ => return error FontErr.OutOfMemory,
+            };
+        }
+        out
+    }
+
+    {-
+        Insert UTF-8 text at a byte offset (splitting the target chunk in O(chunk_size)
+        without rewriting the rest of the document).
+    -}
+    pub fn insert(*self, byte_offset: usize, insertion: str) -> !FontErr void {
+        if insertion.len() == 0usize {
+            return;
+        }
+        let clamped_off = if byte_offset > self.total_bytes.* {
+            self.total_bytes.*
+        } else {
+            byte_offset
+        };
+
+        if self.chunks.len() == 0usize {
+            let chunk = make_chunk(insertion)!;
+            self.total_bytes.* = chunk.text.len();
+            self.total_newlines.* = chunk.newline_count;
+            self.chunks.push(chunk);
+            return;
+        }
+
+        -- Locate chunk containing `clamped_off`
+        var acc: usize = 0usize;
+        var target_idx: usize = self.chunks.len() - 1usize;
+        var local_off: usize = 0usize;
+        for i in 0usize..self.chunks.len() {
+            let clen = self.chunks[i].text.len();
+            if clamped_off <= acc + clen {
+                target_idx = i;
+                local_off = clamped_off - acc;
+                break;
+            }
+            acc = acc + clen;
+        }
+
+        let old_str = self.chunks[target_idx].text.as_str();
+        let split_pos = old_str.floor_char_boundary(local_off.as(u64));
+        let prefix = old_str.slice(0u64, split_pos) match { p? => p, null => "" };
+        let suffix = old_str.slice(split_pos, old_str.byte_length()) match { s? => s, null => "" };
+
+        var rebuilt = String.new();
+        rebuilt.push_str(prefix)! { _ => return error FontErr.OutOfMemory };
+        rebuilt.push_str(insertion)! { _ => return error FontErr.OutOfMemory };
+        rebuilt.push_str(suffix)! { _ => return error FontErr.OutOfMemory };
+
+        let new_nl = count_newlines(rebuilt.as_str());
+        let old_nl = self.chunks[target_idx].newline_count.*;
+        let old_len = self.chunks[target_idx].text.len();
+        self.total_bytes.* = self.total_bytes.* - old_len + rebuilt.len();
+        self.total_newlines.* = self.total_newlines.* - old_nl + new_nl;
+        self.chunks[target_idx].text.* = rebuilt;
+        self.chunks[target_idx].newline_count.* = new_nl;
+    }
+
+    {-
+        Extract ONLY the visible line range `[start_line, end_line)` for
+        viewport-only text shaping (avoids materializing off-screen lines).
+    -}
+    pub fn slice_lines(*self, start_line: usize, end_line: usize) -> !FontErr String {
+        var out = String.new();
+        if start_line >= end_line {
+            return out;
+        }
+        var cur_line: usize = 0usize;
+        for ci in 0usize..self.chunks.len() {
+            let chunk_nl = self.chunks[ci].newline_count.*;
+            if cur_line + chunk_nl < start_line {
+                cur_line = cur_line + chunk_nl;
+                continue;
+            }
+            if cur_line >= end_line {
+                break;
+            }
+            let s = self.chunks[ci].text.as_str();
+            let total = s.byte_length();
+            var pos: u64 = 0u64;
+            while pos < total {
+                let pair = builtin.text.decode_utf8_char(s, pos) match {
+                    p? => p,
+                    null => break,
+                };
+                let (ch, next_pos) = pair;
+                if cur_line >= start_line and cur_line < end_line {
+                    out.push_char(ch)! { _ => return error FontErr.OutOfMemory };
+                }
+                if ch == '\n' {
+                    cur_line = cur_line + 1usize;
+                    if cur_line >= end_line {
+                        break;
+                    }
+                }
+                pos = next_pos;
+            }
+        }
+        out
+    }
+}

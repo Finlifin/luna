@@ -1,0 +1,114 @@
+use input.{InputResampler, KeyCode, KeyModifiers, PointerButton, PointerSample, WindowEvent};
+use silver_layout.{Vec2, f32_abs};
+use std.prelude.*;
+use wayland.{WaylandClient, WaylandExtensionRegistry, WlDisplay};
+use window.{
+    FramePacer,
+    PlatformKind,
+    WindowErr,
+    WindowFlags,
+    WindowId,
+    WindowManager,
+    WindowMetrics,
+    window_config,
+    window_metrics,
+};
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_near(a: f32, b: f32, eps: f32) {
+    if f32_abs(a - b) > eps {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn read_logical_width() -> #[window_metrics] f32 {
+    window_metrics()#.logical_width
+}
+
+test silver_window_packed_flags_niche_and_input_resampler {
+    check(Type.size_of(KeyModifiers) == 1usize);
+    check(Type.size_of(WindowFlags) == 1usize);
+    check(Type.size_of(WaylandExtensionRegistry) == 1usize);
+    check(Type.size_of(?WindowId) == 4usize);
+    check(Type.size_of(?WlDisplay) == 8usize);
+
+    -- 1000Hz pointer resampling to exact VSync timestamp
+    var resampler = InputResampler.new();
+    resampler.push_sample(PointerSample { pos: Vec2.new(10.0f32, 20.0f32), timestamp_ns: 1000u64, pressure: 1.0f32 });
+    resampler.push_sample(PointerSample { pos: Vec2.new(30.0f32, 60.0f32), timestamp_ns: 2000u64, pressure: 1.0f32 });
+    let mid = resampler.resample_at(1500u64) match { p? => p, null => { check(false); return; } };
+    check_near(mid.x, 20.0f32, 0.01f32);
+    check_near(mid.y, 40.0f32, 0.01f32);
+
+    -- 120Hz VSync FramePacer
+    var pacer = FramePacer.new(120u32);
+    check(pacer.target_hz() == 120u32);
+    let dt1 = pacer.begin_frame(100000000u64);
+    check_near(dt1, 1.0f32 / 120.0f32, 0.001f32);
+    -- Simulate a 3-frame stall -> dropped_frames increments
+    let _ = pacer.begin_frame(125000000u64);
+    check(pacer.dropped_frames() >= 1u64);
+}
+
+test silver_window_config_manager_wayland_probe_and_direct_passing_metrics {
+    -- Zero-macro ExtendedVariadicCollector window_config
+    let cfg = window_config {
+        title: "Silver Editor",
+        width: 1920u32,
+        height: 1080u32,
+        scale_factor: 1.5f32,
+        target_hz: 120u32,
+        hdr_preferred: true,
+    };
+    check(cfg.width == 1920u32 and cfg.height == 1080u32 and cfg.target_hz == 120u32);
+    check_near(cfg.scale_factor, 1.5f32, 0.001f32);
+    let cflags = cfg.flags;
+    check(cflags.hdr_preferred and cflags.resizable);
+
+    -- Wayland library probe: nonexistent library cleanly reports DisplayUnavailable
+    check(WaylandClient.probe_library("libwayland_missing_test.so.99") match {
+        _! => false,
+        error WindowErr.DisplayUnavailable => true,
+        error _ => false,
+    });
+
+    -- Headless window manager lifecycle, HiDPI metrics, events, and direct-passing effect
+    var wm = WindowManager.new_headless();
+    check(wm.platform() == PlatformKind.headless);
+    let win = wm.create_window(cfg)! { _ => { check(false); return; } };
+
+    let m = wm.window_metrics_of(win)! { _ => { check(false); return; } };
+    check_near(m.logical_width, 1280.0f32, 0.01f32);
+    check_near(m.logical_height, 720.0f32, 0.01f32);
+
+    let eff_w = read_logical_width()# {
+        window_metrics() => m,
+    };
+    check_near(eff_w, 1280.0f32, 0.01f32);
+
+    -- Push pointer motion, resize, and close events
+    wm.push_event(win, WindowEvent.pointer_move(Vec2.new(100.0f32, 50.0f32), 1000u64))! {
+        _ => { check(false); return; },
+    };
+    wm.push_event(win, WindowEvent.pointer_move(Vec2.new(200.0f32, 90.0f32), 2000u64))! {
+        _ => { check(false); return; },
+    };
+    let rs = wm.resampled_pointer(win, 1500u64) match { p? => p, null => { check(false); return; } };
+    check_near(rs.x, 150.0f32, 0.01f32);
+
+    wm.push_event(win, WindowEvent.resized(2560u32, 1440u32, 2.0f32))! {
+        _ => { check(false); return; },
+    };
+    let m2 = wm.window_metrics_of(win)! { _ => { check(false); return; } };
+    check_near(m2.logical_width, 1280.0f32, 0.01f32);
+    check_near(m2.scale_factor, 2.0f32, 0.01f32);
+
+    check(not wm.is_close_pending(win));
+    wm.push_event(win, WindowEvent.close_requested)! { _ => { check(false); return; } };
+    check(wm.is_close_pending(win));
+}

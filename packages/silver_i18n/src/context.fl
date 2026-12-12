@@ -1,0 +1,92 @@
+{-
+    Zero-overhead direct-passing `#locale_ctx` effect and scoped handlers
+    (including zero-invasion `with_pseudolocale`).
+-}
+use catalog.{FormatArg, MessageCatalog, MessageKey};
+use locale.{Direction, I18nErr, LocaleFlags, LocaleTag};
+use std.prelude.*;
+
+pub struct LocaleCtx {
+    locale: *LocaleTag,
+    catalog: *MessageCatalog,
+    flags: LocaleFlags,
+}
+
+derive Clone, Copy for LocaleCtx;
+
+impl LocaleCtx {
+    pub fn new(locale: *LocaleTag, catalog: *MessageCatalog) -> &(locale, catalog) Self {
+        LocaleCtx {
+            locale: locale,
+            catalog: catalog,
+            flags: locale.flags(),
+        }
+    }
+
+    pub fn with_flags(self, flags: LocaleFlags) -> &self Self {
+        LocaleCtx {
+            locale: self.locale,
+            catalog: self.catalog,
+            flags: flags,
+        }
+    }
+}
+
+{-
+    Direct-passing ambient locale effect: compiled via Evidence Passing ABI
+    with zero TLS and zero continuation overhead.
+-}
+^attrs.effects.direct_passing
+pub effect locale_ctx() -> LocaleCtx;
+
+pub fn current_direction() -> #[locale_ctx] Direction {
+    let ctx = locale_ctx()#;
+    if ctx.flags.is_rtl {
+        Direction.rtl
+    } else {
+        Direction.ltr
+    }
+}
+
+pub fn is_rtl() -> #[locale_ctx] bool {
+    locale_ctx()#.flags.is_rtl
+}
+
+pub fn is_pseudolocalized() -> #[locale_ctx] bool {
+    locale_ctx()#.flags.pseudolocalize
+}
+
+pub fn translate(key: MessageKey, args: Slice<FormatArg>) -> #[locale_ctx] !I18nErr String {
+    let ctx = locale_ctx()#;
+    ctx.catalog.format(key, ctx.locale, args, ctx.flags.pseudolocalize)
+}
+
+pub fn translate_plain(key: MessageKey) -> #[locale_ctx] !I18nErr String {
+    let empty: Array<FormatArg, 0> = [];
+    translate(key, empty.as_slice())#
+}
+
+pub fn with_locale(ctx: LocaleCtx, body: fn() -> #[locale_ctx] R) -> R
+where
+    R: Type,
+{
+    body()# {
+        locale_ctx() => ctx,
+    }
+}
+
+{-
+    Zero-invasion pseudolocalization scope: wraps any UI subtree or formatting
+    call so all strings inside are automatically bracketed, accented, and
+    expanded by ~35% without changing a single callsite.
+-}
+pub fn with_pseudolocale(body: fn() -> #[locale_ctx] R) -> #[locale_ctx] R
+where
+    R: Type,
+{
+    let base = locale_ctx()#;
+    let pseudo = base.with_flags(base.flags.with_pseudolocale());
+    body()# {
+        locale_ctx() => pseudo,
+    }
+}

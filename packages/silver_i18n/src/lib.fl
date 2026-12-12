@@ -1,0 +1,44 @@
+{-
+    `silver_i18n` — Independent internationalization package for Silver GUI.
+
+    Provides:
+    - `LocaleTag`, `Direction`, `PluralCategory`, `^attrs.packed.bit` `LocaleFlags`
+    - Logical-to-physical RTL mirroring helpers (`mirror_x`, `resolve_inline_span`)
+    - Zero-niche `OptionCase` `MessageKey` and precompiled `MessageCatalog`
+    - Pseudolocalization engine for detecting truncation/overflow bugs
+    - `^attrs.effects.direct_passing` `#locale_ctx` effect & `with_pseudolocale`
+-}
+pub mod catalog;
+pub mod context;
+pub mod locale;
+mod tests;
+
+pub use catalog.{
+    CompiledMessage,
+    FormatArg,
+    MessageCatalog,
+    MessageKey,
+    MessagePart,
+    PluralForms,
+    format_pseudolocalized,
+};
+pub use context.{
+    LocaleCtx,
+    current_direction,
+    is_pseudolocalized,
+    is_rtl,
+    locale_ctx,
+    translate,
+    translate_plain,
+    with_locale,
+    with_pseudolocale,
+};
+pub use locale.{
+    Direction,
+    I18nErr,
+    LocaleFlags,
+    LocaleTag,
+    PluralCategory,
+    mirror_x,
+    resolve_inline_span,
+};

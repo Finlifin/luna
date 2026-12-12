@@ -1,0 +1,443 @@
+{-
+    Zero-niche `MessageKey`, precompiled binary-segment `CompiledMessage`,
+    allocator-parameterized `MessageCatalog`, and deterministic pseudolocalizer.
+
+    Templates are compiled ONCE upon registration into flat `MessagePart`
+    instructions so formatting on hot UI frames performs zero template parsing.
+-}
+use locale.{I18nErr, LocaleTag, PluralCategory};
+use std.collections.Vec;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};
+use std.prelude.*;
+
+{-
+    Zero-niche 32-bit message handle (`?MessageKey` occupies exactly 4 bytes).
+    Raw value 0 is reserved as the `OptionCase` null niche.
+-}
+pub struct MessageKey {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for MessageKey;
+
+impl OptionCase for MessageKey {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        MessageKey { raw: 0u32 }
+    }
+}
+
+impl MessageKey {
+    pub pure fn from_index(index: usize) -> Self {
+        MessageKey { raw: index.as(u32) + 1u32 }
+    }
+
+    pub pure fn index(self) -> usize {
+        (self.raw - 1u32).as(usize)
+    }
+
+    pub pure fn raw_id(self) -> u32 {
+        self.raw
+    }
+}
+
+pub enum FormatArg {
+    text(str),
+    int(i64),
+    uint(u64),
+}
+
+derive Clone, Copy for FormatArg;
+
+fn push_ascii(out: *String, b: u8) -> !I18nErr void {
+    let ch = char.from_u32(b.as(u32)) match {
+        c? => c,
+        null => return error I18nErr.InvalidPlaceholder,
+    };
+    out.push_char(ch)! {
+        _ => return error I18nErr.OutOfMemory,
+    };
+}
+
+fn push_text(out: *String, s: str) -> !I18nErr void {
+    out.push_str(s)! {
+        _ => return error I18nErr.OutOfMemory,
+    };
+}
+
+fn owned_str(s: str) -> !I18nErr String {
+    String.from_str(s)! {
+        _ => return error I18nErr.OutOfMemory,
+    }
+}
+
+fn push_u64(out: *String, value: u64) -> !I18nErr void {
+    if value == 0u64 {
+        push_ascii(out, 48u8)!;
+        return;
+    }
+    var digits: Array<u8, 20> = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ];
+    var len: usize = 0usize;
+    var n = value;
+    while n > 0u64 {
+        digits[len].* = 48u8 + (n % 10u64).as(u8);
+        n = n / 10u64;
+        len = len + 1usize;
+    }
+    var i = len;
+    while i > 0usize {
+        i = i - 1usize;
+        let d: u8 = digits[i].*;
+        push_ascii(out, d)!;
+    }
+}
+
+fn push_i64(out: *String, value: i64) -> !I18nErr void {
+    if value < 0i64 {
+        push_ascii(out, 45u8)!;
+        let mag = (0i64 - value).as(u64);
+        push_u64(out, mag)!;
+    } else {
+        push_u64(out, value.as(u64))!;
+    }
+}
+
+impl FormatArg {
+    pub fn write_into(self, out: *String) -> !I18nErr void {
+        self match {
+            .text(s) => push_text(out, s)!,
+            .int(v) => push_i64(out, v)!,
+            .uint(v) => push_u64(out, v)!,
+        }
+    }
+
+    pub pure fn as_plural_count(self) -> u64 {
+        self match {
+            .uint(v) => v,
+            .int(v) => {
+                if v < 0i64 {
+                    (0i64 - v).as(u64)
+                } else {
+                    v.as(u64)
+                }
+            },
+            .text(_) => 0u64,
+        }
+    }
+}
+
+^attrs.packed.bit
+pub struct PluralFormFlags {
+    has_zero: bool,
+    has_one: bool,
+    has_two: bool,
+    has_few: bool,
+    has_many: bool,
+}
+
+derive Clone, Copy, Eq for PluralFormFlags;
+
+pub struct PluralForms {
+    present: PluralFormFlags,
+    zero: String,
+    one: String,
+    two: String,
+    few: String,
+    many: String,
+    other: String,
+}
+
+impl PluralForms {
+    pub fn one_other(one_form: str, other_form: str) -> !I18nErr Self {
+        let one_s = owned_str(one_form)!;
+        let other_s = owned_str(other_form)!;
+        PluralForms {
+            present: PluralFormFlags {
+                has_zero: false,
+                has_one: true,
+                has_two: false,
+                has_few: false,
+                has_many: false,
+            },
+            zero: String.new(),
+            one: one_s,
+            two: String.new(),
+            few: String.new(),
+            many: String.new(),
+            other: other_s,
+        }
+    }
+
+    pub fn select(*self, cat: PluralCategory) -> &self str {
+        let flags = self.present.*;
+        cat match {
+            .zero => if flags.has_zero { self.zero.as_str() } else { self.other.as_str() },
+            .one => if flags.has_one { self.one.as_str() } else { self.other.as_str() },
+            .two => if flags.has_two { self.two.as_str() } else { self.other.as_str() },
+            .few => if flags.has_few { self.few.as_str() } else { self.other.as_str() },
+            .many => if flags.has_many { self.many.as_str() } else { self.other.as_str() },
+            .other => self.other.as_str(),
+        }
+    }
+}
+
+pub enum MessagePart {
+    literal(String),
+    arg(usize),
+    plural(usize, PluralForms),
+}
+
+pub struct CompiledMessage {
+    parts: Vec<MessagePart>,
+}
+
+impl CompiledMessage {
+    {-
+        Compile a positional template string containing `{0}`, `{1}`, ...
+        placeholders (with `{{` and `}}` escapes) into flat segments once.
+    -}
+    pub fn compile_template(pattern: str) -> !I18nErr Self {
+        let total = pattern.byte_length();
+        if total == 0u64 {
+            return error I18nErr.EmptyMessage;
+        }
+        var parts = Vec<MessagePart>.new();
+        var lit = String.new();
+        var i: u64 = 0u64;
+        while i < total {
+            let b = pattern.byte(i) match {
+                v? => v,
+                null => break,
+            };
+            if b == 123u8 {
+                let next_is_open = if i + 1u64 < total {
+                    pattern.byte(i + 1u64) match {
+                        nb? => nb == 123u8,
+                        null => false,
+                    }
+                } else {
+                    false
+                };
+                if next_is_open {
+                    push_ascii(lit.ref, 123u8)!;
+                    i = i + 2u64;
+                } else {
+                    if lit.len() > 0usize {
+                        parts.push(MessagePart.literal(lit));
+                        lit = String.new();
+                    }
+                    i = i + 1u64;
+                    var idx: usize = 0usize;
+                    var saw_digit = false;
+                    while i < total {
+                        let db = pattern.byte(i) match {
+                            v? => v,
+                            null => break,
+                        };
+                        if db >= 48u8 and db <= 57u8 {
+                            saw_digit = true;
+                            idx = idx * 10usize + (db - 48u8).as(usize);
+                            i = i + 1u64;
+                        } else {
+                            break;
+                        }
+                    }
+                    if not saw_digit {
+                        return error I18nErr.InvalidPlaceholder;
+                    }
+                    let closed = if i < total {
+                        pattern.byte(i) match {
+                            cb? => cb == 125u8,
+                            null => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if not closed {
+                        return error I18nErr.UnclosedBrace;
+                    }
+                    parts.push(MessagePart.arg(idx));
+                    i = i + 1u64;
+                }
+            } else if b == 125u8 {
+                let next_is_close = if i + 1u64 < total {
+                    pattern.byte(i + 1u64) match {
+                        nb? => nb == 125u8,
+                        null => false,
+                    }
+                } else {
+                    false
+                };
+                if next_is_close {
+                    push_ascii(lit.ref, 125u8)!;
+                    i = i + 2u64;
+                } else {
+                    return error I18nErr.UnclosedBrace;
+                }
+            } else {
+                let decoded = builtin.text.decode_utf8_char(pattern, i) match {
+                    pair? => pair,
+                    null => return error I18nErr.InvalidPlaceholder,
+                };
+                let (ch, next_i) = decoded;
+                lit.push_char(ch)! {
+                    _ => return error I18nErr.OutOfMemory,
+                };
+                i = next_i;
+            }
+        }
+        if lit.len() > 0usize {
+            parts.push(MessagePart.literal(lit));
+        }
+        CompiledMessage { parts: parts }
+    }
+
+    pub fn from_parts(parts: Vec<MessagePart>) -> &parts Self {
+        CompiledMessage { parts: parts }
+    }
+
+    pub fn format_into(
+        *self,
+        locale: *LocaleTag,
+        args: Slice<FormatArg>,
+        out: *String,
+    ) -> !I18nErr void {
+        let count = self.parts.len();
+        for i in 0usize..count {
+            self.parts[i] match {
+                .literal(s) => push_text(out, s.as_str())!,
+                .arg(idx) => {
+                    let arg_idx = idx.*;
+                    if arg_idx >= args.len() {
+                        return error I18nErr.ArgumentOutOfRange(arg_idx);
+                    }
+                    args[arg_idx].*.write_into(out)!;
+                },
+                .plural(idx, forms) => {
+                    let arg_idx = idx.*;
+                    if arg_idx >= args.len() {
+                        return error I18nErr.ArgumentOutOfRange(arg_idx);
+                    }
+                    let cat = locale.plural_category(args[arg_idx].*.as_plural_count());
+                    push_text(out, forms.select(cat))!;
+                },
+            }
+        }
+    }
+}
+
+{-
+    Deterministic pseudolocalization formatter:
+    - Brackets with `[!!! ... !!!]` so string truncation is immediately visible
+    - Substitutes ASCII vowels with accented UTF-8 equivalents to verify UTF-8 & font coverage
+    - Appends ~35% width expansion padding (`~~~`) to catch rigid layout overflows
+-}
+pub fn format_pseudolocalized(source: str) -> !I18nErr String {
+    var out = String.new();
+    push_text(out.ref, "[!!! ")!;
+    let total = source.byte_length();
+    var i: u64 = 0u64;
+    while i < total {
+        let decoded = builtin.text.decode_utf8_char(source, i) match {
+            pair? => pair,
+            null => break,
+        };
+        let (ch, next_i) = decoded;
+        if ch == 'a' {
+            push_text(out.ref, "å")!;
+        } else if ch == 'e' {
+            push_text(out.ref, "ë")!;
+        } else if ch == 'i' {
+            push_text(out.ref, "ï")!;
+        } else if ch == 'o' {
+            push_text(out.ref, "ø")!;
+        } else if ch == 'u' {
+            push_text(out.ref, "ü")!;
+        } else if ch == 'A' {
+            push_text(out.ref, "Å")!;
+        } else if ch == 'E' {
+            push_text(out.ref, "Ë")!;
+        } else {
+            out.push_char(ch)! {
+                _ => return error I18nErr.OutOfMemory,
+            };
+        }
+        i = next_i;
+    }
+    let pad_count = (source.len() / 3usize) + 1usize;
+    push_ascii(out.ref, 32u8)!;
+    for _ in 0usize..pad_count {
+        push_ascii(out.ref, 126u8)!;
+    }
+    push_text(out.ref, " !!!]")!;
+    out
+}
+
+{-
+    Indexed message catalog parameterized over Flurry's runtime-dependent allocator.
+    Lookups are O(1) array indexing by `MessageKey` with zero runtime hashing.
+-}
+pub struct MessageCatalog
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    entries: Vec<CompiledMessage, .A = A, .allocator = allocator>,
+}
+
+impl MessageCatalog<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        MessageCatalog<.A = A, .allocator = alloc> {
+            entries: Vec<CompiledMessage, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn register_template(*self, pattern: str) -> !DecideAllocErr(alloc) !I18nErr MessageKey {
+        let compiled = CompiledMessage.compile_template(pattern)!;
+        let idx = self.entries.len();
+        self.entries.push(compiled)!;
+        MessageKey.from_index(idx)
+    }
+
+    pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey {
+        let idx = self.entries.len();
+        self.entries.push(msg)!;
+        MessageKey.from_index(idx)
+    }
+
+    pub fn format(
+        *self,
+        key: MessageKey,
+        locale: *LocaleTag,
+        args: Slice<FormatArg>,
+        pseudolocalize: bool,
+    ) -> !I18nErr String {
+        let idx = key.index();
+        if idx >= self.entries.len() {
+            return error I18nErr.MissingMessage(key.raw_id());
+        }
+        var rendered = String.new();
+        self.entries[idx].format_into(locale, args, rendered.ref)!;
+        if pseudolocalize {
+            format_pseudolocalized(rendered.as_str())
+        } else {
+            rendered
+        }
+    }
+}

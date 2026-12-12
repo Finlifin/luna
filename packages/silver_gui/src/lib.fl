@@ -1,29 +1,83 @@
 {-
-    `silver_gui`: Silver GUI First Edition — GPU-first 2D analytic SDF scene
-    renderer, pure-Flurry SFNT/TrueType font parser & shelf-packed glyph atlas,
-    Flexbox layout engine, and algebraic-effect declarative UI framework.
+    `silver_gui` — Top-level Flurry-native GUI framework integrating:
+    - `silver_i18n` (BCP-47 locales, CLDR plurals, RTL, direct-passing `#locale_ctx`)
+    - `silver_layout` (SoA Flexbox/Grid constraint solver, `LiteralInto<.px/.pct>`, HiDPI)
+    - `silver_text` (SFNT parser, dual-channel GlyphAtlas, BiDi/Kinsoku shaping, TextRope)
+    - `silver_raster` (OKLCH/HDR color, analytic SDF shapes/squircles/shadows/Beziers)
+    - `silver_draw` (POD PrimitiveStream, Track-1 spring animator, Vulkan-first / WGPU-fallback)
+    - `silver_window` (Wayland dynamic loader / headless fallback, input resampling, VSync pacer)
+
+    And adding Silver's Layer 1 & Layer 2 programming model:
+    - Layer 1: Bounded-stack `pull_event` coroutine instances (`TypedContinuation` + RAII unmount)
+    - Layer 2: Zero-macro dual-variadic declarative DSL (`vbox`, `hbox`, `grid`, `card`, `label`,
+      `button`, `progress`, `show_if`), reactive `State<T>` + `DirtyMask` coalescing,
+      and direct-passing `#theme_ctx`.
 -}
-pub mod font;
-pub mod geometry;
-pub mod layout;
-pub mod scene;
-pub mod ui;
+pub mod app;
+pub mod dsl;
+pub mod runtime;
+pub mod theme;
 mod tests;
 
-pub use font.{
-    FontErr,
-    GlyphAtlas,
-    GlyphEntry,
-    PositionedGlyph,
-    SFNT_OPENTYPE_CFF_MAGIC,
-    SFNT_TRUETYPE_MAGIC,
-    SfntDirectory,
-    SfntTableRecord,
-    TextLayout,
-    sfnt_tag,
-    shape_text,
+pub use app.{GuiErr, SilverApp};
+pub use dsl.{
+    DirtyMask,
+    State,
+    UiChildren,
+    UiNode,
+    UiNodeKind,
+    UiProps,
+    button,
+    card,
+    grid,
+    hbox,
+    label,
+    panel,
+    progress,
+    show_if,
+    spacer,
+    vbox,
 };
-pub use geometry.{Affine2D, CornerRadii, Insets, Rect, Size, Vec2};
-pub use layout.{AlignItems, FlexDirection, JustifyContent, LayoutStyle, LayoutTree};
-pub use scene.{BoxShadow, FillStyle, GlyphQuadCmd, RoundedRectCmd, Scene, SceneCmd, sd_rounded_box};
-pub use ui.{Theme, UiTree, WidgetKind, ui_theme};
+pub use runtime.{
+    CoroutineStep,
+    DragSummary,
+    StackInstance,
+    WidgetEvent,
+    WidgetFlags,
+    WidgetId,
+    drag_controller,
+    pull_event,
+};
+pub use theme.{Theme, theme_ctx};
+
+-- Convenient top-level re-exports from independent Silver packages
+pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, SpringTrack};
+pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx};
+pub use silver_layout.{
+    AlignItems,
+    CornerRadii,
+    Dimension,
+    FlexDirection,
+    JustifyContent,
+    LayoutScene,
+    LayoutStyle,
+    LogicalInsets,
+    NodeId,
+    Rect,
+    Size,
+    Vec2,
+    layout_style,
+};
+pub use silver_raster.{FillStyle, OklchColor};
+pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle};
+pub use silver_window.{
+    KeyCode,
+    KeyModifiers,
+    PlatformKind,
+    PointerButton,
+    WindowConfig,
+    WindowEvent,
+    WindowId,
+    WindowManager,
+    window_config,
+};

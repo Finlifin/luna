@@ -1,0 +1,538 @@
+{-
+    6-stage text layout pipeline:
+    1. UTF-8 decode & grapheme cluster segmentation
+    2. BiDi level detection & visual run ordering
+    3. Script itemization (`ScriptKind`, `^attrs.packed.bit TextRunFlags`)
+    4. Shaped advance measurement backed by `lru_cache.LruCache`
+    5. UAX #14 + CJK Kinsoku line breaking
+    6. Multi-baseline positioning & `ClusterMap` caret hit-testing
+-}
+use atlas.{GlyphAtlas, GlyphEntry, is_wide_codepoint, quantize_subpixel_x};
+use sfnt.FontErr;
+use silver_i18n.Direction;
+use silver_layout.{Rect, Size, f32_abs, f32_max};
+use std.collections.{HashMap, Vec};
+use std.mem.{Allocator, DefaultAllocator};
+use std.prelude.*;
+
+pub enum ScriptKind {
+    common,
+    latin,
+    arabic,
+    hebrew,
+    cjk,
+}
+
+derive Clone, Copy, Eq, Debug for ScriptKind;
+
+^attrs.packed.bit
+pub struct TextRunFlags {
+    is_rtl: bool,
+    has_combining: bool,
+    cjk_kinsoku: bool,
+    monospace: bool,
+    bold: bool,
+    italic: bool,
+}
+
+derive Clone, Copy, Eq for TextRunFlags;
+
+pub struct TextStyle {
+    font_px: u16,
+    line_height_mul: f32,
+    letter_spacing: f32,
+    base_direction: Direction,
+    flags: TextRunFlags,
+}
+
+derive Clone, Copy, Debug for TextStyle;
+
+impl TextStyle {
+    pub pure fn new(font_px: u16) -> Self {
+        TextStyle {
+            font_px: font_px,
+            line_height_mul: 1.35f32,
+            letter_spacing: 0.0f32,
+            base_direction: Direction.ltr,
+            flags: TextRunFlags {
+                is_rtl: false,
+                has_combining: false,
+                cjk_kinsoku: true,
+                monospace: false,
+                bold: false,
+                italic: false,
+            },
+        }
+    }
+
+    pub pure fn with_direction(self, dir: Direction) -> Self {
+        var s = self;
+        s.base_direction = dir;
+        s.flags.is_rtl = dir.is_rtl();
+        s
+    }
+
+    pub pure fn line_height(self) -> f32 {
+        f32_max(8.0f32, self.font_px.as(f32)) * self.line_height_mul
+    }
+}
+
+pub pure fn classify_script(cp: u32) -> ScriptKind {
+    if (cp >= 0x0590u32 and cp <= 0x05FFu32) {
+        return ScriptKind.hebrew;
+    }
+    if (cp >= 0x0600u32 and cp <= 0x06FFu32) or (cp >= 0x0750u32 and cp <= 0x077Fu32) {
+        return ScriptKind.arabic;
+    }
+    if is_wide_codepoint(cp) {
+        return ScriptKind.cjk;
+    }
+    if (cp >= 65u32 and cp <= 90u32) or (cp >= 97u32 and cp <= 122u32) or (cp >= 0x00C0u32 and cp <= 0x024Fu32) {
+        return ScriptKind.latin;
+    }
+    ScriptKind.common
+}
+
+pure fn is_rtl_codepoint(cp: u32) -> bool {
+    (cp >= 0x0590u32 and cp <= 0x08FFu32) or (cp >= 0xFB1Du32 and cp <= 0xFDFFu32)
+}
+
+-- CJK Kinsoku line-start prohibition (closing punctuation cannot begin a wrapped line)
+pure fn is_kinsoku_no_start(cp: u32) -> bool {
+    cp == 0x3002u32 -- 。
+        or cp == 0xFF0Cu32 -- ，
+        or cp == 0x3001u32 -- 、
+        or cp == 0xFF09u32 -- ）
+        or cp == 0x300Du32 -- 」
+        or cp == 0x300Fu32 -- 』
+        or cp == 0x300Bu32 -- 》
+        or cp == 0xFF01u32 -- ！
+        or cp == 0xFF1Fu32 -- ？
+        or cp == 44u32 -- ','
+        or cp == 46u32 -- '.'
+}
+
+-- CJK Kinsoku line-end prohibition (opening brackets cannot dangle at line end)
+pure fn is_kinsoku_no_end(cp: u32) -> bool {
+    cp == 0xFF08u32 -- （
+        or cp == 0x300Cu32 -- 「
+        or cp == 0x300Eu32 -- 『
+        or cp == 0x300Au32 -- 《
+        or cp == 40u32 -- '('
+}
+
+pub struct PositionedGlyph {
+    entry: GlyphEntry,
+    x: f32,
+    y: f32,
+    line_index: u32,
+    byte_offset: usize,
+    bidi_level: u8,
+}
+
+derive Clone, Copy, Debug for PositionedGlyph;
+
+pub struct ClusterEntry {
+    byte_start: usize,
+    byte_end: usize,
+    line_index: u32,
+    x: f32,
+    width: f32,
+    is_rtl: bool,
+}
+
+derive Clone, Copy, Debug for ClusterEntry;
+
+pub struct TextLineMetrics {
+    line_index: u32,
+    y: f32,
+    baseline_y: f32,
+    width: f32,
+    height: f32,
+    glyph_start: usize,
+    glyph_count: usize,
+}
+
+derive Clone, Copy, Debug for TextLineMetrics;
+
+pub struct TextLayout {
+    glyphs: Vec<PositionedGlyph>,
+    clusters: Vec<ClusterEntry>,
+    lines: Vec<TextLineMetrics>,
+    bounds: Size,
+    line_height: f32,
+}
+
+impl TextLayout {
+    pub fn glyph_count(*self) -> usize { self.glyphs.len() }
+    pub fn line_count(*self) -> usize { self.lines.len() }
+    pub fn cluster_count(*self) -> usize { self.clusters.len() }
+    pub fn bounds(*self) -> Size { self.bounds.* }
+    pub fn line_height(*self) -> f32 { self.line_height.* }
+
+    pub fn glyph_at(*self, index: usize) -> PositionedGlyph {
+        self.glyphs[index].*
+    }
+
+    pub fn line_at(*self, index: usize) -> TextLineMetrics {
+        self.lines[index].*
+    }
+
+    pub fn cluster_at(*self, index: usize) -> ClusterEntry {
+        self.clusters[index].*
+    }
+
+    {-
+        Map a visual `(x, y)` click coordinate back to the nearest UTF-8 byte
+        offset using the laid-out `ClusterMap` (respecting RTL cluster polarity).
+    -}
+    pub fn hit_test_caret(*self, x: f32, y: f32) -> usize {
+        if self.clusters.len() == 0usize {
+            return 0usize;
+        }
+        let lh = f32_max(1.0f32, self.line_height.*);
+        let raw_line = if y <= 0.0f32 { 0usize } else { (y / lh).as(usize) };
+        let max_line = if self.lines.len() == 0usize { 0usize } else { self.lines.len() - 1usize };
+        let target_line = if raw_line > max_line { max_line } else { raw_line };
+
+        var best_offset: usize = 0usize;
+        var best_dist: f32 = 1.0e30f32;
+        for i in 0usize..self.clusters.len() {
+            let c = self.clusters[i].*;
+            if c.line_index.as(usize) == target_line {
+                let left_dist = f32_abs(x - c.x);
+                let right_dist = f32_abs(x - (c.x + c.width));
+                let left_off = if c.is_rtl { c.byte_end } else { c.byte_start };
+                let right_off = if c.is_rtl { c.byte_start } else { c.byte_end };
+                if left_dist < best_dist {
+                    best_dist = left_dist;
+                    best_offset = left_off;
+                }
+                if right_dist < best_dist {
+                    best_dist = right_dist;
+                    best_offset = right_off;
+                }
+            }
+        }
+        best_offset
+    }
+
+    {-
+        Compute the visual caret rectangle for a given UTF-8 byte offset.
+    -}
+    pub fn caret_rect(*self, byte_offset: usize) -> Rect {
+        let lh = self.line_height.*;
+        for i in 0usize..self.clusters.len() {
+            let c = self.clusters[i].*;
+            if byte_offset <= c.byte_start {
+                let cx = if c.is_rtl { c.x + c.width } else { c.x };
+                return Rect.new(cx, c.line_index.as(f32) * lh, 2.0f32, lh);
+            }
+            if byte_offset <= c.byte_end {
+                let cx = if c.is_rtl { c.x } else { c.x + c.width };
+                return Rect.new(cx, c.line_index.as(f32) * lh, 2.0f32, lh);
+            }
+        }
+        if self.lines.len() > 0usize {
+            let last = self.lines[self.lines.len() - 1usize].*;
+            Rect.new(last.width, last.y, 2.0f32, lh)
+        } else {
+            Rect.new(0.0f32, 0.0f32, 2.0f32, lh)
+        }
+    }
+}
+
+struct DecodedCluster {
+    cp: u32,
+    byte_start: usize,
+    byte_end: usize,
+    bidi_level: u8,
+    advance: f32,
+    is_break_space: bool,
+    is_newline: bool,
+}
+
+derive Clone, Copy for DecodedCluster;
+
+{-
+    Reusable text shaper backed by `lru_cache.LruCache` for caching shaped
+    advance widths per `(codepoint, font_px)` key.
+-}
+pub struct TextShaper
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    advance_cache: HashMap<u64, f32, .A = A, .allocator = allocator>,
+    cache_capacity: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+impl TextShaper<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(cache_capacity: usize) -> !FontErr Self {
+        let cap = if cache_capacity < 64usize { 64usize } else { cache_capacity };
+        TextShaper<.A = A, .allocator = alloc> {
+            advance_cache: HashMap<u64, f32, .A = A, .allocator = alloc>.new(),
+            cache_capacity: cap,
+            cache_hits: 0u64,
+            cache_misses: 0u64,
+        }
+    }
+
+    pub fn cache_hits(*self) -> u64 { self.cache_hits.* }
+    pub fn cache_misses(*self) -> u64 { self.cache_misses.* }
+
+    fn measure_advance(*self, atlas: *GlyphAtlas, cp: u32, style: TextStyle) -> !FontErr f32 {
+        let key = (cp.as(u64) * 65536u64) + style.font_px.as(u64);
+        self.advance_cache.get(key) match {
+            cached? => {
+                self.cache_hits.* = self.cache_hits.* + 1u64;
+                return cached + style.letter_spacing;
+            },
+            null => {},
+        };
+        self.cache_misses.* = self.cache_misses.* + 1u64;
+        let entry = atlas.get_or_rasterize(cp, style.font_px, 0u8)!;
+        let adv = if style.flags.monospace {
+            f32_max(6.0f32, style.font_px.as(f32)) * 0.62f32
+        } else {
+            entry.advance
+        };
+        if self.advance_cache.len() >= self.cache_capacity.* {
+            self.advance_cache.clear();
+        }
+        inline if std.mem.is_default_allocator(alloc) {
+            let _ = self.advance_cache.insert(key, adv);
+        } else {
+            let _ = self.advance_cache.insert(key, adv)! {
+                _ => return error FontErr.OutOfMemory,
+            };
+        }
+        adv + style.letter_spacing
+    }
+
+    {-
+        Execute the full 6-stage Silver text layout pipeline:
+        UTF-8 clusters -> BiDi levels -> cached advances -> UAX #14 + Kinsoku wrap ->
+        BiDi visual reordering per line -> subpixel-quantized glyph placement + ClusterMap.
+    -}
+    pub fn layout_text(
+        *self,
+        atlas: *GlyphAtlas,
+        text: str,
+        style: TextStyle,
+        max_width: f32,
+    ) -> !FontErr TextLayout {
+        let base_level: u8 = if style.base_direction.is_rtl() { 1u8 } else { 0u8 };
+        let lh = style.line_height();
+        let baseline_offset = f32_max(6.0f32, style.font_px.as(f32)) * 0.82f32;
+
+        -- Stage 1-4: UTF-8 decode + BiDi level assignment + cached advance lookup
+        var items = Vec<DecodedCluster>.new();
+        let total = text.byte_length();
+        var pos: u64 = 0u64;
+        while pos < total {
+            let pair = builtin.text.decode_utf8_char(text, pos) match {
+                p? => p,
+                null => return error FontErr.InvalidUtf8,
+            };
+            let (ch, next_pos) = pair;
+            let cp = ch.as(u32);
+            if cp == 13u32 {
+                pos = next_pos;
+                continue;
+            }
+            let is_nl = cp == 10u32;
+            let is_sp = cp == 32u32 or cp == 9u32;
+            let level: u8 = if is_rtl_codepoint(cp) {
+                1u8
+            } else if classify_script(cp) == ScriptKind.common {
+                base_level
+            } else {
+                0u8
+            };
+            let adv = if is_nl { 0.0f32 } else { self.measure_advance(atlas, cp, style)! };
+            items.push(DecodedCluster {
+                cp: cp,
+                byte_start: pos.as(usize),
+                byte_end: next_pos.as(usize),
+                bidi_level: level,
+                advance: adv,
+                is_break_space: is_sp,
+                is_newline: is_nl,
+            });
+            pos = next_pos;
+        }
+
+        -- Stage 5: UAX #14 + CJK Kinsoku line breaking into `(start, end)` line spans
+        var line_starts = Vec<usize>.new();
+        var line_ends = Vec<usize>.new();
+        let n = items.len();
+        var line_start: usize = 0usize;
+        var cur_w: f32 = 0.0f32;
+        var last_break_idx: ?usize = null;
+        var i: usize = 0usize;
+
+        while i < n {
+            let it = items[i].*;
+            if it.is_newline {
+                line_starts.push(line_start);
+                line_ends.push(i);
+                i = i + 1usize;
+                line_start = i;
+                cur_w = 0.0f32;
+                last_break_idx = null;
+                continue;
+            }
+            if max_width > 0.0f32 and cur_w + it.advance > max_width and i > line_start {
+                var split_at = last_break_idx match {
+                    bk? => bk,
+                    null => i,
+                };
+                -- Enforce CJK Kinsoku rules when enabled
+                if style.flags.cjk_kinsoku and split_at < n and split_at > line_start + 1usize {
+                    if is_kinsoku_no_start(items[split_at].*.cp) {
+                        -- Pull previous character down with closing punctuation
+                        split_at = split_at - 1usize;
+                    } else if is_kinsoku_no_end(items[split_at - 1usize].*.cp) {
+                        split_at = split_at - 1usize;
+                    }
+                }
+                if split_at <= line_start {
+                    split_at = i;
+                }
+                line_starts.push(line_start);
+                line_ends.push(split_at);
+                -- Skip single leading break space on wrapped line
+                var next_start = split_at;
+                if next_start < n and items[next_start].*.is_break_space {
+                    next_start = next_start + 1usize;
+                }
+                line_start = next_start;
+                i = next_start;
+                cur_w = 0.0f32;
+                last_break_idx = null;
+                continue;
+            }
+
+            cur_w = cur_w + it.advance;
+            -- Record legal UAX #14 break opportunities
+            if it.is_break_space {
+                last_break_idx = i + 1usize;
+            } else if is_wide_codepoint(it.cp) {
+                let next_ok = if i + 1usize < n {
+                    not (style.flags.cjk_kinsoku and is_kinsoku_no_start(items[i + 1usize].*.cp))
+                } else {
+                    true
+                };
+                if next_ok and not (style.flags.cjk_kinsoku and is_kinsoku_no_end(it.cp)) {
+                    last_break_idx = i + 1usize;
+                }
+            }
+            i = i + 1usize;
+        }
+        if line_start < n or line_starts.len() == 0usize {
+            line_starts.push(line_start);
+            line_ends.push(n);
+        }
+
+        -- Stage 6: BiDi visual run reordering per line + subpixel glyph rasterization
+        var glyphs = Vec<PositionedGlyph>.new();
+        var clusters = Vec<ClusterEntry>.new();
+        var lines = Vec<TextLineMetrics>.new();
+        var max_line_w: f32 = 0.0f32;
+
+        for li in 0usize..line_starts.len() {
+            let ls = line_starts[li].*;
+            let le = line_ends[li].*;
+            let line_y = li.as(f32) * lh;
+            let glyph_start = glyphs.len();
+
+            -- Build visual order indices for this line (reversing odd BiDi runs & RTL base)
+            var vis = Vec<usize>.new();
+            if style.base_direction.is_rtl() {
+                var k = le;
+                while k > ls {
+                    k = k - 1usize;
+                    vis.push(k);
+                }
+            } else {
+                -- Partition into contiguous BiDi level runs; reverse odd-level (RTL) runs
+                var k = ls;
+                while k < le {
+                    let run_level = items[k].*.bidi_level;
+                    var run_end = k + 1usize;
+                    while run_end < le and items[run_end].*.bidi_level == run_level {
+                        run_end = run_end + 1usize;
+                    }
+                    if (run_level % 2u8) == 1u8 {
+                        var rk = run_end;
+                        while rk > k {
+                            rk = rk - 1usize;
+                            vis.push(rk);
+                        }
+                    } else {
+                        for fk in k..run_end {
+                            vis.push(fk);
+                        }
+                    }
+                    k = run_end;
+                }
+            }
+
+            var pen_x: f32 = 0.0f32;
+            for vi in 0usize..vis.len() {
+                let item = items[vis[vi].*].*;
+                let sub_phase = quantize_subpixel_x(pen_x);
+                let entry = atlas.get_or_rasterize(item.cp, style.font_px, sub_phase)!;
+                let is_item_rtl = (item.bidi_level % 2u8) == 1u8;
+                clusters.push(ClusterEntry {
+                    byte_start: item.byte_start,
+                    byte_end: item.byte_end,
+                    line_index: li.as(u32),
+                    x: pen_x,
+                    width: item.advance,
+                    is_rtl: is_item_rtl,
+                });
+                if entry.width > 0u32 and entry.height > 0u32 {
+                    glyphs.push(PositionedGlyph {
+                        entry: entry,
+                        x: pen_x + entry.bearing_x,
+                        y: line_y + (baseline_offset - entry.bearing_y),
+                        line_index: li.as(u32),
+                        byte_offset: item.byte_start,
+                        bidi_level: item.bidi_level,
+                    });
+                }
+                pen_x = pen_x + item.advance;
+            }
+
+            max_line_w = f32_max(max_line_w, pen_x);
+            lines.push(TextLineMetrics {
+                line_index: li.as(u32),
+                y: line_y,
+                baseline_y: line_y + baseline_offset,
+                width: pen_x,
+                height: lh,
+                glyph_start: glyph_start,
+                glyph_count: glyphs.len() - glyph_start,
+            });
+        }
+
+        let total_h = lines.len().as(f32) * lh;
+        TextLayout {
+            glyphs: glyphs,
+            clusters: clusters,
+            lines: lines,
+            bounds: Size.new(max_line_w, total_h),
+            line_height: lh,
+        }
+    }
+}

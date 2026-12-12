@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_i18n`.
+    Silver GUI Internationalization: BCP-47 locales, CLDR plural rules,
+    logical-to-physical RTL mirroring, precompiled zero-parse MessageCatalog,
+    and direct-passing `#locale_ctx` + zero-invasion pseudolocalization.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_i18n",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI I18n: BCP-47 locales, CLDR plurals, RTL coordinate mirroring, precompiled MessageCatalog, and direct-passing locale effects",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

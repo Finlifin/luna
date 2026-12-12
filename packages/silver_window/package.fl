@@ -1,0 +1,26 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_window`.
+    Silver GUI Window Management: platform-abstracted window lifecycle,
+    fractional HiDPI scaling, 1000Hz-to-VSync InputResampler, FramePacer,
+    dynamic Wayland client loader (`libwayland-client.so.0`) with automatic
+    headless fallback, zero-macro `window_config { ... }` builder, and
+    direct-passing `#window_metrics` effect.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_window",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI Window Management: Wayland dynamic loader, headless fallback, input resampling, VSync pacing, and window effects",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        silver_layout: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../silver_layout",
+        },
+    },
+}

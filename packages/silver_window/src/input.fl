@@ -1,0 +1,149 @@
+{-
+    Window input event model, `^attrs.packed.bit KeyModifiers`, and high-rate
+    pointer `InputResampler` aligned to display VSync presentation timestamps.
+-}
+use silver_layout.{Vec2, f32_clamp};
+use std.collections.Vec;
+use std.prelude.*;
+
+pub enum PointerButton {
+    primary,
+    secondary,
+    middle,
+    back,
+    forward,
+}
+
+derive Clone, Copy, Eq, Debug for PointerButton;
+
+pub enum KeyCode {
+    escape,
+    enter,
+    tab,
+    backspace,
+    space,
+    arrow_up,
+    arrow_down,
+    arrow_left,
+    arrow_right,
+    home,
+    end,
+    char_key(u32),
+}
+
+derive Clone, Copy, Eq, Debug for KeyCode;
+
+^attrs.packed.bit
+pub struct KeyModifiers {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    super_key: bool,
+    caps_lock: bool,
+    num_lock: bool,
+}
+
+derive Clone, Copy, Eq for KeyModifiers;
+
+impl KeyModifiers {
+    pub pure fn none() -> Self {
+        KeyModifiers {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            super_key: false,
+            caps_lock: false,
+            num_lock: false,
+        }
+    }
+}
+
+pub struct PointerSample {
+    pos: Vec2,
+    timestamp_ns: u64,
+    pressure: f32,
+}
+
+derive Clone, Copy, Debug for PointerSample;
+
+{-
+    Resamples high-frequency (e.g. 500–1000Hz) pointer motion packets to the
+    exact VSync frame timestamp so drags and scrolls track display scanout
+    without micro-stutter.
+-}
+pub struct InputResampler {
+    samples: Vec<PointerSample>,
+    max_samples: usize,
+}
+
+impl InputResampler {
+    pub fn new() -> Self {
+        InputResampler {
+            samples: Vec<PointerSample>.new(),
+            max_samples: 32usize,
+        }
+    }
+
+    pub fn push_sample(*self, sample: PointerSample) {
+        if self.samples.len() >= self.max_samples.* {
+            let _ = self.samples.remove(0usize);
+        }
+        self.samples.push(sample);
+    }
+
+    pub fn clear(*self) {
+        self.samples.clear();
+    }
+
+    pub fn sample_count(*self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn resample_at(*self, target_ns: u64) -> ?Vec2 {
+        let n = self.samples.len();
+        if n == 0usize {
+            return null;
+        }
+        if n == 1usize {
+            return self.samples[0usize].*.pos;
+        }
+        let first = self.samples[0usize].*;
+        if target_ns <= first.timestamp_ns {
+            return first.pos;
+        }
+        let last = self.samples[n - 1usize].*;
+        if target_ns >= last.timestamp_ns {
+            return last.pos;
+        }
+        for i in 1usize..n {
+            let a = self.samples[i - 1usize].*;
+            let b = self.samples[i].*;
+            if target_ns >= a.timestamp_ns and target_ns <= b.timestamp_ns {
+                let span = b.timestamp_ns - a.timestamp_ns;
+                if span == 0u64 {
+                    return b.pos;
+                }
+                let t = f32_clamp((target_ns - a.timestamp_ns).as(f32) / span.as(f32), 0.0f32, 1.0f32);
+                return Vec2.new(
+                    a.pos.x + (b.pos.x - a.pos.x) * t,
+                    a.pos.y + (b.pos.y - a.pos.y) * t,
+                );
+            }
+        }
+        last.pos
+    }
+}
+
+pub enum WindowEvent {
+    resized(u32, u32, f32),
+    pointer_move(Vec2, u64),
+    pointer_down(PointerButton, Vec2, KeyModifiers),
+    pointer_up(PointerButton, Vec2, KeyModifiers),
+    scroll(Vec2, KeyModifiers),
+    key_down(KeyCode, KeyModifiers),
+    key_up(KeyCode, KeyModifiers),
+    text_input(String),
+    focus_changed(bool),
+    frame_tick(u64, f32),
+    close_requested,
+}
