@@ -4,7 +4,7 @@ use errors.TomlErr;
 use parser.parse_toml;
 use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
-use types.TomlSpan;
+use types.{TomlSpan, TomlTableEntry, TomlView}
 
 test dom_invalid_span_and_path_boundaries {
     let doc = parse_toml("values = [2, 3]\nkey = -11\n").unwrap();
@@ -84,4 +84,47 @@ test dom_config_load_preserves_storage_and_error_categories {
     assumes TomlDoc.as(ConfigLoad<.toml>).load_config(invalid.ref.as_slice()) matches error ConfigErr.ParseFailed;
     bytes.ref.extend_from_str("\nlabel = 2").unwrap();
     assumes TomlDoc.as(ConfigLoad<.toml>).load_config(bytes.ref.as_slice()) matches error ConfigErr.ParseFailed;
+}
+
+test dom_external_snapshot_validates_offsets_and_links {
+    let doc = parse_toml("x = [2, 4]").unwrap();
+    let root = doc.ref.root_id();
+    let child = doc.ref.table_get(root, "x").unwrap();
+    let overflow = TomlSpan.new(usize.MAX, 1usize);
+    assumes overflow.bytes_from(doc.ref.raw_bytes_slice()).is_none();
+    assumes overflow.slice_from(doc.ref.slab_str()).is_none();
+    let key = Array<u8, 1>.from_repeat(0x79u8);
+    let invalid_entries: Array<TomlTableEntry, 1> = [TomlTableEntry.new(overflow, child, null)];
+    let invalid =
+        TomlView
+            .from_slices(
+                doc.ref.nodes_slice(),
+                doc.ref.raw_bytes_slice(),
+                doc.ref.tables_slice(),
+                invalid_entries.ref.as_slice(),
+                doc.ref.arrays_slice(),
+                doc.ref.array_items_slice(),
+                root,
+            );
+    assumes invalid.table_get_bytes(root, key.ref.as_slice()).is_none();
+
+    let span = doc.ref.table_entries_slice().get(0usize).unwrap().key();
+    let cyclic: Array<TomlTableEntry, 1> = [TomlTableEntry.new(span, child, 0usize)];
+    let view =
+        TomlView
+            .from_slices(
+                doc.ref.nodes_slice(),
+                doc.ref.raw_bytes_slice(),
+                doc.ref.tables_slice(),
+                cyclic.ref.as_slice(),
+                doc.ref.arrays_slice(),
+                doc.ref.array_items_slice(),
+                root,
+            );
+    assumes view.table_get_bytes(root, key.ref.as_slice()).is_none();
+    let path = Vec<u8>.new();
+    path.ref.extend_from_str("x.1").unwrap();
+    assumes view.require_i64_bytes(path.ref.as_slice()).unwrap() == 4i64;
+    path.ref.extend_from_str("8446744073709551616").unwrap();
+    assumes view.resolve_path_bytes(path.ref.as_slice()).is_none();
 }

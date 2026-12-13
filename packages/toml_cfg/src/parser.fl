@@ -6,6 +6,7 @@ use builtin.mem as raw_mem;
 use dom.TomlDoc;
 use errors.TomlErr;
 use lexer.{
+    is_bare_key_byte,
     is_toml_ws,
     parse_basic_string_into,
     parse_multiline_literal_into,
@@ -15,8 +16,8 @@ use lexer.{
     scan_clean_basic_string,
     scan_clean_literal_string,
 }
-use scan_simd.{find_byte_from, is_bare_key_lut, str_raw_addr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use scan_simd.{find_byte_from, str_raw_addr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, is_default_allocator}
 use std.prelude.*;
 use types.{TomlNode, TomlNodeId, TomlSpan, TomlTableData}
 
@@ -38,22 +39,11 @@ impl TomlCursor {
         TomlCursor { input: input, base: str_raw_addr(input), pos: 0usize, len: input.len() }
     }
 
-    fn peek(*self) -> ?u8 {
-        let p = self.pos.*;
-        if p >= self.len.* {
-            null
-        } else {
-            unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(p)) }
-        }
-    }
+    fn peek(*self) -> ?u8 = self.input.byte(self.pos.*.as(u64));
 
     fn peek_at(*self, offset: usize) -> ?u8 {
-        let p = self.pos.*.wrapping_add(offset);
-        if p >= self.len.* {
-            null
-        } else {
-            unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(p)) }
-        }
+        let pos = self.pos.*.checked_add(offset)?;
+        self.input.byte(pos.as(u64))
     }
 
     fn advance(*self, n: usize) {
@@ -196,7 +186,7 @@ where
     let base = cur.base.*;
     let len = cur.len.*;
     var p = start;
-    while p < len and is_bare_key_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) }) {
+    while p < len and is_bare_key_byte(unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) }) {
         p = p.wrapping_add(1usize);
     }
     if p == start {
@@ -622,12 +612,13 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        parse_toml_alloc<.A = A, .allocator = allocator>(input)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
+    let parsed = parse_toml_alloc<.A = A, .allocator = allocator>(input);
+    inline if is_default_allocator(allocator) {
+        parsed! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
         }
     } else {
-        parse_toml_alloc<.A = A, .allocator = allocator>(input)
+        parsed
     }
 }

@@ -8,26 +8,9 @@ use errors.TomlErr;
 use parser;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, TomlView}
+use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, TomlView, path_index}
 
 const MAX_MERGE_DEPTH: usize = 64usize;
-
-fn span_text(slab: str, span: TomlSpan) -> &slab ?str {
-    let end? = span.start().checked_add(span.len()) else { return null; }
-    return null while not slab.is_char_boundary(span.start().as(u64)) or not slab.is_char_boundary(end.as(u64));
-    slab.slice(span.start().as(u64), end.as(u64))
-}
-
-fn path_index(segment: str) -> ?usize {
-    return null while segment.is_empty();
-    var index = 0usize;
-    for byte in segment.bytes() {
-        return null while byte < 0x30u8 or byte > 0x39u8;
-        let tens? = index.checked_mul(10usize) else { return null; }
-        index = tens.checked_add((byte - 0x30u8).as(usize))?;
-    }
-    index
-}
 
 pub struct TomlDoc
 where
@@ -165,11 +148,13 @@ where
     fn find_entry(*self, tid: usize, key: str) -> ?usize {
         let slab = self.slab_str();
         let table = self.tables.get(tid)?;
+        return null while table.count() > self.table_entries.len();
         var cur = table.head();
-        while cur is idx? do {
+        for i in 0usize..table.count() {
+            let idx = cur?;
             let entry = self.table_entries.get(idx)?;
             if entry.key().len() == key.len() {
-                return idx while span_text(slab, entry.key())? == key;
+                return idx while entry.key().slice_from(slab)? == key;
             }
             cur = entry.next();
         }
@@ -177,7 +162,7 @@ where
     }
 
     pub fn table_get_span(*self, table_node: TomlNodeId, key: TomlSpan) -> ?TomlNodeId {
-        self.table_get(table_node, span_text(self.slab_str(), key)?)
+        self.table_get(table_node, key.slice_from(self.slab_str())?)
     }
 
     pub fn table_get(*self, table_node: TomlNodeId, key: str) -> ?TomlNodeId {
@@ -212,7 +197,7 @@ where
 
     pub fn table_insert_span(*self, table_node: TomlNodeId, key_span: TomlSpan, value: TomlNodeId, allow_replace: bool) -> ![AllocErr, TomlErr] void {
         let tid = self.table_id_of(table_node).ok_or(TomlErr.TypeConflict)!;
-        let key = span_text(self.slab_str(), key_span).ok_or(TomlErr.InvalidKey)!;
+        let key = key_span.slice_from(self.slab_str()).ok_or(TomlErr.InvalidKey)!;
         if self.find_entry(tid, key) is idx? do {
             return self.replace_entry(idx, value, allow_replace);
         }
@@ -292,7 +277,7 @@ where
 
     pub fn node_as_str(*self, id: TomlNodeId) -> &self.string_slab.buffer() ?str {
         let .string_val(span)? = self.node(id) else { return null; }
-        span_text(self.slab_str(), span)
+        span.slice_from(self.slab_str())
     }
 
     pub fn get_i64(*self, path: str) -> ?i64 {
@@ -337,7 +322,7 @@ where
         let id = self.resolve_path(path).ok_or(ConfigErr.KeyNotFound)!;
         let node = self.node(id).ok_or(ConfigErr.KeyNotFound)!;
         let .string_val(span) = node else { return error ConfigErr.TypeMismatch; }
-        span_text(self.slab_str(), span).ok_or(ConfigErr.KeyNotFound)
+        span.slice_from(self.slab_str()).ok_or(ConfigErr.KeyNotFound)
     }
 
     fn clone_node_from(*self, src: TomlView, slab: str, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId {
@@ -345,20 +330,23 @@ where
         let node = src.node(id).ok_or(TomlErr.SyntaxError)!;
         node match {
             .string_val(span) => {
-                let text = span_text(slab, span).ok_or(TomlErr.InvalidString)!;
+                let text = span.slice_from(slab).ok_or(TomlErr.InvalidString)!;
                 let copy = self.push_string_slice(text)!;
                 self.push_node(TomlNode.string_val(copy))
             },
             .array_val(aid) => {
                 let array = src.arrays.get(aid).ok_or(TomlErr.SyntaxError)!;
                 let dst = self.alloc_array(array.is_array_of_tables())!;
+                return error TomlErr.SyntaxError while array.count() > src.array_items.len();
                 var cur = array.head();
-                while cur is idx? do {
+                for i in 0usize..array.count() {
+                    let idx = cur.ok_or(TomlErr.SyntaxError)!;
                     let item = src.array_items.get(idx).ok_or(TomlErr.SyntaxError)!;
                     let child = self.clone_node_from(src, slab, item.value(), depth + 1usize)!;
                     self.array_push(dst, child)!;
                     cur = item.next();
                 }
+                return error TomlErr.SyntaxError while cur.is_some();
                 dst
             },
             .table_val(tid) => {
@@ -375,11 +363,13 @@ where
         return error TomlErr.DepthLimitExceeded while depth > MAX_MERGE_DEPTH;
         let .table_val(tid)? = src.node(id) else { return error TomlErr.TypeConflict; }
         let table = src.tables.get(tid).ok_or(TomlErr.SyntaxError)!;
+        return error TomlErr.SyntaxError while table.count() > src.table_entries.len();
         var cur = table.head();
-        while cur is idx? do {
+        for i in 0usize..table.count() {
+            let idx = cur.ok_or(TomlErr.SyntaxError)!;
             let entry = src.table_entries.get(idx).ok_or(TomlErr.SyntaxError)!;
             cur = entry.next();
-            let key = span_text(slab, entry.key()).ok_or(TomlErr.InvalidKey)!;
+            let key = entry.key().slice_from(slab).ok_or(TomlErr.InvalidKey)!;
             if self.table_get(dst, key) is child? do {
                 if self.table_id_of(child).is_some() and (src.node(entry.value()) matches .table_val(_)?) {
                     self.merge_tables_from(child, src, slab, entry.value(), depth + 1usize)!;
@@ -389,6 +379,7 @@ where
             let cloned = self.clone_node_from(src, slab, entry.value(), depth + 1usize)!;
             self.table_insert_or_replace(dst, key, cloned, true)!;
         }
+        return error TomlErr.SyntaxError while cur.is_some();
     }
 
     pub fn merge_from(*self, override_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>) -> ![AllocErr, TomlErr] void
