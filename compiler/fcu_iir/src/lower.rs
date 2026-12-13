@@ -32,8 +32,10 @@ use fcu::{
 use flurry_hash::Sha256;
 use rustc_hash::FxHashMap;
 use semantic_pool::{
-    RuntimeAtom, RuntimeAtomKind, SemanticPool, TermData, TermKey, compose_env, subst_holes,
-    subst_rigids, subst_term,
+    FieldLookup, LayoutError, LayoutWorld, NominalKind, NominalLayoutIds, NormalFormRole,
+    RuntimeAtom, RuntimeAtomKind, SemanticPool, SymId, TargetData, TermData, TermKey, compose_env,
+    compute_bit_width, compute_field_offset, compute_has_niche, compute_layout, compute_needs_drop,
+    compute_stride, subst_holes, subst_rigids, subst_term,
 };
 use smallvec::SmallVec;
 
@@ -49,6 +51,233 @@ use crate::unit::{
     decode_cleanup_plan, decode_param_contracts, encode_iir_bit_selections, is_flow_check_elided,
 };
 use crate::verify::verify_iir_unit_and_emit;
+
+/// Read-only [`LayoutWorld`] over an immutable [`Fcu`], ensuring that IIR
+/// constant-folding of `Type.*` layout queries invokes the exact same
+/// `semantic_pool::layout` kernel as `comptime_vm` and `fcu_elab`.
+pub struct FcuLayoutWorld<'a> {
+    pub fcu: &'a Fcu,
+    pub tid: ThreadId,
+}
+
+impl<'a> FcuLayoutWorld<'a> {
+    #[inline]
+    pub fn new(fcu: &'a Fcu, tid: ThreadId) -> Self {
+        Self { fcu, tid }
+    }
+}
+
+impl LayoutWorld for FcuLayoutWorld<'_> {
+    fn pool(&self) -> &SemanticPool {
+        &self.fcu.pool
+    }
+
+    fn target(&self) -> Option<TargetData> {
+        TargetData::new(self.fcu.target_pointer_bits).ok()
+    }
+
+    fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
+        if self.fcu.protocols.tuple_nf_decl == Some(head) {
+            return Some(NormalFormRole::Tuple);
+        }
+        let meta = self.fcu.decls.meta(head)?;
+        let is_builtin_pkg = self
+            .fcu
+            .protocols
+            .builtin_implementation_packages
+            .is_empty()
+            || self
+                .fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&meta.pkg);
+        if !is_builtin_pkg {
+            return None;
+        }
+        match self.fcu.pool.sym_str(meta.name) {
+            "Tuple" => Some(NormalFormRole::Tuple),
+            "List" => Some(NormalFormRole::List),
+            "Array" => Some(NormalFormRole::Array),
+            "MaybeUninitStorage" => Some(NormalFormRole::MaybeUninitStorage),
+            "ManuallyDropStorage" => Some(NormalFormRole::ManuallyDropStorage),
+            _ => None,
+        }
+    }
+
+    fn declaration_alignment(&mut self, decl: DeclId) -> Option<u64> {
+        let hdr = self.fcu.decls.nominals.get(decl.0)?;
+        (hdr.align_override > 0).then_some(u64::from(hdr.align_override))
+    }
+
+    fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
+        self.fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+    }
+
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.fcu.has_option_case_impl(ty)
+    }
+
+    fn drop_trait(&mut self) -> Option<DeclId> {
+        self.fcu.protocols.drop_trait
+    }
+
+    fn nominal_implements_drop(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) else {
+            return Ok(None);
+        };
+        if let Some(drop_tr) = self.fcu.protocols.drop_trait {
+            let hk = fcu::TypeHeadKey::nominal(decl);
+            if !self.fcu.impl_index.lookup_bucket(drop_tr, hk).is_empty() {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+
+    fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
+        if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+            return match hdr.kind {
+                DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
+                DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+                DeclKind::Newtype => Some(NominalKind::Newtype),
+                _ => None,
+            };
+        }
+        let meta = self.fcu.decls.meta(decl)?;
+        match meta.kind {
+            DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
+            DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+            DeclKind::Newtype => Some(NominalKind::Newtype),
+            _ => None,
+        }
+    }
+
+    fn nominal_layout(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<NominalLayoutIds>, LayoutError> {
+        let TermData::Nominal { decl, args } = self.fcu.pool.view(ty) else {
+            return Ok(None);
+        };
+        let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
+            return Ok(None);
+        };
+        if hdr.is_comptime_only {
+            return Err(LayoutError::ComptimeOnly(ty));
+        }
+        let pool = &self.fcu.pool;
+        let tid = self.tid;
+        let arg_vec: SmallVec<[TermId; 8]> = args.into_iter().collect();
+        let instantiate = |t: TermId| {
+            if arg_vec.is_empty() {
+                t
+            } else {
+                subst_term(pool, tid, t, 0, &arg_vec)
+            }
+        };
+        match hdr.kind {
+            DeclKind::Struct | DeclKind::SyntheticStruct => {
+                let words = pool.extra_slice(hdr.fields);
+                let mut field_tys = SmallVec::<[TermId; 8]>::with_capacity(words.len() / 2);
+                for chunk in words.chunks_exact(2) {
+                    field_tys.push(instantiate(TermId(chunk[1])));
+                }
+                let ids = match hdr.packed_mode {
+                    1 => NominalLayoutIds::PackedStruct(field_tys),
+                    2 => NominalLayoutIds::BitPackedStruct(field_tys),
+                    _ => NominalLayoutIds::Struct(field_tys),
+                };
+                Ok(Some(ids))
+            }
+            DeclKind::Newtype => {
+                if let Some(r) = hdr.nf_result_ty.get() {
+                    return Ok(Some(NominalLayoutIds::Newtype(instantiate(r))));
+                }
+                let words = pool.extra_slice(hdr.fields);
+                if let Some(first) = words.chunks_exact(2).next() {
+                    Ok(Some(NominalLayoutIds::Newtype(instantiate(TermId(
+                        first[1],
+                    )))))
+                } else {
+                    Ok(Some(NominalLayoutIds::Newtype(TermId::VOID)))
+                }
+            }
+            DeclKind::Enum | DeclKind::SyntheticEnum => {
+                if let Some(pe) = self.fcu.pattern_enums.read().get(&decl) {
+                    return Ok(Some(NominalLayoutIds::EnumFixedBits {
+                        width: pe.bit_width,
+                        exhaustive: false,
+                        niche: None,
+                    }));
+                }
+                let words = pool.extra_slice(hdr.variants);
+                if words.is_empty() {
+                    return Ok(Some(NominalLayoutIds::EnumUnit(0)));
+                }
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                let mut payloads = Vec::with_capacity(count);
+                let mut all_unit = true;
+                for _ in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let field_count = words[cursor + 2] as usize;
+                    cursor += 3;
+                    let mut p = SmallVec::<[TermId; 4]>::with_capacity(field_count);
+                    for _ in 0..field_count {
+                        if cursor + 2 > words.len() {
+                            break;
+                        }
+                        all_unit = false;
+                        p.push(instantiate(TermId(words[cursor + 1])));
+                        cursor += 2;
+                    }
+                    payloads.push(p);
+                }
+                if all_unit {
+                    Ok(Some(NominalLayoutIds::EnumUnit(payloads.len())))
+                } else {
+                    Ok(Some(NominalLayoutIds::EnumAggregate(payloads)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn nominal_field_index(
+        &mut self,
+        ty: TermId,
+        field: SymId,
+        _fuel: &mut usize,
+    ) -> Result<FieldLookup, LayoutError> {
+        let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) else {
+            return Ok(FieldLookup::Unavailable);
+        };
+        let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
+            return Ok(FieldLookup::Unavailable);
+        };
+        let words = self.fcu.pool.extra_slice(hdr.fields);
+        let field_name = self.fcu.pool.try_sym_str(field);
+        for (idx, chunk) in words.chunks_exact(2).enumerate() {
+            let sym = SymId(chunk[0]);
+            if sym == field
+                || (field_name.is_some() && self.fcu.pool.try_sym_str(sym) == field_name)
+            {
+                return Ok(FieldLookup::Index(idx));
+            }
+        }
+        Ok(FieldLookup::NotFound)
+    }
+}
 
 /// Lower a single monomorphized function (`key`, `body`, `summary`) directly into a verified,
 /// self-contained [`IirUnit`] without constructing `nir::Package` or `iir::Package`.
@@ -138,8 +367,8 @@ impl<'a> UnitLowerer<'a> {
             .take((body.header.param_count as usize).min(body.locals.len()))
             .filter(|l| l.flags.contains(LocalFlags::COMPTIME_REF))
             .count();
-        let trait_has_prepended_self = parent_is_trait
-            && type_args.len() > sig_param_count + trailing_ct_count;
+        let trait_has_prepended_self =
+            parent_is_trait && type_args.len() > sig_param_count + trailing_ct_count;
         let clause_arg_offset = usize::from(trait_has_prepended_self);
         let mut rigid_type_params: SmallVec<[DeclId; 4]> =
             SmallVec::with_capacity(sig_param_count + clause_arg_offset);
@@ -972,10 +1201,7 @@ impl<'a> UnitLowerer<'a> {
         //      map `Bound(0, param_idx)` via `comptime_param_values` (preserving gaps for runtime params!)
         //      and substitute clause params at depth 1 (and depth 0 for non-comptime-param indices).
         //    - Otherwise substitute `Bound(0, index)` directly with `type_args`.
-        let clause_args: &[TermId] = self
-            .type_args
-            .get(self.clause_arg_offset..)
-            .unwrap_or(&[]);
+        let clause_args: &[TermId] = self.type_args.get(self.clause_arg_offset..).unwrap_or(&[]);
         let t1 = if !self.comptime_param_values.is_empty() {
             let max_p = self
                 .comptime_param_values
@@ -1630,39 +1856,36 @@ impl<'a> UnitLowerer<'a> {
         // Normalize deferred `!DecideAllocErr(alloc) T` on cross-package specializations
         // whenever `alloc` is `DefaultAllocator.default` or `eliminates_alloc_err` is known.
         if let TermData::DeferredErrorResult { errors, result } = pool.view(term) {
-            let (is_decide_alloc, arg_is_default_alloc) = match pool.view(errors) {
-                TermData::ComptimeCall {
-                    decl: head, args, ..
-                }
-                | TermData::NormalForm { head, args, .. } => {
-                    let is_da = self
-                        .fcu
-                        .cold_meta
-                        .decl_path(head)
-                        .is_some_and(|p| p.ends_with(".DecideAllocErr") || p == "DecideAllocErr")
-                        || self
-                            .fcu
-                            .decls
-                            .meta(head)
-                            .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr"));
-                    let is_def = args.into_iter().next().is_some_and(|a| {
-                        matches!(
-                            pool.view(a),
-                            TermData::RuntimeGlobal(gid)
-                                if gid == GlobalRuntimeId(0)
-                                    || self.fcu.runtime_origins.origin(gid)
-                                        == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
-                                    || pool
-                                        .global_runtime_info(gid)
-                                        .is_some_and(|d| {
-                                            d.label == "std.mem.DefaultAllocator.default"
-                                        })
-                        )
-                    });
-                    (is_da, is_def)
-                }
-                _ => (false, false),
-            };
+            let (is_decide_alloc, arg_is_default_alloc) =
+                match pool.view(errors) {
+                    TermData::ComptimeCall {
+                        decl: head, args, ..
+                    }
+                    | TermData::NormalForm { head, args, .. } => {
+                        let is_da =
+                            self.fcu.cold_meta.decl_path(head).is_some_and(|p| {
+                                p.ends_with(".DecideAllocErr") || p == "DecideAllocErr"
+                            }) || self.fcu.decls.meta(head).is_some_and(|m| {
+                                pool.try_sym_str(m.name) == Some("DecideAllocErr")
+                            });
+                        let is_def = args.into_iter().next().is_some_and(|a| {
+                            matches!(
+                                pool.view(a),
+                                TermData::RuntimeGlobal(gid)
+                                    if gid == GlobalRuntimeId(0)
+                                        || self.fcu.runtime_origins.origin(gid)
+                                            == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                        || pool
+                                            .global_runtime_info(gid)
+                                            .is_some_and(|d| {
+                                                d.label == "std.mem.DefaultAllocator.default"
+                                            })
+                            )
+                        });
+                        (is_da, is_def)
+                    }
+                    _ => (false, false),
+                };
             if is_decide_alloc {
                 if self.shape.eliminates_alloc_err || arg_is_default_alloc {
                     return self.apply_alloc_err_policy(result);
@@ -3622,135 +3845,30 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
                 // Constant-fold compile-time `Type.*` layout queries (`family == DeclId(0)`,
-                // `variant` in `101..=108`) directly from the concrete lowered LLVM physical layout!
+                // `variant` in `101..=108`) through the single authoritative `semantic_pool::layout` kernel.
                 if family == DeclId(0) && (101..=108).contains(&variant) {
                     let raw_ty_arg = inputs.iter().next().and_then(|inp| {
                         self.extract_comptime_arg_term(inp)
                             .map(|t| self.subst_term_concrete(t))
                     });
                     if let Some(target_ty) = raw_ty_arg {
-                        if target_ty == TermId::ANY_TYPE
-                            || matches!(self.fcu.pool.view(target_ty),
-                                TermData::Bound { .. } | TermData::Rigid { .. })
-                        {
-                            return Err(self.emit_lower_error(span, "unresolved layout subject"));
-                        }
-                        let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, target_ty);
-                        let (sz, al) = crate::llvm_emit::physical_type_size_align(
-                            &phys,
-                            self.fcu.target_pointer_bits,
-                        );
-                        match variant {
-                            101 => return Ok(self.unit.push_inst(IirOp::LitU64, sz, ty, span)),
-                            102 => return Ok(self.unit.push_inst(IirOp::LitU64, al, ty, span)),
-                            103 => {
-                                let stride = if al > 0 { sz.div_ceil(al) * al } else { sz };
-                                return Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span));
-                            }
-                            104 => {
-                                let bits = match phys {
-                                    crate::llvm_emit::PhysicalLlvmType::Int(w) => w as u64,
-                                    _ => sz.saturating_mul(8),
-                                };
-                                return Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span));
-                            }
-                            105 => {
-                                // `Type.field_offset_of(T, .field)`
-                                let mut offset = None;
-                                if let Some(f_inp) = inputs.iter().nth(1) {
-                                    let field_sym = match self.body.expr_view(f_inp) {
-                                        ExprView::LitSym(s) => Some(s),
-                                        ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
-                                            match self.fcu.pool.view(tr.core) {
-                                                TermData::ValSymbol(s) => Some(s),
-                                                _ => None,
-                                            }
-                                        }
-                                        _ => None,
-                                    };
-                                    if let (
-                                        Some(fsym),
-                                        TermData::Nominal { decl, args },
-                                    ) = (field_sym, self.fcu.pool.view(target_ty))
-                                    {
-                                        if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
-                                            let arg_vec: SmallVec<[TermId; 4]> =
-                                                args.into_iter().collect();
-                                            let words = self.fcu.pool.extra_slice(hdr.fields);
-                                            let mut cur_off = 0u64;
-                                            for chunk in words.chunks_exact(2) {
-                                                let ft = if arg_vec.is_empty() {
-                                                    TermId(chunk[1])
-                                                } else {
-                                                    subst_term(
-                                                        &self.fcu.pool,
-                                                        self.tid,
-                                                        TermId(chunk[1]),
-                                                        0,
-                                                        &arg_vec,
-                                                    )
-                                                };
-                                                let fp =
-                                                    crate::llvm_emit::lower_term_to_physical_type(
-                                                        self.fcu, ft,
-                                                    );
-                                                let (fs, fa) =
-                                                    crate::llvm_emit::physical_type_size_align(
-                                                        &fp,
-                                                        self.fcu.target_pointer_bits,
-                                                    );
-                                                let eff_a = if hdr.packed_mode != 0 {
-                                                    1
-                                                } else {
-                                                    fa.max(1)
-                                                };
-                                                cur_off = cur_off.div_ceil(eff_a) * eff_a;
-                                                if fcu::SymId(chunk[0]) == fsym {
-                                                    offset = Some(cur_off);
-                                                    break;
-                                                }
-                                                cur_off = cur_off.saturating_add(fs);
-                                            }
-                                        }
-                                    }
-                                }
-                                let offset = offset.ok_or_else(|| self.emit_lower_error(
-                                    span, "unresolved field in Type.field_offset_of",
-                                ))?;
-                                return Ok(self.unit.push_inst(IirOp::LitU64, offset, ty, span));
-                            }
-                            106 => return Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
-                            107 => {
-                                let has_niche = self.fcu.has_option_case_impl(target_ty)
-                                    || matches!(
-                                        self.fcu.pool.view(target_ty),
-                                        TermData::Pointer(_)
-                                            | TermData::Primitive(
-                                                semantic_pool::Primitive::Bool
-                                                    | semantic_pool::Primitive::Char
-                                            )
-                                    );
-                                return Ok(self.unit.push_inst(
-                                    IirOp::LitBool,
-                                    has_niche as u64,
-                                    ty,
-                                    span,
-                                ));
-                            }
-                            108 => {
-                                // `Type.needs_drop(T)`: true if T has a `Drop` impl or drop-bearing fields.
-                                let needs = self.term_needs_drop_recursive(target_ty, 0);
-                                return Ok(self.unit.push_inst(
-                                    IirOp::LitBool,
-                                    needs as u64,
-                                    ty,
-                                    span,
-                                ));
-                            }
-                            _ => {}
-                        }
+                        let query = match variant {
+                            101 => body_ir::TypeLayoutQuery::SizeOf,
+                            102 => body_ir::TypeLayoutQuery::AlignOf,
+                            103 => body_ir::TypeLayoutQuery::StrideOf,
+                            104 => body_ir::TypeLayoutQuery::BitWidthOf,
+                            105 => body_ir::TypeLayoutQuery::FieldOffset,
+                            106 => body_ir::TypeLayoutQuery::VariantTagOffset,
+                            107 => body_ir::TypeLayoutQuery::HasNiche,
+                            108 => body_ir::TypeLayoutQuery::NeedsDrop,
+                            _ => unreachable!(),
+                        };
+                        let field_expr = inputs.iter().nth(1);
+                        return self.lower_type_layout_query(query, target_ty, field_expr, ty, span);
                     } else {
-                        return Err(self.emit_lower_error(span, "expected a concrete type for layout query"));
+                        return Err(
+                            self.emit_lower_error(span, "expected a concrete type for layout query")
+                        );
                     }
                 }
                 // Lower named runtime builtin intrinsics (`BUILTIN_OP_FAMILY_ID = 0x4249_4C54`),
@@ -4598,52 +4716,31 @@ impl<'a> UnitLowerer<'a> {
                 )),
             },
             ExprView::TypeLayout { query, operand } => {
-                let subj = self.extract_type_operand(operand);
-                let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, subj);
-                let (size, align) =
-                    crate::llvm_emit::physical_type_size_align(&phys, self.fcu.target_pointer_bits);
-                let stride = if align > 0 {
-                    size.div_ceil(align) * align
-                } else {
-                    size
-                };
-                match query {
-                    body_ir::TypeLayoutQuery::SizeOf => {
-                        Ok(self.unit.push_inst(IirOp::LitU64, size, ty, span))
-                    }
-                    body_ir::TypeLayoutQuery::AlignOf => {
-                        Ok(self.unit.push_inst(IirOp::LitU64, align.max(1), ty, span))
-                    }
-                    body_ir::TypeLayoutQuery::StrideOf => {
-                        Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span))
-                    }
-                    body_ir::TypeLayoutQuery::BitWidthOf => {
-                        let bits = match phys {
-                            crate::llvm_emit::PhysicalLlvmType::Int(bits) => u64::from(bits),
-                            _ => size.saturating_mul(8),
+                if query == body_ir::TypeLayoutQuery::FieldOffset {
+                    let subj_term = self.extract_type_operand(operand);
+                    if let TermData::ValTuple(items) = self.fcu.pool.view(subj_term)
+                        && items.len() == 2
+                    {
+                        let field_sym = match self.fcu.pool.view(items[1]) {
+                            TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                            _ => None,
                         };
-                        Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span))
+                        if let Some(fsym) = field_sym {
+                            let mut world = FcuLayoutWorld::new(self.fcu, self.tid);
+                            let mut fuel = 100_000usize;
+                            let off = compute_field_offset(&mut world, items[0], fsym, &mut fuel)
+                                .map_err(|e| {
+                                self.emit_lower_error(span, format!("layout query failed: {e}"))
+                            })?;
+                            return Ok(self.unit.push_inst(IirOp::LitU64, off, ty, span));
+                        }
                     }
-                    body_ir::TypeLayoutQuery::HasNiche => {
-                        let has_niche = self.fcu.has_option_case_impl(subj)
-                            || matches!(
-                                self.fcu.pool.view(subj),
-                                TermData::Pointer(_)
-                                    | TermData::Primitive(
-                                        semantic_pool::Primitive::Bool
-                                            | semantic_pool::Primitive::Char
-                                    )
-                            );
-                        Ok(self
-                            .unit
-                            .push_inst(IirOp::LitBool, has_niche as u64, ty, span))
-                    }
-                    body_ir::TypeLayoutQuery::NeedsDrop => {
-                        let nd = self.type_needs_drop(subj);
-                        Ok(self.unit.push_inst(IirOp::LitBool, nd as u64, ty, span))
-                    }
-                    _ => Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
+                    return Err(
+                        self.emit_lower_error(span, "unresolved field in Type.field_offset_of")
+                    );
                 }
+                let subj = self.extract_type_operand(operand);
+                self.lower_type_layout_query(query, subj, None, ty, span)
             }
             ExprView::TypeEqual(l, r) => {
                 let lt = self.extract_type_operand(l);
@@ -4703,47 +4800,110 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
-    fn term_needs_drop_recursive(&self, ty: TermId, depth: u32) -> bool {
-        if depth > 12 {
-            return false;
+    fn lower_type_layout_query(
+        &mut self,
+        query: body_ir::TypeLayoutQuery,
+        target_ty: TermId,
+        field_expr: Option<ExprId>,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        if target_ty == TermId::ANY_TYPE
+            || matches!(
+                self.fcu.pool.view(target_ty),
+                TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. }
+            )
+        {
+            return Err(self.emit_lower_error(span, "unresolved layout subject"));
         }
-        let pool = &self.fcu.pool;
-        match pool.view(ty) {
-            TermData::Primitive(_) | TermData::Pointer(_) | TermData::Function { .. } => false,
-            TermData::Optional(inner) => self.term_needs_drop_recursive(inner, depth + 1),
-            TermData::ErrorResult { errors, result } => {
-                self.term_needs_drop_recursive(result, depth + 1)
-                    || errors
-                        .into_iter()
-                        .any(|e| self.term_needs_drop_recursive(e, depth + 1))
+        let mut world = FcuLayoutWorld::new(self.fcu, self.tid);
+        let mut fuel = 100_000usize;
+        match query {
+            body_ir::TypeLayoutQuery::SizeOf => {
+                let layout = compute_layout(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                Ok(self.unit.push_inst(IirOp::LitU64, layout.size, ty, span))
             }
-            TermData::Tuple(ts) => ts
-                .into_iter()
-                .any(|t| self.term_needs_drop_recursive(t, depth + 1)),
-            TermData::Nominal { decl, args } => {
-                if let Some(drop_tr) = self.fcu.protocols.drop_trait {
-                    let hk = fcu::TypeHeadKey::nominal(decl);
-                    if !self.fcu.impl_index.lookup_bucket(drop_tr, hk).is_empty() {
-                        return true;
-                    }
-                }
-                if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
-                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
-                    let words = pool.extra_slice(hdr.fields);
-                    for chunk in words.chunks_exact(2) {
-                        let ft = if arg_vec.is_empty() {
-                            TermId(chunk[1])
-                        } else {
-                            subst_term(pool, self.tid, TermId(chunk[1]), 0, &arg_vec)
-                        };
-                        if self.term_needs_drop_recursive(ft, depth + 1) {
-                            return true;
+            body_ir::TypeLayoutQuery::AlignOf => {
+                let layout = compute_layout(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::LitU64, layout.align.max(1), ty, span))
+            }
+            body_ir::TypeLayoutQuery::StrideOf => {
+                let stride = compute_stride(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span))
+            }
+            body_ir::TypeLayoutQuery::BitWidthOf => {
+                let bits = compute_bit_width(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span))
+            }
+            body_ir::TypeLayoutQuery::FieldOffset => {
+                let field_sym = field_expr.and_then(|f_inp| match self.body.expr_view(f_inp) {
+                    ExprView::LitSym(s) => Some(s),
+                    ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                        match self.fcu.pool.view(tr.core) {
+                            TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                            _ => None,
                         }
                     }
-                }
-                false
+                    ExprView::LitTerm(t) => match self.fcu.pool.view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let Some(fsym) = field_sym else {
+                    return Err(
+                        self.emit_lower_error(span, "unresolved field in Type.field_offset_of")
+                    );
+                };
+                let offset =
+                    compute_field_offset(&mut world, target_ty, fsym, &mut fuel).map_err(|e| {
+                        self.emit_lower_error(span, format!("layout query failed: {e}"))
+                    })?;
+                Ok(self.unit.push_inst(IirOp::LitU64, offset, ty, span))
             }
-            _ => false,
+            body_ir::TypeLayoutQuery::VariantTagOffset => {
+                let _ = compute_layout(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                if matches!(self.fcu.pool.view(ty.core), TermData::Optional(_)) {
+                    let zero = self.unit.push_inst(
+                        IirOp::LitU64,
+                        0,
+                        TypeRef::from_closed(TermId::USIZE),
+                        span,
+                    );
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::OptionalPresent, zero.0 as u64, ty, span))
+                } else {
+                    Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span))
+                }
+            }
+            body_ir::TypeLayoutQuery::HasNiche => {
+                let has_niche =
+                    compute_has_niche(&mut world, target_ty, &mut fuel).map_err(|e| {
+                        self.emit_lower_error(span, format!("layout query failed: {e}"))
+                    })?;
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::LitBool, has_niche as u64, ty, span))
+            }
+            body_ir::TypeLayoutQuery::NeedsDrop => {
+                let needs = compute_needs_drop(&mut world, target_ty, &mut fuel).map_err(|e| {
+                    self.emit_lower_error(span, format!("layout query failed: {e}"))
+                })?;
+                Ok(self.unit.push_inst(IirOp::LitBool, needs as u64, ty, span))
+            }
         }
     }
 
@@ -4760,10 +4920,11 @@ impl<'a> UnitLowerer<'a> {
                     .decl_path(d)
                     .is_none_or(|p| p.ends_with(".AllocErr") || p == "AllocErr")
             {
-                return Some(self.fcu.pool.intern_term(
-                    self.tid,
-                    &TermKey::Nominal { decl: d, args: &[] },
-                ));
+                return Some(
+                    self.fcu
+                        .pool
+                        .intern_term(self.tid, &TermKey::Nominal { decl: d, args: &[] }),
+                );
             }
         }
         None
@@ -4860,10 +5021,8 @@ impl<'a> UnitLowerer<'a> {
                 | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
                 TermData::Function { result, .. } => {
-                    let clause_args: &[TermId] = self
-                        .type_args
-                        .get(self.clause_arg_offset..)
-                        .unwrap_or(&[]);
+                    let clause_args: &[TermId] =
+                        self.type_args.get(self.clause_arg_offset..).unwrap_or(&[]);
                     let shifted = if clause_args.is_empty() {
                         result
                     } else {
@@ -5707,30 +5866,6 @@ impl<'a> UnitLowerer<'a> {
             ));
         }
         out
-    }
-
-    fn type_needs_drop(&self, ty: TermId) -> bool {
-        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) {
-            if let Some(drop_tr) = self.fcu.protocols.drop_trait {
-                if !self
-                    .fcu
-                    .impl_index
-                    .lookup_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl))
-                    .is_empty()
-                {
-                    return true;
-                }
-            }
-            if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
-                let words = self.fcu.pool.extra_slice(hdr.fields);
-                for chunk in words.chunks_exact(2) {
-                    if self.type_needs_drop(TermId(chunk[1])) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
     }
 }
 

@@ -3122,104 +3122,166 @@ fn synthesize_drop_glue_unit(
                                 fts.iter().any(|&ft| term_needs_drop_shallow(fcu, ft))
                             });
                             if any_variant_drops {
-                                let tag_term = if variant_count <= 256 {
-                                    TermId::U8
-                                } else {
-                                    TermId::U32
-                                };
-                                let tag_ptr_ty =
-                                    fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tag_term));
-                                let base_ptr =
-                                    unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                                let tag_ptr = unit.push_inst(
-                                    IirOp::PtrAnonField,
-                                    body_ir::pack2(base_ptr.0, 0),
-                                    TypeRef::from_closed(tag_ptr_ty),
-                                    SourceRange::DUMMY,
-                                );
-                                let tag_val = unit.push_inst(
-                                    IirOp::ReadPtr,
-                                    tag_ptr.0 as u64,
-                                    TypeRef::from_closed(tag_term),
-                                    SourceRange::DUMMY,
-                                );
-                                let mut chain =
-                                    unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
-                                for (vi, fts) in variants_fields.into_iter().rev() {
-                                    if !fts.iter().any(|&ft| term_needs_drop_shallow(fcu, ft)) {
-                                        continue;
-                                    }
-                                    let tup_term =
-                                        fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&fts));
-                                    let tup_ptr_ty =
-                                        fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tup_term));
-                                    let bptr =
-                                        unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                                    let pay_ptr = unit.push_inst(
-                                        IirOp::PtrAnonField,
-                                        body_ir::pack2(bptr.0, 1),
-                                        TypeRef::from_closed(tup_ptr_ty),
-                                        SourceRange::DUMMY,
-                                    );
-                                    let mut v_stmts = Vec::new();
-                                    for (fi, ft) in fts.into_iter().enumerate().rev() {
-                                        if term_needs_drop_shallow(fcu, ft) {
-                                            let fptr_ty =
-                                                fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ft));
-                                            let fptr = unit.push_inst(
-                                                IirOp::PtrAnonField,
-                                                body_ir::pack2(pay_ptr.0, fi as u32),
-                                                TypeRef::from_closed(fptr_ty),
-                                                SourceRange::DUMMY,
-                                            );
-                                            v_stmts.push(push_drop_ptr(
-                                                &mut unit,
-                                                &mut extra_drops,
-                                                fptr,
-                                                ft,
-                                            ));
+                                if variant_count == 1 {
+                                    if let Some((_, fts)) = variants_fields.into_iter().next() {
+                                        if fts.len() == 1 {
+                                            let ft = fts[0];
+                                            if term_needs_drop_shallow(fcu, ft) {
+                                                let fptr_ty = fcu
+                                                    .pool
+                                                    .intern_term(pt.tid, &TermKey::Pointer(ft));
+                                                let base_ptr = unit.push_inst(
+                                                    IirOp::Local,
+                                                    0,
+                                                    TypeRef::from_closed(fptr_ty),
+                                                    SourceRange::DUMMY,
+                                                );
+                                                stmts.push(push_drop_ptr(
+                                                    &mut unit,
+                                                    &mut extra_drops,
+                                                    base_ptr,
+                                                    ft,
+                                                ));
+                                            }
+                                        } else {
+                                            for (fi, ft) in fts.into_iter().enumerate().rev() {
+                                                if term_needs_drop_shallow(fcu, ft) {
+                                                    let fptr_ty = fcu
+                                                        .pool
+                                                        .intern_term(pt.tid, &TermKey::Pointer(ft));
+                                                    let base_ptr = unit.push_inst(
+                                                        IirOp::Local,
+                                                        0,
+                                                        ptr_tr,
+                                                        SourceRange::DUMMY,
+                                                    );
+                                                    let fptr = unit.push_inst(
+                                                        IirOp::PtrAnonField,
+                                                        body_ir::pack2(base_ptr.0, fi as u32),
+                                                        TypeRef::from_closed(fptr_ty),
+                                                        SourceRange::DUMMY,
+                                                    );
+                                                    stmts.push(push_drop_ptr(
+                                                        &mut unit,
+                                                        &mut extra_drops,
+                                                        fptr,
+                                                        ft,
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
-                                    let v_unit =
-                                        unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
-                                    let v_extra = unit.extra.len() as u32;
-                                    unit.extra.push(v_stmts.len() as u32);
-                                    for s in v_stmts {
-                                        unit.extra.push(s.0);
-                                    }
-                                    let then_br = unit.push_inst(
-                                        IirOp::Block,
-                                        body_ir::pack2(v_unit.0, v_extra),
-                                        void_tr,
+                                } else {
+                                    let tag_term = match semantic_pool::sum_tag_bits(variant_count)
+                                    {
+                                        Ok(8) => TermId::U8,
+                                        Ok(16) => TermId::U16,
+                                        _ => TermId::U32,
+                                    };
+                                    let tag_ptr_ty =
+                                        fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tag_term));
+                                    let base_ptr =
+                                        unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                                    let tag_ptr = unit.push_inst(
+                                        IirOp::PtrAnonField,
+                                        body_ir::pack2(base_ptr.0, 0),
+                                        TypeRef::from_closed(tag_ptr_ty),
                                         SourceRange::DUMMY,
                                     );
-                                    let lit_vi = unit.push_inst(
-                                        IirOp::LitU64,
-                                        vi as u64,
+                                    let tag_val = unit.push_inst(
+                                        IirOp::ReadPtr,
+                                        tag_ptr.0 as u64,
                                         TypeRef::from_closed(tag_term),
                                         SourceRange::DUMMY,
                                     );
-                                    let cmp_extra = unit.extra.len() as u32;
-                                    unit.extra.extend_from_slice(&[tag_val.0, lit_vi.0]);
-                                    let cond = unit.push_inst(
-                                        IirOp::ScalarCmp,
-                                        body_ir::pack_sub(
-                                            fcu_iir::ScalarCmpOp::Eq as u8,
-                                            cmp_extra,
-                                        ),
-                                        TypeRef::from_closed(TermId::BOOL),
-                                        SourceRange::DUMMY,
-                                    );
-                                    let if_extra = unit.extra.len() as u32;
-                                    unit.extra.extend_from_slice(&[then_br.0, chain.0]);
-                                    chain = unit.push_inst(
-                                        IirOp::If,
-                                        body_ir::pack2(cond.0, if_extra),
-                                        void_tr,
-                                        SourceRange::DUMMY,
-                                    );
+                                    let mut chain =
+                                        unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                                    for (vi, fts) in variants_fields.into_iter().rev() {
+                                        if !fts.iter().any(|&ft| term_needs_drop_shallow(fcu, ft)) {
+                                            continue;
+                                        }
+                                        let tup_term =
+                                            fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&fts));
+                                        let tup_ptr_ty = fcu
+                                            .pool
+                                            .intern_term(pt.tid, &TermKey::Pointer(tup_term));
+                                        let bptr = unit.push_inst(
+                                            IirOp::Local,
+                                            0,
+                                            ptr_tr,
+                                            SourceRange::DUMMY,
+                                        );
+                                        let pay_ptr = unit.push_inst(
+                                            IirOp::PtrAnonField,
+                                            body_ir::pack2(bptr.0, 1),
+                                            TypeRef::from_closed(tup_ptr_ty),
+                                            SourceRange::DUMMY,
+                                        );
+                                        let mut v_stmts = Vec::new();
+                                        for (fi, ft) in fts.into_iter().enumerate().rev() {
+                                            if term_needs_drop_shallow(fcu, ft) {
+                                                let fptr_ty = fcu
+                                                    .pool
+                                                    .intern_term(pt.tid, &TermKey::Pointer(ft));
+                                                let fptr = unit.push_inst(
+                                                    IirOp::PtrAnonField,
+                                                    body_ir::pack2(pay_ptr.0, fi as u32),
+                                                    TypeRef::from_closed(fptr_ty),
+                                                    SourceRange::DUMMY,
+                                                );
+                                                v_stmts.push(push_drop_ptr(
+                                                    &mut unit,
+                                                    &mut extra_drops,
+                                                    fptr,
+                                                    ft,
+                                                ));
+                                            }
+                                        }
+                                        let v_unit = unit.push_inst(
+                                            IirOp::Unit,
+                                            0,
+                                            void_tr,
+                                            SourceRange::DUMMY,
+                                        );
+                                        let v_extra = unit.extra.len() as u32;
+                                        unit.extra.push(v_stmts.len() as u32);
+                                        for s in v_stmts {
+                                            unit.extra.push(s.0);
+                                        }
+                                        let then_br = unit.push_inst(
+                                            IirOp::Block,
+                                            body_ir::pack2(v_unit.0, v_extra),
+                                            void_tr,
+                                            SourceRange::DUMMY,
+                                        );
+                                        let lit_vi = unit.push_inst(
+                                            IirOp::LitU64,
+                                            vi as u64,
+                                            TypeRef::from_closed(tag_term),
+                                            SourceRange::DUMMY,
+                                        );
+                                        let cmp_extra = unit.extra.len() as u32;
+                                        unit.extra.extend_from_slice(&[tag_val.0, lit_vi.0]);
+                                        let cond = unit.push_inst(
+                                            IirOp::ScalarCmp,
+                                            body_ir::pack_sub(
+                                                fcu_iir::ScalarCmpOp::Eq as u8,
+                                                cmp_extra,
+                                            ),
+                                            TypeRef::from_closed(TermId::BOOL),
+                                            SourceRange::DUMMY,
+                                        );
+                                        let if_extra = unit.extra.len() as u32;
+                                        unit.extra.extend_from_slice(&[then_br.0, chain.0]);
+                                        chain = unit.push_inst(
+                                            IirOp::If,
+                                            body_ir::pack2(cond.0, if_extra),
+                                            void_tr,
+                                            SourceRange::DUMMY,
+                                        );
+                                    }
+                                    stmts.push(chain);
                                 }
-                                stmts.push(chain);
                             }
                         }
                     }

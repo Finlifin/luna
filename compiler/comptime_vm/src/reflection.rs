@@ -345,6 +345,25 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             Ok(FieldLookup::NotFound)
         }
     }
+
+    fn nominal_implements_drop(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        let TermData::Nominal { decl, .. } = self.host.pool().view(ty) else {
+            return Ok(None);
+        };
+        if let Some(fcu) = self.host.fcu()
+            && let Some(drop_tr) = fcu.protocols.drop_trait
+        {
+            let hk = fcu::TypeHeadKey::nominal(decl);
+            if !fcu.impl_index.lookup_bucket(drop_tr, hk).is_empty() {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
 }
 
 impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {

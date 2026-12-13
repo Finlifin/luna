@@ -36,7 +36,7 @@ pub use llvm_emit::{
     RecordedFn, RecordedOp, RecordingLlvmSink, lower_term_to_physical_type,
     physical_type_size_align,
 };
-pub use lower::{lower_mono_unit, lower_mono_unit_with_shape};
+pub use lower::{FcuLayoutWorld, lower_mono_unit, lower_mono_unit_with_shape};
 pub use mono::{
     CanonicalPhysicalKey, DropGlueRoot, DynVtableKey, EnvAbiKind, EnvSlotDeliveryKind, MonoKey,
     MonoOwner, MonoWorklist, PhysicalCodegenKey, RuntimeEnvShape, RuntimeEnvShapeId,

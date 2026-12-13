@@ -5,7 +5,7 @@
 //! environments so `Vec<u8, Arena, a1.ref>` and `Vec<u8, Arena, a2.ref>` share one
 //! cached layout key.
 
-use crate::handles::{RawTag, Sort, SymId, TermId};
+use crate::handles::{Sort, SymId, TermId};
 use crate::pool::SemanticPool;
 use crate::term::{Primitive, TermData};
 use crate::worlds::{LayoutWorld, NormalFormRole};
@@ -430,41 +430,140 @@ fn pointer_layout(world: &impl LayoutWorld, ty: TermId) -> Result<TypeLayout, La
 
 // ── Normal-Form Structural Extractors (Role-Based, Zero Hardcoded Names) ─────
 
-/// Extract element types from `Tuple<...Es: meta.List<Type>>` via `NormalFormRole::List`.
-pub(crate) fn extract_tuple_nf_elements(
-    world: &mut impl LayoutWorld,
-    args: &[TermId],
-) -> Option<SmallVec<[TermId; 8]>> {
-    if args.len() != 1 {
-        return None;
+fn is_unresolved_layout_term(pool: &SemanticPool, t: TermId) -> bool {
+    t == TermId::ANY_TYPE
+        || matches!(
+            pool.view(t),
+            TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. }
+        )
+}
+
+fn is_type_list_ty(world: &mut impl LayoutWorld, ty: TermId) -> bool {
+    if ty == TermId::ANY_TYPE || ty == TermId::TYPE {
+        return true;
     }
-    let list_val = args[0];
-    if world.pool().raw_tag(list_val) != RawTag::VAL_NOMINAL {
-        return None;
-    }
-    let TermData::ValNominal {
-        ty,
-        variant: None,
-        fields,
-    } = world.pool().view(list_val)
-    else {
-        return None;
-    };
     let TermData::NormalForm {
         head,
         sort: Sort::Type,
         args: list_ty_args,
     } = world.pool().view(ty)
     else {
-        return None;
+        return false;
     };
-    if world.normal_form_role(head) != Some(NormalFormRole::List) {
-        return None;
+    world.normal_form_role(head) == Some(NormalFormRole::List)
+        && list_ty_args.len() == 1
+        && list_ty_args[0] == TermId::TYPE
+}
+
+/// Flatten a `meta.List<Type>` comptime value (`ValListConcat` or `ValNominal`
+/// with `NormalFormRole::List`) into concrete element `TermId`s. Returns `false`
+/// when `term` is not a concrete list value or contains unresolved binders/holes.
+fn flatten_tuple_list_value(
+    world: &mut impl LayoutWorld,
+    term: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
     }
-    if list_ty_args.len() != 1 || list_ty_args[0] != TermId::TYPE {
-        return None;
+    match world.pool().view(term) {
+        TermData::ValListConcat { ty, parts } => {
+            if !is_type_list_ty(world, ty) {
+                return false;
+            }
+            let part_vec: SmallVec<[TermId; 8]> = parts.into_iter().collect();
+            for p in part_vec {
+                match world.pool().view(p) {
+                    TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. } => {
+                        if !flatten_tuple_list_value(world, p, out, depth + 1) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if is_unresolved_layout_term(world.pool(), p) {
+                            return false;
+                        }
+                        out.push(p);
+                    }
+                }
+            }
+            true
+        }
+        TermData::ValNominal {
+            ty,
+            variant: None,
+            fields,
+        } => {
+            let TermData::NormalForm {
+                head,
+                sort: Sort::Type,
+                args: list_ty_args,
+            } = world.pool().view(ty)
+            else {
+                return false;
+            };
+            if world.normal_form_role(head) != Some(NormalFormRole::List) {
+                return false;
+            }
+            if list_ty_args.len() != 1 || list_ty_args[0] != TermId::TYPE {
+                return false;
+            }
+            for f in fields {
+                if is_unresolved_layout_term(world.pool(), f) {
+                    return false;
+                }
+                out.push(f);
+            }
+            true
+        }
+        _ => false,
     }
-    Some(fields.into_iter().collect())
+}
+
+/// Extract element types from `Tuple<...Es: meta.List<Type>>` via `NormalFormRole::List`.
+///
+/// Accepts the canonical single-slot `meta.List<Type>` value (`ValListConcat` or
+/// `ValNominal` with `NormalFormRole::List`), as well as flattened positional
+/// type arguments when the collector argument was not yet wrapped in a list term.
+/// Rejects unresolved placeholders (`ANY_TYPE`, `Bound`, `Rigid`, `Hole`) with `None`.
+pub(crate) fn extract_tuple_nf_elements(
+    world: &mut impl LayoutWorld,
+    args: &[TermId],
+) -> Option<SmallVec<[TermId; 8]>> {
+    let mut out = SmallVec::<[TermId; 8]>::new();
+    if args.is_empty() {
+        return Some(out);
+    }
+    if args.len() == 1 {
+        let arg0 = args[0];
+        if matches!(
+            world.pool().view(arg0),
+            TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+        ) {
+            return flatten_tuple_list_value(world, arg0, &mut out, 0).then_some(out);
+        }
+        if is_unresolved_layout_term(world.pool(), arg0) {
+            return None;
+        }
+        out.push(arg0);
+        return Some(out);
+    }
+    for &arg in args {
+        if matches!(
+            world.pool().view(arg),
+            TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+        ) {
+            if !flatten_tuple_list_value(world, arg, &mut out, 0) {
+                return None;
+            }
+        } else if is_unresolved_layout_term(world.pool(), arg) {
+            return None;
+        } else {
+            out.push(arg);
+        }
+    }
+    Some(out)
 }
 
 /// Extract `(elem_ty, len)` from `Array<T, N>` via `NormalFormRole::Array`.
@@ -504,10 +603,8 @@ pub fn compute_has_niche(
     ty: TermId,
     fuel: &mut usize,
 ) -> Result<bool, LayoutError> {
-    if world.has_option_case_impl(ty) {
-        return Ok(true);
-    }
-    Ok(compute_layout_and_niche(world, ty, fuel)?.niche.is_some())
+    let _ = compute_layout(world, ty, fuel)?;
+    Ok(world.has_option_case_impl(ty))
 }
 
 pub fn compute_is_zst(
@@ -723,7 +820,9 @@ fn layout_with_niche_at(
 
     let data = world.pool().view(ty);
     match data {
-        TermData::Primitive(Primitive::Void) => Ok(no_niche(TypeLayout { size: 0, align: 1 })),
+        TermData::Primitive(Primitive::Void | Primitive::Unit) => {
+            Ok(no_niche(TypeLayout { size: 0, align: 1 }))
+        }
         TermData::Primitive(Primitive::Never) => Ok(no_niche(TypeLayout { size: 0, align: 1 })),
         TermData::Primitive(Primitive::Bool) => Ok(LayoutWithNiche {
             layout: TypeLayout { size: 1, align: 1 },
@@ -769,8 +868,7 @@ fn layout_with_niche_at(
         }
         TermData::Primitive(Primitive::Str | Primitive::Symbol) => {
             let ptr = pointer_layout(world, ty)?;
-            let len = TypeLayout { size: 8, align: 8 };
-            let layout = struct_layout(&[ptr, len])?;
+            let layout = struct_layout(&[ptr, ptr])?;
             let mut path = SmallVec::new();
             path.push(0);
             Ok(LayoutWithNiche {
@@ -876,34 +974,16 @@ fn layout_with_niche_at(
             }
             let inner_l = layout_with_niche_at(world, inner, depth + 1, visiting, fuel)?;
             if world.has_option_case_impl(inner) {
-                return Ok(LayoutWithNiche {
-                    layout: inner_l.layout,
-                    niche: None,
-                });
-            }
-            if let Some(mut niche) = inner_l.niche
-                && niche.count >= 1
-            {
-                let remaining = if niche.count > 1 {
-                    niche.start = niche.start.saturating_add(1);
-                    niche.count -= 1;
-                    Some(niche)
-                } else {
-                    None
-                };
-                return Ok(LayoutWithNiche {
-                    layout: inner_l.layout,
-                    niche: remaining,
-                });
+                return Ok(no_niche(inner_l.layout));
             }
             let tag = TypeLayout { size: 1, align: 1 };
             let layout = struct_layout(&[tag, inner_l.layout])?;
-            Ok(LayoutWithNiche {
-                layout,
-                niche: tag_niche(2, 8),
-            })
+            Ok(no_niche(layout))
         }
         TermData::ErrorResult { errors, result } => {
+            if errors.is_empty() {
+                return layout_with_niche_at(world, result, depth + 1, visiting, fuel);
+            }
             let branch_count = errors.len() + 1;
             let tag_repr = error_row_tag_repr(world.pool(), &errors)?;
             let mut branches = SmallVec::<[TypeLayout; 8]>::with_capacity(branch_count);
@@ -943,6 +1023,22 @@ fn layout_with_niche_at(
                     needs_bool_widen: false,
                 }),
             })
+        }
+        TermData::ContextualClosure { context, .. } => {
+            let ptr = pointer_layout(world, ty)?;
+            let mut layouts = SmallVec::<[TypeLayout; 8]>::new();
+            layouts.push(ptr);
+            if let TermData::ClosureContextValue(env) | TermData::Tuple(env) =
+                world.pool().view(context)
+            {
+                let caps: SmallVec<[TermId; 8]> = env.into_iter().collect();
+                for cap in caps {
+                    layouts
+                        .push(layout_with_niche_at(world, cap, depth + 1, visiting, fuel)?.layout);
+                }
+            }
+            let layout = struct_layout(&layouts)?;
+            Ok(no_niche(layout))
         }
         TermData::NormalForm {
             head,
@@ -1091,50 +1187,15 @@ fn layout_with_niche_at(
                     if variants.is_empty() {
                         Ok(no_niche(TypeLayout { size: 0, align: 1 }))
                     } else if variants.len() == 1 {
-                        variant_payload_layout_with_niche(
+                        let single = variant_payload_layout_with_niche(
                             world,
                             &variants[0],
                             depth + 1,
                             visiting,
                             fuel,
-                        )
+                        )?;
+                        Ok(no_niche(single.layout))
                     } else {
-                        // Single data-carrying variant + unit variants: check niche optimization.
-                        let mut non_empty = variants
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, fields)| !fields.is_empty());
-                        let single_data = match (non_empty.next(), non_empty.next()) {
-                            (Some((idx, _)), None) => Some(idx),
-                            _ => None,
-                        };
-                        if let Some(data_idx) = single_data {
-                            let empty_count = (variants.len() - 1) as u64;
-                            let data_l = variant_payload_layout_with_niche(
-                                world,
-                                &variants[data_idx],
-                                depth + 1,
-                                visiting,
-                                fuel,
-                            )?;
-                            if let Some(mut niche) = data_l.niche
-                                && niche.count >= empty_count
-                            {
-                                let remaining = if niche.count > empty_count {
-                                    niche.start = niche.start.saturating_add(empty_count);
-                                    niche.count -= empty_count;
-                                    Some(niche)
-                                } else {
-                                    None
-                                };
-                                visiting.pop();
-                                return Ok(LayoutWithNiche {
-                                    layout: data_l.layout,
-                                    niche: remaining,
-                                });
-                            }
-                        }
-
                         let tag_bits = sum_tag_bits(variants.len())?;
                         let tag = integer_layout(tag_bits)?;
                         let mut payloads =
@@ -1153,10 +1214,7 @@ fn layout_with_niche_at(
                         }
                         let payload = union_layout(&payloads)?;
                         let layout = struct_layout(&[tag, payload])?;
-                        Ok(LayoutWithNiche {
-                            layout,
-                            niche: tag_niche(variants.len(), tag_bits),
-                        })
+                        Ok(no_niche(layout))
                     }
                 }
             };
@@ -1182,7 +1240,7 @@ fn bit_width_at(
         return Ok(64);
     }
     match world.pool().view(ty) {
-        TermData::Primitive(Primitive::Void) => Ok(0),
+        TermData::Primitive(Primitive::Void | Primitive::Unit) => Ok(0),
         TermData::Primitive(Primitive::Bool) => Ok(1),
         TermData::Primitive(Primitive::Char) => Ok(32),
         TermData::Primitive(Primitive::SizedInt { width, .. }) => Ok(width.into()),

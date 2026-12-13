@@ -3775,6 +3775,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 self.pool()
                     .intern_term(self.host.tid(), &TermKey::ValTuple(args)),
             ),
+            (comptime_intrinsic::TYPE_HAS_NICHE, &[ty]) => (TypeLayoutQuery::HasNiche, ty),
+            (comptime_intrinsic::TYPE_NEEDS_DROP, &[ty]) => (TypeLayoutQuery::NeedsDrop, ty),
             _ => {
                 return Err(VmError::InvalidOperation(
                     "invalid Type layout query arguments".into(),
@@ -3893,7 +3895,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | comptime_intrinsic::TYPE_ALIGN_OF
             | comptime_intrinsic::TYPE_STRIDE_OF
             | comptime_intrinsic::TYPE_BIT_WIDTH_OF
-            | comptime_intrinsic::TYPE_FIELD_OFFSET_OF => {
+            | comptime_intrinsic::TYPE_FIELD_OFFSET_OF
+            | comptime_intrinsic::TYPE_HAS_NICHE
+            | comptime_intrinsic::TYPE_NEEDS_DROP => {
                 let mut args = SmallVec::<[TermId; 2]>::new();
                 for expr in inputs.iter() {
                     let value = match self.eval_expr_tier0(body, expr)? {
@@ -3903,9 +3907,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     args.push(self.freeze_to_term(value, FreezeMode::MaterializeClosed)?);
                 }
                 Ok(EvalFlow::Value(self.eval_layout_intrinsic(op_id, &args)?))
-            }
-            comptime_intrinsic::TYPE_HAS_NICHE | comptime_intrinsic::TYPE_NEEDS_DROP => {
-                Ok(EvalFlow::Value(VmVal::term(TermId::VAL_FALSE)))
             }
             comptime_intrinsic::TYPE_VARIANT_TAG_OFFSET_OF => {
                 let term = crate::ops_kernel::intern_u64_term(self.pool(), tid, 0);
@@ -5250,13 +5251,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             "bounded_stack_bytes requires a function argument".to_string(),
                         )
                     })?;
-                let effective_ret_ty = if matches!(self.pool().view(_result_ty), TermData::Optional(_))
-                {
-                    _result_ty
-                } else {
-                    self.pool()
-                        .intern_term(tid, &TermKey::Optional(TermId::USIZE))
-                };
+                let effective_ret_ty =
+                    if matches!(self.pool().view(_result_ty), TermData::Optional(_)) {
+                        _result_ty
+                    } else {
+                        self.pool()
+                            .intern_term(tid, &TermKey::Optional(TermId::USIZE))
+                    };
                 crate::reflection::eval_reflect_unary(
                     self.host,
                     self.staged_synth,

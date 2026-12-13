@@ -4772,3 +4772,427 @@ pub fn main() -> i32 {{
         );
     }
 }
+
+#[test]
+fn issue_0016_and_0018_q3_layout_consistency_e2e() {
+    // Generate large unit enum variant lists for L2 boundary checks (255, 256, 257, 258).
+    let make_unit_enum = |name: &str, count: usize| -> String {
+        let mut s = format!("enum {name} {{\n");
+        for i in 0..count {
+            s.push_str(&format!("    v{i},\n"));
+        }
+        s.push_str("}\n");
+        s
+    };
+
+    let mut source = String::from(
+        r#"use std.prelude.*;
+use std.ffi.c;
+use builtin.mem.NonNull;
+
+-- L1: Nested optionals, structs containing nested optionals, Array<??u8, 2>, OptionCase controls
+struct SingleOpt {
+    a: ??u8,
+}
+
+struct Pair {
+    a: ??u8,
+    b: ??u8,
+}
+
+struct Handle {
+    raw: u32,
+}
+
+impl OptionCase for Handle {
+    fn option_case_is_some(*self) -> bool {
+        self.raw.* != 0xFFFF_FFFFu32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Handle { raw: 0xFFFF_FFFFu32 }
+    }
+}
+
+const C_SZ_U8 = Type.size_of(u8);
+const C_SZ_OPT1 = Type.size_of(?u8);
+const C_ST_OPT1 = Type.stride_of(?u8);
+const C_SZ_OPT2 = Type.size_of(??u8);
+const C_AL_OPT2 = Type.align_of(??u8);
+const C_ST_OPT2 = Type.stride_of(??u8);
+const C_BW_OPT2 = Type.bit_width_of(??u8);
+const C_SZ_OPT3 = Type.size_of(???u8);
+const C_SZ_OPT_BOOL = Type.size_of(?bool);
+const C_ST_OPT_BOOL = Type.stride_of(?bool);
+const C_SZ_SINGLE_OPT = Type.size_of(SingleOpt);
+const C_SZ_PAIR = Type.size_of(Pair);
+const C_OFF_PAIR_A = Type.field_offset_of(Pair, .a);
+const C_OFF_PAIR_B = Type.field_offset_of(Pair, .b);
+const C_SZ_ARR_OPT2 = Type.size_of(Array<??u8, 2>);
+
+const C_SZ_OPT_HANDLE = Type.size_of(?Handle);
+const C_NICHE_HANDLE = Type.has_niche(Handle);
+const C_SZ_OPT_NONNULL = Type.size_of(?NonNull<u8>);
+const C_NICHE_NONNULL = Type.has_niche(NonNull<u8>);
+const C_SZ_OPT_CPTR = Type.size_of(?c.Ptr<u8>);
+const C_NICHE_CPTR = Type.has_niche(c.Ptr<u8>);
+const C_NICHE_U8 = Type.has_niche(u8);
+const C_NICHE_BOOL = Type.has_niche(bool);
+const C_NICHE_PTR = Type.has_niche(*i32);
+
+struct HasDrop {
+    x: i32,
+}
+
+impl Drop for HasDrop {
+    fn drop(*self) {}
+}
+
+struct WrapDrop {
+    inner: HasDrop,
+}
+
+const C_DROP_SELF = Type.needs_drop(HasDrop);
+const C_DROP_WRAP = Type.needs_drop(WrapDrop);
+const C_DROP_OPT = Type.needs_drop(?HasDrop);
+const C_DROP_TUP = Type.needs_drop(Tuple<i32, HasDrop>);
+const C_DROP_I32 = Type.needs_drop(i32);
+
+fn pass_pair(p: Pair) -> Pair {
+    p
+}
+
+fn classify_opt2(v: ??u8) -> i32 {
+    v match {
+        null => 1i32,
+        inner? => inner match {
+            null => 2i32,
+            x? => if x == 7u8 { 3i32 } else { 9i32 },
+        },
+    }
+}
+
+-- L2: Unit enums at 1, 2, 255, 256, 257, 258 variants
+enum Solo {
+    only,
+}
+
+enum Two {
+    first,
+    second,
+}
+"#,
+    );
+
+    source.push_str(&make_unit_enum("Unit255", 255));
+    source.push_str(&make_unit_enum("Unit256", 256));
+    source.push_str(&make_unit_enum("Unit257", 257));
+    source.push_str(&make_unit_enum("Unit258", 258));
+
+    source.push_str(
+        r#"
+const C_SZ_SOLO = Type.size_of(Solo);
+const C_AL_SOLO = Type.align_of(Solo);
+const C_BW_SOLO = Type.bit_width_of(Solo);
+const C_SZ_TWO = Type.size_of(Two);
+const C_SZ_U255 = Type.size_of(Unit255);
+const C_SZ_U256 = Type.size_of(Unit256);
+const C_SZ_U257 = Type.size_of(Unit257);
+const C_AL_U257 = Type.align_of(Unit257);
+const C_ST_U257 = Type.stride_of(Unit257);
+const C_SZ_U258 = Type.size_of(Unit258);
+
+fn pass_solo(s: Solo) -> Solo {
+    s
+}
+
+fn pass_u257(v: Unit257) -> Unit257 {
+    v
+}
+
+-- L3: Payload enums across bool, u8, u16, u32, u64, multi-field, and single-variant tagless
+enum PayBool {
+    empty,
+    number(bool),
+}
+
+enum PayU8 {
+    empty,
+    number(u8),
+}
+
+enum PayU16 {
+    empty,
+    number(u16),
+}
+
+enum PayU32 {
+    empty,
+    number(u32),
+}
+
+enum PayU64 {
+    empty,
+    number(u64),
+}
+
+enum PayPair {
+    empty,
+    pair(u8, u16),
+}
+
+enum SingleU32 {
+    only(u32),
+}
+
+struct WrapPayU8 {
+    x: PayU8,
+    y: PayU8,
+}
+
+const C_SZ_PAY_BOOL = Type.size_of(PayBool);
+const C_AL_PAY_BOOL = Type.align_of(PayBool);
+const C_SZ_PAY_U8 = Type.size_of(PayU8);
+const C_AL_PAY_U8 = Type.align_of(PayU8);
+const C_SZ_PAY_U16 = Type.size_of(PayU16);
+const C_AL_PAY_U16 = Type.align_of(PayU16);
+const C_SZ_PAY_U32 = Type.size_of(PayU32);
+const C_AL_PAY_U32 = Type.align_of(PayU32);
+const C_SZ_PAY_U64 = Type.size_of(PayU64);
+const C_AL_PAY_U64 = Type.align_of(PayU64);
+const C_SZ_PAY_PAIR = Type.size_of(PayPair);
+const C_AL_PAY_PAIR = Type.align_of(PayPair);
+const C_SZ_SINGLE_U32 = Type.size_of(SingleU32);
+const C_AL_SINGLE_U32 = Type.align_of(SingleU32);
+const C_SZ_WRAP_PAY_U8 = Type.size_of(WrapPayU8);
+const C_OFF_WRAP_PAY_Y = Type.field_offset_of(WrapPayU8, .y);
+
+fn pass_pay_u8(v: PayU8) -> PayU8 { v }
+fn pass_pay_u16(v: PayU16) -> PayU16 { v }
+fn pass_pay_u32(v: PayU32) -> PayU32 { v }
+fn pass_pay_u64(v: PayU64) -> PayU64 { v }
+fn pass_single_u32(v: SingleU32) -> SingleU32 { v }
+
+-- Q3: Tuple layout consistency across const, passthrough comptime fn, sample'type, alias, runtime
+pure comptime fn measure_size(t: Type) -> usize = Type.size_of(t);
+pure comptime fn measure_align(t: Type) -> usize = Type.align_of(t);
+pure comptime fn measure_stride(t: Type) -> usize = Type.stride_of(t);
+
+const C_TUP_SZ = Type.size_of(Tuple<u8, u64>);
+const C_TUP_AL = Type.align_of(Tuple<u8, u64>);
+const C_TUP_ST = Type.stride_of(Tuple<u8, u64>);
+const C_TUP_MEAS_SZ = measure_size(Tuple<u8, u64>);
+const C_TUP_MEAS_AL = measure_align(Tuple<u8, u64>);
+const C_TUP_MEAS_ST = measure_stride(Tuple<u8, u64>);
+
+const SAMPLE_TUP = (1u8, 2u64);
+const C_SAMPLE_SZ = Type.size_of(SAMPLE_TUP'type);
+
+const ITEMS: meta.List<Type> = [u8, u64];
+typealias TupleFromItems = Tuple<.Es = ITEMS>;
+const C_ITEMS_TUP_SZ = Type.size_of(TupleFromItems);
+const C_ITEMS_TUP_AL = Type.align_of(TupleFromItems);
+
+pub fn main() -> i32 {
+    -- L1: const vs runtime layout parity
+    if C_SZ_U8 != Type.size_of(u8) or C_SZ_U8 != 1usize { return 1i32; }
+    if C_SZ_OPT1 != Type.size_of(?u8) or C_SZ_OPT1 != 2usize { return 2i32; }
+    if C_ST_OPT1 != Type.stride_of(?u8) or C_ST_OPT1 != 2usize { return 3i32; }
+    if C_SZ_OPT2 != Type.size_of(??u8) or C_SZ_OPT2 != 3usize { return 4i32; }
+    if C_AL_OPT2 != Type.align_of(??u8) or C_AL_OPT2 != 1usize { return 5i32; }
+    if C_ST_OPT2 != Type.stride_of(??u8) or C_ST_OPT2 != 3usize { return 6i32; }
+    if C_BW_OPT2 != Type.bit_width_of(??u8) or C_BW_OPT2 != 24usize { return 7i32; }
+    if C_SZ_OPT3 != Type.size_of(???u8) or C_SZ_OPT3 != 4usize { return 8i32; }
+    if C_SZ_OPT_BOOL != Type.size_of(?bool) or C_SZ_OPT_BOOL != 2usize { return 9i32; }
+    if C_ST_OPT_BOOL != Type.stride_of(?bool) or C_ST_OPT_BOOL != 2usize { return 10i32; }
+    if C_SZ_SINGLE_OPT != Type.size_of(SingleOpt) or C_SZ_SINGLE_OPT != 3usize { return 11i32; }
+    if C_SZ_PAIR != Type.size_of(Pair) or C_SZ_PAIR != 6usize { return 12i32; }
+    if C_OFF_PAIR_A != Type.field_offset_of(Pair, .a) or C_OFF_PAIR_A != 0usize { return 13i32; }
+    if C_OFF_PAIR_B != Type.field_offset_of(Pair, .b) or C_OFF_PAIR_B != 3usize { return 14i32; }
+    if C_SZ_ARR_OPT2 != Type.size_of(Array<??u8, 2>) or C_SZ_ARR_OPT2 != 6usize { return 15i32; }
+
+    -- L1: OptionCase controls preserved in both const and runtime
+    if C_SZ_OPT_HANDLE != Type.size_of(?Handle) or C_SZ_OPT_HANDLE != 4usize { return 16i32; }
+    if not C_NICHE_HANDLE or not Type.has_niche(Handle) { return 17i32; }
+    if C_SZ_OPT_NONNULL != Type.size_of(?NonNull<u8>) or C_SZ_OPT_NONNULL != 8usize { return 18i32; }
+    if not C_NICHE_NONNULL or not Type.has_niche(NonNull<u8>) { return 19i32; }
+    if C_SZ_OPT_CPTR != Type.size_of(?c.Ptr<u8>) or C_SZ_OPT_CPTR != 8usize { return 20i32; }
+    if not C_NICHE_CPTR or not Type.has_niche(c.Ptr<u8>) { return 21i32; }
+    if C_NICHE_U8 or Type.has_niche(u8) { return 22i32; }
+    if C_NICHE_BOOL != Type.has_niche(bool) { return 24i32; }
+    if C_NICHE_PTR != Type.has_niche(*i32) { return 25i32; }
+
+    -- Cross-stage Type.needs_drop parity (Issue 0030)
+    if not C_DROP_SELF or not Type.needs_drop(HasDrop) { return 26i32; }
+    if not C_DROP_WRAP or not Type.needs_drop(WrapDrop) { return 27i32; }
+    if not C_DROP_OPT or not Type.needs_drop(?HasDrop) { return 28i32; }
+    if not C_DROP_TUP or not Type.needs_drop(Tuple<i32, HasDrop>) { return 29i32; }
+    if C_DROP_I32 or Type.needs_drop(i32) { return 77i32; }
+
+    -- L1: three-state value semantics for ??u8 & by-value Pair roundtrip
+    let inner_null: ?u8 = null;
+    let inner_some: ?u8 = 7u8;
+    let p_a = pass_pair(Pair { a: null, b: inner_null });
+    let p_b = pass_pair(Pair { a: inner_some, b: null });
+    let code = classify_opt2(p_a.a) * 100i32 + classify_opt2(p_a.b) * 10i32 + classify_opt2(p_b.a);
+    if code != 123i32 { return 23i32; }
+
+    -- L2: Unit enum tag widths (1, 2, 255, 256, 257, 258)
+    if C_SZ_SOLO != Type.size_of(Solo) or C_SZ_SOLO != 0usize { return 30i32; }
+    if C_AL_SOLO != Type.align_of(Solo) or C_AL_SOLO != 1usize { return 31i32; }
+    if C_BW_SOLO != Type.bit_width_of(Solo) or C_BW_SOLO != 0usize { return 32i32; }
+    if C_SZ_TWO != Type.size_of(Two) or C_SZ_TWO != 1usize { return 33i32; }
+    if C_SZ_U255 != Type.size_of(Unit255) or C_SZ_U255 != 1usize { return 34i32; }
+    if C_SZ_U256 != Type.size_of(Unit256) or C_SZ_U256 != 1usize { return 35i32; }
+    if C_SZ_U257 != Type.size_of(Unit257) or C_SZ_U257 != 2usize { return 36i32; }
+    if C_AL_U257 != Type.align_of(Unit257) or C_AL_U257 != 2usize { return 37i32; }
+    if C_ST_U257 != Type.stride_of(Unit257) or C_ST_U257 != 2usize { return 38i32; }
+    if C_SZ_U258 != Type.size_of(Unit258) or C_SZ_U258 != 2usize { return 39i32; }
+
+    let solo_v = pass_solo(Solo.only);
+    let solo_ok = solo_v match {
+        .only => 1i32,
+    };
+    if solo_ok != 1i32 { return 40i32; }
+
+    let u257_a = pass_u257(Unit257.v0);
+    let u257_b = pass_u257(Unit257.v256);
+    let u257_ok_a = u257_a match { .v0 => 1i32, _ => 0i32 };
+    let u257_ok_b = u257_b match { .v256 => 2i32, _ => 0i32 };
+    if u257_ok_a + u257_ok_b != 3i32 { return 41i32; }
+
+    -- L3: Payload enum sizes, alignments, field offsets, construction & matching
+    if C_SZ_PAY_BOOL != Type.size_of(PayBool) or C_SZ_PAY_BOOL != 2usize { return 50i32; }
+    if C_AL_PAY_BOOL != Type.align_of(PayBool) or C_AL_PAY_BOOL != 1usize { return 51i32; }
+    if C_SZ_PAY_U8 != Type.size_of(PayU8) or C_SZ_PAY_U8 != 2usize { return 52i32; }
+    if C_AL_PAY_U8 != Type.align_of(PayU8) or C_AL_PAY_U8 != 1usize { return 53i32; }
+    if C_SZ_PAY_U16 != Type.size_of(PayU16) or C_SZ_PAY_U16 != 4usize { return 54i32; }
+    if C_AL_PAY_U16 != Type.align_of(PayU16) or C_AL_PAY_U16 != 2usize { return 55i32; }
+    if C_SZ_PAY_U32 != Type.size_of(PayU32) or C_SZ_PAY_U32 != 8usize { return 56i32; }
+    if C_AL_PAY_U32 != Type.align_of(PayU32) or C_AL_PAY_U32 != 4usize { return 57i32; }
+    if C_SZ_PAY_U64 != Type.size_of(PayU64) or C_SZ_PAY_U64 != 16usize { return 58i32; }
+    if C_AL_PAY_U64 != Type.align_of(PayU64) or C_AL_PAY_U64 != 8usize { return 59i32; }
+    if C_SZ_PAY_PAIR != Type.size_of(PayPair) or C_SZ_PAY_PAIR != 6usize { return 60i32; }
+    if C_AL_PAY_PAIR != Type.align_of(PayPair) or C_AL_PAY_PAIR != 2usize { return 61i32; }
+    if C_SZ_SINGLE_U32 != Type.size_of(SingleU32) or C_SZ_SINGLE_U32 != 4usize { return 62i32; }
+    if C_AL_SINGLE_U32 != Type.align_of(SingleU32) or C_AL_SINGLE_U32 != 4usize { return 63i32; }
+    if C_SZ_WRAP_PAY_U8 != Type.size_of(WrapPayU8) or C_SZ_WRAP_PAY_U8 != 4usize { return 64i32; }
+    if C_OFF_WRAP_PAY_Y != Type.field_offset_of(WrapPayU8, .y) or C_OFF_WRAP_PAY_Y != 2usize { return 65i32; }
+
+    let pb_e = PayBool.empty;
+    let pb_t = PayBool.number(true);
+    let r_pb = (pb_e match { .empty => 1i32, _ => 0i32 })
+        + (pb_t match { .number(v) => if v { 2i32 } else { 0i32 }, _ => 0i32 });
+    if r_pb != 3i32 { return 66i32; }
+
+    let pu8 = pass_pay_u8(PayU8.number(42u8));
+    let pu16 = pass_pay_u16(PayU16.number(1234u16));
+    let pu32 = pass_pay_u32(PayU32.number(98765u32));
+    let pu64 = pass_pay_u64(PayU64.number(1000000u64));
+    let ps = pass_single_u32(SingleU32.only(77u32));
+    let v8 = pu8 match { .number(x) => x.as(i32), _ => 0i32 };
+    let v16 = pu16 match { .number(x) => x.as(i32), _ => 0i32 };
+    let v32 = pu32 match { .number(x) => x.as(i32), _ => 0i32 };
+    let v64 = pu64 match { .number(x) => x.as(i32), _ => 0i32 };
+    let vs = ps match { .only(x) => x.as(i32) };
+    if v8 != 42i32 or v16 != 1234i32 or v32 != 98765i32 or v64 != 1000000i32 or vs != 77i32 {
+        return 67i32;
+    }
+
+    let wp = WrapPayU8 { x: PayU8.empty, y: PayU8.number(99u8) };
+    let wx = wp.x match { .empty => 1i32, _ => 0i32 };
+    let wy = wp.y match { .number(x) => x.as(i32), _ => 0i32 };
+    if wx != 1i32 or wy != 99i32 { return 68i32; }
+
+    let pp = PayPair.pair(5u8, 300u16);
+    let r_pp = pp match { .pair(a, b) => a.as(i32) + b.as(i32), _ => 0i32 };
+    if r_pp != 305i32 { return 69i32; }
+
+    -- Q3: Tuple layout consistency across const, passthrough, sample'type, alias, runtime
+    if C_TUP_SZ != Type.size_of(Tuple<u8, u64>) or C_TUP_SZ != 16usize { return 70i32; }
+    if C_TUP_AL != Type.align_of(Tuple<u8, u64>) or C_TUP_AL != 8usize { return 71i32; }
+    if C_TUP_ST != Type.stride_of(Tuple<u8, u64>) or C_TUP_ST != 16usize { return 72i32; }
+    if C_TUP_MEAS_SZ != 16usize or C_TUP_MEAS_AL != 8usize or C_TUP_MEAS_ST != 16usize { return 73i32; }
+    if C_SAMPLE_SZ != Type.size_of(SAMPLE_TUP'type) or C_SAMPLE_SZ != 16usize { return 74i32; }
+    if C_ITEMS_TUP_SZ != Type.size_of(TupleFromItems) or C_ITEMS_TUP_SZ != 16usize { return 75i32; }
+    if C_ITEMS_TUP_AL != Type.align_of(TupleFromItems) or C_ITEMS_TUP_AL != 8usize { return 76i32; }
+
+    0i32
+}
+"#,
+    );
+
+    // 1. Verify O0 native execution
+    build_and_run_ok("issue_0016_0018_q3_o0", &source);
+
+    // 2. Verify O2 native execution
+    let case_o2 = TempCase::new("issue_0016_0018_q3_o2");
+    let entry_o2 = case_o2.write("main.fl", &source);
+    let exe_o2 = case_o2.root.join("prog_o2");
+    build_path_fcu(
+        &entry_o2,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe_o2,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O2,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect("O2 build_path_fcu must succeed");
+    let out_o2 = Command::new(&exe_o2)
+        .output()
+        .expect("execute O2 layout consistency binary");
+    assert_eq!(
+        out_o2.status.code(),
+        Some(0),
+        "O2 binary failed with exit {:?}\nstdout: {}\nstderr: {}",
+        out_o2.status.code(),
+        String::from_utf8_lossy(&out_o2.stdout),
+        String::from_utf8_lossy(&out_o2.stderr),
+    );
+
+    // 3. Verify emitted LLVM IR uses exact matching physical aggregate/scalar types!
+    let ir_bytes = luna::fcu_driver::emit_artifact_path_fcu(
+        &entry_o2,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        luna::host::fcu_codegen::SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit LLVM IR must succeed");
+    let ir = String::from_utf8_lossy(&ir_bytes);
+    assert!(
+        ir.contains("{ { i1, { i1, i8 } }, { i1, { i1, i8 } } }"),
+        "expected Pair LLVM type `{{ {{ i1, {{ i1, i8 }} }}, {{ i1, {{ i1, i8 }} }} }}` in IR"
+    );
+    assert!(
+        ir.contains("i16"),
+        "expected 257-variant Unit257 to use i16 tag in LLVM IR"
+    );
+    assert!(
+        ir.contains("{ i8, [1 x i8] }"),
+        "expected PayU8/PayBool to use `{{ i8, [1 x i8] }}` in LLVM IR"
+    );
+    assert!(
+        ir.contains("{ i8, [1 x i16] }"),
+        "expected PayU16 to use `{{ i8, [1 x i16] }}` in LLVM IR"
+    );
+    assert!(
+        ir.contains("{ i8, [1 x i32] }"),
+        "expected PayU32 to use `{{ i8, [1 x i32] }}` in LLVM IR"
+    );
+    assert!(
+        ir.contains("{ i8, [1 x i64] }"),
+        "expected PayU64 to use `{{ i8, [1 x i64] }}` in LLVM IR"
+    );
+}

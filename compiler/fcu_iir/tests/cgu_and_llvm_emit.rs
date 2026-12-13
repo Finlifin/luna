@@ -697,8 +697,7 @@ fn drop_carrier_changes_invalidate_the_callers_cache_key() {
 #[test]
 fn generic_struct_with_optional_option_case_field_uses_niche_layout() {
     use fcu::{
-        ImplHeaderData, ImplPhase, NominalHeaderData, PackageEntry, PackageFlags, Sort,
-        TypeHeadKey,
+        ImplHeaderData, ImplPhase, NominalHeaderData, PackageEntry, PackageFlags, Sort, TypeHeadKey,
     };
     use fcu_iir::{PhysicalLlvmType, lower_term_to_physical_type};
     use semantic_pool::TermKey;
@@ -746,7 +745,9 @@ fn generic_struct_with_optional_option_case_field_uses_niche_layout() {
             sort: Sort::Type,
         },
     );
-    let ptr_t = fcu.pool.intern_term(ThreadId::MAIN, &TermKey::Pointer(bound_t));
+    let ptr_t = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Pointer(bound_t));
     let ptr_field_sym = fcu.pool.intern_sym(ThreadId::MAIN, "ptr");
     let nonnull_fields = fcu
         .pool
@@ -953,7 +954,10 @@ fn generic_struct_with_optional_option_case_field_uses_niche_layout() {
         fields: vec![nonnull_phys.clone()],
         packed: false,
     };
-    assert_eq!(lower_term_to_physical_type(&fcu, holder_u64), niche_holder_phys);
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, holder_u64),
+        niche_holder_phys
+    );
     assert_eq!(
         lower_term_to_physical_type(&fcu, wrap_nonnull_u64),
         niche_holder_phys
@@ -1146,8 +1150,9 @@ fn parameterized_and_named_trait_impls_produce_distinct_fl3_symbols() {
     );
 
     let units = vec![u_lower, u_upper, u_na, u_nb, u_req, u_not_req];
-    fcu_iir::symbol::validate_definitions(&units)
-        .expect("distinct parameterized/named/conditional impls must not collide on FL3 linkage symbol");
+    fcu_iir::symbol::validate_definitions(&units).expect(
+        "distinct parameterized/named/conditional impls must not collide on FL3 linkage symbol",
+    );
 
     let syms: std::collections::HashSet<&str> = units.iter().map(|u| u.symbol.as_str()).collect();
     assert_eq!(syms.len(), units.len());
@@ -1162,4 +1167,325 @@ fn parameterized_and_named_trait_impls_produce_distinct_fl3_symbols() {
             })
             .collect();
     assert_eq!(decl_digests.len(), 6);
+}
+
+#[test]
+fn issue_0016_and_0018_q3_semantic_and_physical_layout_parity() {
+    use fcu::{NominalHeaderData, PackageEntry, PackageFlags, Sort};
+    use fcu_iir::{lower_term_to_physical_type, physical_type_size_align};
+    use semantic_pool::TermKey;
+
+    let mut fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let pkg_sym = fcu.pool.intern_sym(tid, "test_pkg");
+    let module = fcu.modules.add_module(PackageId(0), None, true, pkg_sym);
+    let pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: pkg_sym,
+        semantic_id: 1,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [0; 32],
+        root_module: module,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+
+    let tuple_head = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Tuple",
+        "builtin.Tuple",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let list_head = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "List",
+        "meta.List",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let array_head = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Array",
+        "builtin.Array",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    fcu.protocols.tuple_nf_decl = Some(tuple_head);
+
+    let assert_parity = |fcu: &Fcu, ty: TermId, expected: (u64, u64)| {
+        let mut world = fcu_iir::FcuLayoutWorld::new(fcu, tid);
+        let mut fuel = 100_000usize;
+        let sem = semantic_pool::compute_layout(&mut world, ty, &mut fuel)
+            .expect("semantic_pool::compute_layout must succeed");
+        let phys = lower_term_to_physical_type(fcu, ty);
+        let (ps, pa) = physical_type_size_align(&phys, fcu.target_pointer_bits);
+        assert_eq!(
+            (sem.size, sem.align),
+            (ps, pa),
+            "semantic layout {:?} diverged from physical layout {:?} ({:?})",
+            sem,
+            (ps, pa),
+            phys
+        );
+        assert_eq!((ps, pa), expected, "unexpected layout for {:?}", phys);
+    };
+
+    // L1: nested optionals, Pair struct with ??u8 fields, Array<??u8, 2>
+    let opt_u8 = fcu.pool.intern_term(tid, &TermKey::Optional(TermId::U8));
+    let opt2_u8 = fcu.pool.intern_term(tid, &TermKey::Optional(opt_u8));
+    let opt3_u8 = fcu.pool.intern_term(tid, &TermKey::Optional(opt2_u8));
+    let opt_bool = fcu.pool.intern_term(tid, &TermKey::Optional(TermId::BOOL));
+    let opt_never = fcu.pool.intern_term(tid, &TermKey::Optional(TermId::NEVER));
+    assert_parity(&fcu, opt_u8, (2, 1));
+    assert_parity(&fcu, opt2_u8, (3, 1));
+    assert_parity(&fcu, opt3_u8, (4, 1));
+    assert_parity(&fcu, opt_bool, (2, 1));
+    assert_parity(&fcu, opt_never, (0, 1));
+
+    let pair_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Pair",
+        "app.Pair",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let sa = fcu.pool.intern_sym(tid, "a");
+    let sb = fcu.pool.intern_sym(tid, "b");
+    let pair_fields = fcu
+        .pool
+        .alloc_extra(tid, &[sa.0, opt2_u8.0, sb.0, opt2_u8.0]);
+    fcu.decls.nominals.publish(
+        pair_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: pair_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let pair_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[],
+        },
+    );
+    assert_parity(&fcu, pair_ty, (6, 1));
+    {
+        let mut world = fcu_iir::FcuLayoutWorld::new(&fcu, tid);
+        let mut fuel = 100_000usize;
+        assert_eq!(
+            semantic_pool::compute_field_offset(&mut world, pair_ty, sb, &mut fuel).unwrap(),
+            3
+        );
+    }
+
+    let two = fcu.pool.intern_term(tid, &TermKey::ValIntI32(2));
+    let arr_opt2 = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: array_head,
+            sort: Sort::Type,
+            args: &[opt2_u8, two],
+        },
+    );
+    assert_parity(&fcu, arr_opt2, (6, 1));
+
+    // L2: unit enums at 1, 2, 255, 256, 257, 258, 65536, 65537 variants
+    for (count, expected) in [
+        (1usize, (0u64, 1u64)),
+        (2, (1, 1)),
+        (255, (1, 1)),
+        (256, (1, 1)),
+        (257, (2, 2)),
+        (258, (2, 2)),
+        (65_536, (2, 2)),
+        (65_537, (4, 4)),
+    ] {
+        let ed = reg_decl(
+            &fcu,
+            pkg,
+            module,
+            &format!("UnitEnum{count}"),
+            &format!("app.UnitEnum{count}"),
+            DeclKind::Enum,
+            DeclAttrBits::empty(),
+        );
+        let mut words = Vec::with_capacity(1 + count * 3);
+        words.push(count as u32);
+        let vname = fcu.pool.intern_sym(tid, "v");
+        for _ in 0..count {
+            words.push(vname.0);
+            words.push(0);
+            words.push(0);
+        }
+        let vslice = fcu.pool.alloc_extra(tid, &words);
+        fcu.decls.nominals.publish(
+            ed.0,
+            NominalHeaderData {
+                kind: DeclKind::Enum,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: ExtraSlice::EMPTY,
+                variants: vslice,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        let ety = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: ed,
+                args: &[],
+            },
+        );
+        assert_parity(&fcu, ety, expected);
+    }
+
+    // L3: payload enums across bool/u8/u16/u32/u64/u128 + 1-variant tagless enum
+    let s_empty = fcu.pool.intern_sym(tid, "empty");
+    let s_num = fcu.pool.intern_sym(tid, "number");
+    let s_f0 = fcu.pool.intern_sym(tid, "0");
+    for (idx, (pay_ty, expected)) in [
+        (TermId::BOOL, (2u64, 1u64)),
+        (TermId::U8, (2, 1)),
+        (TermId::U16, (4, 2)),
+        (TermId::U32, (8, 4)),
+        (TermId::U64, (16, 8)),
+        (TermId::U128, (32, 16)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ed = reg_decl(
+            &fcu,
+            pkg,
+            module,
+            &format!("Payload{idx}"),
+            &format!("app.Payload{idx}"),
+            DeclKind::Enum,
+            DeclAttrBits::empty(),
+        );
+        let vslice = fcu
+            .pool
+            .alloc_extra(tid, &[2, s_empty.0, 0, 0, s_num.0, 1, 1, s_f0.0, pay_ty.0]);
+        fcu.decls.nominals.publish(
+            ed.0,
+            NominalHeaderData {
+                kind: DeclKind::Enum,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: ExtraSlice::EMPTY,
+                variants: vslice,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        let ety = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: ed,
+                args: &[],
+            },
+        );
+        assert_parity(&fcu, ety, expected);
+    }
+
+    // Single-variant payload enum (tagless): `enum Single { only(u32) }` -> (4, 4).
+    let single_ed = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Single",
+        "app.Single",
+        DeclKind::Enum,
+        DeclAttrBits::empty(),
+    );
+    let single_vs = fcu
+        .pool
+        .alloc_extra(tid, &[1, s_num.0, 1, 1, s_f0.0, TermId::U32.0]);
+    fcu.decls.nominals.publish(
+        single_ed.0,
+        NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants: single_vs,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let single_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: single_ed,
+            args: &[],
+        },
+    );
+    assert_parity(&fcu, single_ty, (4, 4));
+
+    // Q3: Tuple NF with ValListConcat and ValNominal representations -> (16, 8).
+    let list_of_type = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: list_head,
+            sort: Sort::Type,
+            args: &[TermId::TYPE],
+        },
+    );
+    let list_concat = fcu.pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_of_type,
+            parts: &[TermId::U8, TermId::U64],
+        },
+    );
+    let tuple_concat = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_head,
+            sort: Sort::Type,
+            args: &[list_concat],
+        },
+    );
+    assert_parity(&fcu, tuple_concat, (16, 8));
+
+    let list_nom = fcu.pool.intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: list_of_type,
+            variant: None,
+            fields: &[TermId::U8, TermId::U64],
+        },
+    );
+    let tuple_nom = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_head,
+            sort: Sort::Type,
+            args: &[list_nom],
+        },
+    );
+    assert_parity(&fcu, tuple_nom, (16, 8));
 }

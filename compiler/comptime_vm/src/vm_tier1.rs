@@ -2307,15 +2307,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | comptime_intrinsic::TYPE_ALIGN_OF
             | comptime_intrinsic::TYPE_STRIDE_OF
             | comptime_intrinsic::TYPE_BIT_WIDTH_OF
-            | comptime_intrinsic::TYPE_FIELD_OFFSET_OF => {
+            | comptime_intrinsic::TYPE_FIELD_OFFSET_OF
+            | comptime_intrinsic::TYPE_HAS_NICHE
+            | comptime_intrinsic::TYPE_NEEDS_DROP => {
                 let mut args = SmallVec::<[TermId; 2]>::new();
                 for &value in arg_vals {
                     args.push(self.freeze_to_term(value, FreezeMode::MaterializeClosed)?);
                 }
                 self.eval_layout_intrinsic(op_id, &args)
-            }
-            comptime_intrinsic::TYPE_HAS_NICHE | comptime_intrinsic::TYPE_NEEDS_DROP => {
-                Ok(ComptimeVal::FALSE)
             }
             comptime_intrinsic::TYPE_VARIANT_TAG_OFFSET_OF => {
                 Ok(ComptimeVal::from_usize_small_unchecked(0))

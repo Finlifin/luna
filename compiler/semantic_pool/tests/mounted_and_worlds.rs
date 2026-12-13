@@ -148,6 +148,7 @@ struct MockWorld<'a> {
     paths: FxHashMap<DeclId, (PackageId, Vec<SymId>)>,
     global_digests: FxHashMap<GlobalRuntimeId, [u8; 32]>,
     drop_nominals: FxHashMap<TermId, bool>,
+    option_case_types: rustc_hash::FxHashSet<TermId>,
 }
 
 impl LayoutWorld for MockWorld<'_> {
@@ -161,6 +162,10 @@ impl LayoutWorld for MockWorld<'_> {
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
         self.nf_roles.get(&head).copied()
+    }
+
+    fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        self.option_case_types.contains(&ty)
     }
 
     fn nominal_implements_drop(
@@ -346,18 +351,21 @@ fn layout_and_type_id_kernels_without_nir_package() {
             content_sha256(b"std.mem.DefaultAllocator.default"),
         )]),
         drop_nominals: FxHashMap::from_iter([(vec_default, true)]),
+        option_case_types: rustc_hash::FxHashSet::default(),
     };
 
     let mut fuel = 10_000;
 
-    // Niche optimization: `?*Node` fits in 8 bytes (null pointer niche)!
+    // Without `OptionCase`, `?*Node` uses an explicit tag (`{ i1, ptr }` -> 16B, align 8),
+    // matching actual LLVM codegen; nested optionals keep every layer distinct (`??u8` = 3B).
     let opt_ptr_l = compute_layout_and_niche(&mut world, opt_ptr_node, &mut fuel).unwrap();
-    assert_eq!(opt_ptr_l.layout, TypeLayout { size: 8, align: 8 });
+    assert_eq!(opt_ptr_l.layout, TypeLayout { size: 16, align: 8 });
     assert!(opt_ptr_l.niche.is_none());
+    assert!(!compute_has_niche(&mut world, ptr_node, &mut fuel).unwrap());
 
-    // `struct Node { val: u8, next: ?*Node }` -> 16 bytes, align 8, field `next` at offset 8.
+    // `struct Node { val: u8, next: ?*Node }` -> 24 bytes, align 8, field `next` at offset 8.
     let node_l = compute_layout(&mut world, node_ty, &mut fuel).unwrap();
-    assert_eq!(node_l, TypeLayout { size: 16, align: 8 });
+    assert_eq!(node_l, TypeLayout { size: 24, align: 8 });
     assert_eq!(
         compute_field_offset(&mut world, node_ty, s_val, &mut fuel).unwrap(),
         0
@@ -366,6 +374,115 @@ fn layout_and_type_id_kernels_without_nir_package() {
         compute_field_offset(&mut world, node_ty, s_next, &mut fuel).unwrap(),
         8
     );
+
+    // With `OptionCase`, `?T` elides the outer discriminant tag (`size_of(?T) == size_of(T)`).
+    let handle_decl = DeclId(25);
+    let handle_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: handle_decl,
+            args: &[],
+        },
+    );
+    let opt_handle = pool.intern_term(tid, &TermKey::Optional(handle_ty));
+    world.nominal_kinds.insert(handle_decl, NominalKind::Struct);
+    world.nominal_layouts.insert(
+        handle_ty,
+        NominalLayoutIds::Struct(smallvec::smallvec![TermId::U64]),
+    );
+    world.option_case_types.insert(handle_ty);
+    assert_eq!(
+        compute_layout(&mut world, opt_handle, &mut fuel).unwrap(),
+        TypeLayout { size: 8, align: 8 }
+    );
+    assert!(compute_has_niche(&mut world, handle_ty, &mut fuel).unwrap());
+
+    // Nested optionals (Issue 0016 L1): `?u8`=2B, `??u8`=3B, `???u8`=4B, `?bool`=2B.
+    let opt_u8 = pool.intern_term(tid, &TermKey::Optional(TermId::U8));
+    let opt2_u8 = pool.intern_term(tid, &TermKey::Optional(opt_u8));
+    let opt3_u8 = pool.intern_term(tid, &TermKey::Optional(opt2_u8));
+    let opt_bool = pool.intern_term(tid, &TermKey::Optional(TermId::BOOL));
+    assert_eq!(
+        compute_layout(&mut world, opt_u8, &mut fuel).unwrap(),
+        TypeLayout { size: 2, align: 1 }
+    );
+    assert_eq!(
+        compute_layout(&mut world, opt2_u8, &mut fuel).unwrap(),
+        TypeLayout { size: 3, align: 1 }
+    );
+    assert_eq!(
+        compute_layout(&mut world, opt3_u8, &mut fuel).unwrap(),
+        TypeLayout { size: 4, align: 1 }
+    );
+    assert_eq!(
+        compute_layout(&mut world, opt_bool, &mut fuel).unwrap(),
+        TypeLayout { size: 2, align: 1 }
+    );
+
+    // Unit enum tag widths (Issue 0016 L2): 1->0B, 2..=256->1B, 257..=65536->2B, 65537->4B.
+    for (i, (count, expected)) in [
+        (1usize, TypeLayout { size: 0, align: 1 }),
+        (2, TypeLayout { size: 1, align: 1 }),
+        (255, TypeLayout { size: 1, align: 1 }),
+        (256, TypeLayout { size: 1, align: 1 }),
+        (257, TypeLayout { size: 2, align: 2 }),
+        (258, TypeLayout { size: 2, align: 2 }),
+        (65_536, TypeLayout { size: 2, align: 2 }),
+        (65_537, TypeLayout { size: 4, align: 4 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ed = DeclId(300 + i as u32);
+        let ety = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: ed,
+                args: &[],
+            },
+        );
+        world.nominal_kinds.insert(ed, NominalKind::Enum);
+        world
+            .nominal_layouts
+            .insert(ety, NominalLayoutIds::EnumUnit(count));
+        assert_eq!(
+            compute_layout(&mut world, ety, &mut fuel).unwrap(),
+            expected
+        );
+    }
+
+    // Payload enum layouts (Issue 0016 L3): bool/u8->2B(a1), u16->4B(a2), u32->8B(a4), u64->16B(a8).
+    for (i, (pay_ty, expected)) in [
+        (TermId::BOOL, TypeLayout { size: 2, align: 1 }),
+        (TermId::U8, TypeLayout { size: 2, align: 1 }),
+        (TermId::U16, TypeLayout { size: 4, align: 2 }),
+        (TermId::U32, TypeLayout { size: 8, align: 4 }),
+        (TermId::U64, TypeLayout { size: 16, align: 8 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ed = DeclId(320 + i as u32);
+        let ety = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: ed,
+                args: &[],
+            },
+        );
+        world.nominal_kinds.insert(ed, NominalKind::Enum);
+        world.nominal_layouts.insert(
+            ety,
+            NominalLayoutIds::EnumAggregate(vec![
+                smallvec::smallvec![],
+                smallvec::smallvec![pay_ty],
+            ]),
+        );
+        assert_eq!(
+            compute_layout(&mut world, ety, &mut fuel).unwrap(),
+            expected
+        );
+    }
 
     // By-value cycle rejected cleanly.
     assert_eq!(
@@ -407,6 +524,58 @@ fn layout_and_type_id_kernels_without_nir_package() {
     assert_eq!(
         compute_layout(&mut world, tuple_nf, &mut fuel).unwrap(),
         TypeLayout { size: 16, align: 8 }
+    );
+
+    // Canonical `ValListConcat` Tuple NF (`Tuple<.Es = [u8, u64]>`, Issue 0018 Q3).
+    let list_concat_val = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_of_type,
+            parts: &[TermId::U8, TermId::U64],
+        },
+    );
+    let tuple_nf_concat = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_decl,
+            sort: Sort::Type,
+            args: &[list_concat_val],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, tuple_nf_concat, &mut fuel).unwrap(),
+        TypeLayout { size: 16, align: 8 }
+    );
+    let empty_list_val = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_of_type,
+            parts: &[],
+        },
+    );
+    let tuple_nf_empty = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_decl,
+            sort: Sort::Type,
+            args: &[empty_list_val],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, tuple_nf_empty, &mut fuel).unwrap(),
+        TypeLayout { size: 0, align: 1 }
+    );
+    let tuple_nf_unresolved = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_decl,
+            sort: Sort::Type,
+            args: &[TermId::ANY_TYPE],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, tuple_nf_unresolved, &mut fuel),
+        Err(LayoutError::Unresolved(tuple_nf_unresolved))
     );
 
     // Array NF (`Array<u16, 5>`) -> 10 bytes, align 2.
