@@ -355,7 +355,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "graph_kit"
 entry = "src/lib.fl"
-checksum = "sha256:1b47711d49f738f67bcbfb86e4b79557fe32141984916500d9da252990720efd"
+checksum = "sha256:5f6eb503e2532657ff3d7b5f2e1e4729e92be14f556d051ebbd6b08f01dbb41d"
 dependencies = [
   "collections_ext = collections_ext 0.1.0 (../ecosystem/collections_ext)",
   "std = std (sysroot)",
@@ -593,7 +593,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "parallel_kit"
 entry = "src/lib.fl"
-checksum = "sha256:d4bef86e1246a7fa732df3d566924c4977b48772666ea7e92c856495a8789101"
+checksum = "sha256:040165797e0a08eb0390ccc65190d1b02df15e0340ee1fddeb7dfd9cb9afae4e"
 dependencies = [
   "std = std (sysroot)",
 ]
