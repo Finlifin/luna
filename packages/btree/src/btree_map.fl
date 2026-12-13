@@ -218,7 +218,10 @@ where
         *self,
         parent: *Node<K, V, .A = A, .allocator = alloc>,
         child_idx: usize,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        requires separated(self, parent),
+    {
         let t = self.min_degree.*;
         let full_id = parent.children.get(child_idx).ok_or(AllocErr.InvalidLayout)!;
         var left = self.take_node(full_id);
@@ -493,7 +496,10 @@ where
     }
 
     -- Single-pass iterative top-down deletion maintaining B-Tree invariants at every step.
-    pub fn remove(*self, key: *K) -> ?V {
+    pub fn remove(*self, key: *K) -> ?V
+    where
+        requires separated(self, key),
+    {
         return null while self.root.* == NO_NODE;
         let t = self.min_degree.*;
         var cur_id = self.root.*;
@@ -761,7 +767,11 @@ where
         hi: *K,
         inclusive_end: bool,
         out: *Vec<K, .A = A, .allocator = alloc>,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        requires separated(out, lo),
+        requires separated(out, hi),
+    {
         return while node_id == NO_NODE;
         let (is_leaf, count, start_i) = self.nodes.with_ref(node_id, |np| {
             (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index)

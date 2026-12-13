@@ -73,7 +73,7 @@ where
 pub fn drop_range(base: usize, start: usize, end: usize) where T {
     var i = start;
     while i < end {
-        let elem = unsafe { builtin.mem.raw_read(T, slot_address(base, i)) };
+        let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, i)) };
         retire_value(elem);
         i = i + 1usize;
     }

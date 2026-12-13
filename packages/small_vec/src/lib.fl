@@ -150,8 +150,11 @@ test small_vec_non_copy_strings_and_drop_safety {
         expect(spilled_sv.ref.is_spilled());
         spilled_sv.ref.truncate(2usize);
         expect(dropped == 2usize);
-        let popped = spilled_sv.ref.pop();
-        expect(popped matches _?);
+        do {
+            let popped = spilled_sv.ref.pop();
+            expect(popped matches _?);
+            expect(dropped == 2usize);
+        };
         expect(dropped == 3usize);
     };
     expect(dropped == 4usize);

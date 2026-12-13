@@ -6,7 +6,7 @@ use std.mem.{AllocErr, Allocator, Layout, RawBlock};
 
     Memory layout of an allocated `ThinVec<T>` block:
         [ ThinHeader { len, cap } | padding (if align_of(T) > align_of(ThinHeader)) | T[0..cap] ]
-    Empty `ThinVec<T>` points to `ThinSentinel.ptr` with zero heap allocation.
+    Empty `ThinVec<T>` points to static `EMPTY_SENTINEL_HEADER` with zero heap allocation.
 -}
 
 pub struct ThinHeader {
@@ -16,16 +16,13 @@ pub struct ThinHeader {
 
 derive Clone, Copy for ThinHeader;
 
-pub struct ThinSentinel {
-    const HEADER: ThinHeader = ThinHeader {
-        len: 0usize,
-        cap: 0usize,
-    };
-    pub const ptr: *ThinHeader = HEADER.ref;
-}
+static EMPTY_SENTINEL_HEADER: ThinHeader = ThinHeader {
+    len: 0usize,
+    cap: 0usize,
+};
 
 pub fn sentinel_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(ThinSentinel.ptr) }
+    unsafe { builtin.mem.ptr_addr(EMPTY_SENTINEL_HEADER.ref) }
 }
 
 pub pure fn elem_stride_fast() -> usize where T {
@@ -131,7 +128,7 @@ pub fn retire_value(value: T) where T {}
 pub fn drop_range(header_addr: usize, start: usize, end: usize) where T {
     var i = start;
     while i < end {
-        let elem = unsafe { builtin.mem.raw_read(T, slot_address(header_addr, i)) };
+        let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(header_addr, i)) };
         retire_value(elem);
         i = i + 1usize;
     }

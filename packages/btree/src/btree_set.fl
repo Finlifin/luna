@@ -69,7 +69,10 @@ where
         deliver_alloc<alloc>(self.insert_raw(value))
     }
 
-    pub fn remove(*self, value: *T) -> bool {
+    pub fn remove(*self, value: *T) -> bool
+    where
+        requires separated(self, value),
+    {
         self.inner.remove(value).is_some()
     }
 
