@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "snapshot_test",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Normalized golden snapshots, structured line changes and directory fixtures",
+    dependencies: { std: { namespace: "lang.flurry" }, diff_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../diff_kit" } },
+}
