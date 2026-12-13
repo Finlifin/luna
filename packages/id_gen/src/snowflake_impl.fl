@@ -1,4 +1,3 @@
-use builtin.math;
 use errors.IdErr;
 use std.prelude.*;
 
@@ -23,98 +22,87 @@ pub struct SnowflakeId {
 derive Clone, Copy, Eq, Ord, Hash, Debug for SnowflakeId;
 
 impl SnowflakeId {
-    pub pure fn from_u64(raw: u64) -> Self {
-        SnowflakeId { raw: raw }
-    }
+    pub pure fn from_u64(raw: u64) -> Self = SnowflakeId { raw: raw }
 
-    pub fn to_u64(*self) -> u64 {
-        self.raw.*
-    }
+    pub fn to_u64(*self) -> u64 = self.raw.*;
 
-    pub fn timestamp_delta(*self) -> u64 {
-        self.raw.*'bitvec[22..63].as(u64)
-    }
+    pub fn timestamp_delta(*self) -> u64 = self.raw.*'bitvec[22..63].as(u64);
 
-    pub fn timestamp_ms(*self, .epoch_ms: u64 = 1288834974657) -> u64 {
-        epoch_ms.wrapping_add(self.timestamp_delta())
-    }
+    pub fn timestamp_ms(*self, .epoch_ms: u64 = TWITTER_EPOCH_MS) -> u64 = epoch_ms.wrapping_add(self.timestamp_delta());
 
-    pub fn datacenter_id(*self) -> u8 {
-        self.raw.*'bitvec[17..22].as(u8)
-    }
+    pub fn datacenter_id(*self) -> u8 = self.raw.*'bitvec[17..22].as(u8);
 
-    pub fn worker_id(*self) -> u8 {
-        self.raw.*'bitvec[12..17].as(u8)
-    }
+    pub fn worker_id(*self) -> u8 = self.raw.*'bitvec[12..17].as(u8);
 
-    pub fn sequence(*self) -> u16 {
-        self.raw.*'bitvec[0..12].as(u16)
-    }
+    pub fn sequence(*self) -> u16 = self.raw.*'bitvec[0..12].as(u16);
 }
 
 pub struct SnowflakeGenerator {
     epoch_ms: u64,
     datacenter_id: u8,
     worker_id: u8,
-    has_last: bool,
-    last_timestamp_ms: u64,
-    sequence: u16,
+    last: ?SnowflakeId,
 }
 
 derive Clone, Copy, Eq, Debug for SnowflakeGenerator;
 
 impl SnowflakeGenerator {
-    pub fn new(
-        .epoch_ms: u64 = 1288834974657,
-        .datacenter_id: u8 = 0,
-        .worker_id: u8 = 0,
-    ) -> !IdErr Self {
-        let invalid_node = datacenter_id > SNOWFLAKE_MAX_DATACENTER_ID
-            or worker_id > SNOWFLAKE_MAX_WORKER_ID;
+    pub fn new(.epoch_ms: u64 = TWITTER_EPOCH_MS, .datacenter_id: u8 = 0, .worker_id: u8 = 0) -> !IdErr Self {
+        let invalid_node = datacenter_id > SNOWFLAKE_MAX_DATACENTER_ID or worker_id > SNOWFLAKE_MAX_WORKER_ID;
         return error IdErr.InvalidNodeConfig while invalid_node;
-        SnowflakeGenerator {
-            epoch_ms: epoch_ms,
-            datacenter_id: datacenter_id,
-            worker_id: worker_id,
-            has_last: false,
-            last_timestamp_ms: 0,
-            sequence: 0,
-        }
+        SnowflakeGenerator { epoch_ms: epoch_ms, datacenter_id: datacenter_id, worker_id: worker_id, last: null }
     }
 
-    pub fn epoch_ms(*self) -> u64 {
-        self.epoch_ms.*
-    }
+    pub fn epoch_ms(*self) -> u64 = self.epoch_ms.*;
 
-    pub fn datacenter_id(*self) -> u8 {
-        self.datacenter_id.*
-    }
+    pub fn datacenter_id(*self) -> u8 = self.datacenter_id.*;
 
-    pub fn worker_id(*self) -> u8 {
-        self.worker_id.*
+    pub fn worker_id(*self) -> u8 = self.worker_id.*;
+
+    fn next_sequence(*self, delta: u64) -> !IdErr u16 {
+        let prev? = self.last.* else { return 0u16; }
+        let last_delta = prev.timestamp_delta();
+        return error IdErr.ClockMovedBackwards while delta < last_delta;
+        return 0u16 while delta > last_delta;
+        let seq = prev.sequence();
+        return error IdErr.SequenceOverflow while seq == SNOWFLAKE_MAX_SEQUENCE;
+        seq + 1u16
     }
 
     pub fn next_id(*self, now_ms: u64) -> !IdErr SnowflakeId {
-        return error IdErr.ClockMovedBackwards while now_ms < self.epoch_ms.*;
-        return error IdErr.ClockMovedBackwards while self.has_last.* and now_ms < self.last_timestamp_ms.*;
-        let delta = now_ms - self.epoch_ms.*;
+        let delta? = now_ms.checked_sub(self.epoch_ms.*) else { return error IdErr.ClockMovedBackwards; }
         return error IdErr.TimestampOverflow while delta > SNOWFLAKE_MAX_TIMESTAMP_DELTA;
-
-        var seq: u16 = 0u16;
-        if self.has_last.* and now_ms == self.last_timestamp_ms.* {
-            return error IdErr.SequenceOverflow while self.sequence.* >= SNOWFLAKE_MAX_SEQUENCE;
-            seq = self.sequence.* + 1u16;
-        }
-
-        self.has_last.* = true;
-        self.last_timestamp_ms.* = now_ms;
-        self.sequence.* = seq;
-
-        let ts_bits = delta.wrapping_shl(22u32);
-        let dc_bits = self.datacenter_id.*.as(u64).wrapping_shl(17u32);
-        let wk_bits = self.worker_id.*.as(u64).wrapping_shl(12u32);
-        SnowflakeId {
-            raw: math.bit_or(math.bit_or(ts_bits, dc_bits), math.bit_or(wk_bits, seq.as(u64))),
-        }
+        let seq = self.next_sequence(delta)!;
+        let packed =
+            0u8'bitvec[0..1] ++ delta'bitvec[0..41] ++ self.datacenter_id.*'bitvec[0..5] ++ self.worker_id.*'bitvec[0..5] ++ seq'bitvec[0..12];
+        let id = SnowflakeId.from_u64(packed.as(u64));
+        self.last.* = id;
+        id
     }
+}
+
+test snowflake_max_timestamp_failure_preserves_sequence {
+    var gen = SnowflakeGenerator.new(.epoch_ms = 0, .datacenter_id = 31, .worker_id = 31)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    let last = SNOWFLAKE_MAX_TIMESTAMP_DELTA;
+    let first = gen.next_id(last)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    assumes first.to_u64() == 0x7FFFFFFFFFFFF000u64;
+    assumes gen.next_id(last + 1u64).contains_err(IdErr.TimestampOverflow);
+    assumes gen.next_id(last - 1u64).contains_err(IdErr.ClockMovedBackwards);
+    let next = gen.next_id(last)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    assumes next.to_u64() == 0x7FFFFFFFFFFFF001u64;
 }
