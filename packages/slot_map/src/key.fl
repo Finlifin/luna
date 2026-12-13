@@ -4,12 +4,12 @@
 -}
 use std.prelude.*;
 
-pub const FREE_LIST_END: u32 = 4294967295u32;
-pub const MAX_LIVE_GENERATION: u32 = 4294967295u32;
+pub const FREE_LIST_END: u32 = u32.MAX;
+pub const MAX_LIVE_GENERATION: u32 = u32.MAX;
 
-pub fn usize_to_u32_checked(v: usize) -> ?u32 {
+pub pure fn usize_to_u32_checked(v: usize) -> ?u32 {
     return null while v >= FREE_LIST_END.as(usize);
-    u32.as(TryFrom<usize>).try_from(v).ok()
+    v.as(u32)
 }
 
 pub enum SlotMapErr {
@@ -38,21 +38,15 @@ impl SlotKey {
         SlotKey { index: FREE_LIST_END, generation: 0u32 }
     }
 
-    pub pure fn is_null(self) -> bool {
-        self.generation == 0u32
-    }
+    pub pure fn is_null(self) -> bool = self.generation == 0u32;
 
-    pub pure fn is_valid_parity(self) -> bool {
-        self.generation != 0u32 and builtin.math.bit_and(self.generation, 1u32) == 1u32
-    }
+    -- The free-list terminator never names a live slot, even with an odd
+    -- generation. Reject it before a secondary map sizes its sparse table.
+    pub pure fn is_valid_parity(self) -> bool = self.index != FREE_LIST_END and self.generation'bitvec[0..1].as(u32) == 1u32;
 
-    pub pure fn index(self) -> u32 {
-        self.index
-    }
+    pub pure fn index(self) -> u32 = self.index;
 
-    pub pure fn generation(self) -> u32 {
-        self.generation
-    }
+    pub pure fn generation(self) -> u32 = self.generation;
 
     -- Lossless 64-bit packing via BitVec concatenation: high 32 bits = generation, low 32 bits = index.
     pub pure fn to_bits(self) -> u64 {
@@ -62,18 +56,12 @@ impl SlotKey {
     -- Unpacks a 64-bit representation back into `SlotKey`.
     pub pure fn from_bits(raw: u64) -> SlotKey {
         let bits = raw'bitvec;
-        SlotKey {
-            index: bits[0..32].as(u32),
-            generation: bits[32..64].as(u32),
-        }
+        SlotKey { index: bits[0..32].as(u32), generation: bits[32..64].as(u32) }
     }
 }
 
 -- Co-located `(SlotKey, V)` entry stored in dense contiguous memory.
-pub struct DenseEntry
-where
-    V,
-{
+pub struct DenseEntry where V {
     key: SlotKey,
     value: V,
 }
@@ -85,34 +73,21 @@ impl DenseEntry<V> where V {
         DenseEntry<V> { key: key, value: value }
     }
 
-    pub fn key(*self) -> SlotKey {
-        self.key.*
-    }
+    pub fn key(*self) -> SlotKey = self.key.*;
 
-    pub fn value_ptr(*self) -> &self.value *V {
-        self.value
-    }
+    pub fn value_ptr(*self) -> &self.value *V = self.value;
 
-    pub fn into_value(self) -> V {
-        self.value
-    }
+    pub fn into_value(self) -> V = self.value;
 }
 
 impl DenseEntry<V> where V :- Copy {
-    pub fn get_key(self) -> SlotKey {
-        self.key
-    }
+    pub fn get_key(self) -> SlotKey = self.key;
 
-    pub fn get_value(self) -> V {
-        self.value
-    }
+    pub fn get_value(self) -> V = self.value;
 }
 
 -- Zero-copy borrowed dense view over contiguous `Slice<DenseEntry<V>>`, implementing `AsCell`.
-pub struct DenseView
-where
-    V,
-{
+pub struct DenseView where V {
     entries: Slice<DenseEntry<V>>,
 }
 
@@ -129,29 +104,21 @@ impl DenseView<V> where V {
         DenseView<V> { entries: entries }
     }
 
-    pub fn len(self) -> usize {
-        self.entries.len()
+    pub fn len(self) -> usize = self.entries.len();
+
+    pub fn is_empty(self) -> bool = self.entries.is_empty();
+
+    -- Looking up the key borrows the entry, regardless of V's copyability.
+    pub fn key_at(self, dense_idx: usize) -> ?SlotKey {
+        let entry? = self.entries.get_ref(dense_idx) else { return null; }
+        entry.key()
     }
 
-    pub fn is_empty(self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn as_slice(self) -> &self Slice<DenseEntry<V>> {
-        self.entries
-    }
+    pub fn as_slice(self) -> &self Slice<DenseEntry<V>> = self.entries;
 }
 
 impl DenseView<V> where V :- Copy {
-    pub fn entry_at(self, dense_idx: usize) -> ?DenseEntry<V> {
-        self.entries.get(dense_idx)
-    }
+    pub fn entry_at(self, dense_idx: usize) -> ?DenseEntry<V> = self.entries.get(dense_idx);
 
-    pub fn key_at(self, dense_idx: usize) -> ?SlotKey {
-        self.entries.get(dense_idx).map(|e| e.get_key())
-    }
-
-    pub fn value_at(self, dense_idx: usize) -> ?V {
-        self.entries.get(dense_idx).map(|e| e.get_value())
-    }
+    pub fn value_at(self, dense_idx: usize) -> ?V = self.entries.get(dense_idx).map(|e| e.get_value());
 }

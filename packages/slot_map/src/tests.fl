@@ -8,11 +8,11 @@
     - Custom `ArenaAllocator` and `FixedBufferAllocator` OOM handling
     - High-frequency churn stress test verifying bounded slot_count reuse
 -}
-use key.{SlotKey, SlotMapErr};
+use key.{SlotKey, SlotMapErr, usize_to_u32_checked}
 use secondary_map.SecondaryMap;
 use slot_map.SlotMap;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, ArenaAllocator, DefaultAllocator, FixedBufferAllocator, Layout};
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use std.string.String;
 
@@ -44,6 +44,18 @@ test slot_key_bitvec_packing_and_traits {
     check(k_lo < k_hi);
 }
 
+test slot_key_reserved_index_and_generation_boundaries {
+    let limit = u32.MAX.as(usize);
+    check(usize_to_u32_checked(limit - 1usize).contains(u32.MAX - 1u32));
+    check(usize_to_u32_checked(limit).is_none());
+    check(usize_to_u32_checked(usize.MAX).is_none());
+    check(SlotKey.from_parts(u32.MAX - 1u32, u32.MAX).is_valid_parity());
+    check(not SlotKey.from_parts(0u32, u32.MAX - 1u32).is_valid_parity());
+    let reserved = SlotKey.from_bits(u64.MAX);
+    check(reserved.to_bits() == u64.MAX);
+    check(not reserved.is_valid_parity());
+}
+
 test slot_map_crud_free_list_and_aba_protection {
     var sm = SlotMap<i64>.new();
     sm.reserve(8);
@@ -65,12 +77,12 @@ test slot_map_crud_free_list_and_aba_protection {
     -- Update via set & replace_checked
     check(sm.set(k2, 250i64));
     check(sm.get(k2).contains(250i64));
-    let prev = sm.replace_checked(k2, 275i64) ! {
+    let prev = sm.replace_checked(k2, 275i64)! {
         _ => {
             check(false);
             0i64
         },
-    };
+    }
     check(prev == 250i64);
     check(sm.get(k2).contains(275i64));
 
@@ -106,10 +118,8 @@ test slot_map_crud_free_list_and_aba_protection {
     let view = sm.as_view();
     check(view.len() == 3);
     var sum: i64 = 0;
-    var i: usize = 0;
-    while i < view.len() {
-        sum = sum + view.value_at(i).unwrap_or(0i64);
-        i = i + 1;
+    for i in 0usize..view.len() {
+        sum += view.value_at(i).expect("dense index in bounds");
     }
     check(sum == 800i64);
 
@@ -130,19 +140,33 @@ test slot_map_crud_free_list_and_aba_protection {
 
 test slot_map_affine_drop_strings_and_with_ref {
     var sm = SlotMap<String>.new();
-    let s1 = String.from_str("alpha") ! { _ => { check(false); return; } };
-    let s2 = String.from_str("beta") ! { _ => { check(false); return; } };
-    let s3 = String.from_str("gamma") ! { _ => { check(false); return; } };
+    let s1 = String.from_str("alpha").expect("test allocation");
+    let s2 = String.from_str("beta").expect("test allocation");
+    let s3 = String.from_str("gamma").expect("test allocation");
 
     let k1 = sm.insert(s1);
     let k2 = sm.insert(s2);
     let k3 = sm.insert(s3);
 
+    let view = sm.as_view();
+    check(view.key_at(0).contains(k1));
+    check(view.key_at(2).contains(k3));
+    check(view.key_at(view.len()).is_none());
+
     -- In-place mutation of affine String via `with_ref`
-    let appended = sm.with_ref(k2, |sp| {
-        let _ = sp.push_str("-updated");
-        sp.len()
-    });
+    let appended =
+        sm
+            .with_ref(
+                k2,
+                |sp| {
+                    sp.push_str("-updated")! {
+                        _ => {
+                            check(false);
+                        },
+                    }
+                    sp.len()
+                },
+            );
     check(appended.contains(12usize));
     check(sm.with_ref(k2, |sp| sp.equals_str("beta-updated")).contains(true));
 
@@ -150,6 +174,7 @@ test slot_map_affine_drop_strings_and_with_ref {
     let popped = sm.remove(k1);
     check(popped.is_some());
     check(sm.len() == 2);
+    check(sm.as_view().key_at(0).contains(k3));
     check(sm.with_ref(k3, |sp| sp.equals_str("gamma")).contains(true));
     check(sm.with_ref(k2, |sp| sp.equals_str("beta-updated")).contains(true));
     check(sm.with_ref(k1, |sp| sp.len()).is_none());
@@ -172,8 +197,8 @@ test secondary_map_dense_ecs_aba_and_prune_dead {
     check(prev3.is_none());
     check(health.len() == 3);
 
-    let n1 = String.from_str("hero") ! { _ => { check(false); return; } };
-    let n2 = String.from_str("mage") ! { _ => { check(false); return; } };
+    let n1 = String.from_str("hero").expect("test allocation");
+    let n2 = String.from_str("mage").expect("test allocation");
     let _ = names.insert(e1, n1);
     let _ = names.insert(e2, n2);
 
@@ -218,10 +243,8 @@ test secondary_map_dense_ecs_aba_and_prune_dead {
     let hview = health.as_view();
     check(hview.len() == 2);
     var total_hp: i32 = 0;
-    var i: usize = 0;
-    while i < hview.len() {
-        total_hp = total_hp + hview.value_at(i).unwrap_or(0i32);
-        i = i + 1;
+    for i in 0usize..hview.len() {
+        total_hp += hview.value_at(i).expect("dense index in bounds");
     }
     check(total_hp == 180i32);
 }
@@ -233,33 +256,29 @@ test slot_map_high_frequency_churn_reuse_stress {
     var stale_keys = Vec<SlotKey>.new();
 
     -- Seed 32 live items
-    var i: u64 = 0;
-    while i < 32u64 {
+    for i in 0u64..32u64 {
         let k = sm.insert(i * 10u64);
         let _ = sec.insert(k, i * 100u64);
-        live_keys.push(k) ! { _ => { check(false); } };
-        i = i + 1u64;
+        live_keys.push(k);
     }
     check(sm.len() == 32);
     check(sm.slot_count() == 32);
 
     -- 500 cycles of remove-one / insert-one: free list must keep slot_count == 32!
     var rng: u64 = 123456789u64;
-    var round: u64 = 0;
-    while round < 500u64 {
+    for round in 0u64..500u64 {
         rng = rng.wrapping_mul(6364136223846793005u64).wrapping_add(1u64);
-        let pick = builtin.math.bit_and(rng.wrapping_shr(32), 31u64).as(usize);
-        let old_k = live_keys.get(pick).unwrap_or(SlotKey.null_key());
+        let pick = rng'bitvec[32..37].as(usize);
+        let old_k = live_keys[pick].*;
         check(sm.remove(old_k).is_some());
         check(sec.remove(old_k).is_some());
         if round < 64u64 {
-            stale_keys.push(old_k) ! { _ => { check(false); } };
+            stale_keys.push(old_k);
         }
         let val = 1000u64 + round;
         let new_k = sm.insert(val);
         let _ = sec.insert(new_k, val * 2u64);
-        let _ = live_keys.set(pick, new_k);
-        round = round + 1u64;
+        live_keys[pick].* = new_k;
     }
 
     -- Slot directory NEVER grew beyond 32 slots despite 500 churn cycles!
@@ -269,25 +288,18 @@ test slot_map_high_frequency_churn_reuse_stress {
     check(sec.len() == 32);
 
     -- Every single live key is present and matches across primary & secondary
-    var idx: usize = 0;
-    while idx < live_keys.len() {
-        if live_keys.get(idx) is k? do {
-            let v1 = sm.get(k).unwrap_or(0u64);
-            let v2 = sec.get(k).unwrap_or(0u64);
-            check(sm.contains(k));
-            check(v2 == v1 * 2u64);
-        }
-        idx = idx + 1;
+    for idx in 0usize..live_keys.len() {
+        let key = live_keys[idx].*;
+        check(sm.contains(key));
+        let primary = sm.get(key).expect("live primary key");
+        let secondary = sec.get(key).expect("live secondary key");
+        check(secondary == primary * 2u64);
     }
 
-    -- Every single recorded stale key is strictly rejected (0 ABA violations!)
-    idx = 0;
-    while idx < stale_keys.len() {
-        if stale_keys.get(idx) is sk? do {
-            check(not sm.contains(sk));
-            check(not sec.contains(sk));
-        }
-        idx = idx + 1;
+    for idx in 0usize..stale_keys.len() {
+        let key = stale_keys[idx].*;
+        check(not sm.contains(key));
+        check(not sec.contains(key));
     }
 }
 
@@ -295,65 +307,47 @@ test slot_map_custom_arena_and_fixed_buffer_allocators {
     -- 1. ArenaAllocator backing both SlotMap and SecondaryMap
     var arena = ArenaAllocator.new();
     do {
-        var sm = SlotMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16) ! {
-            _ => { check(false); return; },
-        };
-        var sec = SecondaryMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16) ! {
-            _ => { check(false); return; },
-        };
-        var all_keys = Vec<SlotKey, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(64) ! {
-            _ => { check(false); return; },
-        };
-        var i: i64 = 0;
-        while i < 64i64 {
-            let k = sm.insert(i * 3i64) ! { _ => { check(false); return; } };
-            let _ = sec.insert(k, i * 5i64) ! { _ => { check(false); return; } };
-            all_keys.push(k) ! { _ => { check(false); return; } };
-            i = i + 1i64;
+        var sm = SlotMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16).expect("test allocation");
+        var sec = SecondaryMap<i64, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(16).expect("test allocation");
+        var all_keys = Vec<SlotKey, .A = ArenaAllocator, .allocator = arena.ref>.with_capacity(64).expect("test allocation");
+        for i in 0i64..64i64 {
+            let k = sm.insert(i * 3i64).expect("test allocation");
+            let _ = sec.insert(k, i * 5i64).expect("test allocation");
+            all_keys.push(k).expect("test allocation");
         }
-        var j: usize = 0;
-        while j < all_keys.len() {
-            if builtin.math.bit_and(j, 1usize) == 0usize {
-                if all_keys.get(j) is k? do {
-                    check(sm.remove(k).is_some());
-                }
-            }
-            j = j + 1;
+        for j in 0usize..all_keys.len() {
+            continue while j % 2usize != 0usize;
+            check(sm.remove(all_keys[j].*).is_some());
         }
         check(sm.len() == 32);
         check(sec.len() == 64);
         check(sec.prune_dead(sm.ref) == 32);
         check(sec.len() == 32);
         check(arena.total_allocated() > 0);
-    };
+    }
 
     -- 2. FixedBufferAllocator verifying explicit AllocErr.OutOfMemory on SlotMap
-    let layout = Layout.new(64, 8) match {
-        l? => l,
-        null => { check(false); return; },
-    };
-    let block = DefaultAllocator.default.allocate(layout) ! {
-        _ => { check(false); return; },
-    };
+    let layout = Layout.new(64, 8).expect("eight aligned words");
+    var backing = Array<u64, 8>.from_repeat(0u64);
+
+    -- The aligned backing array outlives the allocator and all slot buffers.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
     var fba = FixedBufferAllocator.from_raw_block(block);
     do {
         var tiny = SlotMap<u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new();
         var hit_oom = false;
-        var n: u64 = 0;
-        while n < 32u64 {
+        for n in 0u64..32u64 {
             tiny.insert(n) match {
-                _! => do {},
+                _! => check(tiny.len() == n.as(usize) + 1usize),
                 error err => {
                     check(err matches AllocErr.OutOfMemory);
+                    check(tiny.len() == n.as(usize));
                     hit_oom = true;
                     break;
                 },
-            };
-            n = n + 1u64;
+            }
         }
         check(hit_oom);
-    };
-    unsafe {
-        DefaultAllocator.default.deallocate(block);
     }
+    check(fba.live_allocations() == 0usize);
 }
