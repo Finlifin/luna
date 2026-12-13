@@ -1,228 +1,127 @@
 {-
-    Low-level 64-bit word masks and portable native-width SIMD bulk bitwise
-    kernels powered by `std.simd.NativeSimd<u64>` and `BitVecUtil`.
+    Native-width SIMD set operations over initialized word slices. The same
+    target-derived constant determines the vector shape and the loop stride.
 -}
-use builtin.mem as raw_mem;
 use std.prelude.*;
-use std.simd.{NativeSimd, native_lanes};
+use std.simd.{Simd, native_lanes}
 
-pub const ALL_ONES: u64 = 0xFFFFFFFFFFFFFFFFu64;
-
-typealias WordVec = NativeSimd<u64>;
 const WORD_LANES: usize = native_lanes(u64);
+typealias WordVec = Simd<u64, WORD_LANES>;
+const WORD_BITS: usize = BitVec<64>.BITS;
 
-pub pure fn bit_not_u64(w: u64) -> u64 {
-    w'bitvec.not_bits().to_uint()
-}
+pub pure fn bit_not_u64(w: u64) -> u64 = (not w'bitvec).to_uint();
 
--- Mask with the lowest `bits` bits set (`0 <= bits <= 64`).
-pub pure fn low_mask_u64(bits: u32) -> u64 {
-    BitVec<64>.low_mask(bits.as(usize)).to_uint()
-}
+pub pure fn low_mask_u64(bits: u32) -> u64 = BitVec<64>.low_mask(bits.as(usize)).to_uint();
 
--- Mask with bits `[lo, hi)` set (`0 <= lo <= hi <= 64`).
 pub pure fn range_mask_u64(lo: u32, hi: u32) -> u64 {
-    return 0u64 while lo >= hi or lo >= 64u32;
-    BitVec<64>.low_mask(hi.as(usize)).to_uint().wrapping_sub(BitVec<64>.low_mask(lo.as(usize)).to_uint())
+    (BitVec<64>.low_mask(hi.as(usize)) and not BitVec<64>.low_mask(lo.as(usize))).to_uint()
 }
 
 pub pure fn words_for_bits(num_bits: usize) -> usize {
     return 0usize while num_bits == 0usize;
-    (num_bits - 1usize).wrapping_shr(6) + 1usize
+    (num_bits - 1usize) / WORD_BITS + 1usize
 }
 
--- Raw `u64` word load/store helpers at word index `idx`.
-pub unsafe fn load_word(base: usize, idx: usize) -> u64 {
-    raw_mem.raw_read(u64, base.wrapping_add(idx.wrapping_shl(3)))
+enum WordOp {
+    merge,
+    keep,
+    subtract,
+    toggle,
 }
 
-pub unsafe fn store_word(base: usize, idx: usize, val: u64) {
-    raw_mem.raw_write(base.wrapping_add(idx.wrapping_shl(3)), val);
-}
+derive Copy, Clone, Eq for WordOp;
 
--- Bulk fill `words` 64-bit words starting at byte address `dst` with `val`.
-pub unsafe fn bulk_fill(dst: usize, words: usize, val: u64) {
-    var i: usize = 0usize;
-    let fill_vec = WordVec.splat(val);
-    while i + WORD_LANES <= words {
-        fill_vec.store_unaligned(dst.wrapping_add(i.wrapping_shl(3)));
-        i = i + WORD_LANES;
-    }
-    while i < words {
-        store_word(dst, i, val);
-        i = i + 1usize;
+fn combine_vectors(a: WordVec, b: WordVec) -> WordVec where op: WordOp {
+    inline when {
+        op == .merge => a.bit_or(b),
+        op == .keep => a.bit_and(b),
+        op == .subtract => b.andnot(a),
+        else => a.bit_xor(b),
     }
 }
 
--- Bulk copy `words` 64-bit words from `src` to non-overlapping `dst`.
-pub unsafe fn bulk_copy(dst: usize, src: usize, words: usize) {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let off = i.wrapping_shl(3);
-        WordVec.load_unaligned(src.wrapping_add(off)).store_unaligned(dst.wrapping_add(off));
-        i = i + WORD_LANES;
-    }
-    while i < words {
-        store_word(dst, i, load_word(src, i));
-        i = i + 1usize;
+pure fn combine_words(a: u64, b: u64) -> u64 where op: WordOp {
+    inline when {
+        op == .merge => (a'bitvec or b'bitvec).to_uint(),
+        op == .keep => (a'bitvec and b'bitvec).to_uint(),
+        op == .subtract => (a'bitvec and not b'bitvec).to_uint(),
+        else => a'bitvec.xor(b'bitvec).to_uint(),
     }
 }
 
--- SIMD-accelerated in-place bitwise OR: `dst[i] |= src[i]`.
-pub unsafe fn bulk_or(dst: usize, src: usize, words: usize) {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(dst.wrapping_add(off));
-        let vb = WordVec.load_unaligned(src.wrapping_add(off));
-        va.bit_or(vb).store_unaligned(dst.wrapping_add(off));
-        i = i + WORD_LANES;
+fn load_lanes(words: Slice<u64>, start: usize) -> WordVec {
+    assumes WORD_LANES <= words.len() - start;
+
+    -- The complete vector lies inside the initialized slice.
+    unsafe { WordVec.load(words[start]) }
+}
+
+fn apply_words(dst: Slice<u64>, src: Slice<u64>) where op: WordOp {
+    let common = dst.len().min(src.len());
+    var i = 0usize;
+    while common - i >= WORD_LANES {
+        let result = combine_vectors<op>(load_lanes(dst, i), load_lanes(src, i));
+
+        -- The loop bound reserves a full vector in both slices.
+        unsafe {
+            result.store(dst[i]);
+        }
+        i += WORD_LANES;
     }
-    while i < words {
-        let a = load_word(dst, i);
-        store_word(dst, i, a.bit_or(load_word(src, i)));
-        i = i + 1usize;
+    for tail in i..common {
+        dst[tail].* = combine_words<op>(dst[tail].*, src[tail].*);
     }
 }
 
--- SIMD-accelerated in-place bitwise AND: `dst[i] &= src[i]`.
-pub unsafe fn bulk_and(dst: usize, src: usize, words: usize) {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(dst.wrapping_add(off));
-        let vb = WordVec.load_unaligned(src.wrapping_add(off));
-        va.bit_and(vb).store_unaligned(dst.wrapping_add(off));
-        i = i + WORD_LANES;
+-- Count four words at once so the hardware population counts are independent.
+fn bulk_count_ones(words: Slice<u64>) -> usize {
+    var total = 0usize;
+    var i = 0usize;
+    while words.len() - i >= 4usize {
+        let c0 = words[i].*.count_ones();
+        let c1 = words[i + 1usize].*.count_ones();
+        let c2 = words[i + 2usize].*.count_ones();
+        let c3 = words[i + 3usize].*.count_ones();
+        total += (c0 + c1 + c2 + c3).as(usize);
+        i += 4usize;
     }
-    while i < words {
-        let a = load_word(dst, i);
-        store_word(dst, i, a.bit_and(load_word(src, i)));
-        i = i + 1usize;
-    }
-}
-
--- SIMD-accelerated in-place bitwise AND-NOT: `dst[i] &= ~src[i]`.
-pub unsafe fn bulk_and_not(dst: usize, src: usize, words: usize) {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(dst.wrapping_add(off));
-        let vb = WordVec.load_unaligned(src.wrapping_add(off));
-        -- `vb.andnot(va)` computes `(~vb) & va` (`dst & ~src`).
-        vb.andnot(va).store_unaligned(dst.wrapping_add(off));
-        i = i + WORD_LANES;
-    }
-    while i < words {
-        let s = load_word(src, i);
-        store_word(dst, i, s.andnot(load_word(dst, i)));
-        i = i + 1usize;
-    }
-}
-
--- SIMD-accelerated in-place bitwise XOR: `dst[i] ^= src[i]`.
-pub unsafe fn bulk_xor(dst: usize, src: usize, words: usize) {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(dst.wrapping_add(off));
-        let vb = WordVec.load_unaligned(src.wrapping_add(off));
-        va.bit_xor(vb).store_unaligned(dst.wrapping_add(off));
-        i = i + WORD_LANES;
-    }
-    while i < words {
-        let a = load_word(dst, i);
-        store_word(dst, i, a.bit_xor(load_word(src, i)));
-        i = i + 1usize;
-    }
-}
-
--- 4x-unrolled hardware `popcnt` sum across `words` 64-bit words.
-pub unsafe fn bulk_count_ones(base: usize, words: usize) -> usize {
-    var total: usize = 0usize;
-    var i: usize = 0usize;
-    while i + 4usize <= words {
-        let p = base.wrapping_add(i.wrapping_shl(3));
-        let c0 = raw_mem.raw_read(u64, p).count_ones().as(usize);
-        let c1 = raw_mem.raw_read(u64, p.wrapping_add(8usize)).count_ones().as(usize);
-        let c2 = raw_mem.raw_read(u64, p.wrapping_add(16usize)).count_ones().as(usize);
-        let c3 = raw_mem.raw_read(u64, p.wrapping_add(24usize)).count_ones().as(usize);
-        total = total + c0 + c1 + c2 + c3;
-        i = i + 4usize;
-    }
-    while i < words {
-        total = total + load_word(base, i).count_ones().as(usize);
-        i = i + 1usize;
+    for tail in i..words.len() {
+        total += words[tail].*.count_ones().as(usize);
     }
     total
 }
 
--- Returns `true` iff every word in `base[0..words]` is zero.
-pub unsafe fn bulk_is_zero(base: usize, words: usize) -> bool {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= words {
-        let v = WordVec.load_unaligned(base.wrapping_add(i.wrapping_shl(3)));
-        return false while v.reduce_or() != 0u64;
-        i = i + WORD_LANES;
+fn bulk_is_zero(words: Slice<u64>, start: usize) -> bool {
+    var i = start;
+    while words.len() - i >= WORD_LANES {
+        return false while load_lanes(words, i).reduce_or() != 0u64;
+        i += WORD_LANES;
     }
-    while i < words {
-        return false while load_word(base, i) != 0u64;
-        i = i + 1usize;
+    for tail in i..words.len() {
+        return false while words[tail].* != 0u64;
     }
     true
 }
 
-pub unsafe fn bulk_is_subset(a: usize, a_words: usize, b: usize, b_words: usize) -> bool {
-    let common = if a_words < b_words { a_words } else { b_words };
-    var i: usize = 0usize;
-    while i + WORD_LANES <= common {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(a.wrapping_add(off));
-        let vb = WordVec.load_unaligned(b.wrapping_add(off));
-        return false while vb.andnot(va).reduce_or() != 0u64;
-        i = i + WORD_LANES;
+-- A subset has empty difference, disjoint inputs have empty intersection,
+-- and equal inputs have empty symmetric difference. Missing words are zero.
+fn result_is_empty(a: Slice<u64>, b: Slice<u64>) -> bool where op: WordOp {
+    let common = a.len().min(b.len());
+    var i = 0usize;
+    while common - i >= WORD_LANES {
+        let result = combine_vectors<op>(load_lanes(a, i), load_lanes(b, i));
+        return false while result.reduce_or() != 0u64;
+        i += WORD_LANES;
     }
-    while i < common {
-        let bw = load_word(b, i);
-        return false while bw.andnot(load_word(a, i)) != 0u64;
-        i = i + 1usize;
+    for tail in i..common {
+        return false while combine_words<op>(a[tail].*, b[tail].*) != 0u64;
     }
-    return true while a_words <= common;
-    bulk_is_zero(a.wrapping_add(common.wrapping_shl(3)), a_words - common)
-}
-
-pub unsafe fn bulk_is_disjoint(a: usize, b: usize, common: usize) -> bool {
-    var i: usize = 0usize;
-    while i + WORD_LANES <= common {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(a.wrapping_add(off));
-        let vb = WordVec.load_unaligned(b.wrapping_add(off));
-        return false while va.bit_and(vb).reduce_or() != 0u64;
-        i = i + WORD_LANES;
+    inline if op == .keep {
+        return true;
     }
-    while i < common {
-        let aw = load_word(a, i);
-        return false while aw.bit_and(load_word(b, i)) != 0u64;
-        i = i + 1usize;
+    return false while not bulk_is_zero(a, common);
+    inline if op == .subtract {
+        return true;
     }
-    true
-}
-
-pub unsafe fn bulk_equals(a: usize, a_words: usize, b: usize, b_words: usize) -> bool {
-    let common = if a_words < b_words { a_words } else { b_words };
-    var i: usize = 0usize;
-    while i + WORD_LANES <= common {
-        let off = i.wrapping_shl(3);
-        let va = WordVec.load_unaligned(a.wrapping_add(off));
-        let vb = WordVec.load_unaligned(b.wrapping_add(off));
-        return false while va.bit_xor(vb).reduce_or() != 0u64;
-        i = i + WORD_LANES;
-    }
-    while i < common {
-        return false while load_word(a, i) != load_word(b, i);
-        i = i + 1usize;
-    }
-    return bulk_is_zero(a.wrapping_add(common.wrapping_shl(3)), a_words - common) while a_words > common;
-    return bulk_is_zero(b.wrapping_add(common.wrapping_shl(3)), b_words - common) while b_words > common;
-    true
+    bulk_is_zero(b, common)
 }

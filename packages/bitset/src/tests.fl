@@ -15,6 +15,7 @@ use builtin.math;
 use run_bitmap.RunBitmap;
 use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
+use word_ops.{range_mask_u64, words_for_bits}
 
 fn check(cond: bool) {
     assumes cond;
@@ -404,4 +405,117 @@ test bitset_stress_2000_bits_and_every_bit_alignment {
         cursor = b + 1;
     }
     check(seen == total);
+}
+
+test run_bitmap_failed_split_and_union_preserve_runs {
+    let layout = Layout.new(64u64, 8u64).expect("aligned interval buffer");
+    var backing = Array<u64, 8>.from_repeat(0u64);
+
+    -- The aligned backing array outlives the allocator and its interval vector.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var runs = RunBitmap<.A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+        for i in 0usize..4usize {
+            let start = i * 10usize;
+            runs.insert_range(start, start + 6usize)! {
+                _ => std.process.abort(),
+            }
+        }
+        check(runs.set(usize.MAX).contains_err(AllocErr.InvalidLayout));
+        check(runs.clear(3usize).contains_err(AllocErr.OutOfMemory));
+        check(runs.contains(3usize));
+        check(runs.run_count() == 4usize);
+        var other = RunBitmap.new();
+        other.insert_range(5usize, 32usize).unwrap();
+        check(runs.union_with(other.ref).contains_err(AllocErr.OutOfMemory));
+        check(runs.count() == 24usize);
+        check(not runs.contains(7usize));
+
+        -- A bridge and a trim need no new space.
+        runs.insert_range(6usize, 30usize)! {
+            _ => std.process.abort(),
+        }
+        runs.remove_range(0usize, 32usize)! {
+            _ => std.process.abort(),
+        }
+        check(runs.run_count() == 1usize);
+        check(runs.count() == 4usize);
+        check(runs.first_set().contains(32usize));
+    }
+    check(fixed.live_allocations() == 0usize);
+}
+
+test run_bitmap_range_edits_match_dense_bits {
+    var runs = RunBitmap.new();
+    var bits = BitSet.new();
+    for i in 0usize..96usize {
+        let lo = i * 43usize % 150usize;
+        let hi = lo + 1usize + i % 39usize;
+        if i % 3usize == 0usize {
+            runs.remove_range(lo, hi).unwrap();
+            bits.clear_range(lo, hi);
+        } else {
+            runs.insert_range(lo, hi).unwrap();
+            bits.set_range(lo, hi);
+        }
+        check(runs.count() == bits.count());
+        for bit in 0usize..190usize {
+            check(runs.contains(bit) == bits.contains(bit));
+        }
+    }
+    runs.insert_range(0usize, usize.MAX).unwrap();
+    check(runs.count() == usize.MAX);
+    check(not runs.contains(usize.MAX));
+    check(runs.clear(usize.MAX - 1usize));
+    check(runs.last_set().contains(usize.MAX - 2usize));
+}
+
+test bitset_simd_unequal_tails_and_masks {
+    check(range_mask_u64(63u32, 64u32) == 0x8000000000000000u64);
+    check(range_mask_u64(17u32, 16u32) == 0u64);
+    check(words_for_bits(usize.MAX) == usize.MAX / 64usize + 1usize);
+    var left = BitSet.with_bits(65usize, .fill = true);
+    check(left.set_in_bounds(64usize).contains(true));
+    check(left.set_in_bounds(65usize).is_none());
+    check(left.bit_len() == 65usize);
+    var right = BitSet.with_bits(1291usize);
+    right.set_range(0usize, 65usize);
+    check(left.equals(right.ref));
+    check(right.is_subset_of(left.ref));
+    check(not right.set(1290usize));
+    check(not left.equals(right.ref));
+    check(not right.is_subset_of(left.ref));
+    check(left.is_subset_of(right.ref));
+    right.intersect_with(left.ref);
+    check(right.equals(left.ref));
+    let span = right.as_word_span();
+    check(span.next_clear(1usize) == 65usize);
+    check(span.next_set(65usize).is_none());
+    check(span.next_clear(usize.MAX) == usize.MAX);
+    check(span.next_set(usize.MAX).is_none());
+}
+
+test run_bitmap_cross_allocator_releases_replaced_buffers {
+    let layout = Layout.new(1024u64, 8u64).expect("aligned buffer");
+    var backing = Array<u64, 128>.from_repeat(0u64);
+
+    -- All of the runs and their replacement buffers borrow this array.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var bits = BitSet.with_bits(123usize, .fill = true);
+        var runs = RunBitmap<.A = FixedBufferAllocator, .allocator = fixed.ref>.from_bitset(bits.ref).unwrap();
+        var other = RunBitmap.new();
+        other.insert_range(111usize, 250usize).unwrap();
+        runs.union_with(other.ref).unwrap();
+        check(runs.count() == 250usize);
+        runs.difference_with(other.ref).unwrap();
+        check(runs.count() == 111usize);
+        var packed = runs.to_bitset().unwrap();
+        check(packed.count() == 111usize);
+        runs.intersect_with(other.ref).unwrap();
+        check(runs.is_empty());
+    }
+    check(fixed.live_allocations() == 0usize);
 }

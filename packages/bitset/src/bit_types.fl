@@ -2,17 +2,8 @@
     Error types, half-open run intervals, and borrowed word-span memory views
     for the `bitset` package.
 -}
-use builtin.math;
-use builtin.mem as raw_mem;
 use std.prelude.*;
-
-pub pure fn usize_to_u32(v: usize) -> u32 {
-    v'bitvec[0..32].as(u32)
-}
-
-pub pure fn u32_to_usize(v: u32) -> usize {
-    v.as(usize)
-}
+use word_ops.{WORD_BITS, bulk_count_ones}
 
 pub enum BitSetErr {
     IndexOutOfRange,
@@ -75,69 +66,53 @@ impl WordSpan {
         WordSpan { words: words }
     }
 
-    pub fn word_len(self) -> usize {
-        self.words.len()
-    }
+    pub fn word_len(self) -> usize = self.words.len();
 
-    pub fn is_empty(self) -> bool {
-        let n = self.words.len();
-        let base = self.words.ref.as_addr();
-        var i: usize = 0usize;
-        while i < n {
-            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
-            return false while w != 0u64;
-            i = i + 1usize;
-        }
-        true
-    }
+    pub fn is_empty(self) -> bool = self.first_set().is_none();
 
-    pub fn word(self, index: usize) -> ?u64 {
-        self.words.get(index)
-    }
+    pub fn word(self, index: usize) -> ?u64 = self.words.get(index);
 
     pub fn contains(self, bit: usize) -> bool {
-        let word_idx = bit.wrapping_shr(6);
-        return false while word_idx >= self.words.len();
-        let bit_off = math.bit_and(bit, 63usize)'bitvec[0..32].as(u32);
-        let w = unsafe {
-            raw_mem.raw_read(u64, self.words.ref.as_addr().wrapping_add(word_idx.wrapping_shl(3)))
-        };
-        math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0u64
+        let word? = self.word(bit / WORD_BITS) else { return false; }
+        (word'bitvec and BitVec<64>.from_bit(bit % WORD_BITS)).any()
     }
 
-    pub fn count_ones(self) -> usize {
-        let n = self.words.len();
-        let base = self.words.ref.as_addr();
-        var total: usize = 0usize;
-        var i: usize = 0usize;
-        while i < n {
-            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
-            total = total + w.count_ones().as(usize);
-            i = i + 1usize;
-        }
-        total
-    }
+    pub fn count_ones(self) -> usize = bulk_count_ones(self.words);
 
-    pub fn first_set(self) -> ?usize {
-        let n = self.words.len();
-        let base = self.words.ref.as_addr();
-        var i: usize = 0usize;
-        while i < n {
-            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
-            return i.wrapping_shl(6) + w.trailing_zeros().as(usize) while w != 0u64;
-            i = i + 1usize;
-        }
-        null
-    }
+    pub fn first_set(self) -> ?usize = self.next_set(0usize);
 
     pub fn last_set(self) -> ?usize {
-        let base = self.words.ref.as_addr();
-        var i = self.words.len();
+        var i = self.word_len();
         while i > 0usize {
-            i = i - 1usize;
-            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
-            return i.wrapping_shl(6) + (63u32 - w.leading_zeros()).as(usize) while w != 0u64;
+            i -= 1usize;
+            let offset? = self.words[i].*'bitvec.last_set() else { continue; }
+            return i * WORD_BITS + offset;
         }
         null
+    }
+
+    -- Inverting the words finds clear bits with the same scan. Only the
+    -- first word can include positions before the lower bound.
+    fn scan(self, from: usize, invert: bool) -> ?usize {
+        let first = from / WORD_BITS;
+        for i in first..self.word_len() {
+            var bits = self.words[i].*'bitvec;
+            if invert {
+                bits = not bits;
+            }
+            if i == first {
+                bits = bits and not BitVec<64>.low_mask(from % WORD_BITS);
+            }
+            let offset? = bits.first_set() else { continue; }
+            return i * WORD_BITS + offset;
+        }
+        null
+    }
+
+    pub fn next_set(self, from: usize) -> ?usize = self.scan(from, false);
+
+    pub fn next_clear(self, from: usize) -> usize {
+        return from while from / WORD_BITS >= self.word_len();
+        self.scan(from, true).unwrap_or(self.word_len().checked_mul(WORD_BITS).unwrap_or(usize.MAX))
     }
 }

@@ -6,9 +6,7 @@ use bit_types.{BitSetErr, WordSpan}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use word_ops.{bulk_and, bulk_and_not, bulk_count_ones, bulk_equals, bulk_is_disjoint, bulk_is_subset, bulk_is_zero, bulk_or, bulk_xor, words_for_bits}
-
-const WORD_BITS: usize = BitVec<64>.BITS;
+use word_ops.{WORD_BITS, WordOp, apply_words, bulk_count_ones, bulk_is_zero, result_is_empty, words_for_bits}
 
 pure fn bit_mask(bit: usize) -> BitVec<64> = BitVec<64>.from_bit(bit % WORD_BITS);
 
@@ -44,7 +42,7 @@ where
         BitSet<.A = A, .allocator = alloc> { words: Vec<u64, .A = A, .allocator = alloc>.new(), bit_len: 0usize }
     }
 
-    fn with_bits_raw(num_bits: usize, fill: bool) -> !AllocErr Self {
+    pub fn try_with_bits(num_bits: usize, .fill: bool = false) -> !AllocErr Self {
         let count = words_for_bits(num_bits);
         var out = Self.with_word_capacity_raw(count)!;
         out.append_words(count, fill);
@@ -57,7 +55,7 @@ where
     }
 
     pub fn with_bits(num_bits: usize, .fill: bool = false) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(Self.with_bits_raw(num_bits, fill))
+        deliver_alloc<alloc>(Self.try_with_bits(num_bits, .fill = fill))
     }
 
     fn with_word_capacity_raw(word_cap: usize) -> !AllocErr Self {
@@ -111,10 +109,16 @@ where
 
     fn set_raw(*self, bit: usize) -> !AllocErr bool {
         self.grow_to(bit.checked_add(1usize).ok_or(AllocErr.InvalidLayout)!)!;
-        let index = bit / WORD_BITS;
+        self.set_in_bounds(bit).expect("bit just reserved")
+    }
+
+    -- Non-growing update for fixed-width bitmaps. Missing positions have no old state.
+    pub fn set_in_bounds(*self, bit: usize) -> ?bool {
+        return null while bit >= self.bit_len.*;
+        let slot = self.words[bit / WORD_BITS];
+        let old = slot.*'bitvec;
         let mask = bit_mask(bit);
-        let old = self.word_as_bitvec(index);
-        self.words[index].* = (old or mask).to_uint();
+        slot.* = (old or mask).to_uint();
         (old and mask).any()
     }
 
@@ -156,15 +160,9 @@ where
     pub fn get(*self, bit: usize) -> bool = self.contains(bit);
 
     -- Hardware popcount across all packed 64-bit words.
-    pub fn count(*self) -> usize {
-        -- Each address is paired with its initialized word count.
-        unsafe { bulk_count_ones(self.words.as_addr(), self.words.len()) }
-    }
+    pub fn count(*self) -> usize = bulk_count_ones(self.as_words());
 
-    pub fn is_empty(*self) -> bool {
-        -- Each address is paired with its initialized word count.
-        unsafe { bulk_is_zero(self.words.as_addr(), self.words.len()) }
-    }
+    pub fn is_empty(*self) -> bool = bulk_is_zero(self.as_words(), 0usize);
 
     -- Fill a range of initialized words while retaining capacity.
     fn fill_words(*self, start: usize, end: usize, value: bool) {
@@ -197,39 +195,13 @@ where
 
     pub fn first_set(*self) -> ?usize = self.next_set(0usize);
 
-    pub fn last_set(*self) -> ?usize {
-        var i = self.word_len();
-        while i > 0usize {
-            i -= 1usize;
-            let offset? = self.word_as_bitvec(i).last_set() else { continue; }
-            return i * WORD_BITS + offset;
-        }
-        null
-    }
+    pub fn last_set(*self) -> ?usize = self.as_word_span().last_set();
 
-    -- `invert` makes the same scan select zero bits. Ignore positions below
-    -- `from` only in the first word.
-    fn scan(*self, from: usize, invert: bool) -> ?usize {
-        let first = from / WORD_BITS;
-        for i in first..self.word_len() {
-            var bits = self.word_as_bitvec(i);
-            if invert {
-                bits = not bits;
-            }
-            if i == first {
-                bits = bits and not BitVec<64>.low_mask(from % WORD_BITS);
-            }
-            let offset? = bits.first_set() else { continue; }
-            return i * WORD_BITS + offset;
-        }
-        null
-    }
-
-    pub fn next_set(*self, from: usize) -> ?usize = self.scan(from, false);
+    pub fn next_set(*self, from: usize) -> ?usize = self.as_word_span().next_set(from);
 
     pub fn next_clear(*self, from: usize) -> usize {
         return from while from >= self.bit_len.*;
-        self.scan(from, true).unwrap_or(self.bit_len.*)
+        self.as_word_span().next_clear(from)
     }
 
     -- Count the set bits strictly before pos.
@@ -238,7 +210,7 @@ where
         let limit = index.min(self.word_len());
 
         -- The prefix never extends past the initialized buffer.
-        let total = unsafe { bulk_count_ones(self.words.as_addr(), limit) }
+        let total = bulk_count_ones(self.as_words().slice(0usize, limit).expect("rank prefix"));
         let partial = self.word_as_bitvec(index) and BitVec<64>.low_mask(pos % WORD_BITS);
         total + partial.count_ones().as(usize)
     }
@@ -274,14 +246,14 @@ where
         self.write_masked(last, tail, bits);
     }
 
-    fn set_range_raw(*self, start: usize, end: usize) -> !AllocErr void {
+    pub fn try_set_range(*self, start: usize, end: usize) -> !AllocErr void {
         return while start >= end;
         self.grow_to(end)!;
         self.fill_range(start, end, true);
     }
 
     pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void {
-        deliver_alloc<alloc>(self.set_range_raw(start, end))
+        deliver_alloc<alloc>(self.try_set_range(start, end))
     }
 
     pub fn clear_range(*self, start: usize, end: usize) {
@@ -342,20 +314,10 @@ where
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64u32, bits.as(u64)))
     }
 
-    -- ── SIMD Word-parallel set algebra (cross-allocator compatible!) ───────
-    fn union_with_raw(*self, other: *BitSet<.A = B, .allocator = b>) -> !AllocErr void
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
-        let other_words = other.word_len();
-        self.grow_to(other.bit_len())!;
-
-        -- Both buffers contain at least other_words initialized words.
-        unsafe {
-            bulk_or(self.words.as_addr(), other.as_words_addr(), other_words);
-        }
+    -- The source remains borrowed. Only the destination can grow.
+    fn try_combine(*self, src: Slice<u64>, bits: usize) -> !AllocErr void where op: WordOp {
+        self.grow_to(bits)!;
+        apply_words<op>(self.as_words(), src);
     }
 
     pub fn union_with(*self, other: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
@@ -364,7 +326,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        deliver_alloc<alloc>(self.union_with_raw(other))
+        deliver_alloc<alloc>(self.try_combine<.merge>(other.as_words(), other.bit_len()))
     }
 
     -- Non-allocating SIMD bitwise OR over the overlapping word prefix (`min(self.word_len, other.word_len)`).
@@ -374,13 +336,8 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        let self_words = self.words.len();
-        let common = self_words.min(other.word_len());
-
-        -- The common prefix is initialized in both buffers.
-        unsafe {
-            bulk_or(self.words.as_addr(), other.as_words_addr(), common);
-        }
+        let common = self.word_len().min(other.word_len());
+        apply_words<.merge>(self.as_words(), other.as_words());
         let copied = if common == other.word_len() { other.bit_len() } else { common * WORD_BITS }
         self.bit_len.* = self.bit_len.*.max(copied);
     }
@@ -391,14 +348,9 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        let self_words = self.words.len();
-        let common = self_words.min(other.word_len());
-
-        -- The common prefix is initialized in both buffers.
-        unsafe {
-            bulk_and(self.words.as_addr(), other.as_words_addr(), common);
-        }
-        self.fill_words(common, self_words, false);
+        let common = self.word_len().min(other.word_len());
+        apply_words<.keep>(self.as_words(), other.as_words());
+        self.fill_words(common, self.word_len(), false);
     }
 
     pub fn difference_with(*self, other: *BitSet<.A = B, .allocator = b>)
@@ -407,28 +359,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        let self_words = self.words.len();
-        let common = self_words.min(other.word_len());
-
-        -- The common prefix is initialized in both buffers.
-        unsafe {
-            bulk_and_not(self.words.as_addr(), other.as_words_addr(), common);
-        }
-    }
-
-    fn sym_diff_with_raw(*self, other: *BitSet<.A = B, .allocator = b>) -> !AllocErr void
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
-        let other_words = other.word_len();
-        self.grow_to(other.bit_len())!;
-
-        -- Both buffers contain at least other_words initialized words.
-        unsafe {
-            bulk_xor(self.words.as_addr(), other.as_words_addr(), other_words);
-        }
+        apply_words<.subtract>(self.as_words(), other.as_words());
     }
 
     pub fn sym_diff_with(*self, other: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
@@ -437,7 +368,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        deliver_alloc<alloc>(self.sym_diff_with_raw(other))
+        deliver_alloc<alloc>(self.try_combine<.toggle>(other.as_words(), other.bit_len()))
     }
 
     pub fn is_subset_of(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
@@ -446,8 +377,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        -- Each address is paired with its initialized word count.
-        unsafe { bulk_is_subset(self.words.as_addr(), self.words.len(), other.as_words_addr(), other.word_len()) }
+        result_is_empty<.subtract>(self.as_words(), other.as_words())
     }
 
     pub fn is_disjoint(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
@@ -456,11 +386,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        let self_words = self.words.len();
-        let common = self_words.min(other.word_len());
-
-        -- The common prefix is initialized in both buffers.
-        unsafe { bulk_is_disjoint(self.words.as_addr(), other.as_words_addr(), common) }
+        result_is_empty<.keep>(self.as_words(), other.as_words())
     }
 
     pub fn equals(*self, other: *BitSet<.A = B, .allocator = b>) -> bool
@@ -469,8 +395,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
     {
-        -- Each address is paired with its initialized word count.
-        unsafe { bulk_equals(self.words.as_addr(), self.words.len(), other.as_words_addr(), other.word_len()) }
+        result_is_empty<.toggle>(self.as_words(), other.as_words())
     }
 
     fn try_clone_raw(*self) -> !AllocErr Self {
