@@ -1618,5 +1618,422 @@ fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// (k) Proposal 0004 Phase C: end-to-end `bounded_stack_bytes` reflection & compile-time
+/// stack-bound certification gate (`meta.runtime.bounded_stack_bytes`, `bounded_stack_bytes_for`,
+/// `verify_bounded_stack_bytes`, `require_bounded_stack_bytes`):
+/// - Capturing coroutine with `yield_val#` + OSDCU `Drop` guard stays bounded (`<= 512B`) because
+///   `perform` truncates at the delimited boundary and OSDCU runs `Drop` on `S0`;
+/// - Large-frame coroutine (`> 512B`, `<= 2048B`) passes 2048B and fails `require_bounded_stack_bytes(..., 512)`;
+/// - Recursive coroutine returns `null` and fails `require_bounded_stack_bytes(..., 65536)`.
+#[test]
+fn bounded_stack_bytes_reflection_and_compile_time_gate_e2e() {
+    let ok_source = r#"
+use std.prelude.*;
+use std.runtime.{
+    BoundedStackPool,
+    bounded_stack_bytes_for,
+    require_bounded_stack_bytes,
+    verify_bounded_stack_bytes,
+};
+
+effect yield_val(v: u32, catch k: builtin.Continuation) -> u32;
+
+struct TinyGuard {
+    counter: *u32,
+}
+
+impl Drop for TinyGuard {
+    fn drop(*self) {
+        var scratch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+        scratch[0].* = self.counter.*.*.as(u64);
+        self.counter.*.* = (scratch[0].* + 1u64).as(u32);
+    }
+}
+
+fn small_coro(p: *u32) -> #[yield_val] u32 {
+    let _g = TinyGuard { counter: p };
+    let a = yield_val(10u32)#;
+    a + 1u32
+}
+
+struct Chunk64 {
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    x4: u64, x5: u64, x6: u64, x7: u64,
+}
+
+struct Chunk256 {
+    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,
+}
+
+struct BigBuf {
+    a: Chunk256,
+    b: Chunk256,
+    c: Chunk256,
+}
+
+fn make_chunk64(s: u64) -> Chunk64 {
+    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }
+}
+
+fn make_chunk256(s: u64) -> Chunk256 {
+    Chunk256 {
+        c0: make_chunk64(s),
+        c1: make_chunk64(s),
+        c2: make_chunk64(s),
+        c3: make_chunk64(s),
+    }
+}
+
+fn big_coro(seed: u64) -> #[yield_val] u32 {
+    let buf = BigBuf {
+        a: make_chunk256(seed),
+        b: make_chunk256(seed),
+        c: make_chunk256(seed),
+    };
+    let v = yield_val(buf.a.c0.x0.as(u32))#;
+    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)
+}
+
+fn rec_coro(n: u32) -> #[yield_val] u32 {
+    if n == 0u32 {
+        yield_val(0u32)#
+    } else {
+        rec_coro(n - 1u32)# + 1u32
+    }
+}
+
+const SMALL_BYTES: usize = require_bounded_stack_bytes(small_coro, 512usize);
+const SMALL_OK: bool = verify_bounded_stack_bytes(small_coro, 512usize);
+const BIG_FITS_512: bool = verify_bounded_stack_bytes(big_coro, 512usize);
+const BIG_FITS_2048: bool = verify_bounded_stack_bytes(big_coro, 2048usize);
+const REC_IS_NULL: bool = bounded_stack_bytes_for(rec_coro) match {
+    _? => false,
+    null => true,
+};
+const REC_FITS: bool = verify_bounded_stack_bytes(rec_coro, 65536usize);
+
+pub fn main() -> i32 {
+    if SMALL_BYTES == 0usize or SMALL_BYTES > 512usize {
+        return 1i32;
+    }
+    if not SMALL_OK or BIG_FITS_512 or not BIG_FITS_2048 or not REC_IS_NULL or REC_FITS {
+        return 2i32;
+    }
+    var drops: u32 = 0u32;
+    var pool = BoundedStackPool<1024usize>.new(4usize)! { _ => abort() };
+    let res = (small_coro(drops.ref)# {
+        yield_val(v, _k) => { resume (v + 5u32); },
+    }).use(pool.ref);
+    if res != 16u32 or drops != 1u32 or pool.ref.active_slots() != 0usize {
+        return 3i32;
+    }
+    0i32
+}
+"#;
+
+    let proj = TempFcuProject::new("bounded_stack_ok", ok_source);
+    let _rep = proj.build(
+        "bounded_stack_ok_o3",
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O3,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert_exit_code(&proj.run("bounded_stack_ok_o3"), 0, "bounded_stack_ok_o3");
+
+    // Negative gate 1: `require_bounded_stack_bytes(big_coro, 512)` MUST fail at compile time!
+    let reject_small = r#"
+use std.prelude.*;
+use std.runtime.require_bounded_stack_bytes;
+
+effect yield_val(v: u32, catch k: builtin.Continuation) -> u32;
+
+struct Chunk64 {
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    x4: u64, x5: u64, x6: u64, x7: u64,
+}
+
+struct Chunk256 {
+    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,
+}
+
+struct BigBuf {
+    a: Chunk256,
+    b: Chunk256,
+    c: Chunk256,
+}
+
+fn make_chunk64(s: u64) -> Chunk64 {
+    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }
+}
+
+fn make_chunk256(s: u64) -> Chunk256 {
+    Chunk256 {
+        c0: make_chunk64(s),
+        c1: make_chunk64(s),
+        c2: make_chunk64(s),
+        c3: make_chunk64(s),
+    }
+}
+
+fn big_coro(seed: u64) -> #[yield_val] u32 {
+    let buf = BigBuf {
+        a: make_chunk256(seed),
+        b: make_chunk256(seed),
+        c: make_chunk256(seed),
+    };
+    let v = yield_val(buf.a.c0.x0.as(u32))#;
+    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)
+}
+
+const BAD: usize = require_bounded_stack_bytes(big_coro, 512usize);
+
+pub fn main() -> i32 {
+    BAD.as(i32)
+}
+"#;
+    let proj_rej1 = TempFcuProject::new("bounded_stack_rej_small", reject_small);
+    let err1 = build_path_fcu(
+        &proj_rej1.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj_rej1.cache_dir,
+        &proj_rej1.root.join("rej1"),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect_err("require_bounded_stack_bytes(big_coro, 512) must fail at compile time");
+    assert!(
+        err1.contains("smaller than statically bounded"),
+        "expected stack-bound overflow diagnostic, got:\n{err1}"
+    );
+
+    // Negative gate 2: recursive coroutine MUST fail `require_bounded_stack_bytes`!
+    let reject_rec = r#"
+use std.prelude.*;
+use std.runtime.require_bounded_stack_bytes;
+
+effect yield_val(v: u32, catch k: builtin.Continuation) -> u32;
+
+fn rec_coro(n: u32) -> #[yield_val] u32 {
+    if n == 0u32 {
+        yield_val(0u32)#
+    } else {
+        rec_coro(n - 1u32)# + 1u32
+    }
+}
+
+const BAD: usize = require_bounded_stack_bytes(rec_coro, 65536usize);
+
+pub fn main() -> i32 {
+    BAD.as(i32)
+}
+"#;
+    let proj_rej2 = TempFcuProject::new("bounded_stack_rej_rec", reject_rec);
+    let err2 = build_path_fcu(
+        &proj_rej2.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj_rej2.cache_dir,
+        &proj_rej2.root.join("rej2"),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .expect_err("require_bounded_stack_bytes(rec_coro, 65536) must fail at compile time");
+    assert!(
+        err2.contains("unbounded"),
+        "expected unbounded stack diagnostic, got:\n{err2}"
+    );
+}
+
+/// (l) Proposal 0004 Phase C: **1,000,000 (1M) simultaneously suspended lightweight coroutines**
+/// backed by contiguous-slab Zero-TLS `BoundedStackPool<1024usize>`!
+/// Verifies:
+/// - Compile-time `require_bounded_stack_bytes(tiny_coro, 1024usize)` certification;
+/// - 1,000,000 live suspended coroutines simultaneously resident (`pool.active_slots() == 1_000_000`);
+/// - Process VMA count from `/proc/self/maps` strictly `< 128` (zero per-stack `mprotect`, bypassing
+///   Linux's 65530 `vm.max_map_count` wall!);
+/// - 500,000 resumed to completion (checksum verified) + 500,000 cancelled via OSDCU `abort_raw()`
+///   with zero stack leaks (`pool.active_slots() == 0`) and zero ELF TLS symbols!
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn one_million_concurrent_bounded_stack_pool_coroutines_e2e() {
+    let source = r#"
+use std.prelude.*;
+use std.collections.Vec;
+use std.fs;
+use std.runtime.{BoundedStackPool, require_bounded_stack_bytes};
+
+effect pause_u32(v: u32, catch k: builtin.Continuation) -> u32;
+
+enum CoroState {
+    done(u32),
+    suspended(builtin.Continuation),
+}
+
+fn addr_of(p: *T) -> usize where T {
+    unsafe { builtin.mem.ptr_addr(p) }
+}
+
+fn tiny_coro(id: u32) -> #[pause_u32] CoroState {
+    let delta = pause_u32(id)#;
+    CoroState.done(id + delta)
+}
+
+const CERTIFIED_STACK: usize = require_bounded_stack_bytes(tiny_coro, 1024usize);
+
+fn spawn_one(pool: *BoundedStackPool<1024usize>, id: u32) -> CoroState {
+    (tiny_coro(id)# {
+        pause_u32(_v, k) => CoroState.suspended(k),
+    }).use(pool)
+}
+
+fn count_vmas() -> usize {
+    let raw = fs.read("/proc/self/maps") match {
+        v! => v,
+        error _ => return 999999usize,
+    };
+    let bytes = raw.ref.as_slice();
+    var lines: usize = 0usize;
+    var i: usize = 0usize;
+    while i < bytes.len() {
+        if bytes[i].* == 10u8 {
+            lines = lines + 1usize;
+        }
+        i = i + 1usize;
+    }
+    lines
+}
+
+pub fn main() -> i32 {
+    if CERTIFIED_STACK == 0usize or CERTIFIED_STACK > 1024usize {
+        return 1i32;
+    }
+
+    let total: usize = 1000000usize;
+    -- 65536 slots * 1024B = 64 MiB per contiguous slab -> 16 slabs for 1,000,000 coroutines!
+    var pool = BoundedStackPool<1024usize>.new(65536usize)! { _ => abort() };
+    var coros = Vec<builtin.Continuation>.with_capacity(total);
+
+    -- 1. Spawn and suspend ALL 1,000,000 coroutines simultaneously!
+    var i: usize = 0usize;
+    while i < total {
+        let st = spawn_one(pool.ref, i.as(u32));
+        st match {
+            CoroState.suspended(k) => {
+                coros.ref.push(k);
+            },
+            CoroState.done(_) => return 2i32,
+        };
+        i = i + 1usize;
+    }
+
+    if pool.ref.active_slots() != total {
+        return 3i32;
+    }
+
+    -- 2. Verify Linux VMA count while ALL 1,000,000 coroutines are live is strictly < 128!
+    let vmas = count_vmas();
+    if vmas == 0usize or vmas >= 128usize {
+        return 4i32;
+    }
+
+    -- 3. Resume 500,000 coroutines to completion and OSDCU-cancel the other 500,000!
+    var checksum: u64 = 0u64;
+    var expected_sum: u64 = 0u64;
+    var idx: usize = total;
+    while idx > 0usize {
+        idx = idx - 1usize;
+        let k_opt = coros.ref.pop();
+        k_opt match {
+            k? => {
+                if (idx % 2usize) == 0usize {
+                    var arg: u32 = 1u32;
+                    var out = CoroState.done(0u32);
+                    let _ = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) };
+                    out match {
+                        CoroState.done(v) => {
+                            checksum = checksum + v.as(u64);
+                            expected_sum = expected_sum + idx.as(u64) + 1u64;
+                        },
+                        CoroState.suspended(rem) => {
+                            unsafe { rem.abort_raw(); }
+                            return 5i32;
+                        },
+                    };
+                } else {
+                    unsafe { k.abort_raw(); }
+                }
+            },
+            null => return 6i32,
+        };
+    }
+
+    if checksum != expected_sum {
+        return 7i32;
+    }
+    if pool.ref.active_slots() != 0usize {
+        return 8i32;
+    }
+    0i32
+}
+"#;
+
+    let proj = TempFcuProject::new("one_million_coros", source);
+    let rep = proj.build(
+        "one_million_coros_o3",
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O3,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert_exit_code(&proj.run("one_million_coros_o3"), 0, "one_million_coros_o3");
+
+    // Verify 0 ELF TLS sections and 0 ELF TLS symbols even in the 1M-concurrency binary!
+    if let Ok(sec_out) = Command::new("readelf")
+        .args(["-S"])
+        .arg(&rep.output_path)
+        .output()
+        && sec_out.status.success()
+    {
+        let sec_txt = String::from_utf8_lossy(&sec_out.stdout);
+        assert!(
+            !sec_txt.contains(".tdata") && !sec_txt.contains(".tbss"),
+            "1M binary must not contain .tdata/.tbss sections:\n{sec_txt}"
+        );
+    }
+    if let Ok(sym_out) = Command::new("readelf")
+        .args(["-Ws"])
+        .arg(&rep.output_path)
+        .output()
+        && sym_out.status.success()
+    {
+        let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+        let tls_lines: Vec<&str> = sym_txt
+            .lines()
+            .filter(|line| line.split_whitespace().any(|tok| tok == "TLS"))
+            .collect();
+        assert!(
+            tls_lines.is_empty(),
+            "1M binary must not contain any ELF TLS symbols, found:\n{}",
+            tls_lines.join("\n")
+        );
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}

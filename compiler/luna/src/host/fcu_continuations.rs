@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 4;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 5;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -593,6 +593,8 @@ const F_BOUNDARY_NODE: u32 = 27;
 
 const F_SAVED_DROP_HEAD: u32 = 28;
 
+const F_POOL_VTABLE: u32 = 29;
+
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
 
@@ -702,6 +704,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 ptr_ty,       // 26: origin_root
                 drop_node_ty, // 27: boundary_node (OSDCU sentinel)
                 ptr_ty,       // 28: saved_drop_head
+                pool_ty,      // 29: value-copied pool vtable `{ acquire, release, ctx }`
             ],
             packed: false,
         });
@@ -2957,7 +2960,31 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let bytes_p = self.cont_field(cont, F_STACK_BYTES, "bytes_p");
         self.sink.build_store_aligned(actual_bytes, bytes_p, 8);
         let pool_p = self.cont_field(cont, F_POOL, "pool_p");
-        self.sink.build_store_aligned(pool, pool_p, 8);
+        let has_custom_pool = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, pool, null_p, "has_cpool");
+        let copy_pool_bb = self.sink.append_block(f, "copy_pool_vt");
+        let no_pool_bb = self.sink.append_block(f, "no_pool_vt");
+        let pool_done_bb = self.sink.append_block(f, "pool_vt_done");
+        self.sink
+            .build_cond_br(has_custom_pool, copy_pool_bb, no_pool_bb);
+
+        self.sink.position_at_end(copy_pool_bb);
+        // Copy `{ acquire, release, ctx }` by value into `cont->pool_vtable` so escaped
+        // continuations never retain a dangling pointer to a caller's stack-allocated vtable!
+        let vt_dst = self.cont_field(cont, F_POOL_VTABLE, "vt_dst");
+        let vt_val = self
+            .sink
+            .build_load_aligned(self.t.pool_ty, pool, 8, "vt_val");
+        self.sink.build_store_aligned(vt_val, vt_dst, 8);
+        self.sink.build_store_aligned(vt_dst, pool_p, 8);
+        self.sink.build_br(pool_done_bb);
+
+        self.sink.position_at_end(no_pool_bb);
+        self.sink.build_store_aligned(null_p, pool_p, 8);
+        self.sink.build_br(pool_done_bb);
+
+        self.sink.position_at_end(pool_done_bb);
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         let st_run = self.sink.const_int(self.t.i32_ty, STATUS_RUNNING, false);
         self.sink.build_store_aligned(st_run, status_p, 4);

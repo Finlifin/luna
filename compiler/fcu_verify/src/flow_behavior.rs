@@ -1002,21 +1002,38 @@ pub fn verify_flow_and_certify_summary(
         }
     }
 
+    // Proposal 0004 §4.2: under OSDCU, `Drop` call-chain stack depth runs on outer stack `S0`
+    // and is NOT charged to coroutine stack `S` (only the 32B `DropNode` + compact `DropFrame`
+    // header live on `S`). Capturing/Async `perform` is a delimited boundary truncation point
+    // (handled in `memory_effects.rs`), NOT an `Unbounded` trigger.
+    let drop_node_bytes: u32 = if affine.has_drop_across_unwind_point {
+        48
+    } else {
+        0
+    };
+    let frame_bytes: u32 = if mem.has_non_direct_effect || affine.has_drop_across_unwind_point {
+        local_stack_bytes
+            .saturating_add(drop_node_bytes)
+            .saturating_add(64)
+            .next_multiple_of(16)
+    } else {
+        local_stack_bytes
+    };
+
     let in_cyclic_scc = checker.oracle.is_in_cyclic_scc();
     let (stack_bytes, stack_bound_kind) = if in_cyclic_scc
         || mem.callee_stack_bound == StackBoundKind::Unbounded
         || mem.has_dynamic_call
-        || mem.has_non_direct_effect
     {
         (0, StackBoundKind::Unbounded)
     } else if unknown_local_size || mem.callee_stack_bound == StackBoundKind::UpperBounded {
         (
-            local_stack_bytes.saturating_add(mem.callee_max_stack_bytes),
+            frame_bytes.saturating_add(mem.callee_max_stack_bytes),
             StackBoundKind::UpperBounded,
         )
     } else {
         (
-            local_stack_bytes.saturating_add(mem.callee_max_stack_bytes),
+            frame_bytes.saturating_add(mem.callee_max_stack_bytes),
             StackBoundKind::ExactBounded,
         )
     };

@@ -5253,6 +5253,35 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
+            "bounded_stack_bytes" => {
+                // `builtin.bindings.bounded_stack_bytes_operation` passes `(F: Type, entry_fn: F)`;
+                // direct reflection callers may pass `(entry_fn)` alone.
+                let target = args
+                    .get(1)
+                    .copied()
+                    .or_else(|| args.first().copied())
+                    .ok_or_else(|| {
+                        VmError::InvalidOperation(
+                            "bounded_stack_bytes requires a function argument".to_string(),
+                        )
+                    })?;
+                let effective_ret_ty = if matches!(self.pool().view(_result_ty), TermData::Optional(_))
+                {
+                    _result_ty
+                } else {
+                    self.pool()
+                        .intern_term(tid, &TermKey::Optional(TermId::USIZE))
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::BoundedStackBytes,
+                    target,
+                    effective_ret_ty,
+                )
+            }
             "tuple_elem" => {
                 let elem = if args.len() >= 2 {
                     term_to_usize(self.pool(), args[1]).ok().and_then(|idx| {
