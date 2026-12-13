@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 7;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 8;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -470,6 +470,7 @@ struct RuntimeFns {
     owns_handler: LlvmFnId,
     cont_suspend: LlvmFnId,
     cont_free: LlvmFnId,
+    drop_on_root: LlvmFnId,
     dispatch_loop: LlvmFnId,
     cap_run_sized: LlvmFnId,
     cap_run_with_handlers: LlvmFnId,
@@ -536,7 +537,7 @@ const STATE_UNWINDING_CANCEL: u64 = 1 << 1;
 
 const STATE_UNWINDING_ABORT: u64 = 1 << 2;
 
-// `%flurry.cont` field indices (29 fields total).
+// `%flurry.cont` field indices (35 fields total).
 const F_SAVED_SP: u32 = 0;
 
 const F_STACK_BASE: u32 = 1;
@@ -599,6 +600,11 @@ const F_POOL_VTABLE: u32 = 29;
 // Three opaque words owned by the paired Flurry acquire/release callbacks.
 const F_POOL_RECEIPT: u32 = 30;
 
+// A synchronous request borrows its slot from S until the direct switch
+// back. These fields never overlap user suspension or pool state.
+const F_SYNC_GLUE: u32 = 33;
+const F_SYNC_SLOT: u32 = 34;
+
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
 
@@ -609,6 +615,8 @@ const STATUS_COMPLETED: u64 = 2;
 const STATUS_UNWIND_PANIC: u64 = 3;
 
 const STATUS_ABORTING: u64 = 4;
+
+const STATUS_SYNC_DROP: u64 = 5;
 
 struct RuntimeBuilder<'a, S: LlvmBuilderSink> {
     sink: &'a mut S,
@@ -712,6 +720,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i64_ty,       // 30..32: StackPoolReceipt (LP64 targets only)
                 i64_ty,
                 i64_ty,
+                ptr_ty,       // 33: synchronous Drop glue
+                ptr_ty,       // 34: synchronous Drop slot
             ],
             packed: false,
         });
@@ -887,6 +897,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i8_ty,
             ),
             cont_free: sink.define_fn("flurry_cont_free", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
+            drop_on_root: sink.define_fn(
+                "flurry_cont_drop_on_root",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty],
+                void_ty,
+            ),
             dispatch_loop: sink.define_fn(
                 "flurry_cont_dispatch_loop",
                 CallConv::C,
@@ -976,6 +992,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.emit_owns_handler();
         self.emit_cont_suspend();
         self.emit_cont_free();
+        self.emit_drop_on_root();
         self.emit_dispatch_loop();
         self.emit_cap_run_sized();
         self.emit_cap_run_wrappers();
@@ -2768,11 +2785,90 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
     }
 
+    /// Execute a normal, context-free `fastcc void(ptr)` destructor synchronously
+    /// on S0. Only the active stack may hand off to its immediate caller. Each
+    /// intermediate dispatch loop forwards the same request one level outward.
+    fn emit_drop_on_root(&mut self) {
+        let f = self.fns.drop_on_root;
+        let entry = self.sink.append_block(f, "entry");
+        let check = self.sink.append_block(f, "check_active");
+        let direct = self.sink.append_block(f, "root_drop");
+        let handoff = self.sink.append_block(f, "handoff");
+        let ctx = self.sink.fn_param(f, 0);
+        let glue = self.sink.fn_param(f, 1);
+        let slot = self.sink.fn_param(f, 2);
+        self.sink.position_at_end(entry);
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let root = self
+            .sink
+            .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+        let has_ctx = self.sink.build_icmp(LlvmCmpPred::Ne, root, null, "has_ctx");
+        self.sink.build_cond_br(has_ctx, check, direct);
+
+        self.sink.position_at_end(check);
+        let active_p = self.ctx_field(root, C_ACTIVE_CONT, "active_p");
+        let active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, active_p, 8, "active");
+        let on_cont = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, active, null, "on_cont");
+        self.sink.build_cond_br(on_cont, handoff, direct);
+
+        self.sink.position_at_end(direct);
+        self.sink.build_indirect_call_with_cc(
+            glue,
+            CallConv::FlurryFast,
+            &[slot],
+            self.t.void_ty,
+            "",
+        );
+        self.sink.build_ret_void();
+
+        self.sink.position_at_end(handoff);
+        let glue_p = self.cont_field(active, F_SYNC_GLUE, "glue_p");
+        let slot_p = self.cont_field(active, F_SYNC_SLOT, "slot_p");
+        self.sink.build_store_aligned(glue, glue_p, 8);
+        self.sink.build_store_aligned(slot, slot_p, 8);
+        let status_p = self.cont_field(active, F_STATUS, "status_p");
+        let prev_status = self
+            .sink
+            .build_load_aligned(self.t.i32_ty, status_p, 4, "prev_status");
+        let request = self.sink.const_int(self.t.i32_ty, STATUS_SYNC_DROP, false);
+        self.sink.build_store_aligned(request, status_p, 4);
+        let parent_p = self.cont_field(active, F_PARENT, "parent_p");
+        let parent = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, parent_p, 8, "parent");
+        self.sink.build_store_aligned(parent, active_p, 8);
+        let sp_p = self.cont_field(active, F_SAVED_SP, "sp_p");
+        let csp_p = self.cont_field(active, F_CALLER_SP, "csp_p");
+        let caller_sp = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, csp_p, 8, "caller_sp");
+        self.sink.build_call(
+            self.ext.ctx_switch_fn,
+            &[sp_p, caller_sp, null],
+            self.t.ptr_ty,
+            "handoff_switch",
+        );
+
+        // The caller returned directly to this frame. No user continuation
+        // was consumed, and neither evidence nor the Drop chain was detached.
+        self.sink.build_store_aligned(active, active_p, 8);
+        self.sink.build_store_aligned(prev_status, status_p, 4);
+        self.sink.build_store_aligned(null, glue_p, 8);
+        self.sink.build_store_aligned(null, slot_p, 8);
+        self.sink.build_ret_void();
+    }
+
     fn emit_dispatch_loop(&mut self) {
         // flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %root_ctx) -> ptr
         let f = self.fns.dispatch_loop;
         let entry = self.sink.append_block(f, "entry");
         let loop_bb = self.sink.append_block(f, "loop_head");
+        let sync_drop_bb = self.sink.append_block(f, "sync_drop");
+        let check_suspended_bb = self.sink.append_block(f, "check_suspended");
         let dispatch_bb = self.sink.append_block(f, "dispatch");
         let resume_bb = self.sink.append_block(f, "resume_cont");
         let trap_bb = self.sink.append_block(f, "unexpected_ctrl");
@@ -2797,6 +2893,46 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let status = self
             .sink
             .build_load_aligned(self.t.i32_ty, status_p, 4, "status");
+        let request = self.sink.const_int(self.t.i32_ty, STATUS_SYNC_DROP, false);
+        let is_drop = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, status, request, "is_drop");
+        self.sink
+            .build_cond_br(is_drop, sync_drop_bb, check_suspended_bb);
+
+        self.sink.position_at_end(sync_drop_bb);
+        let glue_p = self.cont_field(cont, F_SYNC_GLUE, "glue_p");
+        let slot_p = self.cont_field(cont, F_SYNC_SLOT, "slot_p");
+        let glue = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, glue_p, 8, "glue");
+        let slot = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, slot_p, 8, "slot");
+        // A resumed outer continuation may have rebound the inner context
+        // to a different root since this dispatch loop was first entered.
+        let inner_ctx = self.cont_field(cont, F_INNER_CTX, "inner_ctx");
+        self.sink.build_call(
+            self.fns.drop_on_root,
+            &[inner_ctx, glue, slot],
+            self.t.void_ty,
+            "",
+        );
+        let csp_p = self.cont_field(cont, F_CALLER_SP, "drop_csp_p");
+        let sp_p = self.cont_field(cont, F_SAVED_SP, "drop_sp_p");
+        let sp = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, sp_p, 8, "drop_sp");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        self.sink.build_call(
+            self.ext.ctx_switch_fn,
+            &[csp_p, sp, null],
+            self.t.ptr_ty,
+            "drop_switch",
+        );
+        self.sink.build_br(loop_bb);
+
+        self.sink.position_at_end(check_suspended_bb);
         let st_susp = self.sink.const_int(self.t.i32_ty, STATUS_SUSPENDED, false);
         let is_susp = self
             .sink
@@ -3671,6 +3807,7 @@ mod tests {
             "flurry_cont_suspend",
             "flurry_cont_free",
             "flurry_cont_dispatch_loop",
+            "flurry_cont_drop_on_root",
             "flurry_cap_run_with_handlers_sized",
             "flurry_cap_run_with_handlers",
             "flurry_cap_run_bounded_with_handlers",
