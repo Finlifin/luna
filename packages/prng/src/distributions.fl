@@ -8,16 +8,11 @@ const INV_TWO_POW_53: f64 = 1.0 / 9007199254740992.0;
 
 {- Convert a raw `u64` into an exact 53-bit uniform `f64` in `[0.0, 1.0)`. -}
 pub pure fn u64_to_unit_f64(raw: u64) -> f64 {
-    let hi26 = raw'bitvec[38..64].as(u32).as(f64);
-    let lo27 = raw'bitvec[11..38].as(u32).as(f64);
-    (hi26 * 134217728.0 + lo27) * INV_TWO_POW_53
+    raw'bitvec[11..64].as(u64).as(f64) * INV_TWO_POW_53
 }
 
 {- Unbiased Lemire nearly-divisionless integer in `[0, bound)`. -}
-pub fn next_bounded_u64(rng: *R, bound: u64) -> !PrngErr u64
-where
-    R :- RngCore,
-{
+pub fn next_bounded_u64(rng: *R, bound: u64) -> !PrngErr u64 where R :- RngCore {
     return error PrngErr.InvalidBound while bound == 0u64;
     var (l, hi) = rng.next_u64().widening_mul(bound);
     return hi while l >= bound;
@@ -31,10 +26,7 @@ where
 }
 
 {- Unbiased signed integer in `[low, high_exclusive)`. -}
-pub fn next_range_i64(rng: *R, low: i64, high_exclusive: i64) -> !PrngErr i64
-where
-    R :- RngCore,
-{
+pub fn next_range_i64(rng: *R, low: i64, high_exclusive: i64) -> !PrngErr i64 where R :- RngCore {
     return error PrngErr.InvalidRange while low >= high_exclusive;
     let low_u = low'bitvec.as(u64);
     let span = high_exclusive'bitvec.as(u64).wrapping_sub(low_u);
@@ -43,34 +35,25 @@ where
 }
 
 {- Uniform floating-point sample in `[0.0, 1.0)` with 53-bit precision. -}
-pub fn next_f64(rng: *R) -> f64
-where
-    R :- RngCore,
-{
+pub fn next_f64(rng: *R) -> f64 where R :- RngCore {
     u64_to_unit_f64(rng.next_u64())
 }
 
 {- Box-Muller transform returning two independent standard normal N(0, 1) variates. -}
-pub fn next_normal_pair(rng: *R) -> Tuple<f64, f64>
-where
-    R :- RngCore,
-{
+pub fn next_normal_pair(rng: *R) -> Tuple<f64, f64> where R :- RngCore {
     var u1 = next_f64(rng);
-    while u1 <= 0.0 {
+    while u1 == 0.0 {
         u1 = next_f64(rng);
     }
     let u2 = next_f64(rng);
-    let radius = math.sqrt<f64>(-2.0 * math.log<f64>(u1));
+    let radius = math.sqrt(-2.0 * math.log(u1));
     let theta = f64_consts.TAU * u2;
-    (radius * math.cos<f64>(theta), radius * math.sin<f64>(theta))
+    (radius * math.cos(theta), radius * math.sin(theta))
 }
 
 {- Gaussian normal variate N(mean, std_dev^2) via Box-Muller transform. -}
-pub fn next_normal(rng: *R, .mean: f64 = 0.0, .std_dev: f64 = 1.0) -> !PrngErr f64
-where
-    R :- RngCore,
-{
-    let bad = not math.isfinite<f64>(mean) or not math.isfinite<f64>(std_dev) or std_dev < 0.0;
+pub fn next_normal(rng: *R, .mean: f64 = 0.0, .std_dev: f64 = 1.0) -> !PrngErr f64 where R :- RngCore {
+    let bad = not math.isfinite(mean) or not math.isfinite(std_dev) or std_dev < 0.0;
     return error PrngErr.InvalidParameter while bad;
     return mean while std_dev == 0.0;
     let (z0, _) = next_normal_pair(rng);
@@ -78,72 +61,51 @@ where
 }
 
 {- Bernoulli trial returning `true` with probability `p` in `[0.0, 1.0]`. -}
-pub fn next_bernoulli(rng: *R, p: f64) -> !PrngErr bool
-where
-    R :- RngCore,
-{
-    return error PrngErr.InvalidParameter while not math.isfinite<f64>(p) or p < 0.0 or p > 1.0;
+pub fn next_bernoulli(rng: *R, p: f64) -> !PrngErr bool where R :- RngCore {
+    return error PrngErr.InvalidParameter while not math.isfinite(p) or p < 0.0 or p > 1.0;
     return false while p <= 0.0;
     return true while p >= 1.0;
     next_f64(rng) < p
 }
 
 {- Exponential distribution with rate `rate > 0.0` (mean `1 / rate`). -}
-pub fn next_exponential(rng: *R, rate: f64) -> !PrngErr f64
-where
-    R :- RngCore,
-{
-    return error PrngErr.InvalidParameter while not math.isfinite<f64>(rate) or rate <= 0.0;
-    -math.log<f64>(1.0 - next_f64(rng)) / rate
+pub fn next_exponential(rng: *R, rate: f64) -> !PrngErr f64 where R :- RngCore {
+    return error PrngErr.InvalidParameter while not math.isfinite(rate) or rate <= 0.0;
+    -math.log(1.0 - next_f64(rng)) / rate
 }
 
 {- Fisher-Yates in-place uniform shuffle over a contiguous slice. -}
-pub fn shuffle(rng: *R, slice: Slice<T>)
-where
-    R :- RngCore,
-    T,
-{
-    let n = slice.len();
-    return while n <= 1usize;
-    var i = n - 1usize;
-    while i > 0usize {
-        let bound = u64.as(TryFrom<usize>).try_from(i + 1usize) ! { _ => 1u64 };
-        let j_u64 = next_bounded_u64(rng, bound) ! { _ => 0u64 };
-        let j = usize.as(TryFrom<u64>).try_from(j_u64) ! { _ => 0usize };
-        let _ = slice.ref.swap(i, j);
-        i = i - 1usize;
+pub fn shuffle(rng: *R, slice: Slice<T>) where R :- RngCore, T {
+    -- Each draw has a positive bound and both swap indices are in range.
+    var remaining = slice.len();
+    while remaining > 1usize {
+        let j = next_bounded_u64(rng, remaining.as(u64)).unwrap();
+        remaining -= 1usize;
+        slice.swap(remaining, j.as(usize)).unwrap();
     }
 }
 
 {- Discrete weighted sampling returning an index proportional to `weights[i]`. -}
-pub fn weighted_index(rng: *R, weights: Slice<f64>) -> !PrngErr usize
-where
-    R :- RngCore,
-{
-    let n = weights.len();
-    return error PrngErr.InvalidWeights while n == 0usize;
-    var total: f64 = 0.0;
-    var i: usize = 0usize;
-    while i < n {
-        let w = weights.get(i).unwrap_or(-1.0);
-        return error PrngErr.InvalidWeights while not math.isfinite<f64>(w) or w < 0.0;
-        total = total + w;
-        i = i + 1usize;
-    }
-    return error PrngErr.InvalidWeights while not math.isfinite<f64>(total) or total <= 0.0;
-
-    let target = next_f64(rng) * total;
-    var acc: f64 = 0.0;
-    var last_pos: usize = 0usize;
-    var k: usize = 0usize;
-    while k < n {
-        let w = weights.get(k).unwrap_or(0.0);
+pub fn weighted_index(rng: *R, weights: Slice<f64>) -> !PrngErr usize where R :- RngCore {
+    var total = 0.0f64;
+    var last: ?usize = null;
+    for i in 0usize..weights.len() {
+        let w = weights[i].*;
+        return error PrngErr.InvalidWeights while not math.isfinite(w) or w < 0.0;
         if w > 0.0 {
-            last_pos = k;
-            acc = acc + w;
-            return k while target < acc;
+            total += w;
+            last = i;
         }
-        k = k + 1usize;
     }
-    last_pos
+    let last_positive? = last else { return error PrngErr.InvalidWeights; }
+    return error PrngErr.InvalidWeights while not math.isfinite(total);
+
+    -- A rounded target equal to the total still belongs to a positive bin.
+    let target = next_f64(rng) * total;
+    var acc = 0.0f64;
+    for i in 0usize..last_positive {
+        acc += weights[i].*;
+        return i while target < acc;
+    }
+    last_positive
 }
