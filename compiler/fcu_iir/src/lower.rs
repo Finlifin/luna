@@ -2328,6 +2328,229 @@ impl<'a> UnitLowerer<'a> {
         )
     }
 
+    /// Lower a (possibly nested) value-projection chain (`Field` / `AnonField` / `NamedField`).
+    /// When the chain is rooted at a temporary rvalue needing `Drop` (Issue 0045 Defect A),
+    /// bind the temporary into a synthetic local, project the leaf, and wrap the projection in
+    /// `CleanupScope` so the temporary (or its unmoved sibling fields) is deterministically
+    /// dropped after extracting the projected field.
+    fn lower_field_projection_chain(
+        &mut self,
+        expr: ExprId,
+        leaf_ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        enum ProjStep {
+            Field(fcu::OptDeclId, u32, TypeRef),
+            AnonField(u32, TypeRef),
+            NamedField(fcu::SymId, TypeRef),
+        }
+
+        let mut steps: SmallVec<[ProjStep; 4]> = SmallVec::new();
+        let mut cur_expr = expr;
+        for _ in 0..32 {
+            let step_ty = if cur_expr == expr {
+                leaf_ty
+            } else {
+                self.subst_type_ref_concrete(self.body.ty(cur_expr))
+            };
+            match self.body.expr_view(cur_expr) {
+                ExprView::Field {
+                    value,
+                    declaration,
+                    index,
+                } => {
+                    steps.push(ProjStep::Field(declaration, index, step_ty));
+                    cur_expr = value;
+                }
+                ExprView::AnonField { value, index, .. } => {
+                    steps.push(ProjStep::AnonField(index, step_ty));
+                    cur_expr = value;
+                }
+                ExprView::NamedField { value, name } => {
+                    let val_core = self.subst_type_ref_concrete(self.body.ty(value)).core;
+                    if matches!(self.fcu.pool.view(val_core), TermData::Pointer(_)) {
+                        break;
+                    }
+                    steps.push(ProjStep::NamedField(name, step_ty));
+                    cur_expr = value;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+
+        let root_iir = self.lower_expr(cur_expr)?;
+        let root_v_ty = self.unit.tys[root_iir.index()];
+        let root_needs_temp_drop = !matches!(self.body.expr_view(cur_expr), ExprView::Local(_))
+            && !matches!(self.fcu.pool.view(root_v_ty.core), TermData::Pointer(_))
+            && !self.is_comptime_erased_type(root_v_ty.core)
+            && self.term_needs_drop_lower(root_v_ty.core);
+
+        let emit_steps = |this: &mut Self, mut base: IirId| -> (IirId, Option<u32>) {
+            let mut first_field_idx = None;
+            for (si, step) in steps.iter().enumerate() {
+                match *step {
+                    ProjStep::Field(decl, index, step_ty) => {
+                        if si == 0 {
+                            first_field_idx = Some(index);
+                        }
+                        let extra_idx = this.unit.extra.len() as u32;
+                        this.unit.extra.extend_from_slice(&[decl.0, index]);
+                        base = this.unit.push_inst(
+                            IirOp::Field,
+                            pack2(base.0, extra_idx),
+                            step_ty,
+                            span,
+                        );
+                    }
+                    ProjStep::AnonField(index, step_ty) => {
+                        if si == 0 {
+                            first_field_idx = Some(index);
+                        }
+                        base = this.unit.push_inst(
+                            IirOp::AnonField,
+                            pack2(base.0, index),
+                            step_ty,
+                            span,
+                        );
+                    }
+                    ProjStep::NamedField(name, step_ty) => {
+                        let base_ty = this.unit.tys[base.index()].core;
+                        if let Some((decl, fidx)) = this.find_named_field_index(base_ty, name) {
+                            if si == 0 {
+                                first_field_idx = Some(fidx);
+                            }
+                            let extra_idx = this.unit.extra.len() as u32;
+                            this.unit.extra.extend_from_slice(&[decl.0, fidx]);
+                            base = this.unit.push_inst(
+                                IirOp::Field,
+                                pack2(base.0, extra_idx),
+                                step_ty,
+                                span,
+                            );
+                        } else {
+                            base = this.unit.push_inst(IirOp::Unit, 0, step_ty, span);
+                        }
+                    }
+                }
+            }
+            (base, first_field_idx)
+        };
+
+        if !root_needs_temp_drop {
+            let (proj, _) = emit_steps(self, root_iir);
+            return Ok(proj);
+        }
+
+        let tmp = self.alloc_temp_local(root_v_ty);
+        let let_id = self.unit.push_inst(
+            IirOp::Let,
+            pack2(tmp.0, root_iir.0),
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let loc_ref = self
+            .unit
+            .push_inst(IirOp::Local, tmp.0 as u64, root_v_ty, span);
+        let (proj_id, first_field_idx) = emit_steps(self, loc_ref);
+
+        let mut drops: SmallVec<[IirId; 4]> = SmallVec::new();
+        if !self.term_needs_drop_lower(leaf_ty.core) {
+            // Projected leaf does not transfer ownership of a droppable value: drop whole temp.
+            drops.push(self.emit_temp_local_drop(tmp, root_v_ty, span));
+        } else if let Some(moved_fi) = first_field_idx {
+            // Projected leaf moved out of field `moved_fi`: drop remaining droppable sibling fields
+            // in LIFO reverse order without double-dropping `moved_fi`.
+            let sibling_tys: SmallVec<[TermId; 8]> = match self.fcu.pool.view(root_v_ty.core) {
+                TermData::Tuple(elems) => elems.into_iter().collect(),
+                TermData::Record(fields) => fields.into_iter().map(|(_, ft)| ft).collect(),
+                TermData::Nominal { decl, args } => {
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    let mut out = SmallVec::new();
+                    if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                        for chunk in self.fcu.pool.extra_slice(hdr.fields).chunks_exact(2) {
+                            let ft = if arg_vec.is_empty() {
+                                TermId(chunk[1])
+                            } else {
+                                semantic_pool::subst_term(
+                                    &self.fcu.pool,
+                                    self.tid,
+                                    TermId(chunk[1]),
+                                    0,
+                                    &arg_vec,
+                                )
+                            };
+                            out.push(ft);
+                        }
+                    }
+                    out
+                }
+                _ => SmallVec::new(),
+            };
+            let local_ptr_ty = self
+                .fcu
+                .pool
+                .intern_term(self.tid, &TermKey::Pointer(root_v_ty.core));
+            for (fi, ft) in sibling_tys.into_iter().enumerate().rev() {
+                if fi as u32 == moved_fi || !self.term_needs_drop_lower(ft) {
+                    continue;
+                }
+                let drop_env_shape = if max_runtime_hole_index(&self.fcu.pool, ft, 0).is_some() {
+                    self.infer_env_shape_for_type(TypeRef::new(ft, root_v_ty.env))
+                } else {
+                    RuntimeEnvShapeId::EMPTY
+                };
+                let glue_idx = self.register_drop_glue(DropGlueRoot::new(ft, drop_env_shape));
+                let field_ptr_ty = self.fcu.pool.intern_term(self.tid, &TermKey::Pointer(ft));
+                let loc_val = self
+                    .unit
+                    .push_inst(IirOp::Local, tmp.0 as u64, root_v_ty, span);
+                let loc_addr = self.unit.push_inst(
+                    IirOp::AddressOf,
+                    loc_val.0 as u64,
+                    TypeRef::new(local_ptr_ty, root_v_ty.env),
+                    span,
+                );
+                let fptr = self.unit.push_inst(
+                    IirOp::PtrAnonField,
+                    pack2(loc_addr.0, fi as u32),
+                    TypeRef::from_closed(field_ptr_ty),
+                    span,
+                );
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit.extra.extend_from_slice(&[fptr.0, ft.0, glue_idx]);
+                let drop_id = self.unit.push_inst(
+                    IirOp::DropCallPtr,
+                    pack_sub(CleanupActionKind::DropPartialField as u8, extra_idx),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                drops.push(drop_id);
+            }
+        }
+
+        let body_id = if drops.is_empty() {
+            proj_id
+        } else {
+            let scope_extra = self.unit.extra.len() as u32;
+            self.unit.extra.push(drops.len() as u32);
+            for d in drops {
+                self.unit.extra.push(d.0);
+            }
+            self.unit.push_inst(
+                IirOp::CleanupScope,
+                pack2(proj_id.0, scope_extra),
+                leaf_ty,
+                span,
+            )
+        };
+        let blk_extra = self.unit.extra.len() as u32;
+        self.unit.extra.extend_from_slice(&[1, let_id.0]);
+        Ok(self
+            .unit
+            .push_inst(IirOp::Block, pack2(body_id.0, blk_extra), leaf_ty, span))
+    }
+
     fn term_needs_drop_lower(&self, ty: TermId) -> bool {
         term_needs_drop_iir(self.fcu, ty, 0)
     }
@@ -4239,23 +4462,8 @@ impl<'a> UnitLowerer<'a> {
                     span,
                 ))
             }
-            ExprView::Field {
-                value,
-                declaration,
-                index,
-            } => {
-                let v = self.lower_expr(value)?;
-                let extra_idx = self.unit.extra.len() as u32;
-                self.unit.extra.extend_from_slice(&[declaration.0, index]);
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::Field, pack2(v.0, extra_idx), ty, span))
-            }
-            ExprView::AnonField { value, index, .. } => {
-                let v = self.lower_expr(value)?;
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::AnonField, pack2(v.0, index), ty, span))
+            ExprView::Field { .. } | ExprView::AnonField { .. } => {
+                self.lower_field_projection_chain(expr_id, ty, span)
             }
             ExprView::Closure {
                 body,
@@ -4750,27 +4958,25 @@ impl<'a> UnitLowerer<'a> {
                     .push_inst(IirOp::LitBool, (lt == rt) as u64, ty, span))
             }
             ExprView::NamedField { value, name } => {
-                let v = self.lower_expr(value)?;
-                let val_ty = self.unit.tys[v.index()].core;
-                let inner = match self.fcu.pool.view(val_ty) {
-                    TermData::Pointer(p) => p,
-                    _ => val_ty,
-                };
-                if let Some((decl, fidx)) = self.find_named_field_index(inner, name) {
-                    let is_ptr = matches!(self.fcu.pool.view(val_ty), TermData::Pointer(_));
-                    let extra_idx = self.unit.extra.len() as u32;
-                    self.unit.extra.extend_from_slice(&[decl.0, fidx]);
-                    if is_ptr {
+                let raw_val_ty = self.subst_type_ref_concrete(self.body.ty(value)).core;
+                if matches!(self.fcu.pool.view(raw_val_ty), TermData::Pointer(_)) {
+                    let v = self.lower_expr(value)?;
+                    let val_ty = self.unit.tys[v.index()].core;
+                    let inner = match self.fcu.pool.view(val_ty) {
+                        TermData::Pointer(p) => p,
+                        _ => val_ty,
+                    };
+                    if let Some((decl, fidx)) = self.find_named_field_index(inner, name) {
+                        let extra_idx = self.unit.extra.len() as u32;
+                        self.unit.extra.extend_from_slice(&[decl.0, fidx]);
                         Ok(self
                             .unit
                             .push_inst(IirOp::PtrField, pack2(v.0, extra_idx), ty, span))
                     } else {
-                        Ok(self
-                            .unit
-                            .push_inst(IirOp::Field, pack2(v.0, extra_idx), ty, span))
+                        Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
                     }
                 } else {
-                    Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
+                    self.lower_field_projection_chain(expr_id, ty, span)
                 }
             }
             ExprView::AssertReachability { value, .. } => self.lower_expr(value),

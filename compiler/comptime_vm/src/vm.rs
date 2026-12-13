@@ -1397,6 +1397,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             ExprView::LitF32(b) => Ok(EvalFlow::Value(ComptimeVal::from_f32_bits(b))),
             ExprView::LitF64(b) => Ok(EvalFlow::Value(self.arena.from_f64_bits(b)?)),
             ExprView::LitI64(v) => {
+                if let TermData::Primitive(Primitive::BitVec(w)) = self.pool().view(ty) {
+                    if v < 0 {
+                        return Err(VmError::InvalidOperation(format!(
+                            "negative literal {v} cannot be represented as BitVec<{w}>"
+                        )));
+                    }
+                    let bv = crate::val_ops::bitvec_from_u64(w, v as u64, &mut self.budget)?;
+                    return Ok(EvalFlow::Value(self.arena.alloc_bitvec(&bv)?));
+                }
                 let dom = IntDomain::from_type_term(self.pool(), ty);
                 let val = match dom {
                     IntDomain::I8 if i8::try_from(v).is_ok() => ComptimeVal::from_i8(v as i8),
@@ -1417,6 +1426,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(val))
             }
             ExprView::LitU64(v) => {
+                if let TermData::Primitive(Primitive::BitVec(w)) = self.pool().view(ty) {
+                    let bv = crate::val_ops::bitvec_from_u64(w, v, &mut self.budget)?;
+                    return Ok(EvalFlow::Value(self.arena.alloc_bitvec(&bv)?));
+                }
                 let dom = IntDomain::from_type_term(self.pool(), ty);
                 let val = match dom {
                     IntDomain::U8 if u8::try_from(v).is_ok() => ComptimeVal::from_u8(v as u8),
@@ -2374,8 +2387,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let res =
-                    eval_bit_index_val(&mut self.arena, self.host.pool(), &mut self.budget, v, i)?;
+                let res = eval_bit_index_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    v,
+                    i,
+                    ty == TermId::BOOL,
+                )?;
                 Ok(EvalFlow::Value(res))
             }
             ExprView::BitConcat(l_e, r_e) => {

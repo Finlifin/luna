@@ -2862,6 +2862,7 @@ mod imp {
 
             let (name, val): (&str, u64) = match attr {
                 LlvmFnAttr::NoUnwind => ("nounwind", 0),
+                LlvmFnAttr::NoReturn => ("noreturn", 0),
                 LlvmFnAttr::WillReturn => ("willreturn", 0),
                 LlvmFnAttr::NoFree => ("nofree", 0),
                 LlvmFnAttr::NoSync => ("nosync", 0),

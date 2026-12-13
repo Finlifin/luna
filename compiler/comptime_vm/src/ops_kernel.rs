@@ -588,6 +588,10 @@ pub fn eval_pending_num(
         if negative {
             int = int.negated();
         }
+        if let TermData::Primitive(Primitive::BitVec(w)) = pool.view(target_ty) {
+            let bv = budget.with_runtime_budget(|b| int.to_bitvec(w as usize, b))?;
+            return Ok(bitvec_to_term(pool, tid, &bv));
+        }
         return Ok(integer_to_term(pool, tid, &int));
     }
     let lit = budget.with_runtime_budget(|b| DecimalLiteral::parse(text, b))?;

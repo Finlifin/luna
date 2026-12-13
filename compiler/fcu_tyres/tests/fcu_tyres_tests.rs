@@ -2086,3 +2086,300 @@ fn local_overlay_named_mounts_parameter_routing_and_super_trait_capabilities() {
         }) if s == trait_ord
     ));
 }
+
+#[test]
+fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::empty());
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let trait_dual = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Dual",
+    );
+    let pair_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Pair",
+    );
+    let tag_a_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "TagA",
+    );
+    let tag_b_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "TagB",
+    );
+    let tag_a = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: tag_a_decl,
+            args: &[],
+        },
+    );
+    let tag_b = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: tag_b_decl,
+            args: &[],
+        },
+    );
+    let bound0 = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let pair_a_t = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[tag_a, bound0],
+        },
+    );
+    let pair_u_b = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[bound0, tag_b],
+        },
+    );
+    let one_ty_param = encode_param_decls(pool, tid, &[ParamDecl::ty()]);
+
+    // C25-A: Cross-phase equal-precision overlap `Pair<TagA, T>` (Runtime) vs `Pair<U, TagB>` (Comptime).
+    let impl_a_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_pair_a_rt",
+    );
+    fcu.decls.impls.publish(
+        impl_a_rt.0,
+        ImplHeaderData {
+            trait_decl: trait_dual,
+            subject: pair_a_t,
+            type_params: one_ty_param,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let impl_b_ct = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::IS_COMPTIME,
+        "impl_pair_b_ct",
+    );
+    fcu.decls.impls.publish(
+        impl_b_ct.0,
+        ImplHeaderData {
+            trait_decl: trait_dual,
+            subject: pair_u_b,
+            type_params: one_ty_param,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Comptime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+    let coh = check_bucket_coherence(&fcu, tid, &[impl_a_rt, impl_b_ct], &mut no_ptc, &mut budget);
+    assert!(
+        !coh.is_coherent(),
+        "cross-phase equal-precision overlap `Pair<TagA, T>` vs `Pair<U, TagB>` must conflict"
+    );
+
+    // Complementary same-head phases `impl Dual for T` + `comptime impl Dual for T` are coherent.
+    let impl_blanket_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_blanket_rt",
+    );
+    fcu.decls.impls.publish(
+        impl_blanket_rt.0,
+        ImplHeaderData {
+            trait_decl: trait_dual,
+            subject: bound0,
+            type_params: one_ty_param,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let impl_blanket_ct = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::IS_COMPTIME,
+        "impl_blanket_ct",
+    );
+    fcu.decls.impls.publish(
+        impl_blanket_ct.0,
+        ImplHeaderData {
+            trait_decl: trait_dual,
+            subject: bound0,
+            type_params: one_ty_param,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Comptime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let coh_ok = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_blanket_rt, impl_blanket_ct],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        coh_ok.is_coherent(),
+        "complementary same-head phases must be coherent"
+    );
+
+    // C25-B: Specialized runtime `impl Dual for i32` lacks comptime phase -> MUST return
+    // `MissingPhase` rather than falling back to blanket `comptime impl Dual for T`.
+    let impl_i32_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_i32_rt",
+    );
+    fcu.decls.impls.publish(
+        impl_i32_rt.0,
+        ImplHeaderData {
+            trait_decl: trait_dual,
+            subject: TermId::I32,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        trait_dual,
+        type_head_key_of_term(pool, TermId::I32),
+        vec![impl_i32_rt],
+    );
+    fcu.impl_index
+        .publish_blankets(trait_dual, vec![impl_blanket_rt, impl_blanket_ct]);
+    fcu.impl_index.freeze();
+
+    let mut pt = fcu.per_thread(tid);
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let q_i32 = arena.frozen(TypeRef::from_closed(TermId::I32));
+
+    let sel = select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_dual,
+        q_i32,
+        &[],
+        QueryPhase::Comptime,
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        matches!(
+            sel,
+            ImplSelection::MissingPhase {
+                matching_impl,
+                required: QueryPhase::Comptime,
+                available: ImplPhase::Runtime,
+                ..
+            } if matching_impl == impl_i32_rt
+        ),
+        "expected MissingPhase for specialized `impl Dual for i32`, got {sel:?}"
+    );
+
+    // C25-D: Closure types cannot be the subject of user impls AND user blanket impls are
+    // excluded when queried on a closure subject.
+    let fn_sig = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+    let closure_ty = pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[TermId::I32],
+            signature: fn_sig,
+        },
+    );
+    let impl_clos = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_clos",
+    );
+    assert!(matches!(
+        check_impl_ownership(&fcu, impl_clos, trait_dual, closure_ty, &[]),
+        Err(OwnershipError::ClosureSubjectForbidden { .. })
+    ));
+
+    let q_clos = arena.frozen(TypeRef::from_closed(closure_ty));
+    let sel_clos = select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_dual,
+        q_clos,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        matches!(sel_clos, ImplSelection::NotFound),
+        "user blanket impl must not match closure subject, got {sel_clos:?}"
+    );
+}

@@ -334,6 +334,15 @@ impl FootprintEntry {
             SignatureGuarantee::KillInterior(slot) => {
                 (FootprintKind::Kill, slot, Projection::Interior)
             }
+            SignatureGuarantee::Connect(src, dst) => (
+                FootprintKind::Connect,
+                src,
+                if dst == u32::MAX {
+                    Projection::Whole
+                } else {
+                    Projection::ConnectTarget(dst)
+                },
+            ),
             _ => return None,
         };
         Some(Self {

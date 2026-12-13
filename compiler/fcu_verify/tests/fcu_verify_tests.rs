@@ -2218,3 +2218,171 @@ fn issue_0021_closure_call_callee_deps_and_wrapped_closure_escape() {
     verify_unit(&mut pt, VerifyKey::Decl(copy_clos_ok), &provider)
         .expect("Copy-capturing escaping closure must pass cleanly");
 }
+
+#[test]
+fn issue_0032_nested_pointer_deref_and_issue_0037_abort_terminates() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let ptr_i32 = intern_ptr(&fcu, TermId::I32);
+    let ptr_ptr_i32 = intern_ptr(&fcu, ptr_i32);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // 1. Direct pointer write: `fn direct_write(p: *i32) { p.* = 7; }` -> ArgMemReadWrite.
+    let direct_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "direct_write",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(direct_decl, ContractBoundary::Private);
+    let p0 = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let p_e = b.emit_local(p0, tr(ptr_i32), SPAN);
+    let lit = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let wr = b.emit_write_ptr(p_e, lit, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, direct_decl, b.finish(wr));
+    let sid_direct = verify_unit(&mut pt, VerifyKey::Decl(direct_decl), &provider)
+        .expect("direct_write must verify");
+    let sum_direct = fcu.summaries.get(sid_direct).unwrap();
+    assert_eq!(
+        sum_direct.memory_effect_enum(),
+        MemoryEffect::ArgMemReadWrite
+    );
+
+    // 2. Nested double-pointer write: `fn nested_write(pp: **i32) { pp.*.* = 7; }` -> Unknown!
+    let nested_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "nested_write",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(nested_decl, ContractBoundary::Private);
+    let pp0 = b.push_param(tr(ptr_ptr_i32), OptSymId::NONE, false);
+    let pp_e = b.emit_local(pp0, tr(ptr_ptr_i32), SPAN);
+    let loaded_p = b.emit_read_ptr(pp_e, tr(ptr_i32), SPAN);
+    let lit = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let wr = b.emit_write_ptr(loaded_p, lit, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, nested_decl, b.finish(wr));
+    let sid_nested = verify_unit(&mut pt, VerifyKey::Decl(nested_decl), &provider)
+        .expect("nested_write must verify");
+    let sum_nested = fcu.summaries.get(sid_nested).unwrap();
+    assert_eq!(
+        sum_nested.memory_effect_enum(),
+        MemoryEffect::Unknown,
+        "Issue 0032: nested `pp.*.* = 7` MUST NOT be classified as ArgMemReadWrite"
+    );
+
+    // 3. Nested double-pointer read: `fn nested_read(pp: **i32) -> i32 { pp.*.* }` -> ReadOnly!
+    let nested_rd_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "nested_read",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(nested_rd_decl, ContractBoundary::Private);
+    let pp0 = b.push_param(tr(ptr_ptr_i32), OptSymId::NONE, false);
+    let pp_e = b.emit_local(pp0, tr(ptr_ptr_i32), SPAN);
+    let loaded_p = b.emit_read_ptr(pp_e, tr(ptr_i32), SPAN);
+    let rd = b.emit_read_ptr(loaded_p, tr(TermId::I32), SPAN);
+    attach_body(&fcu, nested_rd_decl, b.finish(rd));
+    let sid_rd = verify_unit(&mut pt, VerifyKey::Decl(nested_rd_decl), &provider)
+        .expect("nested_read must verify");
+    let sum_rd = fcu.summaries.get(sid_rd).unwrap();
+    assert_eq!(
+        sum_rd.memory_effect_enum(),
+        MemoryEffect::ReadOnly,
+        "Issue 0032: nested `pp.*.*` read MUST be promoted to ReadOnly (not ArgMemRead)"
+    );
+
+    // 4. Issue 0037: `NoReturn` / trap intrinsic MUST NOT set `VerifyFlags::TERMINATES`!
+    let trap_sym = fcu.pool.intern_sym(ThreadId::MAIN, "trap");
+    let trap_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "do_abort",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(trap_decl, ContractBoundary::Private);
+    let trap_e = b.emit_intrinsic(
+        DeclId(0x4249_4C54),
+        trap_sym.0,
+        None,
+        &[],
+        tr(TermId::NEVER),
+        SPAN,
+    );
+    attach_body(&fcu, trap_decl, b.finish(trap_e));
+    let sid_trap =
+        verify_unit(&mut pt, VerifyKey::Decl(trap_decl), &provider).expect("do_abort must verify");
+    let sum_trap = fcu.summaries.get(sid_trap).unwrap();
+    assert!(
+        !sum_trap.flags.contains(VerifyFlags::TERMINATES),
+        "Issue 0037: abort/trap/NoReturn function MUST NOT be marked TERMINATES (willreturn)"
+    );
+    assert!(
+        !sum_trap.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND),
+        "Issue 0037: abort/trap function MUST NOT be marked NO_TRAP_OR_UNWIND"
+    );
+}
+
+#[test]
+fn issue_0022_connect_and_closure_escape_unit() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let ptr_i32 = intern_ptr(&fcu, TermId::I32);
+    let ptr_ptr_i32 = intern_ptr(&fcu, ptr_i32);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // 1. Private `fn stash(out: **i32, p: *i32) { out.* = p; }` MUST record `FootprintKind::Connect`
+    //    and mark `p` captured (no NOCAPTURE).
+    let stash_priv = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "stash_priv",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(stash_priv, ContractBoundary::Private);
+    let p_out = b.push_param(tr(ptr_ptr_i32), OptSymId::NONE, false);
+    let p_val = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let out_e = b.emit_local(p_out, tr(ptr_ptr_i32), SPAN);
+    let val_e = b.emit_local(p_val, tr(ptr_i32), SPAN);
+    let wr = b.emit_write_ptr(out_e, val_e, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, stash_priv, b.finish(wr));
+    let sid_stash = verify_unit(&mut pt, VerifyKey::Decl(stash_priv), &provider)
+        .expect("private stash must verify");
+    let sum_stash = fcu.summaries.get(sid_stash).unwrap();
+    let fps = decode_footprint(fcu.summaries.extra_slice(sum_stash.footprint));
+    assert!(
+        fps.iter().any(|fp| fp.kind == FootprintKind::Connect
+            && fp.root_kind == FootprintRootKind::Param
+            && fp.slot == 1
+            && fp.field_or_target == fcu_verify::Projection::ConnectTarget(0)),
+        "expected Connect(Param(1) -> Param(0)) in stash_priv footprint, got: {fps:?}"
+    );
+
+    // 2. Public `pub fn stash_pub(out: **i32, p: *i32) { out.* = p; }` without `outcomes` -> E7301.
+    let stash_pub = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "stash_pub",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(stash_pub, ContractBoundary::Public);
+    let p_out = b.push_param(tr(ptr_ptr_i32), OptSymId::NONE, false);
+    let p_val = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let out_e = b.emit_local(p_out, tr(ptr_ptr_i32), SPAN);
+    let val_e = b.emit_local(p_val, tr(ptr_i32), SPAN);
+    let wr = b.emit_write_ptr(out_e, val_e, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, stash_pub, b.finish(wr));
+    let err = verify_unit(&mut pt, VerifyKey::Decl(stash_pub), &provider)
+        .expect_err("unannotated pub fn performing Connect MUST fail with E7301");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::OUTCOME_FOOTPRINT_EXCEEDED)
+    );
+}

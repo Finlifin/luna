@@ -225,6 +225,8 @@ pub enum OwnershipError {
     },
     /// Anonymous `impl` outside the trait/type module or its non-root submodules.
     AnonymousImplOutsideSubtree { impl_decl: DeclId },
+    /// Closure types (`%c T` / `Closure`) cannot be the subject of user `impl` declarations.
+    ClosureSubjectForbidden { impl_pkg: PackageId },
 }
 
 impl fmt::Display for OwnershipError {
@@ -256,6 +258,11 @@ impl fmt::Display for OwnershipError {
                 f,
                 "anonymous impl (decl {}) must reside in the trait or type module subtree",
                 impl_decl.0
+            ),
+            Self::ClosureSubjectForbidden { impl_pkg } => write!(
+                f,
+                "closure types cannot be the subject of user `impl` declarations (package {})",
+                impl_pkg.0
             ),
         }
     }

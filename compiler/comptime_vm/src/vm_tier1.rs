@@ -1003,8 +1003,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             bc_op::BIT_INDEX => {
                 let v = self.materialize_val(regs[src1])?;
                 let i = self.materialize_val(regs[src2])?;
-                regs[dst] =
-                    eval_bit_index_val(&mut self.arena, self.host.pool(), &mut self.budget, v, i)?;
+                regs[dst] = eval_bit_index_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    v,
+                    i,
+                    sub != 0,
+                )?;
             }
             bc_op::BIT_CONCAT => {
                 let l = self.materialize_val(regs[src1])?;

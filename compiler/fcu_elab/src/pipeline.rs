@@ -637,6 +637,185 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
+        // 2b. Structural `Copy` / transitive-`Drop` and default `derive Clone` validation
+        // (`docs/resource-management/once-clone-copy.md`, Issue 0029):
+        // - Every `impl Copy` and `derive Copy` on a nominal type must have no direct `Drop`,
+        //   no field/variant payload with direct or transitive `Drop`, and every field/variant
+        //   payload must satisfy `Copy` (using the impl's own `where` capabilities for generics).
+        // - Every default `derive Clone` (without custom `.use(strategy)`) must have every
+        //   field/variant payload satisfy `Clone`.
+        let copy_tr = fcu.protocols.copy_trait;
+        let clone_tr = fcu.protocols.clone_trait;
+        let is_copy_impl = copy_tr == Some(trait_decl);
+        let is_default_derive_clone = clone_tr == Some(trait_decl)
+            && exec.load_decl_hir(fcu, impl_decl).is_some_and(|(_, it)| {
+                matches!(
+                    &it.kind,
+                    crate::hir_repr::OwnedItemKind::Derive { strategies, .. }
+                        if strategies.first().copied().flatten().is_none()
+                )
+            });
+        if (is_copy_impl || is_default_derive_clone) && subject != TermId::ANY_TYPE {
+            let impl_params = decode_param_decls(&fcu.pool, impl_hdr.type_params);
+            let mut impl_rigids: smallvec::SmallVec<[TermId; 4]> =
+                smallvec::SmallVec::with_capacity(impl_params.len());
+            for (idx, pd) in impl_params.iter().enumerate() {
+                let r = fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Rigid {
+                        decl: DeclId(0x7F00_0000 | (idx as u32)),
+                        sort: pd.sort,
+                    },
+                );
+                impl_rigids.push(r);
+            }
+            let inst_subject = if impl_rigids.is_empty() {
+                subject
+            } else {
+                semantic_pool::subst_term(&fcu.pool, pt.tid, subject, 0, &impl_rigids)
+            };
+            if let TermData::Nominal {
+                decl: subj_decl,
+                args: subj_args,
+            } = fcu.pool.view(inst_subject)
+            {
+                let phase = match impl_hdr.phase {
+                    fcu::ImplPhase::Comptime => QueryPhase::Comptime,
+                    fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
+                };
+                let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+                let mut lex_caps = CapabilityEnv::new();
+                for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
+                    if let ClauseItem::TraitBound {
+                        subject: cs,
+                        trait_id: ct,
+                        trait_args: ca,
+                    } = clause
+                    {
+                        let inst_cs = if impl_rigids.is_empty() {
+                            cs
+                        } else {
+                            semantic_pool::subst_term(&fcu.pool, pt.tid, cs, 0, &impl_rigids)
+                        };
+                        let inst_ca: smallvec::SmallVec<[TermId; 4]> = ca
+                            .into_iter()
+                            .map(|a| {
+                                if impl_rigids.is_empty() {
+                                    a
+                                } else {
+                                    semantic_pool::subst_term(&fcu.pool, pt.tid, a, 0, &impl_rigids)
+                                }
+                            })
+                            .collect();
+                        lex_caps.push(TraitGoal::new(
+                            TypeRef::from_closed(inst_cs),
+                            ct,
+                            inst_ca,
+                            phase,
+                        ));
+                    }
+                }
+
+                let subj_str = crate::type_display::format_term(fcu, subject);
+                let mut direct_drop_conflict = false;
+                if is_copy_impl
+                    && fcu.protocols.drop_trait.is_some_and(|dt| {
+                        !fcu.impl_index
+                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
+                            .is_empty()
+                    })
+                {
+                    direct_drop_conflict = true;
+                    fcu.diags.emit(
+                        unit,
+                        impl_file,
+                        impl_span,
+                        Severity::Error,
+                        Some(2001),
+                        format!("type `{subj_str}` cannot implement both `Copy` and `Drop`"),
+                    );
+                }
+
+                if !direct_drop_conflict
+                    && let Ok(nh) = pt.ensure_nominal_header(subj_decl, exec).copied()
+                {
+                    let fields = collect_nominal_member_types(fcu, pt.tid, &nh, &subj_args);
+                    for (label, fty) in fields {
+                        if is_copy_impl {
+                            let mut drop_vis = smallvec::SmallVec::new();
+                            if type_has_transitive_drop(fcu, pt.tid, fty, &mut drop_vis, 0) {
+                                let fty_str = crate::type_display::format_term(fcu, fty);
+                                fcu.diags.emit(
+                                    unit,
+                                    impl_file,
+                                    impl_span,
+                                    Severity::Error,
+                                    Some(2001),
+                                    format!(
+                                        "cannot implement `Copy` for `{subj_str}`: {label} of type `{fty_str}` implements `Drop` (directly or transitively)"
+                                    ),
+                                );
+                                break;
+                            }
+                            let mut copy_vis = smallvec::SmallVec::new();
+                            if !type_satisfies_copy_or_clone(
+                                &mut pt,
+                                exec,
+                                &qctx,
+                                &lex_caps,
+                                trait_decl,
+                                true,
+                                phase,
+                                fty,
+                                &mut copy_vis,
+                                0,
+                            ) {
+                                let fty_str = crate::type_display::format_term(fcu, fty);
+                                fcu.diags.emit(
+                                    unit,
+                                    impl_file,
+                                    impl_span,
+                                    Severity::Error,
+                                    Some(2001),
+                                    format!(
+                                        "cannot implement `Copy` for `{subj_str}`: {label} of type `{fty_str}` does not implement `Copy`"
+                                    ),
+                                );
+                                break;
+                            }
+                        } else if is_default_derive_clone {
+                            let mut clone_vis = smallvec::SmallVec::new();
+                            if !type_satisfies_copy_or_clone(
+                                &mut pt,
+                                exec,
+                                &qctx,
+                                &lex_caps,
+                                trait_decl,
+                                false,
+                                phase,
+                                fty,
+                                &mut clone_vis,
+                                0,
+                            ) {
+                                let fty_str = crate::type_display::format_term(fcu, fty);
+                                fcu.diags.emit(
+                                    unit,
+                                    impl_file,
+                                    impl_span,
+                                    Severity::Error,
+                                    Some(2001),
+                                    format!(
+                                        "cannot derive `Clone` for `{subj_str}`: {label} of type `{fty_str}` does not implement `Clone`"
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Associated type map + associated value type checking (e.g. `assoc capacity: usize = true;`).
         let mut assoc_map: HashMap<fcu::SymId, TermId> = HashMap::new();
         let assoc_decls = decode_decl_slice(&fcu.pool, impl_hdr.assoc_recipes);
@@ -1097,5 +1276,447 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 );
             }
         }
+    }
+}
+
+fn collect_nominal_member_types(
+    fcu: &Fcu,
+    tid: ThreadId,
+    nh: &fcu::NominalHeaderData,
+    subj_args: &[fcu::TermId],
+) -> Vec<(String, fcu::TermId)> {
+    use fcu::{DeclKind, SymId, TermId};
+    let inst = |raw: TermId| {
+        if subj_args.is_empty() {
+            raw
+        } else {
+            semantic_pool::subst_term(&fcu.pool, tid, raw, 0, subj_args)
+        }
+    };
+    let mut out = Vec::new();
+    match nh.kind {
+        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+            let fw = fcu.pool.extra_slice(nh.fields);
+            let mut i = 0;
+            while i + 1 < fw.len() {
+                let name = fcu.pool.sym_str(SymId(fw[i]));
+                let label = if name.is_empty() {
+                    format!("field #{}", i / 2)
+                } else {
+                    format!("field `{name}`")
+                };
+                out.push((label, inst(TermId(fw[i + 1]))));
+                i += 2;
+            }
+        }
+        DeclKind::Enum | DeclKind::SyntheticEnum => {
+            let words = fcu.pool.extra_slice(nh.variants);
+            if !words.is_empty() {
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                for _ in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let vname = fcu.pool.sym_str(SymId(words[cursor])).to_string();
+                    let field_count = words[cursor + 2] as usize;
+                    cursor += 3;
+                    for fi in 0..field_count {
+                        if cursor + 2 > words.len() {
+                            break;
+                        }
+                        let fname = fcu.pool.sym_str(SymId(words[cursor]));
+                        let fty = inst(TermId(words[cursor + 1]));
+                        cursor += 2;
+                        let label = if fname.is_empty() {
+                            format!("payload #{fi} of variant `{vname}`")
+                        } else {
+                            format!("field `{fname}` of variant `{vname}`")
+                        };
+                        out.push((label, fty));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_builtin_tuple_nf_elems(
+    fcu: &Fcu,
+    head: DeclId,
+    args: &[fcu::TermId],
+) -> Option<smallvec::SmallVec<[fcu::TermId; 8]>> {
+    use semantic_pool::TermData;
+    let is_tuple = fcu.decls.meta(head).is_some_and(|m| {
+        fcu.pool.sym_str(m.name) == "Tuple"
+            && fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&m.pkg)
+    });
+    if !is_tuple {
+        return None;
+    }
+    if args.len() == 1 {
+        match fcu.pool.view(args[0]) {
+            TermData::ValUnit => Some(smallvec::SmallVec::new()),
+            TermData::ValListConcat { parts, .. } => Some(parts.into_iter().collect()),
+            TermData::ValTuple(xs) => Some(xs.into_iter().collect()),
+            TermData::ValNominal { fields, .. } => Some(fields.into_iter().collect()),
+            _ => Some(smallvec::SmallVec::from_slice(args)),
+        }
+    } else {
+        Some(smallvec::SmallVec::from_slice(args))
+    }
+}
+
+fn extract_builtin_array_nf_elem(
+    fcu: &Fcu,
+    head: DeclId,
+    args: &[fcu::TermId],
+) -> Option<fcu::TermId> {
+    let is_array = fcu.decls.meta(head).is_some_and(|m| {
+        fcu.pool.sym_str(m.name) == "Array"
+            && fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&m.pkg)
+    });
+    if is_array {
+        args.first().copied()
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff `ty` directly implements `Drop` or structurally owns a field / variant
+/// payload that implements `Drop` (stopping at raw pointers `*T`, which do not own their target).
+fn type_has_transitive_drop(
+    fcu: &Fcu,
+    tid: ThreadId,
+    ty: fcu::TermId,
+    visited: &mut smallvec::SmallVec<[fcu::TermId; 16]>,
+    depth: u32,
+) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 24 || visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => true,
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::DomainMarker(_)
+        | TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::Hole { .. } => false,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => {
+            type_has_transitive_drop(fcu, tid, inner, visited, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_has_transitive_drop(fcu, tid, e, visited, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_has_transitive_drop(fcu, tid, fty, visited, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_has_transitive_drop(fcu, tid, result, visited, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_has_transitive_drop(fcu, tid, e, visited, depth + 1))
+        }
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&cap| type_has_transitive_drop(fcu, tid, cap, visited, depth + 1)),
+        TermData::Nominal { decl, args } => {
+            if fcu.protocols.drop_trait.is_some_and(|dt| {
+                !fcu.impl_index
+                    .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+            }) {
+                return true;
+            }
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let members = collect_nominal_member_types(fcu, tid, nh, &args);
+                for (_, fty) in members {
+                    if type_has_transitive_drop(fcu, tid, fty, visited, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if fcu.protocols.drop_trait.is_some_and(|dt| {
+                !fcu.impl_index
+                    .lookup_bucket(dt, fcu::TypeHeadKey::normal_form(head))
+                    .is_empty()
+            }) {
+                return true;
+            }
+            if let Some(elem) = extract_builtin_array_nf_elem(fcu, head, &args) {
+                return type_has_transitive_drop(fcu, tid, elem, visited, depth + 1);
+            }
+            if let Some(elems) = extract_builtin_tuple_nf_elems(fcu, head, &args) {
+                return elems
+                    .iter()
+                    .any(|&e| type_has_transitive_drop(fcu, tid, e, visited, depth + 1));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Check whether `ty` satisfies `Copy` (when `is_copy_check`) or `Clone` (when `!is_copy_check`)
+/// under the enclosing impl's lexical capabilities `lex_caps`.
+#[allow(clippy::too_many_arguments)]
+fn type_satisfies_copy_or_clone(
+    pt: &mut fcu::PerThread<'_>,
+    exec: &FcuElabExecutor,
+    qctx: &fcu_tyres::ImplQueryContext<'_>,
+    lex_caps: &fcu_tyres::CapabilityEnv,
+    target_trait: DeclId,
+    is_copy_check: bool,
+    phase: fcu_tyres::QueryPhase,
+    ty: fcu::TermId,
+    visited: &mut smallvec::SmallVec<[fcu::TermId; 16]>,
+    depth: u32,
+) -> bool {
+    use fcu::{Sort, TermId, TypeRef};
+    use fcu_ptc::{FcuPtcWorld, LocalPtcStack};
+    use fcu_tyres::{
+        Budget as TyBudget, CapabilityOutcome, FcuPtcAdapter, TraitGoal, discharge_trait_goal,
+    };
+    use semantic_pool::{Primitive, TermData};
+
+    if depth > 24 || visited.contains(&ty) {
+        return true;
+    }
+    visited.push(ty);
+
+    match pt.fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => false,
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::DomainMarker(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::Rigid {
+            sort: Sort::ComptimeValue | Sort::Runtime,
+            ..
+        }
+        | TermData::Bound {
+            sort: Sort::ComptimeValue | Sort::Runtime,
+            ..
+        } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. } => type_satisfies_copy_or_clone(
+            pt,
+            exec,
+            qctx,
+            lex_caps,
+            target_trait,
+            is_copy_check,
+            phase,
+            inner,
+            visited,
+            depth + 1,
+        ),
+        TermData::Tuple(elems) => elems.iter().all(|&e| {
+            type_satisfies_copy_or_clone(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                target_trait,
+                is_copy_check,
+                phase,
+                e,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::Record(fields) => fields.iter().all(|&(_, fty)| {
+            type_satisfies_copy_or_clone(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                target_trait,
+                is_copy_check,
+                phase,
+                fty,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::ErrorResult { errors, result } => {
+            type_satisfies_copy_or_clone(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                target_trait,
+                is_copy_check,
+                phase,
+                result,
+                visited,
+                depth + 1,
+            ) && errors.iter().all(|&e| {
+                type_satisfies_copy_or_clone(
+                    pt,
+                    exec,
+                    qctx,
+                    lex_caps,
+                    target_trait,
+                    is_copy_check,
+                    phase,
+                    e,
+                    visited,
+                    depth + 1,
+                )
+            })
+        }
+        TermData::Closure { environment, .. } => environment.iter().all(|&cap| {
+            type_satisfies_copy_or_clone(
+                pt,
+                exec,
+                qctx,
+                lex_caps,
+                target_trait,
+                is_copy_check,
+                phase,
+                cap,
+                visited,
+                depth + 1,
+            )
+        }),
+        TermData::ContextualClosure { .. } => false,
+        TermData::NormalForm { head, args, .. } => {
+            if let Some(elem) = extract_builtin_array_nf_elem(pt.fcu, head, &args) {
+                return type_satisfies_copy_or_clone(
+                    pt,
+                    exec,
+                    qctx,
+                    lex_caps,
+                    target_trait,
+                    is_copy_check,
+                    phase,
+                    elem,
+                    visited,
+                    depth + 1,
+                );
+            }
+            if let Some(elems) = extract_builtin_tuple_nf_elems(pt.fcu, head, &args) {
+                return elems.iter().all(|&e| {
+                    type_satisfies_copy_or_clone(
+                        pt,
+                        exec,
+                        qctx,
+                        lex_caps,
+                        target_trait,
+                        is_copy_check,
+                        phase,
+                        e,
+                        visited,
+                        depth + 1,
+                    )
+                });
+            }
+            let ptc_stack = LocalPtcStack::new();
+            let mut world = FcuPtcWorld::new(pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+            let mut budget = TyBudget::default();
+            let goal = TraitGoal::new(
+                TypeRef::from_closed(ty),
+                target_trait,
+                smallvec::SmallVec::new(),
+                phase,
+            );
+            matches!(
+                discharge_trait_goal(
+                    pt,
+                    Some(exec),
+                    qctx,
+                    lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut budget,
+                ),
+                CapabilityOutcome::Satisfied(_)
+            )
+        }
+        TermData::Nominal { .. }
+        | TermData::Rigid {
+            sort: Sort::Type, ..
+        }
+        | TermData::Bound {
+            sort: Sort::Type, ..
+        }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. } => {
+            if is_copy_check {
+                let mut drop_vis = smallvec::SmallVec::new();
+                if type_has_transitive_drop(pt.fcu, pt.tid, ty, &mut drop_vis, 0) {
+                    return false;
+                }
+            }
+            let ptc_stack = LocalPtcStack::new();
+            let mut world = FcuPtcWorld::new(pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+            let mut budget = TyBudget::default();
+            let goal = TraitGoal::new(
+                TypeRef::from_closed(ty),
+                target_trait,
+                smallvec::SmallVec::new(),
+                phase,
+            );
+            matches!(
+                discharge_trait_goal(
+                    pt,
+                    Some(exec),
+                    qctx,
+                    lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut budget,
+                ),
+                CapabilityOutcome::Satisfied(_)
+            )
+        }
+        TermData::DeferredErrorResult { .. } | TermData::Hole { .. } => {
+            ty == TermId::ANY_TYPE || !is_copy_check
+        }
+        _ => false,
     }
 }

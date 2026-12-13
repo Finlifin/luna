@@ -449,15 +449,14 @@ fn verify_drop_glue_claimed(
             callsite_behaviors: Vec::new(),
         }
     } else {
+        // Non-trivial structural drop glue without an explicit top-level `impl Drop`
+        // may invoke arbitrary field destructors (which may dereference pointers stored
+        // inside fields, abort/trap, or perform synchronization; Issue 0032 / 0037).
         SummaryDraft {
-            flags: VerifyFlags::EMPTY
-                .with(VerifyFlags::TERMINATES)
-                .with(VerifyFlags::NO_TRAP_OR_UNWIND)
-                .with(VerifyFlags::NO_SYNC)
-                .with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            flags: VerifyFlags::EMPTY.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
             safety_level: SafetyLevel::Safe,
             purity_tier: PurityTier::P2,
-            memory_effect: MemoryEffect::ArgMemReadWrite,
+            memory_effect: MemoryEffect::Unknown,
             boundary: ContractBoundary::Private,
             stack_bytes: 0,
             // Structural glue without a body or a verified chain of field
@@ -612,9 +611,8 @@ impl CalleeOracle for SingleFlightOracle<'_> {
             pt.record_dep(Dependee::DeclSig(callee));
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            let mut view = CalleeContractView::from_interface_signature(
-                pt.fcu, meta, sig, contract,
-            );
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
             if view.boundary != ContractBoundary::TraitMethod
                 && pt.fcu.decls.verify_summaries.get(callee.0).is_some()
             {

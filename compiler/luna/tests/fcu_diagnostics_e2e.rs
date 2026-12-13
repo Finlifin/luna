@@ -583,7 +583,9 @@ struct GenericCursor where T: Type {
 }
 
 impl GenericCursor<T> where T: Type {
-    pub fn set_cur(*self, p: *T) {
+    pub fn set_cur(*self, p: *T)
+    where outcomes write(self) and connect(p, self)
+    {
         self.cur.* = p;
     }
 
@@ -637,7 +639,9 @@ impl Cursor {
         }
     }
 
-    pub fn set_cur(*self, p: *u8) {
+    pub fn set_cur(*self, p: *u8)
+    where outcomes write(self) and connect(p, self)
+    {
         self.cur.* = p;
     }
 
@@ -720,7 +724,9 @@ struct OuterCursor {
 }
 
 impl OuterCursor {
-    pub fn set_inner_cur(*self, p: *u8) {
+    pub fn set_inner_cur(*self, p: *u8)
+    where outcomes write(self) and connect(p, self)
+    {
         self.inner.cur.* = p;
     }
 }
@@ -730,7 +736,9 @@ struct OptCursor {
 }
 
 impl OptCursor {
-    pub fn set_cur(*self, p: ?*u8) {
+    pub fn set_cur(*self, p: ?*u8)
+    where outcomes write(self) and connect(p'cell, self)
+    {
         self.cur.* = p;
     }
 

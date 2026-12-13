@@ -2464,7 +2464,7 @@ pub fn eval_type_expr(
                 if let Some(&width_term) = pos_args.first() {
                     if let TermData::ValInt(big) = pool.view(width_term) {
                         if let Some(w) = big.to_i32() {
-                            if w > 0 {
+                            if w >= 0 {
                                 return Ok(pool.intern_term(
                                     tid,
                                     &TermKey::Primitive(Primitive::BitVec(w as u32)),
@@ -5824,6 +5824,79 @@ pub fn elaborate_impl_header(
     let subject = eval_type_expr(exec, pt, &file, self_ty_expr, &scope)?;
     scope.self_ty = Some(subject);
 
+    // Closure types (`%c T` / `Closure`) cannot be the subject of user `impl` or `derive`
+    // declarations (`docs/type/qualified-types/closure-type.md` & `implementation-resolution.md`).
+    {
+        let impl_pkg = file.pkg;
+        let is_builtin_pkg = pt
+            .fcu
+            .protocols
+            .builtin_implementation_packages
+            .contains(&impl_pkg);
+        if !is_builtin_pkg
+            && matches!(
+                pt.fcu.pool.view(subject),
+                TermData::Closure { .. } | TermData::ContextualClosure { .. }
+            )
+        {
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::impl_header(decl),
+                impl_file,
+                item.span,
+                "closure types cannot be the subject of user `impl` or `derive` declarations",
+            ));
+        }
+    }
+
+    // Reject `impl [Trait for] Target` when `Target` is a parameterized nominal type
+    // whose required (non-defaulted) type/value/quote parameters were omitted (Issue 0023 Q23-C).
+    if matches!(item.kind, OwnedItemKind::Impl(_))
+        && let TermData::Nominal {
+            decl: subj_decl,
+            args,
+        } = pt.fcu.pool.view(subject)
+        && let Ok(nhdr) = pt.ensure_nominal_header(subj_decl, exec).copied()
+    {
+        let nom_params = fcu_tyres::decode_param_decls(&pt.fcu.pool, nhdr.type_params);
+        let required_count = nom_params
+            .iter()
+            .filter(|p| p.default_val == TermId::ANY_TYPE)
+            .count();
+        if args.len() < required_count {
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            let target_name = pt
+                .fcu
+                .decls
+                .meta(subj_decl)
+                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                .unwrap_or_else(|| "<nominal>".to_string());
+            let missing_names: Vec<String> = nom_params
+                .iter()
+                .skip(args.len())
+                .filter(|p| p.default_val == TermId::ANY_TYPE)
+                .map(|p| {
+                    p.name
+                        .get()
+                        .map(|s| pt.fcu.pool.sym_str(s).to_string())
+                        .unwrap_or_else(|| "_".to_string())
+                })
+                .collect();
+            let missing_hint = missing_names.join(", ");
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::impl_header(decl),
+                impl_file,
+                item.span,
+                format!(
+                    "missing required type/quote argument(s) for `{target_name}` in `impl` header: expected at least {required_count} argument(s) (missing `{missing_hint}`), found {}; write `{target_name}<{missing_hint}>`",
+                    args.len()
+                ),
+            ));
+        }
+    }
+
     let mut derive_trait_args: SmallVec<[TermId; 4]> = SmallVec::new();
     let trait_decl = if let Some(tr_expr) = trait_ref_opt {
         if let Some((tid_decl, tr_args)) = eval_trait_application(exec, pt, &file, tr_expr, &scope)?
@@ -5839,6 +5912,39 @@ pub fn elaborate_impl_header(
                     impl_file,
                     item.span,
                     format!("expected a trait in `impl`, found non-trait `{target_name}`"),
+                ));
+            }
+            // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
+            // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
+            let trait_is_pure_comptime = fcu_tyres::is_pure_comptime_trait(pt, tid_decl)
+                || pt
+                    .fcu
+                    .decls
+                    .meta(tid_decl)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
+            if trait_is_pure_comptime && !is_comptime_phase {
+                let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                let target_name = pt
+                    .fcu
+                    .decls
+                    .meta(tid_decl)
+                    .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                    .unwrap_or_else(|| format!("trait#{}", tid_decl.0));
+                let msg = if matches!(item.kind, OwnedItemKind::Derive { .. }) {
+                    format!(
+                        "cannot use ordinary `derive` for `pure comptime trait {target_name}`; use `comptime derive`"
+                    )
+                } else {
+                    format!(
+                        "cannot use ordinary `impl` for `pure comptime trait {target_name}`; use `comptime impl`"
+                    )
+                };
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    msg,
                 ));
             }
             for a in tr_args {
@@ -7602,6 +7708,31 @@ fn collect_sig_accesses(
                 && collect_sig_accesses(exec, pt, file, *r, params, domains, out)
         }
         OwnedExprKind::Application(head, args) => {
+            if matches!(
+                sig_expr_head_name(file, *head),
+                Some("connect" | "mem_connect" | "mem_connect_eff")
+            ) {
+                if args.len() >= 2 {
+                    let arg0 = match &args[0] {
+                        OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
+                        _ => return false,
+                    };
+                    let arg1 = match &args[1] {
+                        OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
+                        _ => return false,
+                    };
+                    let Some((src_slot, _)) = sig_param_path(exec, pt, file, arg0, params, domains)
+                    else {
+                        return false;
+                    };
+                    let dst_slot = sig_param_path(exec, pt, file, arg1, params, domains)
+                        .map(|(s, _)| s)
+                        .unwrap_or(u32::MAX);
+                    SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
+                    return true;
+                }
+                return false;
+            }
             let (read, write) = match sig_expr_head_name(file, *head) {
                 Some("read" | "mem_read_eff") => (true, false),
                 Some("write" | "mem_write_eff") => (false, true),

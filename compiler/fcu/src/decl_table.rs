@@ -464,6 +464,7 @@ pub enum SignatureGuarantee<'a> {
     ReachDeref(u32, &'a [u32]),
     Read(u32, &'a [u32]),
     Write(u32, &'a [u32]),
+    Connect(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -476,6 +477,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::Empty => out.push(5),
             Self::KillInterior(slot) => out.extend([6, slot]),
             Self::ReachDeref(slot, []) => out.extend([7, slot]),
+            Self::Connect(src, dst) => out.extend([12, src, dst]),
             Self::Reach(slot, path)
             | Self::Read(slot, path)
             | Self::Write(slot, path)
@@ -508,6 +510,7 @@ impl<'a> SignatureGuarantee<'a> {
                         4 => Self::Reach(slot, &[]),
                         6 => Self::KillInterior(slot),
                         7 => Self::ReachDeref(slot, &[]),
+                        12 => Self::Connect(slot, *words.split_off_first()?),
                         8..=11 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;

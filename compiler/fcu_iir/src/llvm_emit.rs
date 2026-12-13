@@ -111,6 +111,7 @@ impl LlvmMemoryAttr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LlvmFnAttr {
     NoUnwind,
+    NoReturn,
     WillReturn,
     NoFree,
     NoSync,
@@ -124,6 +125,7 @@ impl LlvmFnAttr {
     pub const fn llvm_spelling(self) -> &'static str {
         match self {
             Self::NoUnwind => "nounwind",
+            Self::NoReturn => "noreturn",
             Self::WillReturn => "willreturn",
             Self::NoFree => "nofree",
             Self::NoSync => "nosync",
@@ -2870,13 +2872,79 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(func)
     }
 
+    fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
+        for idx in 0..unit.ops.len() {
+            let id = IirId::from_usize(idx);
+            if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
+                return true;
+            }
+            match unit.inst_view(id) {
+                Some(
+                    IirInstView::RuntimeCheck { .. }
+                    | IirInstView::AbortOom
+                    | IirInstView::BitIndex(_, _)
+                    | IirInstView::BitWindow { .. },
+                ) => return true,
+                Some(IirInstView::BitSlice { value, start, end }) => {
+                    let vty = unwrap_value_term(self.fcu, unit.tys[value.index()].core);
+                    if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
+                        self.fcu.pool.view(vty)
+                        && (start > end || end > w)
+                    {
+                        return true;
+                    }
+                }
+                Some(IirInstView::IntBinary {
+                    op:
+                        IntegerOp::DivideTrunc
+                        | IntegerOp::WrappingDivideTrunc
+                        | IntegerOp::RemainderTrunc,
+                    ..
+                }) => return true,
+                Some(IirInstView::Intrinsic { variant, .. }) => {
+                    let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                    let op_short = canon.rsplit('.').next().unwrap_or(canon);
+                    if matches!(
+                        op_short,
+                        "abort" | "panic" | "resume_raw" | "abort_raw" | "trap"
+                    ) {
+                        return true;
+                    }
+                }
+                Some(IirInstView::CallDirect { callee_idx, .. }) => {
+                    if let Some(summary) = unit
+                        .callees
+                        .get(callee_idx as usize)
+                        .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
+                        .and_then(|&sid| self.fcu.summaries.get(sid))
+                        && (!summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
+                            || !summary.flags.contains(fcu::VerifyFlags::TERMINATES))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn attach_certified_fn_attrs(&mut self, func: LlvmFnId, unit: &IirUnit) {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
+        let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
+        let may_trap =
+            returns_never || !b.no_trap_or_unwind() || self.unit_may_trap_at_llvm_emit(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
         // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
         self.sink.add_fn_attr(func, LlvmFnAttr::NoUnwind);
-        if b.terminates() && !uses_cap {
+        if returns_never && !uses_cap {
+            self.sink.add_fn_attr(func, LlvmFnAttr::NoReturn);
+        }
+        // In LLVM IR semantics, `willreturn` promises the function always returns normally;
+        // trapping/aborting (`@llvm.trap()` / `unreachable`) or `Never`-returning functions
+        // violate `willreturn` and allow LLVM O2 to delete the trap as UB.
+        if b.terminates() && !uses_cap && !may_trap {
             self.sink.add_fn_attr(func, LlvmFnAttr::WillReturn);
         }
         if b.no_free() && !uses_cap {
@@ -2885,7 +2953,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if b.no_sync() && !uses_cap {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoSync);
         }
-        if !uses_cap && b.no_trap_or_unwind() {
+        if !uses_cap && !may_trap {
             self.sink.add_fn_attr(
                 func,
                 LlvmFnAttr::Memory(LlvmMemoryAttr::from_memory_effect(b.memory_effect)),
@@ -5319,6 +5387,76 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .build_int_binop_signedness(op, fl, fr, unsigned, "scmp"));
                 }
                 let unsigned = is_unsigned_term(self.fcu, lt);
+                if matches!(
+                    op,
+                    IntegerOp::DivideTrunc
+                        | IntegerOp::WrappingDivideTrunc
+                        | IntegerOp::RemainderTrunc
+                ) && let PhysicalLlvmType::Int(lw) = lower_term_with_subst(self.fcu, lt, &[], 0)
+                {
+                    let rt = unwrap_value_term(self.fcu, ctx.unit.tys[right.index()].core);
+                    let r_unsigned = is_unsigned_term(self.fcu, rt);
+                    let l_ty = self.lower_type(lt);
+                    let r_norm = match lower_term_with_subst(self.fcu, rt, &[], 0) {
+                        PhysicalLlvmType::Int(rw) if rw != lw => self.sink.build_conv_signedness(
+                            UnaryConvOp::PrimitiveConvert,
+                            r,
+                            r_unsigned,
+                            l_ty,
+                            unsigned,
+                            "div_r",
+                        ),
+                        _ => r,
+                    };
+                    let zero = self.sink.const_int(l_ty, 0, false);
+                    let is_zero =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Eq, r_norm, zero, "div_is_zero");
+                    let bad = if !unsigned
+                        && matches!(op, IntegerOp::DivideTrunc | IntegerOp::RemainderTrunc)
+                        && lw >= 2
+                    {
+                        let neg1 = self.sink.const_int(l_ty, u64::MAX, true);
+                        let is_neg1 =
+                            self.sink
+                                .build_icmp(LlvmCmpPred::Eq, r_norm, neg1, "div_is_neg1");
+                        let is_min = if lw <= 64 {
+                            let min_v = self.sink.const_int(l_ty, 1u64 << (lw - 1), false);
+                            self.sink
+                                .build_icmp(LlvmCmpPred::Eq, l, min_v, "div_is_min")
+                        } else {
+                            // For widths > 64 (e.g. i128), INT_MIN is the unique nonzero value
+                            // satisfying `-x == x` in two's complement arithmetic.
+                            let non_zero =
+                                self.sink.build_icmp(LlvmCmpPred::Ne, l, zero, "div_l_nz");
+                            let neg_l = self.sink.build_int_neg(l, "div_neg_l");
+                            let eq_neg =
+                                self.sink
+                                    .build_icmp(LlvmCmpPred::Eq, l, neg_l, "div_eq_neg");
+                            self.sink.build_and(non_zero, eq_neg, "div_is_min")
+                        };
+                        let is_ovf = self.sink.build_and(is_min, is_neg1, "div_is_ovf");
+                        self.sink.build_or(is_zero, is_ovf, "div_bad")
+                    } else {
+                        is_zero
+                    };
+                    let trap_lbl = self.fresh_label("div_trap");
+                    let ok_lbl = self.fresh_label("div_ok");
+                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    self.sink.build_cond_br(bad, trap_bb, ok_bb);
+
+                    self.sink.position_at_end(trap_bb);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                    ctx.terminated = false;
+                    return Ok(self
+                        .sink
+                        .build_int_binop_signedness(op, l, r_norm, unsigned, "ibin"));
+                }
                 Ok(self
                     .sink
                     .build_int_binop_signedness(op, l, r, unsigned, "ibin"))
@@ -5496,6 +5634,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::BitIndex(val, idx) => {
                 let v = self.emit_inst(ctx, val)?;
                 let i = self.emit_inst(ctx, idx)?;
+                let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[val.index()].core);
+                if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
+                    self.fcu.pool.view(val_ty_term)
+                {
+                    if w == 0 {
+                        self.sink.build_trap();
+                        self.sink.build_unreachable();
+                        ctx.terminated = true;
+                        return Ok(self.sink.const_undef(inst_ty));
+                    }
+                    let idx_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[idx.index()].core);
+                    let idx_unsigned = is_unsigned_term(self.fcu, idx_ty_term);
+                    let idx_bits = match lower_term_with_subst(self.fcu, idx_ty_term, &[], 0) {
+                        PhysicalLlvmType::Int(bits) => bits,
+                        _ => 64,
+                    };
+                    let cmp_bits = idx_bits.max(64);
+                    let cmp_ty = self.sink.define_type(LlvmTypeDesc::Int(cmp_bits));
+                    let i_cmp = if idx_bits != cmp_bits {
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::PrimitiveConvert,
+                            i,
+                            idx_unsigned,
+                            cmp_ty,
+                            false,
+                            "bidx_ext",
+                        )
+                    } else {
+                        i
+                    };
+                    let w_const = self.sink.const_int(cmp_ty, w as u64, false);
+                    let oob = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Uge, i_cmp, w_const, "bidx_oob");
+                    let trap_lbl = self.fresh_label("bidx_trap");
+                    let ok_lbl = self.fresh_label("bidx_ok");
+                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    self.sink.build_cond_br(oob, trap_bb, ok_bb);
+
+                    self.sink.position_at_end(trap_bb);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                    ctx.terminated = false;
+                }
                 Ok(self.sink.build_bit_extract_dyn(v, i, inst_ty, "bitidx"))
             }
             IirInstView::BitConcat(l, r) => {
@@ -5505,14 +5691,122 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::BitSlice { value, start, end } => {
                 let v = self.emit_inst(ctx, value)?;
+                let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
+                if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
+                    self.fcu.pool.view(val_ty_term)
+                    && (start > end || end > w)
+                {
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
+                if start == end {
+                    return Ok(self.sink.const_int(inst_ty, 0, false));
+                }
                 Ok(self
                     .sink
-                    .build_bit_extract(v, start, end.saturating_sub(start), "bitslice"))
+                    .build_bit_extract(v, start, end - start, "bitslice"))
             }
             IirInstView::BitWindow { value, start, end } => {
                 let v = self.emit_inst(ctx, value)?;
                 let s = self.emit_inst(ctx, start)?;
-                let _e = self.emit_inst(ctx, end)?;
+                let e = self.emit_inst(ctx, end)?;
+                let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
+                if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
+                    self.fcu.pool.view(val_ty_term)
+                {
+                    let s_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[start.index()].core);
+                    let e_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[end.index()].core);
+                    let s_unsigned = is_unsigned_term(self.fcu, s_ty_term);
+                    let e_unsigned = is_unsigned_term(self.fcu, e_ty_term);
+                    let s_bits = match lower_term_with_subst(self.fcu, s_ty_term, &[], 0) {
+                        PhysicalLlvmType::Int(bits) => bits,
+                        _ => 64,
+                    };
+                    let e_bits = match lower_term_with_subst(self.fcu, e_ty_term, &[], 0) {
+                        PhysicalLlvmType::Int(bits) => bits,
+                        _ => 64,
+                    };
+                    let cmp_bits = s_bits.max(e_bits).max(64);
+                    let cmp_ty = self.sink.define_type(LlvmTypeDesc::Int(cmp_bits));
+                    let s_cmp = if s_bits != cmp_bits {
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::PrimitiveConvert,
+                            s,
+                            s_unsigned,
+                            cmp_ty,
+                            false,
+                            "bwin_s_ext",
+                        )
+                    } else {
+                        s
+                    };
+                    let e_cmp = if e_bits != cmp_bits {
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::PrimitiveConvert,
+                            e,
+                            e_unsigned,
+                            cmp_ty,
+                            false,
+                            "bwin_e_ext",
+                        )
+                    } else {
+                        e
+                    };
+                    let w_const = self.sink.const_int(cmp_ty, w as u64, false);
+                    let bad_order =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ugt, s_cmp, e_cmp, "bwin_bad_ord");
+                    let bad_end =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ugt, e_cmp, w_const, "bwin_bad_end");
+                    let oob = self.sink.build_or(bad_order, bad_end, "bwin_oob");
+                    let trap_lbl = self.fresh_label("bwin_trap");
+                    let ok_lbl = self.fresh_label("bwin_ok");
+                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    self.sink.build_cond_br(oob, trap_bb, ok_bb);
+
+                    self.sink.position_at_end(trap_bb);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                    ctx.terminated = false;
+
+                    if w == 0 {
+                        return Ok(self.sink.const_int(inst_ty, 0, false));
+                    }
+                    let is_empty =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Eq, s_cmp, e_cmp, "bwin_empty");
+                    let empty_lbl = self.fresh_label("bwin_zero");
+                    let non_empty_lbl = self.fresh_label("bwin_extract");
+                    let join_lbl = self.fresh_label("bwin_join");
+                    let empty_bb = self.sink.append_block(ctx.func, &empty_lbl);
+                    let non_empty_bb = self.sink.append_block(ctx.func, &non_empty_lbl);
+                    let join_bb = self.sink.append_block(ctx.func, &join_lbl);
+                    self.sink.build_cond_br(is_empty, empty_bb, non_empty_bb);
+
+                    self.sink.position_at_end(empty_bb);
+                    let zero_val = self.sink.const_int(inst_ty, 0, false);
+                    self.sink.build_br(join_bb);
+
+                    self.sink.position_at_end(non_empty_bb);
+                    let extracted = self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin");
+                    self.sink.build_br(join_bb);
+
+                    self.sink.position_at_end(join_bb);
+                    ctx.current_bb = join_bb;
+                    ctx.terminated = false;
+                    return Ok(self.sink.build_phi(
+                        inst_ty,
+                        &[(zero_val, empty_bb), (extracted, non_empty_bb)],
+                        "bwin_res",
+                    ));
+                }
                 Ok(self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin"))
             }
             IirInstView::BitAssign {

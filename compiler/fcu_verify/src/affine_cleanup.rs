@@ -1127,6 +1127,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if pattern_consumes_scrutinee(self.body, arm.pattern) {
                             self.use_local_value(&mut arm_state, scrut_local, value);
                         }
+                    } else if value.is_some() && value.index() < self.body.node_count() {
+                        let scrut_ty = self.body.ty(value).core;
+                        if is_linear_with_proven_rigids(
+                            self.pt.fcu,
+                            scrut_ty,
+                            &self.proven_linear_rigids,
+                            0,
+                        ) && self.pattern_drops_linear_payload(arm.pattern, scrut_ty)
+                        {
+                            self.emit_error(
+                                expr,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                "`Linear` temporary matched by wildcard pattern without consuming its linear payload",
+                            );
+                        }
                     }
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     if arm.guard.is_some() {
@@ -1392,29 +1407,163 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 self.check_expr(state, pointer)
             }
 
-            // ── Field Projection (supports partial field moves!) ────────────
-            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
-                if let ExprView::Local(local) = self.body.expr_view(value) {
-                    let field_ty = self.body.ty(expr).core;
-                    let field_is_copy = is_copy_with_proven_rigids(
-                        self.pt,
-                        field_ty,
-                        self.provider,
-                        &self.proven_copy_rigids,
-                        0,
-                    );
-                    self.use_local_field(state, local, index, field_is_copy, expr);
+            // ── Field Projection (supports multi-level chains, partial moves & temp drops) ─
+            ExprView::Field { .. } | ExprView::AnonField { .. } | ExprView::NamedField { .. } => {
+                if let ExprView::NamedField { value, .. } = self.body.expr_view(expr)
+                    && value.is_some()
+                    && value.index() < self.body.node_count()
+                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core)
+                {
+                    if let Some(bt) = self.check_expr(state, value) {
+                        state.release_borrow_target(bt);
+                    }
                     return None;
                 }
-                if let Some(bt) = self.check_expr(state, value) {
+                let (root_expr, steps) = self.resolve_field_chain(expr);
+                let leaf_ty = self.body.ty(expr).core;
+                let leaf_is_copy = is_copy_with_proven_rigids(
+                    self.pt,
+                    leaf_ty,
+                    self.provider,
+                    &self.proven_copy_rigids,
+                    0,
+                );
+                if let ExprView::Local(local) = self.body.expr_view(root_expr) {
+                    let first_field = steps.first().copied().flatten();
+                    if leaf_is_copy {
+                        // Reading a Copy leaf through a multi-level chain (`w.inner.id`, `s.a.id`)
+                        // checks readability of the root/prefix without moving intermediate fields
+                        // (Issue 0033).
+                        if let Some(fidx) = first_field {
+                            self.use_local_field(state, local, fidx, true, expr);
+                        } else {
+                            self.check_local_readable(state, local, None, expr);
+                        }
+                        return None;
+                    }
+                    if steps.len() == 1 {
+                        if let Some(fidx) = first_field {
+                            self.use_local_field(state, local, fidx, false, expr);
+                            return None;
+                        }
+                    } else if let Some(fidx) = first_field {
+                        // Multi-level non-Copy field move: check if intermediate aggregate has
+                        // explicit `Drop` or other droppable/linear sibling fields that cannot be
+                        // tracked by a single top-level `PartialMoved` index.
+                        let local_ty = self
+                            .body
+                            .locals
+                            .get(local.index())
+                            .map_or(TermId::VOID, |m| m.ty.core);
+                        let (top_fields, top_has_drop) = self.extract_aggregate_field_tys(local_ty);
+                        let inter_ty = top_fields
+                            .get(fidx as usize)
+                            .map_or(TermId::VOID, |&(_, ft)| ft);
+                        let (inter_fields, inter_has_drop) =
+                            self.extract_aggregate_field_tys(inter_ty);
+                        let second_field = steps.get(1).copied().flatten();
+                        let sibling_needs_cleanup =
+                            inter_fields.iter().enumerate().any(|(i, &(_, ft))| {
+                                second_field != Some(i as u32)
+                                    && (self.provider.needs_drop_type(self.pt, ft)
+                                        || is_linear_with_proven_rigids(
+                                            self.pt.fcu,
+                                            ft,
+                                            &self.proven_linear_rigids,
+                                            0,
+                                        ))
+                            });
+                        if top_has_drop || inter_has_drop || sibling_needs_cleanup {
+                            self.emit_error(
+                                expr,
+                                diag_code::PARTIAL_MOVE_USE,
+                                format!(
+                                    "cannot move nested non-Copy field out of local %{} while parent/sibling requires cleanup",
+                                    local.0
+                                ),
+                            );
+                        }
+                        self.use_local_field(state, local, fidx, false, expr);
+                        return None;
+                    }
+                    self.use_local_value(state, local, expr);
+                    return None;
+                }
+
+                // Temporary rvalue projection (`make(7, log.ref).id`, `make_tok().id`, Issue 0045):
+                // evaluate `root_expr` once, enforce `Linear` consumption (`E7409`), and record
+                // implicit `Drop` root(s) for the discarded temporary or unmoved sibling fields.
+                if let Some(bt) = self.check_expr(state, root_expr) {
                     state.release_borrow_target(bt);
                 }
-                None
-            }
-
-            ExprView::NamedField { value, .. } => {
-                if let Some(bt) = self.check_expr(state, value) {
-                    state.release_borrow_target(bt);
+                if root_expr.is_some() && root_expr.index() < self.body.node_count() {
+                    let root_ty = self.body.ty(root_expr).core;
+                    if !type_is_pointer(self.pt.fcu, root_ty) {
+                        if leaf_is_copy {
+                            if is_linear_with_proven_rigids(
+                                self.pt.fcu,
+                                root_ty,
+                                &self.proven_linear_rigids,
+                                0,
+                            ) {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::LINEAR_NOT_CONSUMED,
+                                    "cannot project field from temporary `Linear` value without consuming it",
+                                );
+                            } else if self.provider.needs_drop_type(self.pt, root_ty) {
+                                self.has_implicit_drop = true;
+                                self.record_drop_root(root_ty);
+                            }
+                        } else {
+                            let first_field = steps.first().copied().flatten();
+                            let unmoved_linear = match first_field {
+                                Some(fidx) if steps.len() == 1 => {
+                                    self.has_unmoved_linear_field(root_ty, &[fidx])
+                                }
+                                _ => is_linear_with_proven_rigids(
+                                    self.pt.fcu,
+                                    root_ty,
+                                    &self.proven_linear_rigids,
+                                    0,
+                                ),
+                            };
+                            if unmoved_linear {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::LINEAR_NOT_CONSUMED,
+                                    "temporary `Linear` value has unconsumed linear field(s) after projection",
+                                );
+                            }
+                            if self.provider.needs_drop_type(self.pt, root_ty) {
+                                let (agg_fields, has_custom_drop) =
+                                    self.extract_aggregate_field_tys(root_ty);
+                                if has_custom_drop {
+                                    self.emit_error(
+                                        expr,
+                                        diag_code::PARTIAL_MOVE_USE,
+                                        "cannot move non-Copy field out of temporary value that implements `Drop`",
+                                    );
+                                }
+                                for (fi, (_, ft)) in agg_fields.into_iter().enumerate() {
+                                    if first_field == Some(fi as u32) {
+                                        continue;
+                                    }
+                                    if !is_copy_with_proven_rigids(
+                                        self.pt,
+                                        ft,
+                                        self.provider,
+                                        &self.proven_copy_rigids,
+                                        0,
+                                    ) && self.provider.needs_drop_type(self.pt, ft)
+                                    {
+                                        self.has_implicit_drop = true;
+                                        self.record_drop_root(ft);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -2223,6 +2372,132 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
 
         state.locals[idx].holds_borrow.take()
+    }
+
+    fn resolve_field_chain(&self, mut expr: ExprId) -> (ExprId, SmallVec<[Option<u32>; 4]>) {
+        let mut rev_steps: SmallVec<[Option<u32>; 4]> = SmallVec::new();
+        for _ in 0..32 {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                break;
+            }
+            match self.body.expr_view(expr) {
+                ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                    rev_steps.push(Some(index));
+                    expr = value;
+                }
+                ExprView::NamedField { value, name } => {
+                    if value.is_some()
+                        && value.index() < self.body.node_count()
+                        && type_is_pointer(self.pt.fcu, self.body.ty(value).core)
+                    {
+                        break;
+                    }
+                    let fidx = if value.is_some() && value.index() < self.body.node_count() {
+                        let val_ty = self.body.ty(value).core;
+                        let (fields, _) = self.extract_aggregate_field_tys(val_ty);
+                        fields
+                            .iter()
+                            .position(|&(fsym, _)| fsym == Some(name))
+                            .map(|i| i as u32)
+                    } else {
+                        None
+                    };
+                    rev_steps.push(fidx);
+                    expr = value;
+                }
+                _ => break,
+            }
+        }
+        rev_steps.reverse();
+        (expr, rev_steps)
+    }
+
+    fn pattern_drops_linear_payload(&self, pat: PatId, scrut_ty: TermId) -> bool {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        match self.body.pat_view(pat) {
+            PatView::Wild => {
+                is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0)
+            }
+            PatView::Binding { .. } => false,
+            PatView::Observe { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.pattern_drops_linear_payload(inner, scrut_ty)
+            }
+            PatView::Or(alts) => alts
+                .iter()
+                .any(|a| self.pattern_drops_linear_payload(a, scrut_ty)),
+            PatView::OptionalPresent(inner) => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Optional(inner_ty) => {
+                    self.pattern_drops_linear_payload(inner, inner_ty)
+                }
+                _ => false,
+            },
+            PatView::Tuple(elems) => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Tuple(tys) => elems
+                    .iter()
+                    .zip(tys.iter())
+                    .any(|(p, &t)| self.pattern_drops_linear_payload(p, t)),
+                _ => false,
+            },
+            PatView::Record { fields, .. } => {
+                let (ftys, _) = self.extract_aggregate_field_tys(scrut_ty);
+                fields
+                    .iter()
+                    .zip(ftys.iter())
+                    .any(|(p, &(_, ft))| self.pattern_drops_linear_payload(p, ft))
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                if let Some(hdr) = fcu.decls.nominals.get(declaration.0) {
+                    let arg_vec: SmallVec<[TermId; 4]> = match fcu.pool.view(scrut_ty) {
+                        semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                        _ => SmallVec::new(),
+                    };
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut pos = 0usize;
+                    let mut v_idx = 0u32;
+                    while pos + 2 <= words.len() {
+                        let fcount = words[pos + 1] as usize;
+                        let fstart = pos + 2;
+                        if fstart + fcount > words.len() {
+                            break;
+                        }
+                        if v_idx == index {
+                            for (p, &raw_ft) in
+                                fields.iter().zip(words[fstart..fstart + fcount].iter())
+                            {
+                                let ft = if arg_vec.is_empty() {
+                                    TermId(raw_ft)
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &fcu.pool,
+                                        self.pt.tid,
+                                        TermId(raw_ft),
+                                        0,
+                                        &arg_vec,
+                                    )
+                                };
+                                if self.pattern_drops_linear_payload(p, ft) {
+                                    return true;
+                                }
+                            }
+                            break;
+                        }
+                        pos = fstart + fcount;
+                        v_idx += 1;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn use_local_field(

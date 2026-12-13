@@ -1378,3 +1378,97 @@ fn parity_intrinsic_layout_uses_padded_storage_and_logical_width() {
         }
     }
 }
+
+#[test]
+fn parity_issue_0031_bitvec_literal_and_bit_index() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let tid = ThreadId::MAIN;
+    let decl = alloc_fn_decl(&fcu, "bv_index_parity", true);
+    let bv4 = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(4)));
+    let bv1 = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(1)));
+    let bv2 = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(2)));
+
+    // 1. `let b: BitVec<4> = 0b1010; b[1]` typed as `bool` -> `true` (and `b[0]` -> `false`).
+    for (idx, exp_bool) in [(0u64, false), (1, true), (2, false), (3, true)] {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(0),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let lit = b.emit_lit_u64(0b1010, TypeRef::from_closed(bv4), SPAN);
+        let i = b.emit_lit_u64(idx, TypeRef::from_closed(TermId::U64), SPAN);
+        let root = b.emit_binary(
+            body_ir::RawOp::BIT_INDEX,
+            lit,
+            i,
+            TypeRef::from_closed(TermId::BOOL),
+            SPAN,
+        );
+        let body = Arc::new(b.finish(root));
+        let expected = fcu.pool.intern_term(tid, &TermKey::ValBool(exp_bool));
+        assert_tier_parity(&fcu, &exec, &body, &[], expected);
+    }
+
+    // 2. `b[1]` typed as `BitVec<1>` -> `ValBitVec { width: 1, words: [1] }`.
+    {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(0),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let lit = b.emit_lit_u64(0b1010, TypeRef::from_closed(bv4), SPAN);
+        let i = b.emit_lit_u64(1, TypeRef::from_closed(TermId::U64), SPAN);
+        let root = b.emit_binary(
+            body_ir::RawOp::BIT_INDEX,
+            lit,
+            i,
+            TypeRef::from_closed(bv1),
+            SPAN,
+        );
+        let body = Arc::new(b.finish(root));
+        let expected = fcu.pool.intern_term(
+            tid,
+            &TermKey::ValBitVec {
+                width: 1,
+                words: &[1],
+            },
+        );
+        assert_tier_parity(&fcu, &exec, &body, &[], expected);
+    }
+
+    // 3. `b[1..3]` -> `ValBitVec { width: 2, words: [0b01] }`.
+    {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(0),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let lit = b.emit_lit_u64(0b1010, TypeRef::from_closed(bv4), SPAN);
+        let root = b.emit_bit_slice(lit, 1, 3, TypeRef::from_closed(bv2), SPAN);
+        let body = Arc::new(b.finish(root));
+        let expected = fcu.pool.intern_term(
+            tid,
+            &TermKey::ValBitVec {
+                width: 2,
+                words: &[0b01],
+            },
+        );
+        assert_tier_parity(&fcu, &exec, &body, &[], expected);
+    }
+}

@@ -469,17 +469,27 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
         }
     }
 
-    // Determine the highest precision among all non-excluded candidates (applicable or pending).
+    // Determine the highest precision across the unified implementation world
+    // (`applicable ∪ pending ∪ wrong_phase`) per `docs/comptime/the-comptime-phases-of-traits.md`:
+    // both phases share structural precision ordering, and a more-specific relationship that lacks
+    // the requested phase MUST diagnose `MissingPhase` instead of falling back to a coarser impl.
     let max_app_prec = applicable.iter().map(|s| s.precision).max();
     let max_pend_prec = pending.iter().map(|(p, _)| *p).max();
+    let max_wrong_prec = wrong_phase.iter().map(|(p, _, _)| *p).max();
+    let max_resolved_prec = match (max_app_prec, max_wrong_prec) {
+        (Some(a), Some(w)) => Some(a.max(w)),
+        (Some(a), None) => Some(a),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    };
 
     // Flurry candidate-solving rule (`docs/compilation/candidate-solving.md`):
     // NEVER commit a broader candidate if a more-specific or equal-precision candidate is Pending!
-    match (max_app_prec, max_pend_prec) {
-        (Some(ap), Some(pp)) if pp >= ap => {
+    match (max_resolved_prec, max_pend_prec) {
+        (Some(rp), Some(pp)) if pp >= rp => {
             let mut blocked = SmallVec::new();
             for (p, ms) in &pending {
-                if *p >= ap {
+                if *p >= rp {
                     for &m in ms {
                         if !blocked.contains(&m) {
                             blocked.push(m);
@@ -507,6 +517,23 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
             };
         }
         _ => {}
+    }
+
+    // If the most-specific matching implementation relationship exists ONLY in the OTHER phase,
+    // immediately report `MissingPhase` — NEVER fall back to a lower-precision `applicable` impl!
+    if let Some(wp) = max_wrong_prec
+        && max_app_prec.is_none_or(|ap| wp > ap)
+    {
+        let (_, matching_impl, available) = wrong_phase
+            .into_iter()
+            .max_by_key(|(p, _, _)| *p)
+            .expect("wrong_phase non-empty");
+        return ImplSelection::MissingPhase {
+            trait_id,
+            matching_impl,
+            required: phase,
+            available,
+        };
     }
 
     if let Some(best_prec) = max_app_prec {
@@ -537,18 +564,6 @@ pub(crate) fn select_impl_with_caps<'bump, E: UnitExecutor>(
         };
     }
 
-    // No applicable candidate for the requested phase — check if a matching relationship exists
-    // for the OTHER phase (`MissingPhase` on two-phase `^attrs.comptime_phase` traits!).
-    if let Some((_, matching_impl, available)) = wrong_phase.into_iter().max_by_key(|(p, _, _)| *p)
-    {
-        return ImplSelection::MissingPhase {
-            trait_id,
-            matching_impl,
-            required: phase,
-            available,
-        };
-    }
-
     ImplSelection::NotFound
 }
 
@@ -571,6 +586,23 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
     let pool = &pt.fcu.pool;
     let type_params = decode_param_decls(pool, hdr.type_params);
     let clauses = decode_impl_clauses(pool, hdr.clauses);
+
+    // 0. Reject runtime impls of `pure comptime trait`s and user impls matching closure subjects
+    //    (`docs/comptime/the-comptime-phases-of-traits.md` & `docs/type/qualified-types/closure-type.md`).
+    if is_pure_comptime_trait(pt, hdr.trait_decl) && hdr.phase != ImplPhase::Comptime {
+        return TrialOutcome::Excluded;
+    }
+    let impl_is_builtin = pt
+        .fcu
+        .decls
+        .meta(cand.decl)
+        .is_some_and(|m| crate::coherence::is_builtin_impl_exempt_pkg(pt.fcu, m.pkg));
+    if !impl_is_builtin {
+        let query_head = type_head_key_of_infer(arena, pool, query_subject);
+        if query_head.kind == fcu::TypeHeadKind::Closure {
+            return TrialOutcome::Excluded;
+        }
+    }
 
     // 1. Check ownership eligibility (includes 6-builtin-package exemption).
     //    Named `impl:name` mounts bypass anonymous orphan restrictions.
@@ -611,10 +643,6 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
             blocked_on,
             precision,
         } => {
-            // Only preserve Pending if phase can actually satisfy the query!
-            if !phase.satisfied_by(hdr.phase) {
-                return TrialOutcome::Excluded;
-            }
             return TrialOutcome::Pending {
                 precision,
                 blocked_on,
@@ -626,17 +654,27 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         HeadMatchResult::Excluded(_) => return TrialOutcome::Excluded,
     };
 
-    // 3. Check phase compatibility (`ImplPhase` vs `QueryPhase`).
-    if !phase.satisfied_by(hdr.phase) {
-        return TrialOutcome::WrongPhase {
-            precision,
-            decl: cand.decl,
-            available: hdr.phase,
-        };
-    }
+    // 3. Discharge `requires` clauses of this impl before reporting applicability or `WrongPhase`,
+    //    so a conditional impl in the other phase whose requirements fail is cleanly `Excluded`
+    //    rather than blocking selection with a false `MissingPhase`.
+    let phase_matches = phase.satisfied_by(hdr.phase);
+    let check_phase = if phase_matches {
+        phase
+    } else {
+        match hdr.phase {
+            ImplPhase::Comptime => QueryPhase::Comptime,
+            ImplPhase::Runtime | ImplPhase::Both => QueryPhase::Runtime,
+        }
+    };
 
-    // 4. Discharge `requires` clauses of this impl.
     if clauses.requirements.is_empty() {
+        if !phase_matches {
+            return TrialOutcome::WrongPhase {
+                precision,
+                decl: cand.decl,
+                available: hdr.phase,
+            };
+        }
         return TrialOutcome::Applicable(SelectedImpl {
             impl_decl: cand.decl,
             trait_id: hdr.trait_decl,
@@ -655,20 +693,30 @@ fn evaluate_candidate<'bump, E: UnitExecutor>(
         caps,
         &clauses.requirements,
         &subst_args,
-        phase,
+        check_phase,
         active_goals,
         ptc,
         budget,
     ) {
-        Ok(witnesses) => TrialOutcome::Applicable(SelectedImpl {
-            impl_decl: cand.decl,
-            trait_id: hdr.trait_decl,
-            phase: hdr.phase,
-            subst_args,
-            precision,
-            source: cand.source,
-            witnesses,
-        }),
+        Ok(witnesses) => {
+            if !phase_matches {
+                TrialOutcome::WrongPhase {
+                    precision,
+                    decl: cand.decl,
+                    available: hdr.phase,
+                }
+            } else {
+                TrialOutcome::Applicable(SelectedImpl {
+                    impl_decl: cand.decl,
+                    trait_id: hdr.trait_decl,
+                    phase: hdr.phase,
+                    subst_args,
+                    precision,
+                    source: cand.source,
+                    witnesses,
+                })
+            }
+        }
         Err(CapabilityOutcome::Pending(blocked_on)) => TrialOutcome::Pending {
             precision,
             blocked_on,

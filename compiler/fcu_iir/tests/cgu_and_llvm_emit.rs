@@ -1489,3 +1489,240 @@ fn issue_0016_and_0018_q3_semantic_and_physical_layout_parity() {
     );
     assert_parity(&fcu, tuple_nom, (16, 8));
 }
+
+#[test]
+fn issue_0037_and_0031_fn_attrs_and_trap_guards() {
+    use fcu_iir::{LlvmFnAttr, RecordedOp};
+    use semantic_pool::{Primitive, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let pkg = PackageId(0);
+    let module = ModuleId(0);
+    let sp = SourceRange::new(0, 10);
+
+    let make_fn_decl = |name: &str, ret: TermId| -> DeclId {
+        let sym = fcu.pool.intern_sym(tid, name);
+        let d = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg,
+            kind: DeclKind::Function,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module,
+            flags: DeclFlags::IS_PUBLIC,
+            hir_item: 0,
+            name: sym,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128([name.len() as u8; 16]),
+        });
+        let sig = fcu.pool.intern_term(
+            tid,
+            &TermKey::Function {
+                params: &[],
+                result: ret,
+            },
+        );
+        fcu.decls.sigs.publish(
+            d.0,
+            DeclSigData {
+                sig,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs: DeclAttrBits::empty(),
+            },
+        );
+        d
+    };
+
+    // 1. Never-returning function must attach `noreturn` and MUST NOT attach `willreturn`
+    //    even if a stale verify summary marked TERMINATES + NO_TRAP_OR_UNWIND.
+    let panic_decl = make_fn_decl("panic_stub", TermId::NEVER);
+    let mut b_panic = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        panic_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let abort_sym = fcu.pool.intern_sym(tid, "Control.panic");
+    let abort_e = b_panic.emit_intrinsic(
+        DeclId(0x494E_5452),
+        abort_sym.0,
+        None,
+        &[],
+        TypeRef::from_closed(TermId::NEVER),
+        sp,
+    );
+    let mut pt = fcu.per_thread(tid);
+    let u_panic = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(panic_decl),
+        b_panic.finish(abort_e).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower panic stub");
+    let mut sink_panic = RecordingLlvmSink::new().with_direct_effect_dispatch(true);
+    IirToLlvmEmitter::new(&fcu, &mut sink_panic)
+        .emit_unit(&u_panic, "x86_64-unknown-linux-gnu")
+        .expect("emit panic stub");
+    let rec_panic = sink_panic
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_panic.symbol)
+        .expect("panic fn recorded");
+    assert!(
+        rec_panic.fn_attrs.contains(&LlvmFnAttr::NoReturn),
+        "Never-returning function must have noreturn"
+    );
+    assert!(
+        !rec_panic.fn_attrs.contains(&LlvmFnAttr::WillReturn),
+        "Never-returning function must NOT have willreturn"
+    );
+    assert!(
+        rec_panic
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::Trap)),
+        "panic stub must emit llvm.trap"
+    );
+
+    // 2. Integer division must emit a Trap + Unreachable guard and omit `willreturn`.
+    let div_decl = make_fn_decl("div_i32", TermId::I32);
+    let mut b_div = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        div_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let lhs = b_div.emit_lit_i64(10, TypeRef::from_closed(TermId::I32), sp);
+    let rhs = b_div.emit_lit_i64(0, TypeRef::from_closed(TermId::I32), sp);
+    let q = b_div.emit_int_binary(
+        body_ir::IntegerOp::DivideTrunc,
+        lhs,
+        rhs,
+        TypeRef::from_closed(TermId::I32),
+        sp,
+    );
+    let u_div = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(div_decl),
+        b_div.finish(q).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower div");
+    let mut sink_div = RecordingLlvmSink::new().with_direct_effect_dispatch(true);
+    IirToLlvmEmitter::new(&fcu, &mut sink_div)
+        .emit_unit(&u_div, "x86_64-unknown-linux-gnu")
+        .expect("emit div");
+    let rec_div = sink_div
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_div.symbol)
+        .expect("div fn recorded");
+    assert!(
+        !rec_div.fn_attrs.contains(&LlvmFnAttr::WillReturn),
+        "trapping integer division unit must NOT have willreturn"
+    );
+    assert!(
+        rec_div
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::Trap)),
+        "integer division must emit a trap guard"
+    );
+    assert!(
+        rec_div
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::Unreachable)),
+        "integer division trap block must terminate with unreachable"
+    );
+
+    // 3. Dynamic BitIndex must emit a bounds-check Trap + Unreachable and omit `willreturn`.
+    let bidx_decl = make_fn_decl("bit_idx", TermId::BOOL);
+    let bv4 = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(4)));
+    let mut b_bidx = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        bidx_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let bv_val = b_bidx.emit_lit_u64(0b1010, TypeRef::from_closed(bv4), sp);
+    let idx_val = b_bidx.emit_lit_u64(9, TypeRef::from_closed(TermId::U32), sp);
+    let bit = b_bidx.emit_binary(
+        body_ir::RawOp::BIT_INDEX,
+        bv_val,
+        idx_val,
+        TypeRef::from_closed(TermId::BOOL),
+        sp,
+    );
+    let u_bidx = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(bidx_decl),
+        b_bidx.finish(bit).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower bit_idx");
+    let mut sink_bidx = RecordingLlvmSink::new().with_direct_effect_dispatch(true);
+    IirToLlvmEmitter::new(&fcu, &mut sink_bidx)
+        .emit_unit(&u_bidx, "x86_64-unknown-linux-gnu")
+        .expect("emit bit_idx");
+    let rec_bidx = sink_bidx
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_bidx.symbol)
+        .expect("bit_idx fn recorded");
+    assert!(
+        !rec_bidx.fn_attrs.contains(&LlvmFnAttr::WillReturn),
+        "dynamic BitIndex unit must NOT have willreturn"
+    );
+    assert!(
+        rec_bidx
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::Trap)),
+        "dynamic BitIndex must emit an OOB trap guard"
+    );
+
+    // 4. Pure non-trapping terminating function STILL receives `willreturn`.
+    let add_decl = make_fn_decl("pure_add", TermId::I32);
+    let body_add = make_add_const_body(add_decl, 7, None);
+    let u_add = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(add_decl),
+        body_add.as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower pure add");
+    let mut sink_add = RecordingLlvmSink::new().with_direct_effect_dispatch(true);
+    IirToLlvmEmitter::new(&fcu, &mut sink_add)
+        .emit_unit(&u_add, "x86_64-unknown-linux-gnu")
+        .expect("emit pure add");
+    let rec_add = sink_add
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_add.symbol)
+        .expect("pure add fn recorded");
+    assert!(
+        rec_add.fn_attrs.contains(&LlvmFnAttr::WillReturn),
+        "pure non-trapping terminating function must retain willreturn"
+    );
+}

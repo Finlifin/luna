@@ -898,11 +898,11 @@ impl<'a> BcCompiler<'a> {
                 self.emit_load_const(dst, val, expr)?;
             }
             ExprView::LitI64(v) => {
-                let val = encode_lit_i64_for_ty(self.pool, self.tid, v, ty);
+                let val = encode_lit_i64_for_ty(self.pool, self.tid, v, ty)?;
                 self.emit_load_const(dst, val, expr)?;
             }
             ExprView::LitU64(v) => {
-                let val = encode_lit_u64_for_ty(self.pool, self.tid, v, ty);
+                let val = encode_lit_u64_for_ty(self.pool, self.tid, v, ty)?;
                 self.emit_load_const(dst, val, expr)?;
             }
             ExprView::LitStr(s) => {
@@ -1584,7 +1584,14 @@ impl<'a> BcCompiler<'a> {
             }
             ExprView::BitIndex(v, i) => {
                 let (vr, ir) = self.compile_pair(v, i, dst, expr)?;
-                self.emit_r(bc_op::BIT_INDEX, dst, vr, ir, 0, expr);
+                self.emit_r(
+                    bc_op::BIT_INDEX,
+                    dst,
+                    vr,
+                    ir,
+                    u8::from(ty == TermId::BOOL),
+                    expr,
+                );
             }
             ExprView::BitConcat(l, r) => {
                 let (lr, rr) = self.compile_pair(l, r, dst, expr)?;
@@ -1952,8 +1959,50 @@ fn push_place_field_desc(desc: &mut Vec<u32>, pf: PlaceField) {
     desc.push(pf.index);
 }
 
-fn encode_lit_i64_for_ty(pool: &SemanticPool, tid: ThreadId, v: i64, ty: TermId) -> ComptimeVal {
-    match IntDomain::from_type_term(pool, ty) {
+fn encode_bitvec_u64_term(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    width: u32,
+    v: u64,
+) -> VmResult<ComptimeVal> {
+    let w = width as usize;
+    if (w == 0 && v != 0) || (w > 0 && w < 64 && (v >> w) != 0) {
+        return Err(VmError::InvalidOperation(format!(
+            "literal {v} does not fit in BitVec<{width}>"
+        )));
+    }
+    let word_count = w / 32 + usize::from(w % 32 != 0);
+    let mut words = vec![0u32; word_count];
+    if word_count >= 1 {
+        words[0] = v as u32;
+    }
+    if word_count >= 2 {
+        words[1] = (v >> 32) as u32;
+    }
+    Ok(ComptimeVal::term(pool.intern_term(
+        tid,
+        &TermKey::ValBitVec {
+            width,
+            words: &words,
+        },
+    )))
+}
+
+fn encode_lit_i64_for_ty(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    v: i64,
+    ty: TermId,
+) -> VmResult<ComptimeVal> {
+    if let semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(w)) = pool.view(ty) {
+        if v < 0 {
+            return Err(VmError::InvalidOperation(format!(
+                "negative literal {v} cannot be represented as BitVec<{w}>"
+            )));
+        }
+        return encode_bitvec_u64_term(pool, tid, w, v as u64);
+    }
+    Ok(match IntDomain::from_type_term(pool, ty) {
         IntDomain::I8 if i8::try_from(v).is_ok() => ComptimeVal::from_i8(v as i8),
         IntDomain::I16 if i16::try_from(v).is_ok() => ComptimeVal::from_i16(v as i16),
         IntDomain::I32 if i32::try_from(v).is_ok() => ComptimeVal::from_i32(v as i32),
@@ -2002,11 +2051,19 @@ fn encode_lit_i64_for_ty(pool: &SemanticPool, tid: ThreadId, v: i64, ty: TermId)
                 },
             ))
         }),
-    }
+    })
 }
 
-fn encode_lit_u64_for_ty(pool: &SemanticPool, tid: ThreadId, v: u64, ty: TermId) -> ComptimeVal {
-    match IntDomain::from_type_term(pool, ty) {
+fn encode_lit_u64_for_ty(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    v: u64,
+    ty: TermId,
+) -> VmResult<ComptimeVal> {
+    if let semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(w)) = pool.view(ty) {
+        return encode_bitvec_u64_term(pool, tid, w, v);
+    }
+    Ok(match IntDomain::from_type_term(pool, ty) {
         IntDomain::U8 if u8::try_from(v).is_ok() => ComptimeVal::from_u8(v as u8),
         IntDomain::U16 if u16::try_from(v).is_ok() => ComptimeVal::from_u16(v as u16),
         IntDomain::U32 if u32::try_from(v).is_ok() => ComptimeVal::from_u32(v as u32),
@@ -2045,5 +2102,5 @@ fn encode_lit_u64_for_ty(pool: &SemanticPool, tid: ThreadId, v: u64, ty: TermId)
                 },
             ))
         }),
-    }
+    })
 }

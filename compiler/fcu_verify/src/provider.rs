@@ -276,14 +276,41 @@ impl CalleeContractView {
             footprint.clear();
             (PurityTier::P4, MemoryEffect::None)
         } else if precise_accesses || has_explicit_outcomes {
-            let mem =
-                if precise_accesses && footprint.iter().all(|fp| fp.kind == FootprintKind::Read) {
+            // Only emit `ArgMemRead`/`ArgMemReadWrite` when every non-connect footprint
+            // directly accesses a flat pointer parameter (no nested pointer deref, no
+            // interior buffer kill, and no non-param root; Issue 0032).
+            let all_direct_param_mem = footprint.iter().all(|fp| {
+                fp.kind == FootprintKind::Connect
+                    || (fp.root_kind == FootprintRootKind::Param
+                        && !fp.field_or_target.is_deref_value()
+                        && fp.field_or_target != crate::codec::Projection::Interior
+                        && param_tys.get(fp.slot as usize).is_some_and(|&pt| {
+                            matches!(
+                                fcu.pool.view(pt),
+                                TermData::Pointer(inner)
+                                    if !matches!(fcu.pool.view(inner), TermData::Pointer(_))
+                            )
+                        }))
+            });
+            let all_reads = precise_accesses
+                && footprint
+                    .iter()
+                    .all(|fp| matches!(fp.kind, FootprintKind::Read));
+            let mem = if all_reads {
+                if all_direct_param_mem && has_ptr_param {
                     MemoryEffect::ArgMemRead
-                } else if precise_accesses || has_ptr_param {
+                } else {
+                    MemoryEffect::ReadOnly
+                }
+            } else if precise_accesses || has_ptr_param {
+                if all_direct_param_mem && has_ptr_param {
                     MemoryEffect::ArgMemReadWrite
                 } else {
-                    MemoryEffect::None
-                };
+                    MemoryEffect::Unknown
+                }
+            } else {
+                MemoryEffect::None
+            };
             (PurityTier::P2, mem)
         } else {
             // Unannotated non-pure public boundary: conservative mechanical upper bound

@@ -1065,17 +1065,41 @@ pub fn read_bitvec_val(
     })
 }
 
+pub fn bitvec_from_u64(width: u32, value: u64, budget: &mut VmBudget) -> VmResult<BitVec> {
+    let w = width as usize;
+    if (w == 0 && value != 0) || (w > 0 && w < 64 && (value >> w) != 0) {
+        return Err(VmError::InvalidOperation(format!(
+            "literal {value} does not fit in BitVec<{width}>"
+        )));
+    }
+    let word_count = w / 32 + usize::from(w % 32 != 0);
+    let mut words = vec![0u32; word_count];
+    if word_count >= 1 {
+        words[0] = value as u32;
+    }
+    if word_count >= 2 {
+        words[1] = (value >> 32) as u32;
+    }
+    Ok(budget.with_runtime_budget(|b| BitVec::from_words(w, &words, b))?)
+}
+
 pub fn eval_bit_index_val(
     arena: &mut ComptimeArena,
     pool: &SemanticPool,
     budget: &mut VmBudget,
     val: ComptimeVal,
     idx_val: ComptimeVal,
+    as_bool: bool,
 ) -> VmResult<ComptimeVal> {
     let bv = read_bitvec_val(arena, pool, val)?;
     let idx = read_usize_val(arena, pool, idx_val)?;
     let bit = budget.with_runtime_budget(|b| bv.bit(idx, b))?;
-    arena.alloc_bitvec(&bit)
+    if as_bool {
+        let is_set = bit.words().first().copied().unwrap_or(0) & 1 != 0;
+        Ok(ComptimeVal::bool(is_set))
+    } else {
+        arena.alloc_bitvec(&bit)
+    }
 }
 
 pub fn eval_bit_concat_val(
