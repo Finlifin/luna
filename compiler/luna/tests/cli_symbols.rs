@@ -25,3 +25,104 @@ fn demangle_fl3_and_pass_through_other_lines() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"main\ndemo.math.bump\n_FL3F\n");
 }
+
+#[test]
+fn rejects_conflicting_or_inapplicable_debug_flags() {
+    for args in [
+        &["dump", "demo.fl", "--emit", "ast", "-g"][..],
+        &["build", "demo.fl", "-o", "demo", "-g", "-g0"],
+        &["build", "demo.fl", "-o", "demo", "--debug-info", "bad"],
+        &[
+            "build",
+            "demo.fl",
+            "-o",
+            "demo",
+            "-g",
+            "--remap-path-prefix",
+            "a=b",
+            "--remap-path-prefix",
+            "a=c",
+        ],
+    ] {
+        assert!(
+            luna::cli::parse(args.iter().map(Into::into)).is_err(),
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
+    use std::fs;
+    use std::path::Path;
+    let root = std::env::temp_dir().join(format!(
+        "luna-dwarf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let src = root.join("demo.fl");
+    let code = "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\npub fn main() -> u32 { bump(41u32) }\n";
+    fs::write(&src, code).unwrap();
+    let dump = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("dump")
+            .arg(&src)
+            .args(["--emit", "llvm", "--sysroot"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library"))
+            .arg("--cache-dir")
+            .arg(root.join("cache"))
+            .args(["-j", "4"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let name = |ir: &str| {
+        ir.lines()
+            .filter(|l| l.starts_with("define "))
+            .find_map(|l| {
+                let s = l.split_once('@')?.1.split_once('(')?.0;
+                (fcu_iir::fl3::decode(s).ok()?.name == "demo.bump").then(|| s.to_owned())
+            })
+            .unwrap()
+    };
+    let ir = dump(&["-g0"]);
+    assert!(!ir.contains("!dbg"));
+    let sym = name(&ir);
+    let full = dump(&[
+        "-g",
+        "--remap-path-prefix",
+        &format!("{}=/src", root.display()),
+    ]);
+    assert_eq!(name(&full), sym);
+    assert!(!full.contains(root.to_str().unwrap()));
+    for marker in [
+        r#"!DIFile(filename: "demo.fl", directory: "/src")"#,
+        r#"!DISubprogram(name: "demo.bump", linkageName: "_FL3"#,
+        r#"DILocalVariable(name: "x", arg: 1"#,
+        r#"DILocalVariable(name: "y""#,
+        "DILexicalBlock(",
+        "#dbg_declare(",
+        "#dbg_value(",
+        "!DILocation(line: 2, column: 13,",
+    ] {
+        assert!(full.contains(marker), "missing {marker}: {full}");
+    }
+    fs::write(&src, format!("fn unrelated() {{}}\n{code}")).unwrap();
+    let lines = dump(&["--debug-info", "lines"]);
+    assert_eq!(name(&lines), sym);
+    assert!(lines.contains("emissionKind: LineTablesOnly"));
+    assert!(lines.contains("!DILocation(line: 3, column: 13,"));
+    assert!(!lines.contains("DILocalVariable"));
+    fs::remove_dir_all(&root).unwrap();
+}

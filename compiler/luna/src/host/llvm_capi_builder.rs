@@ -32,6 +32,7 @@ use super::tools::{ArtifactKind, TargetLayout, Toolchain, validate_artifact_byte
 /// Configuration controlling per-CGU direct LLVM-C lowering, optimization, and emission.
 #[derive(Clone, Debug)]
 pub struct LlvmBuilderOptions {
+    pub debug: crate::debug_info::DebugOptions,
     pub opt_level: FcuOptLevel,
     pub lto_mode: LtoMode,
     pub target: TargetLayout,
@@ -48,6 +49,7 @@ impl LlvmBuilderOptions {
             target,
             cpu: None,
             attrs: None,
+            debug: Default::default(),
             verify_module: true,
         }
     }
@@ -324,6 +326,8 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
 #[cfg(unix)]
 mod imp {
+    mod dwarf;
+
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulonglong, c_void};
     use std::process::Command;
@@ -1030,6 +1034,7 @@ mod imp {
 
     /// Permanently loaded in-process `libLLVM` C-API engine for direct IRBuilder codegen.
     pub struct LlvmBuilderEngine {
+        handle: *mut c_void,
         lib_path: PathBuf,
         major_version: u16,
         sym: BuilderSymbols,
@@ -1376,6 +1381,7 @@ mod imp {
         let multithreaded = unsafe { (sym.is_multithreaded)() } != 0;
         let major_version = infer_major_version(canonical_lib_path, major_hint);
         let engine = Box::leak(Box::new(LlvmBuilderEngine {
+            handle,
             lib_path: canonical_lib_path.to_path_buf(),
             major_version,
             sym,
@@ -1767,6 +1773,7 @@ mod imp {
     }
 
     struct ActiveModule {
+        debug: Option<dwarf::Session>,
         // Drop order is load-bearing: `entry_builder`/`builder` -> `module` -> `target_machine` -> `context`!
         _module_name: String,
         builder: LLVMBuilderRef,
@@ -1813,6 +1820,7 @@ mod imp {
 
     impl Drop for ActiveModule {
         fn drop(&mut self) {
+            self.debug.take();
             unsafe {
                 if !self.entry_builder.is_null() {
                     (self.engine.sym.dispose_builder)(self.entry_builder);
@@ -2450,6 +2458,7 @@ mod imp {
             self.empty_struct_ty =
                 unsafe { (sym.struct_type_in_context)(context, null_mut(), 0, 0) };
             self.active = Some(ActiveModule {
+                debug: None,
                 _module_name: name.to_string(),
                 builder,
                 entry_builder,
@@ -2474,7 +2483,64 @@ mod imp {
             self.alloca_elem_types.clear();
         }
 
+        fn debug_function(&mut self, fcu: &Fcu, unit: &IirUnit, func: LlvmFnId) {
+            if !self.options.debug.enabled() {
+                return;
+            }
+            let Some(value) = self.concrete_fn_value(func) else {
+                return;
+            };
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if active.debug.is_none() {
+                match dwarf::Session::new(active, &self.options, fcu) {
+                    Ok(d) => active.debug = Some(d),
+                    Err(e) => {
+                        self.record_error(e);
+                        return;
+                    }
+                }
+            }
+            active.debug.as_mut().unwrap().function(fcu, unit, value);
+        }
+
+        fn debug_location(&mut self, pos: u32) -> u32 {
+            self.active
+                .as_mut()
+                .and_then(|m| m.debug.as_mut())
+                .map_or(0, |d| d.location(pos))
+        }
+
+        fn debug_block(&mut self, enter: bool) {
+            if let Some(d) = self.active.as_mut().and_then(|m| m.debug.as_mut()) {
+                d.block(enter);
+            }
+        }
+
+        fn debug_binding(
+            &mut self,
+            fcu: &Fcu,
+            unit: &IirUnit,
+            local: usize,
+            arg: Option<u32>,
+            slot: LlvmValId,
+            value: LlvmValId,
+        ) {
+            if !self.options.debug.enabled() {
+                return;
+            }
+            let storage = self.get_val(slot);
+            let value = self.get_val(value);
+            if let Some(d) = self.active.as_mut().and_then(|m| m.debug.as_mut()) {
+                d.binding(fcu, unit, local, arg, storage, value);
+            }
+        }
+
         fn end_module(&mut self) {
+            if let Some(active) = &mut self.active {
+                active.debug.take();
+            }
             if self.error.is_some() || !self.options.verify_module {
                 return;
             }
@@ -2673,6 +2739,9 @@ mod imp {
             param_tys: &[LlvmTypeId],
             ret_ty: LlvmTypeId,
         ) -> LlvmFnId {
+            if let Some(d) = self.active.as_mut().and_then(|m| m.debug.as_mut()) {
+                d.clear();
+            }
             // Preserve the enclosing `IirUnit`'s symbol when emitting lifted closures or effect
             // handlers so `PlaceholderCallee` lookups still resolve against the parent unit's
             // `unit.callees` table!

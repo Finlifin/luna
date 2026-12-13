@@ -225,6 +225,7 @@ fn run_fcu_build(
 
     if matches!(output_kind, HostOutput::Llvm | HostOutput::Assembly) {
         let fcu_opts = FcuBuildOptions {
+            debug: options.debug.clone(),
             opt_level,
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
@@ -276,6 +277,7 @@ fn run_fcu_build(
 
     if matches!(output_kind, HostOutput::Object | HostOutput::Bitcode) {
         let fcu_opts = FcuBuildOptions {
+            debug: options.debug.clone(),
             opt_level,
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
@@ -307,6 +309,7 @@ fn run_fcu_build(
     }
 
     let fcu_opts = FcuBuildOptions {
+        debug: options.debug.clone(),
         opt_level,
         lto_mode: fcu_default_lto_mode(opt_level),
         jobs,
@@ -344,6 +347,7 @@ fn run_fcu_test(
     ));
     let _ = std::fs::create_dir_all(&out_dir);
     let fcu_opts = FcuBuildOptions {
+        debug: options.debug.clone(),
         opt_level: fcu_opt_level(optimization),
         lto_mode: fcu_iir::LtoMode::None,
         jobs,

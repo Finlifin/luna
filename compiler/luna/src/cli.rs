@@ -25,6 +25,7 @@ pub enum Emit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    pub debug: crate::debug_info::DebugOptions,
     pub dispatch_fuel: Option<usize>,
     pub comptime_intrinsics: Vec<(String, String)>,
     pub build_modes: crate::build_context::ModeOptions,
@@ -309,6 +310,9 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     let mut host_copysign = None;
     let mut host_intrinsics = Vec::new();
     let mut comptime_intrinsics = Vec::new();
+    use crate::debug_info::{DebugLevel, DebugOptions};
+    let mut debug = DebugOptions::default();
+    let mut debug_level = None;
     let mut optimization = None;
     let mut interpret = None;
     let mut tests = false;
@@ -468,6 +472,30 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     } else {
                         host_intrinsics.push((operation.to_owned(), selector.to_owned()));
                     }
+                    continue;
+                }
+                Some(flag @ ("-g" | "-g0" | "--debug-info")) => {
+                    if debug_level.is_some() {
+                        return Err("debug level may only be specified once".into());
+                    }
+                    debug_level = Some(match flag {
+                        "-g" => DebugLevel::Full,
+                        "-g0" => DebugLevel::None,
+                        _ => match option_value(&mut args, flag)?.to_str() {
+                            Some("none") => DebugLevel::None,
+                            Some("lines") => DebugLevel::Lines,
+                            Some("full") => DebugLevel::Full,
+                            _ => return Err("--debug-info requires none, lines or full".into()),
+                        },
+                    });
+                    continue;
+                }
+                Some("--remap-path-prefix") => {
+                    debug.remap(
+                        option_value(&mut args, "--remap-path-prefix")?
+                            .to_str()
+                            .ok_or("debug path mapping must be UTF-8")?,
+                    )?;
                     continue;
                 }
                 Some("--opt-level") => {
@@ -1438,6 +1466,13 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
             "--host-copysign requires --build, --emit-object, --emit-bitcode, --emit-asm, --emit-llvm or --test-native".into(),
         );
     }
+    debug.level = debug_level.unwrap_or_default();
+    if (debug_level.is_some() || !debug.prefixes.is_empty()) && host.is_none() && !native_tests {
+        return Err("debug information requires native code generation".into());
+    }
+    if !debug.enabled() && !debug.prefixes.is_empty() {
+        return Err("--remap-path-prefix requires enabled debug information".into());
+    }
     if optimization.is_some() && host.is_none() && !native_tests {
         return Err(
             "--opt-level requires --build, --emit-object, --emit-bitcode, --emit-asm, --emit-llvm or --test-native"
@@ -1540,6 +1575,7 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
         return Err("--cache-dir cannot be combined with --no-cache".into());
     }
     let options = Options {
+        debug,
         dispatch_fuel,
         comptime_intrinsics,
         build_modes,
@@ -1760,6 +1796,7 @@ mod tests {
         assert_eq!(
             arguments(&["source 文 件.fl"]).unwrap(),
             Command::Compile(Options {
+                debug: Default::default(),
                 dispatch_fuel: None,
                 comptime_intrinsics: Vec::new(),
                 input: "source 文 件.fl".into(),
@@ -1845,6 +1882,7 @@ mod tests {
             ])
             .unwrap(),
             Command::Compile(Options {
+                debug: Default::default(),
                 dispatch_fuel: None,
                 comptime_intrinsics: Vec::new(),
                 input: "source.fl".into(),

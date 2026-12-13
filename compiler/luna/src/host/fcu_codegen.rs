@@ -39,6 +39,7 @@ use super::tools::{
 /// Configuration for parallel FCU CGU codegen and native/ThinLTO linking.
 #[derive(Clone, Debug)]
 pub struct FcuCodegenConfig {
+    pub debug: crate::debug_info::DebugOptions,
     pub opt_level: FcuOptLevel,
     pub lto_mode: LtoMode,
     /// Maximum worker threads for parallel CGU compilation and `--thinlto-jobs`.
@@ -69,6 +70,7 @@ impl FcuCodegenConfig {
             toolchain: Toolchain::default(),
             thinlto_cache_dir: None,
             extra_link_args: Vec::new(),
+            debug: Default::default(),
             verify_modules: true,
         }
     }
@@ -82,6 +84,7 @@ impl FcuCodegenConfig {
             toolchain: Toolchain::default(),
             thinlto_cache_dir: None,
             extra_link_args: Vec::new(),
+            debug: Default::default(),
             verify_modules: true,
         }
     }
@@ -413,6 +416,11 @@ pub fn compile_cgus_parallel(
     let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
     let disk_cache = CguDiskCache::new(cache_dir);
 
+    let debug_plan = config
+        .debug
+        .enabled()
+        .then(|| config.debug.plan(fcu, all_units, cgu_plan));
+    let cgu_plan = debug_plan.as_ref().unwrap_or(cgu_plan);
     let total = cgu_plan.cgus.len();
     let mut results: Vec<Option<CompiledCguArtifact>> = vec![None; total];
     let mut misses: Vec<usize> = Vec::new();
@@ -607,6 +615,7 @@ pub fn emit_single_module_artifact(
     };
     let mut builder_opts = LlvmBuilderOptions::new(target.clone(), config.opt_level, lto_mode)
         .with_cpu_and_attrs(cpu, attrs);
+    builder_opts.debug = config.debug.clone();
     builder_opts.verify_module = config.verify_modules;
 
     let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, &cgu, all_units);
@@ -639,6 +648,7 @@ fn compile_single_cgu(
     let mut builder_opts =
         LlvmBuilderOptions::new(target.clone(), config.opt_level, config.lto_mode)
             .with_cpu_and_attrs(cpu, attrs);
+    builder_opts.debug = config.debug.clone();
     builder_opts.verify_module = config.verify_modules;
 
     let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, cgu, all_units);

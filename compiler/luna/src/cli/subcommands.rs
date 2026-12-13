@@ -371,7 +371,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             }
             _ if flag.starts_with('-') => {
                 let count = match flag {
-                    "--inline-functions" | "--discard-result" | "--no-cache" => 0,
+                    "--inline-functions" | "--discard-result" | "--no-cache" | "-g" | "-g0" => 0,
                     "--with-inputs" if packages && command != "check" => 0,
                     "--package" if packages => 4,
                     "--dependency" if packages => 3,
@@ -425,6 +425,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         || (command == "dump" && matches!(format, Some("llvm" | "asm")))
         || (command == "test" && !list && engine.as_ref().is_none_or(|e| e == "native"));
     for flag in [
+        "-g",
+        "-g0",
+        "--debug-info",
+        "--remap-path-prefix",
         "--opt-level",
         "--host-intrinsic",
         "--host-fma",
@@ -1160,7 +1164,7 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
             }
             _ if flag.starts_with('-') => {
                 let count = match flag {
-                    "--inline-functions" | "--discard-result" | "--no-cache" => 0,
+                    "--inline-functions" | "--discard-result" | "--no-cache" | "-g" | "-g0" => 0,
                     "--build-target" => 3,
                     "--package-build-target" => 4,
                     "--package-build-feature" => 2,
@@ -1358,6 +1362,8 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--comptime-neg-protocol"
             | "--comptime-not-protocol"
             | "--comptime-intrinsic"
+            | "--debug-info"
+            | "--remap-path-prefix"
             | "--opt-level"
             | "--host-intrinsic"
             | "--host-fma"

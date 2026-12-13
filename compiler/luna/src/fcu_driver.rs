@@ -109,6 +109,7 @@ impl FcuCheckReport {
 /// Options for pure-FCU native build (`build_path_fcu`) and test (`test_path_fcu`).
 #[derive(Clone, Debug)]
 pub struct FcuBuildOptions {
+    pub debug: crate::debug_info::DebugOptions,
     pub opt_level: OptimizationLevel,
     pub lto_mode: LtoMode,
     pub jobs: usize,
@@ -127,6 +128,7 @@ pub struct FcuBuildOptions {
 impl Default for FcuBuildOptions {
     fn default() -> Self {
         Self {
+            debug: Default::default(),
             opt_level: OptimizationLevel::O0,
             lto_mode: LtoMode::None,
             jobs: 4,
@@ -409,6 +411,7 @@ pub fn invoke_comptime_entry_fcu(
         false,
         None,
         &FcuTargetSpec::host(),
+        false,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -532,7 +535,7 @@ pub fn check_path_fcu_for_target(
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
     let sess = prepare_fcu_session(
-        entry, sysroot, cache_dir, jobs, false, false, None, eff_target,
+        entry, sysroot, cache_dir, jobs, false, false, None, eff_target, false,
     )?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
@@ -613,6 +616,7 @@ fn prepare_fcu_session(
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
+    debug_sources: bool,
 ) -> Result<PreparedFcuSession, String> {
     match prepare_fcu_session_once(
         entry,
@@ -623,6 +627,7 @@ fn prepare_fcu_session(
         include_dev_dependencies,
         protocol_overrides,
         target,
+        debug_sources,
         false,
     ) {
         Ok(sess) => Ok(sess),
@@ -638,6 +643,7 @@ fn prepare_fcu_session(
                 include_dev_dependencies,
                 protocol_overrides,
                 target,
+                debug_sources,
                 true,
             )
             .map_err(|e| match e {
@@ -661,6 +667,7 @@ fn prepare_fcu_session_once(
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
+    debug_sources: bool,
     verify_all_flimg_chunks: bool,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
@@ -701,7 +708,9 @@ fn prepare_fcu_session_once(
     let mut evicted_corrupt_flimg = false;
     for idx in 0..upstream_count {
         let p = flimg_merkle_path(&flimg_dir, &pkg_merkles[idx]);
-        if p.is_file() {
+        // Cached upstream HIR has absolute byte positions and no relocation
+        // table. Rebuild its source map together with the bodies for DWARF.
+        if !debug_sources && p.is_file() {
             let valid = match fcu::MappedFlimg::open_standalone(&p) {
                 Ok(mapped) if mapped.header().compiler_abi_hash == FLIMG_COMPILER_ABI_HASH => {
                     if verify_all_flimg_chunks {
@@ -1461,6 +1470,7 @@ pub fn build_path_fcu(
         options.include_dev_dependencies,
         protos,
         &target_spec,
+        options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
@@ -1542,6 +1552,7 @@ pub fn build_path_fcu(
         options.lto_mode
     };
     let mut cg_cfg = FcuCodegenConfig {
+        debug: options.debug.clone(),
         opt_level: options.opt_level,
         lto_mode: effective_lto,
         jobs: options.jobs,
@@ -1695,6 +1706,7 @@ pub fn emit_artifact_path_fcu(
         options.include_dev_dependencies,
         protos,
         &target_spec,
+        options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
     if sess.error_count > 0 {
@@ -1703,6 +1715,7 @@ pub fn emit_artifact_path_fcu(
     }
     let lowered = lower_units_for_inspection(&sess, options.entry_fn.as_deref())?;
     let mut cg_cfg = FcuCodegenConfig {
+        debug: options.debug.clone(),
         opt_level: options.opt_level,
         lto_mode: LtoMode::None,
         jobs: options.jobs,
@@ -1753,6 +1766,7 @@ pub fn dump_iir_path_fcu(
         false,
         None,
         &FcuTargetSpec::host(),
+        false,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -1791,6 +1805,7 @@ pub fn test_path_fcu(
         true,
         protos,
         &target_spec,
+        options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
@@ -1899,6 +1914,7 @@ pub fn test_path_fcu(
 
     let t_cg = Instant::now();
     let mut cg_cfg = FcuCodegenConfig {
+        debug: options.debug.clone(),
         opt_level: options.opt_level,
         lto_mode: options.lto_mode,
         jobs: options.jobs,

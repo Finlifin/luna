@@ -3,6 +3,7 @@
 //! Zero `nir::Package`, zero `iir::Package`, zero textual `.ll` assembly.
 pub mod build_context;
 pub mod cli;
+pub mod debug_info;
 pub mod diagnostic_render;
 pub mod fcu_driver;
 pub mod host;

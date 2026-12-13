@@ -216,6 +216,25 @@ pub trait LlvmBuilderSink {
 
     fn end_module(&mut self);
 
+    fn debug_function(&mut self, _fcu: &Fcu, _unit: &IirUnit, _func: LlvmFnId) {}
+
+    fn debug_location(&mut self, _pos: u32) -> u32 {
+        0
+    }
+
+    fn debug_block(&mut self, _enter: bool) {}
+
+    fn debug_binding(
+        &mut self,
+        _fcu: &Fcu,
+        _unit: &IirUnit,
+        _local: usize,
+        _arg: Option<u32>,
+        _slot: LlvmValId,
+        _value: LlvmValId,
+    ) {
+    }
+
     fn define_type(&mut self, desc: LlvmTypeDesc) -> LlvmTypeId;
 
     fn declare_external_fn(
@@ -1454,6 +1473,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             .sink
             .define_fn(&unit.symbol, unit.link_attrs.abi, &param_tys, ret_ty);
         self.fn_cache.insert(unit.symbol.clone(), func);
+        self.sink.debug_function(self.fcu, unit, func);
 
         // Attach ALL certified function attributes directly from `FnVerificationSummary`!
         self.attach_certified_fn_attrs(func, unit);
@@ -1479,6 +1499,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         for (pi, p) in unit.params.iter().enumerate() {
             let val = self.sink.fn_param(func, pi as u32);
             self.sink.build_store(val, local_slots[p.local.index()]);
+            self.sink.debug_binding(
+                self.fcu,
+                unit,
+                p.local.index(),
+                Some(pi as u32 + 1),
+                local_slots[p.local.index()],
+                val,
+            );
         }
         let env_base = unit.params.len() as u32;
         for (ei, ep) in unit.env_params.iter().enumerate() {
@@ -1560,6 +1588,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol);
             let root_val = self.emit_inst(&mut fn_ctx, unit.root)?;
             if !fn_ctx.terminated {
+                let mut tail = unit.root;
+                while let Some(IirInstView::Block { result, .. }) = unit.inst_view(tail) {
+                    if result.is_none() {
+                        break;
+                    }
+                    tail = result;
+                }
+                self.sink.debug_location(unit.span(tail).start);
                 self.emit_fn_epilogue_cleanup(&fn_ctx);
                 if self.is_void_term(unit.return_ty.core) {
                     self.sink.build_ret_void();
@@ -3098,6 +3134,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn emit_inst(&mut self, ctx: &mut FnEmitCtx<'_>, id: IirId) -> Result<LlvmValId, EmitError> {
+        let prev = self.sink.debug_location(ctx.unit.span(id).start);
+        let block = ctx.unit.op(id) == Some(crate::IirOp::Block);
+        if block {
+            self.sink.debug_block(true);
+        }
+        let result = self.emit_inst_inner(ctx, id);
+        if block {
+            self.sink.debug_block(false);
+        }
+        self.sink.debug_location(prev);
+        result
+    }
+
+    fn emit_inst_inner(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        id: IirId,
+    ) -> Result<LlvmValId, EmitError> {
         let inst_ty_term = ctx.unit.tys[id.index()].core;
         let inst_ty = self.lower_type(inst_ty_term);
         let Some(view) = ctx.unit.inst_view(id) else {
@@ -3216,6 +3270,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let v = self.emit_inst(ctx, value)?;
                 if !ctx.terminated {
                     self.sink.build_store(v, ctx.local_slots[binding.index()]);
+                    if ctx.unit.op(id) == Some(crate::IirOp::Let) {
+                        self.sink.debug_binding(
+                            self.fcu,
+                            ctx.unit,
+                            binding.index(),
+                            None,
+                            ctx.local_slots[binding.index()],
+                            v,
+                        );
+                    }
                     self.emit_osdc_set_local_live(ctx, binding);
                 }
                 Ok(self.sink.const_null(inst_ty))

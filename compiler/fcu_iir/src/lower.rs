@@ -611,6 +611,14 @@ impl<'a> UnitLowerer<'a> {
             self.unit.error_row,
             drop_and_dispatch_hash,
         );
+        // Expansion indices belong to this BodyIr and cannot outlive it.
+        for span in &mut self.unit.spans {
+            if span.start == u32::MAX {
+                *span =
+                    body_ir::handles::resolve_original_source_range(*span, self.body.expansions)
+                        .unwrap_or(SourceRange::new(0, 0));
+            }
+        }
         self.unit.physical_key = pkey;
         (self.unit.symbol, self.unit.link_digest) =
             crate::symbol::function(self.fcu, &self.unit, self.shape, dispatch_digest)

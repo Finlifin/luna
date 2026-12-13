@@ -1742,6 +1742,7 @@ impl WorkspaceRequest {
                 let effective_opt = self.effective_opt_level(pkg);
                 let opt_level = fcu_opt_level(effective_opt);
                 let fcu_opts = FcuBuildOptions {
+            debug:self.options.debug.clone(),
                     opt_level,
                     lto_mode: fcu_default_lto_mode(opt_level),
                     jobs,
@@ -1807,6 +1808,7 @@ impl WorkspaceRequest {
                     self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
                 let opt_level = fcu_opt_level(*optimization);
                 let fcu_opts = FcuBuildOptions {
+            debug:self.options.debug.clone(),
                     opt_level,
                     lto_mode: fcu_iir::LtoMode::None,
                     jobs,
@@ -1906,6 +1908,7 @@ impl WorkspaceRequest {
             )
         })?;
         let fcu_opts = FcuBuildOptions {
+            debug: self.options.debug.clone(),
             opt_level: fcu_opt_level(effective_opt),
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
@@ -2022,6 +2025,7 @@ impl RunRequest {
             default_build_output_path(&pkg.root_dir, &graph.target_name, HostOutput::Executable);
         let opt_level = fcu_opt_level(effective_opt);
         let fcu_opts = FcuBuildOptions {
+            debug: self.options.debug.clone(),
             opt_level,
             lto_mode: fcu_default_lto_mode(opt_level),
             jobs,
@@ -2061,6 +2065,7 @@ impl RunRequest {
         ));
         let opt_level = fcu_opt_level(optimization);
         let fcu_opts = FcuBuildOptions {
+            debug: self.options.debug.clone(),
             opt_level,
             lto_mode: fcu_default_lto_mode(opt_level),
             jobs,

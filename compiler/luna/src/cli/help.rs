@@ -38,6 +38,8 @@ const TARGET_OPTS: &str = "  --bin <name>               Select a named binary ta
 const HOST: &str = "
 Host options (build, run, native tests, LLVM/assembly dumps):
   --opt-level 0|1|2|3
+  --debug-info none|lines|full   Emit DWARF (-g for full, -g0 for none)
+  --remap-path-prefix FROM=TO    Rewrite debug file paths (repeatable)
   --host-intrinsic <operation=selector> (repeatable)
   --host-fma <selector>, --host-sqrt <selector>, --host-copysign <selector>
 ";

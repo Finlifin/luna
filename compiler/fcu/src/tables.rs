@@ -1518,6 +1518,10 @@ impl ColdMetaStore {
         self.expansions.read().get(idx as usize).cloned()
     }
 
+    pub fn source_files(&self) -> Vec<SourceFileLineIndex> {
+        self.source_line_indices.read().clone()
+    }
+
     pub fn register_source_file_lines(&self, idx: SourceFileLineIndex) {
         self.source_line_indices.write().push(idx);
     }
