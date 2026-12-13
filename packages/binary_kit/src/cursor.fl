@@ -1,0 +1,115 @@
+use builtin.fmt.ByteWriter;
+use std.prelude.*;
+
+pub enum BinaryErr {
+    Bounds,
+    Width,
+    Overflow,
+    Alignment,
+}
+
+derive Clone, Copy, Eq, Debug for BinaryErr;
+
+pub enum Endian {
+    little,
+    big,
+}
+
+derive Clone, Copy, Eq, Debug for Endian;
+
+pub struct Cursor {
+    bytes: Slice<u8>,
+    offset: usize,
+    order: Endian,
+}
+
+impl AsCell for Cursor {
+    spec fn as_cell(self) -> builtin.MemoryView = self.bytes;
+}
+
+impl Cursor {
+    pub fn new(data: Slice<u8>, .endian: Endian = .little) -> &data Self {
+        Cursor { bytes: data, offset: 0usize, order: endian }
+    }
+
+    pub fn position(*self) -> usize = self.offset.*;
+    pub fn remaining(*self) -> usize = self.bytes.len() - self.offset.*;
+
+    pub fn seek(*self, offset: usize) -> !BinaryErr void {
+        return error BinaryErr.Bounds while offset > self.bytes.len();
+        self.offset.* = offset;
+    }
+
+    pub fn align(*self, boundary: usize) -> !BinaryErr void {
+        return error BinaryErr.Alignment while boundary == 0usize;
+        let gap = (boundary - self.offset.* % boundary) % boundary;
+        return error BinaryErr.Bounds while gap > self.remaining();
+        self.offset.* += gap;
+    }
+
+    pub fn view(*self, offset: usize, count: usize) -> &self.* !BinaryErr Slice<u8> {
+        let end? = offset.checked_add(count) else { return error BinaryErr.Bounds; }
+        let data? = self.bytes.slice(offset, end) else { return error BinaryErr.Bounds; }
+        data
+    }
+
+    pub fn take(*self, count: usize) -> &self.* !BinaryErr Slice<u8> {
+        let data = self.view(self.offset.*, count)!;
+        self.offset.* += count;
+        data
+    }
+
+    pub fn write(*self, input: Slice<u8>) -> !BinaryErr void {
+        let dest = self.view(self.offset.*, input.len())!;
+        dest.copy_from_slice(input)! {
+            _ => return error BinaryErr.Bounds,
+        }
+        self.offset.* += input.len();
+    }
+
+    fn shift(*self, i: usize, width: usize) -> u32 {
+        let byte = self.order.* match {
+            .little => i,
+            .big => width - 1usize - i,
+        }
+        byte.as(u32) * 8u32
+    }
+
+    pub fn read_at(*self, offset: usize, width: usize) -> !BinaryErr u64 {
+        return error BinaryErr.Width while width == 0usize or width > 8usize;
+        let input = self.view(offset, width)!;
+        var value = 0u64;
+        for i in 0usize..width {
+            let b? = input.get(i) else { return error BinaryErr.Bounds; }
+            value = builtin.math.bit_or(value, b.as(u64).wrapping_shl(self.shift(i, width)));
+        }
+        value
+    }
+
+    pub fn read(*self, width: usize) -> !BinaryErr u64 {
+        let value = self.read_at(self.offset.*, width)!;
+        self.offset.* += width;
+        value
+    }
+
+    pub fn write_at(*self, offset: usize, width: usize, value: u64) -> !BinaryErr void {
+        return error BinaryErr.Width while width == 0usize or width > 8usize;
+        return error BinaryErr.Overflow while width < 8usize and value.wrapping_shr(width.as(u32) * 8u32) != 0u64;
+        let output = self.view(offset, width)!;
+        for i in 0usize..width {
+            let slot? = output.get_ref(i) else { return error BinaryErr.Bounds; }
+            slot.* = value.wrapping_shr(self.shift(i, width))'bitvec[0..8].as(u8);
+        }
+    }
+
+    pub fn put(*self, width: usize, value: u64) -> !BinaryErr void {
+        self.write_at(self.offset.*, width, value)!;
+        self.offset.* += width;
+    }
+}
+
+impl ByteWriter for Cursor {
+    assoc Err: Type = BinaryErr;
+
+    fn write_byte(*self, byte: u8) -> !BinaryErr void = self.put(1usize, byte.as(u64));
+}

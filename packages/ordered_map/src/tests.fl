@@ -1,0 +1,87 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use ordered.{OrderedMap, OrderedSet}
+
+test dense_order {
+    var values = OrderedMap<usize, usize>.new();
+    for i in 0usize..128usize {
+        check(values.insert(i, i).is_none());
+    }
+    check(values.insert(8usize, 99usize).contains(8usize));
+    check(values.get(8usize).contains(99usize));
+    check(values.remove(1usize).contains(1usize));
+    check(values.remove(1usize).is_none());
+    check(values.index_of(8usize).contains(7usize));
+    check(values.key_at(7usize).contains(8usize));
+    check(values.value_at(7usize).unwrap().* == 99usize);
+    check(values.insert(1usize, 5usize).is_none());
+    check(values.key_at(127usize).contains(1usize));
+    check(values.key_at(128usize).is_none());
+    values.clear();
+    check(values.is_empty());
+    check(not values.contains(1usize));
+}
+
+test set_order {
+    var s = OrderedSet<usize>.new();
+    check(s.insert(5usize));
+    check(s.insert(2usize));
+    check(not s.insert(5usize));
+    check(s.at(0usize).contains(5usize));
+    check(s.remove(5usize));
+    check(s.index_of(2usize).contains(0usize));
+}
+
+struct Owned {
+    count: *usize,
+}
+
+impl Drop for Owned {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+
+test drop_replaced_and_remaining {
+    var n = 0usize;
+    do {
+        var map = OrderedMap<u32, Owned>.new();
+        let _ = map.insert(1u32, Owned { count: n.ref });
+        let _ = map.insert(1u32, Owned { count: n.ref });
+        check(n == 1usize);
+    }
+    check(n == 2usize);
+}
+
+test failed_insertion {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var map = OrderedMap<usize, usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        var i = 0usize;
+        while i < 64usize {
+            let _ = map.insert(i, i)! {
+                AllocErr.OutOfMemory => break,
+                _ => std.process.abort(),
+            }
+            i += 1usize;
+        }
+        check(i < 64usize and map.len() == i);
+        check(map.get(i).is_none());
+        for j in 0usize..i {
+            check(map.get(j).contains(j));
+        }
+    }
+    check(arena.live_allocations() == 0usize);
+}

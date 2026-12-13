@@ -1,0 +1,43 @@
+use data.{MAPPINGS, PAIRS, RUNS, SCALARS}
+use std.prelude.*;
+
+fn number(table: Slice<str>, start: usize, len: usize) -> u64 {
+    var value = 0u64;
+    for n in start..(start + len) {
+        let digit? = table[n / 1024usize].*.byte((n % 1024usize).as(u64)) else { std.process.abort() }
+        value = value * 16u64 + (digit - 65u8).as(u64);
+    }
+    value
+}
+
+-- Binary search over fixed-width key/value pairs. Values are six nibbles.
+fn floor(table: Slice<str>, digits: usize, key: u64) -> ?usize {
+    let stride = digits + 6usize;
+    var low = 0usize;
+    var high = ((table.len() - 1usize) * 1024usize + table[table.len() - 1usize].*.len()) / stride;
+    while low < high {
+        let mid = low + (high - low) / 2usize;
+        if number(table, mid * stride, digits) <= key {
+            low = mid + 1usize;
+        } else {
+            high = mid;
+        }
+    }
+    return null while low == 0usize;
+    (low - 1usize) * stride
+}
+
+fn lookup(table: Slice<str>, digits: usize, key: u64) -> ?u32 {
+    let pos? = floor(table, digits, key) else { return null; }
+    return null while number(table, pos, digits) != key;
+    number(table, pos + digits, 6usize).as(u32)
+}
+
+fn properties(code: u32) -> u32 {
+    let pos? = floor(RUNS.as_slice(), 6usize, code.as(u64)) else { std.process.abort() }
+    number(RUNS.as_slice(), pos + 6usize, 6usize).as(u32)
+}
+
+fn mapping(code: u32) -> ?u32 = lookup(MAPPINGS.as_slice(), 6usize, code.as(u64));
+fn scalar(index: usize) -> u32 = number(SCALARS.as_slice(), index * 6usize, 6usize).as(u32);
+fn pair(a: u32, b: u32) -> ?u32 = lookup(PAIRS.as_slice(), 11usize, a.as(u64) * 0x200000u64 + b.as(u64));

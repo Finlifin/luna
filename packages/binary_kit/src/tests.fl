@@ -1,0 +1,84 @@
+use bits.BitCursor;
+use builtin.fmt.ByteWriter;
+use cursor.{BinaryErr, Cursor, Endian}
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test byte_stream {
+    let a = Array<u8, 16>.from_repeat(0u8);
+    let out = Cursor.new(a.as_slice());
+    out.put(2usize, 0xabcd)! {
+        _ => fail(),
+    }
+    out.write_str("xyz")! {
+        _ => fail(),
+    }
+    out.align(8usize)! {
+        _ => fail(),
+    }
+    out.put(8usize, u64.MAX)! {
+        _ => fail(),
+    }
+    expect(out.remaining() == 0usize);
+    let v = out.view(0usize, 2usize)! {
+        _ => fail(),
+    }
+    out.write_at(1usize, 1usize, 0xef)! {
+        _ => fail(),
+    }
+    expect(v.get(1usize).unwrap_or(0u8) == 0xefu8);
+    let input = Cursor.new(a.as_slice(), .endian = .big);
+    expect(
+        input.read(2usize)! {
+            _ => fail(),
+        }
+            == 0xcdefu64,
+    );
+    let text = input.take(3usize)! {
+        _ => fail(),
+    }
+    expect(text.get(1usize).unwrap_or(0u8) == 0x79u8);
+    expect(
+        input.read_at(8usize, 8usize)! {
+            _ => fail(),
+        }
+            == 0xffffffffffffffffu64,
+    );
+    expect(input.read_at(usize.MAX, 2usize) matches error BinaryErr.Bounds);
+    expect(input.put(1usize, 256u64) matches error BinaryErr.Overflow);
+    expect(input.align(0usize) matches error BinaryErr.Alignment);
+    expect(input.read(9usize) matches error BinaryErr.Width);
+    expect(input.position() == 5usize);
+}
+
+test bit_stream {
+    let a = Array<u8, 3>.from_repeat(0xffu8);
+    let bits = BitCursor.new(a.as_slice());
+    bits.seek(6usize)! {
+        _ => fail(),
+    }
+    bits.put(10usize, 0x201u64)! {
+        _ => fail(),
+    }
+    expect(a.as_slice().get(0usize).unwrap_or(0u8) == 0x7fu8);
+    expect(a.as_slice().get(1usize).unwrap_or(0u8) == 0x80u8);
+    expect(bits.put(9usize, 0u64) matches error BinaryErr.Bounds);
+    expect(bits.position() == 16usize);
+    bits.seek(6usize)! {
+        _ => fail(),
+    }
+    expect(
+        bits.read(10usize)! {
+            _ => fail(),
+        }
+            == 0x201u64,
+    );
+    expect(bits.read(8usize) matches 255u64!);
+}

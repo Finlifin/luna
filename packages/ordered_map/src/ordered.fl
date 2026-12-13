@@ -1,0 +1,128 @@
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+struct Row where K, V {
+    key: K,
+    value: V,
+}
+
+pub struct OrderedMap
+where
+    K,
+    V,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: Vec<Row<K, V>, .A = A, .allocator = allocator>,
+    positions: HashMap<K, usize, .A = A, .allocator = allocator>,
+}
+
+impl OrderedMap<K, V, .A = A, .allocator = alloc>
+where
+    K :- Copy + Eq + Hash,
+    V,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { rows: Vec<Row<K, V>, .A = A, .allocator = alloc>.new(), positions: HashMap<K, usize, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.rows.len();
+    pub fn is_empty(*self) -> bool = self.rows.is_empty();
+    pub spec fn buffer(*self) -> MemoryView = self.rows.buffer();
+    pub fn index_of(*self, key: K) -> ?usize = self.positions.get(key);
+    pub fn contains(*self, key: K) -> bool = self.index_of(key).is_some();
+
+    pub fn key_at(*self, i: usize) -> ?K {
+        let row? = self.rows.get_ref(i) else { return null; }
+        row.key.*
+    }
+
+    pub fn value_at(*self, i: usize) -> &self.buffer() ?*V {
+        let row? = self.rows.get_ref(i) else { return null; }
+        row.value
+    }
+
+    pub fn get_ref(*self, key: K) -> &self.buffer() ?*V {
+        let i? = self.index_of(key) else { return null; }
+        self.value_at(i)
+    }
+
+    pub fn get(*self, key: K) -> ?V
+    where
+        requires V :- Copy,
+    {
+        let slot? = self.get_ref(key) else { return null; }
+        slot.*
+    }
+
+    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V {
+        let row = Row<K, V> { key: key, value: value }
+        if self.index_of(key) is i? do {
+            return self.rows.replace(i, row).unwrap().value;
+        }
+
+        -- Reserve the row before publishing the hash entry.
+        self.rows.try_reserve(1usize)!;
+        let _ = self.positions.insert(key, self.len())!;
+        self.rows.try_push(row)!;
+        null
+    }
+
+    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+        deliver_alloc<alloc>(self.try_insert(key, value))
+    }
+
+    pub fn remove(*self, key: K) -> ?V {
+        let i? = self.positions.remove(key) else { return null; }
+        let old = self.rows.remove(i).unwrap();
+        for j in i..self.len() {
+            let k = self.key_at(j).unwrap();
+            self.positions.get_mut(k.ref).unwrap().* = j;
+        }
+        old.value
+    }
+
+    pub fn clear(*self) {
+        self.positions.clear();
+        self.rows.clear();
+    }
+}
+
+pub struct OrderedSet
+where
+    K,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    entries: OrderedMap<K, bool, .A = A, .allocator = allocator>,
+}
+
+impl OrderedSet<K, .A = A, .allocator = alloc>
+where
+    K :- Copy + Eq + Hash,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self = Self { entries: OrderedMap<K, bool, .A = A, .allocator = alloc>.new() }
+    pub fn len(*self) -> usize = self.entries.len();
+    pub fn is_empty(*self) -> bool = self.entries.is_empty();
+    pub fn index_of(*self, key: K) -> ?usize = self.entries.index_of(key);
+    pub fn at(*self, i: usize) -> ?K = self.entries.key_at(i);
+    pub fn contains(*self, key: K) -> bool = self.entries.contains(key);
+    pub fn remove(*self, key: K) -> bool = self.entries.remove(key).is_some();
+    pub fn clear(*self) = self.entries.clear();
+
+    pub fn try_insert(*self, key: K) -> !AllocErr bool {
+        let old = self.entries.try_insert(key, true)!;
+        old.is_none()
+    }
+
+    pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.try_insert(key))
+    }
+}

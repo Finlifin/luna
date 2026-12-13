@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "binary_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Bounded byte and bit cursors over borrowed buffers.",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

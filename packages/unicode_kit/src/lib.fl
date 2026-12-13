@@ -1,0 +1,6 @@
+pub use properties.{Unicode, classify, display_width}
+pub use source_map.scalar_width;
+pub use unicode_protocol.{EastAsianWidth, GeneralCategory, UnicodeProperties}
+use tests;
+pub use normalization.{Normalization, normalize, try_normalize}
+pub use unicode_protocol.{NormalizationForm, Normalizer, QuickCheckAnswer, UnicodeErr}

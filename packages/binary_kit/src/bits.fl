@@ -1,0 +1,75 @@
+use cursor.BinaryErr;
+use std.prelude.*;
+
+-- LSB-first, with bit positions measured from the start of the buffer.
+pub struct BitCursor {
+    data: Slice<u8>,
+    bit: usize,
+}
+
+impl AsCell for BitCursor {
+    spec fn as_cell(self) -> builtin.MemoryView = self.data;
+}
+
+impl BitCursor {
+    pub fn new(data: Slice<u8>) -> &data Self {
+        BitCursor { data: data, bit: 0usize }
+    }
+
+    pub fn position(*self) -> usize = self.bit.*;
+
+    fn check_end(*self, end: usize) -> !BinaryErr void {
+        return error BinaryErr.Bounds while end > 0usize and (end - 1usize) / 8usize >= self.data.len();
+    }
+
+    pub fn seek(*self, bit: usize) -> !BinaryErr void {
+        self.check_end(bit)!;
+        self.bit.* = bit;
+    }
+
+    fn end(*self, width: usize) -> !BinaryErr usize {
+        return error BinaryErr.Width while width > 64usize;
+        let end? = self.bit.*.checked_add(width) else { return error BinaryErr.Bounds; }
+        self.check_end(end)!;
+        end
+    }
+
+    -- Process a partial byte at either end and whole bytes in between.
+    fn span(bit: usize, end: usize) -> usize {
+        let room = 8usize - bit % 8usize;
+        if room < end - bit { room } else { end - bit }
+    }
+
+    fn mask(n: usize) -> u8 = 255u8.wrapping_shr((8usize - n).as(u32));
+
+    pub fn read(*self, width: usize) -> !BinaryErr u64 {
+        let end = self.end(width)!;
+        var value = 0u64;
+        var i = self.bit.*;
+        while i < end {
+            let n = Self.span(i, end);
+            let byte? = self.data.get(i / 8usize) else { return error BinaryErr.Bounds; }
+            let part = builtin.math.bit_and(byte.wrapping_shr((i % 8usize).as(u32)), Self.mask(n));
+            value = builtin.math.bit_or(value, part.as(u64).wrapping_shl((i - self.bit.*).as(u32)));
+            i += n;
+        }
+        self.bit.* = end;
+        value
+    }
+
+    pub fn put(*self, width: usize, value: u64) -> !BinaryErr void {
+        let end = self.end(width)!;
+        return error BinaryErr.Overflow while width < 64usize and value.wrapping_shr(width.as(u32)) != 0u64;
+        var i = self.bit.*;
+        while i < end {
+            let n = Self.span(i, end);
+            let shift = (i % 8usize).as(u32);
+            let mask = Self.mask(n).wrapping_shl(shift);
+            let part = value.wrapping_shr((i - self.bit.*).as(u32))'bitvec[0..8].as(u8).wrapping_shl(shift);
+            let slot? = self.data.get_ref(i / 8usize) else { return error BinaryErr.Bounds; }
+            slot.* = ((slot.*'bitvec and not mask'bitvec) or (part'bitvec and mask'bitvec)).as(u8);
+            i += n;
+        }
+        self.bit.* = end;
+    }
+}
