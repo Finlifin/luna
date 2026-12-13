@@ -1538,7 +1538,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.sink.build_ret_void();
                 } else {
                     let root_term = unit.tys[unit.root.index()].core;
-                    let ret_val = self.emit_error_coerce(root_val, root_term, unit.return_ty.core);
+                    let ret_val =
+                        self.emit_error_coerce(root_val, root_term, unit.return_ty.core)?;
                     self.sink.build_ret(ret_val);
                 }
             }
@@ -2658,19 +2659,42 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     /// Canonical cross-session ordering of error types in an `ErrorResult` union.
     /// Guarantees identical runtime tag assignments across cold source builds and
     /// warm `.flimg`-mounted incremental builds regardless of `DeclId`/`TermId` order.
-    fn canonical_error_order(&self, errors: impl IntoIterator<Item = TermId>) -> Vec<TermId> {
-        let mut errs: Vec<(u64, TermId)> = errors
+    fn canonical_error_order(
+        &self,
+        errors: impl IntoIterator<Item = TermId>,
+    ) -> Result<Vec<TermId>, EmitError> {
+        let mut entries: Vec<_> = errors
             .into_iter()
-            .map(|e| (crate::mono::hash_term_canonical_u64(self.fcu, e), e))
+            .map(|e| (fcu::hash::term::error_order_key(self.fcu, e), e))
             .collect();
-        errs.sort_by_key(|&(h, _)| h);
-        errs.dedup_by_key(|&mut (h, _)| h);
-        errs.into_iter().map(|(_, e)| e).collect()
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        // Equal digests alone never establish type equality. Reject a genuinely
+        // indistinguishable encoding instead of silently dropping an alternative.
+        if entries
+            .windows(2)
+            .any(|p| p[0].0 == p[1].0 && p[0].1 != p[1].1)
+        {
+            return Err(EmitError::MalformedUnit(
+                "distinct error members have identical canonical encodings".into(),
+            ));
+        }
+        entries.dedup_by_key(|entry| entry.1);
+        Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
-    fn error_tag_repr(&self, errors: &[TermId]) -> semantic_pool::ErrorTagRepr {
+    fn error_member_tag(errors: &[TermId], member: TermId) -> Result<u64, EmitError> {
+        errors
+            .iter()
+            .position(|&e| e == member)
+            .map(|i| 1 + i as u64)
+            .ok_or_else(|| {
+                EmitError::MalformedUnit("error instance is absent from the target row".into())
+            })
+    }
+
+    fn error_tag_repr(&self, errors: &[TermId]) -> Result<semantic_pool::ErrorTagRepr, EmitError> {
         semantic_pool::error_row_tag_repr(&self.fcu.pool, errors)
-            .unwrap_or(semantic_pool::ErrorTagRepr::LocalCompact { bits: 32 })
+            .map_err(|_| EmitError::MalformedUnit("error row exceeds supported tag width".into()))
     }
 
     fn error_tag_llvm_type(&mut self, tag_repr: semantic_pool::ErrorTagRepr) -> LlvmTypeId {
@@ -2806,21 +2830,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn emit_error_coerce(&mut self, v: LlvmValId, src_term: TermId, dst_term: TermId) -> LlvmValId {
+    fn emit_error_coerce(
+        &mut self,
+        v: LlvmValId,
+        src_term: TermId,
+        dst_term: TermId,
+    ) -> Result<LlvmValId, EmitError> {
         if src_term == dst_term {
-            return v;
+            return Ok(v);
         }
         let TermData::ErrorResult {
             errors: dst_errs, ..
         } = self.fcu.pool.view(dst_term)
         else {
-            return v;
+            return Ok(v);
         };
         if dst_errs.is_empty() {
-            return v;
+            return Ok(v);
         }
-        let dst_tag_repr = self.error_tag_repr(&dst_errs);
-        let dst_errors = self.canonical_error_order(dst_errs);
+        let dst_tag_repr = self.error_tag_repr(&dst_errs)?;
+        let dst_errors = self.canonical_error_order(dst_errs)?;
         let dst_ty = self.lower_type(dst_term);
 
         if let TermData::ErrorResult {
@@ -2828,8 +2857,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         } = self.fcu.pool.view(src_term)
         {
             if !src_errs.is_empty() {
-                let src_tag_repr = self.error_tag_repr(&src_errs);
-                let src_errors = self.canonical_error_order(src_errs);
+                let src_tag_repr = self.error_tag_repr(&src_errs)?;
+                let src_errors = self.canonical_error_order(src_errs)?;
                 let src_ty = self.lower_type(src_term);
                 let src_slot = self.sink.build_alloca(src_ty, "emb_src");
                 self.sink.build_store(v, src_slot);
@@ -2852,9 +2881,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         // Branchless tag remapping: `0 -> 0`, `1 + si -> 1 + dst_pos`.
                         let mut dst_tag = self.sink.const_int(d_ty, 0, false);
                         for (si, &se) in src_errors.iter().enumerate() {
-                            let dst_pos = dst_errors.iter().position(|&de| de == se).unwrap_or(0);
+                            let dst_tag_index = Self::error_member_tag(&dst_errors, se)?;
                             let sc = self.sink.const_int(s_ty, (1 + si) as u64, false);
-                            let dc = self.sink.const_int(d_ty, (1 + dst_pos) as u64, false);
+                            let dc = self.sink.const_int(d_ty, dst_tag_index, false);
                             let eq = self.sink.build_icmp(LlvmCmpPred::Eq, src_tag, sc, "emb_eq");
                             dst_tag = self.sink.build_select(eq, dc, dst_tag, "emb_sel");
                         }
@@ -2889,28 +2918,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     (
                         semantic_pool::ErrorTagRepr::OpenTypeId128Align8,
-                        semantic_pool::ErrorTagRepr::LocalCompact { bits: dst_bits },
+                        semantic_pool::ErrorTagRepr::LocalCompact { .. },
                     ) => {
-                        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                        let d_ty = self.sink.define_type(LlvmTypeDesc::Int(dst_bits));
-                        let src_lo = self.sink.build_extract_value(src_tag, 0, "emb_slo");
-                        let src_hi = self.sink.build_extract_value(src_tag, 1, "emb_shi");
-                        let mut dst_tag = self.sink.const_int(d_ty, 0, false);
-                        for (di, &de) in dst_errors.iter().enumerate() {
-                            let (lo_u, hi_u) = crate::mono::hash_term_canonical_u64x2(self.fcu, de);
-                            let lo_c = self.sink.const_int(i64_ty, lo_u, false);
-                            let hi_c = self.sink.const_int(i64_ty, hi_u, false);
-                            let eq_lo =
-                                self.sink
-                                    .build_icmp(LlvmCmpPred::Eq, src_lo, lo_c, "emb_elo");
-                            let eq_hi =
-                                self.sink
-                                    .build_icmp(LlvmCmpPred::Eq, src_hi, hi_c, "emb_ehi");
-                            let eq = self.sink.build_and(eq_lo, eq_hi, "emb_eq");
-                            let dc = self.sink.const_int(d_ty, (1 + di) as u64, false);
-                            dst_tag = self.sink.build_select(eq, dc, dst_tag, "emb_sel");
-                        }
-                        self.sink.build_store(dst_tag, dst_tag_p);
+                        // A widening conversion carries no proof eliminating the open
+                        // tail. An unrecognized tag must never turn into success.
+                        return Err(EmitError::MalformedUnit(
+                            "cannot embed an open error row in a closed row".into(),
+                        ));
                     }
                 }
 
@@ -2938,7 +2952,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let bytes_v = self.sink.build_load(arr_ty, spay, "emb_pay");
                     self.sink.build_store(bytes_v, dpay);
                 }
-                return self.sink.build_load(dst_ty, dst_slot, "emb_val");
+                return Ok(self.sink.build_load(dst_ty, dst_slot, "emb_val"));
             }
         }
 
@@ -2951,7 +2965,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let pay_p = self.sink.build_struct_gep(dst_ty, dst_slot, 1, "emb_ok_pp");
             self.sink.build_store(v, pay_p);
         }
-        self.sink.build_load(dst_ty, dst_slot, "emb_ok_val")
+        Ok(self.sink.build_load(dst_ty, dst_slot, "emb_ok_val"))
     }
 
     fn callable_effect_row(&self, mut ty: TermId) -> TermId {
@@ -3427,7 +3441,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             if let Some(v) = ret_val_opt {
                                 let val_term = ctx.unit.tys[val.index()].core;
                                 let coerced =
-                                    self.emit_error_coerce(v, val_term, target.enclosing_ret_term);
+                                    self.emit_error_coerce(v, val_term, target.enclosing_ret_term)?;
                                 self.sink.build_store(coerced, val_slot);
                             } else {
                                 let ret_ty = self.lower_type(target.enclosing_ret_term);
@@ -3481,7 +3495,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if !ctx.terminated {
                             let val_term = ctx.unit.tys[val.index()].core;
                             let ret_val =
-                                self.emit_error_coerce(v, val_term, ctx.unit.return_ty.core);
+                                self.emit_error_coerce(v, val_term, ctx.unit.return_ty.core)?;
                             self.emit_fn_epilogue_cleanup(ctx);
                             self.sink.build_ret(ret_val);
                         }
@@ -4396,7 +4410,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     && let TermData::ErrorResult { errors, .. } = self.fcu.pool.view(val_term)
                     && !errors.is_empty()
                 {
-                    let tag_repr = self.error_tag_repr(&errors);
+                    let tag_repr = self.error_tag_repr(&errors)?;
                     let is_ok = self.emit_error_tag_is_ok(tag_repr, v);
                     let dst_ty = self.lower_type(inst_ty_term);
                     let zero = self.sink.const_int(dst_ty, 0, false);
@@ -4997,19 +5011,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
                 if conversion == ErrorConversion::Embed {
-                    return Ok(self.emit_error_coerce(v, val_term, inst_ty_term));
+                    return self.emit_error_coerce(v, val_term, inst_ty_term);
                 }
                 let err_tag_info = match self.fcu.pool.view(inst_ty_term) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {
-                        let tag_repr = self.error_tag_repr(&errors);
-                        let canon_errs = self.canonical_error_order(errors);
+                        let tag_repr = self.error_tag_repr(&errors)?;
+                        let canon_errs = self.canonical_error_order(errors)?;
                         let (tag_idx, err_term) = match conversion {
                             ErrorConversion::Success => (0u64, None),
-                            ErrorConversion::Failure => {
-                                let pos =
-                                    canon_errs.iter().position(|&e| e == val_term).unwrap_or(0);
-                                ((1 + pos) as u64, Some(val_term))
-                            }
+                            ErrorConversion::Failure => (
+                                Self::error_member_tag(&canon_errs, val_term)?,
+                                Some(val_term),
+                            ),
                             ErrorConversion::Embed | ErrorConversion::Product => (0u64, None),
                         };
                         Some((tag_repr, tag_idx, err_term, result))
@@ -7074,8 +7087,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 match self.fcu.pool.view(eff_scrut_ty) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {
-                        let tag_repr = self.error_tag_repr(&errors);
-                        let canon_errs = self.canonical_error_order(errors);
+                        let tag_repr = self.error_tag_repr(&errors)?;
+                        let canon_errs = self.canonical_error_order(errors)?;
                         let (cond, payload_term) = match label.get() {
                             None => (self.emit_error_tag_is_ok(tag_repr, scrut_val), result),
                             Some(err_t)
@@ -7096,14 +7109,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 (self.emit_error_tag_is_err(tag_repr, scrut_val), payload_t)
                             }
                             Some(err_t) => {
-                                let pos = canon_errs.iter().position(|&e| e == err_t).unwrap_or(0);
+                                let tag = Self::error_member_tag(&canon_errs, err_t)?;
                                 (
-                                    self.emit_error_tag_matches(
-                                        tag_repr,
-                                        scrut_val,
-                                        (1 + pos) as u64,
-                                        err_t,
-                                    ),
+                                    self.emit_error_tag_matches(tag_repr, scrut_val, tag, err_t),
                                     err_t,
                                 )
                             }
@@ -7127,7 +7135,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             };
                             if let Some(target_term) = inner_err_union_term {
                                 let bound_val =
-                                    self.emit_error_coerce(scrut_val, scrut_ty_term, target_term);
+                                    self.emit_error_coerce(scrut_val, scrut_ty_term, target_term)?;
                                 self.emit_pattern_match(
                                     ctx,
                                     inner,
@@ -10410,6 +10418,18 @@ mod capturing_emit_tests {
             ),
             "DirectPassing CGU must emit zero capturing continuation runtime symbols"
         );
+    }
+
+    #[test]
+    fn error_member_lookup_rejects_unknown_labels_instead_of_using_the_first() {
+        let row = [TermId::U8, TermId::U32];
+        let tag = IirToLlvmEmitter::<RecordingLlvmSink>::error_member_tag;
+        assert_eq!(tag(&row, TermId::U8), Ok(1));
+        assert_eq!(tag(&row, TermId::U32), Ok(2));
+        assert!(matches!(
+            tag(&row, TermId::U64),
+            Err(EmitError::MalformedUnit(_))
+        ));
     }
 
     #[test]

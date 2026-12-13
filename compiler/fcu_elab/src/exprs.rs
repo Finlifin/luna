@@ -6987,12 +6987,15 @@ fn elaborate_error_handle_expr(
             if !arms.is_empty() {
                 let mut mid_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1);
                 for arm in arms {
-                    let arm_err_ty =
-                        resolve_error_arm_type(exec, elab, file, arm.pat, &scrut_errors)
-                            .map(TypeRef::from_closed)
-                            .unwrap_or(default_err_pat_ty);
                     elab.locals.push_scope();
-                    let el_pat = elaborate_pattern(exec, elab, file, arm.pat, arm_err_ty, false)?;
+                    let el_pat = elaborate_error_arm_pattern(
+                        exec,
+                        elab,
+                        file,
+                        arm.pat,
+                        &scrut_errors,
+                        default_err_pat_ty,
+                    )?;
                     let guard_e = match arm.guard {
                         Some(g) => {
                             elaborate_expr(
@@ -7016,16 +7019,7 @@ fn elaborate_error_handle_expr(
                             let u = elab.body.emit_unit(void_ty, range);
                             elab.body.emit_block(&[raw_body_e], u, void_ty, range)
                         };
-                    let wrapped_pat = match &file.pat(arm.pat).kind {
-                        OwnedPatternKind::ErrorErr { .. } | OwnedPatternKind::ErrorOk(_) => {
-                            el_pat.pat_id
-                        }
-                        _ => elab.body.pat_error_result(
-                            OptTermId::some(arm_err_ty.core),
-                            el_pat.pat_id,
-                            range,
-                        ),
-                    };
+                    let wrapped_pat = el_pat.pat_id;
                     mid_arms.push(MatchArmRef {
                         pattern: wrapped_pat,
                         guard: guard_e,
@@ -7089,11 +7083,15 @@ fn elaborate_error_handle_expr(
             let mut ord_arms =
                 SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + scrut_errors.len());
             for arm in arms {
-                let arm_err_ty = resolve_error_arm_type(exec, elab, file, arm.pat, &scrut_errors)
-                    .map(TypeRef::from_closed)
-                    .unwrap_or(default_err_pat_ty);
                 elab.locals.push_scope();
-                let el_pat = elaborate_pattern(exec, elab, file, arm.pat, arm_err_ty, false)?;
+                let el_pat = elaborate_error_arm_pattern(
+                    exec,
+                    elab,
+                    file,
+                    arm.pat,
+                    &scrut_errors,
+                    default_err_pat_ty,
+                )?;
                 let guard_e = match arm.guard {
                     Some(g) => {
                         elaborate_expr(
@@ -7112,16 +7110,7 @@ fn elaborate_error_handle_expr(
                 elab.locals.pop_scope();
                 let (body_e, _) =
                     coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(ok_ty), range);
-                let wrapped_pat = match &file.pat(arm.pat).kind {
-                    OwnedPatternKind::ErrorErr { .. } | OwnedPatternKind::ErrorOk(_) => {
-                        el_pat.pat_id
-                    }
-                    _ => elab.body.pat_error_result(
-                        OptTermId::some(arm_err_ty.core),
-                        el_pat.pat_id,
-                        range,
-                    ),
-                };
+                let wrapped_pat = el_pat.pat_id;
                 ord_arms.push(MatchArmRef {
                     pattern: wrapped_pat,
                     guard: guard_e,
@@ -7237,11 +7226,15 @@ fn elaborate_error_handle_expr(
     for (idx, arm) in arms.iter().enumerate() {
         // Resolve the concrete error type targeted by this arm when the scrutinee has a multi-error row
         // (e.g. `AllocErr.OutOfMemory` inside `![SerializeErr, AllocErr] void` -> `AllocErr`).
-        let arm_err_ty = resolve_error_arm_type(exec, elab, file, arm.pat, &scrut_errors)
-            .map(TypeRef::from_closed)
-            .unwrap_or(default_err_pat_ty);
         elab.locals.push_scope();
-        let el_pat = elaborate_pattern(exec, elab, file, arm.pat, arm_err_ty, false)?;
+        let el_pat = elaborate_error_arm_pattern(
+            exec,
+            elab,
+            file,
+            arm.pat,
+            &scrut_errors,
+            default_err_pat_ty,
+        )?;
         let guard_e = match arm.guard {
             Some(g) => {
                 elaborate_expr(
@@ -7278,13 +7271,7 @@ fn elaborate_error_handle_expr(
             _ => {}
         }
 
-        // Wrap error-arm pattern in `PatView::ErrorResult { label: Some(arm_err_ty), inner }` if not already!
-        let wrapped_pat = match &file.pat(arm.pat).kind {
-            OwnedPatternKind::ErrorErr { .. } | OwnedPatternKind::ErrorOk(_) => el_pat.pat_id,
-            _ => elab
-                .body
-                .pat_error_result(OptTermId::some(arm_err_ty.core), el_pat.pat_id, range),
-        };
+        let wrapped_pat = el_pat.pat_id;
         raw_user_arms.push((wrapped_pat, guard_e, raw_body_e, raw_body_ty));
         if let Ok(pa_arm) = PaMatchArm::new(idx, el_pat.pa_pat, arm.guard.is_some()) {
             pa_arms.push(pa_arm);
@@ -7474,6 +7461,10 @@ fn validate_error_handle_arms(
                             }
                         }
                         OwnedPatternKind::Projection(base, _) => {
+                            if let Some(t) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
+                                out.push(t);
+                                return;
+                            }
                             let decl_opt = match &file.pat(*base).kind {
                                 OwnedPatternKind::Const(e) => {
                                     resolve_expr_to_decl(elab.pt, file, *e)
@@ -7507,6 +7498,12 @@ fn validate_error_handle_arms(
                         }
                         OwnedPatternKind::Const(e) => {
                             if let OwnedExprKind::Projection(base_e, _) = &file.expr(*e).kind {
+                                if let Some(t) =
+                                    eval_error_projection_head(exec, elab, file, *base_e)
+                                {
+                                    out.push(t);
+                                    return;
+                                }
                                 if let Some(d) = resolve_expr_to_decl(elab.pt, file, *base_e)
                                     && elab.pt.fcu.decls.meta(d).is_some_and(|m| {
                                         matches!(
@@ -7595,7 +7592,7 @@ fn validate_error_handle_arms(
     let mut ret_errors: SmallVec<[TermId; 4]> = SmallVec::new();
     let mut ret_has_sym = false;
     let mut cur = enc_ret.core;
-    for _ in 0..8 {
+    loop {
         if is_sym_err(elab.pool(), cur) {
             ret_has_sym = true;
             break;
@@ -7638,18 +7635,7 @@ fn validate_error_handle_arms(
                     false
                 } else {
                     let lbl = TermId(label.0);
-                    lbl == TermId::ANY_TYPE
-                        || lbl == target_err
-                        || matches!(
-                            (pool.view(lbl), target_decl),
-                            (
-                                TermData::Nominal {
-                                    decl: ld,
-                                    args: l_args
-                                },
-                                Some(td)
-                            ) if ld == td && l_args.is_empty()
-                        )
+                    lbl == TermId::ANY_TYPE || lbl == target_err
                 };
                 if label_matches {
                     record_pat_coverage(
@@ -7817,66 +7803,8 @@ fn sort_errors_canonical(fcu: &fcu::Fcu, errors: &mut SmallVec<[TermId; 4]>) {
     if errors.len() <= 1 {
         return;
     }
-    errors.sort_by_cached_key(|&t| canonical_term_order_key(fcu, t, 0));
-}
-
-fn canonical_term_order_key(fcu: &fcu::Fcu, term: TermId, depth: u32) -> String {
-    if depth > 8 {
-        return String::new();
-    }
-    match fcu.pool.view(term) {
-        TermData::Nominal { decl, args } => {
-            let mut s = fcu
-                .cold_meta
-                .decl_path(decl)
-                .unwrap_or_else(|| format!("decl#{}", decl.0));
-            if !args.is_empty() {
-                s.push('<');
-                for (i, a) in args.into_iter().enumerate() {
-                    if i > 0 {
-                        s.push(',');
-                    }
-                    s.push_str(&canonical_term_order_key(fcu, a, depth + 1));
-                }
-                s.push('>');
-            }
-            s
-        }
-        TermData::NormalForm { head, args, .. } => {
-            let mut s = fcu
-                .cold_meta
-                .decl_path(head)
-                .unwrap_or_else(|| format!("nf#{}", head.0));
-            if !args.is_empty() {
-                s.push('<');
-                for (i, a) in args.into_iter().enumerate() {
-                    if i > 0 {
-                        s.push(',');
-                    }
-                    s.push_str(&canonical_term_order_key(fcu, a, depth + 1));
-                }
-                s.push('>');
-            }
-            s
-        }
-        TermData::Primitive(p) => format!("prim#{:?}", p),
-        TermData::Pointer(inner) => format!("*{}", canonical_term_order_key(fcu, inner, depth + 1)),
-        TermData::Optional(inner) => {
-            format!("?{}", canonical_term_order_key(fcu, inner, depth + 1))
-        }
-        TermData::Tuple(items) => {
-            let mut s = String::from("(");
-            for (i, it) in items.into_iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&canonical_term_order_key(fcu, it, depth + 1));
-            }
-            s.push(')');
-            s
-        }
-        _ => format!("t#{:016x}", fcu.pool.stable_hash(term)),
-    }
+    errors.sort_by_cached_key(|&t| fcu::hash::term::error_order_key(fcu, t));
+    errors.dedup();
 }
 
 /// Elaborate `.use(handler)` (`OwnedExprKind::HandlerApplication(comp_expr, handler_expr)`):
@@ -8345,6 +8273,52 @@ fn elaborate_handler_application_expr(
     Ok((blk_e, out_ty))
 }
 
+/// Resolve each alternative at its own complete error type, then match
+/// the resulting tagged alternatives under a shared binding scope and guard.
+fn elaborate_error_arm_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    errors: &[TermId],
+    default_ty: TypeRef,
+) -> ElabResult<crate::patterns::ElabPattern> {
+    let pat = file.pat(pat_id);
+    let range = UnitElab::to_range(pat.span);
+    if let OwnedPatternKind::Or(alts) = &pat.kind {
+        let outer = elab.or_pat_bindings.is_none();
+        if outer {
+            elab.or_pat_bindings = Some(Default::default());
+        }
+        let parts = alts
+            .iter()
+            .map(|&alt| elaborate_error_arm_pattern(exec, elab, file, alt, errors, default_ty))
+            .collect::<ElabResult<Vec<_>>>();
+        if outer {
+            elab.or_pat_bindings = None;
+        }
+        let parts = parts?;
+        let ids: SmallVec<[_; 4]> = parts.iter().map(|p| p.pat_id).collect();
+        return Ok(crate::patterns::ElabPattern {
+            pat_id: elab.body.pat_or(&ids, range),
+            pa_pat: pattern_automata::Pattern::Or(parts.into_iter().map(|p| p.pa_pat).collect()),
+        });
+    }
+    let label = resolve_error_arm_type(exec, elab, file, pat_id, errors)?
+        .map(TypeRef::from_closed)
+        .unwrap_or(default_ty);
+    let mut result = elaborate_pattern(exec, elab, file, pat_id, label, false)?;
+    if !matches!(
+        pat.kind,
+        OwnedPatternKind::ErrorErr(_) | OwnedPatternKind::ErrorOk(_)
+    ) {
+        result.pat_id =
+            elab.body
+                .pat_error_result(OptTermId::some(label.core), result.pat_id, range);
+    }
+    Ok(result)
+}
+
 fn eval_hir_pat_error_head_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -8355,80 +8329,77 @@ fn eval_hir_pat_error_head_type(
     match &file.pat(pat_id).kind {
         OwnedPatternKind::NormalForm { head, args } => {
             let head_decl = resolve_expr_to_decl(elab.pt, file, *head)?;
-            let mut arg_terms: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
-            for (_, ap) in args {
+            let mut positional = SmallVec::<[TermId; 4]>::new();
+            let mut named = SmallVec::<[(fcu::SymId, TermId); 2]>::new();
+            for (param, ap) in args {
                 let t = match &file.pat(*ap).kind {
                     OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => {
                         eval_type_expr(exec, elab.pt, file, *e, &scope).ok()?
                     }
                     OwnedPatternKind::Binding { name, .. } => {
-                        let prim_opt = match name.as_str() {
-                            "bool" => Some(Primitive::Bool),
-                            "char" => Some(Primitive::Char),
-                            "u8" => Some(Primitive::U8),
-                            "u16" => Some(Primitive::U16),
-                            "u32" => Some(Primitive::U32),
-                            "u64" => Some(Primitive::U64),
-                            "u128" => Some(Primitive::U128),
-                            "usize" => Some(Primitive::Usize),
-                            "i8" => Some(Primitive::I8),
-                            "i16" => Some(Primitive::I16),
-                            "i32" => Some(Primitive::I32),
-                            "i64" => Some(Primitive::I64),
-                            "i128" => Some(Primitive::I128),
-                            "isize" => Some(Primitive::Isize),
-                            "f32" => Some(Primitive::F32),
-                            "f64" => Some(Primitive::F64),
-                            "str" => Some(Primitive::Str),
-                            "void" => Some(Primitive::Void),
-                            _ => None,
-                        };
-                        if let Some(p) = prim_opt {
-                            elab.pool().intern_term(elab.tid(), &TermKey::Primitive(p))
-                        } else if let Some(&(_, _, term, _)) = elab
-                            .clause_scope
-                            .iter()
-                            .rev()
-                            .find(|&&(s, _, _, _)| elab.pool().sym_str(s) == name)
-                        {
-                            term
+                        if let Some(t) = scope.lookup_clause_param(name, None) {
+                            t
                         } else {
                             let sym = elab.intern_sym(name);
-                            let (m_id, p_id) = elab
-                                .pt
-                                .fcu
-                                .decls
-                                .meta(elab.body.header.decl)
-                                .map(|m| (m.module, m.pkg))
-                                .unwrap_or((fcu::ModuleId(0), fcu::PackageId(0)));
-                            let d = lookup_module_or_prelude_export(elab.pt, m_id, p_id, sym)?;
-                            elab.pool()
-                                .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] })
+                            let meta = *elab.pt.fcu.decls.meta(elab.body.header.decl)?;
+                            let decl = lookup_module_or_prelude_export(
+                                elab.pt,
+                                meta.module,
+                                meta.pkg,
+                                sym,
+                            )?;
+                            crate::sigs::resolve_decl_as_type_in_scope(
+                                exec,
+                                elab.pt,
+                                decl,
+                                &[],
+                                scope.self_ty,
+                            )
+                            .ok()?
                         }
                     }
                     _ => eval_hir_pat_error_head_type(exec, elab, file, *ap)?,
                 };
-                arg_terms.push(t);
+                if let Some(name) = param {
+                    named.push((elab.intern_sym(name), t));
+                } else {
+                    positional.push(t);
+                }
             }
-            Some(elab.pool().intern_term(
-                elab.tid(),
-                &TermKey::Nominal {
-                    decl: head_decl,
-                    args: &arg_terms,
-                },
-            ))
+            crate::sigs::resolve_decl_as_type_with_named_in_scope(
+                exec,
+                elab.pt,
+                head_decl,
+                &positional,
+                &named,
+                scope.self_ty,
+            )
+            .ok()
         }
-        OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e)
-            if matches!(
-                &file.expr(*e).kind,
-                OwnedExprKind::NFApplication(..) | OwnedExprKind::Application(..)
-            ) =>
-        {
-            let t = eval_type_expr(exec, elab.pt, file, *e, &scope).ok()?;
-            (t != TermId::ANY_TYPE).then_some(t)
+        OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => {
+            eval_error_projection_head(exec, elab, file, *e)
         }
         _ => None,
     }
+}
+
+/// A unit variant may be stored as a constant expression projection rather than
+/// a projection pattern. Evaluate its applied head with the normal type resolver.
+fn eval_error_projection_head(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    head: OwnedExprId,
+) -> Option<TermId> {
+    if !matches!(
+        &file.expr(head).kind,
+        OwnedExprKind::NFApplication(..) | OwnedExprKind::Application(..)
+    ) {
+        return None;
+    }
+    let scope = current_type_scope(elab);
+    let t = eval_type_expr(exec, elab.pt, file, head, &scope).ok()?;
+    (t != TermId::ANY_TYPE).then_some(t)
 }
 
 fn resolve_error_arm_type(
@@ -8437,138 +8408,116 @@ fn resolve_error_arm_type(
     file: &OwnedFileHir,
     pat_id: crate::hir_repr::OwnedPatId,
     scrut_errors: &[TermId],
-) -> Option<TermId> {
+) -> ElabResult<Option<TermId>> {
     let fallback_single = || (scrut_errors.len() == 1).then(|| scrut_errors[0]);
-    match &file.pat(pat_id).kind {
+    let lookup = |elab: &mut UnitElab<'_, '_, '_>, name: &str| {
+        let sym = elab.intern_sym(name);
+        let meta = *elab.pt.fcu.decls.meta(elab.body.header.decl)?;
+        lookup_module_or_prelude_export(elab.pt, meta.module, meta.pkg, sym)
+    };
+
+    let (head, variant) = match &file.pat(pat_id).kind {
         OwnedPatternKind::ErrorErr(inner)
         | OwnedPatternKind::Binding {
             sub: Some(inner), ..
-        } => resolve_error_arm_type(exec, elab, file, *inner, scrut_errors),
-        OwnedPatternKind::Or(alts) => alts
-            .first()
-            .and_then(|&a| resolve_error_arm_type(exec, elab, file, a, scrut_errors)),
+        }
+        | OwnedPatternKind::AppTuple(inner, _)
+        | OwnedPatternKind::AppStruct(inner, _)
+        | OwnedPatternKind::Struct { head: inner, .. } => {
+            return resolve_error_arm_type(exec, elab, file, *inner, scrut_errors);
+        }
         OwnedPatternKind::Typed(_, ty_expr) => {
             let scope = current_type_scope(elab);
-            let t = eval_type_expr(exec, elab.pt, file, *ty_expr, &scope).ok()?;
-            if t != TermId::ANY_TYPE {
-                Some(t)
-            } else {
-                fallback_single()
-            }
-        }
-        OwnedPatternKind::AppTuple(head, _)
-        | OwnedPatternKind::AppStruct(head, _)
-        | OwnedPatternKind::Struct { head, .. } => {
-            resolve_error_arm_type(exec, elab, file, *head, scrut_errors)
+            let t = eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)?;
+            return Ok((t != TermId::ANY_TYPE)
+                .then_some(t)
+                .or_else(fallback_single));
         }
         OwnedPatternKind::Projection(base, vname) => {
-            // Check exact parameterized nominal error head first (e.g. `TaggedErr<u8>.Failed(_)`
-            // must select `TaggedErr<u8>`, NOT conflate with `TaggedErr<u64>`!).
-            if let Some(exact_ty) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
-                return Some(exact_ty);
+            if let Some(exact) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
+                return Ok(Some(exact));
             }
-            // Check base type name first (e.g. `AllocErr.OutOfMemory` -> `AllocErr`).
-            let base_name = match &file.pat(*base).kind {
-                OwnedPatternKind::Binding { name, .. } => Some(name.as_str()),
-                OwnedPatternKind::Const(e) => match &file.expr(*e).kind {
-                    OwnedExprKind::ResolvedDef { name, .. }
-                    | OwnedExprKind::UnresolvedIdent(name) => Some(name.as_str()),
-                    OwnedExprKind::Path { segments, .. } => {
-                        segments.last().map(|s| s.name.as_str())
-                    }
-                    _ => None,
-                },
+            let decl = match &file.pat(*base).kind {
+                OwnedPatternKind::Binding { name, .. } => lookup(elab, name),
+                OwnedPatternKind::Const(e) => resolve_expr_to_decl(elab.pt, file, *e),
                 _ => None,
             };
-            if let Some(bn) = base_name {
-                for &et in scrut_errors {
-                    if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
-                        if elab
-                            .pt
-                            .fcu
-                            .decls
-                            .meta(decl)
-                            .is_some_and(|m| elab.pool().sym_str(m.name) == bn)
-                        {
-                            return Some(et);
-                        }
-                    }
-                }
-                let sym = elab.intern_sym(bn);
-                let (m_id, p_id) = elab
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(elab.body.header.decl)
-                    .map(|m| (m.module, m.pkg))
-                    .unwrap_or((fcu::ModuleId(0), fcu::PackageId(0)));
-                if let Some(d) = lookup_module_or_prelude_export(elab.pt, m_id, p_id, sym)
-                    && elab.pt.fcu.decls.meta(d).is_some_and(|m| {
-                        matches!(
-                            m.kind,
-                            DeclKind::Enum | DeclKind::Struct | DeclKind::Newtype
-                        )
-                    })
-                {
-                    return Some(
-                        elab.pool()
-                            .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] }),
-                    );
-                }
-            }
-            // Fallback: match by enum variant name across `scrut_errors` (e.g. `.OutOfMemory`).
-            let vsym = elab.intern_sym(vname);
-            for &et in scrut_errors {
-                if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
-                    if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec) {
-                        let variants =
-                            comptime_vm::decode_nominal_variants(elab.pool(), hdr.variants);
-                        if variants.iter().any(|v| v.name == vsym) {
-                            return Some(et);
-                        }
-                    }
-                }
-            }
-            fallback_single()
+            (decl, vname.as_str())
         }
         OwnedPatternKind::Const(expr_id) => match &file.expr(*expr_id).kind {
             OwnedExprKind::Projection(base_e, vname) => {
-                if let Some(d) = resolve_expr_to_decl(elab.pt, file, *base_e) {
-                    if let Some(&et) = scrut_errors.iter().find(|&&et| {
-                        matches!(elab.pool().view(et), TermData::Nominal { decl, .. } if decl == d)
-                    }) {
-                        return Some(et);
-                    }
-                    if elab.pt.fcu.decls.meta(d).is_some_and(|m| {
-                        matches!(
-                            m.kind,
-                            DeclKind::Enum | DeclKind::Struct | DeclKind::Newtype
-                        )
-                    }) {
-                        return Some(
-                            elab.pool()
-                                .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] }),
-                        );
-                    }
+                if let Some(exact) = eval_error_projection_head(exec, elab, file, *base_e) {
+                    return Ok(Some(exact));
                 }
-                let vsym = elab.intern_sym(vname);
-                for &et in scrut_errors {
-                    if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
-                        if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec) {
-                            let variants =
-                                comptime_vm::decode_nominal_variants(elab.pool(), hdr.variants);
-                            if variants.iter().any(|v| v.name == vsym) {
-                                return Some(et);
-                            }
-                        }
-                    }
-                }
-                fallback_single()
+                (resolve_expr_to_decl(elab.pt, file, *base_e), vname.as_str())
             }
-            _ => fallback_single(),
+            OwnedExprKind::Path { segments, .. } if segments.len() >= 2 => {
+                let n = segments.len();
+                (
+                    lookup(elab, &segments[n - 2].name),
+                    segments[n - 1].name.as_str(),
+                )
+            }
+            _ => return Ok(fallback_single()),
         },
-        _ => fallback_single(),
+        _ => return Ok(fallback_single()),
+    };
+
+    if let Some(decl) = head
+        && elab
+            .pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.kind == DeclKind::TypeAlias)
+    {
+        let scope = current_type_scope(elab);
+        let t =
+            crate::sigs::resolve_decl_as_type_in_scope(exec, elab.pt, decl, &[], scope.self_ty)?;
+        return Ok(Some(t));
     }
+
+    // A bare head or variant may use context only when the row determines
+    // a unique instance. Row storage order is never a disambiguation rule.
+    let variant_sym = elab.intern_sym(variant);
+    let mut resolved = None;
+    for &et in scrut_errors {
+        let TermData::Nominal { decl, .. } = elab.pool().view(et) else {
+            continue;
+        };
+        let matches = if let Some(head_decl) = head {
+            head_decl == decl
+        } else if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec) {
+            decode_nominal_variants(elab.pool(), hdr.variants)
+                .iter()
+                .any(|v| v.name == variant_sym)
+        } else {
+            false
+        };
+        if matches {
+            if resolved.is_some_and(|previous| previous != et) {
+                let diag = elab.emit_error(file.pat(pat_id).span, Some(2243),
+                    format!("ambiguous error variant `{variant}`: specify the complete error type instance"));
+                return Err(ElabError::Failed(diag));
+            }
+            resolved = Some(et);
+        }
+    }
+    if resolved.is_none()
+        && let Some(d) = head
+        && elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+            matches!(
+                m.kind,
+                DeclKind::Enum | DeclKind::Struct | DeclKind::Newtype
+            )
+        })
+    {
+        return Ok(Some(elab.pool().intern_term(
+            elab.tid(),
+            &TermKey::Nominal { decl: d, args: &[] },
+        )));
+    }
+    Ok(resolved.or_else(fallback_single))
 }
 
 #[allow(clippy::too_many_arguments)]
