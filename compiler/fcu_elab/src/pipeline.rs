@@ -181,21 +181,10 @@ pub fn elaborate_and_check_fcu_with_executor(
     };
 
     let mut thread_stats: Vec<ThreadStats> = Vec::new();
-    for (wave_idx, wave) in [
-        wave_type_headers,
-        wave_nominal_and_fn_sigs,
-        wave_layouts,
-        body_wave,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if wave_idx == 3 {
-            verify_trait_impls_and_coherence(fcu, exec, roots);
-        }
+    let mut drive_wave = |wave| {
         let wave_stats = run_wave(wave, false);
         if wave_stats.is_empty() {
-            continue;
+            return;
         }
         if thread_stats.is_empty() {
             thread_stats = wave_stats;
@@ -207,6 +196,42 @@ pub fn elaborate_and_check_fcu_with_executor(
                 acc.parks += s.parks;
             }
         }
+    };
+
+    drive_wave(wave_type_headers);
+    drive_wave(wave_nominal_and_fn_sigs);
+    drive_wave(wave_layouts);
+    verify_trait_impls_and_coherence(fcu, exec, roots);
+    drive_wave(body_wave);
+
+    // A factory can publish a method after package roots have been collected.
+    // Drive verification even for uncalled methods, just like source functions.
+    // Snapshot between waves: a generated body can itself publish more methods.
+    let mut roots_scheduled = roots.len();
+    let mut scheduled = rustc_hash::FxHashSet::default();
+    while !roots.is_empty() {
+        let mut methods: Vec<_> = fcu
+            .decls
+            .synth_methods
+            .read()
+            .keys()
+            .copied()
+            .filter(|d| scheduled.insert(*d) && fcu.decls.verify_summaries.get(d.0).is_none())
+            .collect();
+        if methods.is_empty() {
+            break;
+        }
+        methods.sort_unstable_by_key(|d| d.0);
+        roots_scheduled += methods.len();
+        drive_wave(
+            methods
+                .into_iter()
+                .map(|decl| {
+                    let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+                    WeightedUnit::new(unit, estimate_unit_weight(fcu, unit))
+                })
+                .collect(),
+        );
     }
 
     let diagnostics = fcu.diags.sorted_diagnostics();
@@ -216,7 +241,7 @@ pub fn elaborate_and_check_fcu_with_executor(
         diagnostics,
         diagnostics_sexpr,
         thread_stats,
-        roots_scheduled: roots.len(),
+        roots_scheduled,
         summaries_published: fcu.summaries.len() as usize,
         open_instances_count: fcu.open_instances.len(),
         live_bodies: fcu.body_store.live_count(),

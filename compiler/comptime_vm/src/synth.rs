@@ -111,6 +111,7 @@ pub struct StagedLocalDef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedMethodDef {
     pub name: SymId,
+    pub is_public: bool,
     pub is_unsafe: bool,
     pub is_inline: bool,
     pub is_variadic: bool,
@@ -262,14 +263,63 @@ impl StagedSynthDefs {
         }
     }
 
-    /// Stage a synthesized inherent `impl` block (`meta.ImplBuilder.publish`).
+    /// A draft must satisfy the same ownership rule as a source inherent impl.
+    /// An uncommitted identity belongs only to the VM that staged it.
+    pub(crate) fn owns_impl_target(
+        &self,
+        pool: &SemanticPool,
+        fcu: Option<&Fcu>,
+        target: TermId,
+    ) -> bool {
+        let builtin_pkg =
+            |pkg| fcu.is_some_and(|f| f.protocols.builtin_implementation_packages.contains(&pkg));
+        match pool.view(target) {
+            TermData::Nominal { decl, .. } if is_staged_decl(decl) => {
+                self.lookup_nominal(decl).is_some()
+            }
+            TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => {
+                fcu.and_then(|f| f.decls.meta(decl)).is_some_and(|m| {
+                    m.pkg == self.pkg || (builtin_pkg(self.pkg) && builtin_pkg(m.pkg))
+                })
+            }
+            TermData::Primitive(_)
+            | TermData::Pointer(_)
+            | TermData::Optional(_)
+            | TermData::Tuple(_)
+            | TermData::ErrorResult { .. }
+            | TermData::DeferredErrorResult { .. }
+            | TermData::Function { .. }
+            | TermData::PureFunction(_)
+            | TermData::UnsafeFunction(_)
+            | TermData::AbiFunction { .. }
+            | TermData::ComptimeFunction(_)
+            | TermData::NormalFormFunction { .. }
+            | TermData::CodeExpr { .. }
+            | TermData::CodePattern { .. } => builtin_pkg(self.pkg),
+            _ => false,
+        }
+    }
+
+    /// Stage a complete method batch. A conflict leaves the checkpoint and all
+    /// previous batches intact, so error handling can amend and retry the draft.
     pub fn stage_impl(
         &mut self,
         pool: &SemanticPool,
         target_ty: TermId,
         methods: Vec<StagedMethodDef>,
         max_synth_defs: usize,
-    ) -> VmResult<DeclId> {
+    ) -> VmResult<Option<DeclId>> {
+        let mut names = FxHashSet::default();
+        for m in &methods {
+            if m.name == SymId::EMPTY || !names.insert(m.name) {
+                return Ok(None);
+            }
+        }
+        if self.impls.iter().any(|prior| {
+            prior.target_ty == target_ty && prior.methods.iter().any(|m| names.contains(&m.name))
+        }) {
+            return Ok(None);
+        }
         self.check_limit(max_synth_defs)?;
         let mut h1 = StableHasher::new(0x5359_4E54_4849_4D50);
         let mut h2 = StableHasher::new(0x5359_4E54_4849_4D51);
@@ -279,10 +329,30 @@ impl StagedSynthDefs {
         for m in &methods {
             h1.write_u64(pool.sym_hash(m.name));
             h2.write_u64(pool.stable_hash(m.return_type));
-            if let Some(ref src) = m.body_source {
-                h2.write_u32(src.len() as u32);
-                for b in src.bytes() {
-                    h2.write_u8(b);
+            h1.write_u8(m.is_public as u8);
+            h1.write_u8(m.is_unsafe as u8);
+            h1.write_u8(m.is_inline as u8);
+            h1.write_u8(m.is_variadic as u8);
+            h1.write_u8(m.is_weak as u8);
+            h1.write_u8(m.abi.map_or(u8::MAX, |abi| abi as u8));
+            h1.write_u8(m.error_row.is_some() as u8);
+            if let Some(row) = m.error_row {
+                h1.write_u64(pool.stable_hash(row));
+            }
+            for bindings in [&m.params, &m.type_bindings] {
+                h1.write_u32(bindings.len() as u32);
+                for &(name, ty) in bindings {
+                    h1.write_u64(pool.sym_hash(name));
+                    h2.write_u64(pool.stable_hash(ty));
+                }
+            }
+            for text in [&m.link_name, &m.body_source] {
+                h2.write_u8(text.is_some() as u8);
+                if let Some(text) = text {
+                    h2.write_u64(text.len() as u64);
+                    for byte in text.bytes() {
+                        h2.write_u8(byte);
+                    }
                 }
             }
         }
@@ -302,7 +372,7 @@ impl StagedSynthDefs {
             target_ty,
             methods,
         });
-        Ok(staged_id)
+        Ok(Some(staged_id))
     }
 
     #[inline]
@@ -329,6 +399,11 @@ impl StagedSynthDefs {
         max_synth_defs: usize,
     ) -> VmResult<DeclId> {
         self.check_limit(max_synth_defs)?;
+        if align_override != 0
+            && (!align_override.is_power_of_two() || packed_mode != PackedMode::None)
+        {
+            return Err(VmError::InvalidOperation("invalid struct alignment".into()));
+        }
         validate_unique_field_names(pool, &fields)?;
         let is_comptime_only = is_comptime_only
             || fields
@@ -572,10 +647,19 @@ impl StagedSynthDefs {
             };
             let decl_id = fcu.decls.intern_synth_decl(fcu_key, meta);
 
-            // Encode fields as flat `(SymId.0, TermId.0)` pairs in `SemanticPool`.
-            let fields_slice = encode_synth_fields(&fcu.pool, tid, &nom.fields);
-            // Encode variants as flat `[name, shape, field_count, (field_name, field_ty)...]`.
-            let variants_slice = encode_synth_variants(&fcu.pool, tid, &nom.variants);
+            // Drafts can refer to earlier products of the same factory. Do not
+            // leak VM-local handles through fields, variants or newtype payloads.
+            let remap = |ty| remap_staged_term(&fcu.pool, tid, ty, &commit.staged_to_committed);
+            let mut fields = nom.fields.clone();
+            let mut variants = nom.variants.clone();
+            for field in fields
+                .iter_mut()
+                .chain(variants.iter_mut().flat_map(|v| &mut v.fields))
+            {
+                field.ty = remap(field.ty);
+            }
+            let fields_slice = encode_synth_fields(&fcu.pool, tid, &fields);
+            let variants_slice = encode_synth_variants(&fcu.pool, tid, &variants);
 
             let header = NominalHeaderData {
                 kind: nom.key.kind.to_decl_kind(),
@@ -586,7 +670,10 @@ impl StagedSynthDefs {
                 type_params: ExtraSlice::EMPTY,
                 fields: fields_slice,
                 variants: variants_slice,
-                nf_result_ty: nom.representation,
+                nf_result_ty: nom
+                    .representation
+                    .get()
+                    .map_or(OptTermId::NONE, |ty| remap(ty).some()),
             };
             fcu.decls.nominals.publish(decl_id.0, header);
 
@@ -633,9 +720,21 @@ impl StagedSynthDefs {
         for imp in &self.impls {
             let target_ty =
                 remap_staged_term(&fcu.pool, tid, imp.target_ty, &commit.staged_to_committed);
-            let target_head = match fcu.pool.view(target_ty) {
-                TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
+            // Only a fresh type carries its own methods out of the factory.
+            // Extensions on pre-existing subjects live in the instantiating
+            // unit's overlay, even if that subject was built by another call.
+            let target_head = match fcu.pool.view(imp.target_ty) {
+                TermData::Nominal { decl, .. } if is_staged_decl(decl) => commit
+                    .staged_to_committed
+                    .get(&decl)
+                    .copied()
+                    .map(TypeHeadKey::nominal),
                 _ => None,
+            };
+            let scope_flags = if target_head.is_none() {
+                DeclFlags::IS_LOCAL_IMPL
+            } else {
+                DeclFlags::empty()
             };
             let impl_fcu_key = FcuSynthDeclKey::Provenance {
                 parent: imp.key.owner_unit,
@@ -653,7 +752,7 @@ impl StagedSynthDefs {
                 boundary: ContractBoundary::Public,
                 file: self.file,
                 module: self.module,
-                flags: DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC,
+                flags: DeclFlags::IS_SYNTHETIC | scope_flags,
                 hir_item: 0,
                 name: SymId::EMPTY,
                 parent: OptDeclId::NONE,
@@ -725,7 +824,10 @@ impl StagedSynthDefs {
                         .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
                 }
 
-                let mut m_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
+                let mut m_flags = DeclFlags::IS_SYNTHETIC | scope_flags;
+                if m.is_public {
+                    m_flags |= DeclFlags::IS_PUBLIC;
+                }
                 if m.is_unsafe {
                     m_flags |= DeclFlags::IS_UNSAFE;
                 }
@@ -772,7 +874,11 @@ impl StagedSynthDefs {
                 let method_meta = DeclMeta {
                     pkg: self.pkg,
                     kind: DeclKind::Function,
-                    boundary: ContractBoundary::Public,
+                    boundary: if m.is_public {
+                        ContractBoundary::Public
+                    } else {
+                        ContractBoundary::Private
+                    },
                     file: self.file,
                     module: self.module,
                     flags: m_flags,
@@ -823,9 +929,6 @@ impl StagedSynthDefs {
                         },
                     );
                 }
-                if let Some(head) = target_head {
-                    fcu.inherent_index.insert(head, m.name, method_decl);
-                }
                 method_decls.push(method_decl.0);
             }
 
@@ -843,6 +946,13 @@ impl StagedSynthDefs {
                     methods: methods_slice,
                 },
             );
+            // Publish lookup entries only once every member and the parent
+            // header can be queried. Failed staging never reaches this index.
+            if let Some(head) = target_head {
+                for (m, &raw) in imp.methods.iter().zip(&method_decls) {
+                    fcu.inherent_index.insert(head, m.name, DeclId(raw));
+                }
+            }
             commit.staged_to_committed.insert(imp.staged_id, impl_decl);
             commit.committed.push((imp.key, impl_decl));
         }
@@ -928,6 +1038,24 @@ fn remap_staged_term(
                     &TermKey::Nominal {
                         decl: new_decl,
                         args: &new_args,
+                    },
+                )
+            }
+        }
+        TermData::NormalForm { head, args, sort } => {
+            let new_args: SmallVec<[TermId; 4]> = args
+                .iter()
+                .map(|&a| remap_staged_term(pool, tid, a, map))
+                .collect();
+            if new_args.as_slice() == args.as_slice() {
+                term
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::NormalForm {
+                        head,
+                        args: &new_args,
+                        sort,
                     },
                 )
             }

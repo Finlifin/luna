@@ -66,6 +66,7 @@ impl LlvmBuilderOptions {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedLlvmType {
     Void,
+    Alignment(u32),
     Int(u32),
     Float16,
     BFloat16,
@@ -93,6 +94,7 @@ impl ResolvedLlvmType {
     pub fn from_physical(phys: &fcu_iir::PhysicalLlvmType) -> Self {
         match phys {
             fcu_iir::PhysicalLlvmType::Void => Self::Void,
+            fcu_iir::PhysicalLlvmType::Alignment(bytes) => Self::Alignment(*bytes),
             fcu_iir::PhysicalLlvmType::Int(bits) => Self::Int(*bits),
             fcu_iir::PhysicalLlvmType::Float16 => Self::Float16,
             fcu_iir::PhysicalLlvmType::BFloat16 => Self::BFloat16,
@@ -2111,6 +2113,7 @@ mod imp {
         fn intern_resolved_type(&mut self, ty: &ResolvedLlvmType) -> LlvmTypeId {
             let desc = match ty {
                 ResolvedLlvmType::Void => LlvmTypeDesc::Void,
+                ResolvedLlvmType::Alignment(bytes) => LlvmTypeDesc::Alignment(*bytes),
                 ResolvedLlvmType::Int(bits) => LlvmTypeDesc::Int(*bits),
                 ResolvedLlvmType::Float16 => LlvmTypeDesc::Float16,
                 ResolvedLlvmType::BFloat16 => LlvmTypeDesc::BFloat16,
@@ -2565,6 +2568,13 @@ mod imp {
                             if *packed { 1 } else { 0 },
                         )
                     };
+                    (t, t)
+                }
+                LlvmTypeDesc::Alignment(bytes) => {
+                    // [0 x <N x i8>] changes alignment without storing a vector.
+                    let byte = unsafe { (sym.int_type_in_context)(ctx, 8) };
+                    let aligned = unsafe { (sym.vector_type)(byte, *bytes) };
+                    let t = unsafe { (sym.array_type)(aligned, 0) };
                     (t, t)
                 }
                 LlvmTypeDesc::Array { elem, len } => {

@@ -2,6 +2,25 @@
 
 `structs.fl`、`enums.fl`、`newtypes.fl` 提供已接通编译器发布服务的具体类型构造器，在保持既有 `Build` 兼容的同时新增事务型 `TryBuild` / `TryBuildSymbol` / `TryBuildBits -> !BuildErr Type`，发布前原子校验保留名、重名字段/变体、编码长度与位宽约束，失败不污染编译器符号表。`common.fl` 集中定义 `BuildErr`、`AttributeSpec`、`ClauseSpec`、`ParamSpec`、`AssocItemSpec` 与 `ItemHandle`；`unions.fl`、`type_aliases.fl`（支持具体目标 `EvalType`）、`functions.fl`、`traits.fl`、`impls.fl`、`modules.fl` 定义其余程序项草稿与前置校验接口（对应项级发布 intrinsic 尚未接通时显式返回 `BuildErr`，不用占位成功伪装）。全部可变方法严格遵循 comptime `self` 值引用语义，不使用 `*self`、`.ref` 或 `.*`。结构反射接口及 `Type` 固有方法位于 `../reflection_impl/structure.fl`。
 
+## 具体结构体和固有方法的发布
+
+`StructBuilder.TryBuild` 支持 `.standard`、`.byte_packed` 和
+`.custom_aligned(n)`。显式对齐是结构体的最小对齐，取可由 u32 表示的非零
+二次幂。不支持的表示或无效对齐返回 `BuildErr.InvalidLayout`。
+`Build` 使用同一校验，失败时产生编译错误。
+
+`ImplBuilder.new_inherent(ty)` 可分批添加普通运行期方法。当前草稿内同名
+方法返回 `BuildErr.DuplicateMethod`，与同一构造事务中较早发布的方法重名
+返回 `BuildErr.ConflictingImpl`。失败的批次不添加任何方法，修正后可以
+重新提交。主体不满足固有实现的包归属要求时返回 `BuildErr.OrphanViolation`。
+与本次新建类型一起发布的实现跟随该类型，既有主体上的扩展只属于实例作用域。
+
+方法默认使用包内可见性。`set_visibility(meta.Visibility.public)` 生成的方法
+与源码公开函数一样接受返回来源检查，即使从未调用也要通过验证。当前构造器
+尚不能声明具名返回来源，公开方法直接返回传入指针会产生 E7304。
+非运行期阶段、模块私有可见性、未接通的子句、属性与代数效应行均在发布前
+返回相应的 `BuildErr`。此接口尚不能发布 trait 实现或独立函数。
+
 ## Object 字段描述
 
 `StructBuilder.from_object(fields, .name = .Generated) -> ?StructBuilder`

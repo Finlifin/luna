@@ -551,6 +551,47 @@ fn transactional_staged_synth_defs_commit_vs_rollback_and_inline_reflection() {
 }
 
 #[test]
+fn nested_builder_fields_commit_their_nominal_identities() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let owner = alloc_decl(&fcu, "make", DeclKind::Function, DeclFlags::IS_COMPTIME);
+    let mut staged = StagedSynthDefs::new(
+        AnalUnit::fn_body(owner),
+        PackageId(0),
+        FileId(0),
+        ModuleId(0),
+    );
+    let name = |s| fcu.pool.intern_sym(tid, s);
+    let ty = |decl| {
+        fcu.pool
+            .intern_term(tid, &TermKey::Nominal { decl, args: &[] })
+    };
+    let inner = staged
+        .stage_struct(
+            &fcu.pool,
+            name("Inner"),
+            vec![SynthFieldSpec {
+                name: name("value"),
+                ty: TermId::U8,
+            }],
+            semantic_pool::PackedMode::None,
+            32,
+            false,
+            2,
+        )
+        .unwrap();
+    let outer = staged
+        .stage_newtype(&fcu.pool, name("Outer"), ty(inner), 0, false, 2)
+        .unwrap();
+    let commit = staged.commit_to_fcu(&fcu, tid);
+    let actual = commit.staged_to_committed[&outer];
+    let expected = ty(commit.staged_to_committed[&inner]);
+    let header = fcu.decls.nominals.get(actual.0).unwrap();
+    assert_eq!(header.nf_result_ty.get(), Some(expected));
+    assert_eq!(fcu.pool.extra_slice(header.fields)[1], expected.0);
+}
+
+#[test]
 fn cmtt_quote_validation_and_pure_local_splicing() {
     let fcu = Fcu::new(1);
     let exec = CountingExec::default();

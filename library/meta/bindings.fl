@@ -67,7 +67,7 @@ const compiler_enum_bit_offsets: comptime fn(Type) -> List<List<Integer>> =
     .enum_bit_offsets'builtin;
 const CompilerNewtypeRepresentation: comptime fn(Type) -> Type = .newtype_representation'builtin;
 const CompilerBuildNewtype: comptime fn(Symbol, Type) -> Type = .build_newtype'builtin;
-const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>) -> Type =
+const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
     .build_struct'builtin;
 const compiler_link_library: comptime fn(str) -> void = .link_library'builtin;
 const compiler_symbol_to_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin;
@@ -76,7 +76,7 @@ const compiler_int_to_str: comptime fn(Integer) -> str = .int_to_str'builtin;
 const compiler_abi_fn_type: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type =
     .abi_fn_type'builtin;
 const compiler_value_type: comptime fn(Any) -> Type = .value_type'builtin;
-const compiler_build_impl: comptime fn(Type, Any) -> bool = .build_impl'builtin;
+const compiler_build_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin;
 const CompilerBuildEnumPaths: comptime fn(
     Symbol,
     List<List<Symbol>>,
@@ -187,10 +187,21 @@ pub pure comptime fn enum_variant_field_types(subject: Type) -> List<List<Type>>
     compiler_enum_variant_field_types(subject)
 }
 
-pub const BuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>) -> Type = CompilerBuildStruct;
+pub comptime fn BuildStruct(name: Symbol, fields: List<Symbol>, types: List<Type>) -> Type {
+    CompilerBuildStruct(name, fields, types, 0usize, false)
+}
+
+pub const BuildStructWithLayout: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
+    CompilerBuildStruct;
+
+-- null indicates that the target is owned by another package.
+pub const TryBuildImpl: comptime fn(Type, Any) -> ?bool = compiler_build_impl;
 
 pub comptime fn BuildImpl(target_type: Type, methods: Any) -> bool {
-    compiler_build_impl(target_type, methods)
+    compiler_build_impl(target_type, methods) match {
+        published? => published,
+        null => false,
+    }
 }
 
 pub comptime fn link_library(lib: str) -> void {

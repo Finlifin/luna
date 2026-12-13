@@ -73,6 +73,12 @@ impl ImplBuilder {
     }
 
     pub pure comptime fn validate(self) -> !BuildErr void {
+        if self.clauses.len() != 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+        if self.attributes.len() != 0 {
+            return error BuildErr.InvalidAttribute;
+        }
         var method_names: List<Symbol> = [];
         let count = self.methods.len();
         var i: Integer = 0;
@@ -89,10 +95,13 @@ impl ImplBuilder {
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        if self.trait_type != null {
+        if self.trait_type != null or self.assoc_bindings.length() != 0 {
             return error BuildErr.ConflictingImpl;
         }
-        let ok = bindings.BuildImpl(self.target_type, self.methods);
+        let ok = bindings.TryBuildImpl(self.target_type, self.methods) match {
+            published? => published,
+            null => return error BuildErr.OrphanViolation,
+        };
         if not ok {
             return error BuildErr.ConflictingImpl;
         }

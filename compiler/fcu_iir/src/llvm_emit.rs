@@ -53,6 +53,8 @@ pub struct LlvmBlockId(pub u32);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LlvmTypeDesc {
     Void,
+    /// Zero-size array whose element supplies the requested ABI alignment.
+    Alignment(u32),
     Int(u32),
     Float16,
     BFloat16,
@@ -628,6 +630,8 @@ pub trait LlvmBuilderSink {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalLlvmType {
     Void,
+    /// Trailing zero-size field, with no user-visible field index or value.
+    Alignment(u32),
     Int(u32),
     Float16,
     BFloat16,
@@ -848,12 +852,25 @@ fn lower_term_with_subst(
                             }
                         }
                         let words = fcu.pool.extra_slice(hdr.fields);
-                        let fields = words
+                        let mut fields: Vec<_> = words
                             .chunks_exact(2)
                             .map(|w| {
                                 lower_term_with_subst(fcu, TermId(w[1]), &resolved_args, depth + 1)
                             })
                             .collect();
+                        // LLVM struct types cannot declare an explicit alignment.
+                        // A zero-length array of aligned elements raises both the
+                        // aggregate alignment and its stride, including when nested.
+                        // Keep all source field offsets, indices and ordinary ABIs.
+                        if hdr.packed_mode == 0
+                            && hdr.align_override > 1
+                            && fields.iter().all(|field| {
+                                physical_type_size_align(field, fcu.target_pointer_bits).1
+                                    < u64::from(hdr.align_override)
+                            })
+                        {
+                            fields.push(PhysicalLlvmType::Alignment(hdr.align_override));
+                        }
                         return PhysicalLlvmType::Struct {
                             fields,
                             packed: hdr.packed_mode != 0,
@@ -1120,6 +1137,7 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
     let ptr_bytes = (ptr_bits as u64).div_ceil(8).max(1);
     match ty {
         PhysicalLlvmType::Void => (0, 1),
+        PhysicalLlvmType::Alignment(bytes) => (0, u64::from(*bytes)),
         PhysicalLlvmType::Int(bits) => {
             let bytes = (*bits as u64).div_ceil(8).max(1);
             let sz = bytes.next_power_of_two();
@@ -2991,6 +3009,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     fn intern_physical_type(&mut self, phys: &PhysicalLlvmType) -> LlvmTypeId {
         let desc = match phys {
             PhysicalLlvmType::Void => LlvmTypeDesc::Void,
+            PhysicalLlvmType::Alignment(bytes) => LlvmTypeDesc::Alignment(*bytes),
             PhysicalLlvmType::Int(bits) => LlvmTypeDesc::Int(*bits),
             PhysicalLlvmType::Float16 => LlvmTypeDesc::Float16,
             PhysicalLlvmType::BFloat16 => LlvmTypeDesc::BFloat16,
@@ -6318,7 +6337,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     fn emit_phys_eq(&mut self, l: LlvmValId, r: LlvmValId, phys: &PhysicalLlvmType) -> LlvmValId {
         let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
         match phys {
-            PhysicalLlvmType::Void => self.sink.const_int(i1_ty, 1, false),
+            PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => {
+                self.sink.const_int(i1_ty, 1, false)
+            }
             PhysicalLlvmType::Float32 | PhysicalLlvmType::Float64 => {
                 self.sink.build_icmp(LlvmCmpPred::Oeq, l, r, "pfeq")
             }
