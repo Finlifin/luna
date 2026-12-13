@@ -110,13 +110,13 @@ pub trait Add where .Rhs: Type = Self, .postfix: str = "" {
 }
 -- Sub、Mul、Div、Rem 同形
 
-pub trait Lt where .Rhs: Type = Self, .postfix: str {
+pub trait Lt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     fn lt(self, rhs: Rhs) -> Output;
 }
 
-pub trait Gt where .Rhs: Type = Self, .postfix: str {
+pub trait Gt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     fn gt(self, rhs: Rhs) -> Output;
@@ -134,13 +134,13 @@ pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" 
 }
 -- ComptimeSub、ComptimeMul、ComptimeDiv、ComptimeRem 同形
 
-pub pure comptime trait ComptimeLt where .Rhs: Type = Self, .postfix: str {
+pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn lt(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeGt where .Rhs: Type = Self, .postfix: str {
+pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn gt(self, rhs: Rhs) -> Output;

@@ -1364,7 +1364,7 @@ fn eval_value(
             }
             Ok(ManifestValue::Str(out))
         }
-        NodeKind::AddAdd => {
+        NodeKind::PostfixAdd if ast.decode_op_postfix(node) == parse::ast::OpPostfix::PLUS => {
             let children = ast.get_children(node);
             if children.len() < 2 {
                 return Err("malformed `++` expression in manifest".into());

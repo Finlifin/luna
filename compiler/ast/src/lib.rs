@@ -10,7 +10,7 @@ pub use hash::{AstFileHashes, AstItemHash, hash_file_ast, hash_item_ast};
 pub use span_map::{
     RelativeSpan, SpanMap, TopLevelItemSpan, TopLevelSpanTable, is_delimiter_balanced,
 };
-pub use symbol::Symbol;
+pub use symbol::{OpPostfix, Symbol};
 
 use rustc_span::{BytePos, SourceMap, Span};
 
@@ -141,6 +141,19 @@ impl Ast {
         Some(unsafe { Symbol::from_raw_parts(hi, lo) })
     }
 
+    /// Decode the operator postfix stored in slot 2 of a `Postfix*` binary operator node,
+    /// returning `OpPostfix::EMPTY` for plain `Add`/`Sub`/`Mul`/`Div`/`Mod`/`BoolLt`/`BoolGt`.
+    pub fn decode_op_postfix(&self, node_index: NodeIndex) -> OpPostfix {
+        let Some((kind, _, children)) = self.get_node(node_index) else {
+            return OpPostfix::EMPTY;
+        };
+        if kind.is_postfix_binary() && children.len() == 3 {
+            OpPostfix::from_u32(children[2])
+        } else {
+            OpPostfix::EMPTY
+        }
+    }
+
     /// Shift every non-dummy span in this AST so that it sits at `new_file_byte_pos`.
     pub fn rebase(&mut self, new_file_byte_pos: BytePos) {
         let old_base = i64::from(self.file_byte_pos.0);
@@ -197,7 +210,7 @@ impl Ast {
         let list_slots = kind.node_type().list_slots();
         let mut cloned_children = Vec::with_capacity(children.len());
         for (slot, &target) in children.iter().enumerate() {
-            if kind == NodeKind::FnType && slot == 0 {
+            if (kind == NodeKind::FnType && slot == 0) || (kind.is_postfix_binary() && slot == 2) {
                 cloned_children.push(Child::Single(target));
             } else if list_slots.contains(&slot) {
                 let slice = self.get_multi_child_slice(target).unwrap_or(&[]);
@@ -364,17 +377,19 @@ pub enum NodeKind {
     RangeFromTo,          // a, b
     RangeFromToInclusive, // a, b
 
-    Add,         // a, b
-    Sub,         // a, b
-    Mul,         // a, b
-    Div,         // a, b
-    Mod,         // a, b
-    WrappingAdd, // a, b
-    WrappingSub, // a, b
-    WrappingMul, // a, b
-    WrappingDiv, // a, b
-    AddAdd,      // a, b
-    BoolEq,      // a, b
+    Add,        // a, b
+    Sub,        // a, b
+    Mul,        // a, b
+    Div,        // a, b
+    Mod,        // a, b
+    PostfixAdd, // a, b, postfix_u32
+    PostfixSub, // a, b, postfix_u32
+    PostfixMul, // a, b, postfix_u32
+    PostfixDiv, // a, b, postfix_u32
+    PostfixRem, // a, b, postfix_u32
+    PostfixLt,  // a, b, postfix_u32
+    PostfixGt,  // a, b, postfix_u32
+    BoolEq,     // a, b
     BoolNotEq,   // a, b
     BoolAnd,     // a, b
     BoolOr,      // a, b
@@ -440,14 +455,6 @@ pub enum NodeKind {
     // expr /= expr
     DivAssign, // a, b
     RemAssign, // a, b
-    // expr +%= expr
-    WrappingAddAssign, // a, b
-    // expr -%= expr
-    WrappingSubAssign, // a, b
-    // expr *%= expr
-    WrappingMulAssign, // a, b
-    // expr /%= expr
-    WrappingDivAssign, // a, b
     // const pattern (: type)? = expr
     ConstDecl, // a, b, c, d
     // let pattern (: type)? = expr
@@ -823,9 +830,26 @@ pub enum NodeType {
     // FnType: flags_u32, N (modifier_flags, parameter_types)
     // flags_u32 is NOT a node index but a raw bitmask.
     FnTypeChildren,
+    // Postfix binary operator: a, b, postfix_u32 (lhs, rhs, packed OpPostfix).
+    // postfix_u32 is NOT a node index but a raw packed 4-byte ASCII postfix.
+    PostfixBinaryChildren,
 }
 
 impl NodeKind {
+    #[inline]
+    pub const fn is_postfix_binary(self) -> bool {
+        matches!(
+            self,
+            NodeKind::PostfixAdd
+                | NodeKind::PostfixSub
+                | NodeKind::PostfixMul
+                | NodeKind::PostfixDiv
+                | NodeKind::PostfixRem
+                | NodeKind::PostfixLt
+                | NodeKind::PostfixGt
+        )
+    }
+
     /// Convert a raw discriminant (`kind as u32`) back into [`NodeKind`].
     pub fn from_u32(raw: u32) -> Option<Self> {
         macro_rules! map_variants {
@@ -906,11 +930,13 @@ impl NodeKind {
             Mul,
             Div,
             Mod,
-            WrappingAdd,
-            WrappingSub,
-            WrappingMul,
-            WrappingDiv,
-            AddAdd,
+            PostfixAdd,
+            PostfixSub,
+            PostfixMul,
+            PostfixDiv,
+            PostfixRem,
+            PostfixLt,
+            PostfixGt,
             BoolEq,
             BoolNotEq,
             BoolAnd,
@@ -960,10 +986,6 @@ impl NodeKind {
             MulAssign,
             DivAssign,
             RemAssign,
-            WrappingAddAssign,
-            WrappingSubAssign,
-            WrappingMulAssign,
-            WrappingDivAssign,
             ConstDecl,
             VarDecl,
             LetDecl,
@@ -1194,11 +1216,6 @@ impl NodeKind {
             | Mul
             | Div
             | Mod
-            | WrappingAdd
-            | WrappingSub
-            | WrappingMul
-            | WrappingDiv
-            | AddAdd
             | BoolEq
             | BoolNotEq
             | BoolAnd
@@ -1230,10 +1247,6 @@ impl NodeKind {
             | MulAssign
             | DivAssign
             | RemAssign
-            | WrappingAddAssign
-            | WrappingSubAssign
-            | WrappingMulAssign
-            | WrappingDivAssign
             | CaseArm
             | ConditionArm
             | CatchArm
@@ -1342,7 +1355,9 @@ impl NodeKind {
             NamedDeriveDef => NodeType::TripleWithMultiChildren,                // a, b, c, N
             TypealiasDef | NewtypeDef => NodeType::TypeAliasChildren,           // a, N, b
             AssocDecl => NodeType::AssocDeclChildren,                           // a, N, b, c, N
-            FnType => NodeType::FnTypeChildren,                                 // flags_u32, N
+            FnType => NodeType::FnTypeChildren, // flags_u32, N
+            PostfixAdd | PostfixSub | PostfixMul | PostfixDiv | PostfixRem | PostfixLt
+            | PostfixGt => NodeType::PostfixBinaryChildren, // lhs, rhs, postfix_u32
             ProjectionMultiPath
             | QuoteExpr
             | QuotePattern
@@ -1803,6 +1818,14 @@ impl Ast {
                     } else {
                         format!("(FnType [{}])", params_str)
                     }
+                }
+
+                NodeType::PostfixBinaryChildren => {
+                    let children = self.get_children(node_index);
+                    let lhs = self.dump_to_s_expression(children[0], source_map);
+                    let rhs = self.dump_to_s_expression(children[1], source_map);
+                    let postfix = OpPostfix::from_u32(children[2]);
+                    format!("({:?} {:?} {} {})", kind, postfix.as_str(), lhs, rhs)
                 }
 
                 NodeType::DeriveDefChildren => {

@@ -277,7 +277,7 @@ fn exact_token_bounds_and_outer_parens_recover_transparent_syntax() {
 
     // Find `*` operator token at depth 0 between lhs and rhs.
     let star_tok = parsed
-        .find_depth_zero_token(mul_f, mul_l, |k| k == lex::TokenKind::SeparatedStar, true)
+        .find_depth_zero_token(mul_f, mul_l, |k| k == lex::TokenKind::SeparatedStar(lex::OpPostfix::EMPTY), true)
         .unwrap();
     let (lhs_parens, _, _) = parsed.count_outer_parens(lhs_add, mul_f, star_tok - 1);
     let (rhs_parens, _, _) = parsed.count_outer_parens(rhs_three, star_tok + 1, mul_l);

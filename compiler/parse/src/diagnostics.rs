@@ -202,44 +202,44 @@ impl Parser<'_> {
                 )
             }
 
-            // `<<` bit-shift habit (`a << b` lexes as `SeparatedLt`+`Lt` or `Lt`+`Lt` when adjacent)
-            TokenKind::Lt | TokenKind::SeparatedLt
-                if matches!(t2.kind, TokenKind::Lt | TokenKind::SeparatedLt | TokenKind::LtEq)
+            // Unspaced `<<` bit-shift (`a<<b` lexes as `Lt`+`Lt` when missing spaces)
+            TokenKind::Lt
+                if matches!(t2.kind, TokenKind::Lt | TokenKind::LtEq)
                     && Self::tokens_adjacent(t1, t2) =>
             {
                 let both_span = Span::new(span1.lo(), self.token_span(t2).hi());
                 Some(
                     ParseError::custom(
-                        PARSE_FOREIGN_HABIT,
-                        "foreign_shift_left",
-                        "Flurry does not have a `<<` bit-shift operator",
+                        PARSE_SEPARATED_OPERATOR,
+                        "unseparated_shift_left",
+                        "binary operator `<<` must be surrounded by whitespace",
                         both_span,
                     )
-                    .with_primary_label("`<<` is not an operator in Flurry")
-                    .with_help(
-                        "Use shift functions (such as `math.fshl` or integer shift methods) or `BitVec` operations instead.",
-                    ),
+                    .with_primary_label("`<<` is a whitespace-separated operator")
+                    .with_help(format!(
+                        "Add spaces on both sides, e.g. `{lhs_snip} << rhs`."
+                    )),
                 )
             }
 
-            // `>>` bit-shift habit (only outside `< ... >` angle brackets so `List<List<T>>` works!)
-            TokenKind::Gt | TokenKind::SeparatedGt
+            // Unspaced `>>` bit-shift (only outside `< ... >` angle brackets so `List<List<T>>` works!)
+            TokenKind::Gt
                 if self.angle_bracket_depth == 0
-                    && matches!(t2.kind, TokenKind::Gt | TokenKind::SeparatedGt | TokenKind::GtEq)
+                    && matches!(t2.kind, TokenKind::Gt | TokenKind::GtEq)
                     && Self::tokens_adjacent(t1, t2) =>
             {
                 let both_span = Span::new(span1.lo(), self.token_span(t2).hi());
                 Some(
                     ParseError::custom(
-                        PARSE_FOREIGN_HABIT,
-                        "foreign_shift_right",
-                        "Flurry does not have a `>>` bit-shift operator",
+                        PARSE_SEPARATED_OPERATOR,
+                        "unseparated_shift_right",
+                        "binary operator `>>` must be surrounded by whitespace",
                         both_span,
                     )
-                    .with_primary_label("`>>` is not an operator in Flurry")
-                    .with_help(
-                        "Use shift functions (such as `math.fshr` or integer shift methods) or `BitVec` operations instead.",
-                    ),
+                    .with_primary_label("`>>` is a whitespace-separated operator")
+                    .with_help(format!(
+                        "Add spaces on both sides, e.g. `{lhs_snip} >> rhs`."
+                    )),
                 )
             }
 
@@ -486,6 +486,33 @@ impl Parser<'_> {
     pub(crate) fn check_c_style_comment_tokens(&self) -> Option<ParseError> {
         let t1 = self.peek_next_token();
         let t2 = self.peek_nth_token(2);
+        if let TokenKind::SeparatedSlash(p) = t1.kind {
+            let span = self.token_span(t1);
+            if p.as_str() == "/" {
+                return Some(
+                    ParseError::custom(
+                        PARSE_FOREIGN_HABIT,
+                        "foreign_line_comment",
+                        "`//` does not start a comment in Flurry",
+                        span,
+                    )
+                    .with_primary_label("not a line comment in Flurry")
+                    .with_help("Use `--` to start a line comment: `-- your note here`."),
+                );
+            }
+            if p.as_str() == "*" {
+                return Some(
+                    ParseError::custom(
+                        PARSE_FOREIGN_HABIT,
+                        "foreign_block_comment",
+                        "`/* ... */` does not start a block comment in Flurry",
+                        span,
+                    )
+                    .with_primary_label("not a block comment in Flurry")
+                    .with_help("Use `{- ... -}` for block comments (nesting is supported)."),
+                );
+            }
+        }
         if t1.kind == TokenKind::Slash && Self::tokens_adjacent(t1, t2) {
             let span = Span::new(self.token_span(t1).lo(), self.token_span(t2).hi());
             if t2.kind == TokenKind::Slash {
@@ -898,8 +925,10 @@ impl Parser<'_> {
             | NodeKind::PipePrepend
             | NodeKind::Add
             | NodeKind::Sub
-            | NodeKind::WrappingAdd
-            | NodeKind::WrappingSub => {
+            | NodeKind::PostfixAdd
+            | NodeKind::PostfixSub
+            | NodeKind::PostfixLt
+            | NodeKind::PostfixGt => {
                 let children = self.ast.get_children(node);
                 children
                     .get(1)
@@ -1970,11 +1999,13 @@ impl Parser<'_> {
             NodeKind::Mul => ("*", InfixCat::Arithmetic),
             NodeKind::Div => ("/", InfixCat::Arithmetic),
             NodeKind::Mod => ("%", InfixCat::Arithmetic),
-            NodeKind::WrappingAdd => ("+%", InfixCat::Arithmetic),
-            NodeKind::WrappingSub => ("-%", InfixCat::Arithmetic),
-            NodeKind::WrappingMul => ("*%", InfixCat::Arithmetic),
-            NodeKind::WrappingDiv => ("/%", InfixCat::Arithmetic),
-            NodeKind::AddAdd => ("++", InfixCat::Arithmetic),
+            NodeKind::PostfixAdd => ("+...", InfixCat::Arithmetic),
+            NodeKind::PostfixSub => ("-...", InfixCat::Arithmetic),
+            NodeKind::PostfixMul => ("*...", InfixCat::Arithmetic),
+            NodeKind::PostfixDiv => ("/...", InfixCat::Arithmetic),
+            NodeKind::PostfixRem => ("%...", InfixCat::Arithmetic),
+            NodeKind::PostfixLt => ("<...", InfixCat::Arithmetic),
+            NodeKind::PostfixGt => (">...", InfixCat::Arithmetic),
             NodeKind::Pipe => ("|", InfixCat::Pipe),
             NodeKind::PipePrepend => ("|>", InfixCat::Pipe),
             _ => return None,

@@ -6,6 +6,7 @@ use crate::expr::Expr;
 use crate::hir_id::HirId;
 use rustc_span::Span;
 pub use symbol::DefId;
+pub use symbol::OpPostfix;
 pub use symbol::PathAnchor;
 pub use symbol::Symbol;
 
@@ -152,20 +153,15 @@ pub enum LitKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
-    Concat,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    WrappingAdd,
-    WrappingSub,
-    WrappingMul,
-    WrappingDiv,
+    Add(OpPostfix),
+    Sub(OpPostfix),
+    Mul(OpPostfix),
+    Div(OpPostfix),
+    Rem(OpPostfix),
+    Lt(OpPostfix),
+    Gt(OpPostfix),
     Eq,
     Ne,
-    Lt,
-    Gt,
     Le,
     Ge,
     And,
@@ -175,27 +171,22 @@ pub enum BinOp {
 
 impl fmt::Display for BinOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            BinOp::Concat => "++",
-            BinOp::Add => "+",
-            BinOp::Sub => "-",
-            BinOp::Mul => "*",
-            BinOp::Div => "/",
-            BinOp::Rem => "%",
-            BinOp::WrappingAdd => "+%",
-            BinOp::WrappingSub => "-%",
-            BinOp::WrappingMul => "*%",
-            BinOp::WrappingDiv => "/%",
-            BinOp::Eq => "==",
-            BinOp::Ne => "!=",
-            BinOp::Lt => "<",
-            BinOp::Gt => ">",
-            BinOp::Le => "<=",
-            BinOp::Ge => ">=",
-            BinOp::And => "and",
-            BinOp::Or => "or",
-            BinOp::Implies => "==>",
-        })
+        match *self {
+            BinOp::Add(p) => write!(f, "+{}", p.as_str()),
+            BinOp::Sub(p) => write!(f, "-{}", p.as_str()),
+            BinOp::Mul(p) => write!(f, "*{}", p.as_str()),
+            BinOp::Div(p) => write!(f, "/{}", p.as_str()),
+            BinOp::Rem(p) => write!(f, "%{}", p.as_str()),
+            BinOp::Lt(p) => write!(f, "<{}", p.as_str()),
+            BinOp::Gt(p) => write!(f, ">{}", p.as_str()),
+            BinOp::Eq => f.write_str("=="),
+            BinOp::Ne => f.write_str("!="),
+            BinOp::Le => f.write_str("<="),
+            BinOp::Ge => f.write_str(">="),
+            BinOp::And => f.write_str("and"),
+            BinOp::Or => f.write_str("or"),
+            BinOp::Implies => f.write_str("==>"),
+        }
     }
 }
 

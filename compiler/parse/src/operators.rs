@@ -1,5 +1,5 @@
 use ast::NodeKind;
-use lex::TokenKind;
+use lex::{OpPostfix, TokenKind};
 
 /// 操作符信息，包含优先级和对应的AST标签
 #[derive(Debug, Clone, Copy)]
@@ -28,9 +28,9 @@ pub fn get_expr_op_info(token_kind: TokenKind) -> ExprOpInfo {
         TokenKind::BangEq => ExprOpInfo::new(40, NodeKind::BoolNotEq), // !=
         TokenKind::EqEq => ExprOpInfo::new(40, NodeKind::BoolEq),      // ==
         TokenKind::GtEq => ExprOpInfo::new(40, NodeKind::BoolGtEq),    // >=
-        TokenKind::SeparatedGt => ExprOpInfo::new(40, NodeKind::BoolGt), // " > "
-        TokenKind::LtEq => ExprOpInfo::new(40, NodeKind::BoolLtEq),    // <=
-        TokenKind::SeparatedLt => ExprOpInfo::new(40, NodeKind::BoolLt), // " < "
+        TokenKind::SeparatedGt(p) if p.is_empty() => ExprOpInfo::new(40, NodeKind::BoolGt), // " > "
+        TokenKind::LtEq => ExprOpInfo::new(40, NodeKind::BoolLtEq),                         // <=
+        TokenKind::SeparatedLt(p) if p.is_empty() => ExprOpInfo::new(40, NodeKind::BoolLt), // " < "
 
         // type-related operators
         TokenKind::Colon => ExprOpInfo::new(40, NodeKind::TypedWith), // :
@@ -40,17 +40,51 @@ pub fn get_expr_op_info(token_kind: TokenKind) -> ExprOpInfo {
         // 箭头和管道
         TokenKind::Arrow => ExprOpInfo::new(50, NodeKind::Arrow), // ->
 
-        // 算术操作符
-        TokenKind::SeparatedPlus => ExprOpInfo::new(60, NodeKind::Add), // " + "
-        TokenKind::SeparatedMinus => ExprOpInfo::new(60, NodeKind::Sub), // " - "
-        TokenKind::PlusPercent => ExprOpInfo::new(60, NodeKind::WrappingAdd), // +%
-        TokenKind::MinusPercent => ExprOpInfo::new(60, NodeKind::WrappingSub), // -%
-        TokenKind::SeparatedSlash => ExprOpInfo::new(70, NodeKind::Div), // " / "
-        TokenKind::SeparatedStar => ExprOpInfo::new(70, NodeKind::Mul), // " * "
-        TokenKind::StarPercent => ExprOpInfo::new(70, NodeKind::WrappingMul), // *%
-        TokenKind::SlashPercent => ExprOpInfo::new(70, NodeKind::WrappingDiv), // /%
-        TokenKind::SeparatedPercent => ExprOpInfo::new(70, NodeKind::Mod), // " % "
-        TokenKind::PlusPlus => ExprOpInfo::new(70, NodeKind::AddAdd),   // ++
+        // 非空后缀的 <... / >... 算符（如 << <<< >> >>> <. >.）：优先级 55
+        TokenKind::SeparatedLt(_) => ExprOpInfo::new(55, NodeKind::PostfixLt),
+        TokenKind::SeparatedGt(_) => ExprOpInfo::new(55, NodeKind::PostfixGt),
+
+        // 算术及后缀操作符（+ - 族统一 60，* / % 族统一 70）
+        TokenKind::SeparatedPlus(p) => ExprOpInfo::new(
+            60,
+            if p.is_empty() {
+                NodeKind::Add
+            } else {
+                NodeKind::PostfixAdd
+            },
+        ),
+        TokenKind::SeparatedMinus(p) => ExprOpInfo::new(
+            60,
+            if p.is_empty() {
+                NodeKind::Sub
+            } else {
+                NodeKind::PostfixSub
+            },
+        ),
+        TokenKind::SeparatedSlash(p) => ExprOpInfo::new(
+            70,
+            if p.is_empty() {
+                NodeKind::Div
+            } else {
+                NodeKind::PostfixDiv
+            },
+        ),
+        TokenKind::SeparatedStar(p) => ExprOpInfo::new(
+            70,
+            if p.is_empty() {
+                NodeKind::Mul
+            } else {
+                NodeKind::PostfixMul
+            },
+        ),
+        TokenKind::SeparatedPercent(p) => ExprOpInfo::new(
+            70,
+            if p.is_empty() {
+                NodeKind::Mod
+            } else {
+                NodeKind::PostfixRem
+            },
+        ),
 
         // 并集类型操作符
         TokenKind::Pipe => ExprOpInfo::new(80, NodeKind::Pipe), // |
@@ -88,7 +122,9 @@ pub fn get_pattern_op_info(token_kind: TokenKind) -> ExprOpInfo {
         TokenKind::Handles => ExprOpInfo::new(15, NodeKind::HandlerBindPattern), // handles cap
         TokenKind::As => ExprOpInfo::new(20, NodeKind::AsBindPattern),  // as bind
         TokenKind::Or => ExprOpInfo::new(30, NodeKind::OrPattern),      // or
-        TokenKind::PlusPlus => ExprOpInfo::new(35, NodeKind::ConcatPattern), // ++
+        TokenKind::SeparatedPlus(OpPostfix::PLUS) => {
+            ExprOpInfo::new(35, NodeKind::ConcatPattern) // " ++ "
+        }
 
         // propagation postfix (high precedence)
         TokenKind::Question => ExprOpInfo::new(40, NodeKind::OptionSomePattern), // ?

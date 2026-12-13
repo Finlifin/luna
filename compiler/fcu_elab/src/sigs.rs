@@ -1348,8 +1348,10 @@ fn extract_type_clauses(
             match &file.expr(*inner).kind {
                 OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
                     let subject = eval_type_expr(exec, pt, file, *subj_expr, scope)?;
+                    let mut sub_scope = scope.clone();
+                    sub_scope.self_ty = Some(subject);
                     if let Some((trait_id, trait_args)) =
-                        eval_trait_application(exec, pt, file, *trait_expr, scope)?
+                        eval_trait_application(exec, pt, file, *trait_expr, &sub_scope)?
                     {
                         out.push(ClauseItem::NotTraitBound {
                             subject,
@@ -1404,6 +1406,126 @@ fn extract_type_clauses(
     Ok(())
 }
 
+fn collect_trait_application_parts<'a>(
+    pt: &mut PerThread<'_>,
+    file: &'a OwnedFileHir,
+    expr_id: OwnedExprId,
+    raw_args: &mut SmallVec<[&'a OwnedArg; 4]>,
+) -> Option<DeclId> {
+    if expr_id.is_none() {
+        return None;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::ResolvedDef { def_id, .. } => file.resolve_def(def_id.0, def_id.1),
+        OwnedExprKind::Path { segments, res } => {
+            let decl = res
+                .and_then(|(p, i)| file.resolve_def(p, i))
+                .or_else(|| resolve_path_in_fcu(pt, file, segments));
+            if let Some(last) = segments.last() {
+                for a in &last.args {
+                    raw_args.push(a);
+                }
+            }
+            decl
+        }
+        OwnedExprKind::UnresolvedIdent(name) => {
+            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+            lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
+        }
+        OwnedExprKind::Application(head, call_args)
+        | OwnedExprKind::NFApplication(head, call_args) => {
+            let decl = collect_trait_application_parts(pt, file, *head, raw_args)?;
+            for a in call_args {
+                raw_args.push(a);
+            }
+            Some(decl)
+        }
+        _ => None,
+    }
+}
+
+fn replace_rigid_term(
+    pool: &semantic_pool::SemanticPool,
+    tid: ThreadId,
+    term: TermId,
+    from_rigid: TermId,
+    to_term: TermId,
+    depth: u32,
+) -> TermId {
+    if term == from_rigid {
+        return to_term;
+    }
+    if depth > 16 {
+        return term;
+    }
+    match pool.view(term) {
+        TermData::Pointer(inner) => {
+            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
+            if n == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Pointer(n))
+            }
+        }
+        TermData::Optional(inner) => {
+            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
+            if n == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Optional(n))
+            }
+        }
+        TermData::Lift(inner) => {
+            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
+            if n == inner {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Lift(n))
+            }
+        }
+        TermData::Nominal { decl, args } => {
+            let mut changed = false;
+            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::new();
+            for a in args {
+                let na = replace_rigid_term(pool, tid, a, from_rigid, to_term, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                new_args.push(na);
+            }
+            if !changed {
+                term
+            } else {
+                pool.intern_term(tid, &TermKey::Nominal { decl, args: &new_args })
+            }
+        }
+        TermData::NormalForm { head, args, sort } => {
+            let mut changed = false;
+            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::new();
+            for a in args {
+                let na = replace_rigid_term(pool, tid, a, from_rigid, to_term, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                new_args.push(na);
+            }
+            if !changed {
+                term
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::NormalForm {
+                        head,
+                        args: &new_args,
+                        sort,
+                    },
+                )
+            }
+        }
+        _ => term,
+    }
+}
+
 pub fn eval_trait_application(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -1414,45 +1536,107 @@ pub fn eval_trait_application(
     if expr_id.is_none() {
         return Ok(None);
     }
-    match &file.expr(expr_id).kind {
-        OwnedExprKind::ResolvedDef { def_id, .. } => Ok(file
-            .resolve_def(def_id.0, def_id.1)
-            .map(|d| (d, SmallVec::new()))),
-        OwnedExprKind::Path { segments, res } => {
-            let decl = res
-                .and_then(|(p, i)| file.resolve_def(p, i))
-                .or_else(|| resolve_path_in_fcu(pt, file, segments));
-            let mut args = SmallVec::new();
-            if let Some(last) = segments.last() {
-                for a in &last.args {
-                    if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
-                        args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+    let mut raw_args: SmallVec<[&OwnedArg; 4]> = SmallVec::new();
+    let Some(trait_decl) = collect_trait_application_parts(pt, file, expr_id, &mut raw_args) else {
+        return Ok(None);
+    };
+
+    // Canonicalize positional, named (`.Rhs = ...`, `.postfix = "..."`), and optional defaulted
+    // trait arguments against the trait's declared parameter list.
+    let is_trait = pt
+        .fcu
+        .decls
+        .meta(trait_decl)
+        .is_some_and(|m| m.kind == DeclKind::Trait);
+    if is_trait && let Ok(tr_hdr) = pt.ensure_trait_header(trait_decl, exec).copied() {
+        let tr_params = fcu_tyres::decode_param_decls(&pt.fcu.pool, tr_hdr.type_params);
+        if !tr_params.is_empty() {
+            let mut slots: SmallVec<[Option<TermId>; 4]> = smallvec::smallvec![None; tr_params.len()];
+            let mut pos_idx = 0usize;
+            for a in &raw_args {
+                match a {
+                    OwnedArg::Positional(ae) => {
+                        let val = eval_type_expr(exec, pt, file, *ae, scope)?;
+                        while pos_idx < slots.len() && slots[pos_idx].is_some() {
+                            pos_idx += 1;
+                        }
+                        if pos_idx < slots.len() {
+                            slots[pos_idx] = Some(val);
+                            pos_idx += 1;
+                        }
                     }
+                    OwnedArg::Named(name, ae) => {
+                        let val = eval_type_expr(exec, pt, file, *ae, scope)?;
+                        let target_slot = tr_params.iter().position(|pd| {
+                            pd.name
+                                .get()
+                                .is_some_and(|sym| pt.fcu.pool.sym_str(sym) == name.as_str())
+                        });
+                        if let Some(idx) = target_slot {
+                            slots[idx] = Some(val);
+                        } else {
+                            while pos_idx < slots.len() && slots[pos_idx].is_some() {
+                                pos_idx += 1;
+                            }
+                            if pos_idx < slots.len() {
+                                slots[pos_idx] = Some(val);
+                                pos_idx += 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(decl.map(|d| (d, args)))
-        }
-        OwnedExprKind::UnresolvedIdent(name) => {
-            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
-            let decl = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym);
-            Ok(decl.map(|d| (d, SmallVec::new())))
-        }
-        OwnedExprKind::Application(head, call_args)
-        | OwnedExprKind::NFApplication(head, call_args) => {
-            let Some((trait_decl, mut args)) =
-                eval_trait_application(exec, pt, file, *head, scope)?
-            else {
-                return Ok(None);
-            };
-            for a in call_args {
-                if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
-                    args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+            // Fill omitted optional parameters from their declared defaults, substituting
+            // `Self` (the trait's `self_param`) and earlier bound trait arguments.
+            let mut bound_so_far: SmallVec<[TermId; 4]> = SmallVec::with_capacity(tr_params.len());
+            for (i, pd) in tr_params.iter().enumerate() {
+                if let Some(val) = slots[i] {
+                    bound_so_far.push(val);
+                } else if pd.default_val != TermId::ANY_TYPE {
+                    let mut def_term = pd.default_val;
+                    if let Some(subj) = scope.self_ty {
+                        def_term = replace_rigid_term(
+                            &pt.fcu.pool,
+                            pt.tid,
+                            def_term,
+                            tr_hdr.self_param,
+                            subj,
+                            0,
+                        );
+                    }
+                    if !bound_so_far.is_empty() {
+                        def_term = semantic_pool::subst_term(
+                            &pt.fcu.pool,
+                            pt.tid,
+                            def_term,
+                            0,
+                            &bound_so_far,
+                        );
+                    }
+                    slots[i] = Some(def_term);
+                    bound_so_far.push(def_term);
+                } else {
+                    bound_so_far.push(TermId::ANY_TYPE);
                 }
             }
-            Ok(Some((trait_decl, args)))
+            let mut args: SmallVec<[TermId; 2]> = SmallVec::new();
+            if let Some(last_some) = slots.iter().rposition(|s| s.is_some()) {
+                for s in &slots[..=last_some] {
+                    args.push(s.unwrap_or(TermId::ANY_TYPE));
+                }
+            }
+            return Ok(Some((trait_decl, args)));
         }
-        _ => Ok(None),
     }
+
+    let mut args = SmallVec::new();
+    for a in raw_args {
+        if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
+            args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+        }
+    }
+    Ok(Some((trait_decl, args)))
 }
 
 fn elaborate_ty_param(
@@ -1607,9 +1791,11 @@ pub fn eval_type_expr(
                     _ => break,
                 }
             }
+            let mut sub_scope = scope.clone();
+            sub_scope.self_ty = Some(base_ty);
             if let OwnedExprKind::TraitBound(_, trait_expr) = &file.expr(req_id).kind
                 && let Some((iface, args)) =
-                    eval_trait_application(exec, pt, file, *trait_expr, scope)?
+                    eval_trait_application(exec, pt, file, *trait_expr, &sub_scope)?
             {
                 return Ok(pool.intern_term(
                     tid,
@@ -2183,19 +2369,28 @@ pub fn eval_type_expr(
             let base_ty = eval_type_expr(exec, pt, file, effective_base, scope)?;
             let sym = pool.intern_sym(tid, field_name);
             if let Some(tr_e) = trait_view_expr {
-                let tr_term = eval_type_expr(exec, pt, file, tr_e, scope)?;
-                let (tr_decl, tr_args): (Option<DeclId>, SmallVec<[TermId; 4]>) = match pool
-                    .view(tr_term)
-                {
-                    TermData::TraitObject { interface, args } => {
+                let mut tr_scope = scope.clone();
+                tr_scope.self_ty = Some(base_ty);
+                let (tr_decl, tr_args): (Option<DeclId>, SmallVec<[TermId; 4]>) =
+                    if let Some((interface, args)) =
+                        eval_trait_application(exec, pt, file, tr_e, &tr_scope)?
+                    {
                         (Some(interface), args.into_iter().collect())
-                    }
-                    TermData::Nominal { decl, args } => (Some(decl), args.into_iter().collect()),
-                    TermData::NormalForm { head, args, .. } => {
-                        (Some(head), args.into_iter().collect())
-                    }
-                    _ => (None, SmallVec::new()),
-                };
+                    } else {
+                        let tr_term = eval_type_expr(exec, pt, file, tr_e, &tr_scope)?;
+                        match pool.view(tr_term) {
+                            TermData::TraitObject { interface, args } => {
+                                (Some(interface), args.into_iter().collect())
+                            }
+                            TermData::Nominal { decl, args } => {
+                                (Some(decl), args.into_iter().collect())
+                            }
+                            TermData::NormalForm { head, args, .. } => {
+                                (Some(head), args.into_iter().collect())
+                            }
+                            _ => (None, SmallVec::new()),
+                        }
+                    };
                 if let Some(interface) = tr_decl {
                     if !tr_args.is_empty() {
                         let member = pt
@@ -2318,11 +2513,11 @@ pub fn eval_type_expr(
                     };
                     if let (Some(a), Some(b)) = (to_i128(&lbi), to_i128(&rbi)) {
                         let int_res = match op {
-                            B::Add => Some(a.wrapping_add(b)),
-                            B::Sub => Some(a.wrapping_sub(b)),
-                            B::Mul => Some(a.wrapping_mul(b)),
-                            B::Div if b != 0 => Some(a / b),
-                            B::Rem if b != 0 => Some(a % b),
+                            B::Add(p) if p.is_empty() => Some(a.wrapping_add(b)),
+                            B::Sub(p) if p.is_empty() => Some(a.wrapping_sub(b)),
+                            B::Mul(p) if p.is_empty() => Some(a.wrapping_mul(b)),
+                            B::Div(p) if p.is_empty() && b != 0 => Some(a / b),
+                            B::Rem(p) if p.is_empty() && b != 0 => Some(a % b),
                             _ => None,
                         };
                         if let Some(res) = int_res {
@@ -2341,9 +2536,9 @@ pub fn eval_type_expr(
                         let bool_res = match op {
                             B::Eq => Some(a == b),
                             B::Ne => Some(a != b),
-                            B::Lt => Some(a < b),
+                            B::Lt(p) if p.is_empty() => Some(a < b),
                             B::Le => Some(a <= b),
-                            B::Gt => Some(a > b),
+                            B::Gt(p) if p.is_empty() => Some(a > b),
                             B::Ge => Some(a >= b),
                             _ => None,
                         };
@@ -4081,13 +4276,19 @@ fn collect_super_traits(
     scope: &TypeEvalScope,
     out: &mut SmallVec<[ClauseItem; 4]>,
 ) -> ElabResult<()> {
-    if let OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Add, l, r) = &file.expr(expr_id).kind
+    if let OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Add(p), l, r) =
+        &file.expr(expr_id).kind
+        && p.is_empty()
     {
         collect_super_traits(exec, pt, file, *l, self_param, scope, out)?;
         collect_super_traits(exec, pt, file, *r, self_param, scope, out)?;
         return Ok(());
     }
-    if let Some((super_id, super_args)) = eval_trait_application(exec, pt, file, expr_id, scope)? {
+    let mut sub_scope = scope.clone();
+    sub_scope.self_ty = Some(self_param);
+    if let Some((super_id, super_args)) =
+        eval_trait_application(exec, pt, file, expr_id, &sub_scope)?
+    {
         out.push(ClauseItem::TraitBound {
             subject: self_param,
             trait_id: super_id,

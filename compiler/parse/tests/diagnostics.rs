@@ -322,12 +322,18 @@ fn cross_language_operator_and_syntax_habits_give_targeted_flurry_guidance() {
         "or",
     );
 
-    // Bitwise operators (`&`, `^`, `~`, `<<`, `>>`)
+    // Bitwise operators (`&`, `^`, `~`); unspaced `<<` / `>>` require whitespace
     assert_error_with_code("fn f() -> u32 { mask & 1 }", PARSE_FOREIGN_HABIT, "bit_and");
     assert_error_with_code("fn f() -> u32 { mask ^ 1 }", PARSE_FOREIGN_HABIT, "bit_xor");
     assert_error_with_code("fn f() -> u32 { ~mask }", PARSE_FOREIGN_HABIT, "not");
-    assert_error_with_code("fn f() -> u32 { x << 2 }", PARSE_FOREIGN_HABIT, "<<");
-    assert_error_with_code("fn f() -> u32 { x >> 2 }", PARSE_FOREIGN_HABIT, ">>");
+    assert_error_with_code("fn f() -> u32 { x<<2 }", PARSE_SEPARATED_OPERATOR, "<<");
+    assert_error_with_code("fn f() -> u32 { x>>2 }", PARSE_SEPARATED_OPERATOR, ">>");
+    assert_clean("fn f() -> u32 { x << 2 }");
+    assert_clean("fn f() -> u32 { x >> 2 }");
+    assert_clean("fn f() -> u32 { x <<< 2 }");
+    assert_clean("fn f() -> u32 { x >>> 2 }");
+    assert_clean("fn f() -> u32 { x +| y -| z *| w /| k }");
+    assert_clean("fn f() -> u32 { x +. y -. z *. w /. k }");
 
     // Taking references, pointers, and mutability
     assert_error_with_code("fn f() { let p = &value; }", PARSE_FOREIGN_HABIT, ".ref");

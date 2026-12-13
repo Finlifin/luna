@@ -764,11 +764,11 @@ impl<'a> RuleTokenParser<'a> {
         let mut expr = self.parse_primary()?;
         loop {
             match self.peek().map(|t| t.kind) {
-                Some(TokenKind::Star | TokenKind::SeparatedStar) => {
+                Some(TokenKind::Star | TokenKind::SeparatedStar(lex::OpPostfix::EMPTY)) => {
                     self.pos += 1;
                     expr = PegExpr::ZeroOrMore(Box::new(expr));
                 }
-                Some(TokenKind::Plus | TokenKind::SeparatedPlus) => {
+                Some(TokenKind::Plus | TokenKind::SeparatedPlus(lex::OpPostfix::EMPTY)) => {
                     self.pos += 1;
                     expr = PegExpr::OneOrMore(Box::new(expr));
                 }

@@ -641,6 +641,17 @@ pub trait AstVisitor {
 
                     self.visit_fn_type(ast, node_index, kind, _flags, params, source_map)
                 }
+
+                NodeType::PostfixBinaryChildren => {
+                    let children = ast.get_children(node_index);
+                    self.visit_double_children(
+                        ast,
+                        node_index,
+                        kind,
+                        [children[0], children[1]],
+                        source_map,
+                    )
+                }
             }
         } else {
             self.visit_invalid_node(ast, node_index, source_map)

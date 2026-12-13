@@ -119,6 +119,117 @@ impl From<String> for Symbol {
     }
 }
 
+/// Up to 4 ASCII postfix characters carried by a whitespace-separated binary
+/// operator (`< > + - * / %`), stored zero-padded in 4 bytes.
+///
+/// Allowed postfix characters: `< > - + / * % ^ & ! # . |`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct OpPostfix([u8; 4]);
+
+impl OpPostfix {
+    pub const MAX_LEN: usize = 4;
+    pub const EMPTY: Self = Self([0; 4]);
+    pub const PLUS: Self = Self([b'+', 0, 0, 0]);
+    pub const PERCENT: Self = Self([b'%', 0, 0, 0]);
+    pub const PIPE: Self = Self([b'|', 0, 0, 0]);
+    pub const PIPE_GT: Self = Self([b'|', b'>', 0, 0]);
+    pub const PIPE_MINUS: Self = Self([b'|', b'-', 0, 0]);
+    pub const DOT: Self = Self([b'.', 0, 0, 0]);
+    pub const LT: Self = Self([b'<', 0, 0, 0]);
+    pub const LT_LT: Self = Self([b'<', b'<', 0, 0]);
+    pub const GT: Self = Self([b'>', 0, 0, 0]);
+    pub const GT_GT: Self = Self([b'>', b'>', 0, 0]);
+
+    #[inline]
+    pub const fn is_postfix_byte(b: u8) -> bool {
+        matches!(
+            b,
+            b'<' | b'>'
+                | b'-'
+                | b'+'
+                | b'/'
+                | b'*'
+                | b'%'
+                | b'^'
+                | b'&'
+                | b'!'
+                | b'#'
+                | b'.'
+                | b'|'
+        )
+    }
+
+    #[inline]
+    pub const fn is_postfix_char(c: char) -> bool {
+        c.is_ascii() && Self::is_postfix_byte(c as u8)
+    }
+
+    #[inline]
+    pub fn from_str(s: &str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        if bytes.len() > Self::MAX_LEN {
+            return None;
+        }
+        let mut out = [0u8; 4];
+        for (i, &b) in bytes.iter().enumerate() {
+            if !Self::is_postfix_byte(b) {
+                return None;
+            }
+            out[i] = b;
+        }
+        Some(Self(out))
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        if self.0[0] == 0 {
+            0
+        } else if self.0[1] == 0 {
+            1
+        } else if self.0[2] == 0 {
+            2
+        } else if self.0[3] == 0 {
+            3
+        } else {
+            4
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0[0] == 0
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let len = self.len();
+        // SAFETY: Every non-zero byte in `self.0` is an ASCII postfix byte.
+        unsafe { std::str::from_utf8_unchecked(&self.0[..len]) }
+    }
+
+    #[inline]
+    pub const fn to_u32(self) -> u32 {
+        u32::from_le_bytes(self.0)
+    }
+
+    #[inline]
+    pub const fn from_u32(bits: u32) -> Self {
+        Self(bits.to_le_bytes())
+    }
+}
+
+impl fmt::Debug for OpPostfix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OpPostfix({:?})", self.as_str())
+    }
+}
+
+impl fmt::Display for OpPostfix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The root anchor of a Flurry path.
 ///
 /// Flurry path syntax:
