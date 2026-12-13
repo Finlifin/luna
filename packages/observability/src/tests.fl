@@ -1,34 +1,16 @@
-use std.prelude.*;
 use builtin.math;
+use encode.{write_f64_clean, write_i64_dec, write_json_escaped, write_u64_dec}
+use fields.{FieldBag, LoggedSpanId}
+use hub.ObservabilityHub;
+use logger.LogCollector;
+use metrics.MetricsRegistry;
+use rings.{LogRing, MetricRing, TraceRing}
 use std.collections.Vec;
 use std.mem.ArenaAllocator;
-use telemetry.{
-    FieldScalar,
-    LogField,
-    LogFieldSink,
-    LogValue,
-    Severity,
-    SpanId,
-    StructuredField,
-    TelemetryErr,
-    Trace,
-};
-use encode.{write_f64_clean, write_i64_dec, write_json_escaped, write_u64_dec};
-use fields.{FieldBag, LoggedSpanId};
-use logger.LogCollector;
-use rings.{LogRing, MetricRing, TraceRing};
-use wire.{
-    InlineBytes32,
-    WireField,
-    WireFieldBatch,
-    WireLog,
-    WireMetric,
-    WireTrace,
-    close_telemetry_span,
-};
-use tracer.{SpanToken, SpanTracer};
-use metrics.MetricsRegistry;
-use hub.ObservabilityHub;
+use std.prelude.*;
+use telemetry.{FieldScalar, LogField, LogFieldSink, LogValue, Severity, SpanId, StructuredField, TelemetryErr, Trace}
+use tracer.{SpanToken, SpanTracer}
+use wire.{InlineBytes32, WireField, WireFieldBatch, WireLog, WireMetric, WireTrace, close_telemetry_span}
 
 fn assert_true(cond: bool) {
     assumes cond;
@@ -48,29 +30,13 @@ fn run_logging_workload() -> #WireLog u64 {
 
     WireLog.event(Severity.trace, tgt, InlineBytes32.from_str("ignored trace"), empty)#;
 
-    let fields_info = WireFieldBatch.of3(
-        WireField.str_field("user", "alice"),
-        WireField.u64_field("attempts", 2u64),
-        WireField.bool_field("ok", true),
-    );
-    WireLog.event(
-        Severity.info,
-        tgt,
-        InlineBytes32.from_str("login \"succeeded\"\nnext"),
-        fields_info,
-    )#;
+    let fields_info =
+        WireFieldBatch.of3(WireField.str_field("user", "alice"), WireField.u64_field("attempts", 2u64), WireField.bool_field("ok", true));
+    WireLog.event(Severity.info, tgt, InlineBytes32.from_str("login \"succeeded\"\nnext"), fields_info)#;
     emitted = emitted + 1u64;
 
-    let fields_err = WireFieldBatch.of2(
-        WireField.i64_field("code", -13i64),
-        WireField.str_field("reason", "token expired=now"),
-    );
-    WireLog.event(
-        Severity.err,
-        tgt,
-        InlineBytes32.from_str("session failed"),
-        fields_err,
-    )#;
+    let fields_err = WireFieldBatch.of2(WireField.i64_field("code", -13i64), WireField.str_field("reason", "token expired=now"));
+    WireLog.event(Severity.err, tgt, InlineBytes32.from_str("session failed"), fields_err)#;
     emitted = emitted + 1u64;
     emitted
 }
@@ -82,31 +48,15 @@ fn run_logging_workload() -> #WireLog u64 {
 -}
 fn run_tracing_workload() -> #[WireTrace, Trace.exit_span] u64 {
     let empty = WireFieldBatch.empty();
-    let root = WireTrace.enter_span(
-        InlineBytes32.from_str("http.request"),
-        InlineBytes32.from_str("gateway"),
-        empty,
-    )#;
+    let root = WireTrace.enter_span(InlineBytes32.from_str("http.request"), InlineBytes32.from_str("gateway"), empty)#;
     WireTrace.record_field(root, WireField.str_field("method", "POST"))#;
 
-    let auth = WireTrace.enter_span(
-        InlineBytes32.from_str("auth.verify"),
-        InlineBytes32.from_str("security"),
-        empty,
-    )#;
+    let auth = WireTrace.enter_span(InlineBytes32.from_str("auth.verify"), InlineBytes32.from_str("security"), empty)#;
     WireTrace.record_field(auth, WireField.bool_field("valid", true))#;
     close_telemetry_span(auth);
 
-    let db = WireTrace.enter_span(
-        InlineBytes32.from_str("db.query"),
-        InlineBytes32.from_str("storage"),
-        empty,
-    )#;
-    let sql = WireTrace.enter_span(
-        InlineBytes32.from_str("sql.exec"),
-        InlineBytes32.from_str("postgres"),
-        empty,
-    )#;
+    let db = WireTrace.enter_span(InlineBytes32.from_str("db.query"), InlineBytes32.from_str("storage"), empty)#;
+    let sql = WireTrace.enter_span(InlineBytes32.from_str("sql.exec"), InlineBytes32.from_str("postgres"), empty)#;
     WireTrace.record_field(sql, WireField.u64_field("rows", 17u64))#;
     Trace.exit_span(sql)#;
     Trace.exit_span(db)#;
@@ -118,10 +68,7 @@ fn run_tracing_workload() -> #[WireTrace, Trace.exit_span] u64 {
 -- Instrumented business function emitting `#WireMetric` counters, gauges, and histograms.
 fn run_metrics_workload() -> #WireMetric void {
     let m_req = InlineBytes32.from_str("http_requests_total");
-    let lbl_ok = WireFieldBatch.of2(
-        WireField.str_field("method", "GET"),
-        WireField.u64_field("status", 200u64),
-    );
+    let lbl_ok = WireFieldBatch.of2(WireField.str_field("method", "GET"), WireField.u64_field("status", 200u64));
     WireMetric.counter_add(m_req, 3u64, lbl_ok)#;
     WireMetric.counter_add(m_req, 2u64, lbl_ok)#;
 
@@ -145,10 +92,7 @@ fn handle_checkout_order(order_id: u64, latency_s: f64) -> #[WireLog, WireTrace,
     let span = WireTrace.enter_span(InlineBytes32.from_str("checkout.process"), tgt, empty)#;
     WireTrace.record_field(span, WireField.u64_field("order_id", order_id))#;
 
-    let log_fields = WireFieldBatch.of2(
-        WireField.u64_field("order_id", order_id),
-        WireField.f64_field("latency", latency_s),
-    );
+    let log_fields = WireFieldBatch.of2(WireField.u64_field("order_id", order_id), WireField.f64_field("latency", latency_s));
     WireLog.event(Severity.info, tgt, InlineBytes32.from_str("checkout completed"), log_fields)#;
 
     let metric_labels = WireFieldBatch.of1(WireField.str_field("service", "checkout"));
@@ -194,16 +138,24 @@ test algebraic_effect_log_filtering_jsonl_and_logfmt {
         WireLog.event(level, target, message, fields) => {
             ring = ring.with_log(level, target, message, fields);
         },
-    };
+    }
+
     -- debug was gated by WireLog.enabled; trace was dropped by min_level; info + err captured live
     assumes emitted == 2u64;
 
     var collector = LogCollector.new(.min_level = Severity.info);
-    collector.ref.flush_ring(ring)! { _ => assumes false };
+    collector.ref.flush_ring(ring)! {
+        _ => assumes false,
+    }
     assert_true(collector.ref.len() == 2usize);
     assert_true(collector.ref.dropped_count() == 1usize);
 
-    let jsonl = collector.ref.to_jsonl_string()! { _ => { assumes false; return; } };
+    let jsonl = collector.ref.to_jsonl_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(jsonl.ref.contains("\"level\":\"INFO\""));
     assert_true(jsonl.ref.contains("\"target\":\"app.auth\""));
     assert_true(jsonl.ref.contains("\"message\":\"login \\\"succeeded\\\"\\nnext\""));
@@ -213,7 +165,12 @@ test algebraic_effect_log_filtering_jsonl_and_logfmt {
     assert_true(jsonl.ref.contains("\"level\":\"ERROR\""));
     assert_true(jsonl.ref.contains("\"code\":-13"));
 
-    let logfmt = collector.ref.to_logfmt_string()! { _ => { assumes false; return; } };
+    let logfmt = collector.ref.to_logfmt_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(logfmt.ref.contains("level=INFO target=app.auth msg=\"login \\\"succeeded\\\"\\nnext\" user=alice attempts=2 ok=true"));
     assert_true(logfmt.ref.contains("level=ERROR target=app.auth msg=\"session failed\" code=-13 reason=\"token expired=now\""));
 }
@@ -236,11 +193,13 @@ test algebraic_effect_trace_nested_span_hierarchy {
         Trace.exit_span(id) => {
             ring = ring.with_exit_span(id);
         },
-    };
+    }
     assumes root_raw == 1u64;
 
     var tracer = SpanTracer.new();
-    tracer.ref.flush_ring(ring)! { _ => assumes false };
+    tracer.ref.flush_ring(ring)! {
+        _ => assumes false,
+    }
     assert_true(tracer.ref.total_spans() == 4usize);
     assert_true(tracer.ref.active_count() == 0usize);
     assert_true(tracer.ref.completed_count() == 4usize);
@@ -250,11 +209,26 @@ test algebraic_effect_trace_nested_span_hierarchy {
     -- span#2 (auth.verify):  parent=#1, depth=1
     -- span#3 (db.query):     parent=#1, depth=1
     -- span#4 (sql.exec):     parent=#3, depth=2
-    let p1_none = tracer.ref.span_parent(SpanId.new(1u64)) match { _? => false, null => true };
-    let p2_ok = tracer.ref.span_parent(SpanId.new(2u64)) match { id? => id.as_u64() == 1u64, null => false };
-    let p3_ok = tracer.ref.span_parent(SpanId.new(3u64)) match { id? => id.as_u64() == 1u64, null => false };
-    let p4_ok = tracer.ref.span_parent(SpanId.new(4u64)) match { id? => id.as_u64() == 3u64, null => false };
-    let d4_ok = tracer.ref.span_depth(SpanId.new(4u64)) match { d? => d == 2usize, null => false };
+    let p1_none = tracer.ref.span_parent(SpanId.new(1u64)) match {
+        _? => false,
+        null => true,
+    }
+    let p2_ok = tracer.ref.span_parent(SpanId.new(2u64)) match {
+        id? => id.as_u64() == 1u64,
+        null => false,
+    }
+    let p3_ok = tracer.ref.span_parent(SpanId.new(3u64)) match {
+        id? => id.as_u64() == 1u64,
+        null => false,
+    }
+    let p4_ok = tracer.ref.span_parent(SpanId.new(4u64)) match {
+        id? => id.as_u64() == 3u64,
+        null => false,
+    }
+    let d4_ok = tracer.ref.span_depth(SpanId.new(4u64)) match {
+        d? => d == 2usize,
+        null => false,
+    }
     assert_true(p1_none);
     assert_true(p2_ok);
     assert_true(p3_ok);
@@ -263,7 +237,12 @@ test algebraic_effect_trace_nested_span_hierarchy {
     assert_true(tracer.ref.span_field_count(SpanId.new(1u64)) == 1usize);
     assert_true(tracer.ref.span_field_count(SpanId.new(4u64)) == 1usize);
 
-    let tree = tracer.ref.to_tree_string()! { _ => { assumes false; return; } };
+    let tree = tracer.ref.to_tree_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(tree.ref.contains("span#1 gateway.http.request [closed] method=POST"));
     assert_true(tree.ref.contains("  span#2(parent=#1) security.auth.verify [closed] valid=true"));
     assert_true(tree.ref.contains("    span#4(parent=#3) postgres.sql.exec [closed] rows=17"));
@@ -272,7 +251,7 @@ test algebraic_effect_trace_nested_span_hierarchy {
     let double_close = tracer.ref.exit_span(SpanId.new(1u64)) match {
         error TelemetryErr.InvalidSpan => true,
         _ => false,
-    };
+    }
     assert_true(double_close);
 }
 
@@ -289,28 +268,36 @@ test algebraic_effect_metrics_and_prometheus_exposition {
         WireMetric.histogram_record(name, value, labels) => {
             ring = ring.with_histogram_record(name, value, labels);
         },
-    };
+    }
 
     var reg = MetricsRegistry.new();
     let custom_buckets: Array<f64, 4usize> = [0.05f64, 0.1f64, 0.5f64, 1.0f64];
     reg.ref.register_histogram_buckets("request_duration_seconds", custom_buckets.ref.as_slice())! {
         _ => assumes false,
-    };
-    reg.ref.flush_ring(ring)! { _ => assumes false };
+    }
+    reg.ref.flush_ring(ring)! {
+        _ => assumes false,
+    }
 
     assert_true(reg.ref.counter_total("http_requests_total") == 5u64);
     let g_ok = reg.ref.gauge_value("active_connections") match {
         v? => math.abs(v - 9.25f64) < 0.000001f64,
         null => false,
-    };
+    }
     assert_true(g_ok);
     assert_true(reg.ref.histogram_count("request_duration_seconds") == 4u64);
     assert_true(math.abs(reg.ref.histogram_sum("request_duration_seconds") - 1.7f64) < 0.000001f64);
 
-    let prom = reg.ref.to_prometheus_string()! { _ => { assumes false; return; } };
+    let prom = reg.ref.to_prometheus_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(prom.ref.contains("# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",status=\"200\"} 5\n"));
     assert_true(prom.ref.contains("# TYPE active_connections gauge\nactive_connections 9.25\n"));
     assert_true(prom.ref.contains("# TYPE request_duration_seconds histogram\n"));
+
     -- Cumulative bucket counts for samples [0.02, 0.08, 0.35, 1.25]:
     -- le="0.05": 1, le="0.1": 2, le="0.5": 3, le="1": 3, le="+Inf": 4
     assert_true(prom.ref.contains("request_duration_seconds_bucket{route=\"/orders\",le=\"0.05\"} 1\n"));
@@ -328,48 +315,76 @@ test unified_observability_hub_all_three_effects_with_arena_allocator {
     var mring = MetricRing.new();
 
     let res1 = handle_checkout_order(101u64, 0.04f64)# {
-        WireLog.event(l, t, m, f) => { lring = lring.with_log(l, t, m, f); },
+        WireLog.event(l, t, m, f) => {
+            lring = lring.with_log(l, t, m, f);
+        },
         WireLog.enabled(l, _t) => lring.is_enabled(l),
         WireTrace.enter_span(n, t, f) => {
             let (next, id) = tring.with_enter_span(n, t, f);
             tring = next;
             id
         },
-        WireTrace.exit_span(id) => { tring = tring.with_exit_span(id); },
-        WireTrace.record_field(id, f) => { tring = tring.with_record_field(id, f); },
-        Trace.exit_span(id) => { tring = tring.with_exit_span(id); },
-        WireMetric.counter_add(n, d, l) => { mring = mring.with_counter_add(n, d, l); },
-        WireMetric.gauge_set(n, v, l) => { mring = mring.with_gauge_set(n, v, l); },
-        WireMetric.histogram_record(n, v, l) => { mring = mring.with_histogram_record(n, v, l); },
-    };
+        WireTrace.exit_span(id) => {
+            tring = tring.with_exit_span(id);
+        },
+        WireTrace.record_field(id, f) => {
+            tring = tring.with_record_field(id, f);
+        },
+        Trace.exit_span(id) => {
+            tring = tring.with_exit_span(id);
+        },
+        WireMetric.counter_add(n, d, l) => {
+            mring = mring.with_counter_add(n, d, l);
+        },
+        WireMetric.gauge_set(n, v, l) => {
+            mring = mring.with_gauge_set(n, v, l);
+        },
+        WireMetric.histogram_record(n, v, l) => {
+            mring = mring.with_histogram_record(n, v, l);
+        },
+    }
     let res2 = handle_checkout_order(102u64, 0.25f64)# {
-        WireLog.event(l, t, m, f) => { lring = lring.with_log(l, t, m, f); },
+        WireLog.event(l, t, m, f) => {
+            lring = lring.with_log(l, t, m, f);
+        },
         WireLog.enabled(l, _t) => lring.is_enabled(l),
         WireTrace.enter_span(n, t, f) => {
             let (next, id) = tring.with_enter_span(n, t, f);
             tring = next;
             id
         },
-        WireTrace.exit_span(id) => { tring = tring.with_exit_span(id); },
-        WireTrace.record_field(id, f) => { tring = tring.with_record_field(id, f); },
-        Trace.exit_span(id) => { tring = tring.with_exit_span(id); },
-        WireMetric.counter_add(n, d, l) => { mring = mring.with_counter_add(n, d, l); },
-        WireMetric.gauge_set(n, v, l) => { mring = mring.with_gauge_set(n, v, l); },
-        WireMetric.histogram_record(n, v, l) => { mring = mring.with_histogram_record(n, v, l); },
-    };
+        WireTrace.exit_span(id) => {
+            tring = tring.with_exit_span(id);
+        },
+        WireTrace.record_field(id, f) => {
+            tring = tring.with_record_field(id, f);
+        },
+        Trace.exit_span(id) => {
+            tring = tring.with_exit_span(id);
+        },
+        WireMetric.counter_add(n, d, l) => {
+            mring = mring.with_counter_add(n, d, l);
+        },
+        WireMetric.gauge_set(n, v, l) => {
+            mring = mring.with_gauge_set(n, v, l);
+        },
+        WireMetric.histogram_record(n, v, l) => {
+            mring = mring.with_histogram_record(n, v, l);
+        },
+    }
 
     assumes res1 == 202u64;
     assumes res2 == 204u64;
 
     var arena = ArenaAllocator.new();
-    var hub = ObservabilityHub<.A = ArenaAllocator, .allocator = arena.ref>.new(
-        .min_level = Severity.info,
-    );
+    var hub = ObservabilityHub<.A = ArenaAllocator, .allocator = arena.ref>.new(.min_level = Severity.info);
     let buckets: Array<f64, 2usize> = [0.1f64, 0.5f64];
     hub.ref.metrics().register_histogram_buckets("checkout_latency_seconds", buckets.ref.as_slice())! {
         _ => assumes false,
-    };
-    hub.ref.flush_rings(lring, tring, mring)! { _ => assumes false };
+    }
+    hub.ref.flush_rings(lring, tring, mring)! {
+        _ => assumes false,
+    }
 
     assert_true(hub.ref.error_count() == 0usize);
     assert_true(hub.ref.logger().len() == 2usize);
@@ -377,8 +392,18 @@ test unified_observability_hub_all_three_effects_with_arena_allocator {
     assert_true(hub.ref.tracer().completed_count() == 2usize);
     assert_true(hub.ref.metrics().counter_total("orders_processed_total") == 2u64);
 
-    let jsonl = hub.ref.logger().to_jsonl_string()! { _ => { assumes false; return; } };
-    let prom = hub.ref.metrics().to_prometheus_string()! { _ => { assumes false; return; } };
+    let jsonl = hub.ref.logger().to_jsonl_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    let prom = hub.ref.metrics().to_prometheus_string()! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(jsonl.ref.contains("\"order_id\":101"));
     assert_true(jsonl.ref.contains("\"order_id\":102"));
     assert_true(prom.ref.contains("orders_processed_total{service=\"checkout\"} 2\n"));
@@ -389,11 +414,7 @@ test unified_observability_hub_all_three_effects_with_arena_allocator {
 
 test tier2_telemetry_field_sink_log_value_and_streaming_writers {
     -- Verify Tier 2 `telemetry.{LogFieldSink, StructuredField, LogValue, Severity, SpanId, LogField, FieldScalar}`
-    let ctx = ServiceContext {
-        node_id: 7u64,
-        region: "us-west",
-        root_span: LoggedSpanId.new(SpanId.new(42u64)),
-    };
+    let ctx = ServiceContext { node_id: 7u64, region: "us-west", root_span: LoggedSpanId.new(SpanId.new(42u64)) }
     var bag = FieldBag.new();
     record_structured(ctx.ref, bag.ref);
     assert_true(bag.ref.len() == 3usize);
@@ -401,13 +422,20 @@ test tier2_telemetry_field_sink_log_value_and_streaming_writers {
     var collector = LogCollector.new(.min_level = Severity.warn);
     collector.ref.record_event_with_bag(Severity.warn, "cluster.sync", "replica lag", bag)! {
         _ => assumes false,
-    };
+    }
     assert_true(collector.ref.len() == 1usize);
 
     -- Stream directly into a ByteWriter (`Vec<u8>`)
     var json_sink = Vec<u8>.new();
-    collector.ref.format_jsonl(json_sink.ref)! { _ => assumes false };
-    let json_s = std.string.String.from_utf8(json_sink)! { _ => { assumes false; return; } };
+    collector.ref.format_jsonl(json_sink.ref)! {
+        _ => assumes false,
+    }
+    let json_s = std.string.String.from_utf8(json_sink)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(json_s.ref.contains("\"level\":\"WARN\""));
     assert_true(json_s.ref.contains("\"node_id\":7"));
     assert_true(json_s.ref.contains("\"region\":\"us-west\""));
@@ -416,40 +444,102 @@ test tier2_telemetry_field_sink_log_value_and_streaming_writers {
     -- Verify Tier 2 `LogField` + `SpanTracer.enter_span_with_bag` + `record_field` directly
     var tracer = SpanTracer.new();
     let sid = tracer.ref.enter_span_with_bag("sync.tick", "cluster", FieldBag.new())! {
-        _ => { assumes false; SpanId.new(0u64) },
-    };
-    tracer.ref.record_field(sid, LogField.new("peer", FieldScalar.str_val("node-b")))! { _ => assumes false };
-    tracer.ref.exit_span(sid)! { _ => assumes false };
+        _ => {
+            assumes false;
+            SpanId.new(0u64)
+        },
+    }
+    tracer.ref.record_field(sid, LogField.new("peer", FieldScalar.str_val("node-b")))! {
+        _ => assumes false,
+    }
+    tracer.ref.exit_span(sid)! {
+        _ => assumes false,
+    }
     var tree_sink = Vec<u8>.new();
-    tracer.ref.format_tree(tree_sink.ref)! { _ => assumes false };
-    let tree_s = std.string.String.from_utf8(tree_sink)! { _ => { assumes false; return; } };
+    tracer.ref.format_tree(tree_sink.ref)! {
+        _ => assumes false,
+    }
+    let tree_s = std.string.String.from_utf8(tree_sink)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(tree_s.ref.contains("span#1 cluster.sync.tick [closed] peer=node-b"));
 }
 
 test simd_json_escape_and_fast_number_edge_cases {
     -- Long clean prefix (> 64 bytes to exercise AVX-512/AVX2/SSE2 loops) + escapes + control char
-    var buf = Vec<u8>.with_capacity(256usize)! { _ => { assumes false; return; } };
+    var buf = Vec<u8>.with_capacity(256usize)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     let long_input = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"quote\"\\slash\t\r\n";
-    write_json_escaped(long_input, buf.ref)! { _ => assumes false };
-    let escaped = std.string.String.from_utf8(buf)! { _ => { assumes false; return; } };
+    write_json_escaped(long_input, buf.ref)! {
+        _ => assumes false,
+    }
+    let escaped = std.string.String.from_utf8(buf)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(escaped.ref.contains("0123456789abcdef0123456789abcdef\\\"quote\\\"\\\\slash\\t\\r\\n\""));
 
     -- Boundary integer formatting: 0, u64::MAX, i64::MIN
-    var nbuf = Vec<u8>.with_capacity(64usize)! { _ => { assumes false; return; } };
-    write_u64_dec(0u64, nbuf.ref)! { _ => assumes false };
-    nbuf.ref.push(44u8)! { _ => assumes false };
-    write_u64_dec(18446744073709551615u64, nbuf.ref)! { _ => assumes false };
-    nbuf.ref.push(44u8)! { _ => assumes false };
-    write_i64_dec(-9223372036854775807i64 - 1i64, nbuf.ref)! { _ => assumes false };
-    let nums = std.string.String.from_utf8(nbuf)! { _ => { assumes false; return; } };
+    var nbuf = Vec<u8>.with_capacity(64usize)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    write_u64_dec(0u64, nbuf.ref)! {
+        _ => assumes false,
+    }
+    nbuf.ref.push(44u8)! {
+        _ => assumes false,
+    }
+    write_u64_dec(18446744073709551615u64, nbuf.ref)! {
+        _ => assumes false,
+    }
+    nbuf.ref.push(44u8)! {
+        _ => assumes false,
+    }
+    write_i64_dec(-9223372036854775807i64 - 1i64, nbuf.ref)! {
+        _ => assumes false,
+    }
+    let nums = std.string.String.from_utf8(nbuf)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(nums.ref.equals_str("0,18446744073709551615,-9223372036854775808"));
 
     -- Float formatting: integer-valued, trimmed fractional, negative
-    var fbuf = Vec<u8>.with_capacity(64usize)! { _ => { assumes false; return; } };
-    write_f64_clean(-12.3400f64, fbuf.ref)! { _ => assumes false };
-    fbuf.ref.push(44u8)! { _ => assumes false };
-    write_f64_clean(42.0f64, fbuf.ref)! { _ => assumes false };
-    let flts = std.string.String.from_utf8(fbuf)! { _ => { assumes false; return; } };
+    var fbuf = Vec<u8>.with_capacity(64usize)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    write_f64_clean(-12.3400f64, fbuf.ref)! {
+        _ => assumes false,
+    }
+    fbuf.ref.push(44u8)! {
+        _ => assumes false,
+    }
+    write_f64_clean(42.0f64, fbuf.ref)! {
+        _ => assumes false,
+    }
+    let flts = std.string.String.from_utf8(fbuf)! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     assert_true(flts.ref.equals_str("-12.34,42"));
 }
 
@@ -459,7 +549,7 @@ test linear_span_token_with_clock_effect {
     let t1 = t0.checked_add(std.time.Duration.from_millis(25u64)) match {
         v? => v,
         null => t0,
-    };
+    }
     var calls: u32 = 0u32;
     let calls_p = calls.ref;
     let tok = SpanToken.start(tracer.ref, "db.query", "storage")# {
@@ -469,7 +559,12 @@ test linear_span_token_with_clock_effect {
         },
         std.time.Clock.system_now() => std.time.SystemTime.UNIX_EPOCH,
         std.time.Clock.sleep(_) => (),
-    }! { _ => { assumes false; return; } };
+    }! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
     let sid = tok.ref.id();
     assert_true(not tracer.ref.span_is_closed(sid));
     let elapsed = tok.finish(tracer.ref)# {
@@ -479,8 +574,54 @@ test linear_span_token_with_clock_effect {
         },
         std.time.Clock.system_now() => std.time.SystemTime.UNIX_EPOCH,
         std.time.Clock.sleep(_) => (),
-    }! { _ => { assumes false; std.time.Duration.from_secs(0u64) } };
+    }! {
+        _ => {
+            assumes false;
+            std.time.Duration.from_secs(0u64)
+        },
+    }
     assert_true(tracer.ref.span_is_closed(sid));
     assert_true(elapsed.as_millis() == 25u128);
     assert_true(calls == 2u32);
+}
+
+test trace_batches_resolve_only_their_own_span_ids {
+    let tracer = SpanTracer.new();
+    let first = tracer.ref.enter_span("outer", "job", Slice<LogField>.empty()).unwrap();
+    let text = InlineBytes32.from_str("task");
+    let (ring, local) = TraceRing.new().with_enter_span(text, text, WireFieldBatch.empty());
+    let filled = ring.with_record_field(local, WireField.u64_field("n", 1u64)).with_exit_span(local);
+    tracer.ref.flush_ring(filled)! {
+        _ => assumes false,
+    }
+    tracer.ref.flush_ring(filled)! {
+        _ => assumes false,
+    }
+    assumes tracer.ref.total_spans() == 3usize;
+    assumes tracer.ref.completed_count() == 2usize;
+    assumes tracer.ref.current_span().unwrap().as_u64() == first.as_u64();
+    assumes tracer.ref.span_field_count(first) == 0usize;
+    for raw in 2u64..4u64 {
+        let id = SpanId.new(raw);
+        assumes tracer.ref.span_parent(id).unwrap().as_u64() == first.as_u64();
+        assumes tracer.ref.span_field_count(id) == 1usize;
+        assumes tracer.ref.span_is_closed(id);
+    }
+    let orphan = TraceRing.new().with_exit_span(first);
+    assumes tracer.ref.flush_ring(orphan) matches error TelemetryErr.InvalidSpan;
+    assumes tracer.ref.active_count() == 1usize;
+    tracer.ref.exit_span(first).unwrap();
+    assumes tracer.ref.exit_span(first) matches error .InvalidSpan;
+}
+
+test inline_telemetry_truncates_at_utf8_boundaries {
+    let prefix = "1234567890123456789012345678901";
+    let split = InlineBytes32.from_str("1234567890123456789012345678901中");
+    assumes split.len() == 31usize;
+    let text = split.to_string().unwrap();
+    assumes text.ref.equals_str(prefix);
+    assumes split.equals_string(text.ref);
+    let exact = InlineBytes32.from_str("12345678901234567890123456789中!");
+    assumes exact.len() == 32usize;
+    assumes exact.to_string().unwrap().ref.equals_str("12345678901234567890123456789中");
 }

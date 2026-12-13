@@ -1,9 +1,9 @@
-use std.prelude.*;
 use builtin.fmt.ByteWriter;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
 use std.string.String;
-use telemetry.{Log, LogField, Metric, Severity, SpanId, Trace};
+use telemetry.{Log, LogField, Metric, Severity, SpanId, Trace}
 
 {-
     Zero-allocation, pointer-free wire types (`InlineBytes32`, `WireField`,
@@ -11,15 +11,6 @@ use telemetry.{Log, LogField, Metric, Severity, SpanId, Trace};
     `WireTrace`, `WireMetric`) alongside Tier 2 `lang.flurry.telemetry`
     combinators.
 -}
-
-fn str_raw_addr(text: str) -> usize {
-    if text.byte_length() == 0u64 {
-        return 0usize;
-    }
-    var local_s = text;
-    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
-}
-
 pub struct InlineBytes32 {
     w0: u64,
     w1: u64,
@@ -35,29 +26,23 @@ impl InlineBytes32 {
         InlineBytes32 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, len: 0u8 }
     }
 
-    pub fn from_str(text: str) -> Self {
-        let blen = text.byte_length().as(usize);
-        let cap = if blen > 32usize { 32usize } else { blen };
-        if cap == 0usize {
-            return Self.empty();
+    fn pack_word(text: str, offset: usize, n: usize) -> u64 {
+        var bytes = Array<u8, 8>.from_repeat(0u8);
+        for i in 0usize..8usize {
+            break while offset + i >= n;
+            bytes[i].* = text.byte((offset + i).as(u64)).unwrap();
         }
-        var buf = Array<u8, 32usize>.from_repeat(0u8);
-        let src = str_raw_addr(text);
-        unsafe {
-            let dst = builtin.mem.ptr_addr(buf.as_ptr());
-            var i: usize = 0usize;
-            while i < cap {
-                let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
-                builtin.mem.raw_write(dst.wrapping_add(i), b);
-                i = i.wrapping_add(1usize);
-            }
-            InlineBytes32 {
-                w0: builtin.mem.raw_read_unaligned(u64, dst),
-                w1: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(8usize)),
-                w2: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(16usize)),
-                w3: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(24usize)),
-                len: cap'bitvec[0..8].as(u8),
-            }
+        u64.from_le_bytes(bytes)
+    }
+
+    pub fn from_str(text: str) -> Self {
+        let n = text.floor_char_boundary(32u64).as(usize);
+        InlineBytes32 {
+            w0: Self.pack_word(text, 0usize, n),
+            w1: Self.pack_word(text, 8usize, n),
+            w2: Self.pack_word(text, 16usize, n),
+            w3: Self.pack_word(text, 24usize, n),
+            len: n'bitvec[0..8].as(u8),
         }
     }
 
@@ -71,7 +56,7 @@ impl InlineBytes32 {
         }
         let i64_idx: u64 = idx.as(u64);
         let lane: u64 = i64_idx / 8;
-        let shift: u32 = ((i64_idx % 8) * 8)'bitvec[0..32].as(u32);
+        let shift: u32 = (i64_idx % 8 * 8)'bitvec[0..32].as(u32);
         let word: u64 = if lane == 0 {
             self.w0
         } else if lane == 1 {
@@ -80,7 +65,7 @@ impl InlineBytes32 {
             self.w2
         } else {
             self.w3
-        };
+        }
         word.wrapping_shr(shift)'bitvec[0..8].as(u8)
     }
 
@@ -90,58 +75,27 @@ impl InlineBytes32 {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let n = self.len();
-        if n == 0usize {
-            return String<.A = A, .allocator = allocator>.new();
-        }
-        var stack_buf = Array<u8, 32usize>.from_repeat(0u8);
-        var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(n)!;
-        unsafe {
-            let dst = builtin.mem.ptr_addr(stack_buf.as_ptr());
-            builtin.mem.raw_write_unaligned(dst, self.w0);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize), self.w1);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(16usize), self.w2);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(24usize), self.w3);
-            buf.ref.write_raw_bytes(dst, n)!;
+        let n = self.len.as(usize);
+        return error AllocErr.InvalidLayout while n > 32usize;
+        var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            buf.ref.try_push(self.byte_at(i))!;
         }
         String<.A = A, .allocator = allocator>.from_utf8(buf)! {
-            _ => String<.A = A, .allocator = allocator>.new(),
+            _ => error AllocErr.InvalidLayout,
         }
     }
 
-    pub fn equals_string(
-        self,
-        s: *String<.A = A, .allocator = alloc>,
-    ) -> bool
+    pub fn equals_string(self, s: *String<.A = A, .allocator = alloc>) -> bool
     where
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        let n = self.len();
-        if n != s.len() {
-            return false;
-        }
-        if n == 0usize {
-            return true;
-        }
-        var stack_buf = Array<u8, 32usize>.from_repeat(0u8);
-        let s_base = str_raw_addr(s.as_str());
-        unsafe {
-            let dst = builtin.mem.ptr_addr(stack_buf.as_ptr());
-            builtin.mem.raw_write_unaligned(dst, self.w0);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize), self.w1);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(16usize), self.w2);
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(24usize), self.w3);
-            var i: usize = 0usize;
-            while i < n {
-                let a = builtin.mem.raw_read(u8, dst.wrapping_add(i));
-                let b = builtin.mem.raw_read(u8, s_base.wrapping_add(i));
-                if a != b {
-                    return false;
-                }
-                i = i.wrapping_add(1usize);
-            }
+        let text = s.as_str();
+        return false while self.len() != text.len();
+        for i in 0usize..self.len() {
+            return false while self.byte_at(i) != text.byte(i.as(u64)).unwrap();
         }
         true
     }
@@ -171,15 +125,7 @@ derive Copy, Clone for WireField;
 
 impl WireField {
     pub pure fn empty() -> Self {
-        WireField {
-            key: InlineBytes32.empty(),
-            kind_tag: 0u8,
-            bool_v: false,
-            i64_v: 0i64,
-            u64_v: 0u64,
-            f64_v: 0.0f64,
-            str_v: InlineBytes32.empty(),
-        }
+        WireField { key: InlineBytes32.empty(), kind_tag: 0u8, bool_v: false, i64_v: 0i64, u64_v: 0u64, f64_v: 0.0f64, str_v: InlineBytes32.empty() }
     }
 
     pub fn bool_field(key: str, val: bool) -> Self {
@@ -223,10 +169,18 @@ impl WireField {
     }
 
     pub fn kind(self) -> WireFieldKind {
-        if self.kind_tag == 0u8 { return WireFieldKind.bool_val; }
-        if self.kind_tag == 1u8 { return WireFieldKind.i64_val; }
-        if self.kind_tag == 2u8 { return WireFieldKind.u64_val; }
-        if self.kind_tag == 3u8 { return WireFieldKind.f64_val; }
+        if self.kind_tag == 0u8 {
+            return WireFieldKind.bool_val;
+        }
+        if self.kind_tag == 1u8 {
+            return WireFieldKind.i64_val;
+        }
+        if self.kind_tag == 2u8 {
+            return WireFieldKind.u64_val;
+        }
+        if self.kind_tag == 3u8 {
+            return WireFieldKind.f64_val;
+        }
         WireFieldKind.str_val
     }
 }
@@ -242,12 +196,7 @@ derive Copy, Clone for WireFieldBatch;
 
 impl WireFieldBatch {
     pub pure fn empty() -> Self {
-        WireFieldBatch {
-            count: 0u8,
-            f0: WireField.empty(),
-            f1: WireField.empty(),
-            f2: WireField.empty(),
-        }
+        WireFieldBatch { count: 0u8, f0: WireField.empty(), f1: WireField.empty(), f2: WireField.empty() }
     }
 
     pub pure fn of1(f0: WireField) -> Self {
@@ -267,18 +216,32 @@ impl WireFieldBatch {
     }
 
     pub fn get(self, idx: usize) -> WireField {
-        if idx == 0usize { return self.f0; }
-        if idx == 1usize { return self.f1; }
+        if idx == 0usize {
+            return self.f0;
+        }
+        if idx == 1usize {
+            return self.f1;
+        }
         self.f2
     }
 }
 
 pub fn severity_from_rank(rank: u8) -> Severity {
-    if rank == 0u8 { return Severity.trace; }
-    if rank == 1u8 { return Severity.debug; }
-    if rank == 2u8 { return Severity.info; }
-    if rank == 3u8 { return Severity.warn; }
-    if rank == 4u8 { return Severity.err; }
+    if rank == 0u8 {
+        return Severity.trace;
+    }
+    if rank == 1u8 {
+        return Severity.debug;
+    }
+    if rank == 2u8 {
+        return Severity.info;
+    }
+    if rank == 3u8 {
+        return Severity.warn;
+    }
+    if rank == 4u8 {
+        return Severity.err;
+    }
     Severity.fatal
 }
 
@@ -299,36 +262,20 @@ pub effect enum WireMetric {
     histogram_record(name: InlineBytes32, value: f64, labels: WireFieldBatch),
 }
 
-pub fn emit_telemetry_log_event(
-    level: Severity,
-    target: str,
-    message: str,
-    fields: Slice<LogField>,
-) -> #Log void {
+pub fn emit_telemetry_log_event(level: Severity, target: str, message: str, fields: Slice<LogField>) -> #Log void {
     if (Log.enabled(level, target)#) {
         Log.event(level, target, message, fields)#;
     }
 }
 
-pub fn emit_telemetry_span_lifecycle(
-    name: str,
-    target: str,
-    fields: Slice<LogField>,
-    attr: LogField,
-) -> #Trace SpanId {
+pub fn emit_telemetry_span_lifecycle(name: str, target: str, fields: Slice<LogField>, attr: LogField) -> #Trace SpanId {
     let sid = Trace.enter_span(name, target, fields)#;
     Trace.record_field(sid, attr)#;
     Trace.exit_span(sid)#;
     sid
 }
 
-pub fn emit_telemetry_metric_sample(
-    counter_name: str,
-    gauge_name: str,
-    hist_name: str,
-    latency_s: f64,
-    labels: Slice<LogField>,
-) -> #Metric void {
+pub fn emit_telemetry_metric_sample(counter_name: str, gauge_name: str, hist_name: str, latency_s: f64, labels: Slice<LogField>) -> #Metric void {
     Metric.counter_add(counter_name, 1u64, labels)#;
     Metric.gauge_set(gauge_name, latency_s, labels)#;
     Metric.histogram_record(hist_name, latency_s, labels)#;
