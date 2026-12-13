@@ -1,8 +1,8 @@
 {-
-    Umbrella workspace for Flurry's 25 SOTA runnable infrastructure libraries
+    Umbrella workspace for Flurry's infrastructure libraries
     (`lang.flurry.packages`).
 
-    Run all 25 packages natively with:
+    Run all packages natively with:
         luna test packages --workspace --locked
     Inspect the dependency graph with:
         luna tree packages --workspace
@@ -12,6 +12,11 @@
 pub const UMBRELLA = {
     name: "flurry-infra",
     members: [
+        "index_vec",
+        "arena_kit",
+        "intern_kit",
+        "source_map",
+        "diagnostic",
         "slot_map",
         "small_vec",
         "thin_vec",

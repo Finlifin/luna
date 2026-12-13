@@ -1,13 +1,12 @@
-# Flurry SOTA Infrastructure Packages (`packages/`)
+# Flurry infrastructure packages
 
-An umbrella workspace (`flurry-infra`) containing **25 runnable, SOTA Tier 3 infrastructure libraries** written in authentic, idiomatic Flurry on top of `library/` (Tier 1) and `ecosystem/` (Tier 2).
-
-Every package has zero compiler privilege (no `.symbol'builtin`, no `__flurry_*`, no `::`, no `Option`/`Result`, no hardcoded `SystemAllocator`) and is verified end-to-end with native LLVM execution via `luna test`.
+The `flurry-infra` umbrella groups Tier 3 libraries built on `library/` (Tier 1)
+and `ecosystem/` (Tier 2). Its [manifest](package.fl) lists every member.
 
 ## Quick Start
 
 ```sh
-# Run all 25 packages natively with lockfile verification (auto-discovers sysroot)
+# Run all packages natively with lockfile verification (auto-discovers sysroot)
 ./target/release/luna test packages --workspace --locked
 
 # Run a single member package
@@ -31,7 +30,23 @@ Every package has zero compiler privilege (no `.symbol'builtin`, no `__flurry_*`
 - **Two-graph memory views & `&r T` reachability**: `AsCell`, `spec fn` views, and zero-copy `&input` / `&self.buffer()` slices across parsers, regex captures, URI views, and containers.
 - **Multi-trait `derive`**, named default parameters (`.indent = 2`, `.delimiter = 44`, `.context = 3`), **`pure comptime fn`** lookup tables, **`BitVec<N>`** bit algebra, **affine `Drop`** (e.g. volatile key zeroization), and **algebraic effects** (`effect Random`, `effect on_evict`, `effect on_row`, `effect emit_diagnostic`, `WireLog`/`WireTrace`/`WireMetric`).
 
-## Complete Catalog (25 Packages)
+## Compiler building blocks
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [index_vec](index_vec/README.md) | `std` | Typed dense IDs, ranges, borrowed slices and side tables |
+| [arena_kit](arena_kit/README.md) | `std` | Stable chunks, string slabs, rollback and frozen access |
+| [intern_kit](intern_kit/README.md) | `std`, `index_vec` | Intern strings, values and ordered DAGs, including concurrent publication |
+| [source_map](source_map/README.md) | `std` | Source snapshots, line indexing and byte, scalar, UTF-16 and display coordinates |
+| [diagnostic](diagnostic/README.md) | `std`, `source_map` | Ariadne-style multi-file reports with labels, annotations and terminal colors |
+
+Run `luna test tests/bootstrap --sysroot library` for the
+[five-package example](../tests/bootstrap/src/lib.fl). It finds the same
+name in two Chinese source files and renders a diagnostic using both spans.
+[Renderer comparison](diagnostic/README.md#comparison-with-the-rust-renderer)
+explains how to compare the output with Ariadne 0.5.1.
+
+## Other selected packages
 
 ### 1. High-Performance Data Structures (5)
 | Package | Dependencies | Highlights |

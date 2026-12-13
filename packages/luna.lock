@@ -8,9 +8,31 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "aead_cipher"
 entry = "src/lib.fl"
-checksum = "sha256:687d0885873ab9e7bd318540d6a5bda908baf5c8c87828b820ad7549e5147690"
+checksum = "sha256:6536603ce9fda3ebd5c5f42265945c947af4a956db017131ad32e8f93b841c78"
 dependencies = [
   "crypto_hash = crypto_hash 0.1.0 (crypto_hash)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "arena_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "arena_kit"
+entry = "src/lib.fl"
+checksum = "sha256:2e594c051cdf85a45d110339f32e3d743ba1d3aa3d9e5dcbe35c73133e8d8b80"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "async_rt"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "async_rt"
+entry = "src/lib.fl"
+checksum = "sha256:7d7c13d4dc49c0afacc356d33fbf08d15ae5ea12967d86b59cd3d13a133cb3af"
+dependencies = [
   "std = std (sysroot)",
 ]
 
@@ -20,8 +42,9 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "bitset"
 entry = "src/lib.fl"
-checksum = "sha256:3c7b45956a4571a0df4b7579cd4c77f6932ceb1da89ea3c71f3d20b45655ca07"
+checksum = "sha256:425ccacdb25734e193e02257733703888ee7c531ea1e3d503b1e1c28e6cccce5"
 dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -31,7 +54,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "bloom_filter"
 entry = "src/lib.fl"
-checksum = "sha256:1de6a77668347c413caf6aed26e1a9cf90e320a0676f6d5be723ae053188dd98"
+checksum = "sha256:e1923822fe1835547fd2f8574d0c6397d5c306f5ea0d021018f13bc8c41a818f"
 dependencies = [
   "bitset = bitset 0.1.0 (bitset)",
   "std = std (sysroot)",
@@ -43,7 +66,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "btree"
 entry = "src/lib.fl"
-checksum = "sha256:a0a98b2aefcca31e666f88e41295096bb71716dd609c841146c6f1bec50376e8"
+checksum = "sha256:f19e26c41957927eac7f5c5f2dc21e93d1175c33214b883f61a7c1aed1c64d8b"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -54,7 +77,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "chrono_kit"
 entry = "src/lib.fl"
-checksum = "sha256:29f9d2e958b83ffc633b6d1a319c146659d1daa80f6c06560a66c5a6ca1914b9"
+checksum = "sha256:5dad70e1c910149a34215290110b2813e6ea12eebd43860126885c9f6f6c6eab"
 dependencies = [
   "datetime = datetime 0.1.0 (../ecosystem/datetime)",
   "std = std (sysroot)",
@@ -66,7 +89,7 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/cli"
 entry = "src/lib.fl"
-checksum = "sha256:deaf7818d65b592dc52e59d82d312437250495cef92aa764255e56f199b0af72"
+checksum = "sha256:035fc5b3112be45479eaaaa75d26c3144e2d48641fb91576e179ff51762360b8"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -77,7 +100,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "cli_kit"
 entry = "src/lib.fl"
-checksum = "sha256:dc30c77711f77252f45297fc684643fb38762de732d42491dc9d1112d985edf1"
+checksum = "sha256:77d2adf76aec1d95a8e0ece2dbb85b1bf6749ecb99e611cf5a3aa82c6057ac5f"
 dependencies = [
   "cli = cli 0.1.0 (../ecosystem/cli)",
   "std = std (sysroot)",
@@ -89,7 +112,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "codec_base"
 entry = "src/lib.fl"
-checksum = "sha256:921ea82a7eecc12bfbc3458a52df5729a44c428933aa6dc13ce82f0612a8e7f2"
+checksum = "sha256:290e6e46f8843c5ced1fb6927e96b4592301942f04b9bfae7d60a6f3661b1069"
 dependencies = [
   "encoding = encoding 0.1.0 (../ecosystem/encoding)",
   "std = std (sysroot)",
@@ -101,7 +124,7 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/compression"
 entry = "src/lib.fl"
-checksum = "sha256:097aa88b8a6f331dbd521ffb793dac0214491e2d552a011af5db7f3a4a84fa96"
+checksum = "sha256:476fbc2b2ff5354b914ff5a6a818bff9e04b5a95ae517e6d1bfecb877f3bc28c"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -112,7 +135,7 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/config"
 entry = "src/lib.fl"
-checksum = "sha256:c1c23324a3a984bc6180dd44d9e9f4d021a2d7585ccc5336c60056091726dffa"
+checksum = "sha256:0c8e8dde4f363e1cc82a8e3b5cd1670251659fbde96e62dea42d6195ea763c3f"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -123,7 +146,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "crypto_hash"
 entry = "src/lib.fl"
-checksum = "sha256:a402f7a161f7de9463cf3053cd839cfb5f47037240a9452724306839520950ce"
+checksum = "sha256:5bbee93d513961b0db52ac9d2beae5045e36a7784755af986206170ff9e9b77d"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -134,9 +157,10 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "csv_kit"
 entry = "src/lib.fl"
-checksum = "sha256:6c884efffaf24788b26344f85089834e2ca9a7ed6f126fbc6c1d65c21a91d927"
+checksum = "sha256:247db2effe6bf9c1cd4b635c91377caeb526b3f26e8d11c87d7d28b176dc91f0"
 dependencies = [
   "serialization = serialization 0.1.0 (../ecosystem/serialization)",
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -146,8 +170,20 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/datetime"
 entry = "src/lib.fl"
-checksum = "sha256:a3f3ef12c4a57900f7c0fd4d76287a538442c271e04e662c7110fe36efa10286"
+checksum = "sha256:8b318fe56b2e9d5786d2eecdd2933c66b0ab785cef802cabe85ced8932b5ca8e"
 dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "diagnostic"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "diagnostic"
+entry = "src/lib.fl"
+checksum = "sha256:ad95c87494d465b58fb4614e5f31fe8f9940064d7c504651d4e06ba9c0d32633"
+dependencies = [
+  "source_map = source_map 0.1.0 (source_map)",
   "std = std (sysroot)",
 ]
 
@@ -157,7 +193,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "diff_kit"
 entry = "src/lib.fl"
-checksum = "sha256:1ff8cc3c15e4e5a61313a6ee770ba7c5fed156ebed04c0eca27f95c007cdef86"
+checksum = "sha256:1d29815f8133f0e90a67e8b29769f04e9b6efa3180087ae03f09c52852b2937c"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -168,7 +204,7 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/encoding"
 entry = "src/lib.fl"
-checksum = "sha256:2c920ddaba0a92df2e8ab298825dbd81b60af7ef26a7e0ea97de5b6d14683160"
+checksum = "sha256:150dbe8040d60a6af65175da3a64e3d4de656d0af2f5ee9e63546f7b37798b61"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -179,8 +215,20 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "expr_parser"
 entry = "src/lib.fl"
-checksum = "sha256:08ddfe05816cfa1aeb184c921e200b9a8abe3ee08e3e72ec4fbb849fc4eb1759"
+checksum = "sha256:ef88750eefa2bf54f55b8c852d0488976da085110e1cac161de96c624d451a56"
 dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "fast_num"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "fast_num"
+entry = "src/lib.fl"
+checksum = "sha256:501be14f57c3966cd31e99288a68e2f9028e868f10990e98f32a8b3dfb3ff1fb"
+dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -190,8 +238,9 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "glob_match"
 entry = "src/lib.fl"
-checksum = "sha256:3aaa27ad95241d6a76992e6cbb321f2596e61f71cfe28e21c84073a9ba1afe47"
+checksum = "sha256:afdae50f2290731d2652b2c04394c7a6ff1cc0c144971f29d088bb403e26ccff"
 dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -201,7 +250,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "hash_kit"
 entry = "src/lib.fl"
-checksum = "sha256:121044b4d0959f8d6f49c361147e87af9f24c7bf5af2974550c7a83d2e3e64c2"
+checksum = "sha256:51849fb2d38684a305c3a09a9c1e806eea277c03f63d64c29a7acbe99a1a3058"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -212,8 +261,9 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "http_wire"
 entry = "src/lib.fl"
-checksum = "sha256:34c8883588e32e9c59fa3431728df5d1ff154e1851ae0a1bc613470b4d4cb744"
+checksum = "sha256:33c7957ba96560ac53e143bd635494029a6fcbe66e0952a02aaf42a901f47a13"
 dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
   "wire = wire 0.1.0 (../ecosystem/wire)",
 ]
@@ -224,9 +274,32 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "id_gen"
 entry = "src/lib.fl"
-checksum = "sha256:b2e39ab3a98fe02754c0e5e4fc336175a53a43aa182cf9161d13d871b50aafe8"
+checksum = "sha256:7d82df6002f290eca74a1ace57ad2c54aa8a9dbd1e828beb4c1a6fa052321679"
 dependencies = [
   "prng = prng 0.1.0 (prng)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "index_vec"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "index_vec"
+entry = "src/lib.fl"
+checksum = "sha256:77f8080a97fb408e27798d8cb18d59a3d644fa406fb3ea878d78eda9b66639d7"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "intern_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "intern_kit"
+entry = "src/lib.fl"
+checksum = "sha256:87bc8f95738990989ad91f9a1f1df7390b0b43909e8274615a299fe8cd50e31b"
+dependencies = [
+  "index_vec = index_vec 0.1.0 (index_vec)",
   "std = std (sysroot)",
 ]
 
@@ -236,9 +309,23 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "json_kit"
 entry = "src/lib.fl"
-checksum = "sha256:061b71966e1190df1722acb72fd5cb57abee1b701ff5067fcb9d837e15047a01"
+checksum = "sha256:667356587a1473cb6e8878a4f34bbdbce57201b2885dc0c5f3596ee94fc34573"
 dependencies = [
+  "fast_num = fast_num 0.1.0 (fast_num)",
   "serialization = serialization 0.1.0 (../ecosystem/serialization)",
+  "simd = simd 0.1.0 (simd)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "json_kit_neo"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "json_kit_neo"
+entry = "src/lib.fl"
+checksum = "sha256:ef039ad1b5d91f1a44cc0676d4e0143f2fdf18ea577515e496e293c1b06812c2"
+dependencies = [
+  "fast_num = fast_num 0.1.0 (fast_num)",
   "std = std (sysroot)",
 ]
 
@@ -248,7 +335,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "lru_cache"
 entry = "src/lib.fl"
-checksum = "sha256:0b9e00ab5ecc5001b8b78522f993f93b1b01518651d7d8dea41018930088241e"
+checksum = "sha256:4b27d44908cb35800d719d0ad26c490bcb00dc1e734b98e49d1b8d653c9bc155"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -259,7 +346,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "lz_compress"
 entry = "src/lib.fl"
-checksum = "sha256:3b94b1fa04dae6c26c46fc30a89f92a2328deb262889bbc0268a2a14d52f8c8a"
+checksum = "sha256:b00c4f72ad81243c5b478db2066a9488bd5bd2c6b6ebc09b8256dfe54df55dc9"
 dependencies = [
   "compression = compression 0.1.0 (../ecosystem/compression)",
   "std = std (sysroot)",
@@ -271,9 +358,10 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "math_linalg"
 entry = "src/lib.fl"
-checksum = "sha256:ffb729a51e22def35cc9bbf458bccbdb1a74cd9f31197c6365b6ea8b22d9122c"
+checksum = "sha256:faa598731682c0f2acb30488756251404bbba5b8b03056fb5b0cc41e4e60d6fd"
 dependencies = [
   "numerics = numerics 0.1.0 (../ecosystem/numerics)",
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -292,8 +380,9 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "observability"
 entry = "src/lib.fl"
-checksum = "sha256:9ee6ffd442386cf64bb63e7b7dc59ffca9da1470ba411a5c889455eaf4b3756d"
+checksum = "sha256:135bed9f5107d7b1992a4e043c028378eff3005a95867b948d0797297d1561ae"
 dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
   "telemetry = telemetry 0.1.0 (../ecosystem/telemetry)",
 ]
@@ -304,7 +393,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "prng"
 entry = "src/lib.fl"
-checksum = "sha256:4c010a5dc091a209fa391842e58f1e2a160befb84c52260596d2e965557ba0c8"
+checksum = "sha256:d0a015278f7e3fab8f5e5878d985910879267e778e6f3c70cfe7f99bf78a9d28"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -315,8 +404,9 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "regex_engine"
 entry = "src/lib.fl"
-checksum = "sha256:8eee337943a4321e784d98ea987ab87a651736f9e93660d3e1342d974febbc3e"
+checksum = "sha256:dc58cc1786ce5798e79321736123a1fca9db777aa9358888721e558ded3e54f4"
 dependencies = [
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
 ]
 
@@ -326,7 +416,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "semver_kit"
 entry = "src/lib.fl"
-checksum = "sha256:9dfb59a4fb24d5265c8561cbcec8ebed2c961323f70350c2a2a7c905c7c3c3e4"
+checksum = "sha256:29e1b900403f1767e33b367de23291447c6d94379c59945a19f6573800729a34"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -337,7 +427,116 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/serialization"
 entry = "src/lib.fl"
-checksum = "sha256:a65baf30e35fc419ce14f3bdb5f639a8e00186cd23b20c5396c95c6baf9034be"
+checksum = "sha256:86508a6689be94d2268fb3fabc797fbe17fe41e63ce0f1d70863f17c792c9e67"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "silver_draw"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_draw"
+entry = "src/lib.fl"
+checksum = "sha256:c7f45ceae580ccd3f061e3b37df4d877337e5873bd20b79da37e9e41bf9ea4ba"
+dependencies = [
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_raster = silver_raster 0.1.0 (silver_raster)",
+  "silver_text = silver_text 0.1.0 (silver_text)",
+  "std = std (sysroot)",
+  "vk_kit = vk_kit 0.1.0 (vk_kit)",
+  "wgpu_kit = wgpu_kit 0.1.0 (wgpu_kit)",
+]
+
+[[package]]
+name = "silver_gui"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_gui"
+entry = "src/lib.fl"
+checksum = "sha256:1e8a39a87b31f5edca5a148196274d94a6932bb9d01b1da8300e43559aac2812"
+dependencies = [
+  "async_rt = async_rt 0.1.0 (async_rt)",
+  "silver_draw = silver_draw 0.1.0 (silver_draw)",
+  "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_raster = silver_raster 0.1.0 (silver_raster)",
+  "silver_text = silver_text 0.1.0 (silver_text)",
+  "silver_window = silver_window 0.1.0 (silver_window)",
+  "std = std (sysroot)",
+  "wgpu_kit = wgpu_kit 0.1.0 (wgpu_kit)",
+]
+
+[[package]]
+name = "silver_i18n"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_i18n"
+entry = "src/lib.fl"
+checksum = "sha256:61c4d995ee5e604839224ed342f3fe081a35b0fbc7cfc5d161d0f9cc6a848b25"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "silver_layout"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_layout"
+entry = "src/lib.fl"
+checksum = "sha256:80e6f03e8e7ab078787787d5f87df0ffc64e85053942949e9205ded510fdd03d"
+dependencies = [
+  "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
+  "soa_kit = soa_kit 0.1.0 (soa_kit)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "silver_raster"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_raster"
+entry = "src/lib.fl"
+checksum = "sha256:2feb7b7b67a291295df16fb95d945487129bd4e1abcfb70eb15cac513e0e94a1"
+dependencies = [
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_text = silver_text 0.1.0 (silver_text)",
+  "std = std (sysroot)",
+  "wgpu_kit = wgpu_kit 0.1.0 (wgpu_kit)",
+]
+
+[[package]]
+name = "silver_text"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_text"
+entry = "src/lib.fl"
+checksum = "sha256:96d5e75247e17412771650ae5327155c733a4a7f6bbd33f7a46fbd3c14850a09"
+dependencies = [
+  "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "silver_window"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_window"
+entry = "src/lib.fl"
+checksum = "sha256:2b671b744799966126a358293542e94fe64545ef8411b6a2acb174b08f125f2c"
+dependencies = [
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "simd"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "simd"
+entry = "src/lib.fl"
+checksum = "sha256:93275e97d1ba4d871149ca93db8a70cb32ff945a541a5c380babe49a08b93693"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -348,7 +547,40 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "slot_map"
 entry = "src/lib.fl"
-checksum = "sha256:70e5c2de2604a5e5852d98415196c38ebb518eea42aa4daa43d81fa4c5851f5d"
+checksum = "sha256:9a124f3e23f489dae99bc5683825178dcf4926d9a780a0918115814814e95b94"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "small_vec"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "small_vec"
+entry = "src/lib.fl"
+checksum = "sha256:49ab41c5c8688e81d6361543ce80cf5c135618cf0b1322b5280507f360e5af6a"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "soa_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "soa_kit"
+entry = "src/lib.fl"
+checksum = "sha256:d1a29bec154af04d588f5c3747483b708c9efa6630574b6511d1f731b3f23bbc"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "source_map"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "source_map"
+entry = "src/lib.fl"
+checksum = "sha256:c0bb3f4af190d3fdadda2e3e6b2cf2a49cb43eeac9cb18c83d49ab35437e1f76"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -359,8 +591,19 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/telemetry"
 entry = "src/lib.fl"
-checksum = "sha256:c2beb460706705f3a788c453148ce9be993b31b41220ca242fe48c40e9fa5723"
+checksum = "sha256:b38be0fa80dfddcc4855f7cc5040d76cd4d208a17bfcc42bb2511044b5308a10"
 dependencies = []
+
+[[package]]
+name = "thin_vec"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "thin_vec"
+entry = "src/lib.fl"
+checksum = "sha256:f8f67c310f45427e170e5df15907ec55f9a500a41d3ea5dbd42dc230dc78f92c"
+dependencies = [
+  "std = std (sysroot)",
+]
 
 [[package]]
 name = "toml_cfg"
@@ -368,10 +611,61 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "toml_cfg"
 entry = "src/lib.fl"
-checksum = "sha256:922d96a7421c47ebcd9c3b0fe5fc07afd6553f5417b7662bbcd83b00cd71de3f"
+checksum = "sha256:cfc6cf30af5f389f3a35199a4225e3a93679df62397ec5484d9b46ce8c7ab80a"
 dependencies = [
   "config = config 0.1.0 (../ecosystem/config)",
+  "simd = simd 0.1.0 (simd)",
   "std = std (sysroot)",
+]
+
+[[package]]
+name = "uring_rt"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "uring_rt"
+entry = "src/lib.fl"
+checksum = "sha256:abbef7673f1caa852e6b5f95f837374a7dd12a9fedde0c4acb46ea6bd5fd72da"
+dependencies = [
+  "async_rt = async_rt 0.1.0 (async_rt)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "vk_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "vk_kit"
+entry = "src/lib.fl"
+checksum = "sha256:e3a16bdbcd6bcd318e9ad16581c41f4dbc9b3640b5fdf8b7d127a2b66b7b837d"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "web_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "web_kit"
+entry = "src/lib.fl"
+checksum = "sha256:ed2c7f16c2534cc21582c82926bcfd68853988e1ebba919a024efda6d6ec2edb"
+dependencies = [
+  "async_rt = async_rt 0.1.0 (async_rt)",
+  "http_wire = http_wire 0.1.0 (http_wire)",
+  "json_kit_neo = json_kit_neo 0.1.0 (json_kit_neo)",
+  "std = std (sysroot)",
+  "uring_rt = uring_rt 0.1.0 (uring_rt)",
+]
+
+[[package]]
+name = "wgpu_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "wgpu_kit"
+entry = "src/lib.fl"
+checksum = "sha256:7ac1e857c4413008571a275bc2e15099a3d167953d73239fca93b9ba8e8d7440"
+dependencies = [
+  "std = std (sysroot)",
+  "vk_kit = vk_kit 0.1.0 (vk_kit)",
 ]
 
 [[package]]
@@ -380,7 +674,7 @@ namespace = "lang.flurry"
 version = "0.1.0"
 path = "../ecosystem/wire"
 entry = "src/lib.fl"
-checksum = "sha256:8de2141bf9b98eec1f5824879fbaa7f1511e9174406d6c9e937b9ef5d45152b8"
+checksum = "sha256:64f7bd1d72b399196da4e5ffb31a08ed0563095f4071c113f5a17766ca9a4dec"
 dependencies = [
   "std = std (sysroot)",
 ]
