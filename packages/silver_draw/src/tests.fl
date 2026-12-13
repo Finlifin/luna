@@ -5,6 +5,15 @@ use backend.{
     WaylandAccelFlags,
 };
 use primitives.{LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack};
+use sdf_pipeline.{
+    SDF_FLAG_HAS_BORDER,
+    SDF_FLAG_OKLCH_GRADIENT,
+    SDF_FLAG_TRACK1_SPRING,
+    SDF_KIND_GLYPH,
+    SDF_KIND_SHADOW,
+    SDF_KIND_SQUIRCLE,
+    SdfInstance,
+};
 use silver_layout.{CornerRadii, Rect, Vec2, f32_abs};
 use silver_raster.{FillStyle, OklchColor};
 use silver_text.{GlyphAtlas, TextShaper, TextStyle};
@@ -113,6 +122,33 @@ test silver_draw_vulkan_first_and_wgpu_fallback_dispatch {
     check(sub.pass_count == 3usize);
     check(sub.sync2_barrier_count >= 2usize);
     check(sub.draw_commands_executed == 4usize);
+    check(sub.instanced_draw_calls == 1u32);
+    check(sub.instanced_sdf_count >= 4usize);
+    check(sub.ssbo_bytes == sub.instanced_sdf_count * Type.size_of(SdfInstance));
+    check(Type.size_of(SdfInstance) == 144usize);
+
+    -- Verify single-pass SSBO batch records (shadow + spring-shifted squircle + glyphs)
+    let batch = preferred.last_sdf_batch();
+    check(batch.instance_count() == sub.instanced_sdf_count);
+    check(batch.instance_at(0usize).kind() == SDF_KIND_SHADOW);
+    let q_inst = batch.instance_at(1usize);
+    check(q_inst.kind() == SDF_KIND_SQUIRCLE);
+    check_near(q_inst.bounds_x(), 20.0f32, 0.2f32);
+    check(builtin.math.bit_and(q_inst.flags(), SDF_FLAG_HAS_BORDER) != 0u32);
+    check(builtin.math.bit_and(q_inst.flags(), SDF_FLAG_OKLCH_GRADIENT) != 0u32);
+    check(builtin.math.bit_and(q_inst.flags(), SDF_FLAG_TRACK1_SPRING) != 0u32);
+    check(batch.instance_at(2usize).kind() == SDF_KIND_GLYPH);
+
+    -- Verify off-damage culling inside instanced SDF batcher
+    let off_sub = fallback.submit_frame(
+        stream.ref,
+        atlas.ref,
+        Rect.new(0.0f32, 0.0f32, 4.0f32, 4.0f32),
+    )! {
+        _ => { check(false); return; },
+    };
+    check(off_sub.culled_primitives >= 2usize);
+    check(off_sub.instanced_sdf_count < sub.instanced_sdf_count);
 
     -- Verify the Track-1 spring shifted the quad from x=8..64 to x=20..76!
     let bg_px = preferred.pixel_srgb(2u32, 2u32);

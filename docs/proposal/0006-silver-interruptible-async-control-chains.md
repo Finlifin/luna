@@ -1,6 +1,6 @@
 # Proposal 0006: Silver GUI 灵活异步控制链设计（可中断动画、手势切换与零样板交互）
 
-- **状态**：Approved Architecture Design
+- **状态**：Implemented (Core Control Chains, Retained Diff Patch, Instanced SDF Batcher & 10K Pooled Widgets Verified)
 - **日期**：2026-12-13
 - **关联提案**：
   - [Proposal 0004: 完全无 TLS 效应 ABI、OSDCU 跨栈直链冷态展开与有界栈上界反射](0004-zero-tls-effect-abi-and-osdc-unwinding.md)
@@ -181,3 +181,20 @@ fn interruptible_card(
 构建一个**“高密度可中断交互面板 + 实时并发控制树可视化”**桌面 Demo：
 - 同屏展示多个可随时半空打断/反向抓取的物理弹簧卡片、防抖实时检索栏（带可取消加载动画）与 **10,000+ 挂载组件协程实例**；
 - 右侧面板实时渲染 `task_tree_snapshot` 与活动栈池统计（展示“点击打断动画 -> 旧任务纳秒级取消 + 速度无缝接力 + 活跃 `ActiveAnimGuard` 计数严丝合缝归零 + 10,000 组件仅占数 MB 栈内存”）。
+
+---
+
+## 5. 实现与验证记录
+
+1. **统一异步控制链原语与四大范式（`packages/silver_gui/src/control_chain.fl` + `runtime.fl`）**：
+   - 落地 `FrameTick`、`SilverLoopOps`（`async next_vsync` / `async next_event`）、`render_dirty`、`run_spring` / `run_spring_2d`、`SpringState` / `SpringState2D`、`ActiveAnimGuard`（OSDCU 安全计数守卫）、零堆分配栈驻 `SyncWaitNode` 广播 `VsyncHub`（静止时 `vsync_waiter_count() == 0`，0 帧唤醒）以及 `SilverLoopDriver`。
+   - 完整实现并验证四大标志性控制链：`interruptible_spring_card`（半空点击打断 + 速度无缝交接）、`multi_phase_gesture_card`（300ms 长按判定 -> 实时拖拽 -> 回弹半空再抓取）、`debounced_search_controller`（150ms 防抖 + 在飞检索/微光动画级联取消 + 结构化杜绝过期响应覆盖）及 `nested_panel_controller`（嵌套组件卸载 OSDCU LIFO 级联清理）。
+   - `StackInstance.spawn_on_pool<P>` 通过 Zero-TLS `.use(pool)` 接入 `BoundedStackPool<slot_bytes>`，端到端实测 **10,000 个同时挂载的 `StackInstance` 组件协程** 与实时动画控制链共存并 0 泄漏回收全部槽位（`active_slots() == 0`）。
+2. **编译器与运行时通用能力补齐**：
+   - 在 `compiler/luna/src/host/fcu_continuations.rs`、`fcu_iir`、`builtin` 与 `packages/async_rt/src/runtime.fl` 落地 **O(1) 不可变祖先 Handler 快照**（`ExecCtx.ancestor_ev` + `flurry_ev_capture_slice` / `flurry_ev_swap_ancestor` / `flurry_ev_lookup`），支持同一 `LocalRuntime` 上多个隔离 `SilverLoopDriver` 及其嵌套 `async` 子任务零 TLS 继承外层处理器。
+   - 修复 `fcu_elab` 中 `elaborate_as_async_thunk` 保留外层函数效应行与 `OwnedExprKind::SelfValue` 闭包捕获，修复 `fcu_verify` 中 `ExprView::Closure` 的 `effect_handler_min_scope_depth` 重置，并将 `async_rt` 侵入式就绪队列升级为双向链表（`ready_unlink`）以支持取消就绪态任务时 O(1) 摘链。
+3. **保留 `LayoutScene` 差量 Patch（`packages/silver_gui/src/app.fl`）**：
+   - `SilverApp` 升级为拓扑匹配原位差量 Patch + `DirtyMask` 门控 `render_if_dirty`：静态干净帧 0 DSL 构建、0 布局、0 重绘；纯视觉变更（如进度条/弹簧帧更新）0 布局重算；文本/样式变更原位更新保留 `LayoutScene`；拓扑变更自动回退重建。
+4. **单 Pass Instanced Analytic-SDF 批处理管线（`packages/silver_draw/src/sdf_pipeline.fl` + `backend.fl`）**：
+   - 落地 144 字节（`9 x vec4` std430 对齐）零指针 `SdfInstance` POD、可复用 `SdfInstanceBatch`（剪裁栈求交、视口/脏区剔除、Track-1 弹簧偏移烘焙、Vulkan 1.3 `VkBufferCreateInfo` / `VkRenderingInfo` / `VkImageMemoryBarrier2` 与单次 instanced draw 计划 `instanced_draw_calls == 1`），同时保留 `silver_raster.RasterCanvas` 黄金帧像素对照。
+   - 注：真实 GPU 物理队列提交（`vkCreateDevice` / SPIR-V 着色器模块 / Wayland Swapchain 呈现）与交互桌面窗口主程序留作后续宿主图形集成任务。

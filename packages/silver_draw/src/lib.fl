@@ -4,6 +4,7 @@
 -}
 pub mod backend;
 pub mod primitives;
+pub mod sdf_pipeline;
 mod tests;
 
 pub use backend.{
@@ -25,4 +26,20 @@ pub use primitives.{
     QuadPrimitive,
     ShadowPrimitive,
     SpringTrack,
+};
+pub use sdf_pipeline.{
+    SDF_FLAG_COLOR_GLYPH,
+    SDF_FLAG_HAS_BORDER,
+    SDF_FLAG_HDR_BLOOM,
+    SDF_FLAG_LINEAR_GRADIENT,
+    SDF_FLAG_OKLCH_GRADIENT,
+    SDF_FLAG_TRACK1_SPRING,
+    SDF_KIND_BEZIER,
+    SDF_KIND_GLYPH,
+    SDF_KIND_QUAD,
+    SDF_KIND_SHADOW,
+    SDF_KIND_SQUIRCLE,
+    SdfInstance,
+    SdfInstanceBatch,
+    SdfPassPlan,
 };

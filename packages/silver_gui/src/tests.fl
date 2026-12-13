@@ -777,3 +777,124 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     check(app.full_rebuilds() == 2u64);
     check(app.layout_passes() == 1u64);
 }
+
+test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
+    -- Proposal 0006 §4.2 Flagship Scenario:
+    -- 1. Mount 10,000 concurrent Layer-1 StackInstance widget coroutines on a
+    --    contiguous BoundedStackPool via Zero-TLS `.use(pool)`.
+    -- 2. Concurrently drive an interruptible spring card + debounced search bar
+    --    with mid-flight OSDCU interruption and live TaskTreeSnapshot telemetry.
+    -- 3. Render live spring progress into SilverApp's retained LayoutScene
+    --    differential patcher + single-pass Instanced Analytic-SDF batcher!
+    var pool = BoundedStackPool<8192usize>.new(2048usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var total_clicks: u64 = 0u64;
+    let tc = total_clicks.ref;
+
+    do {
+        var widgets = Vec<StackInstance>.new();
+        for i in 0usize..10000usize {
+            let inst = StackInstance.spawn_on_pool<BoundedStackPool<8192usize>>(
+                WidgetId.from_index(i),
+                pool.ref,
+                || counter_widget(tc)#,
+            );
+            widgets.push(inst);
+        }
+        check(pool.active_slots() == 10000usize);
+        -- Deliver clicks to a 256-widget interactive slice while all 10,000 stay mounted
+        for i in 0usize..256usize {
+            check(widgets[i * 39usize].send(WidgetEvent.click));
+        }
+        check(tc.* == 256u64);
+
+        -- Drive live interruptible spring + retained SilverApp single-pass SDF rendering
+        let cfg = window_config {
+            title: "Silver Flagship Control-Chain Dashboard",
+            width: 320u32,
+            height: 200u32,
+            scale_factor: 1.0f32,
+            target_hz: 60u32,
+        };
+        let dark = Theme.silver_dark();
+        var app = SilverApp.new_wgpu_fallback(cfg, dark)! { _ => { check(false); return; } };
+        let app_p = app.ref;
+        var rt = LocalRuntime.new_virtual();
+        var driver = SilverLoopDriver.new(32usize);
+        let drv = driver.ref;
+        var spring = SpringState.at_rest(0.0f32);
+        let sp = spring.ref;
+        var tel = SpringCardTelemetry.new();
+        let tp = tel.ref;
+
+        let _ = rt.block_on<void>(|| {
+            drv.run_component<void>(|| {
+                let _ = do {
+                    let card = spawn_card_task()#;
+                    yield_rounds(4usize)#;
+
+                    -- Frame 1: initial mount at pos = 0.0
+                    let v0 = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
+                        theme_ctx() => dark,
+                    };
+                    let s0 = app_p.render_tree(v0, null)! { _ => { check(false); return; } };
+                    check(s0.instanced_draw_calls == 1u32);
+                    check(s0.instanced_sdf_count >= 5usize);
+                    check(app_p.full_rebuilds() == 1u64);
+
+                    -- Click to expand, animate 5 frames, render visual-only incremental patches
+                    check(drv.push_event(WidgetEvent.click));
+                    yield_rounds(6usize)#;
+                    var ts: u64 = 0u64;
+                    for _ in 0usize..5usize {
+                        ts = ts + 16_666_667u64;
+                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                        yield_rounds(4usize)#;
+                        let vf = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
+                            theme_ctx() => dark,
+                        };
+                        let sf = app_p.render_tree(vf, null)! { _ => { check(false); return; } };
+                        check(sf.instanced_draw_calls == 1u32);
+                    }
+                    -- All 5 animated frames patched visually with ZERO layout recalculations!
+                    check(app_p.full_rebuilds() == 1u64);
+                    check(app_p.layout_passes() == 1u64);
+                    check(app_p.incremental_patches() == 5u64);
+                    check(app_p.layout_skipped_frames() == 5u64);
+
+                    -- Mid-air interrupt + settle -> 0 active animations, 0 VSync waiters
+                    check(drv.push_event(WidgetEvent.click));
+                    yield_rounds(6usize)#;
+                    check(tp.interruptions.* == 1u32);
+                    for _ in 0usize..120usize {
+                        if drv.active_anims() == 0u32 {
+                            break;
+                        }
+                        ts = ts + 16_666_667u64;
+                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                        yield_rounds(4usize)#;
+                    }
+                    check(drv.active_anims() == 0u32);
+                    check(drv.vsync_waiter_count() == 0usize);
+
+                    check(drv.push_event(WidgetEvent.unmount));
+                    card.await
+                }# {
+                    async spawn_card_task() => {
+                        interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                    },
+                };
+            })#;
+        });
+        let snap = rt.snapshot();
+        check(snap.active_tasks() == 0usize);
+        check(snap.timers_active() == 0usize);
+        check(snap.tasks_spawned() >= 20u64);
+    };
+    -- Dropping all 10,000 mounted StackInstance coroutines reclaims every slab slot!
+    check(pool.active_slots() == 0usize);
+}

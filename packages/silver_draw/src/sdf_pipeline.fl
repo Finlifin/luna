@@ -1,0 +1,473 @@
+{-
+    Proposal 0006 §4.1 — Single-Pass Vulkan 1.3 Instanced Analytic-SDF Pipeline.
+
+    Compiles a POD `PrimitiveStream` into a contiguous std430 SSBO `SdfInstance`
+    array + Vulkan 1.3 Dynamic Rendering & Synchronization2 pass descriptors,
+    reducing arbitrary UI scenes (shadows, rounded quads, squircles, glyphs,
+    and quadratic Beziers) to a SINGLE instanced GPU draw call
+    (`vkCmdDraw(6, instance_count, 0, 0)`).
+
+    Features:
+    - Zero-pointer 144-byte (`9 x vec4` std430-aligned) `SdfInstance` POD records.
+    - Hierarchical clip-stack intersection & damage/viewport frustum culling.
+    - Track-1 damped-spring presentation offsets baked directly into instance bounds.
+    - Reuses internal `Vec` capacity across frames (0 heap reallocations after warmup).
+-}
+use builtin.math.{bit_or, wrapping_shl};
+use primitives.{DrawCmd, PrimitiveStream};
+use silver_layout.{Rect, Vec2, f32_max, f32_min};
+use silver_raster.FillStyle;
+use std.collections.Vec;
+use std.prelude.*;
+use vk_kit.{
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_2_NONE,
+    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_2_NONE,
+    VkBufferCreateInfo,
+    VkClearColorValue,
+    VkExtent2D,
+    VkImage,
+    VkImageMemoryBarrier2,
+    VkImageView,
+    VkOffset2D,
+    VkRect2D,
+    VkRenderingAttachmentInfo,
+    VkRenderingInfo,
+};
+use wgpu_kit.LinearColor;
+
+pub const SDF_KIND_QUAD: u32 = 0u32;
+pub const SDF_KIND_SQUIRCLE: u32 = 1u32;
+pub const SDF_KIND_SHADOW: u32 = 2u32;
+pub const SDF_KIND_GLYPH: u32 = 3u32;
+pub const SDF_KIND_BEZIER: u32 = 4u32;
+
+pub const SDF_FLAG_HAS_BORDER: u32 = 1u32;
+pub const SDF_FLAG_LINEAR_GRADIENT: u32 = 2u32;
+pub const SDF_FLAG_OKLCH_GRADIENT: u32 = 4u32;
+pub const SDF_FLAG_HDR_BLOOM: u32 = 8u32;
+pub const SDF_FLAG_TRACK1_SPRING: u32 = 16u32;
+pub const SDF_FLAG_COLOR_GLYPH: u32 = 32u32;
+
+{-
+    144-byte (`9 x vec4` std430-aligned) zero-pointer GPU SSBO instance record
+    for Silver's single-pass instanced Analytic-SDF vertex/fragment shader.
+-}
+pub struct SdfInstance {
+    bounds: Array<f32, 4>,       -- [x, y, width, height]
+    radii: Array<f32, 4>,        -- [top_left, top_right, bottom_right, bottom_left]
+    color_a: Array<f32, 4>,      -- linear RGBA primary / gradient start
+    color_b: Array<f32, 4>,      -- linear RGBA secondary / gradient end
+    border_color: Array<f32, 4>, -- linear RGBA border color
+    clip_rect: Array<f32, 4>,    -- [min_x, min_y, max_x, max_y]
+    grad_pts: Array<f32, 4>,     -- [p0.x, p0.y, p1.x, p1.y] or bezier endpoints
+    params: Array<f32, 4>,       -- [border_width, blur_radius, spread, stroke_or_opacity]
+    meta: Array<u32, 4>,         -- [kind, flags, atlas_xy_packed, atlas_wh_packed]
+}
+
+derive Clone, Copy, Debug for SdfInstance;
+
+impl SdfInstance {
+    pub fn kind(self) -> u32 { self.meta[0usize].* }
+    pub fn flags(self) -> u32 { self.meta[1usize].* }
+    pub fn bounds_x(self) -> f32 { self.bounds[0usize].* }
+    pub fn bounds_y(self) -> f32 { self.bounds[1usize].* }
+    pub fn bounds_w(self) -> f32 { self.bounds[2usize].* }
+    pub fn bounds_h(self) -> f32 { self.bounds[3usize].* }
+}
+
+pure fn pack_u16_pair(hi: u32, lo: u32) -> u32 {
+    let h = wrapping_shl(hi, 16u32);
+    bit_or(h, lo)
+}
+
+pure fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = f32_max(a.x, b.x);
+    let y0 = f32_max(a.y, b.y);
+    let x1 = f32_min(a.right(), b.right());
+    let y1 = f32_min(a.bottom(), b.bottom());
+    let w = f32_max(0.0f32, x1 - x0);
+    let h = f32_max(0.0f32, y1 - y0);
+    Rect.new(x0, y0, w, h)
+}
+
+pure fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.width > 0.0f32
+        and a.height > 0.0f32
+        and b.width > 0.0f32
+        and b.height > 0.0f32
+        and a.x < b.right()
+        and a.right() > b.x
+        and a.y < b.bottom()
+        and a.bottom() > b.y
+}
+
+pure fn color_to_vec4(c: LinearColor) -> Array<f32, 4> {
+    [c.r, c.g, c.b, c.a]
+}
+
+{-
+    Vulkan 1.3 single-pass Dynamic Rendering + Sync2 + SSBO upload plan
+    synthesized by `SdfInstanceBatch.compile_stream`.
+-}
+pub struct SdfPassPlan {
+    clear_color: LinearColor,
+    ssbo_usage: u32,
+    render_x: i32,
+    render_y: i32,
+    render_w: u32,
+    render_h: u32,
+    vertex_count: u32,
+    instance_count: u32,
+    draw_call_count: u32,
+    culled_count: usize,
+    ssbo_bytes: usize,
+}
+
+derive Clone, Copy for SdfPassPlan;
+
+impl SdfPassPlan {
+    pub pure fn vertex_count(self) -> u32 { self.vertex_count }
+    pub pure fn instance_count(self) -> u32 { self.instance_count }
+    pub pure fn draw_call_count(self) -> u32 { self.draw_call_count }
+    pub pure fn culled_count(self) -> usize { self.culled_count }
+    pub pure fn ssbo_bytes(self) -> usize { self.ssbo_bytes }
+
+    pub pure fn ssbo_create_info(self) -> VkBufferCreateInfo {
+        VkBufferCreateInfo.exclusive(
+            if self.ssbo_bytes == 0usize { 144u64 } else { self.ssbo_bytes.as(u64) },
+            self.ssbo_usage,
+        )
+    }
+
+    pub pure fn acquire_barrier(self, image: VkImage) -> VkImageMemoryBarrier2 {
+        VkImageMemoryBarrier2.transition(
+            image,
+            VK_PIPELINE_STAGE_2_NONE,
+            VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        )
+    }
+
+    pub pure fn present_barrier(self, image: VkImage) -> VkImageMemoryBarrier2 {
+        VkImageMemoryBarrier2.transition(
+            image,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_NONE,
+            VK_ACCESS_2_NONE,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        )
+    }
+
+    pub fn build_rendering_info(
+        *self,
+        color_view: VkImageView,
+        out_attachment: *VkRenderingAttachmentInfo,
+    ) -> VkRenderingInfo {
+        let cc = self.clear_color.*;
+        let vk_clear = VkClearColorValue { r: cc.r, g: cc.g, b: cc.b, a: cc.a };
+        out_attachment.* = VkRenderingAttachmentInfo.color_clear(color_view, vk_clear);
+        let area = VkRect2D {
+            offset: VkOffset2D { x: self.render_x.*, y: self.render_y.* },
+            extent: VkExtent2D { width: self.render_w.*, height: self.render_h.* },
+        };
+        VkRenderingInfo.single_color(
+            area,
+            unsafe { builtin.mem.ptr_addr(out_attachment) },
+        )
+    }
+}
+
+{-
+    Reusable per-frame instanced Analytic-SDF batch builder.
+    Retains backing `Vec` allocations across frames for zero-allocation steady-state
+    120-240 FPS animation submission.
+-}
+pub struct SdfInstanceBatch {
+    instances: Vec<SdfInstance>,
+    clip_stack: Vec<Rect>,
+    last_plan: ?SdfPassPlan,
+}
+
+impl SdfInstanceBatch {
+    pub fn new() -> Self {
+        SdfInstanceBatch {
+            instances: Vec<SdfInstance>.new(),
+            clip_stack: Vec<Rect>.new(),
+            last_plan: null,
+        }
+    }
+
+    pub fn clear(*self) {
+        self.instances.clear();
+        self.clip_stack.clear();
+    }
+
+    pub fn instance_count(*self) -> usize { self.instances.len() }
+
+    pub fn instance_at(*self, idx: usize) -> SdfInstance {
+        self.instances[idx].*
+    }
+
+    pub fn ssbo_bytes(*self) -> usize {
+        self.instances.len() * Type.size_of(SdfInstance)
+    }
+
+    pub fn last_plan(*self) -> ?SdfPassPlan {
+        self.last_plan.*
+    }
+
+    fn current_clip(*self, base: Rect) -> Rect {
+        let n = self.clip_stack.len();
+        if n == 0usize {
+            base
+        } else {
+            self.clip_stack[n - 1usize].*
+        }
+    }
+
+    {-
+        Compile `stream` into a flat std430 `SdfInstance` SSBO batch and a
+        Vulkan 1.3 Dynamic Rendering single-pass draw plan.
+    -}
+    pub fn compile_stream(
+        *self,
+        stream: *PrimitiveStream,
+        viewport_w: u32,
+        viewport_h: u32,
+        damage_rect: ?Rect,
+        frame_number: u64,
+    ) -> SdfPassPlan {
+        self.clear();
+        let vp_rect = Rect.new(0.0f32, 0.0f32, viewport_w.as(f32), viewport_h.as(f32));
+        let active_region = damage_rect match {
+            dr? => intersect_rect(vp_rect, dr),
+            null => vp_rect,
+        };
+        var clear_col = LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32);
+        var culled: usize = 0usize;
+
+        let cmd_count = stream.command_count();
+        for i in 0usize..cmd_count {
+            let cmd = stream.command_at(i);
+            let cur_clip = self.current_clip(active_region);
+            cmd match {
+                .clear(c) => {
+                    clear_col = c;
+                },
+                .push_clip(r) => {
+                    let next_clip = intersect_rect(cur_clip, r);
+                    self.clip_stack.push(next_clip);
+                },
+                .pop_clip => {
+                    let _ = self.clip_stack.pop();
+                },
+                .shadow(sh) => {
+                    let pad = sh.blur_radius * 2.0f32 + f32_max(0.0f32, sh.spread);
+                    let srect = Rect.new(
+                        sh.bounds.x + sh.offset.x - pad,
+                        sh.bounds.y + sh.offset.y - pad,
+                        sh.bounds.width + pad * 2.0f32,
+                        sh.bounds.height + pad * 2.0f32,
+                    );
+                    if not rects_overlap(srect, cur_clip) {
+                        culled = culled + 1usize;
+                    } else {
+                        self.instances.push(SdfInstance {
+                            bounds: [
+                                sh.bounds.x + sh.offset.x,
+                                sh.bounds.y + sh.offset.y,
+                                sh.bounds.width,
+                                sh.bounds.height,
+                            ],
+                            radii: [
+                                sh.radii.top_left,
+                                sh.radii.top_right,
+                                sh.radii.bottom_right,
+                                sh.radii.bottom_left,
+                            ],
+                            color_a: color_to_vec4(sh.color),
+                            color_b: color_to_vec4(sh.color),
+                            border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                            clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                            grad_pts: [sh.offset.x, sh.offset.y, 0.0f32, 0.0f32],
+                            params: [0.0f32, sh.blur_radius, sh.spread, 1.0f32],
+                            meta: [SDF_KIND_SHADOW, 0u32, 0u32, 0u32],
+                        });
+                    }
+                },
+                .quad(q) => {
+                    let qf = q.flags;
+                    if qf.occluded {
+                        culled = culled + 1usize;
+                    } else {
+                        let pres = stream.presentation_for_slot(q.spring_slot, frame_number);
+                        let moved = pres.transform_rect(q.bounds);
+                        if not rects_overlap(moved, cur_clip) {
+                            culled = culled + 1usize;
+                        } else {
+                            let kind = if qf.use_squircle { SDF_KIND_SQUIRCLE } else { SDF_KIND_QUAD };
+                            var flags: u32 = 0u32;
+                            if qf.has_border {
+                                flags = bit_or(flags, SDF_FLAG_HAS_BORDER);
+                            }
+                            if qf.hdr_bloom {
+                                flags = bit_or(flags, SDF_FLAG_HDR_BLOOM);
+                            }
+                            if qf.compositor_track1 {
+                                flags = bit_or(flags, SDF_FLAG_TRACK1_SPRING);
+                            }
+
+                            var ca = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            var cb = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            var gp = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            q.fill match {
+                                .solid(c) => {
+                                    ca = color_to_vec4(c);
+                                    cb = ca;
+                                },
+                                .linear_gradient(c0, c1, p0, p1) => {
+                                    flags = bit_or(flags, SDF_FLAG_LINEAR_GRADIENT);
+                                    ca = color_to_vec4(c0);
+                                    cb = color_to_vec4(c1);
+                                    gp = [p0.x, p0.y, p1.x, p1.y];
+                                },
+                                .oklch_gradient(o0, o1, p0, p1) => {
+                                    flags = bit_or(flags, SDF_FLAG_OKLCH_GRADIENT);
+                                    ca = color_to_vec4(o0.to_linear());
+                                    cb = color_to_vec4(o1.to_linear());
+                                    gp = [p0.x, p0.y, p1.x, p1.y];
+                                },
+                            };
+
+                            self.instances.push(SdfInstance {
+                                bounds: [moved.x, moved.y, moved.width, moved.height],
+                                radii: [
+                                    q.radii.top_left,
+                                    q.radii.top_right,
+                                    q.radii.bottom_right,
+                                    q.radii.bottom_left,
+                                ],
+                                color_a: ca,
+                                color_b: cb,
+                                border_color: color_to_vec4(q.border_color),
+                                clip_rect: [
+                                    cur_clip.x,
+                                    cur_clip.y,
+                                    cur_clip.right(),
+                                    cur_clip.bottom(),
+                                ],
+                                grad_pts: gp,
+                                params: [
+                                    if qf.has_border { q.border_width } else { 0.0f32 },
+                                    0.0f32,
+                                    0.0f32,
+                                    pres.opacity,
+                                ],
+                                meta: [kind, flags, 0u32, 0u32],
+                            });
+                        }
+                    }
+                },
+                .text_run(run_idx, origin, color) => {
+                    let tl = stream.text_run_at(run_idx);
+                    let gcount = tl.glyph_count();
+                    let col4 = color_to_vec4(color);
+                    for gi in 0usize..gcount {
+                        let pg = tl.glyph_at(gi);
+                        let gw = pg.entry.width.as(f32);
+                        let gh = pg.entry.height.as(f32);
+                        let gx = origin.x + pg.x + pg.entry.bearing_x;
+                        let gy = origin.y + pg.y - pg.entry.bearing_y;
+                        let grect = Rect.new(gx, gy, gw, gh);
+                        if not rects_overlap(grect, cur_clip) {
+                            culled = culled + 1usize;
+                        } else {
+                            let gflags = if pg.entry.flags.is_color { SDF_FLAG_COLOR_GLYPH } else { 0u32 };
+                            self.instances.push(SdfInstance {
+                                bounds: [gx, gy, gw, gh],
+                                radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                                color_a: col4,
+                                color_b: col4,
+                                border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                                clip_rect: [
+                                    cur_clip.x,
+                                    cur_clip.y,
+                                    cur_clip.right(),
+                                    cur_clip.bottom(),
+                                ],
+                                grad_pts: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                                params: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                                meta: [
+                                    SDF_KIND_GLYPH,
+                                    gflags,
+                                    pack_u16_pair(pg.entry.atlas_x, pg.entry.atlas_y),
+                                    pack_u16_pair(pg.entry.width, pg.entry.height),
+                                ],
+                            });
+                        }
+                    }
+                },
+                .bezier(bz) => {
+                    let pad = bz.stroke_width + 2.0f32;
+                    let min_x = f32_min(bz.a.x, f32_min(bz.b.x, bz.c.x)) - pad;
+                    let min_y = f32_min(bz.a.y, f32_min(bz.b.y, bz.c.y)) - pad;
+                    let max_x = f32_max(bz.a.x, f32_max(bz.b.x, bz.c.x)) + pad;
+                    let max_y = f32_max(bz.a.y, f32_max(bz.b.y, bz.c.y)) + pad;
+                    let brect = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y);
+                    if not rects_overlap(brect, cur_clip) {
+                        culled = culled + 1usize;
+                    } else {
+                        let col4 = color_to_vec4(bz.color);
+                        self.instances.push(SdfInstance {
+                            bounds: [brect.x, brect.y, brect.width, brect.height],
+                            radii: [bz.b.x, bz.b.y, 0.0f32, 0.0f32],
+                            color_a: col4,
+                            color_b: col4,
+                            border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                            clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                            grad_pts: [bz.a.x, bz.a.y, bz.c.x, bz.c.y],
+                            params: [0.0f32, 0.0f32, 0.0f32, bz.stroke_width],
+                            meta: [SDF_KIND_BEZIER, 0u32, 0u32, 0u32],
+                        });
+                    }
+                },
+            }
+        }
+
+        let inst_count = self.instances.len();
+        let ssbo_sz = inst_count * Type.size_of(SdfInstance);
+        let ssbo_usage = bit_or(
+            bit_or(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        );
+
+        let plan = SdfPassPlan {
+            clear_color: clear_col,
+            ssbo_usage: ssbo_usage,
+            render_x: active_region.x.as(i32),
+            render_y: active_region.y.as(i32),
+            render_w: active_region.width.as(u32),
+            render_h: active_region.height.as(u32),
+            vertex_count: 6u32,
+            instance_count: inst_count.as(u32),
+            draw_call_count: if inst_count > 0usize { 1u32 } else { 0u32 },
+            culled_count: culled,
+            ssbo_bytes: ssbo_sz,
+        };
+        self.last_plan.* = plan;
+        plan
+    }
+}

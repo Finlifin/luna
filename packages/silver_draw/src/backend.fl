@@ -12,6 +12,7 @@
        custom Wayland compositor acceleration protocols.
 -}
 use primitives.{DrawCmd, PrimitiveStream};
+use sdf_pipeline.SdfInstanceBatch;
 use silver_layout.{Rect, Vec2};
 use silver_raster.{RasterCanvas, RasterErr};
 use silver_text.GlyphAtlas;
@@ -122,6 +123,10 @@ pub struct FrameSubmission {
     pass_count: usize,
     sync2_barrier_count: usize,
     draw_commands_executed: usize,
+    instanced_sdf_count: usize,
+    instanced_draw_calls: u32,
+    culled_primitives: usize,
+    ssbo_bytes: usize,
     dynamic_rendering_active: bool,
 }
 
@@ -146,6 +151,7 @@ struct VulkanSession {
 pub struct DualRenderBackend {
     caps: BackendCapabilities,
     vk_session: ?VulkanSession,
+    sdf_batch: SdfInstanceBatch,
     canvas: RasterCanvas,
     frame_counter: u64,
 }
@@ -194,6 +200,7 @@ impl DualRenderBackend {
                 DualRenderBackend {
                     caps: caps,
                     vk_session: sess,
+                    sdf_batch: SdfInstanceBatch.new(),
                     canvas: canvas,
                     frame_counter: 0u64,
                 }
@@ -228,6 +235,7 @@ impl DualRenderBackend {
         DualRenderBackend {
             caps: caps,
             vk_session: null,
+            sdf_batch: SdfInstanceBatch.new(),
             canvas: canvas,
             frame_counter: 0u64,
         }
@@ -262,6 +270,7 @@ impl DualRenderBackend {
     pub fn backend_kind(*self) -> BackendKind { self.caps.*.kind }
     pub fn frame_count(*self) -> u64 { self.frame_counter.* }
     pub fn canvas(*self) -> &self *RasterCanvas { self.canvas }
+    pub fn last_sdf_batch(*self) -> &self *SdfInstanceBatch { self.sdf_batch }
 
     pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> {
         self.canvas.pixel_srgb(x, y)
@@ -299,7 +308,18 @@ impl DualRenderBackend {
         let barrier_count = schedule.barrier_count();
         let pass_count = schedule.pass_count();
 
-        -- 2. Prepare Vulkan 1.3 Dynamic Rendering descriptor when on `vulkan_native`
+        let next_frame = self.frame_counter.* + 1u64;
+
+        -- 2. Compile PrimitiveStream into single-pass std430 Instanced Analytic-SDF SSBO batch
+        let sdf_plan = self.sdf_batch.compile_stream(
+            stream,
+            self.canvas.width(),
+            self.canvas.height(),
+            damage_rect,
+            next_frame,
+        );
+
+        -- 3. Prepare Vulkan 1.3 Dynamic Rendering descriptor when on `vulkan_native`
         let is_vk = self.caps.*.kind == BackendKind.vulkan_native;
         if is_vk {
             let clear_val = VkClearColorValue { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 };
@@ -307,20 +327,10 @@ impl DualRenderBackend {
                 VkImageView { raw: 1u64 },
                 clear_val,
             );
-            let render_area = VkRect2D {
-                offset: VkOffset2D { x: 0i32, y: 0i32 },
-                extent: VkExtent2D {
-                    width: self.canvas.width(),
-                    height: self.canvas.height(),
-                },
-            };
-            let _vk_ri = VkRenderingInfo.single_color(
-                render_area,
-                unsafe { builtin.mem.ptr_addr(color_att.ref) },
-            );
+            let _vk_ri = sdf_plan.build_rendering_info(VkImageView { raw: 1u64 }, color_att.ref);
         }
 
-        -- 3. Record portable WGPU command encoder + render linear-light primitives
+        -- 4. Record single instanced draw pass + synchronize golden-frame linear-light RasterCanvas
         var enc = CommandEncoder.new();
         damage_rect match {
             dr? => {
@@ -337,7 +347,6 @@ impl DualRenderBackend {
             },
         };
 
-        let next_frame = self.frame_counter.* + 1u64;
         let cmd_count = stream.command_count();
         for i in 0usize..cmd_count {
             let cmd = stream.command_at(i);
@@ -361,7 +370,6 @@ impl DualRenderBackend {
                         sh.spread,
                         sh.color,
                     );
-                    enc.dispatch_compute(1u32, 1u32, 1u32);
                 },
                 .quad(q) => {
                     let qf = q.flags;
@@ -376,19 +384,19 @@ impl DualRenderBackend {
                             q.border_color,
                             qf.use_squircle,
                         );
-                        enc.dispatch_compute(1u32, 1u32, 1u32);
                     }
                 },
                 .text_run(run_idx, origin, color) => {
                     let tl = stream.text_run_at(run_idx);
                     self.canvas.blit_text_layout(atlas, tl, origin, color);
-                    enc.dispatch_compute(tl.glyph_count().as(u32), 1u32, 1u32);
                 },
                 .bezier(bz) => {
                     self.canvas.stroke_quad_bezier(bz.a, bz.b, bz.c, bz.stroke_width, bz.color);
-                    enc.dispatch_compute(1u32, 1u32, 1u32);
                 },
             }
+        }
+        if sdf_plan.instance_count() > 0u32 {
+            enc.dispatch_compute(sdf_plan.instance_count(), 1u32, 1u32);
         }
         self.canvas.clear_damage_rect();
         self.frame_counter.* = next_frame;
@@ -399,6 +407,10 @@ impl DualRenderBackend {
             pass_count: pass_count,
             sync2_barrier_count: barrier_count,
             draw_commands_executed: cmd_count,
+            instanced_sdf_count: sdf_plan.instance_count().as(usize),
+            instanced_draw_calls: sdf_plan.draw_call_count(),
+            culled_primitives: sdf_plan.culled_count(),
+            ssbo_bytes: sdf_plan.ssbo_bytes(),
             dynamic_rendering_active: is_vk,
         }
     }
