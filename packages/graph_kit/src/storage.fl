@@ -1,0 +1,230 @@
+use builtin.iterator.emit_item;
+use collections_ext.{DirectedGraphView, EdgeDirection, GraphErr, GraphView}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+struct Vertex where N, A :- Allocator, quote allocator: lift *A {
+    value: N,
+    out: Vec<usize, .A = A, .allocator = allocator>,
+    incoming: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+struct Edge where E {
+    source: usize,
+    target: usize,
+    value: E,
+}
+
+pub struct Graph
+where
+    N,
+    E,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    vertices: Vec<Vertex<N, A, allocator>, .A = A, .allocator = allocator>,
+    edges: Vec<Edge<E>, .A = A, .allocator = allocator>,
+    directed: bool,
+}
+
+impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+    pub pure fn new(.directed: bool = true) -> Self {
+        Self {
+            vertices: Vec<Vertex<N, A, alloc>, .A = A, .allocator = alloc>.new(),
+            edges: Vec<Edge<E>, .A = A, .allocator = alloc>.new(),
+            directed: directed,
+        }
+    }
+
+    pub fn len(*self) -> usize = self.vertices.len();
+    pub fn edges_len(*self) -> usize = self.edges.len();
+    pub fn is_directed(*self) -> bool = self.directed.*;
+
+    pub fn try_add_node(*self, value: N) -> !AllocErr usize {
+        let id = self.len();
+        self
+            .vertices
+            .try_push(
+                Vertex<
+                    N,
+                    A,
+                    alloc> {
+                    value: value,
+                    out: Vec<usize, .A = A, .allocator = alloc>.new(),
+                    incoming: Vec<usize, .A = A, .allocator = alloc>.new(),
+                },
+            )!;
+        id
+    }
+
+    pub fn add_node(*self, value: N) -> !DecideAllocErr(alloc) usize {
+        deliver_alloc<alloc>(self.try_add_node(value))
+    }
+
+    fn insert(*self, a: usize, b: usize, value: E) -> !AllocErr usize {
+        let id = self.edges.len();
+        let mirror = not self.directed.* and a != b;
+
+        -- Publish only once all incident lists have room, including self-loops.
+        self.vertices[a].out.try_reserve(1usize)!;
+        self.vertices[b].incoming.try_reserve(1usize)!;
+        if mirror {
+            self.vertices[b].out.try_reserve(1usize)!;
+            self.vertices[a].incoming.try_reserve(1usize)!;
+        }
+        self.edges.try_push(Edge<E> { source: a, target: b, value: value })!;
+        self.vertices[a].out.try_push(id)!;
+        self.vertices[b].incoming.try_push(id)!;
+        if mirror {
+            self.vertices[b].out.try_push(id)!;
+            self.vertices[a].incoming.try_push(id)!;
+        }
+        id
+    }
+
+    pub fn try_add_edge(*self, a: usize, b: usize, value: E) -> ![AllocErr, GraphErr] usize {
+        return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
+        self.insert(a, b, value)
+    }
+
+    pub fn add_edge(*self, a: usize, b: usize, value: E) -> !DecideAllocErr(alloc) !GraphErr usize {
+        return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
+        deliver_alloc<alloc>(self.insert(a, b, value))
+    }
+
+    fn other(*self, edge: usize, node: usize) -> usize {
+        let e = self.edges[edge];
+        if e.source.* == node { e.target.* } else { e.source.* }
+    }
+
+    fn compress(*self, reverse: bool) -> !AllocErr Rows<.A = A, .allocator = alloc> {
+        let count? = self.len().checked_add(1usize) else { return error AllocErr.InvalidLayout; }
+        var starts = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        var targets = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(self.edges.len())!;
+        for i in 0usize..self.len() {
+            starts.try_push(targets.len())!;
+            let row = if reverse { self.vertices[i].incoming } else { self.vertices[i].out }
+            for j in 0usize..row.len() {
+                targets.try_push(self.other(row[j].*, i))!;
+            }
+        }
+        starts.try_push(targets.len())!;
+        Rows<.A = A, .allocator = alloc> { starts: starts, targets: targets }
+    }
+
+    pub fn try_csr(*self) -> !AllocErr Csr<.A = A, .allocator = alloc> {
+        let forward = self.compress(false)!;
+        let reverse = self.compress(true)!;
+        Csr<.A = A, .allocator = alloc> { forward: forward, reverse: reverse, directed: self.directed.* }
+    }
+
+    pub fn csr(*self) -> !DecideAllocErr(alloc) Csr<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.try_csr());
+}
+
+impl GraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+    assoc NodeId: Type = usize;
+    assoc EdgeId: Type = usize;
+    assoc NodeWeight: Type = N;
+    assoc EdgeWeight: Type = E;
+
+    fn node_count(*self) -> usize = self.len();
+    fn edge_count(*self) -> usize = self.edges_len();
+
+    fn node_weight(*self, node: usize) -> &self.vertices.buffer() ?*N {
+        let v? = self.vertices.get_ref(node) else { return null; }
+        v.value
+    }
+
+    fn edge_weight(*self, edge: usize) -> &self.edges.buffer() ?*E {
+        let e? = self.edges.get_ref(edge) else { return null; }
+        e.value
+    }
+
+    fn edge_endpoints(*self, edge: usize) -> ?Tuple<usize, usize> {
+        let e? = self.edges.get_ref(edge) else { return null; }
+        (e.source.*, e.target.*)
+    }
+
+    inline fn neighbors(*self, node: usize) -> #emit_item<Tuple<usize, usize>> void {
+        for i in 0usize..self.out_degree(node) {
+            let id = self.vertices[node].out[i].*;
+            emit_item<Tuple<usize, usize>>((id, self.other(id, node)))#;
+        }
+    }
+}
+
+impl DirectedGraphView for Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote alloc: lift *A {
+    fn in_degree(*self, node: usize) -> usize {
+        let v? = self.vertices.get_ref(node) else { return 0usize; }
+        v.incoming.len()
+    }
+
+    fn out_degree(*self, node: usize) -> usize {
+        let v? = self.vertices.get_ref(node) else { return 0usize; }
+        v.out.len()
+    }
+
+    inline fn directed_neighbors(*self, node: usize, dir: EdgeDirection) -> #emit_item<Tuple<usize, usize>> void {
+        let count = if dir == EdgeDirection.incoming { self.in_degree(node) } else { self.out_degree(node) }
+        for i in 0usize..count {
+            let id = if dir == EdgeDirection.incoming { self.vertices[node].incoming[i].* } else { self.vertices[node].out[i].* }
+            emit_item<Tuple<usize, usize>>((id, self.other(id, node)))#;
+        }
+    }
+}
+
+struct Rows
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    starts: Vec<usize, .A = A, .allocator = allocator>,
+    targets: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Rows<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn degree(*self, i: usize) -> usize = self.starts[i + 1usize].* - self.starts[i].*;
+    fn at(*self, i: usize, j: usize) -> usize = self.targets[self.starts[i].* + j].*;
+}
+
+pub struct Csr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    forward: Rows<.A = A, .allocator = allocator>,
+    reverse: Rows<.A = A, .allocator = allocator>,
+    directed: bool,
+}
+
+impl use traversal.walks;
+impl use dominance.analysis;
+
+impl Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn len(*self) -> usize = self.forward.starts.len() - 1usize;
+    pub fn arc_count(*self) -> usize = self.forward.targets.len();
+    pub fn is_directed(*self) -> bool = self.directed.*;
+    fn rows(*self, reverse: bool) -> *Rows<.A = A, .allocator = alloc> = if reverse { self.reverse } else { self.forward }
+
+    pub fn degree(*self, i: usize, .reverse: bool = false) -> ?usize {
+        return null while i >= self.len();
+        self.rows(reverse).degree(i)
+    }
+
+    pub fn neighbor(*self, i: usize, j: usize, .reverse: bool = false) -> ?usize {
+        let row = self.rows(reverse);
+        return null while i >= self.len() or j >= row.degree(i);
+        row.at(i, j)
+    }
+
+    fn filled(*self, initial: T) -> !AllocErr Vec<T, .A = A, .allocator = alloc> where T :- Copy {
+        var result = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        for i in 0usize..self.len() {
+            result.try_push(initial)!;
+        }
+        result
+    }
+}

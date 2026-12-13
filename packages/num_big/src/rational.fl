@@ -1,15 +1,5 @@
+use numerics.{AbelianGroup, CommutativeRing, Field, Group, Monoid, NumericErr, OrderedField, Ring, Semigroup}
 use std.prelude.*;
-use numerics.{
-    AbelianGroup,
-    CommutativeRing,
-    Field,
-    Group,
-    Monoid,
-    NumericErr,
-    OrderedField,
-    Ring,
-    Semigroup,
-};
 
 {-
     Exact arbitrary-ratio rational number (`Rational = num / den` in lowest
@@ -19,7 +9,6 @@ use numerics.{
     `Semigroup`, `Monoid`, `Group`, `AbelianGroup`, `Ring`, `CommutativeRing`,
     `Field`, and `OrderedField`.
 -}
-
 pub struct Rational {
     num: i128,
     den: i128,
@@ -28,12 +17,7 @@ pub struct Rational {
 derive Copy, Clone, Eq, Debug for Rational;
 
 pure fn abs_i128_to_u128(x: i128) -> u128 {
-    if x < 0 {
-        let neg = -x;
-        neg'bitvec.as(u128)
-    } else {
-        x'bitvec.as(u128)
-    }
+    if x < 0 { 0u128.wrapping_sub(x'bitvec.as(u128)) } else { x'bitvec.as(u128) }
 }
 
 fn gcd_u128(a_in: u128, b_in: u128) -> u128 {
@@ -52,9 +36,9 @@ fn reduce_rational(num_in: i128, den_in: i128) -> !NumericErr Rational {
         return error NumericErr.DivisionByZero;
     }
     if num_in == 0 {
-        return Rational { num: 0i128, den: 1i128 };
+        return Rational { num: 0i128, den: 1i128 }
     }
-    let sign_neg = (num_in < 0) != (den_in < 0);
+    let sign_neg = num_in < 0 != (den_in < 0);
     let abs_n = abs_i128_to_u128(num_in);
     let abs_d = abs_i128_to_u128(den_in);
     let g = gcd_u128(abs_n, abs_d);
@@ -63,14 +47,12 @@ fn reduce_rational(num_in: i128, den_in: i128) -> !NumericErr Rational {
     }
     let rn_u = abs_n / g;
     let rd_u = abs_d / g;
-    if rn_u > 170141183460469231731687303715884105727u128
-        or rd_u > 170141183460469231731687303715884105727u128
-    {
+    if rn_u > 170141183460469231731687303715884105727u128 or rd_u > 170141183460469231731687303715884105727u128 {
         return error NumericErr.Overflow;
     }
     let rn_pos = rn_u'bitvec.as(i128);
     let rd_pos = rd_u'bitvec.as(i128);
-    let rn = if sign_neg { -rn_pos } else { rn_pos };
+    let rn = if sign_neg { -rn_pos } else { rn_pos }
     Rational { num: rn, den: rd_pos }
 }
 
@@ -104,11 +86,7 @@ impl Rational {
     }
 
     pub pure fn abs(self) -> Self {
-        if self.num < 0 {
-            Rational { num: -self.num, den: self.den }
-        } else {
-            self
-        }
+        if self.num < 0 { Rational { num: -self.num, den: self.den } } else { self }
     }
 
     pub fn try_add(self, rhs: Self) -> !NumericErr Self {
@@ -122,10 +100,22 @@ impl Rational {
         }
         let b_over_g = self.den / g_i;
         let d_over_g = rhs.den / g_i;
-        let t1 = self.num.checked_mul(d_over_g) match { v? => v, null => return error NumericErr.Overflow };
-        let t2 = rhs.num.checked_mul(b_over_g) match { v? => v, null => return error NumericErr.Overflow };
-        let num = t1.checked_add(t2) match { v? => v, null => return error NumericErr.Overflow };
-        let den = b_over_g.checked_mul(rhs.den) match { v? => v, null => return error NumericErr.Overflow };
+        let t1 = self.num.checked_mul(d_over_g) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
+        let t2 = rhs.num.checked_mul(b_over_g) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
+        let num = t1.checked_add(t2) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
+        let den = b_over_g.checked_mul(rhs.den) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
         reduce_rational(num, den)
     }
 
@@ -135,7 +125,7 @@ impl Rational {
 
     pub fn try_mul(self, rhs: Self) -> !NumericErr Self {
         if self.num == 0 or rhs.num == 0 {
-            return Rational { num: 0i128, den: 1i128 };
+            return Rational { num: 0i128, den: 1i128 }
         }
         let g1_u = gcd_u128(abs_i128_to_u128(self.num), abs_i128_to_u128(rhs.den));
         let g2_u = gcd_u128(abs_i128_to_u128(rhs.num), abs_i128_to_u128(self.den));
@@ -151,8 +141,14 @@ impl Rational {
         let d2 = rhs.den / g1;
         let n2 = rhs.num / g2;
         let d1 = self.den / g2;
-        let num = n1.checked_mul(n2) match { v? => v, null => return error NumericErr.Overflow };
-        let den = d1.checked_mul(d2) match { v? => v, null => return error NumericErr.Overflow };
+        let num = n1.checked_mul(n2) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
+        let den = d1.checked_mul(d2) match {
+            v? => v,
+            null => return error NumericErr.Overflow,
+        }
         reduce_rational(num, den)
     }
 
@@ -169,16 +165,7 @@ impl Rational {
     }
 
     pub fn to_f64(self) -> f64 {
-        let neg = self.num < 0;
-        let abs_n = abs_i128_to_u128(self.num);
-        let abs_d = abs_i128_to_u128(self.den);
-        let n_hi: u32 = abs_n.wrapping_shr(32)'bitvec[0..32].as(u32);
-        let n_lo: u32 = abs_n'bitvec[0..32].as(u32);
-        let d_hi: u32 = abs_d.wrapping_shr(32)'bitvec[0..32].as(u32);
-        let d_lo: u32 = abs_d'bitvec[0..32].as(u32);
-        let nf = n_hi.as(f64) * 4294967296.0f64 + n_lo.as(f64);
-        let df = d_hi.as(f64) * 4294967296.0f64 + d_lo.as(f64);
-        if neg { -(nf / df) } else { nf / df }
+        self.num.as(f64) / self.den.as(f64)
     }
 }
 
@@ -195,15 +182,30 @@ impl Ord for Rational {
         if a.num >= 0 and b.num < 0 {
             return Order.greater;
         }
-        let lhs = a.num * b.den;
-        let rhs = b.num * a.den;
-        if lhs < rhs {
-            Order.less
-        } else if lhs > rhs {
-            Order.greater
-        } else {
-            Order.equal
+
+        -- Successive reciprocal comparisons avoid overflowing cross-products.
+        var an = abs_i128_to_u128(a.num);
+        var ad = abs_i128_to_u128(a.den);
+        var bn = abs_i128_to_u128(b.num);
+        var bd = abs_i128_to_u128(b.den);
+        var reverse = a.num < 0;
+        while true {
+            let qa = an / ad;
+            let qb = bn / bd;
+            let ra = an % ad;
+            let rb = bn % bd;
+            if qa != qb or ra == 0u128 or rb == 0u128 {
+                return Order.equal while qa == qb and ra == rb;
+                let less = qa < qb or (qa == qb and ra == 0u128);
+                return if less != reverse { Order.less } else { Order.greater }
+            }
+            an = ad;
+            ad = ra;
+            bn = bd;
+            bd = rb;
+            reverse = not reverse;
         }
+        Order.equal
     }
 }
 

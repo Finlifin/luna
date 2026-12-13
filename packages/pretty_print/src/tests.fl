@@ -57,3 +57,13 @@ test document_oom {
     }
     assumes fba.live_allocations() == 0usize;
 }
+
+test reject_unrepresentable_columns_before_indent_allocation {
+    var d = Docs<>.new();
+    let prefix = d.hard_line();
+    let doc = d.nest(usize.MAX, d.concat(prefix, d.text("x")));
+    assumes d.try_render(doc, 10usize) matches error LayoutErr.WidthOverflow;
+    assumes d.render(doc, 10usize) matches error LayoutErr.WidthOverflow;
+    let mark = d.nest(usize.MAX, d.concat(prefix, d.text("\x{301}")));
+    assumes d.render(mark, 10usize) matches error LayoutErr.WidthOverflow;
+}

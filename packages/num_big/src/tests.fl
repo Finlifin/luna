@@ -1,0 +1,91 @@
+use bigint.BigInt;
+use fraction.BigRational;
+use natural.BigNat;
+use numerics.NumericErr;
+use rational.Rational;
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+fn ratio(n: str, d: str) -> BigRational<> =
+    BigRational<>.from_dec_str(n, d)! {
+        _ => fail(),
+    }
+
+test natural_arithmetic {
+    let two = BigNat<>.from_u64(2u64);
+    let n = two.pow(200u32);
+    let three = BigNat<>.from_u64(3u64);
+    let n3 = n.mul(three.ref);
+    let (q, r) = n3.div_rem(n.ref)! {
+        _ => fail(),
+    }
+    assumes q.equals(three.ref) and r.is_zero();
+    assumes n.bit_len() == 201usize and n.bit(200usize);
+    assumes n.to_dec_str().equals_str("1606938044258990275541962092341162602522202993782792835301376");
+    assumes two.sub(three.ref) matches error NumericErr.DomainError;
+    assumes BigNat<>.from_dec_str("-3") matches error NumericErr.DomainError;
+    assumes BigNat<>.from_dec_str("1__0") matches error NumericErr.DomainError;
+    assumes BigNat<>.from_dec_str("_") matches error NumericErr.DomainError;
+}
+
+test rational_roundtrip {
+    let a = ratio("340282366920938463463374607431768211457", "-3");
+    let b = ratio("2", "7");
+    let c = a.add(b.ref)! {
+        _ => fail(),
+    }
+    let d = c.sub(b.ref)! {
+        _ => fail(),
+    }
+    assumes d.equals(a.ref) and d.is_negative();
+    let product = a.mul(b.ref)! {
+        _ => fail(),
+    }
+    let restored = product.div(b.ref)! {
+        _ => fail(),
+    }
+    assumes restored.equals(a.ref) and restored.denominator().bit_len() == 2usize;
+    let z = ratio("0", "-8");
+    assumes z.denominator().bit_len() == 1usize;
+    assumes a.div(z.ref) matches error NumericErr.DivisionByZero;
+    assumes BigRational<>.from_dec_str("1", "0") matches error NumericErr.DivisionByZero;
+}
+
+test signed_words {
+    let n = BigInt<>.from_i64(-4294967297i64)! {
+        _ => fail(),
+    }
+    let k = n.try_shl(37usize)! {
+        _ => fail(),
+    }
+    let v = k.try_shr(37usize)! {
+        _ => fail(),
+    }
+    assumes v.equals(n.ref);
+    let a = Rational.new(170141183460469231731687303715884105727i128, 3i128)! {
+        _ => fail(),
+    }
+    let b = Rational.new(170141183460469231731687303715884105726i128, 5i128)! {
+        _ => fail(),
+    }
+    assumes a.cmp(b.ref) matches .greater;
+    assumes a.to_f64() > 1.0e30f64;
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test nat_alloc {
+    var bytes = Array<u64, 16>.from_repeat(0u64);
+    let layout? = Layout.new(128u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        let x = BigNat<.A = FixedBufferAllocator, .allocator = fba.ref>.from_u64(2u64)! {
+            _ => fail(),
+        }
+        assumes x.pow(256u32) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}

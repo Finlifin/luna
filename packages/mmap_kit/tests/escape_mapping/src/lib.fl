@@ -1,0 +1,11 @@
+use mmap_kit.{MapErr, Mapping, ReadView}
+
+pub fn dangling() -> !MapErr ReadView {
+    let pages = Mapping.anonymous(32usize)!;
+    pages.view()
+}
+
+pub fn dangling_writable() -> !MapErr Slice<u8> {
+    let pages = Mapping.anonymous(32usize)!;
+    pages.writable()
+}

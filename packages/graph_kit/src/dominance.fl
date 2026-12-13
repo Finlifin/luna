@@ -1,0 +1,191 @@
+use collections_ext.GraphErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use storage.Csr;
+
+pub struct Dominators
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    parent: Vec<?usize, .A = A, .allocator = allocator>,
+    boundaries: Vec<Vec<usize, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Dominators<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn immediate(*self, v: usize) -> ?usize {
+        let p? = self.parent.get(v) else { return null; }
+        let id? = p else { return null; }
+        return null while id == v;
+        id
+    }
+
+    pub fn dominates(*self, ancestor: usize, node: usize) -> bool {
+        return false while node >= self.parent.len() or self.parent[node].*.is_none();
+        var cursor = node;
+        while cursor != ancestor {
+            let next? = self.immediate(cursor) else { return false; }
+            cursor = next;
+        }
+        true
+    }
+
+    pub spec fn frontier_buffer(*self, i: usize) -> MemoryView {
+        if i < self.boundaries.length() { self.boundaries[i].buffer() } else { empty_view() }
+    }
+
+    pub fn frontier(*self, i: usize) -> &self.frontier_buffer(i) ?Slice<usize> {
+        let row? = self.boundaries.get_ref(i) else { return null; }
+        row.as_slice()
+    }
+
+    fn intersect(*self, first: usize, second: usize, rank: *Vec<usize, .A = A, .allocator = alloc>) -> usize {
+        var a = first;
+        var b = second;
+        while a != b {
+            if rank[a].* > rank[b].* {
+                a = self.parent[a].*.unwrap();
+            } else {
+                b = self.parent[b].*.unwrap();
+            }
+        }
+        a
+    }
+
+    fn record_boundary(*self, node: usize, predecessor: usize) -> !AllocErr void {
+        var cursor = predecessor;
+
+        -- The entry may itself have incoming edges. Only strict dominators
+        -- of the join are excluded from its runners.
+        let stop = self.immediate(node);
+        while not stop.contains(cursor) {
+            let row = self.boundaries[cursor];
+            break while row.last().contains(node);
+            row.try_push(node)!;
+            let parent? = self.immediate(cursor) else { break; }
+            cursor = parent;
+        }
+    }
+}
+
+impl:analysis Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Intersect initialized predecessor chains in reverse postorder until
+    -- stable. Unreachable vertices never acquire parents.
+    fn tree(*self, start: usize, reverse: bool) -> !AllocErr Dominators<.A = A, .allocator = alloc> {
+        var seen = self.filled(false)!;
+        var stack = Vec<traversal.Frame, .A = A, .allocator = alloc>.new();
+        var order = Vec<usize, .A = A, .allocator = alloc>.new();
+        self.visit(start, seen.ref, stack.ref, order.ref, true, reverse)!;
+        order.reverse();
+        var rank = self.filled(0usize)!;
+        var boundaries = Vec<Vec<usize, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        for i in 0usize..self.len() {
+            boundaries.try_push(Vec<usize, .A = A, .allocator = alloc>.new())!;
+        }
+        for i in 0usize..order.len() {
+            rank[order[i].*].* = i;
+        }
+        let none: ?usize = null;
+        var tree = Dominators<.A = A, .allocator = alloc> { parent: self.filled(none)!, boundaries: boundaries }
+        tree.parent[start].* = start;
+        let pred = self.rows(not reverse);
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 1usize..order.len() {
+                let v = order[i].*;
+                var next: ?usize = null;
+                for j in 0usize..pred.degree(v) {
+                    let p = pred.at(v, j);
+                    continue while tree.parent[p].*.is_none();
+                    next = next match {
+                        known? => tree.intersect(known, p, rank.ref),
+                        null => p,
+                    }
+                }
+                if not tree.parent[v].*.contains(next.unwrap()) {
+                    tree.parent[v].* = next;
+                    changed = true;
+                }
+            }
+        }
+        for i in 0usize..order.len() {
+            let v = order[i].*;
+            for j in 0usize..pred.degree(v) {
+                let p = pred.at(v, j);
+                if seen[p].* {
+                    tree.record_boundary(v, p)!;
+                }
+            }
+        }
+        tree
+    }
+
+    pub fn try_dominators(*self, start: usize) -> ![AllocErr, GraphErr] Dominators<.A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        self.tree(start, false)
+    }
+
+    pub fn dominators(*self, start: usize) -> !DecideAllocErr(alloc) !GraphErr Dominators<.A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        deliver_alloc<alloc>(self.tree(start, false))
+    }
+
+    pub fn try_post_dominators(*self, start: usize) -> ![AllocErr, GraphErr] Dominators<.A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        self.tree(start, true)
+    }
+
+    pub fn post_dominators(*self, start: usize) -> !DecideAllocErr(alloc) !GraphErr Dominators<.A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        deliver_alloc<alloc>(self.tree(start, true))
+    }
+
+    fn loop_nodes(*self, start: usize, header: usize, latch: usize) -> !AllocErr ?Vec<usize, .A = A, .allocator = alloc> {
+        let tree = self.tree(start, false)!;
+        return null while not tree.dominates(header, latch);
+        var found = false;
+        for j in 0usize..self.forward.degree(latch) {
+            if self.forward.at(latch, j) == header {
+                found = true;
+                break;
+            }
+        }
+        return null while not found;
+        var seen = self.filled(false)!;
+        var body = Vec<usize, .A = A, .allocator = alloc>.new();
+        body.try_push(header)!;
+        return body while header == latch;
+        body.try_push(latch)!;
+        seen[header].* = true;
+        seen[latch].* = true;
+        var cursor = 1usize;
+        while cursor < body.len() {
+            let v = body[cursor].*;
+            cursor += 1usize;
+            for j in 0usize..self.reverse.degree(v) {
+                let p = self.reverse.at(v, j);
+                continue while seen[p].* or tree.parent[p].*.is_none();
+                seen[p].* = true;
+                body.try_push(p)!;
+            }
+        }
+        body
+    }
+
+    pub fn try_natural_loop(*self, start: usize, header: usize, latch: usize) -> ![AllocErr, GraphErr] ?Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len() or header >= self.len() or latch >= self.len();
+        self.loop_nodes(start, header, latch)
+    }
+
+    pub fn natural_loop(
+        *self,
+        start: usize,
+        header: usize,
+        latch: usize,
+    ) -> !DecideAllocErr(alloc) !GraphErr ?Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len() or header >= self.len() or latch >= self.len();
+        deliver_alloc<alloc>(self.loop_nodes(start, header, latch))
+    }
+}
