@@ -190,10 +190,13 @@ pool_outer 与 pool_inner 可以指向同一栈池，也可以是两个兼容实
 7. 保留外部帧屏障及目标 pipeline 所需元数据，交给后端完成机器级合规检查。
 8. 在生成代码中验证结果槽、恢复位置、栈的来源实例和环境存活关系，未完成交付的代码不得进入链接。
 
-### LLVM host 的控制返回与任务上下文
+### LLVM host 的 Zero-TLS 执行上下文与 OSDCU 展开
 
-资源检查后的 Flurry 调用返回 LLVM 结构 `{ T, ptr }`。结果为 void 或 Never 时，第一项使用空结构 `{}`。控制字为 null 时，调用者取得 T；值 1（以指针表示）表示断言或契约失败；其余有效控制字是具有对齐保证的目标地址。普通错误结果连同其错误标签完整占据 T 的位置。调用者先检查控制字，再消费正常结果。失败路径按已有资源计划展开。Drop 自身交付非空控制字时终止清理并 trap。
+当前 LLVM host 后端已全面采用 **Zero-TLS 参数化 Evidence Passing** 与 **OSDCU（Out-of-Stack Drop-Chain Unwinding，跨栈直链冷态展开）**（详见 [Proposal 0004](../proposal/0004-zero-tls-effect-abi-and-osdc-unwinding.md)）：
 
-编译器已认证无 trap、无 unwind 且效应行为空的具名函数可以由直接调用返回原始 T。普通 Flurry 函数指针则统一指向带控制字的入口；对已认证函数，这个入口调用标量函数并补上 null。调用者无须猜测间接目标所具有的优化证明。跨 C 边界的包装函数在非空控制字上 trap，正常时只交付 C 结果。目前 host 支持空效应行、无隐式环境的具体 C 函数，以及已接通的整数、布尔、浮点、数据指针和 void 表示；聚合的目标 C ABI 分类仍待接入。
-
-任务上下文随任务存放；当前 host 布局包含一个原子取消标志和一个建立任务时给定的栈池指针。运行时通过隐式参数向被调函数、handler 和清理入口传递同一地址。运行时可以在调度前请求取消，或在自己管理的挂起点观察请求。取消的控制字为该任务上下文的地址。调度入口在接收首个用户帧前检查请求。未安装池的同步 host 入口以空池开始。恢复者负责维持上下文和池的寿命；各段栈的实际分配、捕获、恢复和归还仍属于控制后端。当前原生执行覆盖直接 handler 和 direct passing。
+- **零 TLS 约束**：编译器与 `flurry_cont_rt` 不发射任何效应或续体相关的 ELF TLS 全局变量（0 个 `_FL_eff_*`、0 个 `__flurry_direct_abort_flag`、0 个 `flurry_*` TLS）。全 4 类效应（`DirectPassing`、`Direct`、`Capturing`、`Async`）均通过函数参数或闭包/捕获体环境结构传递。
+- **隐式执行上下文 `%flurry.ctx`**：对含 `Capturing`/`Async` 效应、存在跨可中止调用点的活跃 `Drop` 或可能触发 Abort 的函数，后端通过尾随隐式参数 `ptr %ctx` 传递栈宿主/任务宿主的 `%flurry.ctx`（内含 `drop_chain_head`、`active_cont`、`stack_pool`、原子 `state_flags`、`abort_payload`、`ev_head` 等字段）；纯叶子/`NO_TRAP_OR_UNWIND` 且效应行为空的函数保持原生极简 ABI，不传递 `%ctx`。
+- **OSDCU 零热路径污染**：所有 Flurry 函数均标注 LLVM `nounwind` 且调用点后无控制字轮询或展开分支。仅静态存在跨可挂起/可中止调用点的活跃 `Drop` 的函数在栈帧上分配 32B 侵入式 `DropNode` 与紧凑 `DropFrame`（仅含 `Drop` 局部量、活跃标志与运行时 allocator 环境指针），其析构逻辑外提至 `.text.unlikely` 中的 `coldcc` 冷态 thunk；跨 C ABI 外部调用压入 `CBarrierNode`。
+- **统一外层栈 `S0` 展开**：放弃/取消挂起的 continuation（`flurry_cont_abort`）与 `New Abort`（`flurry_abort_enter`）统一在外层栈 `S0` 上沿 `drop_chain_head` 跳帧执行冷 thunk（零上下文切换跳过一切无 `Drop` 中间帧），并在 `STATE_UNWINDING_CANCEL` 下屏蔽重复取消以支持异步清理；遇到 `CBarrierNode` 或 `STATE_UNWINDING_ABORT` 重入时触发确定性 trap。
+- **逃逸池来源保活**：`.use(pool)` 通过当前 `%flurry.ctx` 传递栈池 vtable，分配出的 `%flurry.cont` 在对象内部按值拷贝 `{ acquire, release, ctx }` 池回调三元组，确保逃逸出 `.use(pool)` 词法作用域的 continuation 在归还栈槽时仍持有有效的来源池句柄。
+- **C ABI 边界**：跨 C 边界的包装函数在自身栈上初始化局部 `%flurry.ctx` 并在外部调用处压入 `CBarrierNode`，正常返回 C ABI 结果。目前 host 支持空效应行、无隐式环境的具体 C 函数，以及已接通的整数、布尔、浮点、数据指针和 void 表示；聚合的目标 C ABI 分类仍待接入。

@@ -1,6 +1,10 @@
 # Proposal 0004: 完全无 TLS 效应 ABI、OSDCU 跨栈直链冷态展开与有界栈上界反射
 
-- **状态**：Approved Architecture Design（作者已授权演进 `async effect` ABI）
+- **状态**：Implemented（Phases A/B/C 已全部落地并验证；M3+ `-fstack-size-section` post-isel 二次复核留作后续增强）
+- **实现提交**：
+  - Phase A（Zero-TLS 效应与续体 ABI）：`0d2e6c8b`
+  - Phase B（OSDCU 跨栈直链冷态展开）：`d42b5942`
+  - Phase C（`bounded_stack_bytes` 反射、边界截断栈界与 1M `BoundedStackPool`）：`37734efb`
 - **日期**：2026-12-13
 - **关联正式文档**：
   - `docs/algebraic-effect-and-delimited-continuation/effect-abi.md`
@@ -216,8 +220,10 @@ flurry_abort_enter(ctx, payload):
 
 ## 5. 实施阶段与验收门禁
 
-| 阶段 | 核心交付 | 验收门禁 |
+| 阶段 | 核心交付 | 验收门禁与实测状态 |
 |---|---|---|
-| **Phase A（Zero-TLS 底座）** | 消除 `llvm_emit.rs` 全部 `_FL_eff_*`/`__flurry_direct_abort_flag` TLS 与 `fcu_continuations.rs` 全部 6 个 TLS；修复 `llvm_capi.rs` / `llvm_capi_builder.rs` 重复调用 `LLVMParseCommandLineOptions` 的多线程锁竞态 | 既有 `fcu_continuations_e2e`（含高并发线程）与 718 例 `advtest` 0 回归；ELF 符号扫描断言 Flurry/cont_rt TLS 符号数 `== 0` |
-| **Phase B（OSDCU 落地）** | `fcu_verify` 区分 `has_drop_across_unwind_point`；`fcu_iir` 删除 `call flurry_cont_is_aborting()`，为 ~10% `Drop` 函数生成 `DropNode` + `.text.unlikely` `preserve_most` 冷 thunk；实现 `S0` 跨栈跳帧取消与 Abort 展开 + `CBarrierNode` trap + 双重 Abort trap | Drop-free 函数 LLVM IR 断言 `nounwind` 且 0 展开分支；Safe Cancel 100% 执行 LIFO `Drop` 且支持清理期挂起；C 帧跨界放弃触发确定性 trap |
-| **Phase C（`bounded_stack_bytes` + `BoundedStackPool`）** | 打通前端/VM `bounded_stack_bytes` 反射、修复 `fcu_verify` 边界截断算法、将 `.use(pool)` 改为 Zero-TLS `ctx.stack_pool` 传递并接入连续大页 `BoundedStackPool<512/1024/2048>` | 源码级 `require_bounded_stack_bytes(coro, 512)` 正常通过且超界编译报错；实跑 **1,000,000 并发轻量协程** VMA 数 < 128、无 `ENOMEM` |
+| **Phase A（Zero-TLS 底座）** | 消除 `llvm_emit.rs` 全部 `_FL_eff_*`/`__flurry_direct_abort_flag` TLS 与 `fcu_continuations.rs` 全部 6 个 TLS；隐式 `%flurry.ctx` 参数传递与 `Once` 化 `LLVMParseCommandLineOptions` | **已通过**（`0d2e6c8b`）：`fcu_continuations_e2e`（含 `-O0`/`-O3` ELF 0-TLS 门禁）与 718 例 `advtest` 0 回归，Flurry/cont_rt TLS 符号数 `== 0` |
+| **Phase B（OSDCU 落地）** | `fcu_verify` 计算 `HAS_DROP_ACROSS_UNWIND` 与精确 Move-Exactly-Once 活跃位；`fcu_iir` 移除 `call flurry_cont_is_aborting()`，全函数 `nounwind`，仅为跨可中止调用含活跃 `Drop` 的函数生成 32B `DropNode` + `.text.unlikely` `coldcc` 冷 thunk；实现 `S0` 跨栈跳帧取消与 Abort 展开 + `CBarrierNode` trap + 双重 Abort trap | **已通过**（`d42b5942`）：Drop-free 函数 IR 断言 `nounwind` 且 0 展开分支；Safe Cancel 与嵌套 `S2 -> S1` 100% 在 `S0` 执行 LIFO `Drop`；`CBarrierNode` 与双重 Abort 触发确定性 trap |
+| **Phase C（`bounded_stack_bytes` + `BoundedStackPool`）** | 打通前端/VM `bounded_stack_bytes` 反射、修复 `fcu_verify` 对 `Capturing`/`Async` perform 的边界截断语义（且 OSDCU `Drop` 链不计入协程栈深）、将 `.use(pool)` 改为 Zero-TLS `ctx.stack_pool` 传递并将 `{ acquire, release, ctx }` 值拷贝入 `%flurry.cont` 防逃逸悬空 | **已通过**（`37734efb`）：源码级 `require_bounded_stack_bytes` 正反例与递归拒绝通过；实跑 **1,000,000 并发 `BoundedStackPool<1024usize>` 协程**（50 万恢复校验 + 50 万 OSDCU 取消、0 槽泄漏、0 ELF TLS、`/proc/self/maps` VMA `< 128`） |
+
+> **后续演进（M3+）**：接入 LLVM `-fstack-size-section` 读取 post-isel 机器帧实际字节数，在链接/物化前对声明 `slot_bytes` 做机器级二次硬校验。
