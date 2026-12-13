@@ -11620,6 +11620,91 @@ pub(crate) fn finish_decl_call_full(
         }
     }
 
+    // A method's execution phase belongs to its callable signature. Neither
+    // its enclosing impl's phase nor its declaration kind determines when
+    // ordinary arguments are available. Use this same result for folding.
+    let mut callee_is_comptime_fn = false;
+    let mut sig_inner = sig_data.sig;
+    let callee_param_sorts: SmallVec<[Sort; 8]> = loop {
+        match elab.pool().view(sig_inner) {
+            TermData::ComptimeFunction(inner) => {
+                callee_is_comptime_fn = true;
+                sig_inner = inner;
+            }
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => sig_inner = inner,
+            TermData::Function { params, .. } => break params.iter().map(|p| p.sort).collect(),
+            _ => break SmallVec::new(),
+        }
+    };
+    let caller_is_comptime_ctx = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        );
+    let check_call_stage = !caller_is_comptime_ctx
+        && !elab.modal.contains(UnitModalFlags::IN_SPEC)
+        && !elab.in_symbolic_inline_fallback
+        && !elab.undo.in_speculative_probe()
+        && elab
+            .pt
+            .fcu
+            .decls
+            .meta(elab.owner_decl)
+            .is_none_or(|m| !m.flags.contains(DeclFlags::IS_SPEC))
+        && meta.is_none_or(|m| !m.flags.contains(DeclFlags::IS_SPEC));
+    let requires_constant = |index: usize| {
+        check_call_stage
+            && (callee_is_comptime_fn
+                || callee_param_sorts
+                    .get(index)
+                    .is_some_and(|&s| s != Sort::Runtime))
+    };
+    let stage_error = |elab: &mut UnitElab<'_, '_, '_>, at| {
+        ElabError::Failed(elab.emit_error(
+            at,
+            Some(2268),
+            "comptime parameter requires a compile-time constant argument, found runtime expression",
+        ))
+    };
+    // Receiver arguments have already passed through method lookup and do
+    // not appear in the source argument list. A runtime local is unavailable
+    // even if other arguments still depend on the caller's type parameters.
+    for (i, &(arg, _)) in pre_args.iter().enumerate() {
+        if requires_constant(i)
+            && let body_ir::ExprView::Local(loc) = elab.body.expr_view(arg)
+            && local_requires_runtime(elab, loc)
+        {
+            let range = elab.body.expr_span(arg);
+            return Err(stage_error(elab, SourceSpan::new(range.start, range.end)));
+        }
+    }
+    let closed_comptime_call = check_call_stage
+        && callee_is_comptime_fn
+        && !elab.has_parametric_binders()
+        && !elab
+            .modal
+            .intersects(UnitModalFlags::IN_QUOTE | UnitModalFlags::ALLOW_OPEN_DEFER)
+        && !elab.in_const_eval_probe;
+    // Evaluate closed argument expressions in their required phase. This
+    // also handles arithmetic and nested calls, not just literal arguments.
+    let elaborate_arg = |elab: &mut UnitElab<'_, '_, '_>, arg, exp| {
+        if closed_comptime_call
+            && let Some((term, ty)) =
+                eval_const_local_init_impl(exec, elab, file, arg, exp, file.expr(arg).span, true)?
+        {
+            let ir = elab.body.emit_comptime_value(
+                TypeRef::from_closed(term),
+                ty,
+                UnitElab::to_range(file.expr(arg).span),
+            );
+            return Ok((ir, ty));
+        }
+        elaborate_expr(exec, elab, file, arg, exp)
+    };
+
     // Separate named clause arguments (e.g., `.allocator = &arena`) from positional value args,
     // merging any explicit named clause args from `<.A = ..., .allocator = ...>`!
     let mut positional_hir: SmallVec<[OwnedExprId; 8]> = SmallVec::new();
@@ -11829,7 +11914,13 @@ pub(crate) fn finish_decl_call_full(
                     crate::sigs::normalize_deferred_error_result(exec, elab.pt, raw_tr.core);
                 (norm_core != TermId::ANY_TYPE).then_some(TypeRef::from_closed(norm_core))
             });
-            let (e_arg, t_arg) = elaborate_expr(exec, elab, file, expr_id, named_exp)?;
+            if check_call_stage
+                && callee_is_comptime_fn
+                && expr_uses_runtime_local(elab, file, expr_id)
+            {
+                return Err(stage_error(elab, file.expr(expr_id).span));
+            }
+            let (e_arg, t_arg) = elaborate_arg(elab, expr_id, named_exp)?;
             named_ord_args.push((name, e_arg, t_arg));
         }
     }
@@ -11956,30 +12047,6 @@ pub(crate) fn finish_decl_call_full(
         })
     };
 
-    // Extract callee parameter sorts once so `elaborate_one_pos` and staging enforcement share them.
-    let callee_param_sorts: SmallVec<[Sort; 8]> = {
-        let mut sig_inner = sig_data.sig;
-        for _ in 0..4 {
-            match elab.pool().view(sig_inner) {
-                TermData::PureFunction(i)
-                | TermData::UnsafeFunction(i)
-                | TermData::ComptimeFunction(i)
-                | TermData::AbiFunction { inner: i, .. }
-                | TermData::NormalFormFunction { inner: i, .. } => sig_inner = i,
-                _ => break,
-            }
-        }
-        match elab.pool().view(sig_inner) {
-            TermData::Function { params, .. } => params.iter().map(|p| p.sort).collect(),
-            _ => SmallVec::new(),
-        }
-    };
-    let caller_is_comptime_ctx = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
-        || matches!(
-            elab.body.header.phase(),
-            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
-        );
-
     // Helper: elaborate one positional argument and unify against its callee parameter template,
     // notifying `UnitElab::norm_cont` of any newly bound `MetaId`s!
     let elaborate_one_pos = |elab: &mut UnitElab<'_, '_, '_>,
@@ -11990,6 +12057,9 @@ pub(crate) fn finish_decl_call_full(
                              has_dep: &mut bool|
      -> ElabResult<(ExprId, TypeRef)> {
         let param_idx = base_offset + i;
+        if requires_constant(param_idx) && expr_uses_runtime_local(elab, file, arg_expr) {
+            return Err(stage_error(elab, file.expr(arg_expr).span));
+        }
         let param_exp =
             compute_param_expected(elab, param_idx, allow_partial_clauses, dep_vals, *has_dep);
         let prev_call_ctx = if !elab.undo.in_speculative_probe() {
@@ -12028,7 +12098,7 @@ pub(crate) fn finish_decl_call_full(
         } else {
             None
         };
-        let arg_res = elaborate_expr(exec, elab, file, arg_expr, param_exp);
+        let arg_res = elaborate_arg(elab, arg_expr, param_exp);
         if !elab.undo.in_speculative_probe() {
             elab.active_call_context = prev_call_ctx;
         }
@@ -12332,56 +12402,6 @@ pub(crate) fn finish_decl_call_full(
         }
         out
     };
-
-    // Enforce comptime/runtime staging on call arguments: in runtime contexts, a `comptime`
-    // parameter (or any parameter of a `comptime fn`) cannot receive an expression depending
-    // on a runtime local or parameter (`fn f(comptime n: i32)`, `comptime fn twice(x: i32)`).
-    if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
-        && !elab.modal.contains(UnitModalFlags::IN_SPEC)
-        && !elab.in_symbolic_inline_fallback
-        && !elab.undo.in_speculative_probe()
-        && elab
-            .pt
-            .fcu
-            .decls
-            .meta(elab.owner_decl)
-            .is_none_or(|m| !m.flags.contains(DeclFlags::IS_SPEC))
-        && meta.is_none_or(|m| !m.flags.contains(DeclFlags::IS_SPEC))
-    {
-        let callee_is_comptime = meta.is_some_and(|m| {
-            m.kind == DeclKind::Function && m.flags.contains(DeclFlags::IS_COMPTIME)
-        });
-        let mut sig_inner = sig_data.sig;
-        for _ in 0..4 {
-            match elab.pool().view(sig_inner) {
-                TermData::PureFunction(i)
-                | TermData::UnsafeFunction(i)
-                | TermData::ComptimeFunction(i)
-                | TermData::AbiFunction { inner: i, .. }
-                | TermData::NormalFormFunction { inner: i, .. } => sig_inner = i,
-                _ => break,
-            }
-        }
-        let param_sorts: SmallVec<[Sort; 8]> = match elab.pool().view(sig_inner) {
-            TermData::Function { params, .. } => params.iter().map(|p| p.sort).collect(),
-            _ => SmallVec::new(),
-        };
-        for (i, &arg_expr) in positional_hir.iter().enumerate() {
-            let param_idx = base_offset + i;
-            let param_requires_comptime = callee_is_comptime
-                || param_sorts
-                    .get(param_idx)
-                    .is_some_and(|&s| s != Sort::Runtime);
-            if param_requires_comptime && expr_uses_runtime_local(elab, file, arg_expr) {
-                let diag = elab.emit_error(
-                    file.expr(arg_expr).span,
-                    Some(2268),
-                    "comptime parameter requires a compile-time constant argument, found runtime expression",
-                );
-                return Err(ElabError::Failed(diag));
-            }
-        }
-    }
 
     // Sweep 1: Park contextual arguments with unresolved blocking `MetaId`s into `GoalQueue`;
     // elaborate all immediately ready sibling arguments and wake ready `WaitTicket`s!
@@ -14059,11 +14079,7 @@ pub(crate) fn finish_decl_call_full(
     // Direct call to a `const op = .foo'builtin` binding (e.g., `builtin.compiler.str_byte_length(s)`):
     // in runtime bodies, lower straight to `BUILTIN_OP_FAMILY_ID` intrinsic with exact arguments &
     // return type; in comptime bodies, keep `Call(Function)` so `ComptimeVm` runs its native dispatch!
-    let in_comptime_ctx = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
-        || matches!(
-            elab.body.header.phase(),
-            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
-        );
+    let in_comptime_ctx = caller_is_comptime_ctx;
     // Enforce comptime/runtime phase boundary: comptime contexts cannot call ordinary
     // runtime functions or methods (even `pure fn`), only `comptime fn`, `normal_form`,
     // constructors, type/const bindings, and comptime trait members.
@@ -14153,23 +14169,6 @@ pub(crate) fn finish_decl_call_full(
     // Evaluate `comptime fn` calls invoked from runtime bodies directly on `ComptimeVm` and
     // splice their concrete constant value into the runtime `BodyIr` (e.g., `parse_text_options(format)`,
     // `parse_int_options(format)`, `build.target.is_64_bit()`).
-    let callee_is_comptime_fn = {
-        let mut cur = sig_data.sig;
-        let mut is_ct = false;
-        for _ in 0..4 {
-            match elab.pool().view(cur) {
-                TermData::ComptimeFunction(_) => {
-                    is_ct = true;
-                    break;
-                }
-                TermData::PureFunction(inner)
-                | TermData::UnsafeFunction(inner)
-                | TermData::NormalFormFunction { inner, .. } => cur = inner,
-                _ => break,
-            }
-        }
-        is_ct
-    };
     let callee_parent_is_deriver = meta
         .and_then(|m| m.parent.get())
         .and_then(|p| elab.pt.fcu.decls.meta(p))
@@ -14252,6 +14251,11 @@ pub(crate) fn finish_decl_call_full(
             exec, elab, decl, meta, &pre_args, final_ret, span, range,
         )? {
             return Ok(res);
+        }
+        // A pre-elaborated receiver or an implicit argument may also be a
+        // runtime value. A closed comptime call has no runtime entry point.
+        if closed_comptime_call {
+            return Err(stage_error(elab, span));
         }
     }
 
@@ -18296,6 +18300,18 @@ fn eval_type_in_elab(
     }
 }
 
+fn local_requires_runtime(elab: &UnitElab<'_, '_, '_>, loc: LocalIdx) -> bool {
+    let is_ct_slot = elab.locals.get(loc).is_some_and(|sl| {
+        sl.flags
+            .intersects(LocalSlotFlags::COMPTIME | LocalSlotFlags::ENV_PARAM)
+    });
+    let has_ct_val = elab
+        .locals
+        .extra(loc)
+        .is_some_and(|ex| ex.comptime_const_val.is_some());
+    !is_ct_slot && !has_ct_val
+}
+
 /// Returns `true` if `expr_id` reads a runtime (non-comptime, non-env) local/parameter value
 /// in a value position (i.e. not inside `x'type` or a type-level normal form application).
 fn expr_uses_runtime_local(
@@ -18320,30 +18336,14 @@ fn expr_uses_runtime_local(
                 })
                 .or_else(|| elab.locals.lookup_name(s));
             let Some(loc) = loc else { return false };
-            let is_ct_slot = elab.locals.get(loc).is_some_and(|sl| {
-                sl.flags
-                    .intersects(LocalSlotFlags::COMPTIME | LocalSlotFlags::ENV_PARAM)
-            });
-            let has_ct_val = elab
-                .locals
-                .extra(loc)
-                .is_some_and(|ex| ex.comptime_const_val.is_some());
-            !is_ct_slot && !has_ct_val
+            local_requires_runtime(elab, loc)
         }
         OwnedExprKind::UnresolvedIdent(name) => {
             let s = elab.intern_sym(name);
             let Some(loc) = elab.locals.lookup_name(s) else {
                 return false;
             };
-            let is_ct_slot = elab.locals.get(loc).is_some_and(|sl| {
-                sl.flags
-                    .intersects(LocalSlotFlags::COMPTIME | LocalSlotFlags::ENV_PARAM)
-            });
-            let has_ct_val = elab
-                .locals
-                .extra(loc)
-                .is_some_and(|ex| ex.comptime_const_val.is_some());
-            !is_ct_slot && !has_ct_val
+            local_requires_runtime(elab, loc)
         }
         OwnedExprKind::Unary(_, inner)
         | OwnedExprKind::Deref(inner)
@@ -23436,6 +23436,41 @@ pub(crate) fn extract_const_term_for_stage(
         body_ir::ExprView::LitTerm(t) => Some(t),
         body_ir::ExprView::Local(loc) => {
             elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val)
+        }
+        body_ir::ExprView::Record { fields, .. } | body_ir::ExprView::Variant { fields, .. } => {
+            let ty = elab.body.expr_ty(expr);
+            if ty.env != fcu::RuntimeEnvId::EMPTY {
+                return None;
+            }
+            let variant = match elab.body.expr_view(expr) {
+                body_ir::ExprView::Variant { index, .. } => Some(index),
+                _ => None,
+            };
+            let mut values = SmallVec::<[TermId; 8]>::with_capacity(fields.len());
+            for field in fields.iter() {
+                values.push(extract_const_term_for_stage(elab, field)?);
+            }
+            Some(elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::ValNominal {
+                    ty: ty.core,
+                    variant,
+                    fields: &values,
+                },
+            ))
+        }
+        body_ir::ExprView::VariantUnit { index, .. } => {
+            let ty = elab.body.expr_ty(expr);
+            (ty.env == fcu::RuntimeEnvId::EMPTY).then(|| {
+                elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::ValNominal {
+                        ty: ty.core,
+                        variant: Some(index),
+                        fields: &[],
+                    },
+                )
+            })
         }
         body_ir::ExprView::TypeList(items) | body_ir::ExprView::Array(items) => {
             let mut parts: SmallVec<[TermId; 8]> = SmallVec::with_capacity(items.len());
