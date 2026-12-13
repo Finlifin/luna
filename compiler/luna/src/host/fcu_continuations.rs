@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 6;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 7;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -596,6 +596,8 @@ const F_BOUNDARY_NODE: u32 = 27;
 const F_SAVED_DROP_HEAD: u32 = 28;
 
 const F_POOL_VTABLE: u32 = 29;
+// Three opaque words owned by the paired Flurry acquire/release callbacks.
+const F_POOL_RECEIPT: u32 = 30;
 
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
@@ -706,7 +708,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 ptr_ty,       // 26: origin_root
                 drop_node_ty, // 27: boundary_node (OSDCU sentinel)
                 ptr_ty,       // 28: saved_drop_head
-                pool_ty,      // 29: value-copied pool vtable `{ acquire, release, ctx }`
+                pool_ty,      // 29: value-copied pool prefix
+                i64_ty,       // 30..32: StackPoolReceipt (LP64 targets only)
+                i64_ty,
+                i64_ty,
             ],
             packed: false,
         });
@@ -2654,6 +2659,70 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     // ── 5. Free & Dispatch Loop (Zero TLS) ───────────────────────────────────
 
+    /// A null acquisition entry identifies the Flurry four-word vtable.
+    /// Plain C pools retain their existing three words and callback signatures.
+    fn branch_slot_pool(
+        &mut self,
+        f: LlvmFnId,
+        pool: LlvmValId,
+    ) -> (fcu_iir::LlvmBlockId, fcu_iir::LlvmBlockId) {
+        let raw = self.sink.append_block(f, "raw_pool");
+        let custom = self.sink.append_block(f, "inspect_pool");
+        let slot = self.sink.append_block(f, "slot_pool");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let has_pool = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, pool, null, "has_pool");
+        self.sink.build_cond_br(has_pool, custom, raw);
+        self.sink.position_at_end(custom);
+        let first = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, pool, 8, "first");
+        let extended = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, first, null, "extended");
+        self.sink.build_cond_br(extended, slot, raw);
+        (raw, slot)
+    }
+
+    fn pool_word(&mut self, pool: LlvmValId, word: u64) -> LlvmValId {
+        let idx = self.sink.const_int(self.t.i64_ty, word, false);
+        let p = self
+            .sink
+            .build_gep(self.t.ptr_ty, pool, &[idx], "pool_word");
+        self.sink
+            .build_load_aligned(self.t.ptr_ty, p, 8, "callback_word")
+    }
+
+    fn release_acquired_stack(
+        &mut self,
+        f: LlvmFnId,
+        root: LlvmValId,
+        cont: LlvmValId,
+        pool: LlvmValId,
+        base: LlvmValId,
+        bytes: LlvmValId,
+    ) {
+        let (raw, slot) = self.branch_slot_pool(f, pool);
+        let released = self.sink.append_block(f, "released");
+        self.sink.position_at_end(raw);
+        self.sink.build_call(
+            self.fns.stack_release_ctx,
+            &[root, pool, base, bytes],
+            self.t.void_ty,
+            "",
+        );
+        self.sink.build_br(released);
+        self.sink.position_at_end(slot);
+        let callback = self.pool_word(pool, 1);
+        let ctx = self.pool_word(pool, 2);
+        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
+        self.sink
+            .build_indirect_call(callback, &[ctx, base, bytes, receipt], self.t.void_ty, "");
+        self.sink.build_br(released);
+        self.sink.position_at_end(released);
+    }
+
     fn emit_cont_free(&mut self) {
         // flurry_cont_free(ptr %cont, ptr %root_ctx)
         let f = self.fns.cont_free;
@@ -2677,12 +2746,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let pool = self
             .sink
             .build_load_aligned(self.t.ptr_ty, pool_p, 8, "pool");
-        let _ = self.sink.build_call(
-            self.fns.stack_release_ctx,
-            &[root_ctx, pool, base, bytes],
-            self.t.void_ty,
-            "",
-        );
+        self.release_acquired_stack(f, root_ctx, cont, pool, base, bytes);
         let b_p = self.cont_field(cont, F_B_STORAGE, "b_p");
         let b_buf = self.sink.build_load_aligned(self.t.ptr_ty, b_p, 8, "b_buf");
         let null_p = self.sink.const_null(self.t.ptr_ty);
@@ -2927,11 +2991,32 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_load_aligned(self.t.ptr_ty, pool_field_p, 8, "pool");
         let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
         self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
-        let base = self.sink.build_call(
+        let (raw, slot) = self.branch_slot_pool(f, pool);
+        let acquired = self.sink.append_block(f, "acquired");
+        self.sink.position_at_end(slot);
+        let callback = self.pool_word(pool, 3);
+        let ctx = self.pool_word(pool, 2);
+        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
+        let slot_base = self.sink.build_indirect_call(
+            callback,
+            &[ctx, requested_stack_bytes, actual_bytes_slot, receipt],
+            self.t.ptr_ty,
+            "slot_base",
+        );
+        self.sink.build_br(acquired);
+        self.sink.position_at_end(raw);
+        let raw_base = self.sink.build_call(
             self.fns.stack_acquire_ctx,
             &[root, pool, requested_stack_bytes, actual_bytes_slot],
             self.t.ptr_ty,
             "base",
+        );
+        self.sink.build_br(acquired);
+        self.sink.position_at_end(acquired);
+        let base = self.sink.build_phi(
+            self.t.ptr_ty,
+            &[(raw_base, raw), (slot_base, slot)],
+            "acquired_base",
         );
         let base_ok = self
             .sink
@@ -2988,12 +3073,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let oom_bytes = self
             .sink
             .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "oom_b");
-        let _ = self.sink.build_call(
-            self.fns.stack_release_ctx,
-            &[root, pool, base, oom_bytes],
-            self.t.void_ty,
-            "",
-        );
+        self.release_acquired_stack(f, root, cont, pool, base, oom_bytes);
         let _ = self
             .sink
             .build_call(self.ext.free_fn, &[cont], self.t.void_ty, "");
