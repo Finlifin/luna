@@ -359,6 +359,16 @@ pub trait CalleeOracle {
 /// Implemented by downstream compilation drivers and tests; every method has a sensible
 /// default backed directly by `Fcu`'s lock-free slabs so callers only override what they need.
 pub trait VerifyBodyProvider: Sync {
+    /// Actual target layout of one stack slot. Standalone verification can
+    /// consume a published layout. Elaboration can also instantiate it.
+    fn stack_layout(
+        &self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Option<semantic_pool::TypeLayout> {
+        published_type_layout(pt.fcu, ty)
+    }
+
     /// Retrieve the `BodyIr` for `key` (returning `Ok(None)` for body-less declarations such as
     /// externs or trivial `DropGlue`).
     fn body_for(
@@ -1109,78 +1119,90 @@ pub fn extract_result_rows(fcu: &Fcu, mut ty: TermId) -> (TermId, TermId) {
     (error_row, effect_row)
 }
 
-/// Estimate static stack size in bytes for `ty` (`None` if unknown/unsized nominal).
-pub fn estimate_type_size_bytes(fcu: &Fcu, ty: TermId) -> Option<u32> {
-    estimate_type_size_rec(fcu, ty, 0)
+/// Standalone verification can answer structural layouts without a source
+/// executor. A nested nominal with no concrete definition remains unknown.
+struct PublishedLayoutWorld<'a>(&'a Fcu);
+
+impl semantic_pool::LayoutWorld for PublishedLayoutWorld<'_> {
+    fn pool(&self) -> &semantic_pool::SemanticPool {
+        &self.0.pool
+    }
+
+    fn target(&self) -> Option<semantic_pool::TargetData> {
+        semantic_pool::TargetData::new(self.0.target_pointer_bits).ok()
+    }
+
+    fn normal_form_role(&mut self, _head: DeclId) -> Option<semantic_pool::NormalFormRole> {
+        None
+    }
+
+    fn nominal_kind(&mut self, _decl: DeclId) -> Option<semantic_pool::NominalKind> {
+        None
+    }
+
+    fn nominal_layout(
+        &mut self,
+        _ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<semantic_pool::NominalLayoutIds>, semantic_pool::LayoutError> {
+        Ok(None)
+    }
 }
 
-fn estimate_type_size_rec(fcu: &Fcu, ty: TermId, depth: u32) -> Option<u32> {
-    if depth > 24 {
-        return None;
-    }
-    let ptr_bytes = (fcu.target_pointer_bits / 8).max(4);
+fn published_type_layout(fcu: &Fcu, ty: TermId) -> Option<semantic_pool::TypeLayout> {
     match fcu.pool.view(ty) {
-        TermData::Primitive(p) => Some(match p {
-            Primitive::Unit | Primitive::Void | Primitive::Never => 0,
-            Primitive::Bool | Primitive::I8 | Primitive::U8 => 1,
-            Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16 => 2,
-            Primitive::Char | Primitive::I32 | Primitive::U32 | Primitive::F32 => 4,
-            Primitive::I64 | Primitive::U64 | Primitive::F64 => 8,
-            Primitive::I128 | Primitive::U128 => 16,
-            Primitive::Isize | Primitive::Usize => ptr_bytes,
-            Primitive::Str => ptr_bytes * 2, // fat slice (ptr, len)
-            Primitive::BitVec(w) => w.div_ceil(8).max(1),
-            _ => ptr_bytes,
-        }),
-        TermData::Pointer(_)
-        | TermData::Function { .. }
-        | TermData::PureFunction(_)
-        | TermData::UnsafeFunction(_)
-        | TermData::AbiFunction { .. }
-        | TermData::ComptimeFunction(_) => Some(ptr_bytes),
-        TermData::TraitObject { .. } => Some(ptr_bytes * 2),
-        TermData::Optional(inner) => {
-            let inner_sz = estimate_type_size_rec(fcu, inner, depth + 1)?;
-            Some(
-                inner_sz
-                    .saturating_add(1)
-                    .next_multiple_of(ptr_bytes.min(8).max(1)),
+        TermData::Primitive(Primitive::Unit) => {
+            Some(semantic_pool::TypeLayout { size: 0, align: 1 })
+        }
+        TermData::Nominal { decl, args } if args.is_empty() => {
+            let layout = fcu.decls.layouts.get(decl.0)?;
+            (layout.is_formed_nullary && layout.align_bytes.is_power_of_two()).then_some(
+                semantic_pool::TypeLayout {
+                    size: layout.size_bytes,
+                    align: layout.align_bytes,
+                },
             )
         }
-        TermData::Tuple(elems) => {
-            let mut total = 0u32;
-            for &e in &elems {
-                let sz = estimate_type_size_rec(fcu, e, depth + 1)?;
-                total = total.saturating_add(sz);
-            }
-            Some(total)
-        }
-        TermData::Record(fields) => {
-            let mut total = 0u32;
-            for &(_, fty) in &fields {
-                let sz = estimate_type_size_rec(fcu, fty, depth + 1)?;
-                total = total.saturating_add(sz);
-            }
-            Some(total)
-        }
-        TermData::Nominal { decl, .. } => {
-            if let Some(layout) = fcu.decls.layouts.get(decl.0) {
-                u32::try_from(layout.size_bytes).ok()
-            } else {
-                None
-            }
-        }
-        TermData::ErrorResult { errors, result } => {
-            let mut max_sz = estimate_type_size_rec(fcu, result, depth + 1)?;
-            for &e in &errors {
-                if let Some(es) = estimate_type_size_rec(fcu, e, depth + 1) {
-                    max_sz = max_sz.max(es);
-                }
-            }
-            Some(max_sz.saturating_add(4))
-        }
-        _ => None,
+        _ => semantic_pool::compute_layout(&mut PublishedLayoutWorld(fcu), ty, &mut 4096).ok(),
     }
+}
+
+/// Estimate a known layout, including aggregate padding. Never narrow a size
+/// that cannot be represented in a verification summary.
+pub fn estimate_type_size_bytes(fcu: &Fcu, ty: TermId) -> Option<u32> {
+    u32::try_from(published_type_layout(fcu, ty)?.size).ok()
+}
+
+/// Stack slots start on at least an eight-byte boundary. A stronger alignment
+/// than the stack ABI guarantees requires a dynamic realignment plan.
+pub(crate) fn stack_slot_bytes(
+    pt: &mut PerThread<'_>,
+    provider: &dyn VerifyBodyProvider,
+    types: impl IntoIterator<Item = TermId>,
+) -> Option<u32> {
+    let mut bytes = 0u32;
+    for ty in types {
+        let ty = match pt.fcu.pool.view(ty) {
+            TermData::Computation { result, .. } => result,
+            _ => ty,
+        };
+        if matches!(
+            pt.fcu.pool.view(ty),
+            TermData::Primitive(Primitive::Unit | Primitive::Void | Primitive::Never)
+        ) {
+            continue;
+        }
+        let layout = provider.stack_layout(pt, ty)?;
+        let align = u32::try_from(layout.align).ok()?;
+        if !align.is_power_of_two() || align > fcu::ContinuationStackLayout::ALIGNMENT {
+            return None;
+        }
+        bytes = bytes
+            .checked_next_multiple_of(align.max(8))?
+            .checked_add(u32::try_from(layout.size).ok()?)?
+            .checked_next_multiple_of(8)?;
+    }
+    Some(bytes)
 }
 
 /// Extract the direct callee `DeclId` from a call target expression, if statically known.

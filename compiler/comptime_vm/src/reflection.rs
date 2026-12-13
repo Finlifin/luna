@@ -492,6 +492,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
         }
         ReflectUnaryOp::BoundedStackBytes => {
+            *target_sensitive = true;
             let target_decl = match host.pool().view(operand) {
                 TermData::ValFunction { decl, .. } => decl,
                 other => {

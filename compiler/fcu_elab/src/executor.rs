@@ -2784,6 +2784,18 @@ struct ElabVerifyProvider<'a> {
 }
 
 impl VerifyBodyProvider for ElabVerifyProvider<'_> {
+    fn stack_layout(
+        &self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Option<semantic_pool::TypeLayout> {
+        let mut world = crate::nominals::FcuLayoutWorld {
+            pt,
+            exec: self.exec,
+        };
+        semantic_pool::compute_layout(&mut world, ty, &mut 4096).ok()
+    }
+
     fn body_for(
         &self,
         pt: &mut PerThread<'_>,

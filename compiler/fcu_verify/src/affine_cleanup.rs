@@ -23,6 +23,10 @@ use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 pub struct AffineCleanupOutput {
     pub cleanup_sites: Vec<CleanupSite>,
     pub drop_glue_roots: Vec<TermId>,
+    /// Ordinary scope exit, early return and overwrite cleanup run on the
+    /// caller's stack. Only abandoned continuations unwind on the outer stack.
+    pub drop_stack_bound: fcu::StackBoundKind,
+    pub drop_max_stack_bytes: u32,
     pub param_contracts: Vec<ParamContractEntry>,
     /// Aggregated memory effect contributed by implicit `DropGlue(TermId)` invocations.
     pub drop_memory_effect: MemoryEffect,
@@ -52,6 +56,8 @@ impl Default for AffineCleanupOutput {
         Self {
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
+            drop_stack_bound: fcu::StackBoundKind::ExactBounded,
+            drop_max_stack_bytes: 0,
             param_contracts: Vec::new(),
             drop_memory_effect: MemoryEffect::None,
             drop_purity_tier: PurityTier::P5,
@@ -3270,6 +3276,11 @@ pub fn verify_affine_and_cleanup(
             });
         match checker.oracle.resolve_drop_glue(checker.pt, ty) {
             Ok(drop_summary) => {
+                out.drop_stack_bound = crate::codec::join_stack_bound_kind(
+                    out.drop_stack_bound,
+                    drop_summary.stack_bound_kind,
+                );
+                out.drop_max_stack_bytes = out.drop_max_stack_bytes.max(drop_summary.stack_bytes);
                 out.drop_memory_effect =
                     join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
                 out.drop_purity_tier =
@@ -3312,6 +3323,7 @@ pub fn verify_affine_and_cleanup(
                 }
             }
             Err(diag) => {
+                out.drop_stack_bound = fcu::StackBoundKind::Unbounded;
                 if !checker.oracle.suppress_diagnostics() {
                     let span =
                         SourceSpan::new(body.header.body_span.start, body.header.body_span.end);

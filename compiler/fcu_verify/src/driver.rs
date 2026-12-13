@@ -460,7 +460,9 @@ fn verify_drop_glue_claimed(
             memory_effect: MemoryEffect::ArgMemReadWrite,
             boundary: ContractBoundary::Private,
             stack_bytes: 0,
-            stack_bound_kind: StackBoundKind::UpperBounded,
+            // Structural glue without a body or a verified chain of field
+            // destructors has no established stack bound.
+            stack_bound_kind: StackBoundKind::Unbounded,
             error_row: TermId::EMPTY_ROW,
             effect_row: TermId::EMPTY_ROW,
             footprint: Vec::new(),
@@ -580,6 +582,7 @@ pub(crate) fn verify_body_with_oracle(
         body,
         affine,
         mem,
+        provider,
         oracle,
     )
 }
