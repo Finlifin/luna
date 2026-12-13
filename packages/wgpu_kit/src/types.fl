@@ -2,14 +2,8 @@
     Core WebGPU-spec types, error rows, Vulkan 1.3 format bridges, zero-niche
     generational resource handles, and exact sRGB / Oklab perceptual color math.
 -}
-use builtin.math.{cbrt, pow, sqrt};
-use vk_kit.{
-    VK_FORMAT_B8G8R8A8_SRGB,
-    VK_FORMAT_D32_SFLOAT,
-    VK_FORMAT_R16G16B16A16_SFLOAT,
-    VK_FORMAT_R8G8B8A8_SRGB,
-    VK_FORMAT_R8_UNORM,
-};
+use builtin.math.{cbrt, pow}
+use vk_kit.{VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8_UNORM}
 
 pub enum GpuErr {
     DeviceLost,
@@ -81,7 +75,6 @@ pub struct ScissorRect {
 derive Clone, Copy, Eq, Debug for ScissorRect;
 
 -- ── Zero-Niche Generational GPU Resource Handles ─────────────────────────────
-
 pub struct BufferId {
     raw: u64,
 }
@@ -94,61 +87,43 @@ pub struct PipelineId {
     raw: u64,
 }
 
-derive Clone, Copy, Eq, Debug for BufferId;
-derive Clone, Copy, Eq, Debug for TextureId;
-derive Clone, Copy, Eq, Debug for PipelineId;
+derive Clone, Copy, Eq, Debug, OptionCase for BufferId;
+derive Clone, Copy, Eq, Debug, OptionCase for TextureId;
+derive Clone, Copy, Eq, Debug, OptionCase for PipelineId;
 
-impl OptionCase for BufferId {
-    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
-    unsafe fn option_case_null() -> Self { BufferId { raw: 0u64 } }
-}
-
-impl OptionCase for TextureId {
-    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
-    unsafe fn option_case_null() -> Self { TextureId { raw: 0u64 } }
-}
-
-impl OptionCase for PipelineId {
-    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
-    unsafe fn option_case_null() -> Self { PipelineId { raw: 0u64 } }
+pure fn handle_bits(index: u32, generation: u32) -> u64 {
+    let nonzero = generation.max(1u32);
+    (nonzero'bitvec ++ index'bitvec).as(u64)
 }
 
 impl BufferId {
     pub pure fn from_parts(index: u32, generation: u32) -> Self {
-        let gen_nz = if generation == 0u32 { 1u32 } else { generation };
-        BufferId {
-            raw: gen_nz.as(u64) * 4294967296u64 + index.as(u64),
-        }
+        BufferId { raw: handle_bits(index, generation) }
     }
 
-    pub pure fn index(self) -> u32 {
-        (self.raw % 4294967296u64).as(u32)
-    }
-
-    pub pure fn generation(self) -> u32 {
-        (self.raw / 4294967296u64).as(u32)
-    }
+    pub pure fn index(self) -> u32 = self.raw'bitvec[0..32].as(u32);
+    pub pure fn generation(self) -> u32 = self.raw'bitvec[32..64].as(u32);
 }
 
 impl TextureId {
     pub pure fn from_parts(index: u32, generation: u32) -> Self {
-        let gen_nz = if generation == 0u32 { 1u32 } else { generation };
-        TextureId {
-            raw: gen_nz.as(u64) * 4294967296u64 + index.as(u64),
-        }
+        TextureId { raw: handle_bits(index, generation) }
     }
 
-    pub pure fn index(self) -> u32 {
-        (self.raw % 4294967296u64).as(u32)
+    pub pure fn index(self) -> u32 = self.raw'bitvec[0..32].as(u32);
+    pub pure fn generation(self) -> u32 = self.raw'bitvec[32..64].as(u32);
+}
+
+impl PipelineId {
+    pub pure fn from_parts(index: u32, generation: u32) -> Self {
+        PipelineId { raw: handle_bits(index, generation) }
     }
 
-    pub pure fn generation(self) -> u32 {
-        (self.raw / 4294967296u64).as(u32)
-    }
+    pub pure fn index(self) -> u32 = self.raw'bitvec[0..32].as(u32);
+    pub pure fn generation(self) -> u32 = self.raw'bitvec[32..64].as(u32);
 }
 
 -- ── Perceptual Color Engine (Linear sRGB <-> sRGB <-> Oklab) ─────────────────
-
 pub pure fn clamp01(x: f32) -> f32 {
     if x < 0.0f32 {
         0.0f32
@@ -162,21 +137,13 @@ pub pure fn clamp01(x: f32) -> f32 {
 {- Exact IEC 61966-2-1 sRGB electro-optical transfer function (sRGB -> linear). -}
 pub pure fn srgb_to_linear(c: f32) -> f32 {
     let x = clamp01(c);
-    if x <= 0.04045f32 {
-        x / 12.92f32
-    } else {
-        pow((x + 0.055f32) / 1.055f32, 2.4f32)
-    }
+    if x <= 0.04045f32 { x / 12.92f32 } else { pow((x + 0.055f32) / 1.055f32, 2.4f32) }
 }
 
 {- Exact IEC 61966-2-1 opto-electronic transfer function (linear -> sRGB). -}
 pub pure fn linear_to_srgb(c: f32) -> f32 {
     let x = clamp01(c);
-    if x <= 0.0031308f32 {
-        x * 12.92f32
-    } else {
-        1.055f32 * pow(x, 1.0f32 / 2.4f32) - 0.055f32
-    }
+    if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * pow(x, 1.0f32 / 2.4f32) - 0.055f32 }
 }
 
 pub struct LinearColor {
@@ -216,9 +183,9 @@ impl LinearColor {
     }
 
     pub pure fn from_hex(rgb: u32, alpha: f32) -> Self {
-        let r = ((rgb / 65536u32) % 256u32).as(u8);
-        let g = ((rgb / 256u32) % 256u32).as(u8);
-        let b = (rgb % 256u32).as(u8);
+        let r = rgb'bitvec[16..24].as(u8);
+        let g = rgb'bitvec[8..16].as(u8);
+        let b = rgb'bitvec[0..8].as(u8);
         LinearColor {
             r: srgb_to_linear(r.as(f32) / 255.0f32),
             g: srgb_to_linear(g.as(f32) / 255.0f32),
@@ -236,12 +203,7 @@ impl LinearColor {
     }
 
     pub pure fn with_alpha(self, alpha: f32) -> Self {
-        LinearColor {
-            r: self.r,
-            g: self.g,
-            b: self.b,
-            a: clamp01(alpha),
-        }
+        LinearColor { r: self.r, g: self.g, b: self.b, a: clamp01(alpha) }
     }
 
     {- Convert linear sRGB into Björn Ottosson's perceptual Oklab color space. -}
@@ -265,12 +227,7 @@ impl LinearColor {
         let u = clamp01(t);
         let a = self.to_oklab();
         let b = other.to_oklab();
-        let mix = Oklab {
-            l: a.l + (b.l - a.l) * u,
-            a: a.a + (b.a - a.a) * u,
-            b: a.b + (b.b - a.b) * u,
-            alpha: a.alpha + (b.alpha - a.alpha) * u,
-        };
+        let mix = Oklab { l: a.l + (b.l - a.l) * u, a: a.a + (b.a - a.a) * u, b: a.b + (b.b - a.b) * u, alpha: a.alpha + (b.alpha - a.alpha) * u }
         mix.to_linear()
     }
 }
