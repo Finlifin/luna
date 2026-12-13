@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "mmap_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Owned Linux file and anonymous mappings with read views and explicit writeback.",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}
