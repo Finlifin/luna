@@ -1,21 +1,19 @@
+use adler.{Adler32, adler32, adler32_str}
+use crc32.{Crc32, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str}
+use fnv.{Fnv1a64, fnv1a_64, fnv1a_64_str}
+use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str}
 use std.prelude.*;
-use adler.{Adler32, adler32, adler32_str};
-use crc32.{Crc32, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str};
-use fnv.{Fnv1a64, fnv1a_64, fnv1a_64_str};
-use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str};
-use xxhash.{XXH_PRIME64_1, XxHash64, xxh64, xxh64_str};
+use xxhash.{XXH_PRIME64_1, XxHash64, xxh64, xxh64_str}
 
 const XXH_SANITY_SEED: u64 = 2654435761;
 
 fn make_sanity_buffer(len: usize) -> Vec<u8> {
     var out = Vec<u8>.new();
     var byte_gen: u64 = XXH_SANITY_SEED;
-    var i: usize = 0;
-    while i < len {
+    for i in 0usize..len {
         let b = byte_gen'bitvec[56..64].as(u8);
-        out.ref.push(b) ! { _ => { assumes false; } };
+        out.push(b);
         byte_gen = byte_gen.wrapping_mul(XXH_PRIME64_1);
-        i = i + 1;
     }
     out
 }
@@ -65,11 +63,8 @@ test xxh64_streaming_matches_oneshot {
     assumes expected == 0x0B105469DF89AF66;
 
     var h1 = XxHash64.new(.seed = XXH_SANITY_SEED);
-    var i: usize = 0;
-    while i < buf.ref.len() {
-        let b = buf.ref.get(i) match { v? => v, null => 0 };
-        h1.ref.update_byte(b);
-        i = i + 1;
+    for i in 0usize..buf.len() {
+        h1.update_byte(buf[i].*);
     }
     let len1 = h1.ref.total_len();
     let d1 = h1.ref.finalize();
@@ -78,11 +73,14 @@ test xxh64_streaming_matches_oneshot {
 
     var h2 = XxHash64.new(.seed = XXH_SANITY_SEED);
     let s = buf.ref.as_slice();
-    s.ref.slice(0, 7) match { c? => h2.ref.update(c), null => assumes false };
-    s.ref.slice(7, 20) match { c? => h2.ref.update(c), null => assumes false };
-    s.ref.slice(20, 51) match { c? => h2.ref.update(c), null => assumes false };
-    s.ref.slice(51, 84) match { c? => h2.ref.update(c), null => assumes false };
-    s.ref.slice(84, 222) match { c? => h2.ref.update(c), null => assumes false };
+    let offsets: Array<usize, 6> = [0, 7, 20, 51, 84, 222];
+    for i in 1usize..6usize {
+        let chunk? = s.slice(offsets[i - 1usize].*, offsets[i].*) else {
+            assumes false;
+            return;
+        }
+        h2.update(chunk);
+    }
     let d2 = h2.ref.finalize();
     assumes d2 == expected;
 
@@ -188,10 +186,8 @@ test adler32_official_vectors_and_large_buffer {
     assumes as_val == 0x11E60398;
 
     var ones = Vec<u8>.new();
-    var i: usize = 0;
-    while i < 6000 {
-        ones.ref.push(1) ! { _ => { assumes false; } };
-        i = i + 1;
+    for i in 0usize..6000usize {
+        ones.push(1u8);
     }
     var streamed = Adler32.new();
     streamed.ref.update(ones.ref.as_slice());
@@ -217,25 +213,23 @@ test hasher_trait_interop {
 test unaligned_slice_and_bulk_parity {
     let buf = make_sanity_buffer(257);
     let full = buf.ref.as_slice();
-    var off: usize = 0usize;
-    while off < 8usize {
-        let sub = full.ref.slice(off, 257usize - off) match {
-            s? => s,
-            null => { assumes false; return; },
-        };
+    for off in 0usize..8usize {
+        let sub? = full.slice(off, 257usize - off) else {
+            assumes false;
+            return;
+        }
+
         -- Verify Slice-by-8 CRC32 matches byte-by-byte streaming on unaligned slices
         var c_byte = Crc32.ieee();
         var c32c_byte = Crc32.castagnoli();
         var a_byte = Adler32.new();
         var f_byte = Fnv1a64.new();
-        var i: usize = 0usize;
-        while i < sub.len() {
-            let b = sub.get(i).unwrap_or(0u8);
+        for i in 0usize..sub.len() {
+            let b = sub[i].*;
             c_byte.ref.update_byte(b);
             c32c_byte.ref.update_byte(b);
             a_byte.ref.update_byte(b);
             f_byte.ref.update_byte(b);
-            i = i + 1usize;
         }
         let c_fast = crc32_ieee(sub);
         let c_slow = c_byte.ref.finalize();
@@ -249,6 +243,23 @@ test unaligned_slice_and_bulk_parity {
         let f_fast = fnv1a_64(sub);
         let f_slow = f_byte.ref.finalize();
         assumes f_fast == f_slow;
-        off = off + 1usize;
+    }
+}
+
+test crc32_every_byte_in_every_plane {
+    var block = Array<u8, 8>.from_repeat(0u8);
+    for pos in 0usize..8usize {
+        for byte in 0usize..256usize {
+            block[pos].* = byte.as(u8);
+            var ieee = Crc32.ieee();
+            var castagnoli = Crc32.castagnoli();
+            for i in 0usize..8usize {
+                ieee.update_byte(block[i].*);
+                castagnoli.update_byte(block[i].*);
+            }
+            assumes crc32_ieee(block.as_slice()) == ieee.finalize();
+            assumes crc32c(block.as_slice()) == castagnoli.finalize();
+        }
+        block[pos].* = 0u8;
     }
 }
