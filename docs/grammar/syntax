@@ -104,24 +104,32 @@ substitution -> id = id
 defer_expr -> defer expr
 
 
-infix -> expr + expr
-    | expr - expr
-    | expr * expr
-    | expr / expr
-    | expr % expr
-    | expr +% expr
-    | expr -% expr
-    | expr *% expr
-    | expr /% expr
+-- 7 个空白分隔二元算符（< > + - * / %）可带 0..=4 个后缀字符，
+-- 后缀字符集为 <>-+/*%^&!#.|；--（注释）与 ->（箭头）始终优先。
+-- 标准后缀约定：""（普通）、"%"（wrapping）、"|"（saturating）、"."（broadcast）、
+-- "+"（在 + 上构成 ++ 拼接）、"<"/"<<"/">"/">>"（在 < / > 上构成 << <<< >> >>> 移位与旋转）。
+separated_op_postfix -> [<>-+/*%^&!#.|]{0,4}
+separated_plus_op -> + separated_op_postfix
+separated_minus_op -> - separated_op_postfix
+separated_star_op -> * separated_op_postfix
+separated_slash_op -> / separated_op_postfix
+separated_percent_op -> % separated_op_postfix
+separated_lt_op -> < separated_op_postfix
+separated_gt_op -> > separated_op_postfix
+
+infix -> expr separated_plus_op expr
+    | expr separated_minus_op expr
+    | expr separated_star_op expr
+    | expr separated_slash_op expr
+    | expr separated_percent_op expr
+    | expr separated_lt_op expr
+    | expr separated_gt_op expr
     | expr == expr
     | expr != expr
-    | expr < expr
-    | expr > expr
     | expr <= expr
     | expr >= expr
     | expr and expr
     | expr or expr
-    | expr ++ expr
     | expr ==> expr
     | expr | expr
     | expr |> expr
@@ -420,10 +428,6 @@ statement -> expr_statement
     | mul_assignment
     | div_assignment
     | rem_assignment
-    | wrapping_add_assignment
-    | wrapping_sub_assignment
-    | wrapping_mul_assignment
-    | wrapping_div_assignment
     | let_decl
     | var_decl
     | const_decl
@@ -455,10 +459,6 @@ sub_assignment -> expr -= expr
 mul_assignment -> expr *= expr
 div_assignment -> expr /= expr
 rem_assignment -> expr %= expr
-wrapping_add_assignment -> expr +%= expr
-wrapping_sub_assignment -> expr -%= expr
-wrapping_mul_assignment -> expr *%= expr
-wrapping_div_assignment -> expr /%= expr
 const_decl -> const pattern (: expr)? = expr (else block)?
 assumes_statement -> assumes expr
 attributed_statement -> ^expr statement
@@ -566,10 +566,13 @@ segment -> id
     | (pattern : expr)
 
 infix_pattern -> or_pattern
+    | concat_pattern
     | range_from_to_pattern
     | range_from_to_inclusive_pattern
 
 or_pattern -> pattern or pattern
+-- 模式中的 ++ 为 separated op，要求两侧空白。
+concat_pattern -> pattern ++ pattern
 range_from_to_pattern -> pattern .. pattern
 range_from_to_inclusive_pattern -> pattern ..= pattern
 

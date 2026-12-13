@@ -401,7 +401,7 @@ case_param -> case pattern
 quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr))?
 ~~~
 
-pattern 和分组优先级见[模式匹配](../control-flow/pattern-matching/index.md#模式优先级与括号)。quoted arm 通过 quote fn 与函数级模式表达，不增加独立的 arm 引用关键字。
+pattern 和分组优先级见[模式匹配](../control-flow/pattern-matching/index.md#模式优先级与括号)。quoted arm 通过 quote fn 与函数级模式表达，不增加独立的 arm 引用关键字。在 `< expr -| runtime_binding* >` 上下文模式类型语法边界内，`-|` 按 CMTT 分隔符解析，不与表达式层的饱和减法 separated op `-|` 混淆（见[运算符与后缀协议](../basics/operators.md)）。
 
 ## 正式定义
 

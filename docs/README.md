@@ -11,6 +11,7 @@ Flurry 是一门面向系统级编程的语言，在正确性、性能、抽象�
 | 文档 | 内容 |
 |------|------|
 | [词法结构](basics/lexical.md) | 标识符、关键字、运算符空格规则、注释、分号省略 |
+| [运算符与后缀协议](basics/operators.md) | 7 类 separated op 后缀、优先级、移位/回绕/饱和/广播/拼接协议 |
 | [字面量](basics/literals.md) | 整数、浮点、字符、字符串、布尔、符号；后缀与 comptime 类型 |
 | [单元 / null / undefined](basics/unit-null-undefined.md) | `()`、`null`、`_`、`undefined`（非字面量） |
 | [基本数据类型](basics/primitives.md) | 整数、浮点、bool、char、void、指针、编译期类型 |

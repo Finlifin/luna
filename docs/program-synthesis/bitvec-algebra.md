@@ -12,6 +12,10 @@
 bitvec_type -> BitVec<expr>
 take_view -> expr'bitvec
 bitvec_operation -> expr ++ expr
+    | expr << expr
+    | expr >> expr
+    | expr <<< expr
+    | expr >>> expr
     | expr and expr
     | expr or expr
     | not expr
@@ -124,7 +128,9 @@ fn ordinary_factory_example() -> bool {
 
 | 操作 | 输入要求 | 结果 |
 |---|---|---|
-| `a ++ b` | 宽度分别为 m、n | BitVec<m+n> |
+| `a ++ b` | 宽度分别为 m、n（经 `Add<.postfix = "+">`） | BitVec<m+n> |
+| `a << n`、`a >> n` | 宽度 m，`n: u32` 且 `n < m`（经 `Lt`/`Gt` 后缀协议） | 逻辑移位，BitVec<m> |
+| `a <<< n`、`a >>> n` | 宽度 m，`n: u32`（经 `Lt`/`Gt` 后缀协议） | 循环移位，BitVec<m> |
 | `a and b`、`a or b` | 两个输入同宽 n | 逐位组合，BitVec<n> |
 | `not a` | 宽度 n | 只翻转这 n 位，BitVec<n> |
 | `a == b`、`a != b` | 两个输入同宽 | bool |
@@ -137,7 +143,7 @@ fn ordinary_factory_example() -> bool {
 
 边界条件沿用[契约与验证](../resource-management/contracts-and-verification.md)：已知非法时拒绝；静态未知时需要相应契约或合法的受检依据。计算范围端点的机器运算也必须先满足其前提，不能先溢出再检查。空切片同样要求端点合法。
 
-异或可由 and、or、not 组合；固定移位和旋转可用切片与拼接表达。数值算术及有符号比较使用相应数值解释，不因内部求解器支持某种运算就自动成为 BitVec 的源操作。
+异或可由 and、or、not 组合；`<<`、`>>`（逻辑移位）与 `<<<`、`>>>`（循环移位）经 `<`/`>` 后缀算符协议提供（详见[运算符与后缀协议](../basics/operators.md)），固定移位和旋转也可由切片与拼接表达。数值算术及有符号比较使用相应数值解释，不因内部求解器支持某种运算就自动成为 BitVec 的源操作。
 
 ### 值读取与位置写入
 
