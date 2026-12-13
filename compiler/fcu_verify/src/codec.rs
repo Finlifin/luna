@@ -7,6 +7,7 @@ use std::fmt;
 
 use bitflags::bitflags;
 use body_ir::LocalIdx;
+use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     ContractBoundary, Fcu, FnSummaryId, FnVerificationSummary, MemoryEffect, PurityTier,
     SafetyLevel, StackBoundKind, SummaryInput, TermId, VerifyFlags,
@@ -145,41 +146,169 @@ impl FootprintRootKind {
     }
 }
 
-/// Compact 3-word footprint entry stored in `FnVerificationSummary::footprint`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A rooted structural projection, or a non-field meaning of the old field word.
+/// No identifiers allocated by a verification worker escape into a summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Projection {
+    #[default]
+    Whole,
+    Field(u32),
+    Path(std::sync::Arc<[u32]>),
+    Interior,
+    DerefValue,
+    ParametricElement,
+    ParametricValue,
+    ConnectTarget(u32),
+}
+
+impl Projection {
+    pub fn fields(indices: &[u32]) -> Self {
+        match indices {
+            [] => Self::Whole,
+            [i] => Self::Field(*i),
+            path => Self::Path(path.into()),
+        }
+    }
+
+    pub fn indices(&self) -> Option<&[u32]> {
+        match self {
+            Self::Whole => Some(&[]),
+            Self::Field(i) => Some(std::slice::from_ref(i)),
+            Self::Path(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Substitute a callee's formal projection under the caller's actual view.
+    pub fn project(&self, suffix: &Self) -> Self {
+        if *suffix == Self::Whole {
+            return self.clone();
+        }
+        if *self == Self::Whole {
+            return suffix.clone();
+        }
+        match (self.indices(), suffix.indices()) {
+            (Some(a), Some(b)) => Self::Path(a.iter().chain(b).copied().collect()),
+            (_, None) => suffix.clone(),
+            _ => self.clone(),
+        }
+    }
+
+    pub fn covers(&self, actual: &Self) -> bool {
+        match (self.indices(), actual.indices()) {
+            (Some(a), Some(b)) => b.starts_with(a),
+            _ => self == actual || *self == Self::Whole,
+        }
+    }
+
+    pub fn disjoint(&self, other: &Self) -> bool {
+        matches!((self.indices(), other.indices()), (Some(a), Some(b))
+            if !a.starts_with(b) && !b.starts_with(a))
+    }
+
+    // Preserve the compact three-word representation for whole views and a single field.
+    // For nested views the high bit on the tag marks a length-prefixed vector of indices.
+    const PATH: u32 = 1 << 31;
+
+    fn encode(&self, tag: u32, slot: u32, out: &mut Vec<u32>) {
+        let field = match self {
+            Self::Whole => u32::MAX,
+            Self::Interior | Self::DerefValue => u32::MAX - 1,
+            Self::ParametricElement => u32::MAX - 2,
+            Self::ParametricValue => u32::MAX - 3,
+            Self::ConnectTarget(slot) => *slot,
+            Self::Field(i) if *i < u32::MAX - 3 => *i,
+            Self::Field(_) | Self::Path(_) => {
+                let path = self.indices().expect("field projection");
+                out.extend([tag | Self::PATH, slot, path.len() as u32]);
+                out.extend_from_slice(path);
+                return;
+            }
+        };
+        out.extend([tag, slot, field]);
+    }
+
+    fn decode(words: &mut &[u32], reach: bool) -> Option<(u32, u32, Self)> {
+        let (&[tag, slot, field], rest) = words.split_first_chunk::<3>()?;
+        *words = rest;
+        let projection = if tag & Self::PATH != 0 {
+            let (path, rest) = rest.split_at_checked(field as usize)?;
+            *words = rest;
+            Self::fields(path)
+        } else if field == u32::MAX {
+            Self::Whole
+        } else if !reach && tag as u8 == FootprintKind::Connect as u8 {
+            Self::ConnectTarget(field)
+        } else if field == u32::MAX - 1 {
+            if reach {
+                Self::DerefValue
+            } else {
+                Self::Interior
+            }
+        } else if reach && field == u32::MAX - 2 {
+            Self::ParametricElement
+        } else if reach && field == u32::MAX - 3 {
+            Self::ParametricValue
+        } else {
+            Self::Field(field)
+        };
+        Some((tag & !Self::PATH, slot, projection))
+    }
+}
+
+impl fmt::Display for Projection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Whole => f.write_str("whole"),
+            Self::Field(i) => write!(f, "{i}"),
+            Self::Path(path) => {
+                f.write_str("(path")?;
+                for i in path.iter() {
+                    write!(f, " {i}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Interior => f.write_str("interior"),
+            Self::DerefValue => f.write_str("deref-value"),
+            Self::ParametricElement => f.write_str("element"),
+            Self::ParametricValue => f.write_str("value"),
+            Self::ConnectTarget(i) => write!(f, "(connect-target {i})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FootprintEntry {
     pub kind: FootprintKind,
     pub root_kind: FootprintRootKind,
-    /// Parameter index, `MemoryRootKind as u32`, or `DeclId.0` depending on `root_kind`.
     pub slot: u32,
-    /// Field index (`u32::MAX` for whole view) or target slot for `FootprintKind::Connect`.
-    pub field_or_target: u32,
+    pub field_or_target: Projection,
 }
 
 impl FootprintEntry {
-    pub const WHOLE_SLOT: u32 = u32::MAX;
-
-    #[inline]
-    pub const fn encode(self) -> [u32; 3] {
-        let tag = (self.kind as u32) | ((self.root_kind as u32) << 8);
-        [tag, self.slot, self.field_or_target]
-    }
-
-    #[inline]
-    pub const fn decode(words: [u32; 3]) -> Option<Self> {
-        let Some(kind) = FootprintKind::from_u8((words[0] & 0xFF) as u8) else {
-            return None;
-        };
-        let Some(root_kind) = FootprintRootKind::from_u8(((words[0] >> 8) & 0xFF) as u8) else {
-            return None;
+    pub(crate) fn from_guarantee(g: SignatureGuarantee<'_>) -> Option<Self> {
+        let (kind, slot, field_or_target) = match g {
+            SignatureGuarantee::Read(slot, path) => {
+                (FootprintKind::Read, slot, Projection::fields(path))
+            }
+            SignatureGuarantee::Write(slot, path) => {
+                (FootprintKind::Write, slot, Projection::fields(path))
+            }
+            SignatureGuarantee::Kill(slot) => (FootprintKind::Kill, slot, Projection::Whole),
+            SignatureGuarantee::KillInterior(slot) => {
+                (FootprintKind::Kill, slot, Projection::Interior)
+            }
+            _ => return None,
         };
         Some(Self {
             kind,
-            root_kind,
-            slot: words[1],
-            field_or_target: words[2],
+            slot,
+            root_kind: FootprintRootKind::Param,
+            field_or_target,
         })
     }
+
+    pub const WHOLE_SLOT: Projection = Projection::Whole;
 }
 
 impl fmt::Display for FootprintEntry {
@@ -208,16 +337,25 @@ impl fmt::Display for FootprintEntry {
 pub fn encode_footprint(entries: &[FootprintEntry]) -> Vec<u32> {
     let mut out = Vec::with_capacity(entries.len() * 3);
     for e in entries {
-        out.extend_from_slice(&e.encode());
+        let tag = (e.kind as u32) | ((e.root_kind as u32) << 8);
+        e.field_or_target.encode(tag, e.slot, &mut out);
     }
     out
 }
 
-pub fn decode_footprint(words: &[u32]) -> Vec<FootprintEntry> {
+pub fn decode_footprint(mut words: &[u32]) -> Vec<FootprintEntry> {
     let mut out = Vec::with_capacity(words.len() / 3);
-    for chunk in words.chunks_exact(3) {
-        if let Some(e) = FootprintEntry::decode([chunk[0], chunk[1], chunk[2]]) {
-            out.push(e);
+    while let Some((tag, slot, field_or_target)) = Projection::decode(&mut words, false) {
+        if let (Some(kind), Some(root_kind)) = (
+            FootprintKind::from_u8(tag as u8),
+            FootprintRootKind::from_u8((tag >> 8) as u8),
+        ) {
+            out.push(FootprintEntry {
+                kind,
+                root_kind,
+                slot,
+                field_or_target,
+            });
         }
     }
     out
@@ -288,41 +426,31 @@ impl ReachSourceKind {
     }
 }
 
-/// Compact 3-word return reachability edge stored in `FnVerificationSummary::reachability`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Return-view projection relative to the specified formal source.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReachabilityEdge {
     pub source_kind: ReachSourceKind,
     pub strength: DepStrength,
-    /// Parameter index, env param index, or `DeclId.0` for globals.
     pub param_slot: u32,
-    /// Field index (`u32::MAX` for whole view / buffer).
-    pub field_index: u32,
+    pub field_index: Projection,
 }
 
 impl ReachabilityEdge {
-    pub const WHOLE_SLOT: u32 = u32::MAX;
-
-    #[inline]
-    pub const fn encode(self) -> [u32; 3] {
-        let tag = (self.source_kind as u32) | ((self.strength as u32) << 8);
-        [tag, self.param_slot, self.field_index]
-    }
-
-    #[inline]
-    pub const fn decode(words: [u32; 3]) -> Option<Self> {
-        let Some(source_kind) = ReachSourceKind::from_u8((words[0] & 0xFF) as u8) else {
-            return None;
-        };
-        let Some(strength) = DepStrength::from_u8(((words[0] >> 8) & 0xFF) as u8) else {
-            return None;
+    pub(crate) fn from_guarantee(g: SignatureGuarantee<'_>) -> Option<Self> {
+        let (param_slot, field_index) = match g {
+            SignatureGuarantee::Reach(slot, path) => (slot, Projection::fields(path)),
+            SignatureGuarantee::ReachDeref(slot) => (slot, Projection::DerefValue),
+            _ => return None,
         };
         Some(Self {
-            source_kind,
-            strength,
-            param_slot: words[1],
-            field_index: words[2],
+            param_slot,
+            field_index,
+            source_kind: ReachSourceKind::Param,
+            strength: DepStrength::Alive,
         })
     }
+
+    pub const WHOLE_SLOT: Projection = Projection::Whole;
 }
 
 impl fmt::Display for ReachabilityEdge {
@@ -351,16 +479,25 @@ impl fmt::Display for ReachabilityEdge {
 pub fn encode_reachability(edges: &[ReachabilityEdge]) -> Vec<u32> {
     let mut out = Vec::with_capacity(edges.len() * 3);
     for e in edges {
-        out.extend_from_slice(&e.encode());
+        let tag = (e.source_kind as u32) | ((e.strength as u32) << 8);
+        e.field_index.encode(tag, e.param_slot, &mut out);
     }
     out
 }
 
-pub fn decode_reachability(words: &[u32]) -> Vec<ReachabilityEdge> {
+pub fn decode_reachability(mut words: &[u32]) -> Vec<ReachabilityEdge> {
     let mut out = Vec::with_capacity(words.len() / 3);
-    for chunk in words.chunks_exact(3) {
-        if let Some(e) = ReachabilityEdge::decode([chunk[0], chunk[1], chunk[2]]) {
-            out.push(e);
+    while let Some((tag, param_slot, field_index)) = Projection::decode(&mut words, true) {
+        if let (Some(source_kind), Some(strength)) = (
+            ReachSourceKind::from_u8(tag as u8),
+            DepStrength::from_u8((tag >> 8) as u8),
+        ) {
+            out.push(ReachabilityEdge {
+                source_kind,
+                strength,
+                param_slot,
+                field_index,
+            });
         }
     }
     out
@@ -1185,9 +1322,9 @@ impl SummaryDraft {
         }
 
         let old_fp_len = self.footprint.len();
-        for &e in &other.footprint {
-            if !self.footprint.contains(&e) {
-                self.footprint.push(e);
+        for e in &other.footprint {
+            if !self.footprint.contains(e) {
+                self.footprint.push(e.clone());
             }
         }
         if self.footprint.len() != old_fp_len {
@@ -1196,9 +1333,9 @@ impl SummaryDraft {
         }
 
         let old_reach_len = self.reachability.len();
-        for &e in &other.reachability {
-            if !self.reachability.contains(&e) {
-                self.reachability.push(e);
+        for e in &other.reachability {
+            if !self.reachability.contains(e) {
+                self.reachability.push(e.clone());
             }
         }
         if self.reachability.len() != old_reach_len {

@@ -3284,7 +3284,7 @@ pub fn verify_affine_and_cleanup(
                     if fp.root_kind == crate::codec::FootprintRootKind::Param {
                         continue;
                     }
-                    out.drop_footprint_sources.push((fp, ty, drop_site));
+                    out.drop_footprint_sources.push((fp.clone(), ty, drop_site));
                     out.drop_footprints.push(fp);
                 }
             }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use body_ir::{BodyFlags, BodyIr, BodyIrRef, ExprId, ExprView, IntrinsicBinding};
+use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     BodyIrHandle, ContractBoundary, ContractData, DeclFlags, DeclId, DeclKind, DeclMeta,
     DeclSigData, DiagId, Fcu, FnVerificationSummary, MemoryEffect, OpenInstanceId, PerThread,
@@ -13,9 +14,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
 
 use crate::codec::{
-    AffineParamDisposition, DepStrength, FootprintEntry, FootprintKind, FootprintRootKind,
-    ParamContractEntry, PointerParamAttrs, ReachSourceKind, ReachabilityEdge, SeparatedPair,
-    SummaryDraft, TextRegionEntry, convert_boundary, convert_safety,
+    AffineParamDisposition, FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry,
+    PointerParamAttrs, ReachabilityEdge, SeparatedPair, SummaryDraft, TextRegionEntry,
+    convert_boundary, convert_safety,
 };
 
 /// Default maximum Kleene iteration rounds for a local Tarjan SCC before conservative top fallback.
@@ -151,6 +152,15 @@ impl CalleeContractView {
             flags = flags.with(VerifyFlags::IS_UNSAFE);
         }
 
+        let guarantees = sig
+            .map(|s| fcu.pool.extra_slice(s.result_guarantees))
+            .unwrap_or_default();
+        let precise_accesses = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::Read(..) | SignatureGuarantee::Write(..)
+            )
+        });
         let mut footprint = Vec::new();
         let mut param_contracts = Vec::with_capacity(param_tys.len());
         let mut has_ptr_param = false;
@@ -197,7 +207,7 @@ impl CalleeContractView {
                 disposition,
                 ptr_attrs,
             });
-            if is_ptr {
+            if is_ptr && !precise_accesses {
                 footprint.push(FootprintEntry {
                     kind: FootprintKind::Read,
                     root_kind: FootprintRootKind::Param,
@@ -223,70 +233,20 @@ impl CalleeContractView {
         let mut separated_pairs = Vec::new();
         let mut sig_declares_system = false;
         let mut sig_declares_empty = false;
-        if let Some(s) = sig {
-            if !s.result_guarantees.is_empty() {
-                let words = fcu.pool.extra_slice(s.result_guarantees);
-                let mut wi = 0usize;
-                while wi < words.len() {
-                    match words[wi] {
-                        1 if wi + 2 < words.len() => {
-                            if let Some(pair) =
-                                SeparatedPair::canonical(words[wi + 1] as u16, words[wi + 2] as u16)
-                            {
-                                if !separated_pairs.contains(&pair) {
-                                    separated_pairs.push(pair);
-                                }
-                            }
-                            wi += 3;
-                        }
-                        2 => {
-                            sig_declares_system = true;
-                            wi += 1;
-                        }
-                        3 if wi + 1 < words.len() => {
-                            footprint.push(FootprintEntry {
-                                kind: FootprintKind::Kill,
-                                root_kind: FootprintRootKind::Param,
-                                slot: words[wi + 1],
-                                field_or_target: FootprintEntry::WHOLE_SLOT,
-                            });
-                            wi += 2;
-                        }
-                        4 if wi + 1 < words.len() => {
-                            reachability.push(ReachabilityEdge {
-                                source_kind: ReachSourceKind::Param,
-                                param_slot: words[wi + 1],
-                                field_index: ReachabilityEdge::WHOLE_SLOT,
-                                strength: DepStrength::Alive,
-                            });
-                            wi += 2;
-                        }
-                        5 => {
-                            sig_declares_empty = true;
-                            wi += 1;
-                        }
-                        6 if wi + 1 < words.len() => {
-                            footprint.push(FootprintEntry {
-                                kind: FootprintKind::Kill,
-                                root_kind: FootprintRootKind::Param,
-                                slot: words[wi + 1],
-                                field_or_target: crate::memory_effects::INTERIOR_SUBVIEW_FIELD,
-                            });
-                            wi += 2;
-                        }
-                        7 if wi + 1 < words.len() => {
-                            reachability.push(ReachabilityEdge {
-                                source_kind: ReachSourceKind::Param,
-                                param_slot: words[wi + 1],
-                                field_index: crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD,
-                                strength: DepStrength::Alive,
-                            });
-                            wi += 2;
-                        }
-                        _ => {
-                            wi += 1;
-                        }
+        for g in SignatureGuarantee::decode(guarantees) {
+            match g {
+                SignatureGuarantee::Separated(a, b) => {
+                    if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                        && !separated_pairs.contains(&pair)
+                    {
+                        separated_pairs.push(pair);
                     }
+                }
+                SignatureGuarantee::System => sig_declares_system = true,
+                SignatureGuarantee::Empty => sig_declares_empty = true,
+                _ => {
+                    footprint.extend(FootprintEntry::from_guarantee(g));
+                    reachability.extend(ReachabilityEdge::from_guarantee(g));
                 }
             }
         }
@@ -315,14 +275,15 @@ impl CalleeContractView {
             flags = flags.with(VerifyFlags::IS_PURE);
             footprint.clear();
             (PurityTier::P4, MemoryEffect::None)
-        } else if has_explicit_outcomes {
-            // Explicit outcomes declared on interface contract: read/write bounded to params
-            // unless outcomes explicitly list system/global (conservatively ArgMemReadWrite).
-            let mem = if has_ptr_param {
-                MemoryEffect::ArgMemReadWrite
-            } else {
-                MemoryEffect::None
-            };
+        } else if precise_accesses || has_explicit_outcomes {
+            let mem =
+                if precise_accesses && footprint.iter().all(|fp| fp.kind == FootprintKind::Read) {
+                    MemoryEffect::ArgMemRead
+                } else if precise_accesses || has_ptr_param {
+                    MemoryEffect::ArgMemReadWrite
+                } else {
+                    MemoryEffect::None
+                };
             (PurityTier::P2, mem)
         } else {
             // Unannotated non-pure public boundary: conservative mechanical upper bound
