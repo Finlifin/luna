@@ -134,6 +134,24 @@ impl FunctionBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
+        -- The current generated-method ABI only carries ordinary runtime bodies.
+        self.stage match {
+            .runtime_fn => {},
+            _ => return error BuildErr.InvalidStage,
+        }
+        self.visibility match {
+            .module_private => return error BuildErr.InvalidVisibility,
+            _ => {},
+        }
+        if self.clauses.len() != 0 {
+            return error BuildErr.UnresolvedClause;
+        }
+        if self.attributes.len() != 0 {
+            return error BuildErr.InvalidAttribute;
+        }
+        if self.effect_row != null {
+            return error BuildErr.InvalidStage;
+        }
         var param_names: List<Symbol> = [];
         let count = self.params.len();
         var i: Integer = 0;
