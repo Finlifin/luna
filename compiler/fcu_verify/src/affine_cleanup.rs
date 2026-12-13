@@ -41,6 +41,9 @@ pub struct AffineCleanupOutput {
     pub drop_footprint_sources: Vec<(FootprintEntry, TermId, Option<(LocalIdx, ExprId)>)>,
     /// First implicit `DropGlue` whose purity tier falls below P4 (for precise `E7501` spans).
     pub impure_drop_site: Option<(TermId, Option<(LocalIdx, ExprId)>)>,
+    /// True iff at least one live droppable local spans an effect request, effect handle, or
+    /// potentially unwinding/suspending call (gates OSDCU `DropNode` + cold thunk generation).
+    pub has_drop_across_unwind_point: bool,
     pub first_error: Option<DiagId>,
 }
 
@@ -61,6 +64,7 @@ impl Default for AffineCleanupOutput {
             drop_footprints: Vec::new(),
             drop_footprint_sources: Vec::new(),
             impure_drop_site: None,
+            has_drop_across_unwind_point: false,
             first_error: None,
         }
     }
@@ -94,6 +98,8 @@ struct LocalTrack {
     state: InitState,
     init_expr: Option<ExprId>,
     drop_flag_emitted: bool,
+    /// True iff this local was observed live across a potential unwind/suspend point (OSDCU).
+    live_across_unwind: bool,
     shared_borrows: u16,
     mut_borrows: u16,
     whole_borrows: u16,
@@ -115,6 +121,7 @@ impl Default for LocalTrack {
             state: InitState::Uninitialized,
             init_expr: None,
             drop_flag_emitted: false,
+            live_across_unwind: false,
             shared_borrows: 0,
             mut_borrows: 0,
             whole_borrows: 0,
@@ -266,6 +273,7 @@ struct AffineChecker<'a, 'fcu> {
     effect_handler_min_scope_depth: Vec<usize>,
     last_expr_is_oneshot_closure: bool,
     last_expr_is_linear_closure: bool,
+    has_drop_across_unwind_point: bool,
     first_error: Option<DiagId>,
 }
 
@@ -1484,6 +1492,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                 }
+                let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
+                    !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
+                        || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
+                });
+                if call_may_unwind {
+                    self.mark_live_drops_across_unwind(state);
+                }
                 // Release temporary borrows created solely for call arguments once the call returns.
                 if self.body.ty(expr).core == TermId::NEVER {
                     for bt in temp_borrows {
@@ -1585,6 +1600,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             );
                         }
                     }
+                }
+                let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
+                    !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
+                        || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
+                });
+                if call_may_unwind {
+                    self.mark_live_drops_across_unwind(state);
                 }
                 if self.body.ty(expr).core == TermId::NEVER {
                     for bt in temp_borrows {
@@ -1703,7 +1725,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         state.release_borrow_target(bt);
                     }
                 }
-                // Effect request may suspend or abort to handler: ensure live locals have drop roots.
+                // Effect request may suspend or abort to handler: ensure live locals have drop roots
+                // and mark them as live across an unwind/suspend point for OSDCU.
+                self.mark_live_drops_across_unwind(state);
                 self.record_exit_cleanup_roots(state, expr);
                 None
             }
@@ -1713,6 +1737,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
+                self.mark_live_drops_across_unwind(state);
                 self.check_expr(state, computation);
                 let base_state = state.clone();
                 for h in handlers.iter() {
@@ -2165,6 +2190,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         state.locals[idx].state = InitState::Moved { move_expr: expr };
         self.record_param_use(local, AffineParamDisposition::Move);
 
+        if needs_drop
+            && state.locals[idx].live_across_unwind
+            && !state.locals[idx].drop_flag_emitted
+        {
+            if let Some(init_e) = state.locals[idx].init_expr {
+                self.emit_cleanup_site(init_e, CleanupAction::SetDropFlag, local, local_ty);
+            }
+            state.locals[idx].drop_flag_emitted = true;
+        }
         if state.locals[idx].drop_flag_emitted && needs_drop {
             self.emit_cleanup_site(expr, CleanupAction::ClearDropFlag, local, local_ty);
         }
@@ -2521,6 +2555,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 .max(other.locals[i].shared_borrows);
             acc.locals[i].mut_borrows = acc.locals[i].mut_borrows.max(other.locals[i].mut_borrows);
             acc.locals[i].drop_flag_emitted |= other.locals[i].drop_flag_emitted;
+            acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;
             acc.locals[i].callable_invocations = acc.locals[i]
                 .callable_invocations
                 .max(other.locals[i].callable_invocations);
@@ -2599,6 +2634,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let moved_copy = moved_fields.clone();
                     self.check_partial_move_user_drop(local, ty, &moved_copy, exit_expr);
                     self.emit_partial_field_drops(exit_expr, local, ty, &moved_copy);
+                }
+                InitState::Moved { .. }
+                    if state.locals[idx].live_across_unwind
+                        && state.locals[idx].drop_flag_emitted =>
+                {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::DropConditional, local, ty);
                 }
                 InitState::Moved { .. } | InitState::Uninitialized => {}
             }
@@ -2789,7 +2830,36 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         self.check_partial_move_user_drop(local, ty, &moved_copy, return_expr);
                         self.emit_partial_field_drops(return_expr, local, ty, &moved_copy);
                     }
+                    InitState::Moved { .. }
+                        if state.locals[idx].live_across_unwind
+                            && state.locals[idx].drop_flag_emitted =>
+                    {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::DropConditional,
+                            local,
+                            ty,
+                        );
+                    }
                     InitState::Moved { .. } | InitState::Uninitialized => {}
+                }
+            }
+        }
+    }
+
+    fn mark_live_drops_across_unwind(&mut self, state: &mut FlowState) {
+        for frame in state.scopes.iter().rev() {
+            for &local in frame.locals.iter().rev() {
+                let idx = local.index();
+                if idx < state.locals.len()
+                    && self.local_needs_drop[idx]
+                    && !matches!(
+                        state.locals[idx].state,
+                        InitState::Moved { .. } | InitState::Uninitialized
+                    )
+                {
+                    self.has_drop_across_unwind_point = true;
+                    state.locals[idx].live_across_unwind = true;
                 }
             }
         }
@@ -3105,6 +3175,7 @@ pub fn verify_affine_and_cleanup(
         effect_handler_min_scope_depth: Vec::new(),
         last_expr_is_oneshot_closure: false,
         last_expr_is_linear_closure: false,
+        has_drop_across_unwind_point: false,
         first_error: None,
     };
 
@@ -3119,6 +3190,7 @@ pub fn verify_affine_and_cleanup(
     let mut out = AffineCleanupOutput {
         cleanup_sites: checker.cleanup_sites,
         drop_glue_roots: checker.drop_glue_roots,
+        has_drop_across_unwind_point: checker.has_drop_across_unwind_point,
         param_contracts: checker
             .param_dispositions
             .into_iter()

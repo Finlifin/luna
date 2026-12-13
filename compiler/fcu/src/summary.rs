@@ -49,6 +49,8 @@ impl VerifyFlags {
 
     pub const NEEDS_DROP_GLUE: u32 = 1 << 13;
 
+    pub const HAS_DROP_ACROSS_UNWIND: u32 = 1 << 14;
+
     #[inline(always)]
     pub const fn contains(self, bits: u32) -> bool {
         (self.0 & bits) == bits
@@ -696,6 +698,7 @@ fn write_flag_list(f: &mut fmt::Formatter<'_>, flags: VerifyFlags) -> fmt::Resul
         (VerifyFlags::CONSERVATIVE_FALLBACK, "conservative-fallback"),
         (VerifyFlags::AFFINE_ONCE_VERIFIED, "affine-once-verified"),
         (VerifyFlags::NEEDS_DROP_GLUE, "needs-drop-glue"),
+        (VerifyFlags::HAS_DROP_ACROSS_UNWIND, "drop-across-unwind"),
     ];
     f.write_str("(flags")?;
     for &(bit, name) in NAMES {

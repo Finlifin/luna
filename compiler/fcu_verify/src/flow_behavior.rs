@@ -147,8 +147,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 {
                     expr = result;
                 }
-                ExprView::OptionalPresent(inner)
-                | ExprView::ErrorConvert { value: inner, .. }
+                ExprView::OptionalPresent(inner) | ExprView::ErrorConvert { value: inner, .. }
                     if inner.is_some() =>
                 {
                     expr = inner;
@@ -1128,6 +1127,9 @@ pub fn verify_flow_and_certify_summary(
     }
     if !affine.cleanup_sites.is_empty() || !affine.drop_glue_roots.is_empty() {
         flags = flags.with(VerifyFlags::NEEDS_DROP_GLUE);
+    }
+    if affine.has_drop_across_unwind_point {
+        flags = flags.with(VerifyFlags::HAS_DROP_ACROSS_UNWIND);
     }
 
     let first_err = affine

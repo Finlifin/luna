@@ -1069,5 +1069,554 @@ pub fn main() -> i32 {
     }
 }
 
+/// (i) OSDCU (Proposal 0004 Phase B) end-to-end verification:
+/// - Strict LIFO out-of-stack Drop order across Drop-free intermediate frames;
+/// - Uninitialized locals after a suspend point are NOT dropped if cancelled before init;
+/// - Move-Exactly-Once across suspend points (`let g = ...; yield#; consume(g); yield#;`);
+/// - Loop-scoped Drop locals without re-linking `DropNode` inside the loop;
+/// - Nested capturing continuations (`S2 -> S1`) cancelled from `S1` run `S2` Drops before `S1` Drops;
+/// - ELF verification: Drop-bearing functions emit `_osdc_drop_thunk` in `.text.unlikely`,
+///   Drop-free functions emit NO `_osdc_drop_thunk`, ZERO `flurry_cont_is_aborting` calls in user code,
+///   and ZERO ELF TLS sections/symbols.
+#[test]
+fn osdc_lifo_skip_frames_move_once_and_cold_thunk_section_e2e() {
+    let source = r#"
+use std.prelude.*;
+
+effect yield_a(v: u32, catch k: builtin.Continuation) -> u32;
+effect yield_b(v: u32, catch k: builtin.Continuation) -> u32;
+
+struct DropLog {
+    id: u64,
+    seq: *u64,
+    count: *u32,
+}
+
+impl Drop for DropLog {
+    fn drop(*self) {
+        self.seq.*.* = self.seq.*.* * 1000u64 + self.id.*;
+        self.count.*.* = self.count.*.* + 1u32;
+    }
+}
+
+fn consume_drop(g: DropLog) -> u32 {
+    g.id.as(u32)
+}
+
+-- Drop-free intermediate frame: MUST NOT emit `_osdc_drop_thunk`!
+fn drop_free_middle(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    inner_with_drop(seq, cnt)# + 1u32
+}
+
+fn inner_with_drop(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    let _in = DropLog { id: 2u64, seq: seq, count: cnt };
+    let v = yield_a(20u32)#;
+    v
+}
+
+fn outer_with_drop(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    let _out = DropLog { id: 1u64, seq: seq, count: cnt };
+    drop_free_middle(seq, cnt)#
+}
+
+fn late_init_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    let a = yield_a(1u32)#;
+    let _late = DropLog { id: 3u64, seq: seq, count: cnt };
+    let b = yield_a(2u32)#;
+    a + b
+}
+
+fn move_once_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    let g = DropLog { id: 4u64, seq: seq, count: cnt };
+    let a = yield_a(1u32)#;
+    let id = consume_drop(g);
+    let b = yield_a(2u32)#;
+    a + b + id
+}
+
+fn loop_drop_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    var i: u32 = 0u32;
+    while i < 3u32 {
+        let _iter_g = DropLog { id: 100u64 + i.as(u64), seq: seq, count: cnt };
+        let _ = yield_a(i)#;
+        i = i + 1u32;
+    }
+    i
+}
+
+fn nested_inner(seq: *u64, cnt: *u32) -> #[yield_a, yield_b] u32 {
+    let _s2 = DropLog { id: 20u64, seq: seq, count: cnt };
+    let _ = yield_a(99u32)#;
+    0u32
+}
+
+fn nested_outer(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
+    let _s1 = DropLog { id: 10u64, seq: seq, count: cnt };
+    nested_inner(seq, cnt)# {
+        yield_b(v, _k) => { resume (v); },
+    }
+}
+
+pub fn main() -> i32 {
+    var seq: u64 = 0u64;
+    var cnt: u32 = 0u32;
+
+    -- 1. Skip Drop-free middle frame: cancel inside inner -> must drop [2, 1] LIFO (seq == 2001)!
+    let r1 = outer_with_drop(seq.ref, cnt.ref)# {
+        yield_a(_v, _k) => 11u32,
+    };
+    if r1 != 11u32 or cnt != 2u32 or seq != 2001u64 {
+        return 1i32;
+    }
+
+    -- 2a. Late init cancelled BEFORE init -> 0 drops!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = late_init_worker(seq.ref, cnt.ref)# {
+        yield_a(v, _k) => v,
+    };
+    if cnt != 0u32 or seq != 0u64 {
+        return 2i32;
+    }
+
+    -- 2b. Late init resumed past init, cancelled at 2nd yield -> drops [3]!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = late_init_worker(seq.ref, cnt.ref)# {
+        yield_a(v, _k) => {
+            if v == 1u32 {
+                resume (10u32);
+            } else {
+                77u32
+            }
+        },
+    };
+    if cnt != 1u32 or seq != 3u64 {
+        return 3i32;
+    }
+
+    -- 3a. Move-Exactly-Once cancelled BEFORE move -> drops [4] once!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = move_once_worker(seq.ref, cnt.ref)# {
+        yield_a(_v, _k) => 0u32,
+    };
+    if cnt != 1u32 or seq != 4u64 {
+        return 4i32;
+    }
+
+    -- 3b. Move-Exactly-Once resumed past `consume_drop(g)`, cancelled at 2nd yield:
+    --     `g` was dropped ONCE inside `consume_drop(g)` and MUST NOT double-drop on cancel!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = move_once_worker(seq.ref, cnt.ref)# {
+        yield_a(v, _k) => {
+            if v == 1u32 {
+                resume (10u32);
+            } else {
+                88u32
+            }
+        },
+    };
+    if cnt != 1u32 or seq != 4u64 {
+        return 5i32;
+    }
+
+    -- 4. Loop local Drop: iter 0 resumes & drops 100 normally; iter 1 cancels & drops 101 via OSDCU!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = loop_drop_worker(seq.ref, cnt.ref)# {
+        yield_a(v, _k) => {
+            if v == 0u32 {
+                resume (0u32);
+            } else {
+                55u32
+            }
+        },
+    };
+    if cnt != 2u32 or seq != 100101u64 {
+        return 6i32;
+    }
+
+    -- 5. Nested capturing continuations (S2 -> S1): cancel at S1 drops S2 (20) BEFORE S1 (10)!
+    seq = 0u64;
+    cnt = 0u32;
+    let _ = nested_outer(seq.ref, cnt.ref)# {
+        yield_a(_v, _k) => 99u32,
+    };
+    if cnt != 2u32 or seq != 20010u64 {
+        return 7i32;
+    }
+
+    0i32
+}
+"#;
+
+    let proj = TempFcuProject::new("osdc_e2e", source);
+    for (name, opt) in [
+        ("osdc_e2e_o0", OptimizationLevel::O0),
+        ("osdc_e2e_o3", OptimizationLevel::O3),
+    ] {
+        let rep = proj.build(
+            name,
+            FcuBuildOptions {
+                opt_level: opt,
+                lto_mode: LtoMode::None,
+                jobs: 1,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        );
+        assert_exit_code(&proj.run(name), 0, name);
+
+        // Verify cold thunks are placed in `.text.unlikely` in the compiled user `.flobj`
+        // (before `ld`/`lld` merges `.text.*` into `.text` at the cold tail of the executable),
+        // Drop-free `drop_free_middle` has NO thunk, user `.flobj` has ZERO `flurry_cont_is_aborting`
+        // references, and the final ELF binary has 0 TLS sections/symbols!
+        let mut saw_text_unlikely = false;
+        for cgu in &rep.codegen.artifacts {
+            if cgu.name == "flurry_cont_rt" {
+                continue;
+            }
+            if let Ok(sec_out) = Command::new("readelf")
+                .args(["-S"])
+                .arg(&cgu.path)
+                .output()
+                && sec_out.status.success()
+            {
+                let sec_txt = String::from_utf8_lossy(&sec_out.stdout);
+                if sec_txt.contains(".text.unlikely") {
+                    saw_text_unlikely = true;
+                }
+            }
+            if let Ok(sym_out) = Command::new("readelf")
+                .args(["-Ws"])
+                .arg(&cgu.path)
+                .output()
+                && sym_out.status.success()
+            {
+                let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+                assert!(
+                    !sym_txt.contains("flurry_cont_is_aborting"),
+                    "{name}: OSDCU user CGU `{}` must NOT reference `flurry_cont_is_aborting`:\n{sym_txt}",
+                    cgu.name
+                );
+            }
+        }
+        assert!(
+            saw_text_unlikely,
+            "{name}: compiled user `.flobj` must emit `.text.unlikely` section for cold Drop thunks"
+        );
+        if let Ok(sec_out) = Command::new("readelf")
+            .args(["-S"])
+            .arg(&rep.output_path)
+            .output()
+            && sec_out.status.success()
+        {
+            let sec_txt = String::from_utf8_lossy(&sec_out.stdout);
+            assert!(
+                !sec_txt.contains(".tdata") && !sec_txt.contains(".tbss"),
+                "{name}: OSDCU binary must not contain .tdata/.tbss sections:\n{sec_txt}"
+            );
+        }
+        if let Ok(sym_out) = Command::new("readelf")
+            .args(["-Ws"])
+            .arg(&rep.output_path)
+            .output()
+            && sym_out.status.success()
+        {
+            let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+            assert!(
+                sym_txt.contains("_osdc_drop_thunk"),
+                "{name}: OSDCU binary must contain cold `_osdc_drop_thunk` symbols"
+            );
+            assert!(
+                !sym_txt
+                    .lines()
+                    .any(|l| l.contains("drop_free_middle") && l.contains("_osdc_drop_thunk")),
+                "{name}: Drop-free function `drop_free_middle` must NOT emit an OSDCU drop thunk"
+            );
+            let tls_lines: Vec<&str> = sym_txt
+                .lines()
+                .filter(|line| line.split_whitespace().any(|tok| tok == "TLS"))
+                .collect();
+            assert!(
+                tls_lines.is_empty(),
+                "{name}: OSDCU binary must not contain any ELF TLS symbols, found:\n{}",
+                tls_lines.join("\n")
+            );
+        }
+    }
+}
+
+/// (j) Low-level OSDCU runtime invariants (Proposal 0004 Phase B):
+/// 1. `CBarrierNode` on the drop chain triggers a deterministic hardware trap when abandoned;
+/// 2. `flurry_abort_enter` unwinds `DropNode`s directly on outer stack `S0` (NOT frozen stack `S`)
+///    and delivers the payload to `flurry_cap_run`;
+/// 3. Double-Abort (`flurry_abort_enter` called inside a `DropNode` thunk during an active abort)
+///    triggers an immediate deterministic hardware trap!
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
+    let dir = std::env::temp_dir().join(format!("luna-fcu-osdc-traps-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cache_dir = dir.join("cache");
+    let disk_cache = CguDiskCache::new(&cache_dir);
+
+    let cfg = FcuCodegenConfig::fast_debug(1);
+    let engine = LlvmBuilderEngine::load_for_toolchain(&cfg.toolchain).unwrap();
+    let triple = engine.default_target_triple().unwrap();
+    let target = engine.probe_layout(&triple).unwrap();
+
+    let rt_art = compile_continuation_runtime_cgu(
+        engine,
+        &target,
+        None,
+        None,
+        OptimizationLevel::O0,
+        true,
+        &disk_cache,
+        fcu::CguId(0),
+    )
+    .unwrap();
+
+    let build_and_run = |name: &str, emit_mod: &dyn Fn(&mut LlvmCapiBuilderSink)| -> Output {
+        let opts = LlvmBuilderOptions::new(target.clone(), OptimizationLevel::O0, LtoMode::None);
+        let mut sink = LlvmCapiBuilderSink::new(engine, opts);
+        sink.begin_module(name, &target.triple);
+        emit_mod(&mut sink);
+        sink.end_module();
+        let bytes = sink.emit_artifact(CguArtifactKind::Flobj).unwrap();
+        let obj_path = dir.join(format!("{name}.flobj"));
+        fs::write(&obj_path, &bytes).unwrap();
+        let exe_path = dir.join(name);
+        link_cgu_artifacts(
+            &[obj_path, rt_art.path.clone()],
+            &exe_path,
+            LinkOutputKind::Executable,
+            &cfg,
+            &cache_dir,
+        )
+        .unwrap();
+        Command::new(&exe_path).output().unwrap()
+    };
+
+    // 1. CBarrierNode trap: pushing a CBarrierNode inside `flurry_osdc_unwind` MUST trap!
+    let cb_out = build_and_run("osdc_c_barrier_trap", &|sink| {
+        let void_ty = sink.define_type(LlvmTypeDesc::Void);
+        let i8_ty = sink.define_type(LlvmTypeDesc::Int(8));
+        let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+        let i64_ty = sink.define_type(LlvmTypeDesc::Int(64));
+        let ptr_ty = sink.define_type(LlvmTypeDesc::Ptr);
+        let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
+                ptr_ty,
+            ],
+            packed: false,
+        });
+        let node_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty],
+            packed: false,
+        });
+        let ctx_init = sink.declare_external_fn("flurry_ctx_init", CallConv::C, &[ptr_ty, ptr_ty], void_ty);
+        let cb_push = sink.declare_external_fn("flurry_c_barrier_push", CallConv::C, &[ptr_ty, ptr_ty], void_ty);
+        let unwind = sink.declare_external_fn("flurry_osdc_unwind", CallConv::C, &[ptr_ty, ptr_ty, ptr_ty], void_ty);
+
+        let main_fn = sink.define_fn("main", CallConv::C, &[], i32_ty);
+        let entry = sink.append_block(main_fn, "entry");
+        sink.position_at_end(entry);
+        let ctx = sink.build_alloca(ctx_ty, "ctx");
+        let barrier = sink.build_alloca(node_ty, "barrier");
+        let null_p = sink.const_null(ptr_ty);
+        let _ = sink.build_call(ctx_init, &[ctx, null_p], void_ty, "");
+        let _ = sink.build_call(cb_push, &[ctx, barrier], void_ty, "");
+        let dh_p = sink.build_struct_gep(ctx_ty, ctx, 10, "dh_p");
+        let head = sink.build_load(ptr_ty, dh_p, "head");
+        let _ = sink.build_call(unwind, &[ctx, head, null_p], void_ty, "");
+        let z = sink.const_int(i32_ty, 0, false);
+        sink.build_ret(z);
+    });
+    assert!(
+        !cb_out.status.success(),
+        "CBarrierNode encounter during OSDCU unwind MUST trap, got status={:?}",
+        cb_out.status
+    );
+
+    // 2a. New Abort on pooled stack S unwinds DropNode on outer stack S0 and returns payload!
+    let ab_ok_out = build_and_run("osdc_new_abort_s0_unwind", &|sink| {
+        let void_ty = sink.define_type(LlvmTypeDesc::Void);
+        let i8_ty = sink.define_type(LlvmTypeDesc::Int(8));
+        let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+        let i64_ty = sink.define_type(LlvmTypeDesc::Int(64));
+        let ptr_ty = sink.define_type(LlvmTypeDesc::Ptr);
+        let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
+                ptr_ty,
+            ],
+            packed: false,
+        });
+        let node_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty],
+            packed: false,
+        });
+        let ab_enter = sink.declare_external_fn("flurry_abort_enter", CallConv::C, &[ptr_ty, ptr_ty], void_ty);
+        let cap_run = sink.declare_external_fn(
+            "flurry_cap_run",
+            CallConv::C,
+            &[ptr_ty, ptr_ty, ptr_ty, i64_ty, ptr_ty],
+            ptr_ty,
+        );
+
+        // Cold Drop thunk: writes `live_state` into `*frame_ptr` and verifies `state_flags & 4 != 0`.
+        let thunk_fn = sink.define_fn("test_ab_thunk", CallConv::Cold, &[ptr_ty, i32_ty, ptr_ty], void_ty);
+        let t_bb = sink.append_block(thunk_fn, "entry");
+        sink.position_at_end(t_bb);
+        let fp = sink.fn_param(thunk_fn, 0);
+        let ls = sink.fn_param(thunk_fn, 1);
+        let root = sink.fn_param(thunk_fn, 2);
+        let sf_p = sink.build_struct_gep(ctx_ty, root, 9, "sf_p");
+        let sf = sink.build_load(i32_ty, sf_p, "sf");
+        let sum = sink.build_int_binop(body_ir::IntegerOp::Add, ls, sf, "sum");
+        sink.build_store(sum, fp);
+        sink.build_ret_void();
+
+        // Body running on pooled stack S: pushes DropNode with live_state=7, then calls flurry_abort_enter!
+        let body_fn = sink.define_fn("test_ab_body", CallConv::C, &[ptr_ty, ptr_ty, ptr_ty], ptr_ty);
+        let b_bb = sink.append_block(body_fn, "entry");
+        sink.position_at_end(b_bb);
+        let env_p = sink.fn_param(body_fn, 0);
+        let inner_ctx = sink.fn_param(body_fn, 2);
+        let dnode = sink.build_alloca(node_ty, "dnode");
+        let root = sink.build_load(ptr_ty, inner_ctx, "root");
+        let dh_p = sink.build_struct_gep(ctx_ty, root, 10, "dh_p");
+        let prev = sink.build_load(ptr_ty, dh_p, "prev");
+        let f0 = sink.build_struct_gep(node_ty, dnode, 0, "f0");
+        sink.build_store(prev, f0);
+        let f1 = sink.build_struct_gep(node_ty, dnode, 1, "f1");
+        let th_p = sink.fn_ptr_val(thunk_fn);
+        sink.build_store(th_p, f1);
+        let f2 = sink.build_struct_gep(node_ty, dnode, 2, "f2");
+        sink.build_store(env_p, f2);
+        let f3 = sink.build_struct_gep(node_ty, dnode, 3, "f3");
+        let ls7 = sink.const_int(i32_ty, 7, false);
+        sink.build_store(ls7, f3);
+        let f4 = sink.build_struct_gep(node_ty, dnode, 4, "f4");
+        let z32 = sink.const_int(i32_ty, 0, false);
+        sink.build_store(z32, f4);
+        sink.build_store(dnode, dh_p);
+        let pay_i = sink.const_int(i64_ty, 0x42, false);
+        let pay_p = sink.build_int_to_ptr(pay_i, ptr_ty, "pay");
+        let _ = sink.build_call(ab_enter, &[inner_ctx, pay_p], void_ty, "");
+        let null_p = sink.const_null(ptr_ty);
+        sink.build_ret(null_p);
+
+        let main_fn = sink.define_fn("main", CallConv::C, &[], i32_ty);
+        let entry = sink.append_block(main_fn, "entry");
+        sink.position_at_end(entry);
+        let out_slot = sink.build_alloca(i32_ty, "out_slot");
+        let z32 = sink.const_int(i32_ty, 0, false);
+        sink.build_store(z32, out_slot);
+        let null_p = sink.const_null(ptr_ty);
+        let z64 = sink.const_int(i64_ty, 0, false);
+        let bf = sink.fn_ptr_val(body_fn);
+        let ctrl = sink.build_call(cap_run, &[bf, out_slot, null_p, z64, null_p], ptr_ty, "ctrl");
+        let ctrl_i = sink.build_ptr_to_int(ctrl, i64_ty, "ctrl_i");
+        let expect_ctrl = sink.const_int(i64_ty, 0x42, false);
+        let c_ok = sink.build_icmp(LlvmCmpPred::Eq, ctrl_i, expect_ctrl, "c_ok");
+        let got = sink.build_load(i32_ty, out_slot, "got");
+        // Expect `live_state(7) + STATE_UNWINDING_ABORT(4) == 11`.
+        let expect_got = sink.const_int(i32_ty, 11, false);
+        let g_ok = sink.build_icmp(LlvmCmpPred::Eq, got, expect_got, "g_ok");
+        let both = sink.build_and(c_ok, g_ok, "both");
+        let r_ok = sink.const_int(i32_ty, 0, false);
+        let r_bad = sink.const_int(i32_ty, 1, false);
+        let rc = sink.build_select(both, r_ok, r_bad, "rc");
+        sink.build_ret(rc);
+    });
+    assert_exit_code(&ab_ok_out, 0, "osdc_new_abort_s0_unwind");
+
+    // 2b. Double-Abort trap: calling `flurry_abort_enter` from inside a Drop thunk during
+    //     active abort unwinding MUST trap immediately!
+    let dbl_out = build_and_run("osdc_double_abort_trap", &|sink| {
+        let void_ty = sink.define_type(LlvmTypeDesc::Void);
+        let i8_ty = sink.define_type(LlvmTypeDesc::Int(8));
+        let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+        let i64_ty = sink.define_type(LlvmTypeDesc::Int(64));
+        let ptr_ty = sink.define_type(LlvmTypeDesc::Ptr);
+        let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
+                ptr_ty,
+            ],
+            packed: false,
+        });
+        let node_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty],
+            packed: false,
+        });
+        let ab_enter = sink.declare_external_fn("flurry_abort_enter", CallConv::C, &[ptr_ty, ptr_ty], void_ty);
+        let cap_run = sink.declare_external_fn(
+            "flurry_cap_run",
+            CallConv::C,
+            &[ptr_ty, ptr_ty, ptr_ty, i64_ty, ptr_ty],
+            ptr_ty,
+        );
+
+        let dbl_thunk = sink.define_fn("test_dbl_thunk", CallConv::Cold, &[ptr_ty, i32_ty, ptr_ty], void_ty);
+        let t_bb = sink.append_block(dbl_thunk, "entry");
+        sink.position_at_end(t_bb);
+        let root = sink.fn_param(dbl_thunk, 2);
+        let null_p = sink.const_null(ptr_ty);
+        let _ = sink.build_call(ab_enter, &[root, null_p], void_ty, "");
+        sink.build_ret_void();
+
+        let body_fn = sink.define_fn("test_dbl_body", CallConv::C, &[ptr_ty, ptr_ty, ptr_ty], ptr_ty);
+        let b_bb = sink.append_block(body_fn, "entry");
+        sink.position_at_end(b_bb);
+        let inner_ctx = sink.fn_param(body_fn, 2);
+        let dnode = sink.build_alloca(node_ty, "dnode");
+        let root = sink.build_load(ptr_ty, inner_ctx, "root");
+        let dh_p = sink.build_struct_gep(ctx_ty, root, 10, "dh_p");
+        let prev = sink.build_load(ptr_ty, dh_p, "prev");
+        let f0 = sink.build_struct_gep(node_ty, dnode, 0, "f0");
+        sink.build_store(prev, f0);
+        let f1 = sink.build_struct_gep(node_ty, dnode, 1, "f1");
+        let th_p = sink.fn_ptr_val(dbl_thunk);
+        sink.build_store(th_p, f1);
+        let f2 = sink.build_struct_gep(node_ty, dnode, 2, "f2");
+        let null_p = sink.const_null(ptr_ty);
+        sink.build_store(null_p, f2);
+        let f3 = sink.build_struct_gep(node_ty, dnode, 3, "f3");
+        let ls1 = sink.const_int(i32_ty, 1, false);
+        sink.build_store(ls1, f3);
+        let f4 = sink.build_struct_gep(node_ty, dnode, 4, "f4");
+        let z32 = sink.const_int(i32_ty, 0, false);
+        sink.build_store(z32, f4);
+        sink.build_store(dnode, dh_p);
+        let _ = sink.build_call(ab_enter, &[inner_ctx, null_p], void_ty, "");
+        sink.build_ret(null_p);
+
+        let main_fn = sink.define_fn("main", CallConv::C, &[], i32_ty);
+        let entry = sink.append_block(main_fn, "entry");
+        sink.position_at_end(entry);
+        let null_p = sink.const_null(ptr_ty);
+        let z64 = sink.const_int(i64_ty, 0, false);
+        let bf = sink.fn_ptr_val(body_fn);
+        let _ = sink.build_call(cap_run, &[bf, null_p, null_p, z64, null_p], ptr_ty, "ctrl");
+        let z32 = sink.const_int(i32_ty, 0, false);
+        sink.build_ret(z32);
+    });
+    assert!(
+        !dbl_out.status.success(),
+        "Double-Abort inside Drop thunk MUST trap immediately, got status={:?}",
+        dbl_out.status
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}

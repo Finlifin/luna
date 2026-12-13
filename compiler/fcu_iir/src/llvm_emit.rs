@@ -234,6 +234,8 @@ pub trait LlvmBuilderSink {
 
     fn add_fn_attr(&mut self, func: LlvmFnId, attr: LlvmFnAttr);
 
+    fn set_fn_section(&mut self, _func: LlvmFnId, _section: &str) {}
+
     fn add_param_attr(&mut self, func: LlvmFnId, param_index: u32, attr: LlvmParamAttr);
 
     fn fn_param(&mut self, func: LlvmFnId, param_index: u32) -> LlvmValId;
@@ -1518,6 +1520,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             capturing_resume: None,
             direct_resume: None,
             active_wild_drops: FxHashMap::default(),
+            osdc_frame: None,
+            pending_osdc_thunks: Vec::new(),
             pending_closures: Vec::new(),
             pending_effect_handlers: Vec::new(),
             pending_capturing_bodies: Vec::new(),
@@ -1525,9 +1529,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         };
 
         if unit.root.is_some() {
+            let entry_live: FxHashSet<LocalIdx> = unit.params.iter().map(|p| p.local).collect();
+            self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol);
             let root_val = self.emit_inst(&mut fn_ctx, unit.root)?;
             if !fn_ctx.terminated {
-                self.emit_destroy_owned_ctx_if_any(&fn_ctx);
+                self.emit_fn_epilogue_cleanup(&fn_ctx);
                 if self.is_void_term(unit.return_ty.core) {
                     self.sink.build_ret_void();
                 } else {
@@ -1537,25 +1543,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
         } else {
-            self.emit_destroy_owned_ctx_if_any(&fn_ctx);
+            self.emit_fn_epilogue_cleanup(&fn_ctx);
             self.sink.build_ret_void();
         }
 
-        // Emit all lifted closures, direct effect handlers, and capturing continuation
-        // bodies/handlers discovered inside `unit` (including nested handlers & closures!).
+        // Emit all lifted closures, direct effect handlers, capturing continuation
+        // bodies/handlers, and cold OSDCU drop thunks discovered inside `unit`.
         let mut pending = std::mem::take(&mut fn_ctx.pending_closures);
         let mut pending_eff = std::mem::take(&mut fn_ctx.pending_effect_handlers);
         let mut pending_cap_bodies = std::mem::take(&mut fn_ctx.pending_capturing_bodies);
         let mut pending_cap_hdls = std::mem::take(&mut fn_ctx.pending_capturing_handlers);
+        let mut pending_osdc_thunks = std::mem::take(&mut fn_ctx.pending_osdc_thunks);
         while !pending.is_empty()
             || !pending_eff.is_empty()
             || !pending_cap_bodies.is_empty()
             || !pending_cap_hdls.is_empty()
+            || !pending_osdc_thunks.is_empty()
         {
             while let Some(cl) = pending.pop() {
                 let cl_fn =
                     self.sink
                         .define_fn(&cl.symbol, CallConv::FlurryFast, &cl.param_tys, cl.ret_ty);
+                self.sink.add_fn_attr(cl_fn, LlvmFnAttr::NoUnwind);
                 let cl_entry = self.sink.append_block(cl_fn, "entry");
                 self.sink.position_at_end(cl_entry);
 
@@ -1659,14 +1668,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
+                    osdc_frame: None,
+                    pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
                     pending_capturing_handlers: Vec::new(),
                 };
+                let cl_entry_live: FxHashSet<LocalIdx> = cl
+                    .params
+                    .iter()
+                    .copied()
+                    .chain(cl.captures.iter().map(|&(l, _)| l))
+                    .collect();
+                self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol);
                 let body_val = self.emit_inst(&mut cl_ctx, cl.body)?;
                 if !cl_ctx.terminated {
-                    self.emit_destroy_owned_ctx_if_any(&cl_ctx);
+                    self.emit_fn_epilogue_cleanup(&cl_ctx);
                     if cl_is_void {
                         self.sink.build_ret_void();
                     } else {
@@ -1677,12 +1695,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 pending_eff.extend(cl_ctx.pending_effect_handlers);
                 pending_cap_bodies.extend(cl_ctx.pending_capturing_bodies);
                 pending_cap_hdls.extend(cl_ctx.pending_capturing_handlers);
+                pending_osdc_thunks.extend(cl_ctx.pending_osdc_thunks);
             }
 
             while let Some(hdl) = pending_eff.pop() {
                 let hdl_fn =
                     self.sink
                         .define_fn(&hdl.symbol, CallConv::C, &hdl.param_tys, hdl.ret_ty);
+                self.sink.add_fn_attr(hdl_fn, LlvmFnAttr::NoUnwind);
                 let hdl_entry = self.sink.append_block(hdl_fn, "entry");
                 self.sink.position_at_end(hdl_entry);
 
@@ -1841,16 +1861,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         restore_ev: ev_restore,
                     }),
                     active_wild_drops: FxHashMap::default(),
+                    osdc_frame: None,
+                    pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
                     pending_capturing_handlers: Vec::new(),
                 };
+                let hdl_arm_roots: Vec<IirId> = hdl.arms.iter().map(|a| a.body).collect();
+                self.setup_osdc_frame(
+                    &mut hdl_ctx,
+                    &hdl_arm_roots,
+                    &FxHashSet::default(),
+                    &hdl.symbol,
+                );
 
                 if hdl.arms.is_empty() {
                     if let Some((ev_entry, old_dis)) = ev_restore {
                         let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
                     }
+                    self.emit_fn_epilogue_cleanup(&hdl_ctx);
                     if is_void_ret {
                         self.sink.build_ret_void();
                     } else {
@@ -1917,6 +1947,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 if let Some((ev_entry, old_dis)) = ev_restore {
                                     let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
                                 }
+                                self.emit_fn_epilogue_cleanup(&hdl_ctx);
                                 if is_void_ret {
                                     self.sink.build_ret_void();
                                 } else {
@@ -1968,6 +1999,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     if let Some((ev_entry, old_dis)) = ev_restore {
                                         let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
                                     }
+                                    self.emit_fn_epilogue_cleanup(&hdl_ctx);
                                     if is_void_ret {
                                         self.sink.build_ret_void();
                                     } else {
@@ -1997,6 +2029,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 pending_eff.extend(hdl_ctx.pending_effect_handlers);
                 pending_cap_bodies.extend(hdl_ctx.pending_capturing_bodies);
                 pending_cap_hdls.extend(hdl_ctx.pending_capturing_handlers);
+                pending_osdc_thunks.extend(hdl_ctx.pending_osdc_thunks);
             }
 
             while let Some(cap_body) = pending_cap_bodies.pop() {
@@ -2007,6 +2040,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &[ptr_ty, ptr_ty, ptr_ty],
                     ptr_ty,
                 );
+                self.sink.add_fn_attr(body_fn, LlvmFnAttr::NoUnwind);
                 let body_entry = self.sink.append_block(body_fn, "entry");
                 self.sink.position_at_end(body_entry);
 
@@ -2062,17 +2096,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
+                    osdc_frame: None,
+                    pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
                     pending_capturing_handlers: Vec::new(),
                 };
 
+                self.setup_osdc_frame(
+                    &mut body_ctx,
+                    &[cap_body.computation],
+                    &FxHashSet::default(),
+                    &cap_body.symbol,
+                );
                 let val = self.emit_inst(&mut body_ctx, cap_body.computation)?;
                 if !body_ctx.terminated {
                     if !self.is_void_term(cap_body.b_term) {
                         self.sink.build_store(val, out_b_ptr);
                     }
+                    self.emit_fn_epilogue_cleanup(&body_ctx);
                     let null_ctrl = self.sink.const_null(ptr_ty);
                     self.sink.build_ret(null_ctrl);
                 }
@@ -2080,6 +2123,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 pending_eff.extend(body_ctx.pending_effect_handlers);
                 pending_cap_bodies.extend(body_ctx.pending_capturing_bodies);
                 pending_cap_hdls.extend(body_ctx.pending_capturing_handlers);
+                pending_osdc_thunks.extend(body_ctx.pending_osdc_thunks);
             }
 
             while let Some(cap_hdl) = pending_cap_hdls.pop() {
@@ -2091,6 +2135,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty],
                     ptr_ty,
                 );
+                self.sink.add_fn_attr(hdl_fn, LlvmFnAttr::NoUnwind);
                 let hdl_entry = self.sink.append_block(hdl_fn, "entry");
                 self.sink.position_at_end(hdl_entry);
 
@@ -2210,11 +2255,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
+                    osdc_frame: None,
+                    pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
                     pending_capturing_handlers: Vec::new(),
                 };
+                let cap_arm_roots: Vec<IirId> = cap_hdl.arms.iter().map(|a| a.body).collect();
+                self.setup_osdc_frame(
+                    &mut hdl_ctx,
+                    &cap_arm_roots,
+                    &FxHashSet::default(),
+                    &cap_hdl.symbol,
+                );
 
                 let first_lbl = self.fresh_label("cap_arm");
                 let mut cur_test_bb = self.sink.append_block(hdl_fn, &first_lbl);
@@ -2328,6 +2382,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             if !self.is_void_term(cap_hdl.b_term) {
                                 self.sink.build_store(arm_val, out_b_ptr);
                             }
+                            self.emit_fn_epilogue_cleanup(&hdl_ctx);
                             self.sink.build_ret(null_p);
                             hdl_ctx.terminated = true;
                         }
@@ -2350,6 +2405,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
 
                 self.sink.position_at_end(resume_exit_bb);
+                self.emit_fn_epilogue_cleanup(&hdl_ctx);
                 let null_ctrl = self.sink.const_null(ptr_ty);
                 self.sink.build_ret(null_ctrl);
 
@@ -2357,6 +2413,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 pending_eff.extend(hdl_ctx.pending_effect_handlers);
                 pending_cap_bodies.extend(hdl_ctx.pending_capturing_bodies);
                 pending_cap_hdls.extend(hdl_ctx.pending_capturing_handlers);
+                pending_osdc_thunks.extend(hdl_ctx.pending_osdc_thunks);
+            }
+
+            while let Some(thunk) = pending_osdc_thunks.pop() {
+                self.emit_osdc_thunk(unit, &thunk);
             }
         }
 
@@ -2366,9 +2427,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     fn attach_certified_fn_attrs(&mut self, func: LlvmFnId, unit: &IirUnit) {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
-        if b.no_trap_or_unwind() && !uses_cap {
-            self.sink.add_fn_attr(func, LlvmFnAttr::NoUnwind);
-        }
+        // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
+        // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
+        self.sink.add_fn_attr(func, LlvmFnAttr::NoUnwind);
         if b.terminates() && !uses_cap {
             self.sink.add_fn_attr(func, LlvmFnAttr::WillReturn);
         }
@@ -2378,7 +2439,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if b.no_sync() && !uses_cap {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoSync);
         }
-        if !uses_cap {
+        if !uses_cap && b.no_trap_or_unwind() {
             self.sink.add_fn_attr(
                 func,
                 LlvmFnAttr::Memory(LlvmMemoryAttr::from_memory_effect(b.memory_effect)),
@@ -3120,6 +3181,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let v = self.emit_inst(ctx, value)?;
                 if !ctx.terminated {
                     self.sink.build_store(v, ctx.local_slots[binding.index()]);
+                    self.emit_osdc_set_local_live(ctx, binding);
                 }
                 Ok(self.sink.const_null(inst_ty))
             }
@@ -3402,6 +3464,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx.may_abort_unwind = prev_ab;
                         ctx.may_direct_abort_unwind = prev_dab;
 
+                        self.emit_fn_epilogue_cleanup(ctx);
                         if ctx.fn_is_void {
                             self.sink.build_ret_void();
                         } else {
@@ -3419,14 +3482,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             let val_term = ctx.unit.tys[val.index()].core;
                             let ret_val =
                                 self.emit_error_coerce(v, val_term, ctx.unit.return_ty.core);
-                            self.emit_destroy_owned_ctx_if_any(ctx);
+                            self.emit_fn_epilogue_cleanup(ctx);
                             self.sink.build_ret(ret_val);
                         }
                     } else {
                         // Bare `return;` inside a `-> !E void` function returns `Ok(())` (`tag = 0`).
                         let ret_ty = self.lower_type(ctx.unit.return_ty.core);
                         let zero = self.sink.const_null(ret_ty);
-                        self.emit_destroy_owned_ctx_if_any(ctx);
+                        self.emit_fn_epilogue_cleanup(ctx);
                         self.sink.build_ret(zero);
                     }
                 } else {
@@ -3434,7 +3497,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let _ = self.emit_inst(ctx, val)?;
                     }
                     if !ctx.terminated {
-                        self.emit_destroy_owned_ctx_if_any(ctx);
+                        self.emit_fn_epilogue_cleanup(ctx);
                         self.sink.build_ret_void();
                     }
                 }
@@ -3656,11 +3719,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.fn_cache.insert(sym, f);
                     f
                 };
+                let c_barrier = if self.sink.supports_direct_effect_dispatch()
+                    && let Some(exec_ctx) = ctx.exec_ctx
+                    && let Some(callee_key) = ctx.unit.callees.get(callee_idx as usize)
+                    && self.decl_is_external_c_abi(callee_key.decl)
+                {
+                    Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
+                } else {
+                    None
+                };
                 let call_res = self.sink.build_call(fid, &call_vals, inst_ty, "call");
+                if let Some((exec_ctx, barrier_node)) = c_barrier {
+                    self.emit_c_barrier_pop(exec_ctx, barrier_node);
+                }
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_abort_unwind || ctx.may_direct_abort_unwind {
+                } else if ctx.may_direct_abort_unwind {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -3808,6 +3883,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     inst_ty
                 };
+                let is_abi_c_call = matches!(
+                    self.fcu.pool.view(callee_ty),
+                    TermData::AbiFunction { abi, .. }
+                        if CallConv::from_abi_kind(abi) != CallConv::FlurryFast
+                );
+                let c_barrier = if is_abi_c_call
+                    && self.sink.supports_direct_effect_dispatch()
+                    && let Some(exec_ctx) = ctx.exec_ctx
+                {
+                    Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
+                } else {
+                    None
+                };
                 let call_res = if let TermData::AbiFunction {
                     abi,
                     variadic,
@@ -3859,10 +3947,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         "icall",
                     )
                 };
+                if let Some((exec_ctx, barrier_node)) = c_barrier {
+                    self.emit_c_barrier_pop(exec_ctx, barrier_node);
+                }
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_abort_unwind || ctx.may_direct_abort_unwind {
+                } else if ctx.may_direct_abort_unwind {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -3875,6 +3966,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                if self.sink.supports_direct_effect_dispatch()
+                    && (op_short == "abort" || op_short == "panic")
+                    && (canon_name.contains("Control.")
+                        || canon_name == "abort"
+                        || canon_name == "panic")
+                {
+                    if let Some(exec_ctx) = ctx.exec_ctx {
+                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                        let null_p = self.sink.const_null(ptr_ty);
+                        let ab_fn = self.declare_runtime_fn(
+                            "flurry_abort_enter",
+                            &[ptr_ty, ptr_ty],
+                            void_ty,
+                        );
+                        let _ = self.sink.build_call(ab_fn, &[exec_ctx, null_p], void_ty, "");
+                    } else {
+                        self.sink.build_trap();
+                    }
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 if self.sink.supports_direct_effect_dispatch()
                     && op_short == "resume_raw"
                     && inputs.len() == 3
@@ -4100,7 +4214,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let res = self
                     .sink
                     .build_indirect_call(fn_ptr, &call_args, inst_ty, "dyn_call");
-                if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated {
+                if ctx.may_direct_abort_unwind && !ctx.terminated {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(res)
@@ -5022,29 +5136,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty],
                             i8_ty,
                         );
-                        let aborted = self.sink.build_call(
+                        // OSDCU (Proposal 0004 §3.4): cancellation unwinds out-of-stack on S0
+                        // and never switches back into S, so `flurry_cont_suspend` only returns
+                        // on normal resume — ZERO post-suspend abort branches or CFG splitting!
+                        let _ = self.sink.build_call(
                             suspend_fn,
                             &[exec_ctx, hdl_fn, hdl_env, args_ptr, y_ptr, y_bytes],
                             i8_ty,
-                            "cap_aborted",
+                            "cap_resumed_flag",
                         );
-                        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
-                        let is_abort =
-                            self.sink
-                                .build_icmp(LlvmCmpPred::Ne, aborted, zero_i8, "cap_is_abort");
-                        let abort_lbl = self.fresh_label("cap_abort");
-                        let resumed_lbl = self.fresh_label("cap_resumed");
-                        let abort_bb = self.sink.append_block(ctx.func, &abort_lbl);
-                        let resumed_bb = self.sink.append_block(ctx.func, &resumed_lbl);
-                        self.sink.build_cond_br(is_abort, abort_bb, resumed_bb);
-
-                        self.sink.position_at_end(abort_bb);
-                        ctx.current_bb = abort_bb;
-                        self.emit_abort_unwind(ctx)?;
-
-                        self.sink.position_at_end(resumed_bb);
-                        ctx.current_bb = resumed_bb;
-                        ctx.terminated = false;
                         if inst_ty_term == TermId::NEVER {
                             self.sink.build_trap();
                             self.sink.build_unreachable();
@@ -5085,8 +5185,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             call_ret_ty,
                             "eff_call",
                         );
-                        if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated
-                        {
+                        if ctx.may_direct_abort_unwind && !ctx.terminated {
                             self.emit_check_abort_after_call(ctx)?;
                         }
                         Ok(res)
@@ -5532,7 +5631,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 {
                                     self.emit_set_direct_abort(exec_ctx, 1);
                                 }
-                                self.emit_destroy_owned_ctx_if_any(ctx);
+                                self.emit_fn_epilogue_cleanup(ctx);
                                 if ctx.fn_is_void {
                                     self.sink.build_ret_void();
                                 } else {
@@ -5540,15 +5639,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     self.sink.build_ret(z);
                                 }
                             } else if enclosing_is_void {
-                                self.emit_destroy_owned_ctx_if_any(ctx);
+                                self.emit_fn_epilogue_cleanup(ctx);
                                 self.sink.build_ret_void();
                             } else if let Some(vslot) = early_ret_val_slot {
                                 let vty = self.lower_type(enclosing_ret_term);
                                 let rv = self.sink.build_load(vty, vslot, "eff_er_load");
-                                self.emit_destroy_owned_ctx_if_any(ctx);
+                                self.emit_fn_epilogue_cleanup(ctx);
                                 self.sink.build_ret(rv);
                             } else {
-                                self.emit_destroy_owned_ctx_if_any(ctx);
+                                self.emit_fn_epilogue_cleanup(ctx);
                                 let z = self.sink.const_null(ctx.fn_ret_ty);
                                 self.sink.build_ret(z);
                             }
@@ -5557,8 +5656,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             ctx.current_bb = cont_bb;
                             ctx.terminated = false;
                         }
-                        if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated
-                        {
+                        if ctx.may_direct_abort_unwind && !ctx.terminated {
                             self.emit_check_abort_after_call(ctx)?;
                         }
                     }
@@ -5683,30 +5781,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                 self.sink.position_at_end(err_bb);
                 ctx.current_bb = err_bb;
-                if ctx.may_abort_unwind
-                    && let Some(exec_ctx) = active_exec_ctx
-                {
-                    // Check if an ancestor continuation is aborting through this boundary;
-                    // if so, unwind cleanly; otherwise trap (e.g. OOM or unhandled panic).
-                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
-                    let is_ab_fn =
-                        self.declare_runtime_fn("flurry_cont_is_aborting", &[ptr_ty], i1_ty);
-                    let ab = self
-                        .sink
-                        .build_call(is_ab_fn, &[exec_ctx], i1_ty, "cap_anc_ab");
-                    let ab_lbl = self.fresh_label("cap_anc_unwind");
-                    let trap_lbl = self.fresh_label("cap_trap_fail");
-                    let ab_bb = self.sink.append_block(ctx.func, &ab_lbl);
-                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
-                    self.sink.build_cond_br(ab, ab_bb, trap_bb);
-
-                    self.sink.position_at_end(ab_bb);
-                    ctx.current_bb = ab_bb;
-                    self.emit_abort_unwind(ctx)?;
-
-                    self.sink.position_at_end(trap_bb);
-                    ctx.current_bb = trap_bb;
-                    self.sink.build_trap();
+                if let Some(exec_ctx) = active_exec_ctx {
+                    let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                    let ab_fn = self.declare_runtime_fn(
+                        "flurry_abort_enter",
+                        &[ptr_ty, ptr_ty],
+                        void_ty,
+                    );
+                    let _ = self.sink.build_call(ab_fn, &[exec_ctx, ctrl], void_ty, "");
                     self.sink.build_unreachable();
                 } else {
                     self.sink.build_trap();
@@ -5753,6 +5835,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if let Some((ev_entry, old_dis)) = dr.restore_ev {
                             let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
                         }
+                        self.emit_fn_epilogue_cleanup(ctx);
                         if dr.is_void {
                             self.sink.build_ret_void();
                         } else {
@@ -5783,6 +5866,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 drop_glue_idx,
                 ..
             } => {
+                // OSDCU Move/Drop-Exactly-Once: clear live bit BEFORE invoking drop glue
+                // so a panic/abort/suspend inside `Drop.drop` can never double-drop `local`.
+                self.emit_osdc_clear_drop_live(ctx, local, None);
                 if let Some(cr) = &ctx.capturing_resume
                     && cr.k_local == Some(local)
                 {
@@ -5874,6 +5960,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::DropCallPtr {
                 ptr, drop_glue_idx, ..
             } => {
+                if let Some((p_local, p_fidx)) = Self::extract_partial_drop_target(ctx.unit, ptr) {
+                    self.emit_osdc_clear_drop_live(ctx, p_local, Some(p_fidx));
+                }
                 let slot = self.emit_inst(ctx, ptr)?;
                 let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
                 let sym = root_opt
@@ -5938,6 +6027,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.build_gep(elem_ty, ptr, &[idx], "ptr_elem"))
             }
             IirInstView::DropTraitObject { local, interface } => {
+                self.emit_osdc_clear_drop_live(ctx, local, None);
                 let sym = format!("_FL_dyn_drop_{}", interface.0);
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
@@ -5974,7 +6064,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::AbortOom => {
-                self.sink.build_trap();
+                if self.sink.supports_direct_effect_dispatch()
+                    && let Some(exec_ctx) = ctx.exec_ctx
+                {
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                    let null_p = self.sink.const_null(ptr_ty);
+                    let ab_fn = self.declare_runtime_fn(
+                        "flurry_abort_enter",
+                        &[ptr_ty, ptr_ty],
+                        void_ty,
+                    );
+                    let _ = self.sink.build_call(ab_fn, &[exec_ctx, null_p], void_ty, "");
+                } else {
+                    self.sink.build_trap();
+                }
                 self.sink.build_unreachable();
                 ctx.terminated = true;
                 Ok(self.sink.const_undef(inst_ty))
@@ -6706,6 +6810,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if local.index() < ctx.local_slots.len() {
                     self.sink
                         .build_store(scrut_val, ctx.local_slots[local.index()]);
+                    self.emit_osdc_set_local_live(ctx, local);
                 }
                 if inner.is_some() {
                     self.emit_pattern_match_inner(
@@ -7692,7 +7797,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
             }
         }
-        self.emit_destroy_owned_ctx_if_any(ctx);
+        self.emit_fn_epilogue_cleanup(ctx);
         if ctx.in_capturing_body {
             let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
             let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
@@ -7710,73 +7815,48 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn emit_check_abort_after_call(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
+        // Under OSDCU (Proposal 0004 §3.3), capturing/async cancellation NEVER polls
+        // `flurry_cont_is_aborting` after calls; this check is ONLY for same-stack `Direct`
+        // handler early-return (`return val;` without `continue`).
+        if !ctx.may_direct_abort_unwind {
+            return Ok(());
+        }
         let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-        let direct_abort_cond = |this: &mut Self, ctx: &FnEmitCtx<'_>| -> Option<LlvmValId> {
-            let i8_ty = this.sink.define_type(LlvmTypeDesc::Int(8));
-            let zero_i8 = this.sink.const_int(i8_ty, 0, false);
-            if !ctx.direct_evidence_envs.is_empty() {
-                // Zero-TLS abort check: read field 1 (`i8 aborted`) from each active Direct `hdl_env`!
-                let hdr_ty = this.sink.define_type(LlvmTypeDesc::Struct {
-                    fields: vec![ptr_ty, i8_ty],
-                    packed: false,
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+        let ab = if !ctx.direct_evidence_envs.is_empty() {
+            // Zero-TLS abort check: read field 1 (`i8 aborted`) from each active Direct `hdl_env`!
+            let hdr_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                fields: vec![ptr_ty, i8_ty],
+                packed: false,
+            });
+            let mut acc: Option<LlvmValId> = None;
+            for &env_ptr in &ctx.direct_evidence_envs {
+                let gep = self
+                    .sink
+                    .build_struct_gep(hdr_ty, env_ptr, 1, "post_call_dab_gep");
+                let flag = self.sink.build_load(i8_ty, gep, "post_call_dab");
+                let is_ab = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "post_call_is_dab");
+                acc = Some(match acc {
+                    None => is_ab,
+                    Some(prev) => self.sink.build_or(prev, is_ab, "post_call_any_dab"),
                 });
-                let mut acc: Option<LlvmValId> = None;
-                for &env_ptr in &ctx.direct_evidence_envs {
-                    let gep = this
-                        .sink
-                        .build_struct_gep(hdr_ty, env_ptr, 1, "post_call_dab_gep");
-                    let flag = this.sink.build_load(i8_ty, gep, "post_call_dab");
-                    let is_ab =
-                        this.sink
-                            .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "post_call_is_dab");
-                    acc = Some(match acc {
-                        None => is_ab,
-                        Some(prev) => this.sink.build_or(prev, is_ab, "post_call_any_dab"),
-                    });
-                }
-                acc
-            } else if let Some(exec_ctx) = ctx.exec_ctx {
-                // Zero-TLS fallback for capturing bodies / closures: read `ctx->root->direct_abort`!
-                let is_dab_fn =
-                    this.declare_runtime_fn("flurry_ctx_is_direct_aborting", &[ptr_ty], i1_ty);
-                Some(
-                    this.sink
-                        .build_call(is_dab_fn, &[exec_ctx], i1_ty, "post_call_is_dab"),
-                )
-            } else {
-                None
             }
-        };
-        let ab = match (ctx.may_abort_unwind, ctx.may_direct_abort_unwind) {
-            (true, false) => {
-                let Some(exec_ctx) = ctx.exec_ctx else {
-                    return Ok(());
-                };
-                let is_ab_fn = self.declare_runtime_fn("flurry_cont_is_aborting", &[ptr_ty], i1_ty);
-                self.sink
-                    .build_call(is_ab_fn, &[exec_ctx], i1_ty, "post_call_ab")
-            }
-            (false, true) => match direct_abort_cond(self, ctx) {
+            match acc {
                 Some(c) => c,
                 None => return Ok(()),
-            },
-            (true, true) => {
-                let cap_ab = ctx.exec_ctx.map(|exec_ctx| {
-                    let is_ab_fn =
-                        self.declare_runtime_fn("flurry_cont_is_aborting", &[ptr_ty], i1_ty);
-                    self.sink
-                        .build_call(is_ab_fn, &[exec_ctx], i1_ty, "post_call_ab")
-                });
-                let dir_ab = direct_abort_cond(self, ctx);
-                match (cap_ab, dir_ab) {
-                    (Some(a), Some(b)) => self.sink.build_or(a, b, "post_call_any_ab"),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) => return Ok(()),
-                }
             }
-            (false, false) => return Ok(()),
+        } else if let Some(exec_ctx) = ctx.exec_ctx {
+            // Zero-TLS fallback for capturing bodies / closures: read `ctx->root->direct_abort`!
+            let is_dab_fn =
+                self.declare_runtime_fn("flurry_ctx_is_direct_aborting", &[ptr_ty], i1_ty);
+            self.sink
+                .build_call(is_dab_fn, &[exec_ctx], i1_ty, "post_call_is_dab")
+        } else {
+            return Ok(());
         };
         let abort_lbl = self.fresh_label("call_abort_unwind");
         let cont_lbl = self.fresh_label("call_cont");
@@ -7792,6 +7872,1106 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         ctx.current_bb = cont_bb;
         ctx.terminated = false;
         Ok(())
+    }
+
+    // ── OSDCU (Out-of-Stack Drop-Chain Unwinding, Proposal 0004 Phase B) ─────
+
+    fn drop_node_llvm_type(&mut self) -> LlvmTypeId {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        // 32-byte intrusive `DropNode`: { prev, thunk, frame_ptr, live_state, kind_flags }.
+        self.sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty],
+            packed: false,
+        })
+    }
+
+    fn decl_is_external_c_abi(&self, decl: DeclId) -> bool {
+        let Some(meta) = self.fcu.decls.meta(decl) else {
+            return false;
+        };
+        if self
+            .fcu
+            .pool
+            .try_sym_str(meta.name)
+            .is_some_and(|n| n.starts_with("flurry_"))
+        {
+            return false;
+        }
+        let attrs = self
+            .fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .map(|s| s.attrs)
+            .unwrap_or_default();
+        let link = crate::unit::FunctionLinkAttrs::from_decl(meta.flags, attrs, false);
+        link.abi != CallConv::FlurryFast
+    }
+
+    fn emit_c_barrier_push(&mut self, exec_ctx: LlvmValId) -> LlvmValId {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let node_ty = self.drop_node_llvm_type();
+        let barrier = self.sink.build_alloca(node_ty, "osdc_c_barrier");
+        let push_fn =
+            self.declare_runtime_fn("flurry_c_barrier_push", &[ptr_ty, ptr_ty], void_ty);
+        let _ = self
+            .sink
+            .build_call(push_fn, &[exec_ctx, barrier], void_ty, "");
+        barrier
+    }
+
+    fn emit_c_barrier_pop(&mut self, exec_ctx: LlvmValId, barrier: LlvmValId) {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let pop_fn = self.declare_runtime_fn("flurry_c_barrier_pop", &[ptr_ty, ptr_ty], void_ty);
+        let _ = self
+            .sink
+            .build_call(pop_fn, &[exec_ctx, barrier], void_ty, "");
+    }
+
+    fn emit_fn_epilogue_cleanup(&mut self, ctx: &FnEmitCtx<'_>) {
+        if let Some(osdc) = &ctx.osdc_frame {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            let ctx_ty = self.exec_ctx_llvm_type();
+            let null_p = self.sink.const_null(ptr_ty);
+            let nn = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, osdc.exec_ctx, null_p, "osdc_pop_nn");
+            let pop_lbl = self.fresh_label("osdc_pop");
+            let done_lbl = self.fresh_label("osdc_pop_done");
+            let pop_bb = self.sink.append_block(ctx.func, &pop_lbl);
+            let done_bb = self.sink.append_block(ctx.func, &done_lbl);
+            self.sink.build_cond_br(nn, pop_bb, done_bb);
+
+            self.sink.position_at_end(pop_bb);
+            // Reload `root = exec_ctx->root` because an escaped continuation may have resumed
+            // under a new root context (`rebind_cont`), then pop in 1 store: `root->drop_head = node.prev`.
+            let root = self.sink.build_load(ptr_ty, osdc.exec_ctx, "osdc_root");
+            let prev_p =
+                self.sink
+                    .build_struct_gep(osdc.drop_node_ty, osdc.drop_node, 0, "osdc_prev_p");
+            let prev = self.sink.build_load(ptr_ty, prev_p, "osdc_prev");
+            let dh_p = self.sink.build_struct_gep(ctx_ty, root, 10, "osdc_dh_p");
+            self.sink.build_store(prev, dh_p);
+            self.sink.build_br(done_bb);
+
+            self.sink.position_at_end(done_bb);
+        }
+        self.emit_destroy_owned_ctx_if_any(ctx);
+    }
+
+    fn emit_osdc_set_bit(&mut self, osdc: &OsdcFrameCtx, bit_idx: u32) {
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        if let Some(base) = osdc.ext_words_base_field {
+            let word_field = base + (bit_idx / 32);
+            let mask = self
+                .sink
+                .const_int(i32_ty, 1u64 << (bit_idx % 32), false);
+            let wp = self
+                .sink
+                .build_struct_gep(osdc.drop_frame_ty, osdc.drop_frame, word_field, "osdc_ext_p");
+            let cur = self.sink.build_load(i32_ty, wp, "osdc_ext");
+            let next = self.sink.build_or(cur, mask, "osdc_ext_set");
+            self.sink.build_store(next, wp);
+            let ls_p =
+                self.sink
+                    .build_struct_gep(osdc.drop_node_ty, osdc.drop_node, 3, "osdc_ls_p");
+            let flag = self.sink.const_int(i32_ty, 0x8000_0000u64, false);
+            self.sink.build_store(flag, ls_p);
+        } else {
+            let mask = self.sink.const_int(i32_ty, 1u64 << bit_idx, false);
+            let ls_p =
+                self.sink
+                    .build_struct_gep(osdc.drop_node_ty, osdc.drop_node, 3, "osdc_ls_p");
+            let cur = self.sink.build_load(i32_ty, ls_p, "osdc_ls");
+            let next = self.sink.build_or(cur, mask, "osdc_ls_set");
+            self.sink.build_store(next, ls_p);
+        }
+    }
+
+    fn emit_osdc_clear_bit(&mut self, osdc: &OsdcFrameCtx, bit_idx: u32) {
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        if let Some(base) = osdc.ext_words_base_field {
+            let word_field = base + (bit_idx / 32);
+            let inv_mask = self
+                .sink
+                .const_int(i32_ty, (!(1u32 << (bit_idx % 32))) as u64, false);
+            let wp = self
+                .sink
+                .build_struct_gep(osdc.drop_frame_ty, osdc.drop_frame, word_field, "osdc_ext_p");
+            let cur = self.sink.build_load(i32_ty, wp, "osdc_ext");
+            let next = self.sink.build_and(cur, inv_mask, "osdc_ext_clr");
+            self.sink.build_store(next, wp);
+        } else {
+            let inv_mask = self
+                .sink
+                .const_int(i32_ty, (!(1u32 << bit_idx)) as u64, false);
+            let ls_p =
+                self.sink
+                    .build_struct_gep(osdc.drop_node_ty, osdc.drop_node, 3, "osdc_ls_p");
+            let cur = self.sink.build_load(i32_ty, ls_p, "osdc_ls");
+            let next = self.sink.build_and(cur, inv_mask, "osdc_ls_clr");
+            self.sink.build_store(next, ls_p);
+        }
+    }
+
+    fn emit_osdc_set_local_live(&mut self, ctx: &FnEmitCtx<'_>, local: LocalIdx) {
+        let Some(osdc) = &ctx.osdc_frame else {
+            return;
+        };
+        let Some(bits) = osdc.by_local.get(&local) else {
+            return;
+        };
+        for &bit_idx in bits {
+            self.emit_osdc_set_bit(osdc, bit_idx);
+        }
+    }
+
+    fn emit_osdc_clear_drop_live(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        local: LocalIdx,
+        field_idx: Option<u32>,
+    ) {
+        let Some(osdc) = &ctx.osdc_frame else {
+            return;
+        };
+        if let Some(&bit_idx) = osdc.by_local_field.get(&(local, field_idx)) {
+            self.emit_osdc_clear_bit(osdc, bit_idx);
+        }
+    }
+
+    fn extract_partial_drop_target(unit: &IirUnit, ptr_inst: IirId) -> Option<(LocalIdx, u32)> {
+        if let Some(IirInstView::PtrAnonField { pointer, index }) = unit.inst_view(ptr_inst) {
+            if let Some(IirInstView::AddressOf(inner)) = unit.inst_view(pointer) {
+                if let Some(IirInstView::Local(loc)) = unit.inst_view(inner) {
+                    return Some((loc, index));
+                }
+            }
+        }
+        None
+    }
+
+    fn inst_may_unwind_or_suspend(&self, unit: &IirUnit, root: IirId) -> bool {
+        let mut stack = vec![root];
+        let mut visited: FxHashSet<IirId> = FxHashSet::default();
+        while let Some(id) = stack.pop() {
+            if id.is_none() || !visited.insert(id) {
+                continue;
+            }
+            let Some(view) = unit.inst_view(id) else {
+                continue;
+            };
+            match view {
+                IirInstView::EffectRequest { .. }
+                | IirInstView::EffectHandle { .. }
+                | IirInstView::CallIndirect { .. }
+                | IirInstView::DynCall { .. }
+                | IirInstView::RuntimeCheck { .. }
+                | IirInstView::AbortOom => return true,
+                IirInstView::CallDirect { callee_idx, args, env_args, .. } => {
+                    let takes_ctx = unit
+                        .callee_takes_exec_ctx
+                        .get(callee_idx as usize)
+                        .copied()
+                        .unwrap_or(false);
+                    if takes_ctx {
+                        return true;
+                    }
+                    let callee_no_unwind = unit
+                        .callees
+                        .get(callee_idx as usize)
+                        .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
+                        .and_then(|&sid| self.fcu.summaries.get(sid))
+                        .is_some_and(|s| {
+                            s.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
+                                && !s.flags.contains(fcu::VerifyFlags::HAS_NON_DIRECT_EFFECT)
+                        });
+                    if !callee_no_unwind {
+                        return true;
+                    }
+                    stack.extend(args);
+                    stack.extend(env_args);
+                }
+                IirInstView::Intrinsic { variant, inputs, .. } => {
+                    let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                    let op_short = canon.rsplit('.').next().unwrap_or(canon);
+                    if matches!(
+                        op_short,
+                        "abort" | "panic" | "resume_raw" | "abort_raw"
+                    ) {
+                        return true;
+                    }
+                    stack.extend(inputs);
+                }
+                IirInstView::Closure { captures, .. } => {
+                    // Closure bodies execute in their own function frame; capture initializers run here.
+                    for c in captures {
+                        stack.push(c.initializer);
+                    }
+                }
+                IirInstView::CleanupScope { body, .. } => {
+                    stack.push(body);
+                }
+                IirInstView::Block { stmts, result } => {
+                    stack.extend(stmts);
+                    stack.push(result);
+                }
+                IirInstView::Let { value, .. }
+                | IirInstView::AssignLocal { value, .. }
+                | IirInstView::AssignPlace { value, .. }
+                | IirInstView::Discard(value)
+                | IirInstView::UnsafeScope(value)
+                | IirInstView::Return(value)
+                | IirInstView::Loop { body: value, .. }
+                | IirInstView::IntNeg(value)
+                | IirInstView::FloatNeg(value)
+                | IirInstView::Not(value)
+                | IirInstView::UnaryConv { operand: value, .. }
+                | IirInstView::AddressOf(value)
+                | IirInstView::ReadPtr(value)
+                | IirInstView::Field { value, .. }
+                | IirInstView::AnonField { value, .. }
+                | IirInstView::PtrField { pointer: value, .. }
+                | IirInstView::PtrAnonField { pointer: value, .. }
+                | IirInstView::OptionalPresent(value)
+                | IirInstView::ErrorWrap { value, .. }
+                | IirInstView::EffectComputation { body: value, .. }
+                | IirInstView::EffectRun {
+                    computation: value, ..
+                }
+                | IirInstView::EffectResume(value)
+                | IirInstView::BitSlice { value, .. }
+                | IirInstView::BitAssign { value, .. }
+                | IirInstView::BitUpdate { value, .. }
+                | IirInstView::ConstAddr { value, .. } => {
+                    stack.push(value);
+                }
+                IirInstView::DynCast { value, env_args, .. } => {
+                    stack.push(value);
+                    stack.extend(env_args);
+                }
+                IirInstView::BitWindow { value, start, end } => {
+                    stack.push(value);
+                    stack.push(start);
+                    stack.push(end);
+                }
+                IirInstView::LetPattern {
+                    value,
+                    guard,
+                    otherwise,
+                    ..
+                } => {
+                    stack.push(value);
+                    stack.push(guard);
+                    stack.push(otherwise);
+                }
+                IirInstView::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    stack.push(cond);
+                    stack.push(then_br);
+                    stack.push(else_br);
+                }
+                IirInstView::Match { value, arms, .. }
+                | IirInstView::ErrorElim { value, arms, .. } => {
+                    stack.push(value);
+                    for a in arms {
+                        stack.push(a.guard);
+                        stack.push(a.body);
+                    }
+                }
+                IirInstView::WritePtr { pointer, value }
+                | IirInstView::PtrElem {
+                    pointer,
+                    index: value,
+                }
+                | IirInstView::BitWritePtr { pointer, value, .. }
+                | IirInstView::IntBinary {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::FloatBinary {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::ScalarCmp {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::BitEq(pointer, value)
+                | IirInstView::And(pointer, value)
+                | IirInstView::Or(pointer, value)
+                | IirInstView::BitIndex(pointer, value)
+                | IirInstView::BitConcat(pointer, value) => {
+                    stack.push(pointer);
+                    stack.push(value);
+                }
+                IirInstView::Tuple(items)
+                | IirInstView::Array(items)
+                | IirInstView::AnonRecord(items)
+                | IirInstView::Record { fields: items, .. }
+                | IirInstView::Variant { fields: items, .. } => {
+                    stack.extend(items);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn extract_raw_osdc_drop(
+        unit: &IirUnit,
+        inst: IirId,
+    ) -> Option<(LocalIdx, Option<u32>, Option<LocalIdx>, RawOsdcDropKind)> {
+        let view = unit.inst_view(inst)?;
+        match view {
+            IirInstView::DropCall {
+                local,
+                drop_glue_idx,
+                ..
+            } => Some((local, None, None, RawOsdcDropKind::DropCall { drop_glue_idx })),
+            IirInstView::DropTraitObject { local, interface } => {
+                Some((local, None, None, RawOsdcDropKind::DropTraitObject { interface }))
+            }
+            IirInstView::DropCallPtr {
+                ptr, drop_glue_idx, ..
+            } => {
+                let (local, field_idx) = Self::extract_partial_drop_target(unit, ptr)?;
+                let struct_ty_term = unit.locals.get(local.index())?.ty.core;
+                Some((
+                    local,
+                    Some(field_idx),
+                    None,
+                    RawOsdcDropKind::DropPartialField {
+                        field_idx,
+                        struct_ty_term,
+                        drop_glue_idx,
+                    },
+                ))
+            }
+            IirInstView::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let Some(IirInstView::Local(flag_loc)) = unit.inst_view(cond) else {
+                    return None;
+                };
+                if !else_br.is_none()
+                    && !matches!(unit.inst_view(else_br), Some(IirInstView::Unit))
+                {
+                    return None;
+                }
+                let (local, fidx, _, kind) = Self::extract_raw_osdc_drop(unit, then_br)?;
+                Some((local, fidx, Some(flag_loc), kind))
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_raw_osdc_drops(
+        &self,
+        unit: &IirUnit,
+        root: IirId,
+        seen_insts: &mut FxHashSet<IirId>,
+        seen_keys: &mut FxHashMap<(LocalIdx, Option<u32>), usize>,
+        out: &mut Vec<RawOsdcDropEntry>,
+    ) {
+        if root.is_none() || !seen_insts.insert(root) {
+            return;
+        }
+        let Some(view) = unit.inst_view(root) else {
+            return;
+        };
+        match view {
+            IirInstView::CleanupScope { body, drops } => {
+                if self.inst_may_unwind_or_suspend(unit, body) {
+                    // `drops` is LIFO-sorted by `lower.rs`; iterate in reverse (creation order)
+                    // so iterating `out` in reverse inside the cold thunk runs exact LIFO!
+                    for &d in drops.iter().rev() {
+                        if let Some((local, field_idx, cond_flag, kind)) =
+                            Self::extract_raw_osdc_drop(unit, d)
+                        {
+                            let key = (local, field_idx);
+                            if let Some(&existing_idx) = seen_keys.get(&key) {
+                                if cond_flag.is_some() && out[existing_idx].cond_flag.is_none() {
+                                    out[existing_idx].cond_flag = cond_flag;
+                                }
+                            } else {
+                                let idx = out.len();
+                                seen_keys.insert(key, idx);
+                                out.push(RawOsdcDropEntry {
+                                    local,
+                                    field_idx,
+                                    cond_flag,
+                                    kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                self.collect_raw_osdc_drops(unit, body, seen_insts, seen_keys, out);
+            }
+            IirInstView::Closure { captures, .. } => {
+                // Closure body is lifted into its own function with its own DropNode.
+                for c in captures {
+                    self.collect_raw_osdc_drops(unit, c.initializer, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                // Capturing EffectHandle lifts `computation` into its own capturing-body function;
+                // Direct/DirectPassing EffectHandle emits `computation` inline in this function!
+                let has_capturing = handlers.iter().any(|h| h.abi == EffectAbi::Capturing);
+                if !has_capturing {
+                    self.collect_raw_osdc_drops(unit, computation, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::Block { stmts, result } => {
+                for s in stmts {
+                    self.collect_raw_osdc_drops(unit, s, seen_insts, seen_keys, out);
+                }
+                self.collect_raw_osdc_drops(unit, result, seen_insts, seen_keys, out);
+            }
+            IirInstView::Let { value, .. }
+            | IirInstView::AssignLocal { value, .. }
+            | IirInstView::AssignPlace { value, .. }
+            | IirInstView::Discard(value)
+            | IirInstView::UnsafeScope(value)
+            | IirInstView::Return(value)
+            | IirInstView::Loop { body: value, .. }
+            | IirInstView::IntNeg(value)
+            | IirInstView::FloatNeg(value)
+            | IirInstView::Not(value)
+            | IirInstView::UnaryConv { operand: value, .. }
+            | IirInstView::AddressOf(value)
+            | IirInstView::ReadPtr(value)
+            | IirInstView::Field { value, .. }
+            | IirInstView::AnonField { value, .. }
+            | IirInstView::PtrField { pointer: value, .. }
+            | IirInstView::PtrAnonField { pointer: value, .. }
+            | IirInstView::OptionalPresent(value)
+            | IirInstView::ErrorWrap { value, .. }
+            | IirInstView::EffectComputation { body: value, .. }
+            | IirInstView::EffectRun {
+                computation: value, ..
+            }
+            | IirInstView::EffectResume(value)
+            | IirInstView::BitSlice { value, .. }
+            | IirInstView::BitAssign { value, .. }
+            | IirInstView::BitUpdate { value, .. }
+            | IirInstView::ConstAddr { value, .. } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+            }
+            IirInstView::DynCast { value, env_args, .. } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                for ea in env_args {
+                    self.collect_raw_osdc_drops(unit, ea, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::BitWindow { value, start, end } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, start, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, end, seen_insts, seen_keys, out);
+            }
+            IirInstView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, guard, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, otherwise, seen_insts, seen_keys, out);
+            }
+            IirInstView::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.collect_raw_osdc_drops(unit, cond, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, then_br, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, else_br, seen_insts, seen_keys, out);
+            }
+            IirInstView::Match { value, arms, .. }
+            | IirInstView::ErrorElim { value, arms, .. } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                for a in arms {
+                    self.collect_raw_osdc_drops(unit, a.guard, seen_insts, seen_keys, out);
+                    self.collect_raw_osdc_drops(unit, a.body, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::CallDirect { args, env_args, .. } => {
+                for a in args {
+                    self.collect_raw_osdc_drops(unit, a, seen_insts, seen_keys, out);
+                }
+                for e in env_args {
+                    self.collect_raw_osdc_drops(unit, e, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::CallIndirect {
+                callee,
+                args,
+                env_args,
+                ..
+            } => {
+                self.collect_raw_osdc_drops(unit, callee, seen_insts, seen_keys, out);
+                for a in args {
+                    self.collect_raw_osdc_drops(unit, a, seen_insts, seen_keys, out);
+                }
+                for e in env_args {
+                    self.collect_raw_osdc_drops(unit, e, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::DynCall { receiver, args, .. } => {
+                self.collect_raw_osdc_drops(unit, receiver, seen_insts, seen_keys, out);
+                for a in args {
+                    self.collect_raw_osdc_drops(unit, a, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::EffectRequest { args, .. } | IirInstView::Intrinsic { inputs: args, .. } => {
+                for a in args {
+                    self.collect_raw_osdc_drops(unit, a, seen_insts, seen_keys, out);
+                }
+            }
+            IirInstView::WritePtr { pointer, value }
+            | IirInstView::PtrElem {
+                pointer,
+                index: value,
+            }
+            | IirInstView::BitWritePtr { pointer, value, .. }
+            | IirInstView::IntBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::FloatBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::ScalarCmp {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::BitEq(pointer, value)
+            | IirInstView::And(pointer, value)
+            | IirInstView::Or(pointer, value)
+            | IirInstView::BitIndex(pointer, value)
+            | IirInstView::BitConcat(pointer, value) => {
+                self.collect_raw_osdc_drops(unit, pointer, seen_insts, seen_keys, out);
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+            }
+            IirInstView::Tuple(items)
+            | IirInstView::Array(items)
+            | IirInstView::AnonRecord(items)
+            | IirInstView::Record { fields: items, .. }
+            | IirInstView::Variant { fields: items, .. } => {
+                for it in items {
+                    self.collect_raw_osdc_drops(unit, it, seen_insts, seen_keys, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn setup_osdc_frame(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        roots: &[IirId],
+        entry_live_locals: &FxHashSet<LocalIdx>,
+        fn_symbol: &str,
+    ) {
+        if !self.sink.supports_direct_effect_dispatch() {
+            return;
+        }
+        let Some(exec_ctx) = ctx.exec_ctx else {
+            return;
+        };
+        let mut seen_insts: FxHashSet<IirId> = FxHashSet::default();
+        let mut seen_keys: FxHashMap<(LocalIdx, Option<u32>), usize> = FxHashMap::default();
+        let mut raw_entries: Vec<RawOsdcDropEntry> = Vec::new();
+        for &r in roots {
+            self.collect_raw_osdc_drops(ctx.unit, r, &mut seen_insts, &mut seen_keys, &mut raw_entries);
+        }
+        if raw_entries.is_empty() {
+            return;
+        }
+
+        // Build compact `DropFrame` holding ONLY pointers to drop locals, drop flags, and
+        // runtime-allocator env slots (ZERO non-Drop locals escape into `DropFrame`!).
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+
+        let mut frame_locals: Vec<LocalIdx> = Vec::new();
+        let mut local_to_frame_idx: FxHashMap<LocalIdx, u32> = FxHashMap::default();
+        let mut intern_frame_local = |loc: LocalIdx| -> Option<u32> {
+            if loc.index() >= ctx.local_slots.len() {
+                return None;
+            }
+            if let Some(&idx) = local_to_frame_idx.get(&loc) {
+                return Some(idx);
+            }
+            let idx = frame_locals.len() as u32;
+            frame_locals.push(loc);
+            local_to_frame_idx.insert(loc, idx);
+            Some(idx)
+        };
+
+        let mut items: Vec<OsdcDropItem> = Vec::with_capacity(raw_entries.len());
+        let mut by_local: FxHashMap<LocalIdx, smallvec::SmallVec<[u32; 2]>> = FxHashMap::default();
+        let mut by_local_field: FxHashMap<(LocalIdx, Option<u32>), u32> = FxHashMap::default();
+
+        for raw in raw_entries {
+            let Some(local_frame_idx) = intern_frame_local(raw.local) else {
+                continue;
+            };
+            let cond_flag_frame_idx = raw.cond_flag.and_then(&mut intern_frame_local);
+
+            let build_env_sources =
+                |drop_glue_idx: u32,
+                 local_opt: Option<LocalIdx>,
+                 intern_fn: &mut dyn FnMut(LocalIdx) -> Option<u32>|
+                 -> Vec<OsdcEnvSource> {
+                    let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
+                    let phys_env_count = root_opt
+                        .map(|root| {
+                            crate::mono::resolve_runtime_env_shape(root.env_shape)
+                                .slots
+                                .iter()
+                                .filter(|s| {
+                                    matches!(
+                                        s.kind,
+                                        crate::mono::EnvSlotDeliveryKind::RuntimePointer
+                                            | crate::mono::EnvSlotDeliveryKind::RuntimeValue
+                                    )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if phys_env_count == 0 {
+                        return Vec::new();
+                    }
+                    let local_env = local_opt
+                        .and_then(|l| ctx.unit.locals.get(l.index()))
+                        .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
+                    let atoms = if local_env.is_empty() {
+                        smallvec::SmallVec::new()
+                    } else {
+                        self.fcu.pool.env_atoms(local_env)
+                    };
+                    let mut sources = Vec::with_capacity(phys_env_count);
+                    for ei in 0..phys_env_count {
+                        let src = atoms
+                            .get(ei)
+                            .and_then(|atom| match atom.as_entry() {
+                                semantic_pool::RuntimeAtomKind::Local { slot: env_loc, .. } => {
+                                    let env_local = LocalIdx(env_loc);
+                                    let fidx = intern_fn(env_local)?;
+                                    let is_ptr =
+                                        ctx.unit.locals.get(env_local.index()).is_some_and(|l| {
+                                            matches!(
+                                                self.fcu.pool.view(l.ty.core),
+                                                TermData::Pointer(_)
+                                            )
+                                        });
+                                    Some(OsdcEnvSource::LocalSlot {
+                                        frame_idx: fidx,
+                                        is_ptr,
+                                    })
+                                }
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                ctx.unit.env_params.get(ei).and_then(|ep| {
+                                    let fidx = intern_fn(ep.local)?;
+                                    Some(OsdcEnvSource::EnvParam { frame_idx: fidx })
+                                })
+                            })
+                            .unwrap_or(OsdcEnvSource::Null);
+                        sources.push(src);
+                    }
+                    sources
+                };
+
+            let kind = match raw.kind {
+                RawOsdcDropKind::DropCall { drop_glue_idx } => {
+                    let env_sources =
+                        build_env_sources(drop_glue_idx, Some(raw.local), &mut intern_frame_local);
+                    OsdcDropKind::DropCall {
+                        drop_glue_idx,
+                        env_sources,
+                    }
+                }
+                RawOsdcDropKind::DropPartialField {
+                    field_idx,
+                    struct_ty_term,
+                    drop_glue_idx,
+                } => {
+                    let env_sources =
+                        build_env_sources(drop_glue_idx, None, &mut intern_frame_local);
+                    OsdcDropKind::DropPartialField {
+                        field_idx,
+                        struct_ty_term,
+                        drop_glue_idx,
+                        env_sources,
+                    }
+                }
+                RawOsdcDropKind::DropTraitObject { interface } => {
+                    OsdcDropKind::DropTraitObject { interface }
+                }
+            };
+
+            let bit_idx = items.len() as u32;
+            let live_on_entry = entry_live_locals.contains(&raw.local);
+            by_local.entry(raw.local).or_default().push(bit_idx);
+            by_local_field.insert((raw.local, raw.field_idx), bit_idx);
+            items.push(OsdcDropItem {
+                bit_idx,
+                local_frame_idx,
+                cond_flag_frame_idx,
+                live_on_entry,
+                kind,
+            });
+        }
+
+        if items.is_empty() {
+            return;
+        }
+
+        let use_ext_words = items.len() >= 31;
+        let ext_words_count = if use_ext_words {
+            items.len().div_ceil(32)
+        } else {
+            0
+        };
+        let ext_words_base_field = use_ext_words.then_some(frame_locals.len() as u32);
+        let mut frame_fields: Vec<LlvmTypeId> = vec![ptr_ty; frame_locals.len()];
+        frame_fields.extend(std::iter::repeat_n(i32_ty, ext_words_count));
+        let drop_frame_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+            fields: frame_fields,
+            packed: false,
+        });
+        let drop_node_ty = self.drop_node_llvm_type();
+
+        let drop_frame = self.sink.build_alloca(drop_frame_ty, "osdc_drop_frame");
+        let drop_node = self.sink.build_alloca(drop_node_ty, "osdc_drop_node");
+
+        for (fi, &loc) in frame_locals.iter().enumerate() {
+            let gep =
+                self.sink
+                    .build_struct_gep(drop_frame_ty, drop_frame, fi as u32, "osdc_fp");
+            self.sink.build_store(ctx.local_slots[loc.index()], gep);
+        }
+
+        let mut initial_live_mask: u32 = 0;
+        if let Some(base) = ext_words_base_field {
+            let mut ext_init = vec![0u32; ext_words_count];
+            for item in &items {
+                if item.live_on_entry {
+                    ext_init[(item.bit_idx / 32) as usize] |= 1u32 << (item.bit_idx % 32);
+                    initial_live_mask = 0x8000_0000u32;
+                }
+            }
+            for (wi, &word) in ext_init.iter().enumerate() {
+                let gep = self.sink.build_struct_gep(
+                    drop_frame_ty,
+                    drop_frame,
+                    base + wi as u32,
+                    "osdc_ext_init_p",
+                );
+                let wv = self.sink.const_int(i32_ty, word as u64, false);
+                self.sink.build_store(wv, gep);
+            }
+        } else {
+            for item in &items {
+                if item.live_on_entry {
+                    initial_live_mask |= 1u32 << item.bit_idx;
+                }
+            }
+        }
+
+        // Pre-define the cold thunk in `.text.unlikely` with `coldcc`, `cold`, `noinline`, `nounwind`.
+        let thunk_sym = format!("{fn_symbol}_osdc_drop_thunk");
+        let thunk_fn = self.sink.define_fn(
+            &thunk_sym,
+            CallConv::Cold,
+            &[ptr_ty, i32_ty, ptr_ty],
+            void_ty,
+        );
+        self.sink.add_fn_attr(thunk_fn, LlvmFnAttr::Cold);
+        self.sink.add_fn_attr(thunk_fn, LlvmFnAttr::NoInline);
+        self.sink.add_fn_attr(thunk_fn, LlvmFnAttr::NoUnwind);
+        self.sink.set_fn_section(thunk_fn, ".text.unlikely");
+        let thunk_ptr = self.sink.fn_ptr_val(thunk_fn);
+
+        // Initialize `DropNode` fields 1..4 (`thunk`, `frame_ptr`, `live_state`, `kind_flags = 0`).
+        let f1 = self
+            .sink
+            .build_struct_gep(drop_node_ty, drop_node, 1, "osdc_thunk_p");
+        self.sink.build_store(thunk_ptr, f1);
+        let f2 = self
+            .sink
+            .build_struct_gep(drop_node_ty, drop_node, 2, "osdc_fptr_p");
+        self.sink.build_store(drop_frame, f2);
+        let f3 = self
+            .sink
+            .build_struct_gep(drop_node_ty, drop_node, 3, "osdc_ls_p");
+        let ls_init = self.sink.const_int(i32_ty, initial_live_mask as u64, false);
+        self.sink.build_store(ls_init, f3);
+        let f4 = self
+            .sink
+            .build_struct_gep(drop_node_ty, drop_node, 4, "osdc_kind_p");
+        let kind_normal = self.sink.const_int(i32_ty, 0, false);
+        self.sink.build_store(kind_normal, f4);
+
+        // Push `drop_node` onto `exec_ctx->root->drop_head` (2 stores: `node.prev` & `root.drop_head`).
+        let ctx_ty = self.exec_ctx_llvm_type();
+        let null_p = self.sink.const_null(ptr_ty);
+        let nn = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, exec_ctx, null_p, "osdc_push_nn");
+        let push_lbl = self.fresh_label("osdc_push");
+        let cont_lbl = self.fresh_label("osdc_entry_cont");
+        let push_bb = self.sink.append_block(ctx.func, &push_lbl);
+        let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+        self.sink.build_cond_br(nn, push_bb, cont_bb);
+
+        self.sink.position_at_end(push_bb);
+        let root = self.sink.build_load(ptr_ty, exec_ctx, "osdc_root");
+        let dh_p = self.sink.build_struct_gep(ctx_ty, root, 10, "osdc_dh_p");
+        let prev = self.sink.build_load(ptr_ty, dh_p, "osdc_prev");
+        let f0 = self
+            .sink
+            .build_struct_gep(drop_node_ty, drop_node, 0, "osdc_prev_p");
+        self.sink.build_store(prev, f0);
+        self.sink.build_store(drop_node, dh_p);
+        self.sink.build_br(cont_bb);
+
+        self.sink.position_at_end(cont_bb);
+        ctx.current_bb = cont_bb;
+
+        ctx.pending_osdc_thunks.push(PendingOsdcThunk {
+            thunk_fn,
+            drop_frame_ty,
+            ext_words_base_field,
+            items,
+        });
+        ctx.osdc_frame = Some(OsdcFrameCtx {
+            exec_ctx,
+            drop_node,
+            drop_node_ty,
+            drop_frame,
+            drop_frame_ty,
+            ext_words_base_field,
+            by_local,
+            by_local_field,
+        });
+    }
+
+    fn emit_osdc_thunk(&mut self, unit: &IirUnit, thunk: &PendingOsdcThunk) {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let zero_i32 = self.sink.const_int(i32_ty, 0, false);
+        let zero_i1 = self.sink.const_int(i1_ty, 0, false);
+
+        let f = thunk.thunk_fn;
+        let entry = self.sink.append_block(f, "entry");
+        self.sink.position_at_end(entry);
+        let frame_ptr = self.sink.fn_param(f, 0);
+        let live_state = self.sink.fn_param(f, 1);
+        let _root_ctx = self.sink.fn_param(f, 2);
+
+        // Iterate in reverse creation order -> strict LIFO destruction!
+        for item in thunk.items.iter().rev() {
+            let bit_live = if let Some(base) = thunk.ext_words_base_field {
+                let wf = base + (item.bit_idx / 32);
+                let wp = self.sink.build_struct_gep(
+                    thunk.drop_frame_ty,
+                    frame_ptr,
+                    wf,
+                    "osdc_tw_p",
+                );
+                let w = self.sink.build_load(i32_ty, wp, "osdc_tw");
+                let mask = self
+                    .sink
+                    .const_int(i32_ty, 1u64 << (item.bit_idx % 32), false);
+                let masked = self.sink.build_and(w, mask, "osdc_tm");
+                self.sink
+                    .build_icmp(LlvmCmpPred::Ne, masked, zero_i32, "osdc_live")
+            } else {
+                let mask = self.sink.const_int(i32_ty, 1u64 << item.bit_idx, false);
+                let masked = self.sink.build_and(live_state, mask, "osdc_tm");
+                self.sink
+                    .build_icmp(LlvmCmpPred::Ne, masked, zero_i32, "osdc_live")
+            };
+
+            let drop_bb = self
+                .sink
+                .append_block(f, &format!("osdc_drop_{}", item.bit_idx));
+            let next_bb = self
+                .sink
+                .append_block(f, &format!("osdc_next_{}", item.bit_idx));
+            self.sink.build_cond_br(bit_live, drop_bb, next_bb);
+
+            self.sink.position_at_end(drop_bb);
+            if let Some(flag_fidx) = item.cond_flag_frame_idx {
+                let fp_gep = self.sink.build_struct_gep(
+                    thunk.drop_frame_ty,
+                    frame_ptr,
+                    flag_fidx,
+                    "osdc_flg_fp",
+                );
+                let flag_slot = self.sink.build_load(ptr_ty, fp_gep, "osdc_flg_slot");
+                let flag_val = self.sink.build_load(i1_ty, flag_slot, "osdc_flg");
+                let is_set = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ne, flag_val, zero_i1, "osdc_flg_set");
+                let run_bb = self
+                    .sink
+                    .append_block(f, &format!("osdc_cond_run_{}", item.bit_idx));
+                self.sink.build_cond_br(is_set, run_bb, next_bb);
+                self.sink.position_at_end(run_bb);
+            }
+
+            let slot_gep = self.sink.build_struct_gep(
+                thunk.drop_frame_ty,
+                frame_ptr,
+                item.local_frame_idx,
+                "osdc_slot_fp",
+            );
+            let slot_ptr = self.sink.build_load(ptr_ty, slot_gep, "osdc_slot_ptr");
+
+            match &item.kind {
+                OsdcDropKind::DropCall {
+                    drop_glue_idx,
+                    env_sources,
+                } => {
+                    let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
+                    let sym = root_opt
+                        .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
+                        .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
+                        existing
+                    } else {
+                        let param_tys = vec![ptr_ty; 1 + env_sources.len()];
+                        let decl = self.sink.declare_external_fn(
+                            &sym,
+                            CallConv::FlurryFast,
+                            &param_tys,
+                            void_ty,
+                        );
+                        self.fn_cache.insert(sym, decl);
+                        decl
+                    };
+                    let mut call_args = Vec::with_capacity(1 + env_sources.len());
+                    call_args.push(slot_ptr);
+                    for &es in env_sources {
+                        call_args.push(self.load_osdc_env_arg(thunk.drop_frame_ty, frame_ptr, es));
+                    }
+                    let _ = self.sink.build_call(fid, &call_args, void_ty, "");
+                }
+                OsdcDropKind::DropPartialField {
+                    field_idx,
+                    struct_ty_term,
+                    drop_glue_idx,
+                    env_sources,
+                } => {
+                    let st_ty = self.lower_type(*struct_ty_term);
+                    let fld_ptr =
+                        self.sink
+                            .build_struct_gep(st_ty, slot_ptr, *field_idx, "osdc_fld_ptr");
+                    let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
+                    let sym = root_opt
+                        .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
+                        .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
+                        existing
+                    } else {
+                        let param_tys = vec![ptr_ty; 1 + env_sources.len()];
+                        let decl = self.sink.declare_external_fn(
+                            &sym,
+                            CallConv::FlurryFast,
+                            &param_tys,
+                            void_ty,
+                        );
+                        self.fn_cache.insert(sym, decl);
+                        decl
+                    };
+                    let mut call_args = Vec::with_capacity(1 + env_sources.len());
+                    call_args.push(fld_ptr);
+                    for &es in env_sources {
+                        call_args.push(self.load_osdc_env_arg(thunk.drop_frame_ty, frame_ptr, es));
+                    }
+                    let _ = self.sink.build_call(fid, &call_args, void_ty, "");
+                }
+                OsdcDropKind::DropTraitObject { interface } => {
+                    let sym = format!("_FL_dyn_drop_{}", interface.0);
+                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
+                        existing
+                    } else {
+                        let decl = self.sink.declare_external_fn(
+                            &sym,
+                            CallConv::FlurryFast,
+                            &[ptr_ty],
+                            void_ty,
+                        );
+                        self.fn_cache.insert(sym, decl);
+                        decl
+                    };
+                    let _ = self.sink.build_call(fid, &[slot_ptr], void_ty, "");
+                }
+            }
+            self.sink.build_br(next_bb);
+            self.sink.position_at_end(next_bb);
+        }
+
+        self.sink.build_ret_void();
+    }
+
+    fn load_osdc_env_arg(
+        &mut self,
+        drop_frame_ty: LlvmTypeId,
+        frame_ptr: LlvmValId,
+        src: OsdcEnvSource,
+    ) -> LlvmValId {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        match src {
+            OsdcEnvSource::LocalSlot { frame_idx, is_ptr } => {
+                let gep = self
+                    .sink
+                    .build_struct_gep(drop_frame_ty, frame_ptr, frame_idx, "osdc_env_fp");
+                let slot = self.sink.build_load(ptr_ty, gep, "osdc_env_slot");
+                if is_ptr {
+                    self.sink.build_load(ptr_ty, slot, "osdc_env_ptr")
+                } else {
+                    slot
+                }
+            }
+            OsdcEnvSource::EnvParam { frame_idx } => {
+                let gep = self
+                    .sink
+                    .build_struct_gep(drop_frame_ty, frame_ptr, frame_idx, "osdc_ep_fp");
+                let slot = self.sink.build_load(ptr_ty, gep, "osdc_ep_slot");
+                self.sink.build_load(ptr_ty, slot, "osdc_ep_val")
+            }
+            OsdcEnvSource::Null => self.sink.const_null(ptr_ty),
+        }
     }
 }
 
@@ -8301,6 +9481,80 @@ struct DirectEarlyReturnTarget {
     use_ctx_abort: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum OsdcEnvSource {
+    LocalSlot { frame_idx: u32, is_ptr: bool },
+    EnvParam { frame_idx: u32 },
+    Null,
+}
+
+#[derive(Clone, Debug)]
+enum RawOsdcDropKind {
+    DropCall {
+        drop_glue_idx: u32,
+    },
+    DropPartialField {
+        field_idx: u32,
+        struct_ty_term: TermId,
+        drop_glue_idx: u32,
+    },
+    DropTraitObject {
+        interface: DeclId,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RawOsdcDropEntry {
+    local: LocalIdx,
+    field_idx: Option<u32>,
+    cond_flag: Option<LocalIdx>,
+    kind: RawOsdcDropKind,
+}
+
+#[derive(Clone, Debug)]
+enum OsdcDropKind {
+    DropCall {
+        drop_glue_idx: u32,
+        env_sources: Vec<OsdcEnvSource>,
+    },
+    DropPartialField {
+        field_idx: u32,
+        struct_ty_term: TermId,
+        drop_glue_idx: u32,
+        env_sources: Vec<OsdcEnvSource>,
+    },
+    DropTraitObject {
+        interface: DeclId,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct OsdcDropItem {
+    bit_idx: u32,
+    local_frame_idx: u32,
+    cond_flag_frame_idx: Option<u32>,
+    live_on_entry: bool,
+    kind: OsdcDropKind,
+}
+
+struct OsdcFrameCtx {
+    exec_ctx: LlvmValId,
+    drop_node: LlvmValId,
+    drop_node_ty: LlvmTypeId,
+    drop_frame: LlvmValId,
+    drop_frame_ty: LlvmTypeId,
+    ext_words_base_field: Option<u32>,
+    by_local: FxHashMap<LocalIdx, smallvec::SmallVec<[u32; 2]>>,
+    by_local_field: FxHashMap<(LocalIdx, Option<u32>), u32>,
+}
+
+struct PendingOsdcThunk {
+    thunk_fn: LlvmFnId,
+    drop_frame_ty: LlvmTypeId,
+    ext_words_base_field: Option<u32>,
+    items: Vec<OsdcDropItem>,
+}
+
 struct FnEmitCtx<'a> {
     func: LlvmFnId,
     unit: &'a IirUnit,
@@ -8327,6 +9581,10 @@ struct FnEmitCtx<'a> {
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,
     active_wild_drops: FxHashMap<PatId, (LlvmValId, LlvmValId, u32)>,
+    /// OSDCU intrusive `DropNode` + compact `DropFrame` (present ONLY when this function has
+    /// at least one `Drop` spanning a potential unwind/suspend point).
+    osdc_frame: Option<OsdcFrameCtx>,
+    pending_osdc_thunks: Vec<PendingOsdcThunk>,
     pending_closures: Vec<PendingClosure>,
     pending_effect_handlers: Vec<PendingEffectHandler>,
     pending_capturing_bodies: Vec<PendingCapturingBody>,
@@ -8417,6 +9675,7 @@ pub struct RecordedFn {
     pub param_tys: Vec<LlvmTypeId>,
     pub ret_ty: LlvmTypeId,
     pub fn_attrs: Vec<LlvmFnAttr>,
+    pub section: Option<String>,
     pub param_attrs: Vec<(u32, LlvmParamAttr)>,
     pub blocks: Vec<(LlvmBlockId, String, Vec<RecordedOp>)>,
 }
@@ -8500,6 +9759,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             param_tys: param_tys.to_vec(),
             ret_ty,
             fn_attrs: Vec::new(),
+            section: None,
             param_attrs: Vec::new(),
             blocks: Vec::new(),
         });
@@ -8522,6 +9782,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             param_tys: param_tys.to_vec(),
             ret_ty,
             fn_attrs: Vec::new(),
+            section: None,
             param_attrs: Vec::new(),
             blocks: Vec::new(),
         });
@@ -8533,6 +9794,12 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             if !f.fn_attrs.contains(&attr) {
                 f.fn_attrs.push(attr);
             }
+        }
+    }
+
+    fn set_fn_section(&mut self, func: LlvmFnId, section: &str) {
+        if let Some(f) = self.functions.get_mut(func.0 as usize) {
+            f.section = Some(section.to_string());
         }
     }
 
@@ -9059,9 +10326,16 @@ mod capturing_emit_tests {
             .find(|f| f.symbol == unit_cap.symbol)
             .expect("capturing function recorded");
         assert!(
-            !cap_fn_rec.fn_attrs.contains(&LlvmFnAttr::NoUnwind)
+            cap_fn_rec.fn_attrs.contains(&LlvmFnAttr::NoUnwind)
                 && !cap_fn_rec.fn_attrs.contains(&LlvmFnAttr::WillReturn),
-            "capturing function must omit nounwind/willreturn attributes"
+            "OSDCU capturing function must attach nounwind while omitting willreturn"
+        );
+        assert!(
+            !cap_sink
+                .functions
+                .iter()
+                .any(|f| f.symbol == "flurry_cont_is_aborting"),
+            "OSDCU capturing function must NOT emit flurry_cont_is_aborting polling calls"
         );
 
         // 2. DirectPassing unit stays completely zero-overhead!

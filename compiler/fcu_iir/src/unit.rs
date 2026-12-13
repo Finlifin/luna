@@ -510,6 +510,11 @@ impl BehaviorAttributes {
     }
 
     #[inline]
+    pub const fn has_drop_across_unwind(&self) -> bool {
+        self.flags.contains(VerifyFlags::HAS_DROP_ACROSS_UNWIND)
+    }
+
+    #[inline]
     pub const fn is_unsafe(&self) -> bool {
         self.flags.contains(VerifyFlags::IS_UNSAFE)
             || matches!(self.safety_level, SafetyLevel::Unsafe)
@@ -532,6 +537,7 @@ pub enum CallConv {
     Stdcall = 3,
     Win64 = 4,
     Sysv64 = 5,
+    Cold = 6,
 }
 
 impl CallConv {
@@ -555,6 +561,7 @@ impl CallConv {
             Self::Stdcall => "x86_stdcallcc",
             Self::Win64 => "win64cc",
             Self::Sysv64 => "x86_64_sysvcc",
+            Self::Cold => "coldcc",
         }
     }
 }

@@ -1136,7 +1136,8 @@ impl SummaryDraft {
             | VerifyFlags::HAS_NON_DIRECT_EFFECT
             | VerifyFlags::HAS_DYNAMIC_CALL
             | VerifyFlags::CONSERVATIVE_FALLBACK
-            | VerifyFlags::NEEDS_DROP_GLUE;
+            | VerifyFlags::NEEDS_DROP_GLUE
+            | VerifyFlags::HAS_DROP_ACROSS_UNWIND;
 
         let new_must = (self.flags.0 & MUST_BITS) & (other.flags.0 & MUST_BITS);
         let new_may = (self.flags.0 & MAY_BITS) | (other.flags.0 & MAY_BITS);

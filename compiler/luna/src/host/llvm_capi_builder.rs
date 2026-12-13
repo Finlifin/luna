@@ -494,6 +494,8 @@ mod imp {
 
     const LLVM_FAST_CALL_CONV: c_uint = 8;
 
+    const LLVM_COLD_CALL_CONV: c_uint = 9;
+
     const LLVM_EXTERNAL_LINKAGE: c_int = 0;
 
     const LLVM_WEAK_ODR_LINKAGE: c_int = 6;
@@ -660,6 +662,7 @@ mod imp {
         set_linkage: unsafe extern "C" fn(LLVMValueRef, c_int),
         set_unnamed_addr: unsafe extern "C" fn(LLVMValueRef, LLVMBool),
         set_thread_local: unsafe extern "C" fn(LLVMValueRef, LLVMBool),
+        set_section: unsafe extern "C" fn(LLVMValueRef, *const c_char),
 
         // Memory & Aggregates
         build_alloca:
@@ -1271,6 +1274,7 @@ mod imp {
             set_linkage: sym!(c"LLVMSetLinkage"),
             set_unnamed_addr: sym!(c"LLVMSetUnnamedAddr"),
             set_thread_local: sym!(c"LLVMSetThreadLocal"),
+            set_section: sym!(c"LLVMSetSection"),
 
             build_alloca: sym!(c"LLVMBuildAlloca"),
             build_load2: sym!(c"LLVMBuildLoad2"),
@@ -2055,6 +2059,7 @@ mod imp {
                 CallConv::Win64 => LLVM_WIN64_CALL_CONV,
                 CallConv::Sysv64 => LLVM_X86_64_SYSV_CALL_CONV,
                 CallConv::FlurryFast => LLVM_FAST_CALL_CONV,
+                CallConv::Cold => LLVM_COLD_CALL_CONV,
             }
         }
 
@@ -2806,6 +2811,29 @@ mod imp {
                     let attr_ref = (sym.create_enum_attribute)(active.context, kind, val);
                     (sym.add_attribute_at_index)(fn_val, LLVM_ATTRIBUTE_FUNCTION_INDEX, attr_ref);
                 }
+            }
+        }
+
+        fn set_fn_section(&mut self, func: LlvmFnId, section: &str) {
+            if self.error.is_some() || section.is_empty() {
+                return;
+            }
+            // Only apply ELF `.text.unlikely`-style section names on ELF targets;
+            // Mach-O requires `SEGMENT,section` syntax and COFF uses different rules.
+            let triple = &self.options.target.triple;
+            if triple.contains("darwin")
+                || triple.contains("macos")
+                || triple.contains("ios")
+                || triple.contains("windows")
+            {
+                return;
+            }
+            let Some(fn_val) = self.concrete_fn_value(func) else {
+                return;
+            };
+            let c_sec = Self::to_cstring(section);
+            unsafe {
+                (self.engine.sym.set_section)(fn_val, c_sec.as_ptr());
             }
         }
 

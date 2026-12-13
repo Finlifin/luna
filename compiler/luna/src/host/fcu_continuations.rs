@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 3;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 4;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -416,6 +416,7 @@ struct RuntimeTypes {
     pair_ty: LlvmTypeId,
     ctx_ty: LlvmTypeId,
     ev_ty: LlvmTypeId,
+    drop_node_ty: LlvmTypeId,
     cont_ty: LlvmTypeId,
 }
 
@@ -453,6 +454,10 @@ struct RuntimeFns {
     is_direct_aborting: LlvmFnId,
     c_frame_enter: LlvmFnId,
     c_frame_exit: LlvmFnId,
+    c_barrier_push: LlvmFnId,
+    c_barrier_pop: LlvmFnId,
+    osdc_unwind: LlvmFnId,
+    abort_enter: LlvmFnId,
     init_frame: LlvmFnId,
     stack_acquire_ctx: LlvmFnId,
     stack_acquire: LlvmFnId,
@@ -508,7 +513,28 @@ const E_ENV_PTR: u32 = 3;
 
 const E_DISABLED: u32 = 4;
 
-// `%flurry.cont` field indices (27 fields total).
+// `%flurry.drop_node` field indices (32-byte intrusive OSDCU drop-chain node).
+const D_PREV: u32 = 0;
+
+const D_THUNK: u32 = 1;
+
+const D_FRAME_PTR: u32 = 2;
+
+const D_LIVE_STATE: u32 = 3;
+
+const D_KIND_FLAGS: u32 = 4;
+
+// OSDCU DropNode `kind_flags` values (0 = normal, 1 = boundary sentinel, 2 = C barrier).
+const DROP_KIND_BOUNDARY: u64 = 1;
+
+const DROP_KIND_C_BARRIER: u64 = 2;
+
+// `%flurry.ctx` `state_flags` bitmasks.
+const STATE_UNWINDING_CANCEL: u64 = 1 << 1;
+
+const STATE_UNWINDING_ABORT: u64 = 1 << 2;
+
+// `%flurry.cont` field indices (29 fields total).
 const F_SAVED_SP: u32 = 0;
 
 const F_STACK_BASE: u32 = 1;
@@ -562,6 +588,10 @@ const F_EV_TAIL: u32 = 24;
 const F_SAVED_EV_HEAD: u32 = 25;
 
 const F_ORIGIN_ROOT: u32 = 26;
+
+const F_BOUNDARY_NODE: u32 = 27;
+
+const F_SAVED_DROP_HEAD: u32 = 28;
 
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
@@ -631,35 +661,47 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             ],
             packed: false,
         });
+        let drop_node_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, // 0: prev
+                ptr_ty, // 1: thunk (coldcc fn(*u8, u32, *TaskContext))
+                ptr_ty, // 2: frame_ptr
+                i32_ty, // 3: live_state
+                i32_ty, // 4: kind_flags (0 = normal, 1 = boundary, 2 = C barrier)
+            ],
+            packed: false,
+        });
         let cont_ty = sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
-                ptr_ty, // 0: saved_sp
-                ptr_ty, // 1: stack_base
-                i64_ty, // 2: stack_bytes
-                ptr_ty, // 3: caller_sp
-                ptr_ty, // 4: pool
-                i32_ty, // 5: status
-                ptr_ty, // 6: handler_fn
-                ptr_ty, // 7: handler_env
-                ptr_ty, // 8: args_ptr
-                ptr_ty, // 9: y_ptr
-                i64_ty, // 10: y_bytes
-                ptr_ty, // 11: b_storage
-                i64_ty, // 12: b_bytes
-                ptr_ty, // 13: ctrl
-                ptr_ty, // 14: entry_fn
-                ptr_ty, // 15: entry_env
-                i8_ty,  // 16: crossed_c
-                i64_ty, // 17: start_c_depth
-                i64_ty, // 18: origin_tid
-                ctx_ty, // 19: inner_ctx
-                ptr_ty, // 20: parent
-                ptr_ty, // 21: own_handlers
-                i64_ty, // 22: own_count
-                ptr_ty, // 23: resume_active
-                ptr_ty, // 24: ev_tail
-                ptr_ty, // 25: saved_ev_head
-                ptr_ty, // 26: origin_root
+                ptr_ty,       // 0: saved_sp
+                ptr_ty,       // 1: stack_base
+                i64_ty,       // 2: stack_bytes
+                ptr_ty,       // 3: caller_sp
+                ptr_ty,       // 4: pool
+                i32_ty,       // 5: status
+                ptr_ty,       // 6: handler_fn
+                ptr_ty,       // 7: handler_env
+                ptr_ty,       // 8: args_ptr
+                ptr_ty,       // 9: y_ptr
+                i64_ty,       // 10: y_bytes
+                ptr_ty,       // 11: b_storage
+                i64_ty,       // 12: b_bytes
+                ptr_ty,       // 13: ctrl
+                ptr_ty,       // 14: entry_fn
+                ptr_ty,       // 15: entry_env
+                i8_ty,        // 16: crossed_c
+                i64_ty,       // 17: start_c_depth
+                i64_ty,       // 18: origin_tid
+                ctx_ty,       // 19: inner_ctx
+                ptr_ty,       // 20: parent
+                ptr_ty,       // 21: own_handlers
+                i64_ty,       // 22: own_count
+                ptr_ty,       // 23: resume_active
+                ptr_ty,       // 24: ev_tail
+                ptr_ty,       // 25: saved_ev_head
+                ptr_ty,       // 26: origin_root
+                drop_node_ty, // 27: boundary_node (OSDCU sentinel)
+                ptr_ty,       // 28: saved_drop_head
             ],
             packed: false,
         });
@@ -763,6 +805,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 "flurry_c_frame_exit",
                 CallConv::C,
                 &[ptr_ty, i64_ty],
+                void_ty,
+            ),
+            c_barrier_push: sink.define_fn(
+                "flurry_c_barrier_push",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
+                void_ty,
+            ),
+            c_barrier_pop: sink.define_fn(
+                "flurry_c_barrier_pop",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
+                void_ty,
+            ),
+            osdc_unwind: sink.define_fn(
+                "flurry_osdc_unwind",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty],
+                void_ty,
+            ),
+            abort_enter: sink.define_fn(
+                "flurry_abort_enter",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
                 void_ty,
             ),
             init_frame: sink.define_fn(
@@ -884,6 +950,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 pair_ty,
                 ctx_ty,
                 ev_ty,
+                drop_node_ty,
                 cont_ty,
             },
             g,
@@ -894,6 +961,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     fn emit_all(&mut self) {
         self.emit_task_helpers();
+        self.emit_osdc_helpers();
         self.emit_init_frame();
         self.emit_stack_acquire();
         self.emit_stack_release();
@@ -921,6 +989,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     fn ev_field(&mut self, ev: LlvmValId, field: u32, name: &str) -> LlvmValId {
         self.sink.build_struct_gep(self.t.ev_ty, ev, field, name)
+    }
+
+    fn drop_field(&mut self, node: LlvmValId, field: u32, name: &str) -> LlvmValId {
+        self.sink
+            .build_struct_gep(self.t.drop_node_ty, node, field, name)
     }
 
     fn failure_ctrl_ptr(&mut self) -> LlvmValId {
@@ -1351,6 +1424,332 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
             self.sink.build_store_aligned(prev, cd_p, 8);
             self.sink.build_ret_void();
+        }
+    }
+
+    // ── 1b. OSDCU Out-of-Stack Drop-Chain Unwinding, C-Barrier & New Abort ───
+
+    fn emit_osdc_helpers(&mut self) {
+        // flurry_c_barrier_push(ptr %ctx, ptr %node)
+        {
+            let f = self.fns.c_barrier_push;
+            let entry = self.sink.append_block(f, "entry");
+            let push_bb = self.sink.append_block(f, "push");
+            let done_bb = self.sink.append_block(f, "done");
+            let ctx = self.sink.fn_param(f, 0);
+            let node = self.sink.fn_param(f, 1);
+
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, push_bb, done_bb);
+
+            self.sink.position_at_end(push_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+            let prev = self.sink.build_load_aligned(self.t.ptr_ty, dh_p, 8, "prev");
+            let d0 = self.drop_field(node, D_PREV, "d_prev");
+            self.sink.build_store_aligned(prev, d0, 8);
+            let d1 = self.drop_field(node, D_THUNK, "d_thunk");
+            self.sink.build_store_aligned(null_p, d1, 8);
+            let d2 = self.drop_field(node, D_FRAME_PTR, "d_fp");
+            self.sink.build_store_aligned(null_p, d2, 8);
+            let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
+            let d3 = self.drop_field(node, D_LIVE_STATE, "d_ls");
+            self.sink.build_store_aligned(z32, d3, 4);
+            let kind_cb = self
+                .sink
+                .const_int(self.t.i32_ty, DROP_KIND_C_BARRIER, false);
+            let d4 = self.drop_field(node, D_KIND_FLAGS, "d_kind");
+            self.sink.build_store_aligned(kind_cb, d4, 4);
+            self.sink.build_store_aligned(node, dh_p, 8);
+            let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
+            let d_old = self.sink.build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
+            let one64 = self.sink.const_int(self.t.i64_ty, 1, false);
+            let d_new = self
+                .sink
+                .build_int_binop(IntegerOp::Add, d_old, one64, "d_new");
+            self.sink.build_store_aligned(d_new, cd_p, 8);
+            self.sink.build_br(done_bb);
+
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_c_barrier_pop(ptr %ctx, ptr %node)
+        {
+            let f = self.fns.c_barrier_pop;
+            let entry = self.sink.append_block(f, "entry");
+            let pop_bb = self.sink.append_block(f, "pop");
+            let done_bb = self.sink.append_block(f, "done");
+            let ctx = self.sink.fn_param(f, 0);
+            let node = self.sink.fn_param(f, 1);
+
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, pop_bb, done_bb);
+
+            self.sink.position_at_end(pop_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let d0 = self.drop_field(node, D_PREV, "d_prev");
+            let prev = self.sink.build_load_aligned(self.t.ptr_ty, d0, 8, "prev");
+            let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+            self.sink.build_store_aligned(prev, dh_p, 8);
+            let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
+            let d_old = self.sink.build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
+            let neg1 = self.sink.const_int(self.t.i64_ty, (-1i64) as u64, true);
+            let d_new = self
+                .sink
+                .build_int_binop(IntegerOp::Add, d_old, neg1, "d_new");
+            self.sink.build_store_aligned(d_new, cd_p, 8);
+            self.sink.build_br(done_bb);
+
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_osdc_unwind(ptr %root, ptr %start_head, ptr %stop_boundary)
+        // Walks `DropNode` chain directly on S0 in strict LIFO order:
+        // - `node == null || node == stop_boundary` => stop (fast path ~2ns when Drop-free!)
+        // - `kind == DROP_KIND_C_BARRIER` => deterministic trap!
+        // - `kind == DROP_KIND_BOUNDARY` => inner nested continuation: free after inner Drops ran!
+        // - `kind == DROP_KIND_NORMAL` => if `live_state != 0 && thunk != null`, invoke coldcc thunk!
+        {
+            let f = self.fns.osdc_unwind;
+            let entry = self.sink.append_block(f, "entry");
+            let loop_bb = self.sink.append_block(f, "loop");
+            let step_bb = self.sink.append_block(f, "step");
+            let trap_c_bb = self.sink.append_block(f, "trap_c_barrier");
+            let check_bnd_bb = self.sink.append_block(f, "check_boundary");
+            let free_inner_bb = self.sink.append_block(f, "free_inner_cont");
+            let normal_bb = self.sink.append_block(f, "normal_drop");
+            let invoke_bb = self.sink.append_block(f, "invoke_thunk");
+            let advance_bb = self.sink.append_block(f, "advance");
+            let done_bb = self.sink.append_block(f, "done");
+
+            let root = self.sink.fn_param(f, 0);
+            let start_head = self.sink.fn_param(f, 1);
+            let stop_boundary = self.sink.fn_param(f, 2);
+
+            self.sink.position_at_end(entry);
+            let cur_slot = self.sink.build_alloca(self.t.ptr_ty, "cur_slot");
+            let prev_slot = self.sink.build_alloca(self.t.ptr_ty, "prev_slot");
+            self.sink.build_store_aligned(start_head, cur_slot, 8);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            self.sink.build_br(loop_bb);
+
+            self.sink.position_at_end(loop_bb);
+            let cur = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "cur");
+            let is_null = self.sink.build_icmp(LlvmCmpPred::Eq, cur, null_p, "is_null");
+            let at_stop = self
+                .sink
+                .build_icmp(LlvmCmpPred::Eq, cur, stop_boundary, "at_stop");
+            let stop = self.sink.build_or(is_null, at_stop, "stop");
+            self.sink.build_cond_br(stop, done_bb, step_bb);
+
+            self.sink.position_at_end(step_bb);
+            let d0 = self.drop_field(cur, D_PREV, "d_prev");
+            let prev = self.sink.build_load_aligned(self.t.ptr_ty, d0, 8, "prev");
+            self.sink.build_store_aligned(prev, prev_slot, 8);
+            let d4 = self.drop_field(cur, D_KIND_FLAGS, "d_kind");
+            let kind = self.sink.build_load_aligned(self.t.i32_ty, d4, 4, "kind");
+            let k_cb = self
+                .sink
+                .const_int(self.t.i32_ty, DROP_KIND_C_BARRIER, false);
+            let is_cb = self.sink.build_icmp(LlvmCmpPred::Eq, kind, k_cb, "is_cb");
+            self.sink.build_cond_br(is_cb, trap_c_bb, check_bnd_bb);
+
+            self.sink.position_at_end(trap_c_bb);
+            self.sink.build_trap();
+            self.sink.build_unreachable();
+
+            self.sink.position_at_end(check_bnd_bb);
+            let k_bnd = self
+                .sink
+                .const_int(self.t.i32_ty, DROP_KIND_BOUNDARY, false);
+            let is_bnd = self.sink.build_icmp(LlvmCmpPred::Eq, kind, k_bnd, "is_bnd");
+            self.sink.build_cond_br(is_bnd, free_inner_bb, normal_bb);
+
+            self.sink.position_at_end(free_inner_bb);
+            let d2_b = self.drop_field(cur, D_FRAME_PTR, "inner_cont_p");
+            let inner_cont = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, d2_b, 8, "inner_cont");
+            let _ = self.sink.build_call(
+                self.fns.cont_free,
+                &[inner_cont, root],
+                self.t.void_ty,
+                "",
+            );
+            self.sink.build_br(advance_bb);
+
+            self.sink.position_at_end(normal_bb);
+            let d3 = self.drop_field(cur, D_LIVE_STATE, "d_ls");
+            let live_state = self.sink.build_load_aligned(self.t.i32_ty, d3, 4, "ls");
+            let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
+            let has_live = self.sink.build_icmp(LlvmCmpPred::Ne, live_state, z32, "has_ls");
+            let d1 = self.drop_field(cur, D_THUNK, "d_thunk");
+            let thunk = self.sink.build_load_aligned(self.t.ptr_ty, d1, 8, "thunk");
+            let has_thunk = self.sink.build_icmp(LlvmCmpPred::Ne, thunk, null_p, "has_th");
+            let do_call = self.sink.build_and(has_live, has_thunk, "do_call");
+            self.sink.build_cond_br(do_call, invoke_bb, advance_bb);
+
+            self.sink.position_at_end(invoke_bb);
+            let d2 = self.drop_field(cur, D_FRAME_PTR, "d_fp");
+            let frame_ptr = self.sink.build_load_aligned(self.t.ptr_ty, d2, 8, "fp");
+            let _ = self.sink.build_indirect_call_with_cc(
+                thunk,
+                CallConv::Cold,
+                &[frame_ptr, live_state, root],
+                self.t.void_ty,
+                "",
+            );
+            self.sink.build_br(advance_bb);
+
+            self.sink.position_at_end(advance_bb);
+            let next = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, prev_slot, 8, "next");
+            self.sink.build_store_aligned(next, cur_slot, 8);
+            self.sink.build_br(loop_bb);
+
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_abort_enter(ptr %ctx, ptr %payload)
+        // New Abort / Task Panic entry (Proposal 0004 §3.4 Path B):
+        // - Double-Abort guard (`STATE_UNWINDING_ABORT` already set => immediate trap!).
+        // - If executing on a pooled stack S (`root->active_cont != null`): switch cleanly back
+        //   to S0 so `dispatch_loop` unwinds S's DropNodes on S0 and returns `ctrl`.
+        // - If executing on the top-level OS stack S0: unwind `root->drop_head` on S0 then trap!
+        {
+            let f = self.fns.abort_enter;
+            let entry = self.sink.append_block(f, "entry");
+            let check_double_bb = self.sink.append_block(f, "check_double");
+            let trap_bb = self.sink.append_block(f, "trap");
+            let begin_abort_bb = self.sink.append_block(f, "begin_abort");
+            let on_cont_bb = self.sink.append_block(f, "on_cont_stack");
+            let on_os_bb = self.sink.append_block(f, "on_os_stack");
+
+            let ctx = self.sink.fn_param(f, 0);
+            let payload = self.sink.fn_param(f, 1);
+
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let ctx_nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "ctx_nn");
+            self.sink.build_cond_br(ctx_nn, check_double_bb, trap_bb);
+
+            self.sink.position_at_end(check_double_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let sf_p = self.ctx_field(root, C_STATE_FLAGS, "sf_p");
+            let flags = self.sink.build_load_aligned(self.t.i32_ty, sf_p, 4, "flags");
+            let bit_ab = self
+                .sink
+                .const_int(self.t.i32_ty, STATE_UNWINDING_ABORT, false);
+            let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
+            let masked = self.sink.build_and(flags, bit_ab, "ab_bit");
+            let is_double = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, masked, z32, "is_double");
+            self.sink.build_cond_br(is_double, trap_bb, begin_abort_bb);
+
+            self.sink.position_at_end(trap_bb);
+            self.sink.build_trap();
+            self.sink.build_unreachable();
+
+            self.sink.position_at_end(begin_abort_bb);
+            let new_flags = self.sink.build_or(flags, bit_ab, "new_flags");
+            self.sink.build_store_aligned(new_flags, sf_p, 4);
+            let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+            let active = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, act_p, 8, "active");
+            let has_act = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, active, null_p, "has_act");
+            self.sink.build_cond_br(has_act, on_cont_bb, on_os_bb);
+
+            self.sink.position_at_end(on_cont_bb);
+            let status_p = self.cont_field(active, F_STATUS, "status_p");
+            let st_panic = self
+                .sink
+                .const_int(self.t.i32_ty, STATUS_UNWIND_PANIC, false);
+            self.sink.build_store_aligned(st_panic, status_p, 4);
+            let has_pay = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, payload, null_p, "has_pay");
+            let fail_ctrl = self.failure_ctrl_ptr();
+            let eff_ctrl = self
+                .sink
+                .build_select(has_pay, payload, fail_ctrl, "eff_ctrl");
+            let ctrl_p = self.cont_field(active, F_CTRL, "ctrl_p");
+            self.sink.build_store_aligned(eff_ctrl, ctrl_p, 8);
+            // Detach active drop sub-chain `[root->drop_head .. &active->boundary_node]`
+            // so S0 can unwind it cleanly after `flurry_ctx_switch` returns to `dispatch_loop`.
+            let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+            let cur_dh = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, dh_p, 8, "cur_dh");
+            let sdh_p = self.cont_field(active, F_SAVED_DROP_HEAD, "sdh_p");
+            self.sink.build_store_aligned(cur_dh, sdh_p, 8);
+            let bnode = self.cont_field(active, F_BOUNDARY_NODE, "bnode");
+            let bprev_p = self.drop_field(bnode, D_PREV, "bprev_p");
+            let bprev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, bprev_p, 8, "bprev");
+            self.sink.build_store_aligned(bprev, dh_p, 8);
+            self.sink.build_store_aligned(null_p, bprev_p, 8);
+            // Restore outer evidence head & active_cont, then switch back to S0!
+            let ev_tail_p = self.cont_field(active, F_EV_TAIL, "ev_tail_p");
+            let ev_tail = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, ev_tail_p, 8, "ev_tail");
+            let ev_head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+            self.sink.build_store_aligned(ev_tail, ev_head_p, 8);
+            let parent_p = self.cont_field(active, F_PARENT, "parent_p");
+            let parent = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, parent_p, 8, "parent");
+            self.sink.build_store_aligned(parent, act_p, 8);
+            let sp_p = self.cont_field(active, F_SAVED_SP, "sp_p");
+            let csp_p = self.cont_field(active, F_CALLER_SP, "csp_p");
+            let caller_sp = self.sink.build_load_aligned(self.t.ptr_ty, csp_p, 8, "csp");
+            let _ = self.sink.build_call(
+                self.ext.ctx_switch_fn,
+                &[sp_p, caller_sp, null_p],
+                self.t.ptr_ty,
+                "sw",
+            );
+            self.sink.build_trap();
+            self.sink.build_unreachable();
+
+            self.sink.position_at_end(on_os_bb);
+            let os_dh_p = self.ctx_field(root, C_DROP_HEAD, "os_dh_p");
+            let os_dh = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, os_dh_p, 8, "os_dh");
+            self.sink.build_store_aligned(null_p, os_dh_p, 8);
+            let _ = self.sink.build_call(
+                self.fns.osdc_unwind,
+                &[root, os_dh, null_p],
+                self.t.void_ty,
+                "",
+            );
+            let clear_mask = self
+                .sink
+                .const_int(self.t.i32_ty, (!(STATE_UNWINDING_ABORT as u32)) as u64, false);
+            let after_flags = self.sink.build_load_aligned(self.t.i32_ty, sf_p, 4, "af");
+            let cleared = self.sink.build_and(after_flags, clear_mask, "cleared");
+            self.sink.build_store_aligned(cleared, sf_p, 4);
+            self.sink.build_trap();
+            self.sink.build_unreachable();
         }
     }
 
@@ -1828,6 +2227,19 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(done_bb);
 
         self.sink.position_at_end(done_bb);
+        // OSDCU: O(1) re-attach `[cont->saved_drop_head .. &cont->boundary_node]` onto `root->drop_head`!
+        let root_dh_p = self.ctx_field(root, C_DROP_HEAD, "root_dh_p");
+        let cur_root_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, root_dh_p, 8, "cur_root_dh");
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
+        let bprev_p = self.drop_field(bnode, D_PREV, "bprev_p");
+        self.sink.build_store_aligned(cur_root_dh, bprev_p, 8);
+        let sdh_p = self.cont_field(cont, F_SAVED_DROP_HEAD, "sdh_p");
+        let saved_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, sdh_p, 8, "saved_dh");
+        self.sink.build_store_aligned(saved_dh, root_dh_p, 8);
         self.sink.build_ret_void();
     }
 
@@ -1923,6 +2335,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(finish_bb);
 
         self.sink.position_at_end(finish_bb);
+        // OSDCU: pop `cont->boundary_node` from `root->drop_head` on normal continuation exit!
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
+        let bprev_p = self.drop_field(bnode, D_PREV, "bprev_p");
+        let bprev = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, bprev_p, 8, "bprev");
+        let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+        self.sink.build_store_aligned(bprev, dh_p, 8);
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         let parent = self
             .sink
@@ -2134,6 +2554,20 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.ptr_ty, ev_tail_p, 8, "ev_tail");
         self.sink.build_store_aligned(ev_tail, ev_head_p, 8);
+        // OSDCU: detach `[root->drop_head .. &cont->boundary_node]` into `cont->saved_drop_head`!
+        let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+        let cur_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, dh_p, 8, "cur_dh");
+        let sdh_p = self.cont_field(cont, F_SAVED_DROP_HEAD, "sdh_p");
+        self.sink.build_store_aligned(cur_dh, sdh_p, 8);
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
+        let bprev_p = self.drop_field(bnode, D_PREV, "bprev_p");
+        let bprev = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, bprev_p, 8, "bprev");
+        self.sink.build_store_aligned(bprev, dh_p, 8);
+        self.sink.build_store_aligned(null_p, bprev_p, 8);
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         let parent = self
             .sink
@@ -2236,6 +2670,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let do_switch_bb = self.sink.append_block(f, "do_switch");
         let arm_done_bb = self.sink.append_block(f, "arm_done");
         let finished_bb = self.sink.append_block(f, "finished");
+        let panic_unwind_bb = self.sink.append_block(f, "panic_unwind");
         let copy_b_bb = self.sink.append_block(f, "copy_b");
         let memcpy_b_bb = self.sink.append_block(f, "memcpy_b");
         let cleanup_bb = self.sink.append_block(f, "cleanup_cont");
@@ -2332,8 +2767,39 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let ctrl = self
             .sink
             .build_load_aligned(self.t.ptr_ty, ctrl_p, 8, "ctrl");
+        let st_panic = self
+            .sink
+            .const_int(self.t.i32_ty, STATUS_UNWIND_PANIC, false);
+        let is_panic = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, status, st_panic, "is_panic");
         let ok = self.sink.build_icmp(LlvmCmpPred::Eq, ctrl, null_p, "ok");
-        self.sink.build_cond_br(ok, copy_b_bb, cleanup_bb);
+        self.sink
+            .build_cond_br(is_panic, panic_unwind_bb, copy_b_bb);
+
+        self.sink.position_at_end(panic_unwind_bb);
+        // OSDCU Path B: run New Abort drop-chain unwinding on outer stack S0 while S is frozen!
+        let sdh_p = self.cont_field(cont, F_SAVED_DROP_HEAD, "sdh_p");
+        let saved_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, sdh_p, 8, "saved_dh");
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
+        let _ = self.sink.build_call(
+            self.fns.osdc_unwind,
+            &[root_ctx, saved_dh, bnode],
+            self.t.void_ty,
+            "",
+        );
+        let sf_p = self.ctx_field(root_ctx, C_STATE_FLAGS, "sf_p");
+        let sf_cur = self
+            .sink
+            .build_load_aligned(self.t.i32_ty, sf_p, 4, "sf_cur");
+        let clear_ab = self
+            .sink
+            .const_int(self.t.i32_ty, (!(STATE_UNWINDING_ABORT as u32)) as u64, false);
+        let sf_next = self.sink.build_and(sf_cur, clear_ab, "sf_next");
+        self.sink.build_store_aligned(sf_next, sf_p, 4);
+        self.sink.build_br(cleanup_bb);
 
         self.sink.position_at_end(copy_b_bb);
         let bb_p = self.cont_field(cont, F_B_BYTES, "bb_p");
@@ -2347,7 +2813,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let has_out = self
             .sink
             .build_icmp(LlvmCmpPred::Ne, out_b_ptr, null_p, "has_out");
-        let do_copy = self.sink.build_and(has_bytes, has_out, "do_copy");
+        let do_copy0 = self.sink.build_and(ok, has_bytes, "do_copy0");
+        let do_copy = self.sink.build_and(do_copy0, has_out, "do_copy");
         self.sink.build_cond_br(do_copy, memcpy_b_bb, cleanup_bb);
 
         self.sink.position_at_end(memcpy_b_bb);
@@ -2545,6 +3012,29 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         self.sink.build_store_aligned(prev_active, parent_p, 8);
         self.sink.build_store_aligned(cont, act_p, 8);
+        // OSDCU: initialize `cont->boundary_node` sentinel and push onto `root->drop_head`!
+        let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
+        let prev_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, dh_p, 8, "prev_dh");
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
+        let bd0 = self.drop_field(bnode, D_PREV, "bd_prev");
+        self.sink.build_store_aligned(prev_dh, bd0, 8);
+        let bd1 = self.drop_field(bnode, D_THUNK, "bd_thunk");
+        self.sink.build_store_aligned(null_p, bd1, 8);
+        let bd2 = self.drop_field(bnode, D_FRAME_PTR, "bd_cont");
+        self.sink.build_store_aligned(cont, bd2, 8);
+        let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
+        let bd3 = self.drop_field(bnode, D_LIVE_STATE, "bd_ls");
+        self.sink.build_store_aligned(z32, bd3, 4);
+        let k_bnd = self
+            .sink
+            .const_int(self.t.i32_ty, DROP_KIND_BOUNDARY, false);
+        let bd4 = self.drop_field(bnode, D_KIND_FLAGS, "bd_kind");
+        self.sink.build_store_aligned(k_bnd, bd4, 4);
+        self.sink.build_store_aligned(bnode, dh_p, 8);
+        let sdh_p = self.cont_field(cont, F_SAVED_DROP_HEAD, "sdh_p");
+        self.sink.build_store_aligned(bnode, sdh_p, 8);
 
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let _ = self.sink.build_call(
@@ -2854,38 +3344,35 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(abort_switch_bb);
 
         self.sink.position_at_end(abort_switch_bb);
+        // OSDCU Path A (Proposal 0004 §3.4): ZERO stack switch into S!
+        // Walk `cont->saved_drop_head .. &cont->boundary_node` directly on outer stack S0
+        // under `STATE_UNWINDING_CANCEL` protection, then immediately release stack S!
         let root = self
             .sink
             .build_load_aligned(self.t.ptr_ty, root_slot, 8, "root");
         let st_abort = self.sink.const_int(self.t.i32_ty, STATUS_ABORTING, false);
         self.sink.build_store_aligned(st_abort, status_p, 4);
-        let one8 = self.sink.const_int(self.t.i8_ty, 1, false);
-        let ab_p = self.ctx_field(root, C_ABORT_PENDING, "ab_p");
-        self.sink.build_store_aligned(one8, ab_p, 1);
-        let _ = self
+        let sf_p = self.ctx_field(root, C_STATE_FLAGS, "sf_p");
+        let prev_flags = self
             .sink
-            .build_call(self.fns.rebind_cont, &[cont, root], self.t.void_ty, "");
-        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
-        let prev_active = self
+            .build_load_aligned(self.t.i32_ty, sf_p, 4, "prev_flags");
+        let cancel_bit = self
             .sink
-            .build_load_aligned(self.t.ptr_ty, act_p, 8, "prev_act");
-        let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
-        self.sink.build_store_aligned(prev_active, parent_p, 8);
-        let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
-        let ra = self.sink.build_load_aligned(self.t.ptr_ty, ra_p, 8, "ra");
-        let has_ra = self.sink.build_icmp(LlvmCmpPred::Ne, ra, null_p, "has_ra");
-        let next_active = self.sink.build_select(has_ra, ra, cont, "next_active");
-        self.sink.build_store_aligned(next_active, act_p, 8);
-        let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
-        let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
-        let sp = self.sink.build_load_aligned(self.t.ptr_ty, sp_p, 8, "sp");
+            .const_int(self.t.i32_ty, STATE_UNWINDING_CANCEL, false);
+        let next_flags = self.sink.build_or(prev_flags, cancel_bit, "next_flags");
+        self.sink.build_store_aligned(next_flags, sf_p, 4);
+        let sdh_p = self.cont_field(cont, F_SAVED_DROP_HEAD, "sdh_p");
+        let saved_dh = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, sdh_p, 8, "saved_dh");
+        let bnode = self.cont_field(cont, F_BOUNDARY_NODE, "bnode");
         let _ = self.sink.build_call(
-            self.ext.ctx_switch_fn,
-            &[csp_p, sp, null_p],
-            self.t.ptr_ty,
-            "sw",
+            self.fns.osdc_unwind,
+            &[root, saved_dh, bnode],
+            self.t.void_ty,
+            "",
         );
-        self.sink.build_store_aligned(zero8, ab_p, 1);
+        self.sink.build_store_aligned(prev_flags, sf_p, 4);
         let _ = self
             .sink
             .build_call(self.fns.cont_free, &[cont, root], self.t.void_ty, "");
@@ -3007,6 +3494,10 @@ mod tests {
             "flurry_cont_is_aborting",
             "flurry_ctx_set_direct_abort",
             "flurry_ctx_is_direct_aborting",
+            "flurry_c_barrier_push",
+            "flurry_c_barrier_pop",
+            "flurry_osdc_unwind",
+            "flurry_abort_enter",
             "flurry_cont_init_frame",
             "flurry_stack_acquire_ctx",
             "flurry_stack_acquire",
