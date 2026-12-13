@@ -1,0 +1,143 @@
+use random_values.{Sample, Seeded}
+use runner.{check, config}
+use std.prelude.*;
+use testing.{PropertyConfig, TestErr}
+
+fn fail() -> NoReturn = std.process.abort();
+fn bounded(x: *Sample) -> bool = x.value.* < 13usize;
+
+test deterministic_failure {
+    let cfg = config(.seed = 123u64, .max_size_hint = 1024usize);
+    let a = check(Sample, bounded, .config = cfg)! {
+        _ => fail(),
+    }
+    let b = check(Sample, bounded, .config = cfg)! {
+        _ => fail(),
+    }
+    let x? = a else { fail() }
+    let y? = b else { fail() }
+    assumes x.seed == 123u64 and x.original == y.original and x.iteration == y.iteration;
+    assumes x.minimal.value == 13usize and x.shrink_steps <= cfg.max_shrink_steps;
+    let passed = check(Sample, |n| n.value.* <= 64usize)! {
+        _ => fail(),
+    }
+    assumes passed == null;
+    assumes check(Sample, bounded, .config = config(.iterations = 0usize)) matches error TestErr.InvalidConfig;
+}
+
+use machine.{Machine, check_machine}
+use random.RngCore;
+use testing.Arbitrary;
+
+struct Command {
+    increment: bool,
+}
+
+impl Arbitrary<.uniform> for Command {
+    fn arbitrary(rng: *R, size_hint: usize) -> !TestErr Self where R :- RngCore {
+        Self { increment: rng.next_u32() % 2u32 == 0u32 }
+    }
+}
+
+struct Counter {
+    total: usize,
+}
+
+impl Machine<Command> for Counter {
+    fn initial() -> Self = Self { total: 0usize }
+
+    fn step(*self, command: *Command) {
+        if command.increment.* {
+            self.total.* += 1usize;
+        }
+    }
+
+    fn valid(*self) -> bool = self.total.* < 3usize;
+}
+
+test shrink_machine_trace {
+    let trace = check_machine(Counter, Command, .config = config(.seed = 19u64))! {
+        _ => fail(),
+    }
+    let steps? = trace else { fail() }
+    assumes steps.len() == 3usize and not steps.replay(Counter);
+    for i in 0usize..steps.len() {
+        let cmd? = steps.command(i) else { fail() }
+        assumes cmd.increment.*;
+    }
+    let pass = check_machine(Counter, Command, .steps = 2usize)! {
+        _ => fail(),
+    }
+    assumes pass == null;
+}
+
+use builtin.emit_item;
+use testing.Shrink;
+
+struct Broken {}
+
+derive Clone, Copy for Broken;
+
+impl Arbitrary<.broken> for Broken {
+    fn arbitrary(rng: *R, size_hint: usize) -> !TestErr Self where R :- RngCore = error TestErr.RngFailure;
+}
+
+impl Shrink for Broken {
+    inline fn shrink(*self) -> #emit_item<Self> void {}
+}
+
+test rejected_generation_and_shrink_budget {
+    assumes check<.strategy = .broken>(Broken, |x| true) matches error TestErr.RngFailure;
+    let cfg = config(.seed = 123u64, .max_size_hint = 1024usize, .max_shrink_steps = 0usize);
+    let failure = check(Sample, bounded, .config = cfg)! {
+        _ => fail(),
+    }
+    let f? = failure else { fail() }
+    assumes f.original == f.minimal and f.shrink_steps == 0usize;
+    let bound = 25usize;
+    let result = check(Sample, |x| x.value.* < bound)! {
+        _ => fail(),
+    }
+    let found? = result else { fail() }
+    assumes found.minimal.value == 25usize;
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test machine_alloc {
+    var bytes = Array<u64, 1>.from_repeat(0u64);
+    let layout? = Layout.new(8u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        assumes
+            check_machine<.A = FixedBufferAllocator, .allocator = fba.ref>(AlwaysValid, Command, .steps = 50usize) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
+
+struct AlwaysValid {}
+
+impl Machine<Command> for AlwaysValid {
+    fn initial() -> Self = Self {}
+
+    fn step(*self, command: *Command) {}
+
+    fn valid(*self) -> bool = true;
+}
+
+test seed_replays_byte_stream {
+    var a = Seeded.new(42u64);
+    var b = Seeded.new(42u64);
+    var left = Array<u8, 19>.from_repeat(0u8);
+    var right = Array<u8, 19>.from_repeat(0u8);
+    a.try_fill_bytes(left.as_slice())! {
+        _ => fail(),
+    }
+    b.fill_bytes(right.as_slice());
+    assumes left == right and a.next_u64() == b.next_u64();
+    let cfg = config();
+    assumes cfg.iterations == 100usize and cfg.max_shrink_steps == 256usize and cfg.max_size_hint == 64usize;
+}

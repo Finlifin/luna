@@ -1,0 +1,74 @@
+use binary_kit.Cursor;
+use std.prelude.*;
+use x86.{Branch, CodeErr, Instruction}
+
+pub struct Fixup {
+    field: usize,
+    kind: Branch,
+}
+
+derive Clone, Copy, Eq, Debug for Fixup;
+
+impl Fixup {
+    pub fn offset(self) -> usize = self.field;
+
+    -- The displacement is measured from the address after its four bytes.
+    pub fn displacement(self, base: u64, target: u64) -> !CodeErr i32 {
+        let place? = base.checked_add(self.field.as(u64)) else { return error CodeErr.Range; }
+        let pc? = place.checked_add(4u64) else { return error CodeErr.Range; }
+        let delta = target.as(i128) - pc.as(i128);
+        return error CodeErr.Range while delta < i32.MIN.as(i128) or delta > i32.MAX.as(i128);
+        delta.as(i32)
+    }
+}
+
+pub struct Assembler {
+    out: Cursor,
+}
+
+impl AsCell for Assembler {
+    spec fn as_cell(self) -> builtin.MemoryView = self.out;
+}
+
+impl Assembler {
+    pub fn new(output: Slice<u8>) -> &output Self = Assembler { out: Cursor.new(output) }
+    pub fn position(*self) -> usize = self.out.position();
+
+    pub fn bytes(*self) -> &self.* Slice<u8> {
+        -- Cursor bounds guarantee the written prefix exists.
+        self.out.view(0usize, self.position())! {
+            _ => std.process.abort(),
+        }
+    }
+
+    pub fn emit(*self, instruction: Instruction) -> !CodeErr void {
+        return error CodeErr.Capacity while self.out.remaining() < instruction.size();
+        instruction.write(self.out)! {
+            _ => return error CodeErr.Capacity,
+        };
+    }
+
+    pub fn assemble(*self, source: str) -> !CodeErr void {
+        for line in source.lines() {
+            continue while line.trim_ascii().is_empty();
+            self.emit(Instruction.parse(line)!)!;
+        }
+    }
+
+    pub fn branch(*self, kind: Branch) -> !CodeErr Fixup {
+        self.emit(Instruction.branch { kind: kind, displacement: 0i32 })!;
+        Fixup { field: self.position() - 4usize, kind: kind }
+    }
+
+    pub fn relocate(*self, patch: Fixup, base: u64, target: u64) -> !CodeErr void {
+        return error CodeErr.InvalidFixup while patch.field == 0usize or patch.field > self.position() or self.position() - patch.field < 4usize;
+        let opcode = self.out.read_at(patch.field - 1usize, 1usize)! {
+            _ => return error CodeErr.InvalidFixup,
+        }
+        return error CodeErr.InvalidFixup while opcode != patch.kind.opcode().as(u64);
+        let delta = patch.displacement(base, target)!;
+        self.out.write_at(patch.field, 4usize, delta'bitvec.as(u32).as(u64))! {
+            _ => return error CodeErr.InvalidFixup,
+        };
+    }
+}

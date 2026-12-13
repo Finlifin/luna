@@ -1,0 +1,88 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.Send;
+
+pub enum PoolErr {
+    NoWorkers,
+    Unsupported,
+    Closed,
+    Busy,
+    InvalidRange,
+    JoinFailed,
+}
+
+derive Clone, Copy, Eq, Debug for PoolErr;
+
+pub enum Control {
+    proceed,
+    cancel,
+}
+
+derive Clone, Copy, Eq, Debug for Control;
+
+pub trait Task :- Send {
+    fn run(self, worker: usize) -> Control;
+}
+
+pub struct GroupStats {
+    completed: usize,
+    skipped: usize,
+    stolen: usize,
+    cancelled: bool,
+}
+
+derive Clone, Copy, Eq, Debug for GroupStats;
+
+impl GroupStats {
+    pub pure fn completed(self) -> usize = self.completed;
+    pub pure fn skipped(self) -> usize = self.skipped;
+    pub pure fn stolen(self) -> usize = self.stolen;
+    pub pure fn cancelled(self) -> bool = self.cancelled;
+}
+
+pub struct TaskGroup
+where
+    T :- Task,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    jobs: Vec<?T, .A = A, .allocator = allocator>,
+    cancelled: bool,
+}
+
+impl TaskGroup<T, .A = A, .allocator = alloc>
+where
+    T :- Task,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub pure fn new() -> Self = Self { jobs: Vec<?T, .A = A, .allocator = alloc>.new(), cancelled: false }
+    pub fn len(*self) -> usize = self.jobs.len();
+
+    pub fn cancel(*self) {
+        self.cancelled.* = true;
+    }
+
+    pub fn try_push(*self, job: T) -> !AllocErr void = self.jobs.try_push(job);
+    pub fn push(*self, job: T) -> !DecideAllocErr(alloc) void = deliver_alloc<alloc>(self.try_push(job));
+
+    fn build_range(start: usize, end: usize, make: %c fn(usize) -> T) -> !AllocErr Self where c: Type.vars.Closure {
+        var group = Self.new();
+        group.jobs.try_reserve(end - start)!;
+        for i in start..end {
+            group.try_push(make(i))!;
+        }
+        group
+    }
+
+    pub fn try_generate(start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] Self where c: Type.vars.Closure {
+        return error PoolErr.InvalidRange while end < start;
+        Self.build_range(start, end, make)
+    }
+
+    pub fn generate(start: usize, end: usize, make: %c fn(usize) -> T) -> !DecideAllocErr(alloc) !PoolErr Self where c: Type.vars.Closure {
+        return error PoolErr.InvalidRange while end < start;
+        deliver_alloc<alloc>(Self.build_range(start, end, make))
+    }
+}
