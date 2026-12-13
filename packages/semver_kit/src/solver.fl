@@ -1,56 +1,37 @@
 use req.VersionReq;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use version.{Version, VersionRef};
+use version.{Version, VersionRef}
 
-fn is_newer_than(
-    versions: Slice<Version<.A = B, .allocator = b>>,
-    cand: VersionRef,
-    best_idx: ?usize,
-) -> bool
-where
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
-{
-    let prev_i = best_idx match {
-        idx? => idx,
-        null => return true,
-    };
-    let prev_ptr = versions.get_ref(prev_i) match {
-        p? => p,
-        null => return true,
-    };
-    cand.cmp_version(prev_ptr.to_ref()) match {
-        .greater => true,
-        _ => false,
+-- Hold the winning view alongside its index. Equal versions keep the
+-- first candidate, including when their build metadata differs.
+struct Candidate {
+    index: usize,
+    version: VersionRef,
+}
+
+derive Copy, Clone for Candidate;
+
+impl Candidate {
+    fn beats(self, previous: ?Self) -> bool {
+        let best? = previous else { return true; }
+        self.version.cmp_version(best.version) matches .greater
     }
 }
 
-fn count_satisfied_reqs(
-    cand: VersionRef,
-    reqs: Slice<VersionReq<.A = A, .allocator = a>>,
-    include_prerelease: bool,
-) -> usize
+fn count_satisfied_reqs(cand: VersionRef, reqs: Slice<VersionReq<.A = A, .allocator = a>>, include_prerelease: bool) -> usize
 where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
 {
-    let total = reqs.len();
-    var sat_cnt: usize = 0;
-    var ri: usize = 0;
-    while ri < total {
-        let req_ptr = reqs.get_ref(ri) match {
-            p? => p,
-            null => break,
-        };
-        if req_ptr.matches_ref(cand, .include_prerelease = include_prerelease) {
-            sat_cnt = sat_cnt + 1;
+    var satisfied = 0usize;
+    for i in 0usize..reqs.len() {
+        if reqs[i].matches_ref(cand, .include_prerelease = include_prerelease) {
+            satisfied += 1usize;
         }
-        ri = ri + 1;
     }
-    sat_cnt
+    satisfied
 }
 
 pub fn resolve_best(
@@ -66,62 +47,27 @@ where
     requires B :- Allocator,
     quote b: lift *B,
 {
-    let n = versions.len();
-    var best_idx: ?usize = null;
-    var i: usize = 0;
-    while i < n {
-        let cand_ptr = versions.get_ref(i) match {
-            p? => p,
-            null => break,
-        };
-        let cand = cand_ptr.to_ref();
-        if req.matches_ref(cand, .include_prerelease = include_prerelease)
-            and is_newer_than(versions, cand, best_idx)
-        {
-            best_idx = i;
+    var best: ?Candidate = null;
+    for i in 0usize..versions.len() {
+        let candidate = Candidate { index: i, version: versions[i].to_ref() }
+        if candidate.beats(best) and req.matches_ref(candidate.version, .include_prerelease = include_prerelease) {
+            best = candidate;
         }
-        i = i + 1;
     }
-    best_idx
+    best.map(|winner| winner.index)
 }
 
-pub fn resolve_best_owned(
-    versions: Slice<Version<.A = B, .allocator = b>>,
-    req: *VersionReq<.A = A, .allocator = a>,
-    .include_prerelease: bool = false,
-) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
-{
-    resolve_best(versions, req, .include_prerelease = include_prerelease)
-}
+-- Both public names select among owned versions without cloning them.
+pub use solver.resolve_best as resolve_best_owned;
 
-pub fn satisfies_all(
-    version: VersionRef,
-    reqs: Slice<VersionReq<.A = A, .allocator = a>>,
-    .include_prerelease: bool = false,
-) -> bool
+pub fn satisfies_all(version: VersionRef, reqs: Slice<VersionReq<.A = A, .allocator = a>>, .include_prerelease: bool = false) -> bool
 where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
 {
-    let n = reqs.len();
-    var i: usize = 0;
-    while i < n {
-        let req = reqs.get_ref(i) match {
-            p? => p,
-            null => return false,
-        };
-        if not req.matches_ref(version, .include_prerelease = include_prerelease) {
-            return false;
-        }
-        i = i + 1;
+    for i in 0usize..reqs.len() {
+        return false while not reqs[i].matches_ref(version, .include_prerelease = include_prerelease);
     }
     true
 }
@@ -139,23 +85,14 @@ where
     requires B :- Allocator,
     quote b: lift *B,
 {
-    let n = versions.len();
-    var best_idx: ?usize = null;
-    var i: usize = 0;
-    while i < n {
-        let cand_ptr = versions.get_ref(i) match {
-            p? => p,
-            null => break,
-        };
-        let cand = cand_ptr.to_ref();
-        if satisfies_all(cand, reqs, .include_prerelease = include_prerelease)
-            and is_newer_than(versions, cand, best_idx)
-        {
-            best_idx = i;
+    var best: ?Candidate = null;
+    for i in 0usize..versions.len() {
+        let candidate = Candidate { index: i, version: versions[i].to_ref() }
+        if candidate.beats(best) and satisfies_all(candidate.version, reqs, .include_prerelease = include_prerelease) {
+            best = candidate;
         }
-        i = i + 1;
     }
-    best_idx
+    best.map(|winner| winner.index)
 }
 
 pub enum ConflictKind {
@@ -186,29 +123,17 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn kind(*self) -> ConflictKind {
-        self.kind.*
-    }
+    pub fn kind(*self) -> ConflictKind = self.kind.*;
 
-    pub fn resolved_index(*self) -> ?usize {
-        self.resolved_index.*
-    }
+    pub fn resolved_index(*self) -> ?usize = self.resolved_index.*;
 
-    pub fn unsatisfiable_reqs(*self) -> &self.unsatisfiable_reqs.buffer() Slice<usize> {
-        self.unsatisfiable_reqs.as_slice()
-    }
+    pub fn unsatisfiable_reqs(*self) -> &self.unsatisfiable_reqs.buffer() Slice<usize> = self.unsatisfiable_reqs.as_slice();
 
-    pub fn best_partial_index(*self) -> ?usize {
-        self.best_partial_index.*
-    }
+    pub fn best_partial_index(*self) -> ?usize = self.best_partial_index.*;
 
-    pub fn best_partial_satisfied(*self) -> usize {
-        self.best_partial_satisfied.*
-    }
+    pub fn best_partial_satisfied(*self) -> usize = self.best_partial_satisfied.*;
 
-    pub fn total_reqs(*self) -> usize {
-        self.total_reqs.*
-    }
+    pub fn total_reqs(*self) -> usize = self.total_reqs.*;
 
     fn diagnose_raw(
         versions: Slice<Version<.A = C, .allocator = c>>,
@@ -224,66 +149,41 @@ where
         quote c: lift *C,
     {
         let total = reqs.len();
-        resolve_best_all(versions, reqs, .include_prerelease = include_prerelease) match {
-            idx? => {
-                return ConflictReport<.A = A, .allocator = alloc> {
-                    kind: ConflictKind.resolved,
-                    resolved_index: idx,
-                    unsatisfiable_reqs: Vec<usize, .A = A, .allocator = alloc>.new(),
-                    best_partial_index: idx,
-                    best_partial_satisfied: total,
-                    total_reqs: total,
-                };
-            },
-            null => {},
-        }
-
         var unsat = Vec<usize, .A = A, .allocator = alloc>.new();
-        var r: usize = 0;
-        while r < total {
-            let req_ptr = reqs.get_ref(r) match {
-                p? => p,
-                null => break,
-            };
-            let matched = resolve_best(versions, req_ptr, .include_prerelease = include_prerelease);
-            if matched match { null => true, _? => false } {
-                unsat.ref.push(r)!;
+        var best: ?Candidate = null;
+        var best_count = 0usize;
+        for i in 0usize..versions.len() {
+            let candidate = Candidate { index: i, version: versions[i].to_ref() }
+            let count = count_satisfied_reqs(candidate.version, reqs, include_prerelease);
+            continue while count == 0usize and total != 0usize;
+            if count > best_count or (count == best_count and candidate.beats(best)) {
+                best = candidate;
+                best_count = count;
             }
-            r = r + 1;
         }
 
-        let vlen = versions.len();
-        var best_p_idx: ?usize = null;
-        var best_p_cnt: usize = 0;
-        var vi: usize = 0;
-        while vi < vlen {
-            let cand_ptr = versions.get_ref(vi) match {
-                p? => p,
-                null => break,
-            };
-            let cand = cand_ptr.to_ref();
-            let sat_cnt = count_satisfied_reqs(cand, reqs, include_prerelease);
-            if sat_cnt > best_p_cnt {
-                best_p_cnt = sat_cnt;
-                best_p_idx = vi;
-            } else if sat_cnt == best_p_cnt and sat_cnt > 0 and is_newer_than(versions, cand, best_p_idx) {
-                best_p_idx = vi;
+        let index = best.map(|winner| winner.index);
+        let resolved = best_count == total and index.is_some();
+        if not resolved {
+            for i in 0usize..total {
+                let found = resolve_best(versions, reqs[i], .include_prerelease = include_prerelease);
+                if found.is_none() {
+                    unsat.try_push(i)!;
+                }
             }
-            vi = vi + 1;
         }
-
-        let kind = if unsat.ref.len() > 0 {
-            ConflictKind.no_candidate_for_req
-        } else {
-            ConflictKind.mutually_incompatible
-        };
+        let kind = when {
+            resolved => ConflictKind.resolved,
+            unsat.is_empty() => ConflictKind.mutually_incompatible,
+            else => ConflictKind.no_candidate_for_req,
+        }
 
         ConflictReport<.A = A, .allocator = alloc> {
             kind: kind,
-            resolved_index: null,
+            resolved_index: if resolved { index } else { null },
             unsatisfiable_reqs: unsat,
-            best_partial_index: best_p_idx,
-            best_partial_satisfied: best_p_cnt,
+            best_partial_index: index,
+            best_partial_satisfied: best_count,
             total_reqs: total,
         }
     }
@@ -301,10 +201,25 @@ where
         requires C :- Allocator,
         quote c: lift *C,
     {
-        deliver_alloc<alloc>(Self.diagnose_raw(
-            versions,
-            reqs,
-            .include_prerelease = include_prerelease,
-        ))
+        deliver_alloc<alloc>(Self.diagnose_raw(versions, reqs, .include_prerelease = include_prerelease))
     }
+}
+
+test semver_solver_partial_and_equal_precedence {
+    let versions = Vec<Version>.new();
+    let reqs = Vec<VersionReq>.new();
+    versions.ref.push(Version.parse("1.0.0").unwrap());
+    versions.ref.push(Version.parse("2.0.0+first").unwrap());
+    versions.ref.push(Version.parse("2.0.0+second").unwrap());
+    let unrestricted = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
+    assumes unrestricted.ref.resolved_index().unwrap() == 1usize;
+    reqs.ref.push(VersionReq.parse("^3.0.0").unwrap());
+    let missing = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
+    assumes missing.ref.best_partial_index().is_none();
+    assumes missing.ref.unsatisfiable_reqs().len() == 1usize;
+    reqs.ref.push(VersionReq.parse("^1.0.0").unwrap());
+    reqs.ref.push(VersionReq.parse("^2.0.0").unwrap());
+    let partial = ConflictReport.diagnose(versions.ref.as_slice(), reqs.ref.as_slice());
+    assumes partial.ref.best_partial_index().unwrap() == 1usize;
+    assumes partial.ref.best_partial_satisfied() == 1usize;
 }
