@@ -867,3 +867,25 @@ where
     assert!(once.contains("case:need_realloc else =>"), "{once}");
     assert!(once.contains("ensures:len_inc"), "{once}");
 }
+
+#[test]
+fn formats_async_effect_handler_arms_without_angle_brackets() {
+    let src = "\
+async effect timeout_alarm(ns: u64) -> bool;
+
+fn run_with_timeout() -> bool {
+    (timeout_alarm(10u64)#)# {
+        async timeout_alarm(ns) => {
+            ns > 0u64
+        },
+        async Mod.other_op(a, b) if a > 0u64 => a == b,
+    }
+}
+";
+    let once = fmt_ok(src);
+    let twice = fmt_ok(&once);
+    assert_eq!(once, twice, "formatting must be idempotent:\n{once}");
+    assert!(once.contains("async timeout_alarm(ns) =>"), "{once}");
+    assert!(once.contains("async Mod.other_op(a, b)"), "{once}");
+    assert!(!once.contains("async <"), "{once}");
+}

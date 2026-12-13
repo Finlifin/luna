@@ -430,7 +430,7 @@ impl<'a> Formatter<'a> {
             }
             NodeKind::AsyncPattern => {
                 let sub_slot = slot.child_slot_from(self.parsed, slot.first + 1, ch[0]);
-                let sub = self.format_pattern(ch[0], sub_slot);
+                let sub = self.format_pattern_with_mode(ch[0], sub_slot, mode);
                 Doc::concat([Doc::str("async "), sub])
             }
             NodeKind::NotPattern => {
@@ -702,7 +702,7 @@ impl<'a> Formatter<'a> {
                 let fields = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
                 let callee_slot = slot.child_slot_from(self.parsed, slot.first, callee);
                 let open_brace = callee_slot.last + 1;
-                let callee_doc = self.format_pattern(callee, callee_slot);
+                let callee_doc = self.format_pattern_with_mode(callee, callee_slot, mode);
                 let budget = Some(self.cfg().width_heuristics().struct_lit_width);
                 let fields_doc = self.format_delimited_seq(
                     fields,
@@ -719,7 +719,7 @@ impl<'a> Formatter<'a> {
                 let args = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
                 let callee_slot = slot.child_slot_from(self.parsed, slot.first, callee);
                 let open_lt = callee_slot.last + 1;
-                let callee_doc = self.format_pattern(callee, callee_slot);
+                let callee_doc = self.format_pattern_with_mode(callee, callee_slot, mode);
                 let budget = Some(self.cfg().width_heuristics().fn_call_width);
                 let args_doc = self.format_delimited_seq(
                     args,
