@@ -1,15 +1,11 @@
-use charset.{
-    CharClass,
-    bytes_eq_raw,
-    find_literal_simd,
-    is_word_byte,
-    read_byte_raw,
-    slice_u8_addr,
-    str_raw_addr,
-};
+use charset.{CharClass, find_literal_simd, is_word_byte}
 use compiler.Inst;
-use std.mem.{AllocErr, Allocator};
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
+
+-- Captures.span uses negative offsets for unmatched groups. Keep the
+-- representation confined to the pool and the result handed to Captures.
+const UNMATCHED: i64 = -1i64;
 
 struct Thread {
     pc: usize,
@@ -25,251 +21,148 @@ enum ClosureWork {
 
 derive Copy, Clone, Eq for ClosureWork;
 
-fn is_word_boundary_raw(text_addr: usize, pos: usize, text_len: usize) -> bool {
-    let before_word = if pos > 0 {
-        is_word_byte(unsafe { read_byte_raw(text_addr, pos - 1) })
-    } else {
-        false
-    };
-    let after_word = if pos < text_len {
-        is_word_byte(unsafe { read_byte_raw(text_addr, pos) })
-    } else {
-        false
-    };
-    before_word != after_word
+struct ThreadList
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    threads: Vec<Thread, .A = A, .allocator = allocator>,
+    pool: Vec<i64, .A = A, .allocator = allocator>,
 }
 
-fn reset_slots(slots: *Vec<i64, .A = A, .allocator = alloc>, num_slots: usize)
+impl ThreadList<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var k: usize = 0;
-    while k < num_slots {
-        let _ = slots.set(k, -1i64);
-        k = k + 1;
+    fn new() -> Self {
+        ThreadList<
+            .A = A,
+            .allocator = alloc> { threads: Vec<Thread, .A = A, .allocator = alloc>.new(), pool: Vec<i64, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn clear(*self) {
+        self.threads.clear();
+        self.pool.clear();
+    }
+
+    fn enqueue(*self, pc: usize, slots: Slice<i64>) -> !AllocErr void {
+        let base = self.pool.len();
+        self.pool.extend_from_slice(slots)!;
+        self.threads.try_push(Thread { pc: pc, slot_base: base })
+    }
+
+    fn load(*self, thread: Thread, dst: *Vec<i64, .A = A, .allocator = alloc>) {
+        for k in 0usize..dst.len() {
+            dst[k].* = self.pool[thread.slot_base + k].*;
+        }
     }
 }
 
-fn copy_pool_to_slots(
-    pool: *Vec<i64, .A = A, .allocator = alloc>,
-    slot_base: usize,
-    dst: *Vec<i64, .A = A, .allocator = alloc>,
-    num_slots: usize,
-)
+fn word_boundary(text: str, pos: usize) -> bool {
+    let before = pos > 0 and is_word_byte(text.byte((pos - 1).as(u64)).unwrap_or(0u8));
+    let after = is_word_byte(text.byte(pos.as(u64)).unwrap_or(0u8));
+    before != after
+}
+
+struct Search
 where
-    A: Type,
+    .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote alloc: lift *A,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var k: usize = 0;
-    while k < num_slots {
-        let sv = pool.get(slot_base + k) match {
-            v? => v,
-            null => -1i64,
-        };
-        let _ = dst.set(k, sv);
-        k = k + 1;
-    }
-}
-
-fn push_thread_slots(
-    cur_slots: *Vec<i64, .A = A, .allocator = alloc>,
-    num_slots: usize,
-    pc: usize,
-    target_threads: *Vec<Thread, .A = A, .allocator = alloc>,
-    target_pool: *Vec<i64, .A = A, .allocator = alloc>,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let base = target_pool.len();
-    var k: usize = 0;
-    while k < num_slots {
-        let sv = cur_slots.get(k) match {
-            v? => v,
-            null => -1i64,
-        };
-        target_pool.push(sv)!;
-        k = k + 1;
-    }
-    target_threads.push(Thread {
-        pc: pc,
-        slot_base: base,
-    })!;
-}
-
-fn expand_epsilon_inst(
-    inst: Inst,
-    pc: usize,
-    text_addr: usize,
-    text_len: usize,
-    sp: usize,
-    sp_i64: i64,
-    num_slots: usize,
-    cur_slots: *Vec<i64, .A = A, .allocator = alloc>,
-    work_stack: *Vec<ClosureWork, .A = A, .allocator = alloc>,
-    target_threads: *Vec<Thread, .A = A, .allocator = alloc>,
-    target_pool: *Vec<i64, .A = A, .allocator = alloc>,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    inst match {
-        .jump(target) => {
-            work_stack.push(ClosureWork.visit(target))!;
-        },
-        .split(first, second) => {
-            work_stack.push(ClosureWork.visit(second))!;
-            work_stack.push(ClosureWork.visit(first))!;
-        },
-        .save(slot_idx) => {
-            if slot_idx < num_slots {
-                let old_val = cur_slots.get(slot_idx) match {
-                    v? => v,
-                    null => -1i64,
-                };
-                let _ = cur_slots.set(slot_idx, sp_i64);
-                work_stack.push(ClosureWork.restore(slot_idx, old_val))!;
-            }
-            work_stack.push(ClosureWork.visit(pc + 1))!;
-        },
-        .assert_start => {
-            if sp == 0 {
-                work_stack.push(ClosureWork.visit(pc + 1))!;
-            }
-        },
-        .assert_end => {
-            if sp == text_len {
-                work_stack.push(ClosureWork.visit(pc + 1))!;
-            }
-        },
-        .assert_word_boundary => {
-            if is_word_boundary_raw(text_addr, sp, text_len) {
-                work_stack.push(ClosureWork.visit(pc + 1))!;
-            }
-        },
-        .assert_non_word_boundary => {
-            if not is_word_boundary_raw(text_addr, sp, text_len) {
-                work_stack.push(ClosureWork.visit(pc + 1))!;
-            }
-        },
-        _ => {
-            push_thread_slots(cur_slots, num_slots, pc, target_threads, target_pool)!;
-        },
-    }
-}
-
-fn add_thread(
+    text: str,
     insts: Slice<Inst>,
-    text_addr: usize,
-    text_len: usize,
-    sp: usize,
-    start_pc: usize,
-    num_slots: usize,
-    cur_slots: *Vec<i64, .A = A, .allocator = alloc>,
-    visited_gen: *Vec<u64, .A = A, .allocator = alloc>,
-    gen: u64,
-    work_stack: *Vec<ClosureWork, .A = A, .allocator = alloc>,
-    target_threads: *Vec<Thread, .A = A, .allocator = alloc>,
-    target_pool: *Vec<i64, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+    slots: Vec<i64, .A = A, .allocator = allocator>,
+    visited: Vec<usize, .A = A, .allocator = allocator>,
+    work: Vec<ClosureWork, .A = A, .allocator = allocator>,
+}
+
+impl Search<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    work_stack.clear();
-    work_stack.push(ClosureWork.visit(start_pc))!;
-    let inst_len = insts.len();
-    let sp_i64 = sp'bitvec.as(i64);
+    fn seed(*self, pos: usize, target: *ThreadList<.A = A, .allocator = alloc>) -> !AllocErr void {
+        for i in 0usize..self.slots.len() {
+            self.slots[i].* = UNMATCHED;
+        }
+        self.expand(pos, 0, target)
+    }
 
-    while true {
-        let item = work_stack.pop() match {
-            w? => w,
-            null => break,
-        };
-        let pc = item match {
-            .restore(slot_idx, old_val) => {
-                let _ = cur_slots.set(slot_idx, old_val);
-                continue;
+    -- Visit preferred branches first. Each PC is visited at most once per
+    -- input position, even if an empty repetition jumps back to itself.
+    fn expand(*self, pos: usize, start_pc: usize, target: *ThreadList<.A = A, .allocator = alloc>) -> !AllocErr void {
+        self.work.try_push(ClosureWork.visit(start_pc))!;
+        while true {
+            let item? = self.work.pop() else { break; }
+            let pc = item match {
+                .restore(slot, old) => {
+                    self.slots[slot].* = old;
+                    continue;
+                },
+                .visit(p) => p,
+            }
+            continue while self.visited[pc].* == pos + 1;
+            self.visited[pc].* = pos + 1;
+            self.step(pos, pc, target)!;
+        }
+    }
+
+    fn step(*self, pos: usize, pc: usize, target: *ThreadList<.A = A, .allocator = alloc>) -> !AllocErr void {
+        self.insts[pc].* match {
+            .jump(dest) => return self.work.try_push(ClosureWork.visit(dest)),
+            .split(first, second) => {
+                self.work.try_push(ClosureWork.visit(second))!;
+                return self.work.try_push(ClosureWork.visit(first));
             },
-            .visit(p) => p,
-        };
-        if pc >= inst_len {
-            continue;
+            .save(slot) => {
+                if slot < self.slots.len() {
+                    let old = self.slots[slot].*;
+                    self.work.try_push(ClosureWork.restore(slot, old))!;
+                    self.slots[slot].* = pos.as(i64);
+                }
+            },
+            .assert_start => return while pos != 0,
+            .assert_end => return while pos != self.text.*.len(),
+            .assert_word_boundary => return while not word_boundary(self.text.*, pos),
+            .assert_non_word_boundary => return while word_boundary(self.text.*, pos),
+            _ => return target.enqueue(pc, self.slots.as_slice()),
         }
-        let prev_gen = visited_gen.get(pc) match {
-            g? => g,
-            null => 0u64,
-        };
-        if prev_gen == gen {
-            continue;
-        }
-        let _ = visited_gen.set(pc, gen);
-
-        let inst = insts.get(pc) match {
-            ins? => ins,
-            null => continue,
-        };
-        expand_epsilon_inst(
-            inst,
-            pc,
-            text_addr,
-            text_len,
-            sp,
-            sp_i64,
-            num_slots,
-            cur_slots,
-            work_stack,
-            target_threads,
-            target_pool,
-        )!;
+        self.work.try_push(ClosureWork.visit(pc + 1))
     }
 }
 
 fn inst_matches_byte(inst: Inst, classes: Slice<CharClass>, curr_byte: ?u8) -> bool {
-    let b = curr_byte match {
-        v? => v,
-        null => return false,
-    };
+    let b? = curr_byte else { return false; }
     inst match {
         .byte(expected) => b == expected,
-        .any_byte(dot_nl) => dot_nl or b != 10,
-        .char_class(cid) => classes.get(cid) match {
-            c? => c.contains(b),
-            null => false,
-        },
+        .any_byte(dot_nl) => dot_nl or b != 0x0Au8,
+        .char_class(cid) => classes[cid].*.contains(b),
         _ => false,
     }
 }
 
-pure fn inst_is_matched(inst: Inst) -> bool {
-    inst match {
-        .matched => true,
-        _ => false,
+fn can_start_at(text: str, pos: usize, prefix: Slice<u8>) -> bool {
+    return false while pos > text.len() or prefix.len() > text.len() - pos;
+    for i in 0usize..prefix.len() {
+        let byte? = text.byte((pos + i).as(u64)) else { return false; }
+        return false while byte != prefix[i].*;
     }
+    true
 }
 
-fn can_start_at(
-    text_addr: usize,
-    text_len: usize,
-    pos: usize,
-    prefix_addr: usize,
-    prefix_len: usize,
-) -> bool {
-    if prefix_len == 0 {
-        return true;
-    }
-    if pos > text_len or text_len - pos < prefix_len {
-        return false;
-    }
-    unsafe { bytes_eq_raw(text_addr.wrapping_add(pos), prefix_addr, prefix_len) }
+fn next_prefix(text: str, pos: usize, prefix: Slice<u8>) -> ?usize {
+    return null while pos > text.len() or prefix.len() > text.len() - pos;
+    return pos while prefix.len() == 0;
+
+    -- The SIMD scanner borrows both nonempty buffers for their exact lengths.
+    let address = unsafe { builtin.mem.ptr_addr(text.ptr()) }
+    let needle = unsafe { builtin.mem.ptr_addr(prefix.ptr()) }
+    find_literal_simd(address, text.len(), pos, needle, prefix.len())
 }
 
 pub fn pike_search_raw(
@@ -287,195 +180,66 @@ where
     quote alloc: lift *A,
 {
     let text_len = text.len();
-    if start_pos > text_len {
-        return null;
-    }
-    let text_addr = str_raw_addr(text);
-    let prefix_len = prefix_slice.len();
-    let prefix_addr = slice_u8_addr(prefix_slice);
-
-    -- Zero-allocation fast prefilter before allocating PikeVM state buffers.
-    var sp = start_pos;
+    return null while start_pos > text_len;
+    var pos = start_pos;
     if is_anchored_start {
-        if start_pos > 0 {
-            return null;
-        }
-        if not can_start_at(text_addr, text_len, 0, prefix_addr, prefix_len) {
-            return null;
-        }
-    } else if prefix_len > 0 {
-        sp = find_literal_simd(text_addr, text_len, start_pos, prefix_addr, prefix_len) match {
-            pos? => pos,
-            null => return null,
-        };
+        return null while start_pos > 0 or not can_start_at(text, 0, prefix_slice);
+    } else {
+        let first? = next_prefix(text, start_pos, prefix_slice) else { return null; }
+        pos = first;
     }
 
-    let inst_len = inst_slice.len();
-    var visited_gen = Vec<u64, .A = A, .allocator = alloc>.with_capacity(inst_len)!;
-    var vi: usize = 0;
-    while vi < inst_len {
-        visited_gen.ref.push(0u64)!;
-        vi = vi + 1;
+    var search = Search<.A = A, .allocator = alloc> {
+        text: text,
+        insts: inst_slice,
+        slots: Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(num_slots)!,
+        visited: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(inst_slice.len())!,
+        work: Vec<ClosureWork, .A = A, .allocator = alloc>.new(),
     }
 
-    var cur_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
-    var best_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
-    var si: usize = 0;
-    while si < num_slots {
-        cur_slots.ref.push(-1i64)!;
-        best_slots.ref.push(-1i64)!;
-        si = si + 1;
+    -- Visit numbers are one-based. Zero means the PC has never been seen.
+    for _ in 0usize..inst_slice.len() {
+        search.ref.visited.try_push(0usize)!;
     }
-
-    var curr_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
-    var next_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
-    var curr_pool = Vec<i64, .A = A, .allocator = alloc>.new();
-    var next_pool = Vec<i64, .A = A, .allocator = alloc>.new();
-    var work_stack = Vec<ClosureWork, .A = A, .allocator = alloc>.new();
-
-    var gen: u64 = 1;
-    add_thread(
-        inst_slice,
-        text_addr,
-        text_len,
-        sp,
-        0,
-        num_slots,
-        cur_slots.ref,
-        visited_gen.ref,
-        gen,
-        work_stack.ref,
-        curr_threads.ref,
-        curr_pool.ref,
-    )!;
-
+    var best = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(num_slots)!;
+    for _ in 0usize..num_slots {
+        search.ref.slots.try_push(UNMATCHED)!;
+        best.ref.try_push(UNMATCHED)!;
+    }
+    var current = ThreadList<.A = A, .allocator = alloc>.new();
+    var next = ThreadList<.A = A, .allocator = alloc>.new();
+    search.ref.seed(pos, current.ref)!;
     var has_match = false;
-    while sp <= text_len {
-        gen = gen + 1;
-        next_threads.ref.clear();
-        next_pool.ref.clear();
-
-        let curr_byte: ?u8 = if sp < text_len {
-            unsafe { read_byte_raw(text_addr, sp) }
-        } else {
-            null
-        };
-
-        let tcount = curr_threads.ref.len();
-        var ti: usize = 0;
-        while ti < tcount {
-            let th = curr_threads.ref.get(ti) match {
-                t? => t,
-                null => break,
-            };
-            let inst = inst_slice.get(th.pc) match {
-                ins? => ins,
-                null => {
-                    ti = ti + 1;
-                    continue;
-                },
-            };
-            if inst_is_matched(inst) {
+    while true {
+        next.ref.clear();
+        let byte = text.byte(pos.as(u64));
+        for i in 0usize..current.ref.threads.len() {
+            let thread = current.ref.threads[i].*;
+            let inst = inst_slice[thread.pc].*;
+            if inst matches .matched {
                 has_match = true;
-                copy_pool_to_slots(curr_pool.ref, th.slot_base, best_slots.ref, num_slots);
-                if num_slots == 0 {
-                    return best_slots;
-                }
+                return best while num_slots == 0;
+                current.ref.load(thread, best.ref);
                 break;
             }
-            if inst_matches_byte(inst, class_slice, curr_byte) {
-                copy_pool_to_slots(curr_pool.ref, th.slot_base, cur_slots.ref, num_slots);
-                add_thread(
-                    inst_slice,
-                    text_addr,
-                    text_len,
-                    sp + 1,
-                    th.pc + 1,
-                    num_slots,
-                    cur_slots.ref,
-                    visited_gen.ref,
-                    gen,
-                    work_stack.ref,
-                    next_threads.ref,
-                    next_pool.ref,
-                )!;
-            }
-            ti = ti + 1;
+            continue while not inst_matches_byte(inst, class_slice, byte);
+            current.ref.load(thread, search.ref.slots);
+            search.ref.expand(pos + 1, thread.pc + 1, next.ref)!;
+        }
+        break while pos == text_len;
+        pos += 1;
+        if next.ref.threads.is_empty() {
+            break while has_match or is_anchored_start;
+            let candidate? = next_prefix(text, pos, prefix_slice) else { break; }
+            pos = candidate;
+            search.ref.seed(pos, next.ref)!;
+        } else if not has_match and not is_anchored_start and can_start_at(text, pos, prefix_slice) {
+            search.ref.seed(pos, next.ref)!;
         }
 
-        -- SIMD prefix jump when no NFA threads remain alive and no match yet.
-        if sp < text_len and not has_match and not is_anchored_start {
-            if next_threads.ref.is_empty() and prefix_len > 0 {
-                let next_cand = find_literal_simd(
-                    text_addr,
-                    text_len,
-                    sp + 1,
-                    prefix_addr,
-                    prefix_len,
-                );
-                sp = next_cand match {
-                    pos? => pos,
-                    null => break,
-                };
-                curr_threads.ref.clear();
-                curr_pool.ref.clear();
-                gen = gen + 1;
-                reset_slots(cur_slots.ref, num_slots);
-                add_thread(
-                    inst_slice,
-                    text_addr,
-                    text_len,
-                    sp,
-                    0,
-                    num_slots,
-                    cur_slots.ref,
-                    visited_gen.ref,
-                    gen,
-                    work_stack.ref,
-                    curr_threads.ref,
-                    curr_pool.ref,
-                )!;
-                continue;
-            }
-            if can_start_at(text_addr, text_len, sp + 1, prefix_addr, prefix_len) {
-                reset_slots(cur_slots.ref, num_slots);
-                add_thread(
-                    inst_slice,
-                    text_addr,
-                    text_len,
-                    sp + 1,
-                    0,
-                    num_slots,
-                    cur_slots.ref,
-                    visited_gen.ref,
-                    gen,
-                    work_stack.ref,
-                    next_threads.ref,
-                    next_pool.ref,
-                )!;
-            }
-        }
-
-        let tmp_threads = curr_threads;
-        curr_threads = next_threads;
-        next_threads = tmp_threads;
-
-        let tmp_pool = curr_pool;
-        curr_pool = next_pool;
-        next_pool = tmp_pool;
-
-        if curr_threads.ref.is_empty() and (has_match or is_anchored_start) {
-            break;
-        }
-        if sp == text_len {
-            break;
-        }
-        sp = sp + 1;
+        let prev = current;
+        current = next;
+        next = prev;
     }
-
-    if has_match {
-        best_slots
-    } else {
-        null
-    }
+    if has_match { best } else { null }
 }
