@@ -1591,3 +1591,630 @@ fn outcomes_violation_use_after_kill_drop_system_and_public_boundary_isolation()
     // Confirm `ext_pub` was NEVER verified as an FnVerify unit!
     assert!(fcu.decls.verify_summaries.get(ext_pub.0).is_none());
 }
+
+fn alloc_nominal_struct_with_fields(
+    fcu: &Fcu,
+    name: &str,
+    fields: &[(&str, TermId)],
+) -> (DeclId, TermId) {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    let decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Struct,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let mut words = Vec::with_capacity(fields.len() * 2);
+    for &(fname, fty) in fields {
+        let fsym = fcu.pool.intern_sym(ThreadId::MAIN, fname);
+        words.push(fsym.0);
+        words.push(fty.0);
+    }
+    let fields_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &words);
+    fcu.decls.nominals.publish(
+        decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: fields_slice,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    fcu.decls.layouts.publish(
+        decl.0,
+        NominalLayoutData {
+            size_bytes: 16,
+            align_bytes: 8,
+            field_offsets: ExtraSlice::EMPTY,
+            bit_packed_valid: false,
+            is_formed_nullary: true,
+        },
+    );
+    let ty = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Nominal { decl, args: &[] });
+    (decl, ty)
+}
+
+fn alloc_nominal_enum_with_variants(
+    fcu: &Fcu,
+    name: &str,
+    variants: &[(&str, &[(&str, TermId)])],
+) -> (DeclId, TermId) {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    let decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Enum,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    // Encoding: `[variant_count, (name_sym, shape, field_count, (fname, fty)*)*]`.
+    let mut words = vec![variants.len() as u32];
+    for &(vname, fields) in variants {
+        let vsym = fcu.pool.intern_sym(ThreadId::MAIN, vname);
+        words.push(vsym.0);
+        words.push(if fields.is_empty() { 0 } else { 1 });
+        words.push(fields.len() as u32);
+        for &(fname, fty) in fields {
+            let fsym = fcu.pool.intern_sym(ThreadId::MAIN, fname);
+            words.push(fsym.0);
+            words.push(fty.0);
+        }
+    }
+    let variants_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &words);
+    fcu.decls.nominals.publish(
+        decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants: variants_slice,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    fcu.decls.layouts.publish(
+        decl.0,
+        NominalLayoutData {
+            size_bytes: 24,
+            align_bytes: 8,
+            field_offsets: ExtraSlice::EMPTY,
+            bit_packed_valid: false,
+            is_formed_nullary: true,
+        },
+    );
+    let ty = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Nominal { decl, args: &[] });
+    (decl, ty)
+}
+
+#[test]
+fn issue_0020_error_payload_reachability_and_escape_checks() {
+    use body_ir::ErrorConversion;
+
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let ptr_i32 = intern_ptr(&fcu, TermId::I32);
+
+    let (ptr_err_decl, ptr_err_ty) =
+        alloc_nominal_enum_with_variants(&fcu, "PtrErr", &[("Leaked", &[("0", ptr_i32)])]);
+    let (code_err_decl, code_err_ty) =
+        alloc_nominal_enum_with_variants(&fcu, "CodeErr", &[("Bad", &[("0", TermId::I32)])]);
+
+    let err_ptr_i32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ErrorResult {
+            errors: &[ptr_err_ty],
+            result: TermId::I32,
+        },
+    );
+    let err_code_i32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ErrorResult {
+            errors: &[code_err_ty],
+            result: TermId::I32,
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // 1. Tail `error PtrErr.Leaked(x.ref)` escaping local pointer -> E7306.
+    let esc_tail = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "err_escape_tail",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(esc_tail, ContractBoundary::Private);
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let lit = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let x_ref = b.emit_address_of(x_e, tr(ptr_i32), SPAN);
+    let err_v = b.emit_variant(ptr_err_decl, 0, &[x_ref], tr(ptr_err_ty), SPAN);
+    let err_conv = b.emit_error_convert(ErrorConversion::Failure, err_v, tr(err_ptr_i32), SPAN);
+    let root = b.emit_block(&[let_x], err_conv, tr(err_ptr_i32), SPAN);
+    attach_body(&fcu, esc_tail, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(esc_tail), &provider)
+        .expect_err("local pointer escaping via error payload must fail with E7306");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::LOCAL_ADDRESS_ESCAPE)
+    );
+
+    // 2. Explicit `return error PtrErr.Leaked(x.ref)` (Return node typed NEVER) -> E7306.
+    let esc_ret = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "err_escape_explicit_return",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(esc_ret, ContractBoundary::Private);
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let lit = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let x_ref = b.emit_address_of(x_e, tr(ptr_i32), SPAN);
+    let err_v = b.emit_variant(ptr_err_decl, 0, &[x_ref], tr(ptr_err_ty), SPAN);
+    let err_conv = b.emit_error_convert(ErrorConversion::Failure, err_v, tr(err_ptr_i32), SPAN);
+    let ret_e = b.emit_return(err_conv, tr(TermId::NEVER), SPAN);
+    let root = b.emit_block(&[let_x], ret_e, tr(TermId::NEVER), SPAN);
+    attach_body(&fcu, esc_ret, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(esc_ret), &provider)
+        .expect_err("explicit return error leaking local pointer must fail with E7306");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::LOCAL_ADDRESS_ESCAPE)
+    );
+
+    // 3. `pub fn fail_with(p: *i32) -> !PtrErr i32` without `&p` -> E7304.
+    let pub_err_missing = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "pub_fail_missing",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(pub_err_missing, ContractBoundary::Public);
+    let p0 = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let p0_e = b.emit_local(p0, tr(ptr_i32), SPAN);
+    let err_v = b.emit_variant(ptr_err_decl, 0, &[p0_e], tr(ptr_err_ty), SPAN);
+    let err_conv = b.emit_error_convert(ErrorConversion::Failure, err_v, tr(err_ptr_i32), SPAN);
+    attach_body(&fcu, pub_err_missing, b.finish(err_conv));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(pub_err_missing), &provider)
+        .expect_err("pub fn returning param pointer via error payload without &p must fail");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::UNDECLARED_RETURN_REACHABILITY)
+    );
+
+    // 4. `pub fn fail_with(p: *i32) -> &p !PtrErr i32` with `&p` -> passes & publishes Param(0).
+    let pub_err_ok = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "pub_fail_declared",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(pub_err_ok, ContractBoundary::Public);
+    let p0 = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let reach_view = b.emit_local(p0, tr(ptr_i32), SPAN);
+    b.set_result_reachability(&[ReachabilityEntry {
+        view: reach_view,
+        source: SPAN,
+    }]);
+    let p0_e = b.emit_local(p0, tr(ptr_i32), SPAN);
+    let err_v = b.emit_variant(ptr_err_decl, 0, &[p0_e], tr(ptr_err_ty), SPAN);
+    let err_conv = b.emit_error_convert(ErrorConversion::Failure, err_v, tr(err_ptr_i32), SPAN);
+    attach_body(&fcu, pub_err_ok, b.finish(err_conv));
+
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(pub_err_ok), &provider)
+        .expect("pub fn declaring &p on !PtrErr i32 must pass");
+    let reach = decode_reachability(
+        fcu.summaries
+            .extra_slice(fcu.summaries.get(sid).unwrap().reachability),
+    );
+    assert!(
+        reach
+            .iter()
+            .any(|e| e.source_kind == ReachSourceKind::Param && e.param_slot == 0)
+    );
+
+    // 5. Ordinary scalar error `!CodeErr i32` returning `error CodeErr.Bad(p.*)` -> passes cleanly.
+    let pub_scalar_err = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "pub_scalar_err_ok",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(pub_scalar_err, ContractBoundary::Public);
+    let p0 = b.push_param(tr(ptr_i32), OptSymId::NONE, false);
+    let p0_e = b.emit_local(p0, tr(ptr_i32), SPAN);
+    let rd = b.emit_read_ptr(p0_e, tr(TermId::I32), SPAN);
+    let err_v = b.emit_variant(code_err_decl, 0, &[rd], tr(code_err_ty), SPAN);
+    let err_conv = b.emit_error_convert(ErrorConversion::Failure, err_v, tr(err_code_i32), SPAN);
+    attach_body(&fcu, pub_scalar_err, b.finish(err_conv));
+
+    verify_unit(&mut pt, VerifyKey::Decl(pub_scalar_err), &provider)
+        .expect("scalar error payload must not trigger false E7304/E7306");
+}
+
+#[test]
+fn issue_0021_closure_call_callee_deps_and_wrapped_closure_escape() {
+    use body_ir::CaptureSpec;
+
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let ptr_i32 = intern_ptr(&fcu, TermId::I32);
+    let fn_i32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+    let clos_ptr_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Closure {
+            environment: &[ptr_i32],
+            signature: fn_i32,
+        },
+    );
+    let clos_copy_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Closure {
+            environment: &[TermId::I32],
+            signature: fn_i32,
+        },
+    );
+    let (wrap_struct_decl, wrap_struct_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "WrapStruct", &[("f", clos_ptr_ty)]);
+    let (wrap_enum_decl, wrap_enum_ty) =
+        alloc_nominal_enum_with_variants(&fcu, "WrapEnum", &[("cb", &[("0", clos_ptr_ty)])]);
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // 1. Closure escaping inner block and invoked directly (`f()`) -> E7302 USE_AFTER_KILL.
+    let call_dead_clos = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "call_dead_closure",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(call_dead_clos, ContractBoundary::Private);
+    let l_f = b.push_local(LocalMeta::new(
+        tr(clos_ptr_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let l_cap = b.push_local(LocalMeta::new(
+        tr(ptr_i32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        3,
+    ));
+    let lit = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let x_ref = b.emit_address_of(x_e, tr(ptr_i32), SPAN);
+    let cap_e = b.emit_local(l_cap, tr(ptr_i32), SPAN);
+    let cap_rd = b.emit_read_ptr(cap_e, tr(TermId::I32), SPAN);
+    let clos_e = b.emit_closure(
+        &[],
+        &[CaptureSpec {
+            binding: l_cap,
+            ty: tr(ptr_i32),
+            initializer: x_ref,
+        }],
+        cap_rd,
+        tr(clos_ptr_ty),
+        SPAN,
+    );
+    let inner_blk = b.emit_block(&[let_x], clos_e, tr(clos_ptr_ty), SPAN);
+    let let_f = b.emit_let(l_f, inner_blk, tr(TermId::UNIT), SPAN);
+    let f_e = b.emit_local(l_f, tr(clos_ptr_ty), SPAN);
+    let call_f = b.emit_call_simple(f_e, &[], tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[let_f], call_f, tr(TermId::I32), SPAN);
+    attach_body(&fcu, call_dead_clos, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(call_dead_clos), &provider)
+        .expect_err("calling closure with dead captured pointer must fail with E7302");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::USE_AFTER_KILL)
+    );
+
+    // 2. Closure capturing enum variant payload pointer invoked after enum overwrite -> E7303.
+    let (val_enum_decl, val_enum_ty) = alloc_nominal_enum_with_variants(
+        &fcu,
+        "Val",
+        &[("num", &[("0", TermId::I32)]), ("empty", &[])],
+    );
+    let call_layout_clos = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "call_layout_invalidated_closure",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(call_layout_clos, ContractBoundary::Private);
+    let l_v = b.push_local(LocalMeta::new(
+        tr(val_enum_ty),
+        OptSymId::NONE,
+        LocalFlags::MUTABLE,
+        1,
+    ));
+    let l_n = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::PATTERN_OBSERVE,
+        2,
+    ));
+    let l_p = b.push_local(LocalMeta::new(
+        tr(ptr_i32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_f = b.push_local(LocalMeta::new(
+        tr(clos_ptr_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_cap = b.push_local(LocalMeta::new(
+        tr(ptr_i32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        3,
+    ));
+    let init_lit = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let init_v = b.emit_variant(val_enum_decl, 0, &[init_lit], tr(val_enum_ty), SPAN);
+    let let_v = b.emit_let(l_v, init_v, tr(TermId::UNIT), SPAN);
+    let v_scrut = b.emit_local(l_v, tr(val_enum_ty), SPAN);
+    let pw = b.pat_wild(SPAN);
+    let p_obs = b.pat_observe(l_n, pw, SPAN);
+    let p_var = b.pat_variant(val_enum_decl, 0, &[p_obs], SPAN);
+    let n_e = b.emit_local(l_n, tr(TermId::I32), SPAN);
+    let n_ref = b.emit_address_of(n_e, tr(ptr_i32), SPAN);
+    let match_e = b.emit_match(
+        v_scrut,
+        MatchPlanIdx::NONE,
+        &[MatchArmRef {
+            pattern: p_var,
+            guard: ExprId::NONE,
+            body: n_ref,
+        }],
+        tr(ptr_i32),
+        SPAN,
+    );
+    let let_p = b.emit_let(l_p, match_e, tr(TermId::UNIT), SPAN);
+    let p_e = b.emit_local(l_p, tr(ptr_i32), SPAN);
+    let cap_e = b.emit_local(l_cap, tr(ptr_i32), SPAN);
+    let cap_rd = b.emit_read_ptr(cap_e, tr(TermId::I32), SPAN);
+    let clos_e = b.emit_closure(
+        &[],
+        &[CaptureSpec {
+            binding: l_cap,
+            ty: tr(ptr_i32),
+            initializer: p_e,
+        }],
+        cap_rd,
+        tr(clos_ptr_ty),
+        SPAN,
+    );
+    let let_f = b.emit_let(l_f, clos_e, tr(TermId::UNIT), SPAN);
+    let new_v = b.emit_variant(val_enum_decl, 1, &[], tr(val_enum_ty), SPAN);
+    let assign_v = b.emit_assign(l_v, &[], new_v, tr(TermId::UNIT), SPAN);
+    let f_e = b.emit_local(l_f, tr(clos_ptr_ty), SPAN);
+    let call_f = b.emit_call_simple(f_e, &[], tr(TermId::I32), SPAN);
+    let root = b.emit_block(
+        &[let_v, let_p, let_f, assign_v],
+        call_f,
+        tr(TermId::I32),
+        SPAN,
+    );
+    attach_body(&fcu, call_layout_clos, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(call_layout_clos), &provider)
+        .expect_err("calling closure capturing overwritten enum payload must fail with E7303");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::LAYOUT_INVALIDATED)
+    );
+
+    // 3. Returning `WrapStruct { f: || local.ref.* }` -> E7306.
+    let esc_struct = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "escape_struct_closure",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(esc_struct, ContractBoundary::Private);
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_cap = b.push_local(LocalMeta::new(
+        tr(ptr_i32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let lit = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let x_ref = b.emit_address_of(x_e, tr(ptr_i32), SPAN);
+    let cap_e = b.emit_local(l_cap, tr(ptr_i32), SPAN);
+    let cap_rd = b.emit_read_ptr(cap_e, tr(TermId::I32), SPAN);
+    let clos_e = b.emit_closure(
+        &[],
+        &[CaptureSpec {
+            binding: l_cap,
+            ty: tr(ptr_i32),
+            initializer: x_ref,
+        }],
+        cap_rd,
+        tr(clos_ptr_ty),
+        SPAN,
+    );
+    let rec = b.emit_record(wrap_struct_decl, &[clos_e], tr(wrap_struct_ty), SPAN);
+    let root = b.emit_block(&[let_x], rec, tr(wrap_struct_ty), SPAN);
+    attach_body(&fcu, esc_struct, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(esc_struct), &provider)
+        .expect_err("struct-wrapped closure capturing local ptr must fail with E7306");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::LOCAL_ADDRESS_ESCAPE)
+    );
+
+    // 4. Returning `WrapEnum.cb(|| local.ref.*)` -> E7306.
+    let esc_enum = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "escape_enum_closure",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(esc_enum, ContractBoundary::Private);
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_cap = b.push_local(LocalMeta::new(
+        tr(ptr_i32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let lit = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let x_ref = b.emit_address_of(x_e, tr(ptr_i32), SPAN);
+    let cap_e = b.emit_local(l_cap, tr(ptr_i32), SPAN);
+    let cap_rd = b.emit_read_ptr(cap_e, tr(TermId::I32), SPAN);
+    let clos_e = b.emit_closure(
+        &[],
+        &[CaptureSpec {
+            binding: l_cap,
+            ty: tr(ptr_i32),
+            initializer: x_ref,
+        }],
+        cap_rd,
+        tr(clos_ptr_ty),
+        SPAN,
+    );
+    let var = b.emit_variant(wrap_enum_decl, 0, &[clos_e], tr(wrap_enum_ty), SPAN);
+    let root = b.emit_block(&[let_x], var, tr(wrap_enum_ty), SPAN);
+    attach_body(&fcu, esc_enum, b.finish(root));
+
+    let diag = verify_unit(&mut pt, VerifyKey::Decl(esc_enum), &provider)
+        .expect_err("enum-wrapped closure capturing local ptr must fail with E7306");
+    assert_eq!(
+        fcu.diags.get(diag).unwrap().code,
+        Some(diag_code::LOCAL_ADDRESS_ESCAPE)
+    );
+
+    // 5. Positive: closure capturing a Copy `i32` by value escaping block and invoked -> passes!
+    let copy_clos_ok = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "copy_closure_ok",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(copy_clos_ok, ContractBoundary::Private);
+    let l_f = b.push_local(LocalMeta::new(
+        tr(clos_copy_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_x = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let l_cap = b.push_local(LocalMeta::new(
+        tr(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        3,
+    ));
+    let lit = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let let_x = b.emit_let(l_x, lit, tr(TermId::UNIT), SPAN);
+    let x_e = b.emit_local(l_x, tr(TermId::I32), SPAN);
+    let cap_e = b.emit_local(l_cap, tr(TermId::I32), SPAN);
+    let clos_e = b.emit_closure(
+        &[],
+        &[CaptureSpec {
+            binding: l_cap,
+            ty: tr(TermId::I32),
+            initializer: x_e,
+        }],
+        cap_e,
+        tr(clos_copy_ty),
+        SPAN,
+    );
+    let inner_blk = b.emit_block(&[let_x], clos_e, tr(clos_copy_ty), SPAN);
+    let let_f = b.emit_let(l_f, inner_blk, tr(TermId::UNIT), SPAN);
+    let f_e = b.emit_local(l_f, tr(clos_copy_ty), SPAN);
+    let call_f = b.emit_call_simple(f_e, &[], tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[let_f], call_f, tr(TermId::I32), SPAN);
+    attach_body(&fcu, copy_clos_ok, b.finish(root));
+
+    verify_unit(&mut pt, VerifyKey::Decl(copy_clos_ok), &provider)
+        .expect("Copy-capturing escaping closure must pass cleanly");
+}

@@ -110,7 +110,7 @@ pub trait Iterator {
 
     inline fn filter(
         self,
-        pred: %c fn(*Item) -> bool,
+        pred: %c pure fn(*Item) -> bool,
     ) -> FilterIterator<Self, c> where c: IterationType.vars.Closure {
         FilterIterator<Self, c> { iter: self, pred: pred }
     }
@@ -1747,7 +1747,7 @@ where
 
 pub struct FilterIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.Item) -> bool,
+    pred: %c pure fn(*I.Item) -> bool,
 }
 
 impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1777,9 +1777,9 @@ where
         while true {
             self.iter.as(StepIterator).next() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c fn(*I.Item) -> bool>(self.pred) };
+                    let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) };
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c fn(*I.Item) -> bool>(self.pred, pred) };
+                    unsafe { raw.write<%c pure fn(*I.Item) -> bool>(self.pred, pred) };
                     if keep {
                         return val;
                     }
@@ -1800,9 +1800,9 @@ where
         while true {
             self.iter.as(DoubleEndedIterator).next_back() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c fn(*I.Item) -> bool>(self.pred) };
+                    let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) };
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c fn(*I.Item) -> bool>(self.pred, pred) };
+                    unsafe { raw.write<%c pure fn(*I.Item) -> bool>(self.pred, pred) };
                     if keep {
                         return val;
                     }

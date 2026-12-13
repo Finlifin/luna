@@ -142,7 +142,7 @@ fn collect_value_type_params(
     out: &mut SmallVec<[TermId; 4]>,
 ) {
     use semantic_pool::TermData;
-    if depth > 6 {
+    if depth > 8 {
         return;
     }
     match fcu.pool.view(ty) {
@@ -153,12 +153,45 @@ fn collect_value_type_params(
         }
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. }
-        | TermData::Computation { result: inner, .. } => {
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
             collect_value_type_params(fcu, inner, depth + 1, out);
         }
-        TermData::Tuple(elems) => {
+        TermData::ErrorResult { errors, result } => {
+            collect_value_type_params(fcu, result, depth + 1, out);
+            for e in errors {
+                collect_value_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            collect_value_type_params(fcu, result, depth + 1, out);
+            collect_value_type_params(fcu, errors, depth + 1, out);
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => {
+            for e in elems {
+                collect_value_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                collect_value_type_params(fcu, p, depth + 1, out);
+            }
+        }
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            for (_, fty) in fields {
+                collect_value_type_params(fcu, fty, depth + 1, out);
+            }
+        }
+        TermData::Closure { environment, .. } => {
+            for e in environment {
+                collect_value_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::ContextualClosure { context, .. } => {
+            collect_value_type_params(fcu, context, depth + 1, out);
+        }
+        TermData::ClosureContextValue(elems) => {
             for e in elems {
                 collect_value_type_params(fcu, e, depth + 1, out);
             }
@@ -176,7 +209,7 @@ fn collect_value_type_params(
 
 fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], depth: u32) -> bool {
     use semantic_pool::TermData;
-    if depth > 6 {
+    if depth > 8 {
         return false;
     }
     if tparams.contains(&ty) {
@@ -186,14 +219,38 @@ fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], dept
         TermData::Pointer(inner)
         | TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. }
-        | TermData::Computation { result: inner, .. } => {
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
             term_contains_any_tparam(fcu, inner, tparams, depth + 1)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            term_contains_any_tparam(fcu, result, tparams, depth + 1)
+                || errors
+                    .into_iter()
+                    .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            term_contains_any_tparam(fcu, result, tparams, depth + 1)
+                || term_contains_any_tparam(fcu, errors, tparams, depth + 1)
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
             .into_iter()
             .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .into_iter()
+            .any(|p| term_contains_any_tparam(fcu, p, tparams, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .into_iter()
+            .any(|(_, fty)| term_contains_any_tparam(fcu, fty, tparams, depth + 1)),
+        TermData::Closure { environment, .. } => environment
+            .into_iter()
+            .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1)),
+        TermData::ContextualClosure { context, .. } => {
+            term_contains_any_tparam(fcu, context, tparams, depth + 1)
+        }
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
             .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1)),
@@ -370,8 +427,13 @@ fn reanchor_valid_deps(
 #[derive(Clone, Debug)]
 struct TwoGraphState {
     nodes: Vec<ResourceNode>,
-    /// Per-local dependency sets in $G_D$.
+    /// Per-local dependency sets in $G_D$ carried by the local's value.
     local_deps: Vec<DepSet>,
+    /// Per-local `LayoutStable` dependencies for taking the in-place address (`local.ref`) of a
+    /// pattern binding inside an enum variant payload, kept strictly separate from `local_deps` so
+    /// moving/copying a payload value out of an enum (`self match { .occupied(e) => e }`) never
+    /// attaches the enclosing enum slot's `LayoutStable` dependency to the moved-out value.
+    local_slot_layout_deps: Vec<DepSet>,
     /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
     scopes: Vec<SmallVec<[LocalIdx; 8]>>,
     /// Maps `LocalIdx` -> its own `ResourceNodeId` in $G_R$.
@@ -471,6 +533,7 @@ impl TwoGraphState {
 
         let mut local_nodes = Vec::with_capacity(body.locals.len());
         let mut local_deps = vec![DepSet::new(); body.locals.len()];
+        let local_slot_layout_deps = vec![DepSet::new(); body.locals.len()];
         for (i, meta) in body.locals.iter().enumerate() {
             let is_enum = type_is_enum(fcu, meta.ty.core);
             let nid = alloc_node(
@@ -518,6 +581,7 @@ impl TwoGraphState {
         Self {
             nodes,
             local_deps,
+            local_slot_layout_deps,
             scopes: vec![SmallVec::new()],
             local_nodes,
             static_nodes: FxHashMap::default(),
@@ -723,6 +787,16 @@ impl TwoGraphState {
         for i in 0..l {
             union_deps(&mut self.local_deps[i], &other.local_deps[i]);
         }
+        let sl = self
+            .local_slot_layout_deps
+            .len()
+            .min(other.local_slot_layout_deps.len());
+        for i in 0..sl {
+            union_deps(
+                &mut self.local_slot_layout_deps[i],
+                &other.local_slot_layout_deps[i],
+            );
+        }
         self.initialized_statics
             .retain(|d| other.initialized_statics.contains(d));
         self.path_facts.retain(|f| other.path_facts.contains(f));
@@ -845,18 +919,64 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// Returns `true` iff `ty` (or any field/element inside `ty`) has an explicit user `impl Drop`
     /// whose `drop(*self)` dereferences a pointer stored inside `self` (or passes `self` to a call).
     fn type_drop_derefs_stored_pointer(&mut self, ty: TermId, depth: usize) -> bool {
+        let mut visited = SmallVec::<[TermId; 16]>::new();
+        self.type_drop_derefs_stored_pointer_rec(ty, depth, &mut visited)
+    }
+
+    fn type_drop_derefs_stored_pointer_rec(
+        &mut self,
+        ty: TermId,
+        depth: usize,
+        visited: &mut SmallVec<[TermId; 16]>,
+    ) -> bool {
         use semantic_pool::TermData;
-        if depth > 8 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
             return false;
         }
-        match self.pt.fcu.pool.view(ty) {
-            TermData::Optional(inner) | TermData::Lift(inner) => {
-                self.type_drop_derefs_stored_pointer(inner, depth + 1)
+        if visited.contains(&ty) {
+            return false;
+        }
+        visited.push(ty);
+        let res = match self.pt.fcu.pool.view(ty) {
+            TermData::Optional(inner)
+            | TermData::Lift(inner)
+            | TermData::Computation { result: inner, .. }
+            | TermData::TypeCore { body: inner, .. }
+            | TermData::RefinedTrait { base: inner, .. } => {
+                self.type_drop_derefs_stored_pointer_rec(inner, depth + 1, visited)
             }
-            TermData::Tuple(elems) => elems
+            TermData::ErrorResult { errors, result } => {
+                self.type_drop_derefs_stored_pointer_rec(result, depth + 1, visited)
+                    || errors
+                        .iter()
+                        .any(|&e| self.type_drop_derefs_stored_pointer_rec(e, depth + 1, visited))
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                self.type_drop_derefs_stored_pointer_rec(result, depth + 1, visited)
+                    || self.type_drop_derefs_stored_pointer_rec(errors, depth + 1, visited)
+            }
+            TermData::Tuple(elems)
+            | TermData::ValTuple(elems)
+            | TermData::ClosureContextValue(elems) => elems
                 .iter()
-                .any(|&e| self.type_drop_derefs_stored_pointer(e, depth + 1)),
-            TermData::Nominal { decl, .. } => {
+                .any(|&e| self.type_drop_derefs_stored_pointer_rec(e, depth + 1, visited)),
+            TermData::ValListConcat { parts, .. } => parts
+                .iter()
+                .any(|&p| self.type_drop_derefs_stored_pointer_rec(p, depth + 1, visited)),
+            TermData::Record(fields) | TermData::ValRecord(fields) => fields
+                .iter()
+                .any(|&(_, fty)| self.type_drop_derefs_stored_pointer_rec(fty, depth + 1, visited)),
+            TermData::Closure { environment, .. } => environment
+                .iter()
+                .any(|&e| self.type_drop_derefs_stored_pointer_rec(e, depth + 1, visited)),
+            TermData::ContextualClosure { context, .. } => {
+                self.type_drop_derefs_stored_pointer_rec(context, depth + 1, visited)
+            }
+            TermData::NormalForm { args, .. } => args
+                .iter()
+                .any(|&a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited)),
+            TermData::Nominal { decl, args } => {
+                let mut found = false;
                 if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait {
                     let impl_decls = self
                         .pt
@@ -905,7 +1025,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     ExprView::ReadPtr(ptr)
                                     | ExprView::WritePtr { pointer: ptr, .. } => {
                                         if !is_direct_self_slot(ptr) {
-                                            return true;
+                                            found = true;
+                                            break;
                                         }
                                     }
                                     _ => {}
@@ -926,12 +1047,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .and_then(|sid| self.pt.fcu.summaries.get(*sid))
                                 .and_then(|s| MemoryEffect::from_u8(s.memory_effect));
                             if !matches!(drop_mem, Some(MemoryEffect::None)) {
-                                return true;
+                                found = true;
                             }
                         }
                     }
                 }
-                if let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0) {
+                if !found {
+                    found = args
+                        .iter()
+                        .any(|&a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited));
+                }
+                if !found && let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0) {
                     if !hdr.fields.is_empty() {
                         let field_tys: SmallVec<[TermId; 8]> = self
                             .pt
@@ -942,16 +1068,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             .map(|pair| TermId(pair[1]))
                             .collect();
                         for fty in field_tys {
-                            if self.type_drop_derefs_stored_pointer(fty, depth + 1) {
-                                return true;
+                            if self.type_drop_derefs_stored_pointer_rec(fty, depth + 1, visited) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found && !hdr.variants.is_empty() {
+                        let words = self.pt.fcu.pool.extra_slice(hdr.variants).to_vec();
+                        let mut i = 1usize;
+                        'variants: while i + 2 < words.len() {
+                            let fcount = words[i + 2] as usize;
+                            i += 3;
+                            for _ in 0..fcount {
+                                if i + 1 < words.len()
+                                    && self.type_drop_derefs_stored_pointer_rec(
+                                        TermId(words[i + 1]),
+                                        depth + 1,
+                                        visited,
+                                    )
+                                {
+                                    found = true;
+                                    break 'variants;
+                                }
+                                i += 2;
                             }
                         }
                     }
                 }
-                false
+                found
             }
             _ => false,
-        }
+        };
+        visited.pop();
+        res
     }
 
     fn emit_error_with_notes(
@@ -1693,10 +1843,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn verify_return_deps(&mut self, state: &TwoGraphState, deps: &[ViewDep], ret_expr: ExprId) {
-        let diag_ret_expr = self.tail_return_expr(ret_expr);
+        // `ExprView::Return(val)` itself has type `TermId::NEVER`; inspect the returned value
+        // expression `val` so explicit `return ...` and `!` propagation check the real return type.
+        let value_expr = if ret_expr.is_some()
+            && ret_expr.index() < self.body.node_count()
+            && let ExprView::Return(val) = self.body.expr_view(ret_expr)
+            && val.is_some()
+        {
+            val
+        } else {
+            ret_expr
+        };
+        let diag_ret_expr = self.tail_return_expr(value_expr);
         let diag_ret_span = self.expr_span(diag_ret_expr);
-        let ret_ty = if ret_expr.is_some() && ret_expr.index() < self.body.tys.cores.len() {
-            self.body.tys.cores[ret_expr.index()]
+        let ret_ty = if value_expr.is_some() && value_expr.index() < self.body.tys.cores.len() {
+            self.body.tys.cores[value_expr.index()]
         } else {
             TermId::VOID
         };
@@ -1935,20 +2096,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             // ── Locals ──────────────────────────────────────────────────────
-            ExprView::Local(local) => {
-                let mut deps = state
-                    .local_deps
-                    .get(local.index())
-                    .cloned()
-                    .unwrap_or_default();
-                let is_ptr_or_view = self.body.locals.get(local.index()).is_some_and(|m| {
-                    type_is_pointer(self.pt.fcu, m.ty.core) || m.ty.core == TermId::STR
-                });
-                if !is_ptr_or_view {
-                    deps.retain(|d| d.strength != DepStrength::LayoutStable);
-                }
-                deps
-            }
+            ExprView::Local(local) => state
+                .local_deps
+                .get(local.index())
+                .cloned()
+                .unwrap_or_default(),
 
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
@@ -1991,9 +2143,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             } => {
                 let scrutinee_deps = self.eval_expr(state, value);
                 let scrutinee_node = self.resolve_expr_local_node(state, value);
-                let scrutinee_is_ptr = value.is_some()
-                    && value.index() < self.body.node_count()
-                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
+                let scrutinee_ty = if value.is_some() && value.index() < self.body.node_count() {
+                    self.body.ty(value).core
+                } else {
+                    TermId::ANY_TYPE
+                };
+                let scrutinee_is_ptr = type_is_pointer(self.pt.fcu, scrutinee_ty);
                 if state.diverged {
                     return DepSet::new();
                 }
@@ -2005,6 +2160,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_node,
                     scrutinee_is_ptr,
                     false,
+                    scrutinee_ty,
                     expr,
                 );
                 if guard.is_some() {
@@ -2126,9 +2282,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             } => {
                 let scrutinee_deps = self.eval_expr(state, value);
                 let scrutinee_node = self.resolve_expr_local_node(state, value);
-                let scrutinee_is_ptr = value.is_some()
-                    && value.index() < self.body.node_count()
-                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
+                let scrutinee_ty = if value.is_some() && value.index() < self.body.node_count() {
+                    self.body.ty(value).core
+                } else {
+                    TermId::ANY_TYPE
+                };
+                let scrutinee_is_ptr = type_is_pointer(self.pt.fcu, scrutinee_ty);
                 if scrutinee_is_ptr {
                     for dep in &scrutinee_deps {
                         self.check_dep_valid(state, dep, expr);
@@ -2154,6 +2313,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         false,
+                        scrutinee_ty,
                         expr,
                     );
                     if arm.guard.is_some() {
@@ -2208,7 +2368,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Return(val) => {
                 let ret_deps = self.eval_expr(state, val);
                 if !state.diverged {
-                    self.verify_return_deps(state, &ret_deps, expr);
+                    let ret_expr = if val.is_some() { val } else { expr };
+                    self.verify_return_deps(state, &ret_deps, ret_expr);
                 }
                 state.diverged = true;
                 DepSet::new()
@@ -2245,14 +2406,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                         }
-                        let layout_deps: DepSet = existing
-                            .iter()
-                            .cloned()
-                            .filter(|d| d.strength == DepStrength::LayoutStable)
-                            .collect();
-                        if !layout_deps.is_empty() {
-                            return layout_deps;
-                        }
+                    }
+                    if let Some(slot_layout) =
+                        state.local_slot_layout_deps.get(local.index()).cloned()
+                        && !slot_layout.is_empty()
+                    {
+                        return slot_layout;
                     }
                     let nid = state.local_nodes[local.index()];
                     let node = &state.nodes[nid.0 as usize];
@@ -2723,9 +2882,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 arguments,
                 ..
             } => {
-                self.eval_expr(state, receiver);
+                let recv_deps = self.eval_expr(state, receiver);
+                for dep in &recv_deps {
+                    self.check_dep_valid(state, dep, expr);
+                }
                 for arg in arguments.iter() {
-                    self.eval_expr(state, arg.value);
+                    let adeps = self.eval_expr(state, arg.value);
+                    for dep in &adeps {
+                        self.check_dep_valid(state, dep, expr);
+                    }
                 }
                 self.output.has_dynamic_call = true;
                 self.output.clears_terminates = true;
@@ -3630,6 +3795,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // A value typed `pure fn(...) -> ...` is statically guaranteed pure (no `system()`,
             // no global writes — at most `ArgMemRead` / `P4` over its pointer/view arguments).
             let callee_deps = self.eval_expr(state, callee_expr);
+            if !self.effect_comp_borrowed.is_empty() {
+                for dep in &callee_deps {
+                    for set in &mut self.effect_comp_borrowed {
+                        set.insert(dep.node);
+                    }
+                }
+            }
+            // Validate all captured views held by the closure / indirect callee (`Alive` & `LayoutStable`).
+            for dep in &callee_deps {
+                self.check_dep_valid(state, dep, call_expr);
+            }
             // Validate all argument views passed into the indirect/closure call.
             for deps in arg_deps {
                 for dep in deps {
@@ -4482,43 +4658,56 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         scrutinee_node: Option<ResourceNodeId>,
         scrutinee_is_ptr: bool,
         inside_variant: bool,
+        scrutinee_ty: TermId,
         site: ExprId,
     ) {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
         }
         match self.body.pat_view(pat) {
-            PatView::Observe { local, inner } => {
+            PatView::Observe { local, inner } | PatView::Binding { local, inner } => {
                 state.declare_local(local, site);
                 let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
-                // Observing an enum variant payload in-place ALWAYS depends on the enclosing
-                // enum node's `LayoutStable` epoch (even through `e.ref match` or a pointer local)!
+                let mut slot_layout_deps = DepSet::new();
+                // Any pattern binding inside an enum variant has an in-place address tied to the
+                // enclosing enum node's `LayoutStable` epoch (`n.ref` -> `E7303` on enum overwrite).
+                // When matching through a pointer (`e.ref match { .S(s) => ... }`), the bound
+                // value itself views the enum payload in-place so `local_deps` also carries
+                // `LayoutStable`; when matching by value (`e match { .v(x) => x }`), moving `x`
+                // out detaches it from `e`'s slot while `x.ref` still sees `slot_layout_deps`.
                 if inside_variant {
-                    for dep in &mut deps {
-                        if let Some(node) = state.nodes.get(dep.node.0 as usize) {
-                            dep.strength = DepStrength::LayoutStable;
-                            dep.layout_epoch = node.layout_epoch;
+                    if scrutinee_is_ptr {
+                        for dep in &mut deps {
+                            if let Some(node) = state.nodes.get(dep.node.0 as usize) {
+                                dep.strength = DepStrength::LayoutStable;
+                                dep.layout_epoch = node.layout_epoch;
+                            }
                         }
+                        union_deps(&mut slot_layout_deps, &deps);
                     }
-                    if let Some(nid) = scrutinee_node {
-                        if let Some(node) = state.nodes.get(nid.0 as usize) {
-                            insert_dep(
-                                &mut deps,
-                                ViewDep {
-                                    node: nid,
-                                    generation: node.generation,
-                                    interior_generation: None,
-                                    layout_epoch: node.layout_epoch,
-                                    field: FootprintEntry::WHOLE_SLOT,
-                                    strength: DepStrength::LayoutStable,
-                                    origin_expr: site,
-                                },
-                            );
+                    if let Some(nid) = scrutinee_node
+                        && let Some(node) = state.nodes.get(nid.0 as usize)
+                    {
+                        let layout_dep = ViewDep {
+                            node: nid,
+                            generation: node.generation,
+                            interior_generation: None,
+                            layout_epoch: node.layout_epoch,
+                            field: FootprintEntry::WHOLE_SLOT,
+                            strength: DepStrength::LayoutStable,
+                            origin_expr: site,
+                        };
+                        insert_dep(&mut slot_layout_deps, layout_dep.clone());
+                        if scrutinee_is_ptr {
+                            insert_dep(&mut deps, layout_dep);
                         }
                     }
                 }
                 if let Some(slot) = state.local_deps.get_mut(local.index()) {
                     *slot = deps;
+                }
+                if let Some(slot) = state.local_slot_layout_deps.get_mut(local.index()) {
+                    *slot = slot_layout_deps;
                 }
                 if inner.is_some() {
                     self.bind_pattern_deps(
@@ -4528,52 +4717,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
-                        site,
-                    );
-                }
-            }
-            PatView::Binding { local, inner } => {
-                state.declare_local(local, site);
-                let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
-                // Any pattern binding inside an enum variant carries a `LayoutStable` dependency
-                // on the enclosing enum (or struct-wrapped enum field) node so overwriting the
-                // enum triggers `E7303 LayoutInvalidated`!
-                let _ = scrutinee_is_ptr;
-                if inside_variant {
-                    for dep in &mut deps {
-                        if let Some(node) = state.nodes.get(dep.node.0 as usize) {
-                            dep.strength = DepStrength::LayoutStable;
-                            dep.layout_epoch = node.layout_epoch;
-                        }
-                    }
-                    if let Some(nid) = scrutinee_node {
-                        if let Some(node) = state.nodes.get(nid.0 as usize) {
-                            insert_dep(
-                                &mut deps,
-                                ViewDep {
-                                    node: nid,
-                                    generation: node.generation,
-                                    interior_generation: None,
-                                    layout_epoch: node.layout_epoch,
-                                    field: FootprintEntry::WHOLE_SLOT,
-                                    strength: DepStrength::LayoutStable,
-                                    origin_expr: site,
-                                },
-                            );
-                        }
-                    }
-                }
-                if let Some(slot) = state.local_deps.get_mut(local.index()) {
-                    *slot = deps;
-                }
-                if inner.is_some() {
-                    self.bind_pattern_deps(
-                        state,
-                        inner,
-                        scrutinee_deps,
-                        scrutinee_node,
-                        scrutinee_is_ptr,
-                        inside_variant,
+                        scrutinee_ty,
                         site,
                     );
                 }
@@ -4587,17 +4731,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         true,
+                        TermId::ANY_TYPE,
                         site,
                     );
                 }
             }
             PatView::ErrorResult { label, inner } => {
-                if label.is_some() {
-                    // Error branch of `&view !Err T`: return-value memory-view dependencies
-                    // qualify the success (`Ok`) value, never the error (`Err`) branch
-                    // (Issue 0005 #12).
-                    self.bind_pattern_deps(state, inner, &[], None, false, inside_variant, site);
+                let (branch_ty, branch_may_carry_dep) = if let Some(lbl_ty) = label.get() {
+                    if lbl_ty != TermId::ANY_TYPE {
+                        let carries = type_may_carry_view(self.pt.fcu, lbl_ty)
+                            || type_may_contain_closure(self.pt.fcu, lbl_ty, 0)
+                            || is_opaque_type_param(self.pt.fcu, lbl_ty);
+                        (lbl_ty, carries)
+                    } else {
+                        // Catch-all `error err => ...`: inspect the scrutinee's error row.
+                        let carries = error_result_errors_may_carry_dep(self.pt.fcu, scrutinee_ty);
+                        (TermId::ANY_TYPE, carries)
+                    }
                 } else {
+                    // Success (`Ok`) branch: inspect the scrutinee's `result` type.
+                    let ok_ty = match self.pt.fcu.pool.view(scrutinee_ty) {
+                        semantic_pool::TermData::ErrorResult { result, .. }
+                        | semantic_pool::TermData::DeferredErrorResult { result, .. } => result,
+                        _ => TermId::ANY_TYPE,
+                    };
+                    let carries = ok_ty == TermId::ANY_TYPE
+                        || type_may_carry_view(self.pt.fcu, ok_ty)
+                        || type_may_contain_closure(self.pt.fcu, ok_ty, 0)
+                        || is_opaque_type_param(self.pt.fcu, ok_ty);
+                    (ok_ty, carries)
+                };
+                if branch_may_carry_dep {
                     self.bind_pattern_deps(
                         state,
                         inner,
@@ -4605,11 +4769,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
+                        branch_ty,
+                        site,
+                    );
+                } else {
+                    // This branch's payload type cannot carry borrowed views or closures
+                    // (e.g. `MyErr.Boom` in `&self !MyErr ?*u8`, Issue 0005 #12), so do not
+                    // pollute it with view provenance belonging to the other branch.
+                    self.bind_pattern_deps(
+                        state,
+                        inner,
+                        &[],
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        branch_ty,
                         site,
                     );
                 }
             }
-            PatView::OptionalPresent(inner) | PatView::Remap { pattern: inner, .. } => {
+            PatView::OptionalPresent(inner) => {
+                let inner_ty = match self.pt.fcu.pool.view(scrutinee_ty) {
+                    semantic_pool::TermData::Optional(t) => t,
+                    _ => TermId::ANY_TYPE,
+                };
                 self.bind_pattern_deps(
                     state,
                     inner,
@@ -4617,6 +4800,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_node,
                     scrutinee_is_ptr,
                     inside_variant,
+                    inner_ty,
+                    site,
+                );
+            }
+            PatView::Remap { pattern: inner, .. } => {
+                self.bind_pattern_deps(
+                    state,
+                    inner,
+                    scrutinee_deps,
+                    scrutinee_node,
+                    scrutinee_is_ptr,
+                    inside_variant,
+                    scrutinee_ty,
                     site,
                 );
             }
@@ -4636,6 +4832,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
+                        TermId::ANY_TYPE,
                         site,
                     );
                 }
@@ -4649,6 +4846,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_node,
                         scrutinee_is_ptr,
                         inside_variant,
+                        TermId::ANY_TYPE,
                         site,
                     );
                 }
@@ -4661,6 +4859,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_node,
                     scrutinee_is_ptr,
                     inside_variant,
+                    scrutinee_ty,
                     site,
                 );
                 self.eval_expr(state, condition);
@@ -4673,10 +4872,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_node,
                     scrutinee_is_ptr,
                     inside_variant,
+                    scrutinee_ty,
                     site,
                 );
                 let next_deps = self.eval_expr(state, value);
-                self.bind_pattern_deps(state, next, &next_deps, None, false, false, site);
+                let next_ty = if value.is_some() && value.index() < self.body.node_count() {
+                    self.body.ty(value).core
+                } else {
+                    TermId::ANY_TYPE
+                };
+                self.bind_pattern_deps(state, next, &next_deps, None, false, false, next_ty, site);
             }
             _ => {}
         }
@@ -5859,20 +6064,90 @@ pub fn verify_memory_effects(
     verifier.output
 }
 
-/// Returns `true` iff a value of type `ty` can carry a memory view (pointer, `str`, `MemoryView`,
-/// closure, trait object, polymorphic type parameter, or aggregate containing one). Plain scalar
-/// primitives (`bool`, `char`, `i8..i128`, `u8..u128`, `isize`, `usize`, `f16..f64`, `BitVec`,
-/// `Symbol`, `void`, `Never`, `Type`) NEVER carry memory views.
-fn type_may_carry_view(fcu: &fcu::Fcu, ty: TermId) -> bool {
-    type_may_carry_view_inner(fcu, ty, 0)
+#[inline]
+fn is_opaque_type_param(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    matches!(
+        fcu.pool.view(ty),
+        semantic_pool::TermData::Bound { .. } | semantic_pool::TermData::Rigid { .. }
+    )
 }
 
-fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
-    use semantic_pool::{Primitive, TermData};
-    if depth > 12 {
+/// Returns `true` iff any error member of an `ErrorResult` / `DeferredErrorResult` scrutinee
+/// may carry a borrowed view, pointer, closure, or opaque generic type parameter.
+fn error_result_errors_may_carry_dep(fcu: &fcu::Fcu, scrutinee_ty: TermId) -> bool {
+    use semantic_pool::TermData;
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    match fcu.pool.view(scrutinee_ty) {
+        TermData::ErrorResult { errors, .. } => errors.iter().any(|&e| {
+            type_may_carry_view_inner(fcu, e, 0, &mut visited)
+                || type_may_contain_closure_inner(fcu, e, 0, &mut visited)
+                || is_opaque_type_param(fcu, e)
+        }),
+        TermData::DeferredErrorResult { errors, .. } => {
+            deferred_error_row_may_carry_view(fcu, errors, 0, &mut visited)
+                || deferred_error_row_may_contain_closure(fcu, errors, 0, &mut visited)
+        }
+        _ => true,
+    }
+}
+
+/// Inspect a `DeferredErrorResult.errors` term: recurse through concrete comptime error-row lists
+/// (`ValTuple`, `Tuple`, `ValListConcat`) and conservatively return `true` for open/unresolved
+/// error rows (`Bound`, `Rigid`, `ComptimeCall`, `AssociatedType`, `Hole`, etc.).
+fn deferred_error_row_may_carry_view(
+    fcu: &fcu::Fcu,
+    errors: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 16 {
         return true;
     }
-    match fcu.pool.view(ty) {
+    match fcu.pool.view(errors) {
+        TermData::ValUnit => false,
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| deferred_error_row_may_carry_view(fcu, p, depth + 1, visited)),
+        TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::Hole { .. }
+        | TermData::ComptimeCall { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::AssociatedTypeCall { .. }
+        | TermData::FieldType { .. }
+        | TermData::VariantFieldType { .. } => true,
+        _ => type_may_carry_view_inner(fcu, errors, depth + 1, visited),
+    }
+}
+
+/// Returns `true` iff a value of type `ty` can carry a memory view (pointer, `str`, `MemoryView`,
+/// concrete view-capturing closure, trait object, or aggregate/error-result containing one). Plain
+/// scalar primitives (`bool`, `char`, `i8..i128`, `u8..u128`, `isize`, `usize`, `f16..f64`,
+/// `BitVec`, `Symbol`, `void`, `Never`, `Type`) NEVER carry memory views.
+fn type_may_carry_view(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_may_carry_view_inner(fcu, ty, 0, &mut visited)
+}
+
+fn type_may_carry_view_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 16 {
+        return true;
+    }
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
         TermData::Primitive(
             Primitive::Bool
             | Primitive::Char
@@ -5904,21 +6179,52 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
             | Primitive::BitVec(_)
             | Primitive::Continuation,
         ) => false,
-        TermData::Optional(inner) | TermData::Lift(inner) => {
-            type_may_carry_view_inner(fcu, inner, depth + 1)
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_may_carry_view_inner(fcu, inner, depth + 1, visited)
         }
-        TermData::ErrorResult { result, .. }
-        | TermData::DeferredErrorResult { result, .. }
-        | TermData::Computation { result, .. } => type_may_carry_view_inner(fcu, result, depth + 1),
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_may_carry_view_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_carry_view_inner(fcu, result, depth + 1, visited)
+                || deferred_error_row_may_carry_view(fcu, errors, depth + 1, visited)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .iter()
-            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1)),
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_may_carry_view_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited)),
         TermData::Pointer(_)
         | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
         | TermData::TraitObject { .. } => true,
-        // Owned closures passed by value move ownership into combinators (`OnceWith`, `Successors`),
-        // rather than borrowing the caller's stack frame via an undeclared `&param` view.
-        TermData::Closure { .. } | TermData::ContextualClosure { .. } => false,
+        // Concrete closures carry a view iff any captured environment type can carry a view.
+        // Polymorphic closure context variables (`%c fn() -> T` in `OnceWithIter<T, c>`,
+        // `SuccessorsIter`, etc.) remain `false` (analogous to `Bound`/`Rigid` type parameters).
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
+        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
+            TermData::ClosureContextValue(elems)
+            | TermData::Tuple(elems)
+            | TermData::ValTuple(elems) => elems
+                .iter()
+                .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
+            TermData::Record(fields) | TermData::ValRecord(fields) => fields
+                .iter()
+                .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited)),
+            _ => false,
+        },
         TermData::Nominal { decl, args } => {
             if fcu.protocols.async_handle_type == Some(decl)
                 || fcu
@@ -5926,50 +6232,47 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
                     .meta(decl)
                     .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
             {
-                return true;
-            }
-            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                true
+            } else if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let mut carries = false;
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     // Encoded as flat `[(name_sym, ty_term)*]` pairs (see `encode_synth_fields`).
                     for pair in words.chunks_exact(2) {
                         let fty = TermId(pair[1]);
-                        if type_may_carry_view_inner(fcu, fty, depth + 1) {
-                            return true;
+                        if type_may_carry_view_inner(fcu, fty, depth + 1, visited) {
+                            carries = true;
+                            break;
                         }
                     }
-                    return args
-                        .iter()
-                        .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
                 }
-                if hdr.variants.is_empty() {
-                    // Zero-sized struct/nominal with no fields and no variants (e.g. `DefaultAllocator`, `TypeMarker`).
-                    return args
-                        .iter()
-                        .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
-                }
-                // Enum with variants: encoded as `[variant_count, (name_sym, shape, field_count, (fname, fty)*)*]`.
-                let words = fcu.pool.extra_slice(hdr.variants);
-                let mut i = 1usize;
-                while i + 2 < words.len() {
-                    let fcount = words[i + 2] as usize;
-                    i += 3;
-                    for _ in 0..fcount {
-                        if i + 1 < words.len() {
-                            let fty = TermId(words[i + 1]);
-                            if type_may_carry_view_inner(fcu, fty, depth + 1) {
-                                return true;
+                if !carries && !hdr.variants.is_empty() {
+                    // Enum with variants: `[variant_count, (name_sym, shape, field_count, (fname, fty)*)*]`.
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                let fty = TermId(words[i + 1]);
+                                if type_may_carry_view_inner(fcu, fty, depth + 1, visited) {
+                                    carries = true;
+                                    break 'variants;
+                                }
                             }
+                            i += 2;
                         }
-                        i += 2;
                     }
                 }
-                return args
-                    .iter()
-                    .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
+                carries
+                    || args
+                        .iter()
+                        .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1, visited))
+            } else {
+                // Conservatively true if nominal header isn't loaded yet.
+                true
             }
-            // Conservatively true if nominal header isn't loaded yet.
-            true
         }
         // Normal-form type constructors (`Slice<T>`, `Tuple<A, B>`, `Array<T, N>`, etc.):
         // `Slice<T>` always carries a borrowed pointer view; other constructors carry a view
@@ -5980,17 +6283,11 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
                 .meta(head)
                 .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
             {
-                return true;
+                true
+            } else {
+                args.iter()
+                    .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1, visited))
             }
-            if args.len() == 1 {
-                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1));
-                }
-            }
-            args.iter()
-                .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1))
         }
         // Owned generic type parameters (`T`) and comptime value arguments (`4` in `Array<u8, 4>`)
         // never carry a runtime borrowed memory view.
@@ -6010,7 +6307,9 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::ValString(_)
         | TermData::ValSymbol(_) => false,
         _ => true,
-    }
+    };
+    visited.pop();
+    res
 }
 
 /// Returns `true` iff compound type `haystack` strictly contains `needle` (`Bound`/`Rigid`)
@@ -6027,18 +6326,18 @@ fn term_strictly_contains(fcu: &fcu::Fcu, haystack: TermId, needle: TermId, dept
         TermData::Optional(inner)
         | TermData::Lift(inner)
         | TermData::Pointer(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. } => contains(inner),
-        TermData::Tuple(elems) => elems.iter().any(|&e| contains(e)),
-        TermData::Record(fields) => fields.iter().any(|&(_, fty)| contains(fty)),
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1
-                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
-            {
-                return elems.iter().any(|&e| contains(e));
-            }
-            args.iter().any(|&a| contains(a))
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. } => contains(inner),
+        TermData::ErrorResult { errors, result } => {
+            contains(result) || errors.iter().any(|&e| contains(e))
         }
+        TermData::DeferredErrorResult { errors, result } => contains(result) || contains(errors),
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems.iter().any(|&e| contains(e)),
+        TermData::ValListConcat { parts, .. } => parts.iter().any(|&p| contains(p)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            fields.iter().any(|&(_, fty)| contains(fty))
+        }
+        TermData::NormalForm { args, .. } => args.iter().any(|&a| contains(a)),
         TermData::Nominal { args, .. } => args.iter().any(|&a| contains(a)),
         _ => false,
     }
@@ -6123,24 +6422,32 @@ fn type_contains_aliasing_subobject(
     match fcu.pool.view(container) {
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. } => {
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. } => {
             type_contains_aliasing_subobject(fcu, inner, target, depth + 1)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_contains_aliasing_subobject(fcu, result, target, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_contains_aliasing_subobject(fcu, e, target, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_contains_aliasing_subobject(fcu, result, target, depth + 1)
+                || type_contains_aliasing_subobject(fcu, errors, target, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .iter()
             .any(|&e| type_contains_aliasing_subobject(fcu, e, target, depth + 1)),
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1
-                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
-            {
-                return elems
-                    .iter()
-                    .any(|&e| type_contains_aliasing_subobject(fcu, e, target, depth + 1));
-            }
-            args.iter()
-                .any(|&a| type_contains_aliasing_subobject(fcu, a, target, depth + 1))
-        }
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_contains_aliasing_subobject(fcu, p, target, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_contains_aliasing_subobject(fcu, fty, target, depth + 1)),
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_contains_aliasing_subobject(fcu, a, target, depth + 1)),
         TermData::Nominal { decl, args } => {
             let subst_field = |fty: TermId| -> TermId {
                 match fcu.pool.view(fty) {
@@ -6293,25 +6600,30 @@ fn container_owns_buffer_of_elem(
     match fcu.pool.view(resolved) {
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. } => {
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. } => {
             container_owns_buffer_of_elem(fcu, inner, target, env, depth + 1)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            container_owns_buffer_of_elem(fcu, result, target, env, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| container_owns_buffer_of_elem(fcu, e, target, env, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            container_owns_buffer_of_elem(fcu, result, target, env, depth + 1)
+                || container_owns_buffer_of_elem(fcu, errors, target, env, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .iter()
             .any(|&e| container_owns_buffer_of_elem(fcu, e, target, env, depth + 1)),
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1
-                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
-            {
-                return elems
-                    .iter()
-                    .any(|&e| container_owns_buffer_of_elem(fcu, e, target, env, depth + 1));
-            }
-            args.iter()
-                .any(|&a| container_owns_buffer_of_elem(fcu, a, target, env, depth + 1))
-        }
-        TermData::Record(fields) => fields
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| container_owns_buffer_of_elem(fcu, p, target, env, depth + 1)),
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| container_owns_buffer_of_elem(fcu, a, target, env, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
             .iter()
             .any(|&(_, fty)| container_owns_buffer_of_elem(fcu, fty, target, env, depth + 1)),
         TermData::Nominal { decl, args } => {
@@ -6397,51 +6709,137 @@ fn container_owns_buffer_of_elem(
 /// may grant mutable write/kill access to its backing resource (pointer, trait object,
 /// opaque type parameter, or aggregate containing a pointer — excludes read-only `str`/scalars).
 fn type_may_mutate_via_arg(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_may_mutate_via_arg_inner(fcu, ty, depth, &mut visited)
+}
+
+fn type_may_mutate_via_arg_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: usize,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
     use semantic_pool::TermData;
-    if depth > 6 {
+    if depth > 12 {
         return true;
     }
     if ty == TermId::ANY_TYPE {
         return true;
     }
-    match fcu.pool.view(ty) {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
         TermData::Pointer(_)
         | TermData::TraitObject { .. }
         | TermData::Bound { .. }
         | TermData::Rigid { .. } => true,
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. } => {
-            type_may_mutate_via_arg(fcu, inner, depth + 1)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_may_mutate_via_arg_inner(fcu, inner, depth + 1, visited)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_may_mutate_via_arg_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_mutate_via_arg_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_mutate_via_arg_inner(fcu, result, depth + 1, visited)
+                || match fcu.pool.view(errors) {
+                    TermData::ValUnit => false,
+                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                        .iter()
+                        .any(|&e| type_may_mutate_via_arg_inner(fcu, e, depth + 1, visited)),
+                    TermData::ValListConcat { parts, .. } => parts
+                        .iter()
+                        .any(|&p| type_may_mutate_via_arg_inner(fcu, p, depth + 1, visited)),
+                    TermData::Bound { .. }
+                    | TermData::Rigid { .. }
+                    | TermData::Hole { .. }
+                    | TermData::ComptimeCall { .. }
+                    | TermData::AssociatedType { .. }
+                    | TermData::AssociatedTypeCall { .. } => true,
+                    _ => type_may_mutate_via_arg_inner(fcu, errors, depth + 1, visited),
+                }
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
             .iter()
-            .any(|&e| type_may_mutate_via_arg(fcu, e, depth + 1)),
+            .any(|&e| type_may_mutate_via_arg_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_may_mutate_via_arg_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_may_mutate_via_arg_inner(fcu, fty, depth + 1, visited)),
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| type_may_mutate_via_arg_inner(fcu, e, depth + 1, visited)),
+        TermData::ContextualClosure { context, .. } => {
+            type_may_mutate_via_arg_inner(fcu, context, depth + 1, visited)
+        }
+        TermData::NormalForm { head, args, .. } => {
+            fcu.decls
+                .meta(head)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
+                || args
+                    .iter()
+                    .any(|&a| type_may_mutate_via_arg_inner(fcu, a, depth + 1, visited))
+        }
         TermData::Nominal { decl, args } => {
-            if args
-                .iter()
-                .any(|&a| type_may_mutate_via_arg(fcu, a, depth + 1))
-            {
-                return true;
-            }
-            if let Some(hdr) = fcu.decls.nominals.get(decl.0)
-                && !hdr.fields.is_empty()
-            {
-                let words = fcu.pool.extra_slice(hdr.fields);
-                for pair in words.chunks_exact(2) {
-                    let fty = TermId(pair[1]);
-                    if !matches!(fcu.pool.view(fty), TermData::Bound { .. })
-                        && type_may_mutate_via_arg(fcu, fty, depth + 1)
-                    {
-                        return true;
+            let mut mutates = fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
+                || args
+                    .iter()
+                    .any(|&a| type_may_mutate_via_arg_inner(fcu, a, depth + 1, visited));
+            if !mutates && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if !matches!(fcu.pool.view(fty), TermData::Bound { .. })
+                            && type_may_mutate_via_arg_inner(fcu, fty, depth + 1, visited)
+                        {
+                            mutates = true;
+                            break;
+                        }
+                    }
+                }
+                if !mutates && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                let fty = TermId(words[i + 1]);
+                                if !matches!(fcu.pool.view(fty), TermData::Bound { .. })
+                                    && type_may_mutate_via_arg_inner(fcu, fty, depth + 1, visited)
+                                {
+                                    mutates = true;
+                                    break 'variants;
+                                }
+                            }
+                            i += 2;
+                        }
                     }
                 }
             }
-            false
+            mutates
         }
         _ => false,
-    }
+    };
+    visited.pop();
+    res
 }
 
 /// Returns `true` iff a callable type `ty` may carry an opaque captured closure environment
@@ -6465,127 +6863,250 @@ fn callable_may_have_closure_env(fcu: &fcu::Fcu, ty: TermId) -> bool {
 /// Returns `true` iff overwriting a local/place of type `ty` may drop an owned resource
 /// (such as `String`, `Vec<T>`, `Box<T>`, or an aggregate containing one).
 fn type_may_own_drop_resource(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_may_own_drop_resource_inner(fcu, ty, depth, &mut visited)
+}
+
+fn type_may_own_drop_resource_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: usize,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
     use semantic_pool::TermData;
-    if depth > 6 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
         return false;
     }
-    match fcu.pool.view(ty) {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. } => {
-            type_may_own_drop_resource(fcu, inner, depth + 1)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_may_own_drop_resource_inner(fcu, inner, depth + 1, visited)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited)
+                || type_may_own_drop_resource_inner(fcu, errors, depth + 1, visited)
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
             .iter()
-            .any(|&e| type_may_own_drop_resource(fcu, e, depth + 1)),
+            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_may_own_drop_resource_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_may_own_drop_resource_inner(fcu, fty, depth + 1, visited)),
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited)),
+        TermData::ContextualClosure { context, .. } => {
+            type_may_own_drop_resource_inner(fcu, context, depth + 1, visited)
+        }
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited)),
         TermData::Nominal { decl, args } => {
-            if let Some(drop_trait) = fcu.protocols.drop_trait
-                && !fcu
-                    .impl_index
+            let mut owns = fcu.protocols.drop_trait.is_some_and(|drop_trait| {
+                !fcu.impl_index
                     .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl))
                     .is_empty()
-            {
-                return true;
-            }
-            if args
+            }) || args
                 .iter()
-                .any(|&a| type_may_own_drop_resource(fcu, a, depth + 1))
-            {
-                return true;
-            }
-            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited));
+            if !owns && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     for pair in words.chunks_exact(2) {
-                        if type_may_own_drop_resource(fcu, TermId(pair[1]), depth + 1) {
-                            return true;
+                        if type_may_own_drop_resource_inner(
+                            fcu,
+                            TermId(pair[1]),
+                            depth + 1,
+                            visited,
+                        ) {
+                            owns = true;
+                            break;
                         }
                     }
                 }
-                if !hdr.variants.is_empty() {
+                if !owns && !hdr.variants.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.variants);
                     let mut i = 1usize;
-                    while i + 2 < words.len() {
+                    'variants: while i + 2 < words.len() {
                         let fcount = words[i + 2] as usize;
                         i += 3;
                         for _ in 0..fcount {
                             if i + 1 < words.len()
-                                && type_may_own_drop_resource(fcu, TermId(words[i + 1]), depth + 1)
+                                && type_may_own_drop_resource_inner(
+                                    fcu,
+                                    TermId(words[i + 1]),
+                                    depth + 1,
+                                    visited,
+                                )
                             {
-                                return true;
+                                owns = true;
+                                break 'variants;
                             }
                             i += 2;
                         }
                     }
                 }
             }
-            false
+            owns
         }
         TermData::Bound { .. } | TermData::Rigid { .. } => true,
         _ => false,
-    }
+    };
+    visited.pop();
+    res
 }
 
 /// Returns `true` iff a container/aggregate type `ty` can structurally store a borrowed pointer
-/// or view element (e.g. `Vec<*i32>`, `Box<*i32>`, `Holder { ptr: *i32 }`), while returning
-/// `false` for scalar primitives (`usize`, `u32`, `bool`) and byte/scalar containers (`Vec<u8>`,
-/// `String`) whose internal raw heap buffer pointer does NOT store caller stack pointers.
+/// or view element (e.g. `Vec<*i32>`, `Box<*i32>`, `Holder { ptr: *i32 }`, `!PtrErr i32`), while
+/// returning `false` for scalar primitives (`usize`, `u32`, `bool`) and byte/scalar containers
+/// (`Vec<u8>`, `String`) whose internal raw heap buffer pointer does NOT store caller stack
+/// pointers.
 fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_can_hold_pointer_or_view_inner(fcu, ty, depth, &mut visited)
+}
+
+fn type_can_hold_pointer_or_view_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
     use semantic_pool::{Primitive, TermData};
-    if depth > 6 {
+    if depth > 16 {
+        return true;
+    }
+    if visited.contains(&ty) {
         return false;
     }
-    match fcu.pool.view(ty) {
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
         TermData::Pointer(_)
         | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
         | TermData::TraitObject { .. } => true,
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. }
-        | TermData::Computation { result: inner, .. } => {
-            type_can_hold_pointer_or_view(fcu, inner, depth + 1)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_can_hold_pointer_or_view_inner(fcu, inner, depth + 1, visited)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_can_hold_pointer_or_view_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_can_hold_pointer_or_view_inner(fcu, result, depth + 1, visited)
+                || match fcu.pool.view(errors) {
+                    TermData::ValUnit => false,
+                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                        .iter()
+                        .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
+                    TermData::ValListConcat { parts, .. } => parts
+                        .iter()
+                        .any(|&p| type_can_hold_pointer_or_view_inner(fcu, p, depth + 1, visited)),
+                    _ => type_can_hold_pointer_or_view_inner(fcu, errors, depth + 1, visited),
+                }
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
             .iter()
-            .any(|&e| type_can_hold_pointer_or_view(fcu, e, depth + 1)),
-        TermData::Nominal { decl, args } => {
-            if fcu.protocols.async_handle_type == Some(decl) {
-                return true;
-            }
-            if args
+            .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_can_hold_pointer_or_view_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited)),
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
+        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
+            TermData::ClosureContextValue(elems)
+            | TermData::Tuple(elems)
+            | TermData::ValTuple(elems) => elems
                 .iter()
-                .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1))
-            {
-                return true;
-            }
-            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
+            TermData::Record(fields) | TermData::ValRecord(fields) => fields
+                .iter()
+                .any(|&(_, fty)| type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited)),
+            _ => false,
+        },
+        TermData::Nominal { decl, args } => {
+            let mut holds = fcu.protocols.async_handle_type == Some(decl)
+                || fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
+                || args
+                    .iter()
+                    .any(|&a| type_can_hold_pointer_or_view_inner(fcu, a, depth + 1, visited));
+            if !holds && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     for pair in words.chunks_exact(2) {
                         let fty = TermId(pair[1]);
-                        if type_can_hold_pointer_or_view(fcu, fty, depth + 1) {
-                            return true;
+                        if type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited) {
+                            holds = true;
+                            break;
+                        }
+                    }
+                }
+                if !holds && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                let fty = TermId(words[i + 1]);
+                                if type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited)
+                                {
+                                    holds = true;
+                                    break 'variants;
+                                }
+                            }
+                            i += 2;
                         }
                     }
                 }
             }
-            false
+            holds
         }
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1 {
-                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .any(|&e| type_can_hold_pointer_or_view(fcu, e, depth + 1));
-                }
-            }
-            args.iter()
-                .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1))
+        TermData::NormalForm { head, args, .. } => {
+            fcu.decls
+                .meta(head)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Slice")
+                || args
+                    .iter()
+                    .any(|&a| type_can_hold_pointer_or_view_inner(fcu, a, depth + 1, visited))
         }
         _ => false,
-    }
+    };
+    visited.pop();
+    res
 }
 
 /// Returns `true` iff `target` of `AddressOf(target)` evaluates an rvalue temporary (such as a
@@ -6609,27 +7130,142 @@ fn is_rvalue_temp_target(body: BodyIrRef<'_>, target: ExprId) -> bool {
     }
 }
 
-/// Returns `true` iff `ty` is or contains a closure type (used for `E7306` local-address escape
-/// checks when returning a closure that captures a pointer to a local variable).
-fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+/// Inspect a `DeferredErrorResult.errors` term for closure carriers; conservatively returns `true`
+/// for open/unresolved error rows.
+fn deferred_error_row_may_contain_closure(
+    fcu: &fcu::Fcu,
+    errors: TermId,
+    depth: usize,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
     use semantic_pool::TermData;
-    if depth > 8 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+    if depth > 16 {
+        return true;
+    }
+    match fcu.pool.view(errors) {
+        TermData::ValUnit => false,
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_contain_closure_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| deferred_error_row_may_contain_closure(fcu, p, depth + 1, visited)),
+        TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::Hole { .. }
+        | TermData::ComptimeCall { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::AssociatedTypeCall { .. }
+        | TermData::FieldType { .. }
+        | TermData::VariantFieldType { .. } => true,
+        _ => type_may_contain_closure_inner(fcu, errors, depth + 1, visited),
+    }
+}
+
+/// Returns `true` iff `ty` is or structurally contains a closure type (used for `E7306`
+/// local-address escape checks when returning a closure directly or wrapped inside a struct,
+/// enum, tuple, array, record, optional, or error result).
+fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_may_contain_closure_inner(fcu, ty, depth, &mut visited)
+}
+
+fn type_may_contain_closure_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: usize,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 16 {
+        return true;
+    }
+    if ty == TermId::ANY_TYPE || ty == TermId::VOID {
         return false;
     }
-    match fcu.pool.view(ty) {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
         TermData::Closure { .. } | TermData::ContextualClosure { .. } => true,
         TermData::Optional(inner)
         | TermData::Lift(inner)
-        | TermData::ErrorResult { result: inner, .. }
-        | TermData::DeferredErrorResult { result: inner, .. }
-        | TermData::Computation { result: inner, .. } => {
-            type_may_contain_closure(fcu, inner, depth + 1)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_may_contain_closure_inner(fcu, inner, depth + 1, visited)
         }
-        TermData::Tuple(elems) => elems
+        TermData::ErrorResult { errors, result } => {
+            type_may_contain_closure_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_contain_closure_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_contain_closure_inner(fcu, result, depth + 1, visited)
+                || deferred_error_row_may_contain_closure(fcu, errors, depth + 1, visited)
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
             .iter()
-            .any(|&e| type_may_contain_closure(fcu, e, depth + 1)),
+            .any(|&e| type_may_contain_closure_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_may_contain_closure_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_may_contain_closure_inner(fcu, fty, depth + 1, visited)),
+        TermData::Nominal { decl, args } => {
+            if args
+                .iter()
+                .any(|&a| type_may_contain_closure_inner(fcu, a, depth + 1, visited))
+            {
+                true
+            } else if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let mut contains = false;
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if type_may_contain_closure_inner(fcu, fty, depth + 1, visited) {
+                            contains = true;
+                            break;
+                        }
+                    }
+                }
+                if !contains && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                let fty = TermId(words[i + 1]);
+                                if type_may_contain_closure_inner(fcu, fty, depth + 1, visited) {
+                                    contains = true;
+                                    break 'variants;
+                                }
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+                contains
+            } else {
+                // Conservatively true if nominal header isn't loaded yet.
+                true
+            }
+        }
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_may_contain_closure_inner(fcu, a, depth + 1, visited)),
         _ => false,
-    }
+    };
+    visited.pop();
+    res
 }
 
 /// Returns `true` iff `ty` is statically typed as a `pure fn(...)` or `comptime fn(...)`.

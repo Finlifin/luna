@@ -657,7 +657,7 @@ impl Cursor {
         self.cur.read_ptr()
     }
 
-    pub unsafe fn try_ensure(*self, additional: usize) -> ?*u8 {
+    pub unsafe fn try_ensure(*self, additional: usize) -> &self.cur ?*u8 {
         let cur = self.cur.*;
         return cur while self.end.*.byte_diff(cur) >= additional;
         null
