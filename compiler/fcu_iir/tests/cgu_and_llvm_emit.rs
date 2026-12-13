@@ -388,6 +388,13 @@ fn cgu_abi_shared_dedup_and_disk_cache_roundtrip() {
     let ub = lower_mono_unit_with_shape(&mut pt, key_b, &shape_b, body.as_ref(), &summary).unwrap();
 
     let cfg = CguPlannerConfig::default();
+    fcu_iir::symbol::validate_definitions(&[ua.clone(), ub.clone()]).unwrap();
+    let mut conflict = ub.clone();
+    conflict.link_digest[31] ^= 1;
+    assert!(fcu_iir::symbol::validate_definitions(&[ua.clone(), conflict]).is_err());
+    let mut conflict = ub.clone();
+    conflict.content_hash[0] ^= 1;
+    assert!(fcu_iir::symbol::validate_definitions(&[ua.clone(), conflict]).is_err());
     let plan = plan_cgus(&fcu, &[ua.clone(), ub], &cfg);
     assert_eq!(plan.abi_shared_dedup_count, 1);
     assert_eq!(

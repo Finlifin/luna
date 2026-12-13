@@ -1466,6 +1466,8 @@ pub struct IirUnit {
     pub owner_module: ModuleId,
     /// Deterministic cross-thread mangled symbol name.
     pub symbol: String,
+    /// Full FL3 contract retained for collision detection. Process entry wrappers use zero.
+    pub link_digest: [u8; 32],
     /// 256-bit deterministic SHA-256 content hash over canonical unit contents,
     /// types, behavior attrs, callees, vtables, and statics.
     pub content_hash: [u8; 32],

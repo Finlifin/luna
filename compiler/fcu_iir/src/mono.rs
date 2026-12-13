@@ -19,8 +19,8 @@
 use std::collections::VecDeque;
 use std::sync::{OnceLock, RwLock};
 
-use fcu::{DeclAttrBits, DeclId, ExtraSlice, Fcu, GlobalRuntimeId, ModuleId, PackageId, TermId};
-use flurry_hash::{Sha256, hex_encode};
+use fcu::{DeclId, ExtraSlice, Fcu, GlobalRuntimeId, ModuleId, PackageId, TermId};
+use flurry_hash::Sha256;
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{
     RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermData, TermKey, ThreadId,
@@ -723,101 +723,6 @@ pub fn hash_term_u64(pool: &SemanticPool, term: TermId) -> u64 {
     pool.stable_hash(term)
 }
 
-/// Compute a deterministic, cross-thread, valid C/LLVM mangled symbol name for a
-/// [`PhysicalCodegenKey`].
-///
-/// Respects `DeclAttrBits::NO_MANGLE` / `DeclAttrBits::EXPORT_C` for non-generic functions
-/// with empty env ABI. Otherwise produces `_FL_<sanitized_path>_<16hex>`.
-pub fn mangle_physical_symbol(fcu: &Fcu, pkey: &PhysicalCodegenKey) -> String {
-    let raw_name = fcu
-        .cold_meta
-        .decl_path(pkey.decl)
-        .or_else(|| {
-            fcu.decls
-                .meta(pkey.decl)
-                .map(|m| fcu.pool.sym_str(m.name).to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| format!("decl_{}", pkey.decl.0));
-
-    let attrs = fcu
-        .decls
-        .sigs
-        .get(pkey.decl.0)
-        .map(|s| s.attrs)
-        .unwrap_or_default();
-
-    let is_c_abi = fcu
-        .decls
-        .meta(pkey.decl)
-        .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI));
-    let is_unmangled_export = (is_c_abi
-        || attrs.contains(DeclAttrBits::NO_MANGLE)
-        || attrs.contains(DeclAttrBits::EXPORT_C))
-        && pkey.erased_abi_args.is_empty()
-        && pkey.env_abi_kind == EnvAbiKind::Empty;
-
-    if is_unmangled_export {
-        return raw_name.rsplit('.').next().unwrap_or(&raw_name).to_string();
-    }
-
-    let mut sanitized = String::with_capacity(raw_name.len());
-    for ch in raw_name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            sanitized.push(ch);
-        } else if ch == '.' {
-            sanitized.push_str("__");
-        } else {
-            sanitized.push('_');
-        }
-    }
-    if sanitized.is_empty() {
-        sanitized.push_str("anon");
-    }
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"FLURRY_MANGLE_V2");
-    hasher.update_str(&raw_name);
-    if let Some(meta) = fcu.decls.meta(pkey.decl) {
-        hasher.update(&meta.stable_hash.0);
-        hasher.update_u32(meta.pkg.0 as u32);
-        let mut root_mod = meta.module;
-        while let Some(p) = fcu.modules.parent(root_mod) {
-            root_mod = p;
-        }
-        hasher.update_u32(meta.module.0.saturating_sub(root_mod.0));
-    } else {
-        hasher.update_u32(pkey.decl.0);
-    }
-    let args = fcu.pool.term_slice(pkey.erased_abi_args);
-    hasher.update_u32(args.len() as u32);
-    for &arg in &args {
-        hash_term_canonical(fcu, arg, &mut hasher);
-    }
-    match pkey.env_abi_kind {
-        EnvAbiKind::Empty => hasher.update_u8(0),
-        EnvAbiKind::DefaultAllocatorZeroAllocErr => hasher.update_u8(1),
-        EnvAbiKind::UniformEnvPointer {
-            count,
-            has_alloc_err,
-        } => {
-            hasher.update_u8(2);
-            hasher.update_u32(count as u32);
-            hasher.update_bool(has_alloc_err);
-        }
-        EnvAbiKind::Custom { shape_hash } => {
-            hasher.update_u8(3);
-            hasher.update_u64(shape_hash);
-        }
-    }
-    hasher.update_u64(pkey.error_abi_hash);
-    hasher.update_u64(pkey.drop_and_dispatch_hash);
-
-    let digest = hasher.finalize();
-    let hex = hex_encode(&digest);
-    format!("_FL_{sanitized}_{}", &hex[..16])
-}
-
 // ── Vtable Keys, Drop Glue Roots & Demand-Driven Mono Worklist ───────────────
 
 /// Concrete trait-object vtable key discovered during `DynCast` lowering.
@@ -845,22 +750,7 @@ impl DropGlueRoot {
 
 /// Deterministic cross-CGU mangled symbol name for a concrete [`DropGlueRoot`].
 pub fn mangle_drop_glue_symbol(fcu: &Fcu, root: &DropGlueRoot) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"FLURRY_DROP_GLUE_V2");
-    hash_term_canonical(fcu, root.ty, &mut hasher);
-    let shape = resolve_runtime_env_shape(root.env_shape);
-    hasher.update_bool(shape.eliminates_alloc_err);
-    hasher.update_u32(shape.slots.len() as u32);
-    for s in &shape.slots {
-        hasher.update_u32(s.hole_id);
-        hasher.update_u8(s.kind as u8);
-        hash_term_canonical(fcu, s.carrier_ty, &mut hasher);
-        hasher.update_u32(s.base_slot);
-        hasher.update_u32(s.field_index);
-    }
-    let digest = hasher.finalize();
-    let hex = hex_encode(&digest);
-    format!("_FL_drop_glue_{}", &hex[..16])
+    crate::symbol::drop_symbol(fcu, root).0
 }
 
 /// Owning module provenance for a `MonoKey`, used by deterministic CGU partitioning.

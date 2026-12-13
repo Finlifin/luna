@@ -488,6 +488,31 @@ impl ModuleTree {
             .map(|m| m.id)
     }
 
+    pub fn package_modules(&self, pkg: PackageId) -> Vec<(ModuleId, Option<ModuleId>, SymId)> {
+        self.modules
+            .read()
+            .iter()
+            .filter(|m| m.pkg == pkg)
+            .map(|m| (m.id, m.parent, m.name))
+            .collect()
+    }
+
+    /// Source names from the package root down, preserving segment boundaries.
+    pub fn segments(&self, module: ModuleId) -> Vec<SymId> {
+        let mods = self.modules.read();
+        let mut out = Vec::new();
+        let mut current = Some(module);
+        while let Some(m) = current.and_then(|id| mods.get(id.0 as usize)) {
+            if m.is_pkg_root {
+                break;
+            }
+            out.push(m.name);
+            current = m.parent;
+        }
+        out.reverse();
+        out
+    }
+
     pub fn module_path(&self, module: ModuleId, pool: &SemanticPool) -> String {
         let mods = self.modules.read();
         let mut segments: Vec<String> = Vec::new();
@@ -1446,6 +1471,8 @@ pub struct SourceFileLineIndex {
 }
 
 pub struct ColdMetaStore {
+    pub package_versions: RwLock<FxHashMap<PackageId, String>>,
+    pub link_target: Option<String>,
     decl_paths: RwLock<FxHashMap<DeclId, String>>,
     reflection_spans: RwLock<FxHashMap<DeclId, (FileId, SourceSpan)>>,
     expansions: RwLock<Vec<ExpansionRecord>>,
@@ -1455,6 +1482,8 @@ pub struct ColdMetaStore {
 impl ColdMetaStore {
     pub fn new() -> Self {
         Self {
+            package_versions: RwLock::default(),
+            link_target: None,
             decl_paths: RwLock::new(FxHashMap::default()),
             reflection_spans: RwLock::new(FxHashMap::default()),
             expansions: RwLock::new(Vec::new()),

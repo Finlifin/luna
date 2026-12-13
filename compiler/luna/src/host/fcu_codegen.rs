@@ -408,6 +408,7 @@ pub fn compile_cgus_parallel(
     config: &FcuCodegenConfig,
 ) -> Result<CguCodegenReport, String> {
     let _t_cgus = crate::timings::phase("fcu.compile_cgus_parallel");
+    fcu_iir::symbol::validate_definitions(all_units)?;
     let engine = LlvmBuilderEngine::load_for_toolchain(&config.toolchain)?;
     let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
     let disk_cache = CguDiskCache::new(cache_dir);
@@ -567,6 +568,7 @@ pub fn emit_single_module_artifact(
     config: &FcuCodegenConfig,
     kind: SingleModuleArtifact,
 ) -> Result<Vec<u8>, String> {
+    fcu_iir::symbol::validate_definitions(all_units)?;
     let engine = LlvmBuilderEngine::load_for_toolchain(&config.toolchain)?;
     let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
     let artifact_kind = match kind {
@@ -577,6 +579,7 @@ pub fn emit_single_module_artifact(
     };
     let mut unit_indices: Vec<usize> = (0..all_units.len()).collect();
     unit_indices.sort_by(|&a, &b| all_units[a].symbol.cmp(&all_units[b].symbol));
+    unit_indices.dedup_by(|a, b| all_units[*a].symbol == all_units[*b].symbol);
     let defined_symbols: Vec<(String, [u8; 32])> = unit_indices
         .iter()
         .map(|&i| (all_units[i].symbol.clone(), all_units[i].content_hash))

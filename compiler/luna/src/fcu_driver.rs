@@ -39,7 +39,7 @@ use fcu_iir::{
     BehaviorAttributes, CallConv, DropGlueRoot, EnvSlotDeliveryKind, FunctionLinkAttrs,
     IirLocalMeta, IirOp, IirParam, IirUnit, LtoMode, MonoKey, MonoWorklist, OptimizationLevel,
     RuntimeEnvShape, RuntimeEnvShapeId, ScalarCmpOp, compute_physical_codegen_key, lower_mono_unit,
-    mangle_drop_glue_symbol, plan_cgus, resolve_runtime_env_shape,
+    plan_cgus, resolve_runtime_env_shape,
 };
 use flurry_hash::Sha256;
 use semantic_pool::{TermData, TermKey};
@@ -1131,8 +1131,8 @@ fn prepare_fcu_session_once(
         if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
             let pkg = &graph.packages[pkg_idx];
             let flags = default_package_flags(&pkg.name, false, true);
-            let def_binding = pkg_def_base_for(pkg.resolution_id)
-                .map(|def_base| (pkg.resolution_id, def_base));
+            let def_binding =
+                pkg_def_base_for(pkg.resolution_id).map(|def_base| (pkg.resolution_id, def_base));
             let fcu_pkg_id = match mount_upstream_flimg(
                 &mut fcu,
                 &pkg.name,
@@ -1195,6 +1195,14 @@ fn prepare_fcu_session_once(
         ingest_packages_into(&mut fcu, source_inputs, &mut ingest_report);
         for (offset, pkg_idx) in source_pkg_indices.into_iter().enumerate() {
             pkg_idx_to_fcu_id[pkg_idx] = Some(ingest_report.packages[before_pkg_len + offset]);
+        }
+    }
+    for (idx, pkg) in graph.packages.iter().enumerate() {
+        if let (Some(id), Some(version)) = (pkg_idx_to_fcu_id[idx], graph.versions.get(&pkg.name)) {
+            fcu.cold_meta
+                .package_versions
+                .write()
+                .insert(id, version.clone());
         }
     }
     // Register per-file byte-offset -> (file_path, 1-based line) tables in `fcu.cold_meta`
@@ -1444,7 +1452,7 @@ pub fn build_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
-    let sess = prepare_fcu_session(
+    let mut sess = prepare_fcu_session(
         entry,
         sysroot,
         cache_dir,
@@ -1454,6 +1462,7 @@ pub fn build_path_fcu(
         protos,
         &target_spec,
     )?;
+    sess.fcu.cold_meta.link_target = options.target_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -1677,7 +1686,7 @@ pub fn emit_artifact_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
-    let sess = prepare_fcu_session(
+    let mut sess = prepare_fcu_session(
         entry,
         sysroot,
         cache_dir,
@@ -1687,6 +1696,7 @@ pub fn emit_artifact_path_fcu(
         protos,
         &target_spec,
     )?;
+    sess.fcu.cold_meta.link_target = options.target_triple.clone();
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
@@ -1772,7 +1782,7 @@ pub fn test_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
-    let sess = prepare_fcu_session(
+    let mut sess = prepare_fcu_session(
         entry,
         sysroot,
         cache_dir,
@@ -1782,6 +1792,7 @@ pub fn test_path_fcu(
         protos,
         &target_spec,
     )?;
+    sess.fcu.cold_meta.link_target = options.target_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -2688,7 +2699,7 @@ fn lower_reachable_mono_units(
             }
         }
 
-        // Drain newly discovered `DropGlueRoot`s and synthesize their `_FL_drop_glue_<hex16>` units
+        // Drain newly discovered `DropGlueRoot`s and synthesize their FL3 drop glue units
         // (which may enqueue `Drop.drop` callees and nested field `DropGlueRoot`s!).
         let pending_drops: Vec<DropGlueRoot> = worklist.drop_glues().to_vec();
         for root in pending_drops {
@@ -2774,7 +2785,7 @@ fn synthesize_drop_glue_unit(
     synth_decl: DeclId,
 ) -> (IirUnit, Vec<MonoKey>, Vec<DropGlueRoot>) {
     let fcu = pt.fcu;
-    let sym = mangle_drop_glue_symbol(fcu, &root);
+    let (sym, link_digest) = fcu_iir::symbol::drop_symbol(fcu, &root);
     let ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(root.ty));
     let void_tr = TypeRef::from_closed(TermId::VOID);
 
@@ -2837,6 +2848,7 @@ fn synthesize_drop_glue_unit(
         owner_pkg: PackageId(0),
         owner_module: ModuleId(0),
         symbol: sym,
+        link_digest,
         content_hash: [0u8; 32],
         abi_signature_hash: [0u8; 16],
         params: vec![IirParam {
@@ -3730,6 +3742,7 @@ fn synthesize_c_main_wrapper(
         physical_key: pkey,
         owner_pkg,
         owner_module,
+        link_digest: [0; 32],
         symbol: if fcu.target_os == "wasi" {
             "__main_void".to_string()
         } else {
@@ -3860,6 +3873,7 @@ fn synthesize_test_dispatcher_main(
         physical_key: pkey,
         owner_pkg,
         owner_module,
+        link_digest: [0; 32],
         symbol: if fcu.target_os == "wasi" {
             "__main_void".to_string()
         } else {
@@ -4044,6 +4058,7 @@ fn synthesize_test_dispatcher_main(
 // ── Internal Graph Discovery, Hashing, and Cache Helpers ────────────────────
 
 struct FcuPackageGraph {
+    versions: BTreeMap<String, String>,
     packages: Vec<SourcePackage>,
     dependencies: Vec<resolve::DependencyEdge>,
     builtin_res_id: Option<u32>,
@@ -4099,7 +4114,13 @@ fn discover_fcu_package_graph(
 
     // 2. Add user / workspace packages in deterministic topological order, primary LAST.
     let mut raw_user_edges: Vec<(u32, String, u32)> = Vec::new();
+    let mut versions = BTreeMap::new();
     if let Some(mg) = manifest_graph {
+        for n in &mg.nodes {
+            if let Some(version) = &n.manifest.version {
+                versions.insert(n.manifest.name.clone(), version.to_string());
+            }
+        }
         // Topological sort of non-primary user packages, primary always last.
         let mut old_to_pkg: BTreeMap<u32, SourcePackage> = BTreeMap::new();
         for p in mg.packages {
@@ -4246,6 +4267,7 @@ fn discover_fcu_package_graph(
     }
 
     Ok(FcuPackageGraph {
+        versions,
         packages,
         dependencies,
         builtin_res_id,

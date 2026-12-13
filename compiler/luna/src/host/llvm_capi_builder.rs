@@ -21,7 +21,7 @@ use fcu::{DeclAttrBits, DeclFlags, DeclId, Fcu, TermId};
 use fcu_iir::{
     CallConv, CguArtifactKind, CguDescriptor, IirUnit, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred,
     LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId,
-    LtoMode, MonoKey, OptimizationLevel as FcuOptLevel, mangle_physical_symbol,
+    LtoMode, MonoKey, OptimizationLevel as FcuOptLevel,
 };
 use semantic_pool::TermData;
 
@@ -259,29 +259,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         || attrs.contains(DeclAttrBits::EXPORT_C)
         || attrs.contains(DeclAttrBits::NO_MANGLE);
 
-    let symbol = if let Some(explicit) = fcu.decls.external_link_names.read().get(&key.decl) {
-        explicit.clone()
-    } else if is_c {
-        fcu.decls
-            .meta(key.decl)
-            .map(|m| fcu.pool.sym_str(m.name).to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                fcu.cold_meta
-                    .decl_path(key.decl)
-                    .map(|p| p.rsplit('.').next().unwrap_or(&p).to_string())
-            })
-            .unwrap_or_else(|| format!("ext_decl_{}", key.decl.0))
-    } else {
-        let pkey = fcu_iir::PhysicalCodegenKey {
-            decl: key.decl,
-            erased_abi_args: key.type_args,
-            env_abi_kind: fcu_iir::EnvAbiKind::Empty,
-            error_abi_hash: 0,
-            drop_and_dispatch_hash: 0,
-        };
-        mangle_physical_symbol(fcu, &pkey)
-    };
+    let symbol = fcu_iir::symbol::fixed_name(fcu, key).unwrap_or_default();
 
     // If the declaration has a concrete function signature in `fcu.decls.sigs`
     // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
@@ -2617,9 +2595,7 @@ mod imp {
                 return id;
             }
 
-            // If `symbol` is known in `CguSymbolResolver` with an exact signature, prefer
-            // the resolved signature (fixes `IirToLlvmEmitter::emit_cgu`'s empty `external_decls`
-            // pre-declarations).
+            // Prefer the resolved signature for direct references.
             let resolved_spec = self
                 .resolver
                 .as_ref()
@@ -3072,6 +3048,12 @@ mod imp {
                     .and_then(|r| r.resolve_caller_callee(&caller_sym, callee_idx))
                     .cloned()
             {
+                if spec.symbol.is_empty() {
+                    self.record_error(format!(
+                        "missing linked function reference {callee_idx} in {caller_sym}"
+                    ));
+                    return self.const_undef(ty);
+                }
                 let (p_llvm, r_llvm, r_void) = match (&spec.param_tys, &spec.ret_ty) {
                     (Some(ptys), Some(rty)) => {
                         let pids: Vec<LlvmTypeId> =
@@ -4280,7 +4262,7 @@ mod imp {
                         .as_ref()
                         .and_then(|r| r.resolve_caller_callee(&caller_sym, callee_idx))
                         .cloned();
-                    if let Some(spec) = spec {
+                    if let Some(spec) = spec.filter(|s| !s.symbol.is_empty()) {
                         let sym = &self.engine.sym;
                         let p_llvm: Vec<LLVMTypeRef> = if let Some(ref ptys) = spec.param_tys {
                             let pids: Vec<LlvmTypeId> =
@@ -4313,19 +4295,10 @@ mod imp {
                             spec.is_weak,
                         )
                     } else {
-                        let sym = &self.engine.sym;
-                        let p_llvm: Vec<LLVMTypeRef> = arg_vals
-                            .iter()
-                            .map(|&v| unsafe { (sym.type_of)(v) })
-                            .collect();
-                        let fallback_name = format!("callee_{callee_idx}");
-                        self.get_or_declare_concrete_fn(
-                            &fallback_name,
-                            CallConv::FlurryFast,
-                            &p_llvm,
-                            self.get_raw_type(ret_ty),
-                            self.is_void_type(ret_ty),
-                        )
+                        self.record_error(format!(
+                            "missing linked callee {callee_idx} in {caller_sym}"
+                        ));
+                        None
                     }
                 }
                 None => None,

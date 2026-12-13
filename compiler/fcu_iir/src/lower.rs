@@ -39,8 +39,7 @@ use smallvec::SmallVec;
 
 use crate::mono::{
     DropGlueRoot, DynVtableKey, EnvSlotDeliveryKind, MonoKey, RuntimeEnvShape, RuntimeEnvShapeId,
-    compute_physical_codegen_key, intern_runtime_env_shape, mangle_physical_symbol,
-    resolve_runtime_env_shape,
+    compute_physical_codegen_key, intern_runtime_env_shape, resolve_runtime_env_shape,
 };
 use crate::unit::{
     AffineParamDisposition, BehaviorAttributes, CleanupActionKind, EnvDeliverySource,
@@ -202,6 +201,7 @@ impl<'a> UnitLowerer<'a> {
             owner_pkg,
             owner_module,
             symbol: String::new(),
+            link_digest: [0; 32],
             content_hash: [0u8; 32],
             abi_signature_hash: [0u8; 16],
             params: Vec::new(),
@@ -612,7 +612,9 @@ impl<'a> UnitLowerer<'a> {
             drop_and_dispatch_hash,
         );
         self.unit.physical_key = pkey;
-        self.unit.symbol = mangle_physical_symbol(self.fcu, &pkey);
+        (self.unit.symbol, self.unit.link_digest) =
+            crate::symbol::function(self.fcu, &self.unit, self.shape, dispatch_digest)
+                .map_err(|msg| self.emit_lower_error(self.body.header.body_span, msg))?;
         self.unit.recompute_hashes(self.fcu);
 
         Ok(self.unit.clone())

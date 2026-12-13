@@ -9,7 +9,32 @@ use smallvec::SmallVec;
 
 /// Feed a `DeclId`-renumbering-invariant identifier for `decl` into `hasher`.
 pub fn hash_decl_canonical(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256) {
-    if let Some(path) = fcu.cold_meta.decl_path(decl) {
+    if let Some(m) = fcu.decls.meta(decl)
+        && let Some(pkg) = fcu.packages.package_name(m.pkg)
+    {
+        hasher.update_u8(3);
+        hasher.update_str(fcu.pool.sym_str(pkg));
+        hasher.update_str(
+            fcu.cold_meta
+                .package_versions
+                .read()
+                .get(&m.pkg)
+                .map_or("", String::as_str),
+        );
+        let segments = fcu.modules.segments(m.module);
+        hasher.update_u32(segments.len() as u32);
+        for name in segments {
+            hasher.update_str(fcu.pool.sym_str(name));
+        }
+        let mut current = Some(decl);
+        while let Some(meta) = current.and_then(|d| fcu.decls.meta(d)) {
+            hasher.update_u8(1);
+            hasher.update_u8(meta.kind as u8);
+            hasher.update_str(fcu.pool.sym_str(meta.name));
+            current = meta.parent.get();
+        }
+        hasher.update_u8(0);
+    } else if let Some(path) = fcu.cold_meta.decl_path(decl) {
         hasher.update_u8(1);
         hasher.update_str(&path);
     } else if let Some(m) = fcu.decls.meta(decl) {

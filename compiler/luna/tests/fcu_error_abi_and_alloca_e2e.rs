@@ -158,17 +158,29 @@ fn closed_error_row_compact_tag_and_entry_hoisted_allocas_in_llvm_ir() {
     .expect("emit LLVM IR");
     let ir = String::from_utf8(ir_bytes).expect("utf8 IR");
 
+    let has_abi = |ty: &str, leaf: &str| {
+        ir.lines().any(|line| {
+            let Some((_, tail)) = line.split_once(&format!("{ty} @")) else {
+                return false;
+            };
+            let Some((symbol, _)) = tail.split_once('(') else {
+                return false;
+            };
+            fcu_iir::fl3::decode(symbol)
+                .is_ok_and(|d| d.role == "fn" && d.name.rsplit('.').next() == Some(leaf))
+        })
+    };
     // 1. Verify compact closed error-row return types (`i8` tag + alignment-matched payload).
     assert!(
-        ir.contains("{ i8, [1 x i64] } @_FL_") && ir.contains("step_single"),
+        has_abi("{ i8, [1 x i64] }", "step_single"),
         "expected `!ErrA u64` to lower to `{{ i8, [1 x i64] }}`:\n{ir}"
     );
     assert!(
-        ir.contains("{ i8, [1 x i32] } @_FL_") && ir.contains("step_u32"),
+        has_abi("{ i8, [1 x i32] }", "step_u32"),
         "expected `!ErrA u32` to lower to `{{ i8, [1 x i32] }}`:\n{ir}"
     );
     assert!(
-        ir.contains("{ i8, [1 x i8] } @_FL_") && ir.contains("step_u8"),
+        has_abi("{ i8, [1 x i8] }", "step_u8"),
         "expected `!ErrA u8` to lower to `{{ i8, [1 x i8] }}`:\n{ir}"
     );
 

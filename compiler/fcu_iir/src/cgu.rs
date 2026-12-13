@@ -24,11 +24,11 @@ use fcu::{CguId, Fcu, ModuleId, PackageId};
 use flurry_hash::{Sha256, hex_encode};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::mono::{CanonicalPhysicalKey, MonoKey};
+use crate::mono::MonoKey;
 use crate::unit::IirUnit;
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 8;
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 9;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]
@@ -285,9 +285,8 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             ))
     });
 
-    // Deduplicate identical physical codegen keys AND identical ABI-shared symbols (e.g. drop glues
-    // sharing the same physical machine code across distinct custom allocator instances).
-    let mut seen_phys: FxHashMap<CanonicalPhysicalKey, usize> = FxHashMap::default();
+    // The host validates full contracts before emitting a plan. A pointer-erased
+    // planning key alone cannot prove that two bodies can share a definition.
     let mut seen_sym: FxHashMap<String, usize> = FxHashMap::default();
     let mut mono_to_winner: FxHashMap<
         (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId),
@@ -298,15 +297,10 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
 
     for idx in order {
         let u = &units[idx];
-        let ckey = u.physical_key.canonicalize(&fcu.pool);
-        let winner = if let Some(&existing_idx) = seen_phys.get(&ckey) {
-            abi_shared_dedup_count += 1;
-            existing_idx
-        } else if let Some(&existing_idx) = seen_sym.get(&u.symbol) {
+        let winner = if let Some(&existing_idx) = seen_sym.get(&u.symbol) {
             abi_shared_dedup_count += 1;
             existing_idx
         } else {
-            seen_phys.insert(ckey, idx);
             seen_sym.insert(u.symbol.clone(), idx);
             unique_indices.push(idx);
             idx
@@ -464,12 +458,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
                     if !defined_set.contains(target_unit.symbol.as_str()) {
                         ext_map.insert(target_unit.symbol.clone(), target_unit.abi_signature_hash);
                     }
-                } else {
-                    // External declaration outside this batch: hash by stable decl path + args.
-                    let ext_sym = fcu
-                        .cold_meta
-                        .decl_path(callee_key.decl)
-                        .unwrap_or_else(|| format!("ext_decl_{}", callee_key.decl.0));
+                } else if let Some(ext_sym) = crate::symbol::fixed_name(fcu, callee_key) {
                     let mut h = Sha256::new();
                     h.update_str(&ext_sym);
                     for a in fcu.pool.term_slice(callee_key.type_args) {

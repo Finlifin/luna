@@ -15,6 +15,7 @@ pub mod inline_effects;
 pub mod llvm_emit;
 pub mod lower;
 pub mod mono;
+pub mod symbol;
 pub mod unit;
 pub mod verify;
 
@@ -42,7 +43,7 @@ pub use mono::{
     RuntimeEnvShapeRegistry, RuntimeEnvSlotSpec, compute_physical_codegen_key,
     erase_pointer_abi_type, error_row_is_non_empty, hash_runtime_atom, hash_runtime_env_structural,
     hash_term_structural, hash_term_u64, intern_runtime_env_shape, mangle_drop_glue_symbol,
-    mangle_physical_symbol, resolve_runtime_env_shape,
+    resolve_runtime_env_shape,
 };
 pub use unit::{
     AffineParamDisposition, BehaviorAttributes, CallConv, CallsiteBehaviorEntry, CleanupActionKind,

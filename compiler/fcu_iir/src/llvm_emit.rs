@@ -1399,18 +1399,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             verify_iir_unit(self.fcu, &all_units[idx]).map_err(EmitError::VerificationFailed)?;
         }
 
-        // 2. Declare external callees from other CGUs.
-        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-        for ext in &cgu.external_decls {
-            if !self.fn_cache.contains_key(&ext.symbol) {
-                let fid =
-                    self.sink
-                        .declare_external_fn(&ext.symbol, CallConv::FlurryFast, &[], void_ty);
-                self.fn_cache.insert(ext.symbol.clone(), fid);
-            }
-        }
-
-        // 3. Emit each unit directly via LLVM-C builder calls.
+        // 2. Resolve external declarations at their typed uses. A CGU dependency
+        // contains an ABI hash, not enough information to declare a prototype.
         for &idx in &cgu.unit_indices {
             self.emit_unit_body_unchecked(&all_units[idx])?;
         }
@@ -2459,7 +2449,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
 
             while let Some(thunk) = pending_osdc_thunks.pop() {
-                self.emit_osdc_thunk(unit, &thunk);
+                self.emit_osdc_thunk(unit, &thunk)?;
             }
         }
 
@@ -3181,21 +3171,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     _ => inst_ty_term,
                 };
                 let pointee_ty = self.lower_type(pointee_term);
-                let gname = if let Some(path) = self.fcu.cold_meta.decl_path(decl) {
-                    let mut san = String::with_capacity(path.len());
-                    for ch in path.chars() {
-                        if ch.is_ascii_alphanumeric() || ch == '_' {
-                            san.push(ch);
-                        } else if ch == '.' {
-                            san.push_str("__");
-                        } else {
-                            san.push('_');
-                        }
-                    }
-                    format!("_FL_static_{san}")
-                } else {
-                    format!("_FL_static_{}", decl.0)
-                };
+                let gname = crate::symbol::static_symbol(self.fcu, decl, pointee_term).ok_or_else(
+                    || EmitError::MalformedUnit("missing static symbol origin".into()),
+                )?;
                 if let Some(st) = self.fcu.decls.statics.get(decl.0) {
                     if st.init != TermId::VAL_UNIT && st.init != TermId::ANY_TYPE {
                         let phys = lower_term_with_subst(self.fcu, pointee_term, &[], 0);
@@ -3637,7 +3615,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             ctx.terminated = false;
                         }
                         if !ctx.terminated && !arm_wild_list.is_empty() {
-                            self.emit_wild_drop_cleanups(ctx, &arm_wild_list);
+                            self.emit_wild_drop_cleanups(ctx, &arm_wild_list)?;
                         }
                         if !ctx.terminated {
                             let arm_val = self.emit_inst(ctx, arm.body)?;
@@ -5988,7 +5966,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
                 let sym = root_opt
                     .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                    .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                    .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
                 let phys_env_count = root_opt
                     .map(|root| {
                         crate::mono::resolve_runtime_env_shape(root.env_shape)
@@ -6102,7 +6080,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
                 let sym = root_opt
                     .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                    .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                    .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
                 let phys_env_count = root_opt
                     .map(|root| {
                         crate::mono::resolve_runtime_env_shape(root.env_shape)
@@ -6757,7 +6735,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
         wild_list: &[(LlvmValId, LlvmValId, u32)],
-    ) {
+    ) -> Result<(), EmitError> {
         let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
         let zero_i8 = self.sink.const_int(i8_ty, 0, false);
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
@@ -6777,7 +6755,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let root_opt = ctx.unit.drop_glues.get(glue_idx as usize).copied();
             let sym = root_opt
                 .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                .unwrap_or_else(|| format!("_FL_drop_glue_{glue_idx}"));
+                .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
             let fid = if let Some(&f) = self.fn_cache.get(&sym) {
                 f
             } else {
@@ -6794,6 +6772,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.position_at_end(cont_bb);
             ctx.current_bb = cont_bb;
         }
+        Ok(())
     }
 
     /// Emit pattern-enum tag check (fixed-width or `.dst true` variable-width cross-element)
@@ -8969,7 +8948,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         });
     }
 
-    fn emit_osdc_thunk(&mut self, unit: &IirUnit, thunk: &PendingOsdcThunk) {
+    fn emit_osdc_thunk(
+        &mut self,
+        unit: &IirUnit,
+        thunk: &PendingOsdcThunk,
+    ) -> Result<(), EmitError> {
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
         let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
         let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
@@ -9059,7 +9042,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
                     let sym = root_opt
                         .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                        .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                        .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
                     let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
                         existing
                     } else {
@@ -9093,7 +9076,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
                     let sym = root_opt
                         .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                        .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                        .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
                     let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
                         existing
                     } else {
@@ -9136,6 +9119,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         self.sink.build_ret_void();
+        Ok(())
     }
 
     fn load_osdc_env_arg(

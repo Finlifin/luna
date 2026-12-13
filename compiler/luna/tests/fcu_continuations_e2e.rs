@@ -1799,7 +1799,13 @@ pub fn main() -> i32 {
                 .is_some_and(|line| line.contains("small_coro"))
                 && function.lines().any(|line| {
                     line.contains("call void @flurry_cont_drop_on_root(")
-                        && line.contains("@_FL_drop_glue_")
+                        && line.split('@').skip(1).any(|tail| {
+                            let sym = tail
+                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                                .unwrap_or_default();
+                            fcu_iir::fl3::decode(sym).is_ok_and(|d| d.role == "drop")
+                        })
                 })
         }),
         "small_coro must hand off its ordinary destructor"
@@ -2152,7 +2158,15 @@ fn main() -> i32 {
     let restore = early
         .find("call ptr @flurry_cont_swap_pool")
         .expect("restore on return");
-    let drop = early.find("drop_glue").expect("drop pool");
+    let drop = early
+        .match_indices('@')
+        .find_map(|(pos, _)| {
+            let (sym, _) = early[pos + 1..].split_once('(')?;
+            fcu_iir::fl3::decode(sym)
+                .is_ok_and(|d| d.role == "drop")
+                .then_some(pos)
+        })
+        .expect("drop pool");
     assert!(restore < drop, "{early}");
     assert_eq!(
         body.matches("call ptr @flurry_cont_swap_pool").count(),

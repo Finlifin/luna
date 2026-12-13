@@ -43,18 +43,18 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v25: synth_methods + external_link_names + package-relative DefId offsets + ReachDeref paths + triangular SwissTable).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496b; // "FCU_FLIk"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v26: module ancestry + synth_methods + external_link_names + package-relative DefId offsets + ReachDeref paths + triangular SwissTable).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496c; // "FCU_FLIl"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
-/// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+/// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
 const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying demand-paged
 /// per-file `OwnedFileHir` payloads (`FHF1`) for upstream `build`/`test` monomorphization.
 const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM3";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM4";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF1";
 
@@ -2086,16 +2086,36 @@ struct RawDeclMetaRec {
     ext_link_name_str: Option<u32>,
 }
 
-fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgError> {
+fn decode_semantic_meta_blob(
+    bytes: &[u8],
+) -> Result<(Vec<(u32, u32)>, Vec<RawDeclMetaRec>), FlimgError> {
     if bytes.len() < 8 || &bytes[0..4] != &PKG_SEMANTIC_META_MAGIC {
-        return Err(FlimgError::CorruptSection("FSM1 invalid magic"));
+        return Err(FlimgError::CorruptSection("FSM4 invalid magic"));
     }
     let mut r = BlobReader::new(&bytes[4..]);
+    let modules = r.get_u32()? as usize;
+    if modules > bytes.len() / 8 {
+        return Err(FlimgError::CorruptSection("module table size"));
+    }
+    let mut parents = Vec::with_capacity(modules);
+    for i in 0..modules {
+        let parent = r.get_u32()?;
+        if parent as usize > i {
+            return Err(FlimgError::CorruptSection("invalid module parent"));
+        }
+        parents.push((parent, r.get_u32()?));
+    }
     let count = r.get_u32()? as usize;
+    if count > bytes.len() / 10 {
+        return Err(FlimgError::CorruptSection("definition table size"));
+    }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let parent_disk = r.get_u32()?;
         let module_rel = r.get_u32()?;
+        if module_rel as usize > modules {
+            return Err(FlimgError::CorruptSection("invalid declaration module"));
+        }
         let mask = r.get_u16()?;
         let sig_extras = if (mask & PRES_SIG_EXTRAS) != 0 {
             Some(RawSigExtras {
@@ -2356,7 +2376,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
             ext_link_name_str,
         });
     }
-    Ok(out)
+    Ok((parents, out))
 }
 
 fn materialize_params(
@@ -2547,16 +2567,12 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
         pkg_decls.push((decl, meta));
     }
 
-    let pkg_root_mod = pkg_decls
-        .first()
-        .map(|&(_, m)| {
-            let mut r = m.module;
-            while let Some(p) = fcu.modules.parent(r) {
-                r = p;
-            }
-            r
-        })
-        .unwrap_or(fcu::ModuleId(0));
+    let modules = fcu.modules.package_modules(pkg_id);
+    let module_numbers: FxHashMap<_, _> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.0, i as u32))
+        .collect();
 
     // Encode signatures, constants, and full per-decl semantic metadata through a single
     // `TermFlimgEncoder` so every `TermId`, cross-package `DeclId`, and `SymId` is interned!
@@ -2564,6 +2580,11 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
     let mut const_indices = Vec::with_capacity(pkg_decls.len());
     let mut meta_blob = BlobWriter::new();
     meta_blob.buf.extend_from_slice(&PKG_SEMANTIC_META_MAGIC);
+    meta_blob.put_u32(modules.len().saturating_sub(1) as u32);
+    for (_, parent, name) in modules.iter().skip(1) {
+        meta_blob.put_u32(module_numbers[&parent.expect("submodule has parent")]);
+        meta_blob.put_u32(builder.intern_string(fcu.pool.sym_str(*name)));
+    }
     meta_blob.put_u32(pkg_decls.len() as u32);
 
     {
@@ -2589,7 +2610,7 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
 
             let parent_disk = encoder.encode_opt_decl_ref(meta.parent);
             meta_blob.put_u32(parent_disk);
-            let mod_rel = meta.module.0.saturating_sub(pkg_root_mod.0);
+            let mod_rel = module_numbers.get(&meta.module).copied().unwrap_or(0);
             meta_blob.put_u32(mod_rel);
 
             let alias_opt = fcu.decls.aliases.get(decl.0).copied();
@@ -2904,12 +2925,10 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             .unwrap_or(0)
             .to_le_bytes();
         let (extra_start, extra_len) = match (decl_to_def.get(&decl), pkg_def_base) {
-            (Some(&(_def_pkg, def_index)), Some(base)) => {
-                match def_index.checked_sub(base) {
-                    Some(rel_offset) => (rel_offset, 1),
-                    None => (0, 0),
-                }
-            }
+            (Some(&(_def_pkg, def_index)), Some(base)) => match def_index.checked_sub(base) {
+                Some(rel_offset) => (rel_offset, 1),
+                None => (0, 0),
+            },
             (Some(&(def_pkg, def_index)), None) => (def_index, def_pkg.saturating_add(1)),
             (None, _) => (0, 0),
         };
@@ -2979,10 +2998,15 @@ pub fn mount_upstream_flimg(
         return Err(FlimgError::CorruptSection("compiler ABI hash mismatch"));
     }
 
-    let meta_recs = match flimg.body_ir_bytes(PKG_SEMANTIC_META_BLOB_KEY)? {
-        Some(bytes) => Some(decode_semantic_meta_blob(bytes)?),
-        None => None,
-    };
+    let (modules, records) = decode_semantic_meta_blob(
+        flimg
+            .body_ir_bytes(PKG_SEMANTIC_META_BLOB_KEY)?
+            .ok_or(FlimgError::CorruptSection("missing semantic metadata"))?,
+    )?;
+    if records.len() != flimg.header().sections[SectionId::DeclTable as usize].elem_count as usize {
+        return Err(FlimgError::CorruptSection("definition count mismatch"));
+    }
+    let meta_recs = Some(records);
 
     let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
     let pkg_id_preview = PackageId(fcu.packages.len() as u16);
@@ -3013,17 +3037,14 @@ pub fn mount_upstream_flimg(
 
     // Restore package-local submodule `ModuleId`s so module-scoped CGU partitioning matches
     // cold-from-source builds identically (`module_rel == 0` -> `root_mod`).
-    let max_mod_rel = meta_recs
-        .as_ref()
-        .and_then(|recs| recs.iter().map(|r| r.module_rel).max())
-        .unwrap_or(0);
-    let mut mod_table: Vec<fcu::ModuleId> = Vec::with_capacity(max_mod_rel as usize + 1);
-    mod_table.push(root_mod);
-    for m_rel in 1..=max_mod_rel {
+    let mut mod_table = vec![root_mod];
+    for (parent, name_index) in modules {
         let m_sym = fcu
             .pool
-            .intern_sym(ThreadId::MAIN, &format!("{name}_m{m_rel}"));
-        let mid = fcu.modules.add_module(pkg_id, Some(root_mod), false, m_sym);
+            .intern_sym(ThreadId::MAIN, flimg.string_at(name_index)?);
+        let mid = fcu
+            .modules
+            .add_module(pkg_id, Some(mod_table[parent as usize]), false, m_sym);
         mod_table.push(mid);
     }
 
@@ -3400,10 +3421,7 @@ pub fn mount_upstream_flimg(
                         (sym, ty)
                     })
                     .collect();
-                let scope_module = fcu
-                    .decls
-                    .meta(decl_id)
-                    .map_or(root_mod, |m| m.module);
+                let scope_module = fcu.decls.meta(decl_id).map_or(root_mod, |m| m.module);
                 fcu.decls.synth_methods.write().insert(
                     decl_id,
                     fcu::SynthMethodData {
