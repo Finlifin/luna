@@ -10,9 +10,9 @@
     - Custom `ArenaAllocator` backing both BloomFilter and HyperLogLog
 -}
 use bloom.{BloomFilter, optimal_num_bits, optimal_num_hashes}
-use hashing.BloomErr;
+use hashing.{BloomErr, MixHasher, double_hash_bytes, double_hash_str, hash_str_64}
 use hll.HyperLogLog;
-use std.mem.ArenaAllocator;
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 
 fn check(cond: bool) {
@@ -222,4 +222,64 @@ test bloom_custom_arena_allocator {
         }
         check(arena.total_allocated() > 0);
     };
+}
+
+test bloom_hash_utf8_vectors_and_chunking {
+    let bytes: Array<u8, 3> = [0xE9u8, 0x9Bu8, 0xAAu8];
+    let (first, second) = double_hash_bytes(bytes.as_slice(), 11u64, 33u64);
+    check(first == 336206583637403564u64);
+    check(second == 17756432043083732077u64);
+    var stream = MixHasher.with_seed(11u64);
+    stream.write_byte(0xE9u8);
+    stream.write_slice(bytes.as_slice().slice(1usize, 3usize).unwrap());
+    check(stream.finalize() == first);
+
+    -- UTF-8 bytes are identical, but a string also contributes a length separator.
+    let (text_first, text_second) = double_hash_str("雪", 11u64, 33u64);
+    check(text_first == 90028735422716804u64);
+    check(text_second == 12842223020532228507u64);
+    check(hash_str_64("雪", 11u64) == text_first);
+
+    var bf = BloomFilter.with_params(65usize, 3u32).unwrap();
+    check(not bf.insert_bytes(bytes.as_slice()));
+    check(bf.contains_bytes(bytes.as_slice()));
+    check(bf.insert_bytes(bytes.as_slice()));
+    check(bf.insert_count() == 2usize);
+}
+
+test bloom_allocation_failure_and_seed_validation {
+    var backing = Array<u64, 2>.from_repeat(0u64);
+    let layout = Layout.new(16u64, 8u64).unwrap();
+
+    -- Both filters borrow this aligned backing store until the inner scope ends.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    do {
+        check(BloomFilter<.A = FixedBufferAllocator, .allocator = fixed.ref>.with_params(4096usize, 2u32) matches error AllocErr.OutOfMemory);
+        check(HyperLogLog<.A = FixedBufferAllocator, .allocator = fixed.ref>.new() matches error AllocErr.OutOfMemory);
+        check(fixed.live_allocations() == 0usize);
+        var bf = BloomFilter<.A = FixedBufferAllocator, .allocator = fixed.ref>.with_params(65usize, 1u32)! {
+            _ => std.process.abort(),
+        }
+        check(not bf.insert_hash(64u64, 0u64));
+        check(bf.contains_hash(64u64, 0u64));
+        check(bf.as_bitset().bit_len() == 65usize);
+        var incompatible = BloomFilter.with_params(65usize, 1u32, .seed1 = 77u64).unwrap();
+        check(bf.intersect_with(incompatible.ref).contains_err(BloomErr.IncompatibleFilters));
+        check(bf.ones_count() == 1usize);
+    }
+    check(fixed.live_allocations() == 0usize);
+}
+
+test hll_extreme_ranks_and_reset {
+    var hll = HyperLogLog.new(.precision = 4u32).unwrap();
+    for i in 0u64..16u64 {
+        hll.insert_hash(i.wrapping_shl(60u32));
+    }
+    check(hll.zero_registers() == 0usize);
+    check(hll.registers_slice().get(15usize).contains(61u8));
+    check(hll.count_rounded() == u64.MAX);
+    hll.clear();
+    check(hll.zero_registers() == 16usize);
+    check(hll.count_rounded() == 0u64);
 }
