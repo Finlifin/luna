@@ -9,6 +9,10 @@ use smallvec::SmallVec;
 
 /// Feed a `DeclId`-renumbering-invariant identifier for `decl` into `hasher`.
 pub fn hash_decl_canonical(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256) {
+    hash_decl_canonical_depth(fcu, decl, hasher, 0);
+}
+
+fn hash_decl_canonical_depth(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256, depth: u8) {
     if let Some(m) = fcu.decls.meta(decl)
         && let Some(pkg) = fcu.packages.package_name(m.pkg)
     {
@@ -27,10 +31,90 @@ pub fn hash_decl_canonical(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256) {
             hasher.update_str(fcu.pool.sym_str(name));
         }
         let mut current = Some(decl);
-        while let Some(meta) = current.and_then(|d| fcu.decls.meta(d)) {
+        while let Some(d) = current
+            && let Some(meta) = fcu.decls.meta(d)
+        {
             hasher.update_u8(1);
             hasher.update_u8(meta.kind as u8);
             hasher.update_str(fcu.pool.sym_str(meta.name));
+            if meta.kind == crate::DeclKind::Impl
+                && depth < 4
+                && let Some(header) = fcu.decls.impls.get(d.0)
+            {
+                hasher.update_u8(0x49);
+                hash_term_canonical_depth(fcu, header.subject, hasher, depth + 1);
+                if header.trait_decl.0 == u32::MAX {
+                    hasher.update_u8(0);
+                } else {
+                    hasher.update_u8(1);
+                    hash_decl_canonical_depth(fcu, header.trait_decl, hasher, depth + 1);
+                }
+                hasher.update_u8(header.phase as u8);
+                if let Some(named) = header.named_impl.get() {
+                    hasher.update_u8(1);
+                    hasher.update_str(fcu.pool.sym_str(named));
+                } else {
+                    hasher.update_u8(0);
+                }
+                let pwords = fcu.pool.extra_slice(header.type_params);
+                hasher.update_u32((pwords.len() / 4) as u32);
+                for chunk in pwords.chunks_exact(4) {
+                    hasher.update_u32(chunk[0]);
+                    hash_term_canonical_depth(fcu, TermId(chunk[1]), hasher, depth + 1);
+                    hash_term_canonical_depth(fcu, TermId(chunk[2]), hasher, depth + 1);
+                    if let Some(pname) = crate::OptSymId(chunk[3]).get() {
+                        hasher.update_u8(1);
+                        hasher.update_str(fcu.pool.sym_str(pname));
+                    } else {
+                        hasher.update_u8(0);
+                    }
+                }
+                let cwords = fcu.pool.extra_slice(header.clauses);
+                let mut ci = 0;
+                while ci < cwords.len() {
+                    let tag = cwords[ci];
+                    match tag {
+                        1 if ci + 1 < cwords.len() => {
+                            hasher.update_u32(tag);
+                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            ci += 2;
+                        }
+                        2 | 6 if ci + 3 < cwords.len() => {
+                            let arg_len = cwords[ci + 3] as usize;
+                            if ci + 4 + arg_len > cwords.len() {
+                                break;
+                            }
+                            hasher.update_u32(tag);
+                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            hash_decl_canonical_depth(fcu, DeclId(cwords[ci + 2]), hasher, depth + 1);
+                            hasher.update_u32(arg_len as u32);
+                            for k in 0..arg_len {
+                                hash_term_canonical_depth(
+                                    fcu,
+                                    TermId(cwords[ci + 4 + k]),
+                                    hasher,
+                                    depth + 1,
+                                );
+                            }
+                            ci += 4 + arg_len;
+                        }
+                        3..=5 if ci + 2 < cwords.len() => {
+                            hasher.update_u32(tag);
+                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 2]), hasher, depth + 1);
+                            ci += 3;
+                        }
+                        7 if ci + 2 < cwords.len() => {
+                            hasher.update_u32(tag);
+                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            hasher.update_u8(u8::from(cwords[ci + 2] != 0));
+                            ci += 3;
+                        }
+                        _ => break,
+                    }
+                }
+                hasher.update_u8(0);
+            }
             current = meta.parent.get();
         }
         hasher.update_u8(0);
@@ -65,12 +149,16 @@ type Work = SmallVec<[Part; 16]>;
 /// substitutes for the identity of a descendant. Nested unordered rows sort
 /// complete member digests without recursing on the native stack.
 pub fn hash_term_canonical(fcu: &Fcu, term: TermId, hasher: &mut Sha256) {
-    let mut work = Work::new();
-    work.push(Part::Term(term));
-    hash_parts(fcu, work, hasher);
+    hash_term_canonical_depth(fcu, term, hasher, 0);
 }
 
-fn hash_parts(fcu: &Fcu, mut work: Work, hasher: &mut Sha256) {
+fn hash_term_canonical_depth(fcu: &Fcu, term: TermId, hasher: &mut Sha256, depth: u8) {
+    let mut work = Work::new();
+    work.push(Part::Term(term));
+    hash_parts(fcu, work, hasher, depth);
+}
+
+fn hash_parts(fcu: &Fcu, mut work: Work, hasher: &mut Sha256, depth: u8) {
     work.reverse();
     let mut outer: Vec<Sha256> = Vec::new();
     let mut members: SmallVec<[[u8; 32]; 4]> = SmallVec::new();
@@ -81,7 +169,7 @@ fn hash_parts(fcu: &Fcu, mut work: Work, hasher: &mut Sha256) {
                 expand_term(fcu, term, &mut work);
                 work[start..].reverse();
             }
-            Part::Decl(d) => hash_decl_canonical(fcu, d, hasher),
+            Part::Decl(d) => hash_decl_canonical_depth(fcu, d, hasher, depth),
             Part::GlobalLabel(label) => hasher.update_str(&label),
             Part::Symbol(s) => hasher.update_str(fcu.pool.sym_str(s)),
             Part::Byte(n) => hasher.update_u8(n),
@@ -589,7 +677,7 @@ pub fn hash_runtime_env_canonical(fcu: &Fcu, env: RuntimeEnvId, hasher: &mut Sha
                 hasher.update_u8(2);
                 let mut work = Work::new();
                 hash_global_runtime_canonical(fcu, gid, &mut work);
-                hash_parts(fcu, work, hasher);
+                hash_parts(fcu, work, hasher, 0);
             }
             semantic_pool::RuntimeAtomKind::Rigid(d) => {
                 hasher.update_u8(3);

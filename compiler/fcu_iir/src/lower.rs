@@ -1421,11 +1421,11 @@ impl<'a> UnitLowerer<'a> {
                             impl_targs.push(TermId(words[i + 1]));
                             i += 2;
                         }
-                        2 if i + 3 < words.len() => {
+                        2 | 6 if i + 3 < words.len() => {
                             let arg_len = words[i + 3] as usize;
                             i += 4 + arg_len;
                         }
-                        3..=5 if i + 2 < words.len() => {
+                        3..=5 | 7 if i + 2 < words.len() => {
                             i += 3;
                         }
                         _ => break,

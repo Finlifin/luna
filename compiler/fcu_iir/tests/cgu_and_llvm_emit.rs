@@ -693,3 +693,473 @@ fn drop_carrier_changes_invalidate_the_callers_cache_key() {
     assert_ne!(key(TermId::U32), key(TermId::U64));
     assert_eq!(key(TermId::TY_PTR_U8), key(TermId::TY_PTR_VOID));
 }
+
+#[test]
+fn generic_struct_with_optional_option_case_field_uses_niche_layout() {
+    use fcu::{
+        ImplHeaderData, ImplPhase, NominalHeaderData, PackageEntry, PackageFlags, Sort,
+        TypeHeadKey,
+    };
+    use fcu_iir::{PhysicalLlvmType, lower_term_to_physical_type};
+    use semantic_pool::TermKey;
+
+    let mut fcu = Fcu::new(1);
+    let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, "test_pkg");
+    let module = fcu.modules.add_module(PackageId(0), None, true, pkg_sym);
+    let pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: pkg_sym,
+        semantic_id: 1,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [0; 32],
+        root_module: module,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+
+    let option_case_trait = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "OptionCase",
+        "builtin.OptionCase",
+        DeclKind::Trait,
+        DeclAttrBits::empty(),
+    );
+    fcu.protocols.option_case_trait = Some(option_case_trait);
+
+    // struct NonNull where T { ptr: *T }
+    let nonnull_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "NonNull",
+        "builtin.mem.NonNull",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let bound_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let ptr_t = fcu.pool.intern_term(ThreadId::MAIN, &TermKey::Pointer(bound_t));
+    let ptr_field_sym = fcu.pool.intern_sym(ThreadId::MAIN, "ptr");
+    let nonnull_fields = fcu
+        .pool
+        .alloc_extra(ThreadId::MAIN, &[ptr_field_sym.0, ptr_t.0]);
+    fcu.decls.nominals.publish(
+        nonnull_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: nonnull_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    // impl OptionCase for NonNull<T> where T
+    let nonnull_generic = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: nonnull_decl,
+            args: &[bound_t],
+        },
+    );
+    let oc_impl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "impl",
+        "builtin.mem.impl_option_case_nonnull",
+        DeclKind::Impl,
+        DeclAttrBits::empty(),
+    );
+    fcu.decls.impls.publish(
+        oc_impl.0,
+        ImplHeaderData {
+            trait_decl: option_case_trait,
+            subject: nonnull_generic,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        option_case_trait,
+        TypeHeadKey::nominal(nonnull_decl),
+        vec![oc_impl],
+    );
+
+    // struct Holder where T { p: ?NonNull<T> }
+    let holder_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Holder",
+        "test_pkg.Holder",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let opt_nonnull_t = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(nonnull_generic));
+    let p_sym = fcu.pool.intern_sym(ThreadId::MAIN, "p");
+    let holder_fields = fcu
+        .pool
+        .alloc_extra(ThreadId::MAIN, &[p_sym.0, opt_nonnull_t.0]);
+    fcu.decls.nominals.publish(
+        holder_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: holder_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    // struct Wrap where X { f: ?X }
+    let wrap_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Wrap",
+        "test_pkg.Wrap",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let opt_bound_t = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(bound_t));
+    let f_sym = fcu.pool.intern_sym(ThreadId::MAIN, "f");
+    let wrap_fields = fcu
+        .pool
+        .alloc_extra(ThreadId::MAIN, &[f_sym.0, opt_bound_t.0]);
+    fcu.decls.nominals.publish(
+        wrap_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: wrap_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    // struct Outer where T { w: Wrap<NonNull<T>> }
+    let outer_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Outer",
+        "test_pkg.Outer",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let wrap_nonnull_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: wrap_decl,
+            args: &[nonnull_generic],
+        },
+    );
+    let w_sym = fcu.pool.intern_sym(ThreadId::MAIN, "w");
+    let outer_fields = fcu
+        .pool
+        .alloc_extra(ThreadId::MAIN, &[w_sym.0, wrap_nonnull_t.0]);
+    fcu.decls.nominals.publish(
+        outer_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: outer_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    let nonnull_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: nonnull_decl,
+            args: &[TermId::U64],
+        },
+    );
+    let holder_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: holder_decl,
+            args: &[TermId::U64],
+        },
+    );
+    let wrap_nonnull_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: wrap_decl,
+            args: &[nonnull_u64],
+        },
+    );
+    let wrap_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: wrap_decl,
+            args: &[TermId::U64],
+        },
+    );
+    let outer_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: outer_decl,
+            args: &[TermId::U64],
+        },
+    );
+    let holder_open = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: holder_decl,
+            args: &[bound_t],
+        },
+    );
+
+    let nonnull_phys = PhysicalLlvmType::Struct {
+        fields: vec![PhysicalLlvmType::Ptr],
+        packed: false,
+    };
+    let niche_holder_phys = PhysicalLlvmType::Struct {
+        fields: vec![nonnull_phys.clone()],
+        packed: false,
+    };
+    assert_eq!(lower_term_to_physical_type(&fcu, holder_u64), niche_holder_phys);
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, wrap_nonnull_u64),
+        niche_holder_phys
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, outer_u64),
+        PhysicalLlvmType::Struct {
+            fields: vec![niche_holder_phys],
+            packed: false,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, wrap_u64),
+        PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Struct {
+                fields: vec![PhysicalLlvmType::Int(1), PhysicalLlvmType::Int(64)],
+                packed: false,
+            }],
+            packed: false,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, holder_open),
+        PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Struct {
+                fields: vec![PhysicalLlvmType::Int(1), nonnull_phys],
+                packed: false,
+            }],
+            packed: false,
+        }
+    );
+}
+
+#[test]
+fn parameterized_and_named_trait_impls_produce_distinct_fl3_symbols() {
+    use fcu::{ImplHeaderData, ImplPhase, PackageEntry, PackageFlags};
+    use semantic_pool::TermKey;
+
+    let fcu = Fcu::new(1);
+    let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, "codec_base");
+    let module = fcu.modules.add_module(PackageId(0), None, true, pkg_sym);
+    let pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: pkg_sym,
+        semantic_id: 2,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [0; 32],
+        root_module: module,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+
+    let codec_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "HexCodec",
+        "codec_base.HexCodec",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let trait_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "WireEncode",
+        "codec_base.WireEncode",
+        DeclKind::Trait,
+        DeclAttrBits::empty(),
+    );
+    let marker_trait = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Marker",
+        "codec_base.Marker",
+        DeclKind::Trait,
+        DeclAttrBits::empty(),
+    );
+    let subject = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: codec_decl,
+            args: &[],
+        },
+    );
+
+    let sym_lower = fcu.pool.intern_sym(ThreadId::MAIN, "hex_lower");
+    let sym_upper = fcu.pool.intern_sym(ThreadId::MAIN, "hex_upper");
+    let term_lower = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(sym_lower));
+    let term_upper = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(sym_upper));
+
+    let make_impl_method = |tag_path: &str,
+                            clauses_words: &[u32],
+                            named_impl: OptSymId,
+                            k: u64|
+     -> (DeclId, IirUnit) {
+        let impl_decl = reg_decl(
+            &fcu,
+            pkg,
+            module,
+            "impl",
+            tag_path,
+            DeclKind::Impl,
+            DeclAttrBits::empty(),
+        );
+        let clauses = if clauses_words.is_empty() {
+            ExtraSlice::EMPTY
+        } else {
+            fcu.pool.alloc_extra(ThreadId::MAIN, clauses_words)
+        };
+        fcu.decls.impls.publish(
+            impl_decl.0,
+            ImplHeaderData {
+                trait_decl,
+                subject,
+                type_params: ExtraSlice::EMPTY,
+                clauses,
+                phase: ImplPhase::Runtime,
+                named_impl,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+        let method_sym = fcu.pool.intern_sym(ThreadId::MAIN, "encode_wire");
+        let mut stable = [0u8; 16];
+        let digest = flurry_hash::Sha256::digest(format!("{tag_path}.encode_wire").as_bytes());
+        stable.copy_from_slice(&digest[..16]);
+        let method_decl = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg,
+            kind: DeclKind::Method,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module,
+            flags: DeclFlags::IS_PUBLIC,
+            hir_item: 0,
+            name: method_sym,
+            parent: OptDeclId::some(impl_decl),
+            stable_hash: StableDefHash128(stable),
+        });
+        fcu.decls.sigs.publish(
+            method_decl.0,
+            DeclSigData {
+                sig: TermId::VOID,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs: DeclAttrBits::empty(),
+            },
+        );
+        let body = make_add_const_body(method_decl, k, None);
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let unit = lower_mono_unit(
+            &mut pt,
+            MonoKey::monomorphic(method_decl),
+            body.as_ref(),
+            &publish_pure_summary(&fcu),
+        )
+        .expect("lower impl method");
+        (method_decl, unit)
+    };
+
+    let (m_lower, u_lower) = make_impl_method("impl_lower", &[1, term_lower.0], OptSymId::NONE, 1);
+    let (m_upper, u_upper) = make_impl_method("impl_upper", &[1, term_upper.0], OptSymId::NONE, 2);
+    let named_a = OptSymId::some(fcu.pool.intern_sym(ThreadId::MAIN, "named_a"));
+    let named_b = OptSymId::some(fcu.pool.intern_sym(ThreadId::MAIN, "named_b"));
+    let (m_na, u_na) = make_impl_method("impl_na", &[], named_a, 3);
+    let (m_nb, u_nb) = make_impl_method("impl_nb", &[], named_b, 4);
+    let (m_req, u_req) = make_impl_method(
+        "impl_req",
+        &[2, subject.0, marker_trait.0, 0],
+        OptSymId::NONE,
+        5,
+    );
+    let (m_not_req, u_not_req) = make_impl_method(
+        "impl_not_req",
+        &[6, subject.0, marker_trait.0, 0],
+        OptSymId::NONE,
+        6,
+    );
+
+    let units = vec![u_lower, u_upper, u_na, u_nb, u_req, u_not_req];
+    fcu_iir::symbol::validate_definitions(&units)
+        .expect("distinct parameterized/named/conditional impls must not collide on FL3 linkage symbol");
+
+    let syms: std::collections::HashSet<&str> = units.iter().map(|u| u.symbol.as_str()).collect();
+    assert_eq!(syms.len(), units.len());
+
+    let decl_digests: std::collections::HashSet<[u8; 32]> =
+        [m_lower, m_upper, m_na, m_nb, m_req, m_not_req]
+            .into_iter()
+            .map(|d| {
+                let mut h = flurry_hash::Sha256::new();
+                fcu::hash::term::hash_decl_canonical(&fcu, d, &mut h);
+                h.finalize()
+            })
+            .collect();
+    assert_eq!(decl_digests.len(), 6);
+}

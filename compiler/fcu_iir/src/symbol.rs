@@ -50,6 +50,81 @@ fn decl_digest(fcu: &Fcu, d: DeclId) -> Digest {
     h.finalize()
 }
 
+fn impl_params(fcu: &Fcu, slice: fcu::ExtraSlice) -> Digest {
+    let words = fcu.pool.extra_slice(slice);
+    let mut items = Vec::with_capacity(words.len() / 4);
+    for chunk in words.chunks_exact(4) {
+        let sort = atom([chunk[0] as u8]);
+        let domain = term(fcu, TermId(chunk[1]));
+        let default_val = term(fcu, TermId(chunk[2]));
+        let name = fcu::OptSymId(chunk[3])
+            .get()
+            .map(|s| node("name", &[atom(fcu.pool.sym_str(s))]))
+            .unwrap_or_else(|| empty("unnamed"));
+        items.push(node("param", &[sort, domain, default_val, name]));
+    }
+    node("params", &items)
+}
+
+fn impl_clauses(fcu: &Fcu, slice: fcu::ExtraSlice) -> Digest {
+    let words = fcu.pool.extra_slice(slice);
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            1 if i + 1 < words.len() => {
+                items.push(node("trait-arg", &[term(fcu, TermId(words[i + 1]))]));
+                i += 2;
+            }
+            2 | 6 if i + 3 < words.len() => {
+                let tag = if words[i] == 2 {
+                    "trait-bound"
+                } else {
+                    "not-trait-bound"
+                };
+                let subject = term(fcu, TermId(words[i + 1]));
+                let trait_id = decl_digest(fcu, DeclId(words[i + 2]));
+                let arg_len = words[i + 3] as usize;
+                if i + 4 + arg_len > words.len() {
+                    break;
+                }
+                let args: Vec<Digest> = (0..arg_len)
+                    .map(|k| term(fcu, TermId(words[i + 4 + k])))
+                    .collect();
+                items.push(node(tag, &[subject, trait_id, node("args", &args)]));
+                i += 4 + arg_len;
+            }
+            3 | 4 | 5 if i + 2 < words.len() => {
+                let tag = match words[i] {
+                    3 => "type-eq",
+                    4 => "type-neq",
+                    _ => "subtype",
+                };
+                items.push(node(
+                    tag,
+                    &[
+                        term(fcu, TermId(words[i + 1])),
+                        term(fcu, TermId(words[i + 2])),
+                    ],
+                ));
+                i += 3;
+            }
+            7 if i + 2 < words.len() => {
+                items.push(node(
+                    "comptime-pred",
+                    &[
+                        term(fcu, TermId(words[i + 1])),
+                        atom([u8::from(words[i + 2] != 0)]),
+                    ],
+                ));
+                i += 3;
+            }
+            _ => break,
+        }
+    }
+    node("clauses", &items)
+}
+
 fn layout(ty: &Phys) -> Digest {
     match ty {
         Phys::Void => empty("void"),
@@ -157,6 +232,11 @@ fn parts(fcu: &Fcu, d: DeclId, view: &mut View) -> Vec<Digest> {
                     } else {
                         decl_digest(fcu, header.trait_decl)
                     };
+                    let named_key = header
+                        .named_impl
+                        .get()
+                        .map(|s| node("named", &[atom(fcu.pool.sym_str(s))]))
+                        .unwrap_or_else(|| empty("anonymous"));
                     keys.push(node(
                         "impl",
                         &[
@@ -164,6 +244,9 @@ fn parts(fcu: &Fcu, d: DeclId, view: &mut View) -> Vec<Digest> {
                             term(fcu, header.subject),
                             trait_key,
                             atom([header.phase as u8]),
+                            named_key,
+                            impl_params(fcu, header.type_params),
+                            impl_clauses(fcu, header.clauses),
                         ],
                     ));
                 } else {

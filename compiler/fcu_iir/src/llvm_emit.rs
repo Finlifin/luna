@@ -744,15 +744,249 @@ fn resolve_bound_term(fcu: &Fcu, term: TermId, subst: &[TermId]) -> TermId {
 }
 
 fn resolve_in_env(fcu: &Fcu, term: TermId, env: &[SubstTerm]) -> SubstTerm {
-    if let TermData::Bound { index, .. } = fcu.pool.view(term) {
-        if let Some(bound) = env.get(index as usize) {
-            return bound.clone();
+    let mut cur_term = term;
+    let mut cur_env: &[SubstTerm] = env;
+    for _ in 0..16 {
+        if let TermData::Bound { index, .. } = fcu.pool.view(cur_term)
+            && let Some(bound) = cur_env.get(index as usize)
+        {
+            cur_term = bound.term;
+            cur_env = &bound.env;
+            continue;
         }
+        break;
     }
     SubstTerm {
-        term,
-        env: env.to_vec(),
+        term: cur_term,
+        env: cur_env.to_vec(),
     }
+}
+
+fn subst_term_has_unresolved_binder(fcu: &Fcu, st: &SubstTerm, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let resolved = resolve_in_env(fcu, st.term, &st.env);
+    match fcu.pool.view(resolved.term) {
+        TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::Hole { .. }
+        | TermData::DomainMarker(_) => true,
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| subst_term_has_unresolved_binder(fcu, &resolve_in_env(fcu, a, &resolved.env), depth + 1)),
+        TermData::Pointer(i) | TermData::Optional(i) | TermData::Lift(i) => {
+            subst_term_has_unresolved_binder(fcu, &resolve_in_env(fcu, i, &resolved.env), depth + 1)
+        }
+        TermData::Tuple(es) => es
+            .into_iter()
+            .any(|e| subst_term_has_unresolved_binder(fcu, &resolve_in_env(fcu, e, &resolved.env), depth + 1)),
+        _ => false,
+    }
+}
+
+fn subst_terms_equal(fcu: &Fcu, a: &SubstTerm, b: &SubstTerm, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let ra = resolve_in_env(fcu, a.term, &a.env);
+    let rb = resolve_in_env(fcu, b.term, &b.env);
+    if ra.term == rb.term && (ra.env.is_empty() && rb.env.is_empty()) {
+        return true;
+    }
+    match (fcu.pool.view(ra.term), fcu.pool.view(rb.term)) {
+        (TermData::Primitive(pa), TermData::Primitive(pb)) => pa == pb,
+        (TermData::ValInt(ia), TermData::ValInt(ib)) => ia == ib,
+        (TermData::ValBool(ba), TermData::ValBool(bb)) => ba == bb,
+        (TermData::ValChar(ca), TermData::ValChar(cb)) => ca == cb,
+        (TermData::ValSymbol(sa), TermData::ValSymbol(sb)) => sa == sb,
+        (TermData::Pointer(ia), TermData::Pointer(ib))
+        | (TermData::Optional(ia), TermData::Optional(ib))
+        | (TermData::Lift(ia), TermData::Lift(ib)) => subst_terms_equal(
+            fcu,
+            &resolve_in_env(fcu, ia, &ra.env),
+            &resolve_in_env(fcu, ib, &rb.env),
+            depth + 1,
+        ),
+        (
+            TermData::Nominal {
+                decl: da,
+                args: aa,
+            },
+            TermData::Nominal {
+                decl: db,
+                args: ab,
+            },
+        ) => {
+            if da != db || aa.len() != ab.len() {
+                return false;
+            }
+            aa.into_iter().zip(ab).all(|(xa, xb)| {
+                subst_terms_equal(
+                    fcu,
+                    &resolve_in_env(fcu, xa, &ra.env),
+                    &resolve_in_env(fcu, xb, &rb.env),
+                    depth + 1,
+                )
+            })
+        }
+        (
+            TermData::NormalForm {
+                head: ha,
+                args: aa,
+                sort: sa,
+            },
+            TermData::NormalForm {
+                head: hb,
+                args: ab,
+                sort: sb,
+            },
+        ) => {
+            if ha != hb || sa != sb || aa.len() != ab.len() {
+                return false;
+            }
+            aa.into_iter().zip(ab).all(|(xa, xb)| {
+                subst_terms_equal(
+                    fcu,
+                    &resolve_in_env(fcu, xa, &ra.env),
+                    &resolve_in_env(fcu, xb, &rb.env),
+                    depth + 1,
+                )
+            })
+        }
+        (TermData::Tuple(ea), TermData::Tuple(eb)) => {
+            if ea.len() != eb.len() {
+                return false;
+            }
+            ea.into_iter().zip(eb).all(|(xa, xb)| {
+                subst_terms_equal(
+                    fcu,
+                    &resolve_in_env(fcu, xa, &ra.env),
+                    &resolve_in_env(fcu, xb, &rb.env),
+                    depth + 1,
+                )
+            })
+        }
+        _ => {
+            ra.term == rb.term
+                && !subst_term_has_unresolved_binder(fcu, &ra, depth + 1)
+                && !subst_term_has_unresolved_binder(fcu, &rb, depth + 1)
+        }
+    }
+}
+
+fn match_option_case_subject_in_env(
+    fcu: &Fcu,
+    pattern: TermId,
+    concrete: &SubstTerm,
+    pat_subst: &mut Vec<Option<SubstTerm>>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let resolved = resolve_in_env(fcu, concrete.term, &concrete.env);
+    if pattern == resolved.term && resolved.env.is_empty() {
+        return true;
+    }
+    match (fcu.pool.view(pattern), fcu.pool.view(resolved.term)) {
+        (TermData::Bound { index, .. }, _) => {
+            let idx = index as usize;
+            if pat_subst.len() <= idx {
+                pat_subst.resize(idx + 1, None);
+            }
+            match &pat_subst[idx] {
+                None => {
+                    pat_subst[idx] = Some(resolved);
+                    true
+                }
+                Some(prev) => subst_terms_equal(fcu, prev, &resolved, depth + 1),
+            }
+        }
+        (
+            TermData::Nominal {
+                decl: pd,
+                args: pargs,
+            },
+            TermData::Nominal {
+                decl: cd,
+                args: cargs,
+            },
+        ) => {
+            if pd != cd || pargs.len() != cargs.len() {
+                return false;
+            }
+            pargs.into_iter().zip(cargs).all(|(p, c)| {
+                let c_sub = resolve_in_env(fcu, c, &resolved.env);
+                match_option_case_subject_in_env(fcu, p, &c_sub, pat_subst, depth + 1)
+            })
+        }
+        (TermData::Pointer(pp), TermData::Pointer(cp))
+        | (TermData::Optional(pp), TermData::Optional(cp))
+        | (TermData::Lift(pp), TermData::Lift(cp)) => {
+            let c_sub = resolve_in_env(fcu, cp, &resolved.env);
+            match_option_case_subject_in_env(fcu, pp, &c_sub, pat_subst, depth + 1)
+        }
+        (TermData::Tuple(pe), TermData::Tuple(ce)) => {
+            if pe.len() != ce.len() {
+                return false;
+            }
+            pe.into_iter().zip(ce).all(|(p, c)| {
+                let c_sub = resolve_in_env(fcu, c, &resolved.env);
+                match_option_case_subject_in_env(fcu, p, &c_sub, pat_subst, depth + 1)
+            })
+        }
+        _ => {
+            let pat_as_subst = SubstTerm {
+                term: pattern,
+                env: Vec::new(),
+            };
+            !subst_term_has_unresolved_binder(fcu, &pat_as_subst, depth + 1)
+                && subst_terms_equal(fcu, &pat_as_subst, &resolved, depth + 1)
+        }
+    }
+}
+
+/// Environment-aware `OptionCase` niche check for physical type lowering.
+/// Mirrors [`Fcu::has_option_case_impl`] while resolving generic `Bound` parameters
+/// through `env` so fields like `?NonNull<T>` or `?X` inside monomorphized generic
+/// structs lower identically to standalone concrete `?NonNull<u64>`.
+fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bool {
+    let resolved = resolve_in_env(fcu, raw_inner, env);
+    if resolved.env.is_empty() {
+        return fcu.has_option_case_impl(resolved.term);
+    }
+    let Some(opt_tr) = fcu.protocols.option_case_trait else {
+        return false;
+    };
+    if subst_term_has_unresolved_binder(fcu, &resolved, 0) {
+        return false;
+    }
+    let head = match fcu.pool.view(resolved.term) {
+        TermData::Nominal { decl, .. } => fcu::TypeHeadKey::nominal(decl),
+        TermData::Primitive(p) => {
+            let Some(fid) = p.fixed_id() else {
+                return false;
+            };
+            fcu::TypeHeadKey::primitive(fid)
+        }
+        _ => return false,
+    };
+    let bucket = fcu.impl_index.lookup_bucket(opt_tr, head);
+    if bucket.is_empty() {
+        return false;
+    }
+    for impl_decl in bucket {
+        if let Some(hdr) = fcu.decls.impls.get(impl_decl.0) {
+            let mut pat_subst = Vec::new();
+            if match_option_case_subject_in_env(fcu, hdr.subject, &resolved, &mut pat_subst, 0) {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 fn lower_term_with_subst(
@@ -796,7 +1030,7 @@ fn lower_term_with_subst(
         TermData::Lift(inner) => lower_term_with_subst(fcu, inner, cur_env, depth + 1),
         TermData::Optional(inner) => {
             let inner_phys = lower_term_with_subst(fcu, inner, cur_env, depth + 1);
-            if fcu.has_option_case_impl(inner) {
+            if has_option_case_in_env(fcu, inner, cur_env) {
                 return inner_phys;
             }
             PhysicalLlvmType::Struct {

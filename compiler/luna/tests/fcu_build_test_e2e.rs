@@ -673,3 +673,81 @@ fn distinct() -> u30 = 2u34;
     }
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn generic_option_case_field_and_parameterized_trait_impl_mangling() {
+    let work = fresh_temp_dir("generic_option_case_and_param_impl");
+    let sysroot = sysroot_dir();
+    let cache = work.join("cache");
+    let out = work.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let source = work.join("main.fl");
+    fs::write(
+        &source,
+        r#"use builtin.mem.NonNull;
+use std.prelude.*;
+
+struct Holder where T {
+    ptr: ?NonNull<T>,
+}
+
+impl Holder<T> where T {
+    fn empty() -> Self = Holder<T> { ptr: null };
+
+    fn from_ptr(p: *T) -> Self = Holder<T> {
+        ptr: unsafe { NonNull<T>.new_unchecked(p) },
+    };
+
+    fn is_some(*self) -> bool = self.ptr match {
+        _? => true,
+        null => false,
+    };
+
+    fn read_or(*self, fallback: T) -> T where requires T :- Copy = self.ptr match {
+        nn? => unsafe { nn.as_ptr().* },
+        null => fallback,
+    };
+}
+
+trait Tagged where MODE: Symbol {
+    fn tag_value(self) -> u64;
+}
+
+struct Target {
+    base: u64,
+}
+
+impl Tagged<.alpha> for Target {
+    fn tag_value(self) -> u64 = self.base + 10u64;
+}
+
+impl Tagged<.beta> for Target {
+    fn tag_value(self) -> u64 = self.base + 20u64;
+}
+
+test generic_nonnull_niche_and_param_trait_impls {
+    asserts Type.size_of(Holder<u64>) == 8usize;
+    asserts Type.size_of(Holder<u8>) == 8usize;
+
+    var x: u64 = 42u64;
+    var empty_h = Holder<u64>.empty();
+    asserts not empty_h.ref.is_some();
+    asserts empty_h.ref.read_or(7u64) == 7u64;
+
+    var full_h = Holder<u64>.from_ptr(x.ref);
+    asserts full_h.ref.is_some();
+    asserts full_h.ref.read_or(7u64) == 42u64;
+
+    let a = (Target { base: 5u64 }).as(Tagged<.alpha>).tag_value();
+    let b = (Target { base: 5u64 }).as(Tagged<.beta>).tag_value();
+    asserts a == 15u64;
+    asserts b == 25u64;
+}
+"#,
+    )
+    .unwrap();
+    let report =
+        test_path_fcu(&source, &sysroot, &cache, &out, FcuBuildOptions::default()).unwrap();
+    assert_eq!((report.passed_tests, report.failed_tests), (1, 0));
+    let _ = fs::remove_dir_all(&work);
+}
