@@ -1,10 +1,10 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use chacha20.{chacha20_apply_keystream, chacha20_block, hchacha20}
 use crypto_hash.ct_eq;
-use chacha20.{chacha20_apply_keystream, chacha20_block, hchacha20};
 use errors.AeadErr;
 use poly1305.Poly1305;
-use secret.{SecretKey, zeroize_array, zeroize_slice};
+use secret.{SecretKey, zeroize_array, zeroize_slice}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
 
 pub const AEAD_TAG_LEN: usize = 16;
 pub const CHACHA20_POLY1305_NONCE_LEN: usize = 12;
@@ -50,11 +50,7 @@ pub struct NonceCounter {
 
 impl NonceCounter {
     pub pure fn new(prefix: u32) -> Self {
-        NonceCounter {
-            prefix: prefix,
-            counter: 0u64,
-            exhausted: false,
-        }
+        NonceCounter { prefix: prefix, counter: 0u64, exhausted: false }
     }
 
     pub fn next_ticket(*self) -> !AeadErr NonceTicket {
@@ -67,38 +63,29 @@ impl NonceCounter {
         } else {
             self.counter.* = seq + 1u64;
         }
+        let prefix = self.prefix.*.to_le_bytes();
+        let sequence = seq.to_le_bytes();
         var nonce = Array<u8, 12>.from_repeat(0u8);
-        unsafe {
-            let dst = builtin.mem.ptr_addr(nonce.as_mut_ptr());
-            builtin.mem.raw_write_unaligned(dst, self.prefix.*.to_le());
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(4usize), seq.to_le());
+        for i in 0usize..4usize {
+            nonce[i].* = prefix[i].*;
+        }
+        for i in 0usize..8usize {
+            nonce[i + 4usize].* = sequence[i].*;
         }
         NonceTicket { bytes: nonce }
     }
 }
 
-fn usize_to_u64(n: usize) -> u64 {
-    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
-}
-
 fn poly1305_key_gen(key: Slice<u8>, nonce: Array<u8, 12>) -> Array<u8, 32> {
     var block = chacha20_block(key, 0u32, nonce);
     var otk = Array<u8, 32>.from_repeat(0u8);
-    unsafe {
-        let dst = builtin.mem.ptr_addr(otk.as_mut_ptr());
-        let src = builtin.mem.ptr_addr(block.as_ptr());
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, 32usize);
-    }
+    let prefix = block.ref.as_slice().ref.slice(0usize, 32usize).unwrap();
+    otk.ref.as_slice().ref.copy_from_slice(prefix).unwrap();
     zeroize_array(block.ref);
     otk
 }
 
-fn compute_aead_tag(
-    key: Slice<u8>,
-    nonce: Array<u8, 12>,
-    aad: Slice<u8>,
-    ciphertext: Slice<u8>,
-) -> Array<u8, 16> {
+fn compute_aead_tag(key: Slice<u8>, nonce: Array<u8, 12>, aad: Slice<u8>, ciphertext: Slice<u8>) -> Array<u8, 16> {
     var otk = poly1305_key_gen(key, nonce);
     var mac = Poly1305.new(otk);
     zeroize_array(otk.ref);
@@ -108,14 +95,10 @@ fn compute_aead_tag(
     mac.ref.update(ciphertext);
     mac.ref.update_padded_zeroes(ciphertext.len());
 
-    var len_block = Array<u8, 16>.from_repeat(0u8);
-    unsafe {
-        let dst = builtin.mem.ptr_addr(len_block.as_mut_ptr());
-        builtin.mem.raw_write_unaligned(dst, usize_to_u64(aad.len()).to_le());
-        builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize),
-            usize_to_u64(ciphertext.len()).to_le(),);
-    }
-    mac.ref.update(len_block.as_slice());
+    let aad_len = aad.len().as(u64).to_le_bytes();
+    let ciphertext_len = ciphertext.len().as(u64).to_le_bytes();
+    mac.ref.update(aad_len.ref.as_slice());
+    mac.ref.update(ciphertext_len.ref.as_slice());
     mac.finalize()
 }
 
@@ -140,23 +123,12 @@ impl ChaCha20Poly1305 {
         ChaCha20Poly1305 { key: SecretKey.from_slice(key_slice)! }
     }
 
-    pub fn seal_in_place(
-        *self,
-        nonce: Array<u8, 12>,
-        aad: Slice<u8>,
-        buffer: Slice<u8>,
-    ) -> Array<u8, 16> {
+    pub fn seal_in_place(*self, nonce: Array<u8, 12>, aad: Slice<u8>, buffer: Slice<u8>) -> Array<u8, 16> {
         chacha20_apply_keystream(self.key.as_bytes(), 1u32, nonce, buffer);
         compute_aead_tag(self.key.as_bytes(), nonce, aad, buffer)
     }
 
-    pub fn open_in_place(
-        *self,
-        nonce: Array<u8, 12>,
-        aad: Slice<u8>,
-        buffer: Slice<u8>,
-        tag: Array<u8, 16>,
-    ) -> !AeadErr void {
+    pub fn open_in_place(*self, nonce: Array<u8, 12>, aad: Slice<u8>, buffer: Slice<u8>, tag: Array<u8, 16>) -> !AeadErr void {
         let expected = compute_aead_tag(self.key.as_bytes(), nonce, aad, buffer);
         if not ct_eq(expected.as_slice(), tag.as_slice()) {
             zeroize_slice(buffer);
@@ -165,33 +137,17 @@ impl ChaCha20Poly1305 {
         chacha20_apply_keystream(self.key.as_bytes(), 1u32, nonce, buffer);
     }
 
-    fn seal_inner(
-        *self,
-        nonce: Array<u8, 12>,
-        aad: Slice<u8>,
-        plaintext: Slice<u8>,
-    ) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
+    fn seal_inner(*self, nonce: Array<u8, 12>, aad: Slice<u8>, plaintext: Slice<u8>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let pt_len = plaintext.len();
-        let total = pt_len.wrapping_add(AEAD_TAG_LEN);
-        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(total)!;
-        let out_addr = out.ref.as_addr();
-        unsafe {
-            if pt_len > 0usize {
-                builtin.mem.copy_bytes_nonoverlapping(out_addr, plaintext.ref.as_addr(), pt_len);
-            }
-            out.ref.set_len(pt_len);
-        }
+        let total = plaintext.len().checked_add(AEAD_TAG_LEN).ok_or(AllocErr.InvalidLayout)!;
+        var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(total)!;
+        out.ref.extend_from_slice(plaintext)!;
         let tag = self.seal_in_place(nonce, aad, out.ref.as_slice());
-        unsafe {
-            let tag_src = builtin.mem.ptr_addr(tag.as_ptr());
-            builtin.mem.copy_bytes_nonoverlapping(out_addr.wrapping_add(pt_len), tag_src, AEAD_TAG_LEN);
-            out.ref.set_len(total);
-        }
+        out.ref.extend_from_slice(tag.ref.as_slice())!;
         out
     }
 
@@ -209,12 +165,7 @@ impl ChaCha20Poly1305 {
         deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
     }
 
-    pub fn seal_in_place_once(
-        *self,
-        ticket: NonceTicket,
-        aad: Slice<u8>,
-        buffer: Slice<u8>,
-    ) -> Tuple<Array<u8, 12>, Array<u8, 16>> {
+    pub fn seal_in_place_once(*self, ticket: NonceTicket, aad: Slice<u8>, buffer: Slice<u8>) -> Tuple<Array<u8, 12>, Array<u8, 16>> {
         let nonce = ticket.into_bytes();
         let tag = self.seal_in_place(nonce, aad, buffer);
         (nonce, tag)
@@ -240,7 +191,7 @@ impl ChaCha20Poly1305 {
         nonce: Array<u8, 12>,
         aad: Slice<u8>,
         ciphertext_with_tag: Slice<u8>,
-    ) -> ![AeadErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !AeadErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -251,27 +202,12 @@ impl ChaCha20Poly1305 {
             return error AeadErr.CiphertextTooShort;
         }
         let ct_len = total - AEAD_TAG_LEN;
-        let ct_slice = ciphertext_with_tag.ref.slice(0usize, ct_len) match {
-            s? => s,
-            null => return error AeadErr.CiphertextTooShort,
-        };
-        let tag_slice = ciphertext_with_tag.ref.slice(ct_len, total) match {
-            s? => s,
-            null => return error AeadErr.CiphertextTooShort,
-        };
-
+        let (ct_slice, tag_slice)? = ciphertext_with_tag.ref.split_at(ct_len) else { return error AeadErr.CiphertextTooShort; }
         let expected = compute_aead_tag(self.key.as_bytes(), nonce, aad, ct_slice);
-        if not ct_eq(expected.as_slice(), tag_slice) {
-            return error AeadErr.AuthenticationFailed;
-        }
+        return error AeadErr.AuthenticationFailed while not ct_eq(expected.as_slice(), tag_slice);
 
-        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(ct_len)!;
-        unsafe {
-            if ct_len > 0usize {
-                builtin.mem.copy_bytes_nonoverlapping(out.ref.as_addr(), ct_slice.ref.as_addr(), ct_len);
-            }
-            out.ref.set_len(ct_len);
-        }
+        var out = Vec<u8, .A = A, .allocator = allocator>.new();
+        deliver_alloc<allocator>(out.ref.extend_from_slice(ct_slice))!;
         chacha20_apply_keystream(self.key.as_bytes(), 1u32, nonce, out.ref.as_slice());
         out
     }
@@ -302,34 +238,20 @@ impl XChaCha20Poly1305 {
     fn derive_sub_cipher(*self, nonce24: Array<u8, 24>) -> Tuple<ChaCha20Poly1305, Array<u8, 12>> {
         var h_nonce = Array<u8, 16>.from_repeat(0u8);
         var sub_nonce = Array<u8, 12>.from_repeat(0u8);
-        unsafe {
-            let src = builtin.mem.ptr_addr(nonce24.as_ptr());
-            let hn_dst = builtin.mem.ptr_addr(h_nonce.as_mut_ptr());
-            let sn_dst = builtin.mem.ptr_addr(sub_nonce.as_mut_ptr()).wrapping_add(4usize);
-            builtin.mem.copy_bytes_nonoverlapping(hn_dst, src, 16usize);
-            builtin.mem.copy_bytes_nonoverlapping(sn_dst, src.wrapping_add(16usize), 8usize);
-        }
+        let (prefix, suffix) = nonce24.ref.as_slice().ref.split_at(16usize).unwrap();
+        h_nonce.ref.as_slice().ref.copy_from_slice(prefix).unwrap();
+        let tail = sub_nonce.ref.as_slice().ref.slice(4usize, 12usize).unwrap();
+        tail.ref.copy_from_slice(suffix).unwrap();
         let subkey_bytes = hchacha20(self.key.as_bytes(), h_nonce);
         (ChaCha20Poly1305.from_bytes(subkey_bytes), sub_nonce)
     }
 
-    pub fn seal_in_place(
-        *self,
-        nonce: Array<u8, 24>,
-        aad: Slice<u8>,
-        buffer: Slice<u8>,
-    ) -> Array<u8, 16> {
+    pub fn seal_in_place(*self, nonce: Array<u8, 24>, aad: Slice<u8>, buffer: Slice<u8>) -> Array<u8, 16> {
         let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
         cipher.ref.seal_in_place(sub_nonce, aad, buffer)
     }
 
-    pub fn open_in_place(
-        *self,
-        nonce: Array<u8, 24>,
-        aad: Slice<u8>,
-        buffer: Slice<u8>,
-        tag: Array<u8, 16>,
-    ) -> !AeadErr void {
+    pub fn open_in_place(*self, nonce: Array<u8, 24>, aad: Slice<u8>, buffer: Slice<u8>, tag: Array<u8, 16>) -> !AeadErr void {
         let (cipher, sub_nonce) = self.derive_sub_cipher(nonce);
         cipher.ref.open_in_place(sub_nonce, aad, buffer, tag)
     }
@@ -354,7 +276,7 @@ impl XChaCha20Poly1305 {
         nonce: Array<u8, 24>,
         aad: Slice<u8>,
         ciphertext_with_tag: Slice<u8>,
-    ) -> ![AeadErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    ) -> !DecideAllocErr(allocator) !AeadErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
