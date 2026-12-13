@@ -4,7 +4,8 @@
 use btree_map;
 use btree_set;
 use node;
+use node_tests;
 use tests;
 
-pub use btree_map.{BTreeErr, BTreeMap, DEFAULT_MIN_DEGREE, KeyValue};
+pub use btree_map.{BTreeErr, BTreeMap, DEFAULT_MIN_DEGREE, KeyValue}
 pub use btree_set.BTreeSet;

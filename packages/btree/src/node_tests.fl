@@ -1,0 +1,42 @@
+use node.{Entry, Node, move_tail_preserve_order, node_binary_search, vec_insert_at, vec_remove_at}
+use std.collections.Vec;
+use std.mem.AllocErr;
+use std.prelude.*;
+use std.string.String;
+
+test btree_node_split_preserves_prefix_and_rejects_short_sources {
+    var src = Vec<u32>.new();
+    var dst = Vec<u32>.new();
+    for value in 10u32..14u32 {
+        src.push(value);
+    }
+    dst.push(1u32);
+    dst.push(2u32);
+    move_tail_preserve_order(src.ref, dst.ref, 3usize).expect("split");
+    assumes src.len() == 1usize and src[0].* == 10u32;
+    assumes dst.len() == 5usize;
+    assumes dst[0].* == 1u32 and dst[1].* == 2u32;
+    for i in 2usize..5usize {
+        assumes dst[i].* == 9u32 + i.as(u32);
+    }
+    assumes move_tail_preserve_order(src.ref, dst.ref, 2usize).contains_err(AllocErr.InvalidLayout);
+    assumes src.len() == 1usize and dst.len() == 5usize;
+}
+
+test btree_node_search_and_affine_shifts {
+    var leaf = Node<i64, String>.empty_leaf();
+    let a = String.from_str("first").unwrap();
+    let b = String.from_str("second").unwrap();
+    vec_insert_at(leaf.entries.ref, 0usize, Entry<i64, String>.new(8i64, b)).unwrap();
+    vec_insert_at(leaf.entries.ref, 0usize, Entry<i64, String>.new(4i64, a)).unwrap();
+    let gap = 6i64;
+    let key = 8i64;
+    let missing = node_binary_search(leaf.ref, gap.ref);
+    let found = node_binary_search(leaf.ref, key.ref);
+    assumes not missing.found and missing.index == 1usize;
+    assumes found.found and found.index == 1usize;
+    let first = vec_remove_at(leaf.entries.ref, 0usize).unwrap().into_value();
+    assumes first.equals_str("first");
+    assumes leaf.entries[0].value.equals_str("second");
+    assumes vec_remove_at(leaf.entries.ref, 1usize).is_none();
+}
