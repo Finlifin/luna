@@ -1,0 +1,214 @@
+use num_big.{BigInt, NumericErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+pub enum Binary {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+}
+
+pub enum Logic {
+    bit_and,
+    bit_or,
+    bit_xor,
+}
+
+pub enum Shift {
+    left,
+    logical_right,
+    arithmetic_right,
+}
+
+derive Clone, Copy, Eq for Binary;
+derive Clone, Copy, Eq for Logic;
+derive Clone, Copy, Eq for Shift;
+
+pub struct Arithmetic where T {
+    value: T,
+    overflow: bool,
+}
+
+fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !NumericErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+-- Always store the canonical unsigned residue, including for negative inputs.
+pub struct APInt
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    width: usize,
+    bits: BigInt<.A = A, .allocator = allocator>,
+}
+
+impl APInt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn modulus(width: usize) -> !AllocErr BigInt<.A = A, .allocator = alloc> {
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        one.try_shl(width)
+    }
+
+    pub fn try_from_int(width: usize, value: *BigInt<.A = A, .allocator = alloc>) -> ![NumericErr, AllocErr] Self {
+        return error NumericErr.DomainError while width == 0usize;
+        return error NumericErr.Overflow while width > usize.MAX - 32usize;
+        let count = (width + 31usize) / 32usize;
+        let length = if value.limb_count() < count { value.limb_count() } else { count }
+        var words = Vec<u32, .A = A, .allocator = alloc>.with_capacity(length)!;
+        for i in 0usize..length {
+            let lo = value.magnitude_word(i);
+            let tail = (width % 32usize).as(u32);
+            if i + 1usize == count and tail != 0u32 {
+                let mask = 1u32.wrapping_shl(tail) - 1u32;
+                words.try_push((lo'bitvec and mask'bitvec).as(u32))!;
+            } else {
+                words.try_push(lo)!;
+            }
+        }
+        let low = BigInt<.A = A, .allocator = alloc>.from_words(words.as_slice())!;
+        if value.is_negative() and not low.is_zero() {
+            let m = Self.modulus(width)!;
+            return Self { width: width, bits: m.sub(low.ref)! }
+        }
+        Self { width: width, bits: low }
+    }
+
+    pub fn from_int(width: usize, value: *BigInt<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !NumericErr Self =
+        deliver<alloc>(Self.try_from_int(width, value));
+
+    pub fn from_u64(width: usize, n: u64) -> !DecideAllocErr(alloc) !NumericErr Self {
+        let value = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.from_u64(n))!;
+        Self.from_int(width, value.ref)
+    }
+
+    pub fn from_i64(width: usize, n: i64) -> !DecideAllocErr(alloc) !NumericErr Self {
+        let value = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.from_i64(n))!;
+        Self.from_int(width, value.ref)
+    }
+
+    pub fn width(*self) -> usize = self.width.*;
+
+    pub fn bit(*self, index: usize) -> ?bool {
+        return null while index >= self.width.*;
+        self.bits.magnitude_bit(index)
+    }
+
+    pub fn sign_bit(*self) -> bool = self.bits.magnitude_bit(self.width.* - 1usize);
+
+    pub fn low_word(*self) -> u64 {
+        (self.bits.magnitude_word(1usize)'bitvec ++ self.bits.magnitude_word(0usize)'bitvec).as(u64)
+    }
+
+    pub fn unsigned(*self) -> &self *BigInt<.A = A, .allocator = alloc> = self.bits;
+    pub fn equals(*self, other: *Self) -> bool = self.width.* == other.width.* and self.bits.equals(other.bits);
+
+    fn interpreted(*self, signed: bool) -> !AllocErr BigInt<.A = A, .allocator = alloc> {
+        return self.bits.try_clone() while not signed or not self.sign_bit();
+        let m = Self.modulus(self.width.*)!;
+        self.bits.sub(m.ref)
+    }
+
+    pub fn signed(*self) -> !DecideAllocErr(alloc) BigInt<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.interpreted(true));
+
+    pub fn truncate(*self, width: usize) -> !DecideAllocErr(alloc) !NumericErr Self {
+        return error NumericErr.DomainError while width > self.width.*;
+        Self.from_int(width, self.bits)
+    }
+
+    pub fn widen(*self, width: usize, .signed: bool = false) -> !DecideAllocErr(alloc) !NumericErr Self {
+        return error NumericErr.DomainError while width < self.width.*;
+        let n = deliver_alloc<alloc>(self.interpreted(signed))!;
+        Self.from_int(width, n.ref)
+    }
+
+    fn wrap(*self, exact: *BigInt<.A = A, .allocator = alloc>, signed: bool) -> ![AllocErr, NumericErr] Arithmetic<Self> {
+        let result = Self.try_from_int(self.width.*, exact)!;
+        let restored = result.interpreted(signed)!;
+        Arithmetic<Self> { value: result, overflow: not exact.equals(restored.ref) }
+    }
+
+    pub fn try_arithmetic(*self, op: Binary, other: *Self, .signed: bool = false) -> ![AllocErr, NumericErr] Arithmetic<Self> {
+        return error NumericErr.DimensionMismatch while self.width.* != other.width.*;
+        let a = self.interpreted(signed)!;
+        let b = other.interpreted(signed)!;
+        let result = op match {
+            .add => a.add(b.ref)!,
+            .sub => a.sub(b.ref)!,
+            .mul => a.mul(b.ref)!,
+            .div => {
+                let (q, r) = a.div_rem(b.ref)!;
+                q
+            },
+            .rem => {
+                let (q, r) = a.div_rem(b.ref)!;
+                r
+            },
+        }
+        self.wrap(result.ref, signed)
+    }
+
+    pub fn arithmetic(*self, op: Binary, other: *Self, .signed: bool = false) -> !DecideAllocErr(alloc) !NumericErr Arithmetic<Self> {
+        deliver<alloc>(self.try_arithmetic(op, other, .signed = signed))
+    }
+
+    pub fn try_logic(*self, op: Logic, other: *Self) -> ![AllocErr, NumericErr] Self {
+        return error NumericErr.DimensionMismatch while self.width.* != other.width.*;
+        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        for i in 0usize..((self.width.* + 31usize) / 32usize) {
+            let x = self.bits.magnitude_word(i);
+            let y = other.bits.magnitude_word(i);
+            let value = op match {
+                .bit_and => (x'bitvec and y'bitvec).as(u32),
+                .bit_or => (x'bitvec or y'bitvec).as(u32),
+                .bit_xor => builtin.math.bit_xor(x, y),
+            }
+            words.try_push(value)!;
+        }
+        Self { width: self.width.*, bits: BigInt<.A = A, .allocator = alloc>.from_words(words.as_slice())! }
+    }
+
+    pub fn logic(*self, op: Logic, other: *Self) -> !DecideAllocErr(alloc) !NumericErr Self = deliver<alloc>(self.try_logic(op, other));
+
+    fn complement(*self) -> !AllocErr Self {
+        let modulus = Self.modulus(self.width.*)!;
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        let mask = modulus.sub(one.ref)!;
+        Self { width: self.width.*, bits: mask.sub(self.bits)! }
+    }
+
+    pub fn bit_not(*self) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(self.complement());
+
+    pub fn try_shift(*self, direction: Shift, count: usize, .signed: bool = false) -> ![AllocErr, NumericErr] Arithmetic<Self> {
+        let width = self.width.*;
+        if direction == .left {
+            if count >= width {
+                let zero = Self { width: width, bits: BigInt<.A = A, .allocator = alloc>.zero() }
+                return Arithmetic<Self> { value: zero, overflow: not self.bits.is_zero() }
+            }
+            let original = self.interpreted(signed)!;
+            let exact = original.try_shl(count)!;
+            return self.wrap(exact.ref, signed);
+        }
+        let n = if count > width { width } else { count }
+        if direction == .arithmetic_right and self.sign_bit() {
+            let inverse = self.complement()!;
+            let low = Self { width: width, bits: inverse.bits.try_shr(n)! }
+            return Arithmetic<Self> { value: low.complement()!, overflow: false }
+        }
+        Arithmetic<Self> { value: Self { width: width, bits: self.bits.try_shr(n)! }, overflow: false }
+    }
+
+    pub fn shift(*self, direction: Shift, count: usize, .signed: bool = false) -> !DecideAllocErr(alloc) !NumericErr Arithmetic<Self> {
+        deliver<alloc>(self.try_shift(direction, count, .signed = signed))
+    }
+}

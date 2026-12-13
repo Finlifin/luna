@@ -1,0 +1,90 @@
+use bits.APInt;
+use num_big.NumericErr;
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+fn n(width: usize, x: i64) -> APInt<> =
+    APInt<>.from_i64(width, x)! {
+        _ => fail(),
+    }
+
+test width_and_extension {
+    let minus = n(7usize, -3i64);
+    assumes minus.low_word() == 125u64;
+    let wide = minus.widen(133usize, .signed = true)! {
+        _ => fail(),
+    }
+    let u = minus.widen(133usize)! {
+        _ => fail(),
+    }
+    assumes wide.bit(132usize).contains(true) and not u.sign_bit();
+    assumes wide.bit(133usize) == null;
+    let t = wide.truncate(7usize)! {
+        _ => fail(),
+    }
+    assumes t.equals(minus.ref);
+    assumes minus.truncate(0usize) matches error NumericErr.DomainError;
+    assumes minus.logic(.bit_and, wide.ref) matches error NumericErr.DimensionMismatch;
+    let x = wide.logic(.bit_xor, u.ref)! {
+        _ => fail(),
+    }
+    assumes x.low_word() == u64.MAX - 127u64;
+}
+
+test signed_and_unsigned_overflow {
+    let high = n(8usize, 127i64);
+    let one = n(8usize, 1i64);
+    let inc = high.arithmetic(.add, one.ref, .signed = true)! {
+        _ => fail(),
+    }
+    assumes inc.overflow and inc.value.low_word() == 128u64;
+    let dec = one.arithmetic(.sub, high.ref)! {
+        _ => fail(),
+    }
+    assumes dec.overflow and dec.value.low_word() == 130u64;
+    let neg = n(8usize, -1i64);
+    let q = inc.value.arithmetic(.div, neg.ref, .signed = true)! {
+        _ => fail(),
+    }
+    assumes q.overflow and q.value.equals(inc.value.ref);
+    let zero = n(8usize, 0i64);
+    assumes high.arithmetic(.div, zero.ref) matches error NumericErr.DivisionByZero;
+}
+
+test large_products_and_shifts {
+    let one = n(131usize, 1i64);
+    let a = one.shift(.left, 65usize)! {
+        _ => fail(),
+    }
+    let b = a.value.arithmetic(.mul, a.value.ref)! {
+        _ => fail(),
+    }
+    assumes not b.overflow and b.value.sign_bit();
+    let x = b.value.shift(.logical_right, 130usize)! {
+        _ => fail(),
+    }
+    assumes x.value.equals(one.ref);
+    let y = b.value.shift(.arithmetic_right, usize.MAX)! {
+        _ => fail(),
+    }
+    assumes y.value.bit_not().unsigned().is_zero();
+    let z = b.value.shift(.left, 1usize)! {
+        _ => fail(),
+    }
+    assumes z.overflow and z.value.unsigned().is_zero();
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test int_oom {
+    var bytes = Array<u64, 16>.from_repeat(0u64);
+    let layout? = Layout.new(128u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        assumes APInt<.A = FixedBufferAllocator, .allocator = fba.ref>.from_i64(2048usize, -1i64) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
