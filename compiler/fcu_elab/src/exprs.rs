@@ -8798,6 +8798,7 @@ fn elaborate_call_expr(
     }
 
     let mut explicit_clause_terms: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut explicit_positional: SmallVec<[OwnedExprId; 4]> = SmallVec::new();
     let mut explicit_named_clauses: SmallVec<[(&str, OwnedExprId); 4]> = SmallVec::new();
     let mut carried_env_hir: SmallVec<[OwnedExprId; 4]> = SmallVec::new();
     if !explicit_clause_hir.is_empty() {
@@ -8808,6 +8809,7 @@ fn elaborate_call_expr(
                     collect_type_expr_runtime_args(exec, elab, file, *ae, &mut carried_env_hir, 0);
                     if let Ok(t) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
                         explicit_clause_terms.push(t);
+                        explicit_positional.push(*ae);
                     }
                 }
                 OwnedArg::Named(n, ae) => {
@@ -9110,13 +9112,14 @@ fn elaborate_call_expr(
                                 combined_clauses.extend_from_slice(&subj_args);
                             }
                             combined_clauses.extend_from_slice(&explicit_clause_terms);
-                            return finish_decl_call_full(
+                            return finish_decl_call_with_positionals(
                                 exec,
                                 elab,
                                 file,
                                 method_decl,
                                 Vec::new(),
                                 &combined_clauses,
+                                &explicit_positional,
                                 &combined_named_clauses,
                                 &[],
                                 &method_carried_env_hir,
@@ -9809,13 +9812,14 @@ fn elaborate_call_expr(
                     );
                 }
                 receiver_deps.extend_from_slice(&carried_env_hir);
-                return finish_decl_call_full(
+                return finish_decl_call_with_positionals(
                     exec,
                     elab,
                     file,
                     method_decl,
                     Vec::new(),
                     &combined_clauses,
+                    &explicit_positional,
                     &combined_named_clauses,
                     &fallback_clauses,
                     &receiver_deps,
@@ -10094,13 +10098,14 @@ fn elaborate_call_expr(
                             }
                             combined_clauses.extend_from_slice(&explicit_clause_terms);
                         }
-                        return finish_decl_call_full(
+                        return finish_decl_call_with_positionals(
                             exec,
                             elab,
                             file,
                             method_decl,
                             full_args,
                             &combined_clauses,
+                            &explicit_positional,
                             &explicit_named_clauses,
                             &[],
                             &carried_env_hir,
@@ -10390,13 +10395,14 @@ fn elaborate_call_expr(
                 }
             }
             combined_clauses.extend_from_slice(&explicit_clause_terms);
-            return finish_decl_call_full(
+            return finish_decl_call_with_positionals(
                 exec,
                 elab,
                 file,
                 method_decl,
                 full_args,
                 &combined_clauses,
+                &explicit_positional,
                 &explicit_named_clauses,
                 &[],
                 &carried_env_hir,
@@ -10906,11 +10912,16 @@ fn elaborate_call_expr(
                             && let Ok(nom_sig) = elab.pt.ensure_decl_sig(nom_decl, exec).copied()
                             && !nom_sig.capabilities.is_empty()
                         {
+                            let inputs: SmallVec<[TypeRef; 8]> = eff_args
+                                .iter()
+                                .map(|&core| TypeRef::new(core, res_ty.env))
+                                .collect();
                             enforce_instantiated_capabilities(
                                 exec,
                                 elab,
                                 nom_sig.capabilities,
-                                &eff_args,
+                                &inputs,
+                                std::iter::empty(),
                                 span,
                             )?;
                         }
@@ -11055,13 +11066,14 @@ fn elaborate_call_expr(
                 return Ok((e, ty_ty));
             }
         }
-        return finish_decl_call_full(
+        return finish_decl_call_with_positionals(
             exec,
             elab,
             file,
             decl,
             Vec::new(),
             &explicit_clause_terms,
+            &explicit_positional,
             &explicit_named_clauses,
             &[],
             &carried_env_hir,
@@ -11434,8 +11446,43 @@ pub(crate) fn finish_decl_call_full(
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     decl: DeclId,
+    pre_args: Vec<(ExprId, TypeRef)>,
+    explicit_clause_terms: &[TermId],
+    explicit_named_clauses: &[(&str, OwnedExprId)],
+    fallback_clauses: &[TermId],
+    carried_env_hir: &[OwnedExprId],
+    raw_args: &[OwnedArg],
+    expected: Option<TypeRef>,
+    self_override: Option<TermId>,
+    span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    finish_decl_call_with_positionals(
+        exec,
+        elab,
+        file,
+        decl,
+        pre_args,
+        explicit_clause_terms,
+        &[],
+        explicit_named_clauses,
+        fallback_clauses,
+        carried_env_hir,
+        raw_args,
+        expected,
+        self_override,
+        span,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_decl_call_with_positionals(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    decl: DeclId,
     mut pre_args: Vec<(ExprId, TypeRef)>,
     explicit_clause_terms: &[TermId],
+    explicit_positional: &[OwnedExprId],
     explicit_named_clauses: &[(&str, OwnedExprId)],
     fallback_clauses: &[TermId],
     carried_env_hir: &[OwnedExprId],
@@ -11574,43 +11621,63 @@ pub(crate) fn finish_decl_call_full(
     }
 
     let carried_atoms = local_runtime_atoms(elab, file, carried_env_hir);
-    // Bind explicit clause arguments (from `foo<T, U>(...)` or `Slice<T>.from_raw_parts(...)`).
+    let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef, ExprId); 4]> =
+        SmallVec::new();
+    // Receiver type arguments precede the explicit clause list. Once the
+    // target is known, evaluate quote arguments as values exactly once, just
+    // like named quote arguments. Their type-only probe has no local identity.
+    let prefix = explicit_clause_terms.len() - explicit_positional.len();
     for (ci, &cterm) in explicit_clause_terms.iter().enumerate() {
-        if cterm == TermId::ANY_TYPE {
-            continue;
-        }
         if let Some(&meta_id) = clause_metas.get(ci) {
-            let cterm_env = if !carried_atoms.is_empty()
-                && term_contains_hole(elab.pool(), cterm, 0)
+            let arg = if let Some(&expr) = ci
+                .checked_sub(prefix)
+                .and_then(|i| explicit_positional.get(i))
+                && type_param_decls
+                    .get(ci)
+                    .is_some_and(|p| p.sort == Sort::Runtime)
             {
-                elab.intern_runtime_env(&carried_atoms)
-            } else if term_contains_hole(elab.pool(), cterm, 0) {
-                let mut env_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                for li in 0..elab.locals.slots.len() {
-                    let loc = LocalIdx(li as u32);
-                    let flags = elab.locals.slots[li].flags;
-                    if flags.contains(LocalSlotFlags::ENV_PARAM)
-                        && !flags.contains(LocalSlotFlags::COMPTIME)
-                    {
-                        if let Some(atom) = elab.locals.extra(loc).and_then(|ex| ex.runtime_atom) {
-                            if matches!(
-                                atom.as_entry(),
-                                semantic_pool::RuntimeAtomKind::Local { .. }
-                            ) {
-                                env_atoms.push(atom);
+                let (value, ty) = elaborate_expr(exec, elab, file, expr, None)?;
+                let dep = extract_runtime_identity_of_expr(elab, file, expr, value, ty);
+                explicit_runtime_deps.push((ci, dep, ty, value));
+                dep
+            } else {
+                if cterm == TermId::ANY_TYPE {
+                    continue;
+                }
+                let cterm_env =
+                    if !carried_atoms.is_empty() && term_contains_hole(elab.pool(), cterm, 0) {
+                        elab.intern_runtime_env(&carried_atoms)
+                    } else if term_contains_hole(elab.pool(), cterm, 0) {
+                        let mut env_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                        for li in 0..elab.locals.slots.len() {
+                            let loc = LocalIdx(li as u32);
+                            let flags = elab.locals.slots[li].flags;
+                            if flags.contains(LocalSlotFlags::ENV_PARAM)
+                                && !flags.contains(LocalSlotFlags::COMPTIME)
+                            {
+                                if let Some(atom) =
+                                    elab.locals.extra(loc).and_then(|ex| ex.runtime_atom)
+                                {
+                                    if matches!(
+                                        atom.as_entry(),
+                                        semantic_pool::RuntimeAtomKind::Local { .. }
+                                    ) {
+                                        env_atoms.push(atom);
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if env_atoms.is_empty() {
-                    fcu::RuntimeEnvId::EMPTY
-                } else {
-                    elab.intern_runtime_env(&env_atoms)
-                }
-            } else {
-                fcu::RuntimeEnvId::EMPTY
+                        if env_atoms.is_empty() {
+                            fcu::RuntimeEnvId::EMPTY
+                        } else {
+                            elab.intern_runtime_env(&env_atoms)
+                        }
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    };
+                TypeRef::new(cterm, cterm_env)
             };
-            let arg_inf = elab.inf.frozen(TypeRef::new(cterm, cterm_env));
+            let arg_inf = elab.inf.frozen(arg);
             let pool = elab.pool();
             let tid = elab.tid();
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -11763,8 +11830,6 @@ pub(crate) fn finish_decl_call_full(
     // Route named arguments: match clause parameters by name (runtime `quote` params like
     // `.allocator`, or type/comptime clause params like `.A`), and elaborate any remaining
     // named ordinary value parameters (like `.max_depth = 32usize`) without polluting runtime deps!
-    let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef, ExprId); 4]> =
-        SmallVec::new();
 
     let call_site_id = elab.norm_cont.alloc_call_site();
     let mut deferred_clause_goals: SmallVec<[(GoalId, usize, OwnedExprId); 4]> = SmallVec::new();
@@ -13974,32 +14039,29 @@ pub(crate) fn finish_decl_call_full(
     // `requires not (T :- Trait)` clauses against instantiated arguments (covering both
     // `where` clause arguments and regular `comptime` parameters).
     if !sig_data.capabilities.is_empty() && !elab.undo.in_speculative_probe() {
-        let mut cap_args: SmallVec<[TermId; 8]> = frozen_core_inputs.clone();
-        if has_dep_param_val {
-            let mut cur_sig = sig_data.sig;
-            for _ in 0..4 {
-                match elab.pool().view(cur_sig) {
-                    TermData::PureFunction(i)
-                    | TermData::UnsafeFunction(i)
-                    | TermData::ComptimeFunction(i)
-                    | TermData::NormalFormFunction { inner: i, .. } => cur_sig = i,
-                    _ => break,
-                }
-            }
-            if let TermData::Function { params, .. } = elab.pool().view(cur_sig) {
-                for (p_idx, p) in params.iter().enumerate() {
-                    if p.sort != Sort::Runtime {
-                        cap_args.push(
-                            dep_param_vals
-                                .get(p_idx)
-                                .copied()
-                                .unwrap_or(TermId::ANY_TYPE),
-                        );
-                    }
-                }
+        let mut cap_args = frozen_decl_inputs.clone();
+        // Mirror the constraint binder order in sigs. Keep the environment
+        // until all arguments participating in an equality share a hole map.
+        for (i, sort) in callee_param_sorts.iter().enumerate() {
+            if *sort != Sort::Runtime {
+                cap_args.push(TypeRef::from_closed(
+                    dep_param_vals.get(i).copied().unwrap_or(TermId::ANY_TYPE),
+                ));
             }
         }
-        enforce_instantiated_capabilities(exec, elab, sig_data.capabilities, &cap_args, span)?;
+        let runtime_args = callee_param_sorts
+            .iter()
+            .enumerate()
+            .filter(|(_, sort)| **sort == Sort::Runtime)
+            .map(|(i, _)| pre_args.get(i).map(|&(arg, _)| arg));
+        enforce_instantiated_capabilities(
+            exec,
+            elab,
+            sig_data.capabilities,
+            &cap_args,
+            runtime_args,
+            span,
+        )?;
     }
 
     // Soundness boundary between `Linear` and default-affine (`Once`) generics:
@@ -17524,9 +17586,11 @@ fn enforce_instantiated_capabilities(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     capabilities: fcu::ExtraSlice,
-    frozen_core_inputs: &[TermId],
+    inputs: &[TypeRef],
+    runtime_args: impl Iterator<Item = Option<ExprId>>,
     span: SourceSpan,
 ) -> ElabResult<()> {
+    let frozen_core_inputs: SmallVec<[TermId; 8]> = inputs.iter().map(|tr| tr.core).collect();
     let copy_trait = elab.pt.fcu.protocols.copy_trait;
     let clone_trait = elab.pt.fcu.protocols.clone_trait;
     let once_trait = elab.pt.fcu.protocols.once_trait;
@@ -17546,8 +17610,46 @@ fn enforce_instantiated_capabilities(
         if frozen_core_inputs.is_empty() {
             t
         } else {
-            subst_term(elab.pool(), elab.tid(), t, 0, frozen_core_inputs)
+            subst_term(elab.pool(), elab.tid(), t, 0, &frozen_core_inputs)
         }
+    };
+    // A local hole number is only meaningful within its own environment.
+    // Rebase both sides together. Leave unbound/abstract dependencies open.
+    let mut equality_inputs = SmallVec::<[TermId; 8]>::new();
+    if caps.iter().any(|c| {
+        matches!(
+            c,
+            fcu_tyres::ClauseItem::TypeEq { .. } | fcu_tyres::ClauseItem::TypeNeq { .. }
+        )
+    }) {
+        let ordinary = runtime_args.map(|arg| {
+            arg.and_then(|expr| argument_identity(elab, expr))
+                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
+        });
+        let mut canon = semantic_pool::OpenInstanceCanonicalizer::new(elab.pool(), elab.tid());
+        for tr in inputs.iter().copied().chain(ordinary) {
+            if !term_contains_hole(elab.pool(), tr.core, 0) {
+                equality_inputs.push(tr.core);
+                continue;
+            }
+            let atoms = elab.pool().env_atoms(tr.env);
+            let core =
+                semantic_pool::subst_holes(elab.pool(), elab.tid(), tr.core, &mut |index, sort| {
+                    let known = sort == Sort::Runtime
+                        && atoms.get(index as usize).is_some_and(|a| {
+                            matches!(
+                                a.as_entry(),
+                                semantic_pool::RuntimeAtomKind::Local { .. }
+                                    | semantic_pool::RuntimeAtomKind::Global(_)
+                            )
+                        });
+                    (!known).then_some(TermId::ANY_TYPE)
+                });
+            equality_inputs.push(canon.canon_type_ref(TypeRef::new(core, tr.env)));
+        }
+    }
+    let subst_equality = |elab: &UnitElab<'_, '_, '_>, t| {
+        subst_term(elab.pool(), elab.tid(), t, 0, &equality_inputs)
     };
     let is_checkable_subj = |pool: &semantic_pool::SemanticPool, t: TermId| -> bool {
         is_closed_concrete_term(pool, t)
@@ -17749,43 +17851,29 @@ fn enforce_instantiated_capabilities(
                     }
                 }
             }
-            fcu_tyres::ClauseItem::TypeEq { left, right } => {
-                let sl = subst(elab, left);
-                let sr = subst(elab, right);
+            fcu_tyres::ClauseItem::TypeEq { left, right }
+            | fcu_tyres::ClauseItem::TypeNeq { left, right } => {
+                let require_eq = matches!(cap, fcu_tyres::ClauseItem::TypeEq { .. });
+                let sl = subst_equality(elab, left);
+                let sr = subst_equality(elab, right);
                 let nl = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
                 let l = crate::sigs::normalize_error_result_rec(exec, elab.pt, nl, 0);
                 let nr = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
                 let r = crate::sigs::normalize_error_result_rec(exec, elab.pt, nr, 0);
-                if is_closed_concrete_term(elab.pool(), l)
-                    && is_closed_concrete_term(elab.pool(), r)
-                    && l != r
+                // Only holes introduced by the rebased inputs denote known identities.
+                let bound = !term_contains_hole(elab.pool(), left, 0)
+                    && !term_contains_hole(elab.pool(), right, 0);
+                if is_closed_concrete_term_rec(elab.pool(), l, 0, bound)
+                    && is_closed_concrete_term_rec(elab.pool(), r, 0, bound)
+                    && (l == r) != require_eq
                 {
+                    let op = if require_eq { "==" } else { "!=" };
                     let ls = elab.format_term(l);
                     let rs = elab.format_term(r);
                     let diag = elab.emit_error(
                         span,
                         Some(2237),
-                        format!("requires clause violated: `{ls} == {rs}` is false"),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-            }
-            fcu_tyres::ClauseItem::TypeNeq { left, right } => {
-                let sl = subst(elab, left);
-                let sr = subst(elab, right);
-                let nl = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sl);
-                let l = crate::sigs::normalize_error_result_rec(exec, elab.pt, nl, 0);
-                let nr = crate::sigs::normalize_assoc_field_type(exec, elab.pt, sr);
-                let r = crate::sigs::normalize_error_result_rec(exec, elab.pt, nr, 0);
-                if is_closed_concrete_term(elab.pool(), l)
-                    && is_closed_concrete_term(elab.pool(), r)
-                    && l == r
-                {
-                    let ls = elab.format_term(l);
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2237),
-                        format!("requires clause violated: `{ls} != {ls}` is false"),
+                        format!("requires clause violated: `{ls} {op} {rs}` is false"),
                     );
                     return Err(ElabError::Failed(diag));
                 }
@@ -23422,13 +23510,26 @@ pub(crate) fn find_specific_trait_method_for_receiver(
     None
 }
 
-fn extract_runtime_identity_of_expr(
-    elab: &UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    expr_id: OwnedExprId,
-    ir_expr: ExprId,
-    ty: TypeRef,
-) -> TypeRef {
+fn local_identity(elab: &UnitElab<'_, '_, '_>, loc: LocalIdx) -> TypeRef {
+    let atom = elab
+        .locals
+        .extra(loc)
+        .and_then(|ex| ex.runtime_atom)
+        .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
+    let hole = elab.pool().intern_term(
+        elab.tid(),
+        &TermKey::Hole {
+            index: 0,
+            sort: Sort::Runtime,
+        },
+    );
+    let env = elab.intern_runtime_env(&[atom]);
+    TypeRef::new(hole, env)
+}
+
+/// Read an already evaluated argument. An auto-borrowed receiver and an
+/// explicit `x.ref` must name the same local as a quote of x.
+fn argument_identity(elab: &UnitElab<'_, '_, '_>, ir_expr: ExprId) -> Option<TypeRef> {
     // Check if this is a canonical `DefaultAllocator.default` global singleton, OR a forwarded
     // `quote .allocator` runtime parameter (`Hole(_, Runtime)` / `Rigid(_, Runtime)`)!
     if let body_ir::ExprView::ComptimeValue(tr) = elab.body.expr_view(ir_expr) {
@@ -23444,7 +23545,7 @@ fn extract_runtime_identity_of_expr(
                     ..
                 }
         ) {
-            return tr;
+            return Some(tr);
         }
     }
     if let body_ir::ExprView::StaticAddress(static_decl) = elab.body.expr_view(ir_expr) {
@@ -23453,10 +23554,30 @@ fn extract_runtime_identity_of_expr(
             .fcu
             .runtime_origins
             .get_or_intern(GlobalRuntimeOrigin::StaticAddr(static_decl));
-        return TypeRef::from_closed(
+        return Some(TypeRef::from_closed(
             elab.pool()
                 .intern_term(elab.tid(), &TermKey::RuntimeGlobal(gid)),
-        );
+        ));
+    }
+    let place = match elab.body.expr_view(ir_expr) {
+        body_ir::ExprView::AddressOf(place) => place,
+        _ => ir_expr,
+    };
+    match elab.body.expr_view(place) {
+        body_ir::ExprView::Local(loc) => Some(local_identity(elab, loc)),
+        _ => None,
+    }
+}
+
+fn extract_runtime_identity_of_expr(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    ir_expr: ExprId,
+    ty: TypeRef,
+) -> TypeRef {
+    if let Some(identity) = argument_identity(elab, ir_expr) {
+        return identity;
     }
     // Check if this is `&local` or `local` with a tracked `RuntimeAtom`!
     let target_expr = match &file.expr(expr_id).kind {
@@ -23464,20 +23585,7 @@ fn extract_runtime_identity_of_expr(
         _ => expr_id,
     };
     if let Some(loc) = lookup_local_from_expr(elab, file, target_expr) {
-        let atom = elab
-            .locals
-            .extra(loc)
-            .and_then(|ex| ex.runtime_atom)
-            .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
-        let hole = elab.pool().intern_term(
-            elab.tid(),
-            &TermKey::Hole {
-                index: 0,
-                sort: Sort::Runtime,
-            },
-        );
-        let env = elab.intern_runtime_env(&[atom]);
-        return TypeRef::new(hole, env);
+        return local_identity(elab, loc);
     }
     ty
 }
@@ -24081,14 +24189,23 @@ fn is_float_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
 }
 
 fn is_closed_concrete_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bool {
-    is_closed_concrete_term_rec(pool, t, 0)
+    is_closed_concrete_term_rec(pool, t, 0, false)
 }
 
-fn is_closed_concrete_term_rec(pool: &semantic_pool::SemanticPool, t: TermId, depth: u32) -> bool {
+fn is_closed_concrete_term_rec(
+    pool: &semantic_pool::SemanticPool,
+    t: TermId,
+    depth: u32,
+    bound_holes: bool,
+) -> bool {
     if depth > 16 || t == TermId::ANY_TYPE {
         return false;
     }
     match pool.view(t) {
+        TermData::Hole {
+            sort: Sort::Runtime,
+            ..
+        } => bound_holes,
         TermData::Primitive(_)
         | TermData::ValBool(_)
         | TermData::ValChar(_)
@@ -24101,13 +24218,13 @@ fn is_closed_concrete_term_rec(pool: &semantic_pool::SemanticPool, t: TermId, de
         | TermData::RuntimeGlobal(_) => true,
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
-            .all(|a| is_closed_concrete_term_rec(pool, a, depth + 1)),
+            .all(|a| is_closed_concrete_term_rec(pool, a, depth + 1, bound_holes)),
         TermData::Pointer(inner) | TermData::Optional(inner) | TermData::Lift(inner) => {
-            is_closed_concrete_term_rec(pool, inner, depth + 1)
+            is_closed_concrete_term_rec(pool, inner, depth + 1, bound_holes)
         }
         TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .into_iter()
-            .all(|e| is_closed_concrete_term_rec(pool, e, depth + 1)),
+            .all(|e| is_closed_concrete_term_rec(pool, e, depth + 1, bound_holes)),
         _ => false,
     }
 }

@@ -917,26 +917,26 @@ fn elaborate_fn_sig_data(
     // `UnitElab::clause_scope` in both unspecialized and specialized bodies!
     if !fn_sig.clause_constraints.is_empty() {
         let mut constraint_scope = scope.clone();
-        let mut ct_ord_idx: u32 = 0;
-        for (idx, p) in fn_sig.params.iter().enumerate() {
-            if p.ty.is_comptime() {
-                let ps = param_specs.get(idx).copied().unwrap_or(ParamSpec {
-                    ty: TermId::ANY_TYPE,
-                    sort: Sort::ComptimeValue,
-                });
-                let bound_idx = type_params.len() as u32 + ct_ord_idx;
-                ct_ord_idx += 1;
-                let ct_bound = pt.fcu.pool.intern_term(
+        // Runtime argument identities follow all comptime parameters. They are
+        // available inside dependent types in a constraint, never as comptime values.
+        let mut next_index = type_params.len() as u32;
+        for runtime in [false, true] {
+            for (p, ps) in fn_sig.params.iter().zip(&param_specs) {
+                if (ps.sort == Sort::Runtime) != runtime {
+                    continue;
+                }
+                let bound = pt.fcu.pool.intern_term(
                     pt.tid,
                     &TermKey::Bound {
                         depth: 0,
-                        index: bound_idx,
+                        index: next_index,
                         sort: ps.sort,
                     },
                 );
+                next_index += 1;
                 constraint_scope
                     .params
-                    .push((p.name.clone(), None, ct_bound, ps.ty, ps.sort));
+                    .push((p.name.clone(), None, bound, ps.ty, ps.sort));
             }
         }
         for c in &fn_sig.clause_constraints {
@@ -1757,6 +1757,9 @@ pub fn eval_type_expr(
         OwnedExprKind::TyAny => Ok(TermId::ANY_TYPE),
         OwnedExprKind::TyType => Ok(TermId::TYPE),
         OwnedExprKind::TySelf => Ok(scope.self_ty.unwrap_or(TermId::ANY_TYPE)),
+        OwnedExprKind::SelfValue => Ok(scope
+            .lookup_clause_param("self", None)
+            .unwrap_or(TermId::ANY_TYPE)),
         OwnedExprKind::TyPlaceholder => Ok(TermId::ANY_TYPE),
         OwnedExprKind::Builtin(name) => {
             if let Some(prim) = builtin_name_to_primitive(name) {

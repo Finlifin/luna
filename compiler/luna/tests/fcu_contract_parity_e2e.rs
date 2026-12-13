@@ -4670,3 +4670,74 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn runtime_env_checks_ordinary_and_receiver_identities() {
+    let program = |body: &str| {
+        format!(
+            r#"
+use std.prelude.*;
+
+struct Cell {{ raw: u32, }}
+struct Identity where quote value: *Cell {{}}
+struct Witness where quote root: *Cell {{ value: u32, }}
+
+impl Cell {{
+    fn read(*self, w: Witness<root>) -> u32
+    where quote root: *Cell, requires Identity<root> == Identity<self>
+    {{
+        root.raw.* + w.value
+    }}
+
+    fn make(*self, value: u32) -> Witness<root>
+    where quote root: *Cell, requires Identity<root> == Identity<self>
+    {{
+        Witness<root> {{ value: value }}
+    }}
+}}
+
+fn read(target: *Cell, w: Witness<root>) -> u32
+where quote root: *Cell, requires Identity<root> == Identity<target>
+{{
+    target.raw.* + w.value
+}}
+
+fn distinct(a: *Cell, b: *Cell) -> bool
+where requires Identity<a> != Identity<b>
+{{
+    true
+}}
+
+pub fn main() -> i32 {{
+    var a = Cell {{ raw: 40u32 }}
+    var b = Cell {{ raw: 40u32 }}
+    let w = a.make<a.ref>(2u32);
+    {body}
+    0i32
+}}
+"#
+        )
+    };
+    build_and_run_ok(
+        "runtime_env_same_root",
+        &program(
+            r#"
+    return 1i32 while a.read(w) != 42u32;
+    return 2i32 while read(a.ref, a.make<a.ref>(2u32)) != 42u32;
+    return 3i32 while not distinct(a.ref, b.ref);
+"#,
+        ),
+    );
+    for (case, body) in [
+        ("receiver", "let n = b.read(w);"),
+        ("ordinary", "let n = read(b.ref, w);"),
+        ("positional", "let bad = b.make<a.ref>(1u32);"),
+        ("inequality", "let same = distinct(a.ref, a.ref);"),
+    ] {
+        assert_rejects_semantic(
+            &format!("runtime_env_wrong_{case}"),
+            &program(body),
+            &["requires clause violated"],
+        );
+    }
+}

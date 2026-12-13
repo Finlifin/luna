@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v26: module ancestry + synth_methods + external_link_names + package-relative DefId offsets + ReachDeref paths + triangular SwissTable).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496c; // "FCU_FLIl"
+/// v27 adds sized integers and binds runtime arguments in requires clauses.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496d; // "FCU_FLIm"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
