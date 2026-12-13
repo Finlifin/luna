@@ -1,5 +1,6 @@
 use attrs.compilation.{cold, inline_always}
 use meta;
+use tests;
 
 pub enum NumParseErr {
     SyntaxError,
@@ -16,7 +17,7 @@ use std.prelude.*;
 
 {-
     High-throughput pure-Flurry numeric formatting and parsing kernels:
-    - Raw-pointer `str_raw_addr` extraction (zero-cost LLVM SROA)
+    - Complete decimal tokens from borrowed text via `parse_number`
     - Jeaiii / 2-digit 200-byte LUT integer formatting directly into `dst: usize`
     - Schubfach shortest-round-trip IEEE-754 `f64` formatting directly into `dst: usize`
     - Lemire 8-digit SWAR + unchecked raw-pointer RFC 8259 integer parsing
@@ -208,7 +209,6 @@ static POW10_F64: Array<f64, 23> =
 ^attrs.layout.width(64)
 ^attrs.layout.discrete_tag
 enum Ieee754F64 {
-
     special: 0b(sign: BitVec<1>) 11111111111 (frac: BitVec<52>),
     subnormal_or_zero: 0b(sign: BitVec<1>) 00000000000 (frac: BitVec<52>),
 }
@@ -283,7 +283,30 @@ unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
     }
 }
 
-{- Zero-cost raw data pointer extraction from Flurry `str` (`{ ptr, i64 }`). -}
+{-
+    Raw kernels return an absolute cursor to callers scanning a larger
+    document. Keep the range tied to the input for complete token reads.
+-}
+pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
+    return error NumParseErr.UnexpectedEof while text.is_empty();
+    let start = str_raw_addr(text);
+    let end = start.checked_add(text.len()).ok_or(NumParseErr.NumericOverflow)!;
+
+    -- The string owns the entire readable range for this call. The raw
+    -- parser does not retain addresses or require padding past the end.
+    let parsed: !NumParseErr Tuple<T, usize> = unsafe {
+        inline if T is do {
+            'f32 => parse_f32_raw(start, end),
+            'f64 => parse_f64_raw(start, end),
+            _ => parse_int_raw(T, start, end),
+        }
+    }
+    let (number, next) = parsed!;
+    return error NumParseErr.SyntaxError while next != end;
+    number
+}
+
+-- Borrow the address only while the caller holds the source string.
 ^inline_always
 pub fn str_raw_addr(text: str) -> usize {
     unsafe { text.ptr().addr() }
@@ -1623,7 +1646,7 @@ unsafe fn parse_exp_part(p_in: usize, end: usize) -> !NumParseErr Tuple<usize, i
 -}
 ^inline_always
 unsafe fn try_parse_decimal_pext_bits(pos: usize, end: usize, out_bits: *u64) -> usize {
-    return 0usize while end.wrapping_sub(pos) < 22usize;
+    return 0usize while pos >= end or end - pos < 22usize;
     let w0 = read_u64_unaligned_at(pos);
     let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
     let neg = w0'bitvec[0..8].as(u8) == 45u8;
@@ -1885,7 +1908,7 @@ pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
 ^inline_always
 unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: usize, end: usize, out: *u64) -> usize {
     const min_rem: usize = inline if is_u32 { 9usize } else { 19usize }
-    return 0usize while end.wrapping_sub(pos) < min_rem;
+    return 0usize while pos >= end or end - pos < min_rem;
     let sub = swar_sub_zero8(read_u64_unaligned_at(pos));
     let nd_bits = (ctz64(swar_non_digit_mask8(sub))'bitvec and 120u64'bitvec).as(u64);
     return 0usize while nd_bits == 0u64 or (is_u32 and nd_bits == 64u64) or (sub'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
@@ -1926,7 +1949,7 @@ pub unsafe fn parse_u32_fast_inline(pos: usize, end: usize, out: *u32) -> usize 
 
 ^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: usize, end: usize, out: *i64) -> usize {
-    return 0usize while end.wrapping_sub(pos) < 10usize;
+    return 0usize while pos >= end or end - pos < 10usize;
     let w_a = read_u64_unaligned_at(pos);
     let w_b = read_u64_unaligned_at(pos.wrapping_add(1usize));
     let neg = w_a'bitvec[0..8].as(u8) == 45u8;
@@ -1943,7 +1966,7 @@ pub unsafe fn parse_i64_fast_inline(pos: usize, end: usize, out: *i64) -> usize 
 
 unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> usize {
     let q0 = p.wrapping_add(8usize);
-    return 0usize while end.wrapping_sub(q0) < 13usize;
+    return 0usize while q0 >= end or end - q0 < 13usize;
     let mant0 = swar_fold_8digits(swar_remove_dot(sub, dot_bits'bitvec[0..32].as(u32)));
     let frac0 = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
     let (q, mant, frac_digits, _) = parse_f64_tail_after_8(q0, mant0, frac0, false);
@@ -1958,7 +1981,7 @@ unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_
 
 ^inline_always
 pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize {
-    return 0usize while end.wrapping_sub(pos) < 10usize;
+    return 0usize while pos >= end or end - pos < 10usize;
     let w0 = read_u64_unaligned_at(pos);
     let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
     let neg = w0'bitvec[0..8].as(u8) == 45u8;
@@ -1987,11 +2010,10 @@ pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize 
 }
 
 pub unsafe fn parse_f32_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f32, usize> {
-    let (v, p) = parse_f64_slow(pos, end)!;
+    let (_, p) = parse_f64_slow(pos, end)!;
     let raw_slice = Slice<u8>.from_raw_parts(pos, p.wrapping_sub(pos));
     var s_copy = raw_slice;
     let raw_str = builtin.text.from_utf8_unchecked(s_copy.ref);
-    let _ = v;
     let parsed = builtin.text.parse_f32(raw_str) match {
         f! => f,
         error _ => return error NumParseErr.SyntaxError,

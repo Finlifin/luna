@@ -1,0 +1,38 @@
+use fast_num.{NumParseErr, parse_number, write_num_raw}
+use std.prelude.*;
+
+test decimal_integer_limits_and_complete_input {
+    assumes parse_number(u8, "255").unwrap() == 255u8;
+    assumes parse_number(i8, "-128").unwrap() == -128i8;
+    assumes parse_number(u64, "18446744073709551615").unwrap() == 18446744073709551615u64;
+    assumes parse_number(i64, "-9223372036854775808").unwrap() == -9223372036854775807i64 - 1i64;
+    assumes parse_number(u8, "256") matches error .NumericOverflow;
+    assumes parse_number(i8, "-129") matches error .NumericOverflow;
+    assumes parse_number(u64, "18446744073709551616") matches error .NumericOverflow;
+    assumes parse_number(i64, "9223372036854775808") matches error .NumericOverflow;
+    assumes parse_number(i32, "01") matches error .SyntaxError;
+    assumes parse_number(u32, "1,2") matches error .SyntaxError;
+    assumes parse_number(u32, "") matches error .UnexpectedEof;
+    assumes parse_number(i32, "3.5") matches error .TypeMismatch;
+}
+
+test decimal_float_token_boundaries {
+    assumes parse_number(f64, "123.5").unwrap() == 123.5f64;
+    assumes parse_number(f32, "-2.5e2").unwrap() == -250.0f32;
+    assumes parse_number(f64, "1e") matches error .SyntaxError;
+    assumes parse_number(f64, "1.0,") matches error .SyntaxError;
+    assumes parse_number(f64, "000.1") matches error .SyntaxError;
+    assumes parse_number(f64, "0.1234567890123456789123x") matches error .SyntaxError;
+}
+
+test formatted_integer_round_trip {
+    var buf = Array<u8, 24>.from_repeat(0u8);
+    let n = 18446744073709551615u64;
+
+    -- Unsigned decimal output takes at most 20 bytes in this stack buffer.
+    let written = unsafe { write_num_raw(builtin.mem.ptr_addr(buf.as_mut_ptr()), n) }
+    assumes written == 20usize;
+    let bytes = buf.ref.as_slice().ref.slice(0usize, written).unwrap();
+    let text = builtin.text.from_utf8(bytes.ref).unwrap();
+    assumes parse_number(u64, text).unwrap() == n;
+}
