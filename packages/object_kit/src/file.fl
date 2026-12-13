@@ -1,0 +1,169 @@
+use bytes.{Bytes, Name, ObjectErr, Table}
+use formats.{read_coff, read_elf, read_mach}
+use std.prelude.*;
+
+pub enum Format {
+    elf64,
+    coff,
+    mach64,
+}
+
+derive Clone, Copy, Eq, Debug for Format;
+
+pub struct ObjectFile {
+    input: Bytes,
+    format: Format,
+    sections: Table,
+    symbols: Table,
+    section_names: Bytes,
+    symbol_names: Bytes,
+}
+
+derive Clone, Copy for ObjectFile;
+
+impl AsCell for ObjectFile {
+    spec fn as_cell(self) -> builtin.MemoryView = self.input;
+}
+
+pub struct Section {
+    name: Name,
+    payload: Bytes,
+    size: usize,
+    index: usize,
+}
+
+derive Clone, Copy for Section;
+
+impl AsCell for Section {
+    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.name, self.payload);
+}
+
+impl Section {
+    pub fn name(self) -> &self Name = self.name;
+    pub fn data(self) -> &self Slice<u8> = self.payload.data;
+    pub fn size(self) -> usize = self.size;
+    pub fn index(self) -> usize = self.index;
+}
+
+pub struct ObjectSymbol {
+    name: Name,
+    index: usize,
+    value: u64,
+    section: ?usize,
+    next: usize,
+}
+
+derive Clone, Copy for ObjectSymbol;
+
+impl AsCell for ObjectSymbol {
+    spec fn as_cell(self) -> builtin.MemoryView = self.name;
+}
+
+impl ObjectSymbol {
+    pub fn name(self) -> &self Name = self.name;
+    pub fn value(self) -> u64 = self.value;
+    pub fn index(self) -> usize = self.index;
+    pub fn section_index(self) -> ?usize = self.section;
+    pub fn next_index(self) -> usize = self.next;
+}
+
+impl ObjectFile {
+    pub fn parse(input: Slice<u8>) -> &input !ObjectErr Self {
+        let bytes = Bytes { data: input }
+        let magic = bytes.read(0usize, 4usize)!;
+        return read_elf(bytes) while magic == 0x464c457fu64;
+        return read_mach(bytes) while magic == 0xfeedfacfu64;
+        let machine = bytes.read(0usize, 2usize)!;
+        return read_coff(bytes) while machine == 0x8664u64 or machine == 0xaa64u64 or machine == 0x14cu64;
+        error ObjectErr.Unsupported
+    }
+
+    pub fn format(self) -> Format = self.format;
+    pub fn section_count(self) -> usize = self.sections.count;
+    pub fn symbol_slots(self) -> usize = self.symbols.count;
+
+    fn coff_name(self, row: Bytes) -> !ObjectErr Name {
+        return row.name(0usize, .width = 8usize) while row.read(0usize, 1usize)! != 47u64;
+        var offset = 0usize;
+        for i in 1usize..8usize {
+            let b = row.size(i, 1usize)!;
+            break while b == 0usize;
+            return error ObjectErr.InvalidName while b < 48usize or b > 57usize;
+            offset = offset * 10usize + b - 48usize;
+        }
+        return error ObjectErr.InvalidName while offset < 4usize;
+        self.section_names.name(offset)
+    }
+
+    pub fn section(self, index: usize) -> &self !ObjectErr Section {
+        let row = self.sections.row(index)!;
+        let (name, offset, size, zero) = self.format match {
+            .elf64 =>
+                (
+                    self.section_names.name(row.size(0usize, 4usize)!)!,
+                    row.size(24usize, 8usize)!,
+                    row.size(32usize, 8usize)!,
+                    row.read(4usize, 4usize)! == 8u64,
+                ),
+            .coff =>
+                (
+                    self.coff_name(row)!,
+                    row.size(20usize, 4usize)!,
+                    row.size(16usize, 4usize)!,
+                    builtin.math.bit_and(row.read(36usize, 4usize)!, 0x80u64) != 0u64,
+                ),
+            .mach64 =>
+                (
+                    row.name(0usize, .width = 16usize)!,
+                    row.size(48usize, 4usize)!,
+                    row.size(40usize, 8usize)!,
+                    row.read(64usize, 1usize)! matches 1u64 or 12u64 or 18u64,
+                ),
+        }
+        let payload = if zero { self.input.range(0usize, 0usize)! } else { self.input.range(offset, size)! }
+        Section { name: name, payload: payload, size: size, index: index }
+    }
+
+    pub fn find_section(self, name: str) -> &self !ObjectErr ?Section {
+        for index in 0usize..self.section_count() {
+            let item = self.section(index)!;
+            return item while item.name.equals(name);
+        }
+        null
+    }
+
+    -- COFF symbol indexes include auxiliary slots. Use next_index to skip them.
+    pub fn symbol(self, index: usize) -> &self !ObjectErr ObjectSymbol {
+        let row = self.symbols.row(index)!;
+        let (name, value, section, aux) = self.format match {
+            .elf64 => (self.symbol_names.name(row.size(0usize, 4usize)!)!, row.read(8usize, 8usize)!, row.size(6usize, 2usize)!, 0usize),
+            .mach64 => (self.symbol_names.name(row.size(0usize, 4usize)!)!, row.read(8usize, 8usize)!, row.size(5usize, 1usize)!, 0usize),
+            .coff => {
+                let label = if row.read(0usize, 4usize)! == 0u64 {
+                    self.symbol_names.name(row.size(4usize, 4usize)!)!
+                } else {
+                    row.name(0usize, .width = 8usize)!
+                };
+                (label, row.read(8usize, 4usize)!, row.size(12usize, 2usize)!, row.size(17usize, 1usize)!)
+            },
+        }
+        return error ObjectErr.InvalidTable while aux >= self.symbols.count - index;
+        var section_index: ?usize = null;
+        if section > 0usize and section < 0xff00usize {
+            let n = if self.format matches .elf64 { section } else { section - 1usize }
+            return error ObjectErr.Index while n >= self.sections.count;
+            section_index = n;
+        }
+        ObjectSymbol { name: name, value: value, index: index, section: section_index, next: index + aux + 1usize }
+    }
+
+    pub fn find_symbol(self, name: str) -> &self !ObjectErr ?ObjectSymbol {
+        var index = 0usize;
+        while index < self.symbol_slots() {
+            let item = self.symbol(index)!;
+            return item while item.name.equals(name);
+            index = item.next;
+        }
+        null
+    }
+}

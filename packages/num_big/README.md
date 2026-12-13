@@ -7,3 +7,5 @@
 `math_linalg` 直接重新导出以上类型和原有固定宽度 `Rational`。为兼容原调用方，BigInt 的旧分配方法保留显式 AllocErr，numerics 代数协议使用默认分配器。BigNat、BigRational 的常规方法使用 DecideAllocErr。Rational 的组件仍为 i128，超出此范围应使用 BigRational。
 
 从仓库根目录运行 `luna test packages/num_big --sysroot library`。
+
+固定宽度 Rational 的 try_add、try_sub、try_mul 和 try_div 先用受检的 i128 运算，必要时切换到 BigRational 计算精确中间值。只有约分后的分子或正分母无法用 i128 表达时才报告 Overflow。负分子可以取 i128.MIN，取反与绝对值在此边界请用 try_neg 和 try_abs。

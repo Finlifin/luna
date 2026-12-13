@@ -1,0 +1,130 @@
+use std.mem.Rc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+const WIDTH: usize = 32usize;
+
+-- Each reference-counted allocation contains its elements inline.
+struct Leaf where T {
+    values: Array<?T, WIDTH>,
+    count: usize,
+}
+
+derive Clone, Copy for Leaf<T> where T :- Copy;
+
+impl Leaf<T> where T :- Copy {
+    fn empty() -> Self = Self { values: Array<?T, WIDTH>.from_repeat(null), count: 0usize }
+    fn len(*self) -> usize = self.count.*;
+    fn get(*self, j: usize) -> ?T = self.values[j].*;
+    fn last(*self) -> ?T = self.get(self.len() - 1usize);
+
+    fn insert(*self, j: usize, value: T) {
+        var cursor = self.len();
+        while cursor > j {
+            self.values[cursor].* = self.values[cursor - 1usize].*;
+            cursor -= 1usize;
+        }
+        self.values[j].* = value;
+        self.count.* += 1usize;
+    }
+
+    fn remove(*self, j: usize) {
+        self.count.* -= 1usize;
+        for i in j..self.len() {
+            self.values[i].* = self.values[i + 1usize].*;
+        }
+        self.values[self.len()].* = null;
+    }
+
+    fn split(*self) -> Self {
+        var right = Self.empty();
+        let mid = WIDTH / 2usize;
+        for i in mid..WIDTH {
+            right.values[i - mid].* = self.values[i].*;
+            self.values[i].* = null;
+        }
+        self.count.* = mid;
+        right.count = WIDTH - mid;
+        right
+    }
+}
+
+fn clone_leaf(item: *R) -> R where R :- Clone = R.as(Clone).clone(item);
+
+struct Pages where T, A :- Allocator, quote allocator: lift *A {
+    leaves: Vec<Rc<Leaf<T>, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    count: usize,
+}
+
+impl Pages<T, A, alloc>
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pure fn new() -> Self = Self { leaves: Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(), count: 0usize }
+    fn len(*self) -> usize = self.leaves.len();
+    fn page(*self, i: usize) -> *Leaf<T> = self.leaves[i].as_ptr();
+
+    fn shares(*self, i: usize, other: *Self, j: usize) -> bool {
+        return false while i >= self.len() or j >= other.len();
+        self.leaves[i].ptr_eq(other.leaves[j])
+    }
+
+    -- Only the directory is copied. Shared leaf payloads are immutable.
+    fn fork(*self) -> !AllocErr Self {
+        var leaves = Vec<Rc<Leaf<T>, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        for i in 0usize..self.len() {
+            leaves.try_push(clone_leaf(self.leaves[i]))!;
+        }
+        Self { leaves: leaves, count: self.count.* }
+    }
+
+    fn publish(*self, i: usize, page: Leaf<T>) -> !AllocErr void {
+        if page.len() == 0usize {
+            let _ = self.leaves.remove(i).unwrap();
+            return;
+        }
+        let leaf = Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(page)!;
+        if i == self.len() {
+            self.leaves.try_push(leaf)!;
+        } else {
+            let _ = self.leaves.replace(i, leaf).unwrap();
+        }
+    }
+
+    fn edit(*self, i: usize, j: usize, value: T, replace: bool) -> !AllocErr Self {
+        var next = self.fork()!;
+        var page = if i == self.len() { Leaf<T>.empty() } else { self.leaves[i].get() }
+        if replace {
+            page.values[j].* = value;
+        } else if page.len() < WIDTH {
+            page.insert(j, value);
+            next.count += 1usize;
+        } else {
+            var right = page.split();
+            if j < page.len() {
+                page.insert(j, value);
+            } else {
+                right.insert(j - page.len(), value);
+            }
+            let leaf = Rc<Leaf<T>, .A = A, .allocator = alloc>.try_new(right)!;
+            let inserted = next.leaves.insert(i + 1usize, leaf)!;
+            if not inserted {
+                std.process.abort();
+            }
+            next.count += 1usize;
+        }
+        next.publish(i, page)!;
+        next
+    }
+
+    fn remove(*self, i: usize, j: usize) -> !AllocErr Self {
+        var next = self.fork()!;
+        var page = self.leaves[i].get();
+        page.remove(j);
+        next.publish(i, page)!;
+        next.count -= 1usize;
+        next
+    }
+}

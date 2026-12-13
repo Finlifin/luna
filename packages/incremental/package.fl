@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "incremental",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Dynamic query dependencies, memoization, invalidation and cycle recovery",
+    dependencies: { std: { namespace: "lang.flurry" }, intern_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../intern_kit" } },
+}

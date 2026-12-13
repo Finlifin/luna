@@ -1,0 +1,108 @@
+use binary_kit.Cursor;
+use std.prelude.*;
+
+pub enum ObjectErr {
+    Unsupported,
+    Bounds,
+    InvalidTable,
+    InvalidName,
+    Index,
+    Overflow,
+    Malformed,
+}
+
+derive Clone, Copy, Eq, Debug for ObjectErr;
+
+pub struct Name {
+    data: Slice<u8>,
+}
+
+derive Clone, Copy for Name;
+
+impl AsCell for Name {
+    spec fn as_cell(self) -> builtin.MemoryView = self.data;
+}
+
+impl Name {
+    pub fn bytes(self) -> &self Slice<u8> = self.data;
+
+    pub fn equals(self, text: str) -> bool {
+        return false while text.len() != self.data.len();
+        for i in 0usize..text.len() {
+            let b? = self.data.get(i) else { return false; }
+            return false while text.byte(i.as(u64)).unwrap_or(0u8) != b;
+        }
+        true
+    }
+}
+
+struct Bytes {
+    data: Slice<u8>,
+}
+
+derive Clone, Copy for Bytes;
+
+impl AsCell for Bytes {
+    spec fn as_cell(self) -> builtin.MemoryView = self.data;
+}
+
+impl Bytes {
+    fn read(self, at: usize, width: usize) -> !ObjectErr u64 {
+        Cursor.new(self.data).read_at(at, width)! {
+            _ => return error ObjectErr.Bounds,
+        }
+    }
+
+    fn size(self, at: usize, width: usize) -> !ObjectErr usize {
+        let n = self.read(at, width)!;
+        return error ObjectErr.Overflow while n > usize.MAX.as(u64);
+        n.as(usize)
+    }
+
+    fn range(self, at: usize, len: usize) -> &self !ObjectErr Self {
+        let end? = at.checked_add(len) else { return error ObjectErr.Overflow; }
+        let view? = self.data.slice(at, end) else { return error ObjectErr.Bounds; }
+        Bytes { data: view }
+    }
+
+    fn name(self, at: usize, .width: ?usize = null) -> &self !ObjectErr Name {
+        let limit = width match {
+            n? => self.range(at, n)!,
+            null => {
+                return error ObjectErr.InvalidName while at >= self.data.len();
+                self.range(at, self.data.len() - at)!
+            },
+        }
+        for i in 0usize..limit.data.len() {
+            if limit.data.get(i) matches 0u8? {
+                return Name { data: limit.range(0usize, i)!.data }
+            }
+        }
+        return error ObjectErr.InvalidName while width matches null;
+        Name { data: limit.data }
+    }
+
+    fn table(self, at: usize, count: usize, stride: usize) -> &self !ObjectErr Table {
+        let size? = count.checked_mul(stride) else { return error ObjectErr.Overflow; }
+        Table { rows: self.range(at, size)!, count: count, stride: stride }
+    }
+}
+
+struct Table {
+    rows: Bytes,
+    count: usize,
+    stride: usize,
+}
+
+derive Clone, Copy for Table;
+
+impl AsCell for Table {
+    spec fn as_cell(self) -> builtin.MemoryView = self.rows;
+}
+
+impl Table {
+    fn row(self, index: usize) -> &self !ObjectErr Bytes {
+        return error ObjectErr.Index while index >= self.count;
+        self.rows.range(index * self.stride, self.stride)
+    }
+}
