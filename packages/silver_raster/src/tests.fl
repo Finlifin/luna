@@ -1,8 +1,8 @@
-use color.{FillStyle, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear};
-use rasterizer.{RasterCanvas, RasterErr, RasterFlags};
-use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle};
-use silver_layout.{CornerRadii, Rect, Vec2, f32_abs};
-use silver_text.{GlyphAtlas, TextShaper, TextStyle};
+use color.{FillStyle, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear}
+use rasterizer.{RasterCanvas, RasterErr, RasterFlags}
+use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs}
+use silver_text.{GlyphAtlas, TextShaper, TextStyle}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -54,41 +54,36 @@ test silver_raster_flags_oklch_hdr_and_sdf_invariants {
 
 test silver_raster_canvas_shapes_damage_clip_text_and_ppm {
     -- Zero dimensions rejected
-    check(RasterCanvas.new(0u32, 64u32) match {
-        _! => false,
-        error RasterErr.InvalidDimensions => true,
-        error _ => false,
-    });
+    check(
+        RasterCanvas.new(0u32, 64u32) match {
+            _! => false,
+            error RasterErr.InvalidDimensions => true,
+            error _ => false,
+        },
+    );
 
-    var canvas = RasterCanvas.new(128u32, 96u32)! { _ => { check(false); return; } };
+    var canvas = RasterCanvas.new(128u32, 96u32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     let bg = LinearColor.from_srgb_u8(16u8, 20u8, 30u8, 255u8);
     canvas.clear(bg);
 
     -- Draw elevated squircle card with OKLCH gradient + soft shadow
     let card = Rect.new(16.0f32, 16.0f32, 96.0f32, 64.0f32);
     let radii = CornerRadii.uniform(12.0f32);
-    canvas.fill_box_shadow(
-        card,
-        radii,
-        Vec2.new(0.0f32, 4.0f32),
-        10.0f32,
-        0.0f32,
-        LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.45f32),
-    );
-    let grad = FillStyle.oklch_gradient(
-        OklchColor.new(0.65f32, 0.16f32, 240.0f32, 1.0f32),
-        OklchColor.new(0.70f32, 0.16f32, 290.0f32, 1.0f32),
-        Vec2.new(16.0f32, 16.0f32),
-        Vec2.new(112.0f32, 80.0f32),
-    );
-    canvas.fill_rounded_rect(
-        card,
-        radii,
-        grad,
-        1.5f32,
-        LinearColor.from_srgb_u8(240u8, 244u8, 255u8, 200u8),
-        true,
-    );
+    canvas.fill_box_shadow(card, radii, Vec2.new(0.0f32, 4.0f32), 10.0f32, 0.0f32, LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.45f32));
+    let grad =
+        FillStyle
+            .oklch_gradient(
+                OklchColor.new(0.65f32, 0.16f32, 240.0f32, 1.0f32),
+                OklchColor.new(0.70f32, 0.16f32, 290.0f32, 1.0f32),
+                Vec2.new(16.0f32, 16.0f32),
+                Vec2.new(112.0f32, 80.0f32),
+            );
+    canvas.fill_rounded_rect(card, radii, grad, 1.5f32, LinearColor.from_srgb_u8(240u8, 244u8, 255u8, 200u8), true);
 
     -- Verify center pixel was painted brighter than background
     let bg_px = canvas.pixel_srgb(2u32, 2u32);
@@ -99,40 +94,73 @@ test silver_raster_canvas_shapes_damage_clip_text_and_ppm {
     -- restricted to [0..8, 0..8] must NOT alter pixel (64, 48)
     let before_r = center_px[0usize].*;
     canvas.set_damage_rect(Rect.new(0.0f32, 0.0f32, 8.0f32, 8.0f32));
-    canvas.fill_rounded_rect(
-        Rect.new(0.0f32, 0.0f32, 128.0f32, 96.0f32),
-        CornerRadii.zero(),
-        FillStyle.solid(LinearColor.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)),
-        0.0f32,
-        LinearColor.transparent(),
-        false,
-    );
+    canvas
+        .fill_rounded_rect(
+            Rect.new(0.0f32, 0.0f32, 128.0f32, 96.0f32),
+            CornerRadii.zero(),
+            FillStyle.solid(LinearColor.new(1.0f32, 0.0f32, 0.0f32, 1.0f32)),
+            0.0f32,
+            LinearColor.transparent(),
+            false,
+        );
     canvas.clear_damage_rect();
     check(canvas.pixel_srgb(64u32, 48u32)[0usize].* == before_r);
     check(canvas.pixel_srgb(4u32, 4u32)[0usize].* > 180u8);
 
     -- Blit shaped text (R8 + emoji) and stroke Bezier
-    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! { _ => { check(false); return; } };
-    var shaper = TextShaper.new(64usize)! { _ => { check(false); return; } };
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     let tl = shaper.layout_text(atlas.ref, "Hi 🚀", TextStyle.new(14u16), 90.0f32)! {
-        _ => { check(false); return; },
-    };
-    canvas.blit_text_layout(
-        atlas.ref,
-        tl.ref,
-        Vec2.new(24.0f32, 32.0f32),
-        LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
-    );
-    canvas.stroke_quad_bezier(
-        Vec2.new(20.0f32, 70.0f32),
-        Vec2.new(64.0f32, 55.0f32),
-        Vec2.new(104.0f32, 70.0f32),
-        2.0f32,
-        LinearColor.new(1.0f32, 0.9f32, 0.4f32, 1.0f32),
-    );
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    canvas.blit_text_layout(atlas.ref, tl.ref, Vec2.new(24.0f32, 32.0f32), LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32));
+    canvas
+        .stroke_quad_bezier(
+            Vec2.new(20.0f32, 70.0f32),
+            Vec2.new(64.0f32, 55.0f32),
+            Vec2.new(104.0f32, 70.0f32),
+            2.0f32,
+            LinearColor.new(1.0f32, 0.9f32, 0.4f32, 1.0f32),
+        );
 
     -- Verify PPM export size: header + 128*96*3 = 36864 bytes of RGB data
     let ppm = canvas.encode_ppm_rgb();
     check(ppm[0usize].* == 80u8 and ppm[1usize].* == 54u8); -- "P6"
     check(ppm.len() > 36864usize);
+}
+
+test silver_raster_half_open_damage_and_transparent_clip_clear {
+    check(RasterCanvas.new(u32.MAX, u32.MAX) matches error .InvalidDimensions);
+    var canvas = RasterCanvas.new(4, 4)! {
+        _ => std.process.abort(),
+    }
+    let red = LinearColor.new(1.0f32, 0.0f32, 0.0f32, 1.0f32);
+    let full = Rect.new(0.0f32, 0.0f32, 4.0f32, 4.0f32);
+    canvas.set_damage_rect(Rect.new(1.0f32, 1.0f32, 1.0f32, 1.0f32));
+    canvas.push_clip(full);
+    canvas.fill_rounded_rect(full, CornerRadii.zero(), FillStyle.solid(red), 0.0f32, red, false);
+    check(canvas.pixel_srgb(1, 1)[3usize].* == 255);
+    check(canvas.pixel_srgb(2, 1)[3usize].* == 0);
+    check(canvas.pixel_srgb(1, 2)[3usize].* == 0);
+    canvas.clear_damage_rect();
+    canvas.clear(red);
+    check(canvas.pixel_srgb(3, 3)[3usize].* == 255);
+    canvas.push_clip(Rect.new(0.5f32, 1.5f32, 1.0f32, 1.0f32));
+    canvas.clear(LinearColor.transparent());
+    check(canvas.pixel_srgb(0, 1)[3usize].* == 0);
+    check(canvas.pixel_srgb(1, 1)[3usize].* == 255);
+    check(canvas.pixel_srgb(0, 2)[3usize].* == 255);
 }

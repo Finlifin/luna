@@ -1,0 +1,44 @@
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+-- Small expressions keep pending work in the caller's stack frame.
+-- Deep expressions spill only the excess, using the tree's allocator.
+const LOCAL: usize = 16usize;
+
+struct Frames
+where
+    T :- Copy,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    local: Array<?T, LOCAL>,
+    used: usize,
+    spill: Vec<T, .A = A, .allocator = allocator>,
+}
+
+impl Frames<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Frames<T, .A = A, .allocator = alloc> { local: Array<?T, LOCAL>.from_repeat(null), used: 0, spill: Vec<T, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn try_push(*self, item: T) -> !AllocErr void {
+        let n = self.used.*;
+        return self.spill.try_push(item) while n == LOCAL;
+        self.local[n].* = item;
+        self.used.* += 1;
+    }
+
+    fn pop(*self) -> ?T {
+        return self.spill.pop() while not self.spill.is_empty();
+        return null while self.used.* == 0;
+        self.used.* -= 1;
+        self.local[self.used.*].*
+    }
+}

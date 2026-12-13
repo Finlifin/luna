@@ -18,7 +18,7 @@ use vk_kit.{
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
     VkFlags64,
     VkMemoryBarrier2,
-};
+}
 
 pub enum PassKind {
     compute,
@@ -107,27 +107,17 @@ pub struct RenderGraph {
 
 impl RenderGraph {
     pub fn new() -> Self {
-        RenderGraph {
-            passes: Vec<PassNode>.new(),
-            edges: Vec<PassEdge>.new(),
-        }
+        RenderGraph { passes: Vec<PassNode>.new(), edges: Vec<PassEdge>.new() }
     }
 
     pub fn add_pass(*self, name: str, kind: PassKind) -> u32 {
         let id = self.passes.len().as(u32);
-        self.passes.push(PassNode {
-            id: id,
-            kind: kind,
-            name: name,
-        });
+        self.passes.push(PassNode { id: id, kind: kind, name: name });
         id
     }
 
     pub fn add_dependency(*self, producer: u32, consumer: u32) {
-        self.edges.push(PassEdge {
-            from_pass: producer,
-            to_pass: consumer,
-        });
+        self.edges.push(PassEdge { from_pass: producer, to_pass: consumer });
     }
 
     {-
@@ -137,71 +127,72 @@ impl RenderGraph {
     -}
     pub fn compile(*self) -> !GpuErr CompiledSchedule {
         let n = self.passes.len();
-        var in_deg = Vec<u32>.new();
-        var i: usize = 0;
-        while i < n {
-            in_deg.push(0u32);
-            i += 1;
+        let m = self.edges.len();
+        var in_degree = Vec<usize>.with_capacity(n);
+        var offsets = Vec<usize>.with_capacity(n + 1);
+        for _ in 0usize..n {
+            in_degree.push(0usize);
+            offsets.push(0usize);
         }
-        var e: usize = 0;
-        while e < self.edges.len() {
-            let to = self.edges[e].to_pass.*.as(usize);
-            if to < n {
-                in_deg[to].* += 1u32;
+        offsets.push(0usize);
+
+        -- Validate both endpoints before indexing. A dangling producer
+        -- is not a cycle and a dangling consumer is not a no-op.
+        for i in 0usize..m {
+            let edge = self.edges[i].*;
+            let src = edge.from_pass.as(usize);
+            let dst = edge.to_pass.as(usize);
+            return error GpuErr.ValidationFailed while src >= n or dst >= n;
+            in_degree[dst].* += 1;
+            offsets[src].* += 1;
+        }
+
+        -- Inclusive ends become row starts while filling backwards.
+        -- Edges within a row retain their registration order.
+        var end = 0usize;
+        var order = Vec<u32>.with_capacity(n);
+        for i in 0usize..n {
+            end += offsets[i].*;
+            offsets[i].* = end;
+            if in_degree[i].* == 0 {
+                order.push(i.as(u32));
             }
-            e += 1;
         }
-        var ready = Vec<u32>.new();
-        var k: usize = 0;
-        while k < n {
-            if in_deg[k].* == 0u32 {
-                ready.push(k.as(u32));
-            }
-            k += 1;
+        offsets[n].* = m;
+        var targets = Vec<u32>.with_capacity(m);
+        for _ in 0usize..m {
+            targets.push(0u32);
         }
-        var order = Vec<u32>.new();
-        var head: usize = 0;
-        while head < ready.len() {
-            let cur = ready[head].*;
+        for i in 0usize..m {
+            let edge = self.edges[m - 1 - i].*;
+            let src = edge.from_pass.as(usize);
+            offsets[src].* -= 1;
+            targets[offsets[src].*].* = edge.to_pass;
+        }
+
+        -- The output order itself is Kahn's FIFO. Every vertex and edge
+        -- is visited once, even for sparse and disconnected graphs.
+        var head = 0usize;
+        while head < order.len() {
+            let src = order[head].*.as(usize);
             head += 1;
-            order.push(cur);
-            var ei: usize = 0;
-            while ei < self.edges.len() {
-                if self.edges[ei].from_pass.* == cur {
-                    let dst = self.edges[ei].to_pass.*.as(usize);
-                    if dst < n and in_deg[dst].* > 0u32 {
-                        in_deg[dst].* -= 1u32;
-                        if in_deg[dst].* == 0u32 {
-                            ready.push(dst.as(u32));
-                        }
-                    }
+            for i in offsets[src].*..offsets[src + 1].* {
+                let dst = targets[i].*.as(usize);
+                in_degree[dst].* -= 1;
+                if in_degree[dst].* == 0 {
+                    order.push(dst.as(u32));
                 }
-                ei += 1;
             }
         }
-        if order.len() != n {
-            return error GpuErr.CyclicRenderGraph;
+        return error GpuErr.CyclicRenderGraph while order.len() != n;
+
+        var barriers = Vec<VkMemoryBarrier2>.with_capacity(m);
+        for i in 0usize..m {
+            let edge = self.edges[i].*;
+            let src = self.passes[edge.from_pass.as(usize)].kind.*;
+            let dst = self.passes[edge.to_pass.as(usize)].kind.*;
+            barriers.push(VkMemoryBarrier2.new(src.write_stage(), src.write_access(), dst.read_stage(), dst.read_access()));
         }
-        var barriers = Vec<VkMemoryBarrier2>.new();
-        var bi: usize = 0;
-        while bi < self.edges.len() {
-            let src_id = self.edges[bi].from_pass.*.as(usize);
-            let dst_id = self.edges[bi].to_pass.*.as(usize);
-            if src_id < n and dst_id < n {
-                let src_k = self.passes[src_id].kind.*;
-                let dst_k = self.passes[dst_id].kind.*;
-                barriers.push(VkMemoryBarrier2.new(
-                    src_k.write_stage(),
-                    src_k.write_access(),
-                    dst_k.read_stage(),
-                    dst_k.read_access(),
-                ));
-            }
-            bi += 1;
-        }
-        CompiledSchedule {
-            order: order,
-            barriers: barriers,
-        }
+        CompiledSchedule { order: order, barriers: barriers }
     }
 }

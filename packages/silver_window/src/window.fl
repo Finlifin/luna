@@ -4,9 +4,9 @@
     `FramePacer`, `WindowManager` (Wayland-first with safe headless fallback),
     and direct-passing `#window_metrics` ambient effect.
 -}
-use input.{InputResampler, PointerSample, WindowEvent};
-use silver_layout.{Size, Vec2, f32_max};
-use std.collections.Vec;
+use input.{InputResampler, PointerSample, WindowEvent}
+use silver_layout.{Size, Vec2, f32_max}
+use std.collections.{Vec, VecDeque}
 use std.prelude.*;
 use wayland.WaylandClient;
 
@@ -32,17 +32,7 @@ pub struct WindowId {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, Debug for WindowId;
-
-impl OptionCase for WindowId {
-    fn option_case_is_some(*self) -> bool {
-        self.raw.* != 0u32
-    }
-
-    unsafe fn option_case_null() -> Self {
-        WindowId { raw: 0u32 }
-    }
-}
+derive Clone, Copy, Eq, Debug, OptionCase for WindowId;
 
 impl WindowId {
     pub pure fn from_index(idx: usize) -> Self {
@@ -100,26 +90,20 @@ derive Clone, Copy for WindowConfig;
 
 impl WindowConfig {
     pub pure fn default() -> Self {
-        WindowConfig {
-            title: "Silver Window",
-            width: 1280u32,
-            height: 720u32,
-            scale_factor: 1.0f32,
-            target_hz: 60u32,
-            flags: WindowFlags.standard(),
-        }
+        WindowConfig { title: "Silver Window", width: 1280u32, height: 720u32, scale_factor: 1.0f32, target_hz: 60u32, flags: WindowFlags.standard() }
     }
 }
 
-fn read_cfg_field(comptime T: Type, fp: *F) -> T
-where
-    F: Type,
-{
-    unsafe { builtin.mem.raw_read(T, builtin.mem.ptr_addr(fp)) }
+fn set_property(target: *D, source: F) where F :- Copy, D {
+    inline if F == D {
+        target.* = source;
+    } else {
+        meta.compilation.err("window_config property has the wrong type")
+    }
 }
 
 impl ExtendedVariadicCollector for WindowConfig {
-    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void };
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps {
         ()
@@ -127,54 +111,33 @@ impl ExtendedVariadicCollector for WindowConfig {
 
     fn extended_variadic_collect(_tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps {
         var cfg = WindowConfig.default();
-        let base_ptr = properties.ref;
-        inline if Type.predicates.has_field(Ps, .title) {
-            const F = meta.structs.FieldType(Ps, .title);
-            inline if F == str {
-                cfg.title = read_cfg_field(str, meta.structs.field_ptr(base_ptr, .title));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .width) {
-            const F = meta.structs.FieldType(Ps, .width);
-            inline if F == u32 {
-                cfg.width = read_cfg_field(u32, meta.structs.field_ptr(base_ptr, .width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .height) {
-            const F = meta.structs.FieldType(Ps, .height);
-            inline if F == u32 {
-                cfg.height = read_cfg_field(u32, meta.structs.field_ptr(base_ptr, .height));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .scale_factor) {
-            const F = meta.structs.FieldType(Ps, .scale_factor);
-            inline if F == f32 {
-                cfg.scale_factor = read_cfg_field(f32, meta.structs.field_ptr(base_ptr, .scale_factor));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .target_hz) {
-            const F = meta.structs.FieldType(Ps, .target_hz);
-            inline if F == u32 {
-                cfg.target_hz = read_cfg_field(u32, meta.structs.field_ptr(base_ptr, .target_hz));
-            }
-        }
         var flags = cfg.flags;
-        inline if Type.predicates.has_field(Ps, .resizable) {
-            const F = meta.structs.FieldType(Ps, .resizable);
-            inline if F == bool {
-                flags.resizable = read_cfg_field(bool, meta.structs.field_ptr(base_ptr, .resizable));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .decorated) {
-            const F = meta.structs.FieldType(Ps, .decorated);
-            inline if F == bool {
-                flags.decorated = read_cfg_field(bool, meta.structs.field_ptr(base_ptr, .decorated));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .hdr_preferred) {
-            const F = meta.structs.FieldType(Ps, .hdr_preferred);
-            inline if F == bool {
-                flags.hdr_preferred = read_cfg_field(bool, meta.structs.field_ptr(base_ptr, .hdr_preferred));
+        const names = meta.reflection.record_field_names(Ps);
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Ps, key) {
+                let value = meta.structs.field_ptr(properties.ref, key).*;
+                inline if Type.predicates.has_field(Self, key) and key != .flags {
+                    set_property(meta.structs.field_ptr(cfg.ref, key), value);
+                } else {
+                    var bit = false;
+                    set_property(bit.ref, value);
+                    inline if key == .resizable {
+                        flags.resizable = bit;
+                    }
+                    inline if key == .decorated {
+                        flags.decorated = bit;
+                    }
+                    inline if key == .hdr_preferred {
+                        flags.hdr_preferred = bit;
+                    }
+                    inline if key == .transparent {
+                        flags.transparent = bit;
+                    }
+                    inline if key != .resizable and key != .decorated and key != .hdr_preferred and key != .transparent {
+                        meta.compilation.err("unknown window_config property")
+                    }
+                }
             }
         }
         cfg.flags = flags;
@@ -187,7 +150,6 @@ pub fn window_config(...cfg: WindowConfig) -> &cfg WindowConfig {
 }
 
 -- ── VSync Frame Pacer ────────────────────────────────────────────────────────
-
 pub struct FramePacer {
     target_hz: u32,
     frame_interval_ns: u64,
@@ -200,45 +162,50 @@ derive Clone, Copy, Debug for FramePacer;
 
 impl FramePacer {
     pub pure fn new(target_hz: u32) -> Self {
-        let hz = if target_hz == 0u32 { 60u32 } else { target_hz };
+        let hz = if target_hz == 0u32 { 60u32 } else { target_hz }
         FramePacer {
             target_hz: hz,
-            frame_interval_ns: 1000000000u64 / hz.as(u64),
+            frame_interval_ns: (1000000000u64 / hz.as(u64)).max(1u64),
             last_frame_ns: 0u64,
             frame_count: 0u64,
             dropped_frames: 0u64,
         }
     }
 
-    pub pure fn interval_ns(self) -> u64 { self.frame_interval_ns }
-    pub pure fn target_hz(self) -> u32 { self.target_hz }
+    pub pure fn interval_ns(self) -> u64 {
+        self.frame_interval_ns
+    }
+
+    pub pure fn target_hz(self) -> u32 {
+        self.target_hz
+    }
 
     pub fn begin_frame(*self, now_ns: u64) -> f32 {
         let prev = self.last_frame_ns.*;
         let interval = self.frame_interval_ns.*;
-        let dt_ns = if prev == 0u64 or now_ns <= prev {
-            interval
-        } else {
-            now_ns - prev
-        };
-        if prev != 0u64 and dt_ns > interval + (interval / 2u64) {
-            self.dropped_frames.* = self.dropped_frames.* + ((dt_ns / interval) - 1u64);
+        let dt_ns = if self.frame_count.* == 0 or now_ns <= prev { interval } else { now_ns - prev }
+        if dt_ns > interval {
+            self.dropped_frames.* = self.dropped_frames.*.saturating_add(dt_ns / interval - 1);
         }
         self.last_frame_ns.* = now_ns;
-        self.frame_count.* = self.frame_count.* + 1u64;
+        self.frame_count.* = self.frame_count.*.saturating_add(1u64);
         dt_ns.as(f32) / 1000000000.0f32
     }
 
     pub fn next_vsync_ns(*self) -> u64 {
-        self.last_frame_ns.* + self.frame_interval_ns.*
+        self.last_frame_ns.*.saturating_add(self.frame_interval_ns.*)
     }
 
-    pub fn frame_count(*self) -> u64 { self.frame_count.* }
-    pub fn dropped_frames(*self) -> u64 { self.dropped_frames.* }
+    pub fn frame_count(*self) -> u64 {
+        self.frame_count.*
+    }
+
+    pub fn dropped_frames(*self) -> u64 {
+        self.dropped_frames.*
+    }
 }
 
 -- ── Direct-Passing Ambient Window Metrics Effect ─────────────────────────────
-
 pub struct WindowMetrics {
     logical_width: f32,
     logical_height: f32,
@@ -270,7 +237,6 @@ impl WindowMetrics {
 pub effect window_metrics() -> WindowMetrics;
 
 -- ── WindowState & Multi-Window Manager ───────────────────────────────────────
-
 pub struct WindowState {
     id: WindowId,
     title: String,
@@ -280,21 +246,25 @@ pub struct WindowState {
     flags: WindowFlags,
     pacer: FramePacer,
     resampler: InputResampler,
-    events: Vec<WindowEvent>,
+    events: VecDeque<WindowEvent>,
 }
 
 impl WindowState {
     pub fn metrics(*self) -> WindowMetrics {
-        WindowMetrics.from_physical(
-            self.physical_width.*,
-            self.physical_height.*,
-            self.scale_factor.*,
-        )
+        WindowMetrics.from_physical(self.physical_width.*, self.physical_height.*, self.scale_factor.*)
     }
 
-    pub fn title(*self) -> &self str { self.title.as_str() }
-    pub fn flags(*self) -> WindowFlags { self.flags.* }
-    pub fn pending_events(*self) -> usize { self.events.len() }
+    pub fn title(*self) -> &self str {
+        self.title.as_str()
+    }
+
+    pub fn flags(*self) -> WindowFlags {
+        self.flags.*
+    }
+
+    pub fn pending_events(*self) -> usize {
+        self.events.len()
+    }
 
     pub fn is_close_pending(*self) -> bool {
         let f = self.flags.*;
@@ -324,28 +294,25 @@ impl WindowManager {
                 }
             },
             error _ => null,
-        };
+        }
         let plat = wl match {
             _? => PlatformKind.wayland_native,
             null => PlatformKind.headless,
-        };
-        WindowManager {
-            platform: plat,
-            wayland: wl,
-            windows: Vec<WindowState>.new(),
         }
+        WindowManager { platform: plat, wayland: wl, windows: Vec<WindowState>.new() }
     }
 
     pub fn new_headless() -> Self {
-        WindowManager {
-            platform: PlatformKind.headless,
-            wayland: null,
-            windows: Vec<WindowState>.new(),
-        }
+        WindowManager { platform: PlatformKind.headless, wayland: null, windows: Vec<WindowState>.new() }
     }
 
-    pub fn platform(*self) -> PlatformKind { self.platform.* }
-    pub fn window_count(*self) -> usize { self.windows.len() }
+    pub fn platform(*self) -> PlatformKind {
+        self.platform.*
+    }
+
+    pub fn window_count(*self) -> usize {
+        self.windows.len()
+    }
 
     pub fn create_window(*self, cfg: WindowConfig) -> !WindowErr WindowId {
         if cfg.width == 0u32 or cfg.height == 0u32 {
@@ -353,19 +320,25 @@ impl WindowManager {
         }
         let title_owned = String.from_str(cfg.title)! {
             _ => return error WindowErr.OutOfMemory,
-        };
+        }
         let id = WindowId.from_index(self.windows.len());
-        self.windows.push(WindowState {
-            id: id,
-            title: title_owned,
-            physical_width: cfg.width,
-            physical_height: cfg.height,
-            scale_factor: f32_max(0.25f32, cfg.scale_factor),
-            flags: cfg.flags,
-            pacer: FramePacer.new(cfg.target_hz),
-            resampler: InputResampler.new(),
-            events: Vec<WindowEvent>.new(),
-        });
+        self
+            .windows
+            .try_push(
+                WindowState {
+                    id: id,
+                    title: title_owned,
+                    physical_width: cfg.width,
+                    physical_height: cfg.height,
+                    scale_factor: f32_max(0.25f32, cfg.scale_factor),
+                    flags: cfg.flags,
+                    pacer: FramePacer.new(cfg.target_hz),
+                    resampler: InputResampler.new(),
+                    events: VecDeque<WindowEvent>.new(),
+                },
+            )! {
+            _ => return error WindowErr.OutOfMemory,
+        }
         id
     }
 
@@ -382,6 +355,10 @@ impl WindowManager {
         if idx >= self.windows.len() {
             return error WindowErr.WindowNotFound(id.raw_id());
         }
+        self.windows[idx].events.reserve(1)! {
+            _ => return error WindowErr.OutOfMemory,
+        }
+
         -- Update cached window geometry/flags synchronously on state-changing events
         ev.ref match {
             .resized(w, h, sf) => {
@@ -397,11 +374,9 @@ impl WindowManager {
                 }
             },
             .pointer_move(pos, ts) => {
-                self.windows[idx].resampler.push_sample(PointerSample {
-                    pos: pos.*,
-                    timestamp_ns: ts.*,
-                    pressure: 1.0f32,
-                });
+                self.windows[idx].resampler.try_push_sample(PointerSample { pos: pos.*, timestamp_ns: ts.*, pressure: 1.0f32 })! {
+                    _ => return error WindowErr.OutOfMemory,
+                };
             },
             .focus_changed(focused) => {
                 var f = self.windows[idx].flags.*;
@@ -414,16 +389,18 @@ impl WindowManager {
                 self.windows[idx].flags.* = f;
             },
             _ => {},
+        }
+        self.windows[idx].events.push_back(ev)! {
+            _ => return error WindowErr.OutOfMemory,
         };
-        self.windows[idx].events.push(ev);
     }
 
     pub fn poll_event(*self, id: WindowId) -> ?WindowEvent {
         let idx = id.index();
-        if idx >= self.windows.len() or self.windows[idx].events.len() == 0usize {
+        if idx >= self.windows.len() {
             return null;
         }
-        self.windows[idx].events.remove(0usize)
+        self.windows[idx].events.pop_front()
     }
 
     pub fn begin_frame(*self, id: WindowId, now_ns: u64) -> !WindowErr f32 {
@@ -431,8 +408,13 @@ impl WindowManager {
         if idx >= self.windows.len() {
             return error WindowErr.WindowNotFound(id.raw_id());
         }
+        self.windows[idx].events.reserve(1)! {
+            _ => return error WindowErr.OutOfMemory,
+        }
         let dt = self.windows[idx].pacer.begin_frame(now_ns);
-        self.windows[idx].events.push(WindowEvent.frame_tick(now_ns, dt));
+        self.windows[idx].events.push_back(WindowEvent.frame_tick(now_ns, dt))! {
+            _ => return error WindowErr.OutOfMemory,
+        }
         dt
     }
 

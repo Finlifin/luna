@@ -1,0 +1,56 @@
+use ast.{Env, ExprNode}
+use diagnostics.ParseErr;
+use parser.parse_expr;
+use pratt.{Assoc, OP_SUB, PrattTable}
+use std.prelude.*;
+
+test expression_short_circuit_folding_and_nested_args {
+    var env = Env.new();
+    var tree = parse_expr("false and (missing == 1) ? 0 : max(2, min(8, 4), abs(-3))")! {
+        _ => std.process.abort(),
+    }
+    let before = tree.ref.eval(env.ref)! {
+        _ => std.process.abort(),
+    }
+    assumes before.as_int() matches 4i64?;
+    let folded = tree.ref.fold_constants();
+    assumes folded > 0;
+    assumes tree.ref.node(tree.ref.root()) matches .int_lit(4, _)?;
+    assumes tree.ref.fold_constants() == 0;
+    let invalid = parse_expr("max(unknown, 1 / 0)")! {
+        _ => std.process.abort(),
+    }
+    assumes invalid.ref.eval(env.ref) matches error .UndefinedVariable;
+}
+
+test expression_fixity_is_part_of_the_rule_key {
+    var table = PrattTable.default_expr_table();
+    let size = table.ref.len();
+    table.ref.register_infix(OP_SUB, 3, Assoc.right);
+    assumes table.ref.len() == size;
+    assumes table.ref.prefix_bp(OP_SUB) matches 19u16?;
+    let (left, right)? = table.ref.infix_bp(OP_SUB) else { std.process.abort() }
+    assumes left == 7 and right == 6;
+}
+
+test expression_long_left_spine {
+    var env = Env.new();
+    var src = String.new();
+    src.ref.push_str("1")! {
+        _ => std.process.abort(),
+    }
+    for _ in 0usize..4096usize {
+        src.ref.push_str("+1")! {
+            _ => std.process.abort(),
+        }
+    }
+    var tree = parse_expr(src.ref.as_str())! {
+        _ => std.process.abort(),
+    }
+    let value = tree.ref.eval(env.ref)! {
+        _ => std.process.abort(),
+    }
+    assumes value.as_int() matches 4097i64?;
+    assumes tree.ref.fold_constants() == 4096;
+    assumes tree.ref.node(tree.ref.root()) matches .int_lit(4097, _)?;
+}

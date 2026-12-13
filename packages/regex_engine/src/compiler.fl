@@ -1,10 +1,11 @@
 use charset.CharClass;
 use errors.RegexErr;
-use parser.{AstNode, parse_pattern};
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use parser.{AstNode, MAX_NESTING, Repetition, parse_pattern}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub use parser.MAX_QUANTIFIER;
+
 pub const MAX_COMPILED_INSTS: usize = 65536;
 const MAX_PREFIX_LIT: usize = 64;
 
@@ -22,13 +23,7 @@ pub enum Inst {
     matched,
 }
 
-derive Copy, Eq for Inst;
-
-impl Clone for Inst {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
+derive Copy, Clone, Eq for Inst;
 
 pub enum FastKind {
     none,
@@ -54,228 +49,107 @@ where
     prefix_lit: Vec<u8, .A = A, .allocator = allocator>,
 }
 
--- ── Bytecode Emitter ─────────────────────────────────────────────────────────
-
-fn emit_inst(
-    insts: *Vec<Inst, .A = A, .allocator = alloc>,
-    inst: Inst,
-) -> ![AllocErr, RegexErr] usize
+struct Emitter
 where
-    A: Type,
+    .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote alloc: lift *A,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let idx = insts.len();
-    if idx >= MAX_COMPILED_INSTS {
-        return error RegexErr.CompiledTooBig;
-    }
-    insts.push(inst)!;
-    idx
-}
-
-fn emit_concat(
     nodes: Slice<AstNode>,
     children: Slice<usize>,
-    start: usize,
-    count: usize,
-    insts: *Vec<Inst, .A = A, .allocator = alloc>,
-) -> ![AllocErr, RegexErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var i: usize = 0;
-    while i < count {
-        let cid = children.get(start + i) match {
-            v? => v,
-            null => break,
-        };
-        emit_node(nodes, children, cid, insts)!;
-        i = i + 1;
-    }
+    insts: Vec<Inst, .A = A, .allocator = allocator>,
 }
 
-fn emit_alt(
-    nodes: Slice<AstNode>,
-    children: Slice<usize>,
-    start: usize,
-    count: usize,
-    insts: *Vec<Inst, .A = A, .allocator = alloc>,
-) -> ![AllocErr, RegexErr] void
+impl Emitter<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if count == 0 {
-        return;
+    fn emit(*self, inst: Inst) -> ![AllocErr, RegexErr] usize {
+        let pc = self.insts.len();
+        return error RegexErr.CompiledTooBig while pc >= MAX_COMPILED_INSTS;
+        self.insts.try_push(inst)!;
+        pc
     }
-    if count == 1 {
-        let cid = children.get(start) match {
-            v? => v,
-            null => return,
-        };
-        emit_node(nodes, children, cid, insts)!;
-        return;
-    }
-    var jump_patches = Vec<usize, .A = A, .allocator = alloc>.new();
-    var i: usize = 0;
-    while i + 1 < count {
-        let split_pc = emit_inst(insts, Inst.split(0, 0))!;
-        let branch_start = insts.len();
-        let cid = children.get(start + i) match {
-            v? => v,
-            null => break,
-        };
-        emit_node(nodes, children, cid, insts)!;
-        let jmp_pc = emit_inst(insts, Inst.jump(0))!;
-        jump_patches.ref.push(jmp_pc)!;
-        let next_branch_pc = insts.len();
-        let _ = insts.set(split_pc, Inst.split(branch_start, next_branch_pc));
-        i = i + 1;
-    }
-    let last_cid = children.get(start + count - 1) match {
-        v? => v,
-        null => return,
-    };
-    emit_node(nodes, children, last_cid, insts)!;
-    let end_pc = insts.len();
-    var j: usize = 0;
-    let jcnt = jump_patches.ref.len();
-    while j < jcnt {
-        let jpc = jump_patches.ref.get(j) match {
-            v? => v,
-            null => break,
-        };
-        let _ = insts.set(jpc, Inst.jump(end_pc));
-        j = j + 1;
-    }
-}
 
-fn emit_repeat(
-    nodes: Slice<AstNode>,
-    children: Slice<usize>,
-    body_id: usize,
-    min_c: usize,
-    max_opt: ?usize,
-    greedy: bool,
-    insts: *Vec<Inst, .A = A, .allocator = alloc>,
-) -> ![AllocErr, RegexErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var i: usize = 0;
-    while i < min_c {
-        emit_node(nodes, children, body_id, insts)!;
-        i = i + 1;
+    fn alternation(*self, start: usize, count: usize, depth: usize) -> ![AllocErr, RegexErr] void {
+        -- The parser builds an alternation only when it has at least two arms.
+        var jumps = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count - 1)!;
+        for i in 0usize..(count - 1) {
+            let split = self.emit(Inst.split(0, 0))!;
+            self.node(self.children[start + i].*, depth)!;
+            jumps.ref.try_push(self.emit(Inst.jump(0))!)!;
+            self.insts[split].* = Inst.split(split + 1, self.insts.len());
+        }
+        self.node(self.children[start + count - 1].*, depth)!;
+        let end = self.insts.len();
+        for i in 0usize..jumps.ref.len() {
+            self.insts[jumps[i].*].* = Inst.jump(end);
+        }
     }
-    max_opt match {
-        null => {
-            let loop_split = emit_inst(insts, Inst.split(0, 0))!;
-            let body_start = insts.len();
-            emit_node(nodes, children, body_id, insts)!;
-            let _ = emit_inst(insts, Inst.jump(loop_split))!;
-            let exit_pc = insts.len();
-            let patched = if greedy {
-                Inst.split(body_start, exit_pc)
-            } else {
-                Inst.split(exit_pc, body_start)
-            };
-            let _ = insts.set(loop_split, patched);
-        },
-        max_c? => {
-            var opt_i = min_c;
-            while opt_i < max_c {
-                let opt_split = emit_inst(insts, Inst.split(0, 0))!;
-                let body_start = insts.len();
-                emit_node(nodes, children, body_id, insts)!;
-                let skip_pc = insts.len();
-                let patched = if greedy {
-                    Inst.split(body_start, skip_pc)
-                } else {
-                    Inst.split(skip_pc, body_start)
-                };
-                let _ = insts.set(opt_split, patched);
-                opt_i = opt_i + 1;
-            }
-        },
-    }
-}
 
-fn emit_node(
-    nodes: Slice<AstNode>,
-    children: Slice<usize>,
-    node_id: usize,
-    insts: *Vec<Inst, .A = A, .allocator = alloc>,
-) -> ![AllocErr, RegexErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let node = nodes.get(node_id) match {
-        n? => n,
-        null => return,
-    };
-    node match {
-        .empty => {},
-        .lit(b) => {
-            let _ = emit_inst(insts, Inst.byte(b))!;
-        },
-        .any(dot_nl) => {
-            let _ = emit_inst(insts, Inst.any_byte(dot_nl))!;
-        },
-        .class_ref(cid) => {
-            let _ = emit_inst(insts, Inst.char_class(cid))!;
-        },
-        .anchor_start => {
-            let _ = emit_inst(insts, Inst.assert_start)!;
-        },
-        .anchor_end => {
-            let _ = emit_inst(insts, Inst.assert_end)!;
-        },
-        .word_boundary(is_word) => {
-            let op = if is_word {
-                Inst.assert_word_boundary
-            } else {
-                Inst.assert_non_word_boundary
-            };
-            let _ = emit_inst(insts, op)!;
-        },
-        .concat(start, count) => {
-            emit_concat(nodes, children, start, count, insts)!;
-        },
-        .alt(start, count) => {
-            emit_alt(nodes, children, start, count, insts)!;
-        },
-        .group(body_id, cap_opt) => {
-            cap_opt match {
-                g? => {
-                    let _ = emit_inst(insts, Inst.save(g * 2))!;
-                    emit_node(nodes, children, body_id, insts)!;
-                    let _ = emit_inst(insts, Inst.save(g * 2 + 1))!;
-                },
-                null => {
-                    emit_node(nodes, children, body_id, insts)!;
-                },
-            }
-        },
-        .repeat(body_id, min_c, max_opt, greedy) => {
-            emit_repeat(nodes, children, body_id, min_c, max_opt, greedy, insts)!;
-        },
+    fn optional(*self, body: usize, greedy: bool, loop_back: bool, depth: usize) -> ![AllocErr, RegexErr] void {
+        let split = self.emit(Inst.split(0, 0))!;
+        self.node(body, depth)!;
+        if loop_back {
+            self.emit(Inst.jump(split))!;
+        }
+        let exit_pc = self.insts.len();
+        self.insts[split].* = if greedy { Inst.split(split + 1, exit_pc) } else { Inst.split(exit_pc, split + 1) }
+    }
+
+    fn repeat(*self, body: usize, range: Repetition, greedy: bool, depth: usize) -> ![AllocErr, RegexErr] void {
+        for _ in 0usize..range.min {
+            let before = self.insts.len();
+            self.node(body, depth)!;
+
+            -- Nested exact repeats of an instruction-free body emit nothing.
+            return while self.insts.len() == before;
+        }
+        let upper? = range.max else { return self.optional(body, greedy, true, depth); }
+        for _ in range.min..upper {
+            self.optional(body, greedy, false, depth)!;
+        }
+    }
+
+    fn node(*self, id: usize, depth: usize) -> ![AllocErr, RegexErr] void {
+        -- Limit the combined depth of groups, repetitions and array nodes,
+        -- including repeated postfix runs inside nested groups.
+        return error RegexErr.CompiledTooBig while depth > MAX_NESTING * 4;
+        let next = depth + 1;
+        let inst = self.nodes[id].* match {
+            .empty => return,
+            .lit(b) => Inst.byte(b),
+            .any(dot_nl) => Inst.any_byte(dot_nl),
+            .class_ref(cid) => Inst.char_class(cid),
+            .anchor_start => Inst.assert_start,
+            .anchor_end => Inst.assert_end,
+            .word_boundary(is_word) => if is_word { Inst.assert_word_boundary } else { Inst.assert_non_word_boundary },
+            .concat(start, count) => {
+                for i in 0usize..count {
+                    self.node(self.children[start + i].*, next)!;
+                }
+                return;
+            },
+            .alt(start, count) => return self.alternation(start, count, next),
+            .group(body, capture) => {
+                let g? = capture else { return self.node(body, next); }
+                self.emit(Inst.save(g * 2))!;
+                self.node(body, next)!;
+                Inst.save(g * 2 + 1)
+            },
+            .repeat(body, range, greedy) => return self.repeat(body, range, greedy, next),
+        }
+        self.emit(inst)!;
     }
 }
 
 -- ── Compile-Time Prefix & Fast-Path Analyzer ─────────────────────────────────
-
 struct FastAnalysis {
     pure_lit: bool,
     has_start: bool,
     has_end: bool,
-    saw_end_early: bool,
     saw_lit: bool,
 }
 
@@ -294,10 +168,7 @@ where
     if not state.pure_lit.* {
         return;
     }
-    let node = nodes.get(node_id) match {
-        n? => n,
-        null => return,
-    };
+    let node? = nodes.get(node_id) else { return; }
     node match {
         .empty => {},
         .lit(b) => {
@@ -306,7 +177,7 @@ where
                 return;
             }
             state.saw_lit.* = true;
-            out.push(b)!;
+            out.try_push(b)!;
         },
         .anchor_start => {
             if state.saw_lit.* or state.has_end.* {
@@ -329,14 +200,10 @@ where
             }
         },
         .concat(start, count) => {
-            var i: usize = 0;
-            while i < count and state.pure_lit.* {
-                let cid = children.get(start + i) match {
-                    v? => v,
-                    null => break,
-                };
+            for i in 0usize..count {
+                break while not state.pure_lit.*;
+                let cid? = children.get(start + i) else { break; }
                 analyze_pure_lit(nodes, children, cid, state, out)!;
-                i = i + 1;
             }
         },
         _ => {
@@ -346,10 +213,7 @@ where
 }
 
 fn detect_anchored_start(nodes: Slice<AstNode>, children: Slice<usize>, node_id: usize) -> bool {
-    let node = nodes.get(node_id) match {
-        n? => n,
-        null => return false,
-    };
+    let node? = nodes.get(node_id) else { return false; }
     node match {
         .anchor_start => true,
         .group(body_id, _) => detect_anchored_start(nodes, children, body_id),
@@ -357,10 +221,7 @@ fn detect_anchored_start(nodes: Slice<AstNode>, children: Slice<usize>, node_id:
             if count == 0 {
                 return false;
             }
-            let first = children.get(start) match {
-                v? => v,
-                null => return false,
-            };
+            let first? = children.get(start) else { return false; }
             detect_anchored_start(nodes, children, first)
         },
         _ => false,
@@ -381,46 +242,38 @@ where
     if out.len() >= MAX_PREFIX_LIT {
         return false;
     }
-    let node = nodes.get(node_id) match {
-        n? => n,
-        null => return false,
-    };
+    let node? = nodes.get(node_id) else { return false; }
     node match {
         .empty => true,
         .anchor_start => true,
         .anchor_end => true,
         .word_boundary(_) => true,
         .lit(b) => {
-            out.push(b)!;
+            out.try_push(b)!;
             out.len() < MAX_PREFIX_LIT
         },
         .group(body_id, _) => extract_mandatory_prefix(nodes, children, body_id, out)!,
         .concat(start, count) => {
-            var i: usize = 0;
-            while i < count {
-                let cid = children.get(start + i) match {
-                    v? => v,
-                    null => break,
-                };
+            for i in 0usize..count {
+                let cid? = children.get(start + i) else { break; }
                 let keep_going = extract_mandatory_prefix(nodes, children, cid, out)!;
                 if not keep_going {
                     return false;
                 }
-                i = i + 1;
             }
             true
         },
-        .repeat(body_id, min_c, max_opt, _) => {
+        .repeat(body_id, range, _) => {
+            let min_c = range.min;
+            let max_opt = range.max;
             if min_c == 0 {
                 return false;
             }
-            var r: usize = 0;
-            while r < min_c {
+            for _ in 0usize..min_c {
+                let before = out.len();
                 let keep_going = extract_mandatory_prefix(nodes, children, body_id, out)!;
-                if not keep_going {
-                    return false;
-                }
-                r = r + 1;
+                return false while not keep_going;
+                break while before == out.len();
             }
             max_opt match {
                 max_c? => max_c == min_c,
@@ -431,10 +284,7 @@ where
     }
 }
 
-pub fn compile_program(
-    pattern: str,
-    dot_matches_newline: bool,
-) -> ![AllocErr, RegexErr] CompiledProgram<.A = A, .allocator = allocator>
+pub fn compile_program(pattern: str, dot_matches_newline: bool) -> ![AllocErr, RegexErr] CompiledProgram<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -444,24 +294,20 @@ where
     let node_slice = ast.nodes.ref.as_slice();
     let child_slice = ast.children.ref.as_slice();
 
-    var insts = Vec<Inst, .A = A, .allocator = allocator>.new();
-    let _ = emit_inst(insts.ref, Inst.save(0))!;
-    emit_node(node_slice, child_slice, ast.root, insts.ref)!;
-    let _ = emit_inst(insts.ref, Inst.save(1))!;
-    let _ = emit_inst(insts.ref, Inst.matched)!;
+    var emitter = Emitter<
+        .A = A,
+        .allocator = allocator> { nodes: node_slice, children: child_slice, insts: Vec<Inst, .A = A, .allocator = allocator>.new() }
+    emitter.ref.emit(Inst.save(0))!;
+    emitter.ref.node(ast.root, 0)!;
+    emitter.ref.emit(Inst.save(1))!;
+    emitter.ref.emit(Inst.matched)!;
 
     let anchored = detect_anchored_start(node_slice, child_slice, ast.root);
 
     var prefix_lit = Vec<u8, .A = A, .allocator = allocator>.new();
     var fast_kind = FastKind.none;
     if ast.num_groups == 1 {
-        var fa = FastAnalysis {
-            pure_lit: true,
-            has_start: false,
-            has_end: false,
-            saw_end_early: false,
-            saw_lit: false,
-        };
+        var fa = FastAnalysis { pure_lit: true, has_start: false, has_end: false, saw_lit: false }
         analyze_pure_lit(node_slice, child_slice, ast.root, fa.ref, prefix_lit.ref)!;
         if fa.pure_lit {
             fast_kind = if fa.has_start and fa.has_end {
@@ -472,7 +318,7 @@ where
                 FastKind.suffix_lit
             } else {
                 FastKind.plain_lit
-            };
+            }
         } else {
             prefix_lit.ref.clear();
             let _ = extract_mandatory_prefix(node_slice, child_slice, ast.root, prefix_lit.ref)!;
@@ -481,8 +327,10 @@ where
         let _ = extract_mandatory_prefix(node_slice, child_slice, ast.root, prefix_lit.ref)!;
     }
 
-    CompiledProgram<.A = A, .allocator = allocator> {
-        insts: insts,
+    CompiledProgram<
+        .A = A,
+        .allocator = allocator> {
+        insts: emitter.insts,
         classes: ast.classes,
         num_groups: ast.num_groups,
         fast_kind: fast_kind,

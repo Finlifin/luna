@@ -1,12 +1,6 @@
-use byte_class.{
-    ByteClass,
-    has_slash_in_range,
-    read_byte_raw,
-    slice_u8_addr,
-    str_raw_addr,
-};
+use byte_class.ByteClass;
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub enum GlobToken {
@@ -48,185 +42,153 @@ where
     eps2_mask: u64,
 }
 
-pure fn bor64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum GlobByte {
+    bang = 0x21,
+    star = 0x2A,
+    dash = 0x2D,
+    slash = 0x2F,
+    question = 0x3F,
+    open = 0x5B,
+    escape = 0x5C,
+    close = 0x5D,
+    caret = 0x5E,
 }
 
-fn read_class_byte(addr: usize, len: usize, pos: *usize) -> !GlobErr u8 {
-    let i = pos.*;
-    if i >= len {
-        return error GlobErr.UnclosedCharClass;
-    }
-    let b = unsafe { read_byte_raw(addr, i) };
-    if b != 92 {
-        pos.* = i + 1;
-        return b;
-    }
-    if i + 1 >= len {
-        return error GlobErr.TrailingEscape;
-    }
-    pos.* = i + 2;
-    unsafe { read_byte_raw(addr, i + 1) }
+const SLASH: u8 = 0x2Fu8;
+
+struct Cursor {
+    pattern: str,
+    pos: usize,
 }
 
-fn parse_glob_char_class(addr: usize, len: usize, pos: *usize) -> !GlobErr ByteClass {
-    var i = pos.* + 1;
-    if i >= len {
-        return error GlobErr.UnclosedCharClass;
+impl Cursor {
+    fn peek(*self) -> ?GlobByte {
+        let b? = self.pattern.*.byte(self.pos.*.as(u64)) else { return null; }
+        GlobByte.try_from(b)
     }
-    var negated = false;
-    let f0 = unsafe { read_byte_raw(addr, i) };
-    if f0 == 33 or f0 == 94 {
-        negated = true;
-        i = i + 1;
+
+    fn bump(*self) -> ?u8 {
+        let byte? = self.pattern.*.byte(self.pos.*.as(u64)) else { return null; }
+        self.pos.* += 1;
+        byte
     }
-    var cls = ByteClass.empty();
-    var first = true;
-    var closed = false;
-    while i < len {
-        let cb = unsafe { read_byte_raw(addr, i) };
-        if cb == 93 and not first {
-            closed = true;
-            i = i + 1;
-            break;
+
+    fn escaped(*self) -> !GlobErr u8 = self.bump().ok_or(GlobErr.TrailingEscape);
+
+    fn class_byte(*self) -> !GlobErr u8 {
+        let byte? = self.bump() else { return error GlobErr.UnclosedCharClass; }
+        return self.escaped() while GlobByte.try_from(byte) matches .escape?;
+        byte
+    }
+
+    fn class_range_follows(*self) -> bool {
+        return false while not (self.peek() matches .dash?);
+        let next? = self.pattern.*.byte(self.pos.*.as(u64) + 1u64) else { return false; }
+        not (GlobByte.try_from(next) matches .close?)
+    }
+
+    fn parse_class(*self) -> !GlobErr ByteClass {
+        let negated = self.peek() matches .bang? or .caret?;
+        if negated {
+            self.pos.* += 1;
         }
-        first = false;
-        var cur = i;
-        let lo = read_class_byte(addr, len, cur.ref)!;
-        i = cur;
-        let has_range = i + 1 < len
-            and unsafe { read_byte_raw(addr, i) } == 45
-            and unsafe { read_byte_raw(addr, i + 1) } != 93;
-        if has_range {
-            var hi_pos = i + 1;
-            let hi = read_class_byte(addr, len, hi_pos.ref)!;
-            i = hi_pos;
-            if hi < lo {
-                return error GlobErr.InvalidCharRange;
+
+        -- A leading ']' or trailing '-' is a literal inside the class.
+        var cls = ByteClass.empty();
+        while true {
+            let lo = self.class_byte()!;
+            if self.class_range_follows() {
+                self.pos.* += 1;
+                let hi = self.class_byte()!;
+                return error GlobErr.InvalidCharRange while hi < lo;
+                cls = cls.set_range(lo, hi);
+            } else {
+                cls = cls.set_byte(lo);
             }
-            cls = cls.set_range(lo, hi);
-        } else {
-            cls = cls.set_byte(lo);
+            break while self.peek() matches .close?;
         }
+        self.pos.* += 1;
+        if negated {
+            cls = cls.invert();
+        }
+
+        -- Even a negated class cannot cross a path separator.
+        cls.clear_byte(SLASH)
     }
-    if not closed {
-        return error GlobErr.UnclosedCharClass;
+
+    fn star_run(*self, tokens: *Vec<GlobToken, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let start = self.pos.* - 1;
+        while self.peek() matches .star? {
+            self.pos.* += 1;
+        }
+        return tokens.try_push(GlobToken.star_non_slash) while self.pos.* - start == 1;
+        let boundary = start == 0 or self.pattern.*.byte((start - 1).as(u64)).unwrap_or(0u8) == SLASH;
+        if boundary and (self.peek() matches .slash?) {
+            self.pos.* += 1;
+            tokens.try_push(GlobToken.globstar_entry)!;
+            return tokens.try_push(GlobToken.globstar_body);
+        }
+        tokens.try_push(GlobToken.globstar_any)
     }
-    if negated {
-        cls = cls.invert();
-    }
-    pos.* = i;
-    -- POSIX glob character classes never match path separator '/'.
-    cls.clear_byte(47)
 }
 
-fn emit_star_run(
-    addr: usize,
-    len: usize,
-    start: usize,
-    tokens: *Vec<GlobToken, .A = A, .allocator = alloc>,
-) -> !AllocErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let prev_is_boundary = start == 0 or unsafe { read_byte_raw(addr, start - 1) } == 47;
-    var star_end = start + 1;
-    while star_end < len and unsafe { read_byte_raw(addr, star_end) } == 42 {
-        star_end = star_end + 1;
-    }
-    if star_end - start == 1 {
-        tokens.push(GlobToken.star_non_slash)!;
-        return star_end;
-    }
-    let next_is_slash = star_end < len and unsafe { read_byte_raw(addr, star_end) } == 47;
-    if prev_is_boundary and next_is_slash {
-        tokens.push(GlobToken.globstar_entry)!;
-        tokens.push(GlobToken.globstar_body)!;
-        return star_end + 1;
-    }
-    tokens.push(GlobToken.globstar_any)!;
-    star_end
-}
-
-fn classify_branch_fast_kind(
-    tokens: Slice<GlobToken>,
-    prefix_len: usize,
-    suffix_len: usize,
-) -> BranchFastKind {
+fn classify_branch_fast_kind(tokens: Slice<GlobToken>, prefix_len: usize, suffix: Slice<u8>) -> BranchFastKind {
     let m = tokens.len();
-    if prefix_len == m {
-        return BranchFastKind.exact;
-    }
+    return BranchFastKind.exact while prefix_len == m;
     if prefix_len + 1 == m {
-        let last = tokens.get(prefix_len) match {
-            t? => t,
-            null => return BranchFastKind.general,
-        };
-        return last match {
+        return tokens[prefix_len].* match {
             .star_non_slash => BranchFastKind.prefix_star,
             .globstar_any => BranchFastKind.prefix_globstar,
             _ => BranchFastKind.general,
-        };
-    }
-    if suffix_len + 1 == m {
-        let first = tokens.get(0) match {
-            t? => t,
-            null => return BranchFastKind.general,
-        };
-        return first match {
-            .star_non_slash => BranchFastKind.star_suffix,
-            _ => BranchFastKind.general,
-        };
-    }
-    if m < 2 {
-        return BranchFastKind.general;
-    }
-    let t0 = tokens.get(0) match { t? => t, null => return BranchFastKind.general };
-    let t1 = tokens.get(1) match { t? => t, null => return BranchFastKind.general };
-    let starts_gs = (t0 match { .globstar_entry => true, _ => false })
-        and (t1 match { .globstar_body => true, _ => false });
-    if not starts_gs {
-        return BranchFastKind.general;
-    }
-    if suffix_len + 2 == m {
-        return BranchFastKind.globstar_exact_tail;
-    }
-    if suffix_len + 3 == m {
-        let t2 = tokens.get(2) match { t? => t, null => return BranchFastKind.general };
-        if t2 match { .star_non_slash => true, _ => false } {
-            return BranchFastKind.globstar_star_suffix;
         }
     }
+    let before_tail = m - suffix.len();
+    if before_tail == 1 {
+        return BranchFastKind.star_suffix while tokens[0].* matches .star_non_slash;
+        return BranchFastKind.general;
+    }
+
+    -- The two globstar shortcuts compare only the final path component.
+    return BranchFastKind.general while before_tail < 2 or before_tail > 3;
+    return BranchFastKind.general while not (tokens[0].* matches .globstar_entry);
+    return BranchFastKind.general while not (tokens[1].* matches .globstar_body);
+    for i in 0usize..suffix.len() {
+        return BranchFastKind.general while suffix[i].* == SLASH;
+    }
+    return BranchFastKind.globstar_exact_tail while before_tail == 2;
+    return BranchFastKind.globstar_star_suffix while tokens[2].* matches .star_non_slash;
     BranchFastKind.general
 }
 
-fn precompute_epsilon_masks(tok_slice: Slice<GlobToken>) -> Tuple<u64, u64> {
-    let m = tok_slice.len();
-    if m >= 64 {
-        return (0u64, 0u64);
-    }
-    var eps1_mask: u64 = 0;
-    var eps2_mask: u64 = 0;
-    var j: usize = 0;
-    while j < m {
-        let bit = 1u64.wrapping_shl(j'bitvec[0..32].as(u32));
-        let tok = tok_slice.get(j) match { t? => t, null => break };
-        tok match {
-            .star_non_slash => { eps1_mask = bor64(eps1_mask, bit); },
-            .globstar_any => { eps1_mask = bor64(eps1_mask, bit); },
-            .globstar_entry => { eps2_mask = bor64(eps2_mask, bit); },
+fn precompute_epsilon_masks(tokens: Slice<GlobToken>) -> Tuple<u64, u64> {
+    -- The accept state also needs a bit. Longer branches use vector DP.
+    return (0u64, 0u64) while tokens.len() >= 64;
+    var one = 0u64;
+    var two = 0u64;
+    for i in 0usize..tokens.len() {
+        let bit = 1u64 << i.as(u32);
+        tokens[i].* match {
+            .star_non_slash or .globstar_any => {
+                one = (one'bitvec or bit'bitvec).as(u64);
+            },
+            .globstar_entry => {
+                two = (two'bitvec or bit'bitvec).as(u64);
+            },
             _ => {},
         }
-        j = j + 1;
     }
-    (eps1_mask, eps2_mask)
+    (one, two)
 }
 
-pub fn compile_single_branch(
-    pat: str,
-) -> ![AllocErr, GlobErr] CompiledBranch<.A = A, .allocator = alloc>
+pub fn compile_single_branch(pat: str) -> ![AllocErr, GlobErr] CompiledBranch<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -234,83 +196,50 @@ where
 {
     var tokens = Vec<GlobToken, .A = A, .allocator = alloc>.new();
     var classes = Vec<ByteClass, .A = A, .allocator = alloc>.new();
-    let addr = str_raw_addr(pat);
-    let len = pat.len();
-    var i: usize = 0;
-
-    while i < len {
-        let b = unsafe { read_byte_raw(addr, i) };
-        if b == 92 {
-            if i + 1 >= len {
-                return error GlobErr.TrailingEscape;
-            }
-            tokens.ref.push(GlobToken.lit(unsafe { read_byte_raw(addr, i + 1) }))!;
-            i = i + 2;
-        } else if b == 63 {
-            tokens.ref.push(GlobToken.any_non_slash)!;
-            i = i + 1;
-        } else if b == 42 {
-            i = emit_star_run<A, alloc>(addr, len, i, tokens.ref)!;
-        } else if b == 91 {
-            let cls = parse_glob_char_class(addr, len, i.ref)!;
-            let cid = classes.ref.len();
-            classes.ref.push(cls)!;
-            tokens.ref.push(GlobToken.class_ref(cid))!;
-        } else {
-            tokens.ref.push(GlobToken.lit(b))!;
-            i = i + 1;
+    var cursor = Cursor { pattern: pat, pos: 0 }
+    while true {
+        let byte? = cursor.ref.bump() else { break; }
+        let token = GlobByte.try_from(byte) match {
+            .escape? => GlobToken.lit(cursor.ref.escaped()!),
+            .question? => GlobToken.any_non_slash,
+            .star? => {
+                cursor.ref.star_run(tokens.ref)!;
+                continue;
+            },
+            .open? => {
+                let cid = classes.ref.len();
+                classes.ref.try_push(cursor.ref.parse_class()!)!;
+                GlobToken.class_ref(cid)
+            },
+            _ => GlobToken.lit(byte),
         }
+        tokens.ref.try_push(token)!;
     }
 
     let tok_slice = tokens.ref.as_slice();
     let m = tok_slice.len();
-
     var prefix_lit = Vec<u8, .A = A, .allocator = alloc>.new();
-    var pi: usize = 0;
-    while pi < m {
-        let tok = tok_slice.get(pi) match { t? => t, null => break };
-        tok match {
-            .lit(ch) => {
-                prefix_lit.ref.push(ch)!;
-                pi = pi + 1;
-            },
-            _ => break,
-        }
+    for i in 0usize..m {
+        let .lit(ch) = tok_slice[i].* else { break; }
+        prefix_lit.ref.try_push(ch)!;
     }
 
+    -- The prefix already represents a literal-only branch in full.
     var suffix_lit = Vec<u8, .A = A, .allocator = alloc>.new();
-    var si = m;
-    while si > 0 {
-        let tok = tok_slice.get(si - 1) match { t? => t, null => break };
-        tok match {
-            .lit(ch) => {
-                suffix_lit.ref.push(ch)!;
-                si = si - 1;
-            },
-            _ => break,
-        }
+    var tail = m;
+    while tail > prefix_lit.ref.len() {
+        break while not (tok_slice[tail - 1].* matches .lit(_));
+        tail -= 1;
     }
-    suffix_lit.ref.reverse();
-
-    var fast_kind = classify_branch_fast_kind(tok_slice, prefix_lit.ref.len(), suffix_lit.ref.len());
-    fast_kind match {
-        .globstar_star_suffix => {
-            let s_slice = suffix_lit.ref.as_slice();
-            if has_slash_in_range(slice_u8_addr(s_slice), 0, s_slice.len()) {
-                fast_kind = BranchFastKind.general;
-            }
-        },
-        .globstar_exact_tail => {
-            let s_slice = suffix_lit.ref.as_slice();
-            if has_slash_in_range(slice_u8_addr(s_slice), 0, s_slice.len()) {
-                fast_kind = BranchFastKind.general;
-            }
-        },
-        _ => {},
-    };
-
+    for i in tail..m {
+        let .lit(ch) = tok_slice[i].* else { break; }
+        suffix_lit.ref.try_push(ch)!;
+    }
+    let fast_kind = classify_branch_fast_kind(tok_slice, prefix_lit.ref.len(), suffix_lit.ref.as_slice());
     let (eps1_mask, eps2_mask) = precompute_epsilon_masks(tok_slice);
-    CompiledBranch<.A = A, .allocator = alloc> {
+    CompiledBranch<
+        .A = A,
+        .allocator = alloc> {
         tokens: tokens,
         classes: classes,
         fast_kind: fast_kind,

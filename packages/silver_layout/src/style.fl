@@ -2,7 +2,7 @@
     Layout style specification with zero-sentinel `Dimension` fields and a
     zero-macro `ExtendedVariadicCollector` builder (`layout_style { ... }`).
 -}
-use geometry.{Dimension, LogicalInsets};
+use geometry.{Dimension, LogicalInsets}
 use std.prelude.*;
 
 pub enum LayoutErr {
@@ -136,7 +136,7 @@ impl LayoutStyle {
     pub pure fn grid(cols: u16, gap: f32) -> Self {
         var s = Self.default();
         s.mode = LayoutMode.grid;
-        s.grid_cols = if cols == 0u16 { 1u16 } else { cols };
+        s.grid_cols = if cols == 0u16 { 1u16 } else { cols }
         s.gap = gap;
         s.row_gap = gap;
         s
@@ -150,16 +150,24 @@ impl LayoutStyle {
 --
 -- Every field name & type is checked at compile time via `meta.reflection` +
 -- `inline for`; zero runtime string parsing or heap allocation.
-
-fn read_field_as(comptime T: Type, fp: *F) -> T
-where
-    F: Type,
-{
-    unsafe { builtin.mem.raw_read(T, builtin.mem.ptr_addr(fp)) }
+fn apply_property(target: *D, value: *F) where F :- Copy, D {
+    inline if F == D {
+        target.* = value.*;
+    } else {
+        inline if F == f32 and D == LogicalInsets {
+            target.* = LogicalInsets.uniform(value.*);
+        } else {
+            inline if F == f32 and D == ?f32 {
+                target.* = value.*;
+            } else {
+                meta.compilation.err("layout_style property has the wrong type")
+            }
+        }
+    }
 }
 
 impl ExtendedVariadicCollector for LayoutStyle {
-    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void };
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps {
         ()
@@ -167,134 +175,25 @@ impl ExtendedVariadicCollector for LayoutStyle {
 
     fn extended_variadic_collect(_tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps {
         var style = LayoutStyle.default();
-        style.mode = LayoutMode.flex;
-        let base_ptr = properties.ref;
+        const names = meta.reflection.record_field_names(Ps);
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, key) and Type.predicates.has_field(Ps, key) {
+                apply_property(meta.structs.field_ptr(style.ref, key), meta.structs.field_ptr(properties.ref, key));
+            } else {
+                meta.compilation.err("unknown layout_style property")
+            }
+        }
 
-        inline if Type.predicates.has_field(Ps, .mode) {
-            const F = meta.structs.FieldType(Ps, .mode);
-            inline if F == LayoutMode {
-                style.mode = read_field_as(LayoutMode, meta.structs.field_ptr(base_ptr, .mode));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .direction) {
-            const F = meta.structs.FieldType(Ps, .direction);
-            inline if F == FlexDirection {
-                style.direction = read_field_as(FlexDirection, meta.structs.field_ptr(base_ptr, .direction));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .align_items) {
-            const F = meta.structs.FieldType(Ps, .align_items);
-            inline if F == AlignItems {
-                style.align_items = read_field_as(AlignItems, meta.structs.field_ptr(base_ptr, .align_items));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .justify_content) {
-            const F = meta.structs.FieldType(Ps, .justify_content);
-            inline if F == JustifyContent {
-                style.justify_content = read_field_as(JustifyContent, meta.structs.field_ptr(base_ptr, .justify_content));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .width) {
-            const F = meta.structs.FieldType(Ps, .width);
-            inline if F == Dimension {
-                style.width = read_field_as(Dimension, meta.structs.field_ptr(base_ptr, .width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .height) {
-            const F = meta.structs.FieldType(Ps, .height);
-            inline if F == Dimension {
-                style.height = read_field_as(Dimension, meta.structs.field_ptr(base_ptr, .height));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .min_width) {
-            const F = meta.structs.FieldType(Ps, .min_width);
-            inline if F == Dimension {
-                style.min_width = read_field_as(Dimension, meta.structs.field_ptr(base_ptr, .min_width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .min_height) {
-            const F = meta.structs.FieldType(Ps, .min_height);
-            inline if F == Dimension {
-                style.min_height = read_field_as(Dimension, meta.structs.field_ptr(base_ptr, .min_height));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .max_width) {
-            const F = meta.structs.FieldType(Ps, .max_width);
-            inline if F == f32 {
-                style.max_width = read_field_as(f32, meta.structs.field_ptr(base_ptr, .max_width));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .max_height) {
-            const F = meta.structs.FieldType(Ps, .max_height);
-            inline if F == f32 {
-                style.max_height = read_field_as(f32, meta.structs.field_ptr(base_ptr, .max_height));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .padding) {
-            const F = meta.structs.FieldType(Ps, .padding);
-            inline if F == LogicalInsets {
-                style.padding = read_field_as(LogicalInsets, meta.structs.field_ptr(base_ptr, .padding));
-            }
-            inline if F == f32 {
-                style.padding = LogicalInsets.uniform(read_field_as(f32, meta.structs.field_ptr(base_ptr, .padding)));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .margin) {
-            const F = meta.structs.FieldType(Ps, .margin);
-            inline if F == LogicalInsets {
-                style.margin = read_field_as(LogicalInsets, meta.structs.field_ptr(base_ptr, .margin));
-            }
-            inline if F == f32 {
-                style.margin = LogicalInsets.uniform(read_field_as(f32, meta.structs.field_ptr(base_ptr, .margin)));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .gap) {
-            const F = meta.structs.FieldType(Ps, .gap);
-            inline if F == f32 {
-                let gv = read_field_as(f32, meta.structs.field_ptr(base_ptr, .gap));
-                style.gap = gv;
-                style.row_gap = gv;
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .row_gap) {
-            const F = meta.structs.FieldType(Ps, .row_gap);
-            inline if F == f32 {
-                style.row_gap = read_field_as(f32, meta.structs.field_ptr(base_ptr, .row_gap));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .flex_grow) {
-            const F = meta.structs.FieldType(Ps, .flex_grow);
-            inline if F == f32 {
-                style.flex_grow = read_field_as(f32, meta.structs.field_ptr(base_ptr, .flex_grow));
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .flex_shrink) {
-            const F = meta.structs.FieldType(Ps, .flex_shrink);
-            inline if F == f32 {
-                style.flex_shrink = read_field_as(f32, meta.structs.field_ptr(base_ptr, .flex_shrink));
-            }
+        -- Apply shorthand defaults after collection so field order is irrelevant.
+        inline if not Type.predicates.has_field(Ps, .row_gap) {
+            style.row_gap = style.gap;
         }
         inline if Type.predicates.has_field(Ps, .grid_cols) {
-            const F = meta.structs.FieldType(Ps, .grid_cols);
-            inline if F == u16 {
-                let cols = read_field_as(u16, meta.structs.field_ptr(base_ptr, .grid_cols));
-                style.mode = LayoutMode.grid;
-                style.grid_cols = if cols == 0u16 { 1u16 } else { cols };
-            }
+            style.mode = LayoutMode.grid;
         }
-        inline if Type.predicates.has_field(Ps, .grid_col_span) {
-            const F = meta.structs.FieldType(Ps, .grid_col_span);
-            inline if F == u16 {
-                let sp = read_field_as(u16, meta.structs.field_ptr(base_ptr, .grid_col_span));
-                style.grid_col_span = if sp == 0u16 { 1u16 } else { sp };
-            }
-        }
-        inline if Type.predicates.has_field(Ps, .is_relayout_boundary) {
-            const F = meta.structs.FieldType(Ps, .is_relayout_boundary);
-            inline if F == bool {
-                style.is_relayout_boundary = read_field_as(bool, meta.structs.field_ptr(base_ptr, .is_relayout_boundary));
-            }
-        }
+        style.grid_cols = style.grid_cols.max(1u16);
+        style.grid_col_span = style.grid_col_span.max(1u16);
         style
     }
 }

@@ -3,13 +3,14 @@
     `^attrs.packed.bit RasterFlags`, analytic SDF shape & shadow rasterization,
     dual-channel glyph blitting, and P6 PPM export.
 -}
-use color.{FillStyle, ToneMapping, tone_map_linear};
-use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle};
-use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp, f32_max, f32_min};
-use silver_text.{GlyphAtlas, TextLayout};
+use color.{FillStyle, ToneMapping, tone_map_linear}
+use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_clamp, f32_max, f32_min}
+use silver_text.{GlyphAtlas, TextLayout}
 use std.collections.Vec;
+use std.mem.AllocErr;
 use std.prelude.*;
-use wgpu_kit.{Framebuffer, LinearColor};
+use wgpu_kit.{Framebuffer, LinearColor}
 
 pub enum RasterErr {
     InvalidDimensions,
@@ -31,13 +32,7 @@ derive Clone, Copy, Eq for RasterFlags;
 
 impl RasterFlags {
     pub pure fn high_quality() -> Self {
-        RasterFlags {
-            linear_light_blend: true,
-            hdr_tone_map: true,
-            anti_alias: true,
-            damage_clipped: false,
-            squircle_corners: false,
-        }
+        RasterFlags { linear_light_blend: true, hdr_tone_map: true, anti_alias: true, damage_clipped: false, squircle_corners: false }
     }
 }
 
@@ -56,7 +51,7 @@ fn push_u32_ascii(out: *Vec<u8>, value: u32) {
         out.push(48u8);
         return;
     }
-    var buf: Array<u8, 12> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    var buf = Array<u8, 10>.from_repeat(0u8);
     var len: usize = 0usize;
     var n = value;
     while n > 0u32 {
@@ -76,8 +71,12 @@ impl RasterCanvas {
         if width == 0u32 or height == 0u32 {
             return error RasterErr.InvalidDimensions;
         }
+        let fb = Framebuffer.try_new(width, height)! {
+            AllocErr.InvalidLayout => return error RasterErr.InvalidDimensions,
+            AllocErr.OutOfMemory => return error RasterErr.OutOfMemory,
+        }
         RasterCanvas {
-            fb: Framebuffer.new(width, height),
+            fb: fb,
             width: width,
             height: height,
             flags: RasterFlags.high_quality(),
@@ -87,11 +86,25 @@ impl RasterCanvas {
         }
     }
 
-    pub fn width(*self) -> u32 { self.width.* }
-    pub fn height(*self) -> u32 { self.height.* }
-    pub fn flags(*self) -> RasterFlags { self.flags.* }
-    pub fn set_flags(*self, flags: RasterFlags) { self.flags.* = flags; }
-    pub fn framebuffer(*self) -> &self *Framebuffer { self.fb }
+    pub fn width(*self) -> u32 {
+        self.width.*
+    }
+
+    pub fn height(*self) -> u32 {
+        self.height.*
+    }
+
+    pub fn flags(*self) -> RasterFlags {
+        self.flags.*
+    }
+
+    pub fn set_flags(*self, flags: RasterFlags) {
+        self.flags.* = flags;
+    }
+
+    pub fn framebuffer(*self) -> &self *Framebuffer {
+        self.fb
+    }
 
     pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> {
         let (r, g, b, a) = self.fb.pixel_rgba(x, y);
@@ -113,10 +126,8 @@ impl RasterCanvas {
     }
 
     pub fn push_clip(*self, clip: Rect) {
-        let next = self.active_clip().intersect(clip) match {
-            r? => r,
-            null => Rect.zero(),
-        };
+        -- A damage rect only limits the current redraw. Never store it in the stack.
+        let next = self.stack_clip().intersect(clip).unwrap_or(Rect.zero());
         self.clip_stack.push(next);
     }
 
@@ -124,79 +135,58 @@ impl RasterCanvas {
         let _ = self.clip_stack.pop();
     }
 
+    fn canvas_rect(*self) -> Rect {
+        Rect.new(0.0f32, 0.0f32, self.width.*.as(f32), self.height.*.as(f32))
+    }
+
+    fn stack_clip(*self) -> Rect {
+        self.clip_stack.last().unwrap_or(self.canvas_rect())
+    }
+
     pub fn active_clip(*self) -> Rect {
-        let base = if self.clip_stack.len() > 0usize {
-            self.clip_stack[self.clip_stack.len() - 1usize].*
-        } else {
-            Rect.new(0.0f32, 0.0f32, self.width.*.as(f32), self.height.*.as(f32))
-        };
-        self.damage_rect.* match {
-            dmg? => base.intersect(dmg) match { r? => r, null => Rect.zero() },
-            null => base,
-        }
+        let base = self.stack_clip();
+        let damage? = self.damage_rect.* else { return base; }
+        base.intersect(damage).unwrap_or(Rect.zero())
+    }
+
+    -- Rect.contains uses half-open bounds. Pixel i samples at i + 0.5.
+    fn pixel_bounds(*self, area: Rect) -> ?Tuple<u32, u32, u32, u32> {
+        let clip? = area.intersect(self.active_clip()) else { return null; }
+        let x0 = (clip.x - 0.5f32).ceil().as(u32);
+        let y0 = (clip.y - 0.5f32).ceil().as(u32);
+        let x1 = (clip.right() - 0.5f32).ceil().as(u32).min(self.width.*);
+        let y1 = (clip.bottom() - 0.5f32).ceil().as(u32).min(self.height.*);
+        return null while x1 <= x0 or y1 <= y0;
+        (x0, y0, x1, y1)
     }
 
     fn effective_color(*self, c: LinearColor) -> LinearColor {
         let f = self.flags.*;
-        if f.hdr_tone_map {
-            tone_map_linear(c, self.tone_mapping.*)
-        } else {
-            c
-        }
+        if f.hdr_tone_map { tone_map_linear(c, self.tone_mapping.*) } else { c }
     }
 
     pub fn clear(*self, color: LinearColor) {
+        let (x0, y0, x1, y1)? = self.pixel_bounds(self.canvas_rect()) else { return; }
         let c = self.effective_color(color);
-        let clip = self.active_clip();
-        if clip.is_empty() {
-            return;
-        }
-        let x0 = f32_max(0.0f32, clip.x).as(u32);
-        let y0 = f32_max(0.0f32, clip.y).as(u32);
-        let x1 = f32_min(self.width.*.as(f32), clip.right()).as(u32);
-        let y1 = f32_min(self.height.*.as(f32), clip.bottom()).as(u32);
-        if x0 == 0u32 and y0 == 0u32 and x1 == self.width.* and y1 == self.height.* {
+        if x0 == 0 and y0 == 0 and x1 == self.width.* and y1 == self.height.* {
             self.fb.clear(c);
-            return;
-        }
-        let solid_c = LinearColor.new(c.r, c.g, c.b, 1.0f32);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                self.fb.blend_pixel(px.as(i32), py.as(i32), solid_c);
-            }
+        } else {
+            self.fb.clear_rect(x0, y0, x1 - x0, y1 - y0, c);
         }
     }
 
-    pub fn fill_box_shadow(
-        *self,
-        rect: Rect,
-        radii: CornerRadii,
-        offset: Vec2,
-        blur_radius: f32,
-        spread: f32,
-        color: LinearColor,
-    ) {
+    pub fn fill_box_shadow(*self, rect: Rect, radii: CornerRadii, offset: Vec2, blur_radius: f32, spread: f32, color: LinearColor) {
         let pad = blur_radius * 2.2f32 + f32_max(0.0f32, spread) + 2.0f32;
-        let shifted = Rect.new(
-            rect.x + offset.x - spread,
-            rect.y + offset.y - spread,
-            f32_max(0.0f32, rect.width + spread * 2.0f32),
-            f32_max(0.0f32, rect.height + spread * 2.0f32),
-        );
-        let dirty = Rect.new(
-            shifted.x - pad,
-            shifted.y - pad,
-            shifted.width + pad * 2.0f32,
-            shifted.height + pad * 2.0f32,
-        );
-        let bounds = dirty.intersect(self.active_clip()) match {
-            r? => r,
-            null => return,
-        };
-        let x0 = f32_max(0.0f32, bounds.x).as(u32);
-        let y0 = f32_max(0.0f32, bounds.y).as(u32);
-        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
-        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let shifted =
+            Rect
+                .new(
+                    rect.x + offset.x - spread,
+                    rect.y + offset.y - spread,
+                    f32_max(0.0f32, rect.width + spread * 2.0f32),
+                    f32_max(0.0f32, rect.height + spread * 2.0f32),
+                );
+        let dirty = Rect.new(shifted.x - pad, shifted.y - pad, shifted.width + pad * 2.0f32, shifted.height + pad * 2.0f32);
+        let (x0, y0, x1, y1)? = self.pixel_bounds(dirty) else { return; }
 
         let cx = shifted.x + shifted.width * 0.5f32;
         let cy = shifted.y + shifted.height * 0.5f32;
@@ -229,14 +219,7 @@ impl RasterCanvas {
         use_squircle: bool,
     ) {
         let expanded = Rect.new(rect.x - 1.0f32, rect.y - 1.0f32, rect.width + 2.0f32, rect.height + 2.0f32);
-        let bounds = expanded.intersect(self.active_clip()) match {
-            r? => r,
-            null => return,
-        };
-        let x0 = f32_max(0.0f32, bounds.x).as(u32);
-        let y0 = f32_max(0.0f32, bounds.y).as(u32);
-        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
-        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let (x0, y0, x1, y1)? = self.pixel_bounds(expanded) else { return; }
 
         let cx = rect.x + rect.width * 0.5f32;
         let cy = rect.y + rect.height * 0.5f32;
@@ -255,7 +238,7 @@ impl RasterCanvas {
                     sd_squircle(fx - cx, fy - cy, hx, hy, clamped_r.top_left, 4.0f32)
                 } else {
                     sd_rounded_box(fx - cx, fy - cy, hx, hy, clamped_r)
-                };
+                }
                 let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
                 if cov <= 0.001f32 {
                     continue;
@@ -265,25 +248,13 @@ impl RasterCanvas {
                     let inner_cov = f32_clamp(0.5f32 - (d + border_width), 0.0f32, 1.0f32);
                     let border_cov = f32_clamp(cov - inner_cov, 0.0f32, 1.0f32);
                     if inner_cov > 0.001f32 {
-                        self.fb.blend_pixel(
-                            px.as(i32),
-                            py.as(i32),
-                            LinearColor.new(sample.r, sample.g, sample.b, sample.a * inner_cov),
-                        );
+                        self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(sample.r, sample.g, sample.b, sample.a * inner_cov));
                     }
                     if border_cov > 0.001f32 {
-                        self.fb.blend_pixel(
-                            px.as(i32),
-                            py.as(i32),
-                            LinearColor.new(bc.r, bc.g, bc.b, bc.a * border_cov),
-                        );
+                        self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(bc.r, bc.g, bc.b, bc.a * border_cov));
                     }
                 } else {
-                    self.fb.blend_pixel(
-                        px.as(i32),
-                        py.as(i32),
-                        LinearColor.new(sample.r, sample.g, sample.b, sample.a * cov),
-                    );
+                    self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(sample.r, sample.g, sample.b, sample.a * cov));
                 }
             }
         }
@@ -295,14 +266,7 @@ impl RasterCanvas {
         let min_y = f32_min(a.y, b.y) - pad;
         let max_x = f32_max(a.x, b.x) + pad;
         let max_y = f32_max(a.y, b.y) + pad;
-        let bounds = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y).intersect(self.active_clip()) match {
-            r? => r,
-            null => return,
-        };
-        let x0 = f32_max(0.0f32, bounds.x).as(u32);
-        let y0 = f32_max(0.0f32, bounds.y).as(u32);
-        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
-        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let (x0, y0, x1, y1)? = self.pixel_bounds(Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)) else { return; }
         let c = self.effective_color(color);
 
         for py in y0..y1 {
@@ -325,14 +289,7 @@ impl RasterCanvas {
         let min_y = f32_min(a.y, f32_min(b.y, c_pt.y)) - pad;
         let max_x = f32_max(a.x, f32_max(b.x, c_pt.x)) + pad;
         let max_y = f32_max(a.y, f32_max(b.y, c_pt.y)) + pad;
-        let bounds = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y).intersect(self.active_clip()) match {
-            r? => r,
-            null => return,
-        };
-        let x0 = f32_max(0.0f32, bounds.x).as(u32);
-        let y0 = f32_max(0.0f32, bounds.y).as(u32);
-        let x1 = f32_min(self.width.*.as(f32), bounds.right() + 1.0f32).as(u32);
-        let y1 = f32_min(self.height.*.as(f32), bounds.bottom() + 1.0f32).as(u32);
+        let (x0, y0, x1, y1)? = self.pixel_bounds(Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)) else { return; }
         let col = self.effective_color(color);
 
         for py in y0..y1 {
@@ -348,62 +305,34 @@ impl RasterCanvas {
         }
     }
 
-    pub fn blit_text_layout(
-        *self,
-        atlas: *GlyphAtlas,
-        layout: *TextLayout,
-        origin: Vec2,
-        color: LinearColor,
-    ) {
-        let clip = self.active_clip();
-        if clip.is_empty() {
-            return;
-        }
+    pub fn blit_text_layout(*self, atlas: *GlyphAtlas, layout: *TextLayout, origin: Vec2, color: LinearColor) {
+        let (x0, y0, x1, y1)? = self.pixel_bounds(self.canvas_rect()) else { return; }
         let c = self.effective_color(color);
-        let gcount = layout.glyph_count();
-        for gi in 0usize..gcount {
+        for gi in 0usize..layout.glyph_count() {
             let g = layout.glyph_at(gi);
             let e = g.entry;
-            let dst_x0 = (origin.x + g.x).as(i32);
-            let dst_y0 = (origin.y + g.y).as(i32);
-            for gy in 0u32..e.height {
-                let py_i = dst_y0 + gy.as(i32);
-                if py_i < 0i32 or py_i.as(u32) >= self.height.* {
-                    continue;
-                }
-                let py_f = py_i.as(f32);
-                if py_f < clip.y or py_f >= clip.bottom() {
-                    continue;
-                }
-                for gx in 0u32..e.width {
-                    let px_i = dst_x0 + gx.as(i32);
-                    if px_i < 0i32 or px_i.as(u32) >= self.width.* {
-                        continue;
-                    }
-                    let px_f = px_i.as(f32);
-                    if px_f < clip.x or px_f >= clip.right() {
-                        continue;
-                    }
+            let dx = (origin.x + g.x).as(i32).as(i64);
+            let dy = (origin.y + g.y).as(i32).as(i64);
+            let left = dx.max(x0.as(i64));
+            let right = (dx + e.width.as(i64)).min(x1.as(i64));
+            let top = dy.max(y0.as(i64));
+            let bottom = (dy + e.height.as(i64)).min(y1.as(i64));
+            continue while left >= right or top >= bottom;
+            for py in top..bottom {
+                let gy = (py - dy).as(u32);
+                for px in left..right {
+                    let gx = (px - dx).as(u32);
                     if e.flags.is_color {
                         let rgba = atlas.sample_rgba(e.atlas_x + gx, e.atlas_y + gy);
                         if rgba[3usize].* > 0u8 {
-                            let lc = LinearColor.from_srgb_u8(
-                                rgba[0usize].*,
-                                rgba[1usize].*,
-                                rgba[2usize].*,
-                                rgba[3usize].*,
-                            );
-                            self.fb.blend_pixel(px_i, py_i, lc);
+                            let lc = LinearColor.from_srgb_u8(rgba[0usize].*, rgba[1usize].*, rgba[2usize].*, rgba[3usize].*);
+                            self.fb.blend_pixel(px.as(i32), py.as(i32), lc);
                         }
                     } else {
                         let cov = atlas.sample_r8(e.atlas_x + gx, e.atlas_y + gy);
                         if cov > 0u8 {
-                            let alpha = (cov.as(f32) / 255.0f32) * c.a;
-                            self.fb.blend_pixel(
-                                px_i,
-                                py_i,
-                                LinearColor.new(c.r, c.g, c.b, alpha),
-                            );
+                            let alpha = cov.as(f32) / 255.0f32 * c.a;
+                            self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(c.r, c.g, c.b, alpha));
                         }
                     }
                 }
@@ -424,7 +353,9 @@ impl RasterCanvas {
         out.push(32u8); -- ' '
         push_u32_ascii(out.ref, self.height.*);
         out.push(10u8); -- '\n'
-        out.push(50u8); out.push(53u8); out.push(53u8); -- "255"
+        out.push(50u8);
+        out.push(53u8);
+        out.push(53u8); -- "255"
         out.push(10u8); -- '\n'
         for py in 0u32..self.height.* {
             for px in 0u32..self.width.* {

@@ -1,29 +1,19 @@
 use ast;
+use boundaries;
 use cursor;
 use diagnostics;
 use eval;
 use fold;
+use frames;
 use lexer;
 use parser;
 use pratt;
 use tests;
 
-pub use cursor.{Checkpoint, SourceCursor, Span};
-pub use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic};
-pub use ast.{
-    BinaryOp,
-    Env,
-    ExprNode,
-    ExprTree,
-    UnaryOp,
-    Value,
-};
-pub use parser.{
-    parse_expr,
-    parse_expr_recovering,
-    parse_expr_recovering_with_table,
-    parse_expr_with_table,
-};
+pub use ast.{BinaryOp, Env, ExprNode, ExprTree, UnaryOp, Value}
+pub use cursor.{Checkpoint, SourceCursor, Span}
+pub use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic}
+pub use parser.{parse_expr, parse_expr_recovering, parse_expr_recovering_with_table, parse_expr_with_table}
 pub use pratt.{
     Assoc,
     OP_ADD,
@@ -46,4 +36,4 @@ pub use pratt.{
     OpFixity,
     OpRule,
     PrattTable,
-};
+}

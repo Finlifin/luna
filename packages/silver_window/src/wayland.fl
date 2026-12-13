@@ -7,11 +7,21 @@ use std.ffi.c.DynamicLib;
 use std.prelude.*;
 use window.WindowErr;
 
-typealias PfnWlDisplayConnect = ^attrs.abi(.c) fn(usize) -> u64;
-typealias PfnWlDisplayDisconnect = ^attrs.abi(.c) fn(u64) -> void;
-typealias PfnWlDisplayFlush = ^attrs.abi(.c) fn(u64) -> i32;
-typealias PfnWlDisplayDispatchPending = ^attrs.abi(.c) fn(u64) -> i32;
-typealias PfnWlDisplayRoundtrip = ^attrs.abi(.c) fn(u64) -> i32;
+typealias PfnWlDisplayConnect =
+    ^attrs.abi(.c)
+    fn(usize) -> u64;
+typealias PfnWlDisplayDisconnect =
+    ^attrs.abi(.c)
+    fn(u64) -> void;
+typealias PfnWlDisplayFlush =
+    ^attrs.abi(.c)
+    fn(u64) -> i32;
+typealias PfnWlDisplayDispatchPending =
+    ^attrs.abi(.c)
+    fn(u64) -> i32;
+typealias PfnWlDisplayRoundtrip =
+    ^attrs.abi(.c)
+    fn(u64) -> i32;
 
 {-
     Zero-niche opaque Wayland display handle (`?WlDisplay` == 8 bytes).
@@ -20,17 +30,7 @@ pub struct WlDisplay {
     raw: u64,
 }
 
-derive Clone, Copy, Eq, Debug for WlDisplay;
-
-impl OptionCase for WlDisplay {
-    fn option_case_is_some(*self) -> bool {
-        self.raw.* != 0u64
-    }
-
-    unsafe fn option_case_null() -> Self {
-        WlDisplay { raw: 0u64 }
-    }
-}
+derive Clone, Copy, Eq, Debug, OptionCase for WlDisplay;
 
 impl WlDisplay {
     pub pure fn from_raw(raw: u64) -> Self {
@@ -95,40 +95,20 @@ impl WaylandClient {
     }
 
     pub fn probe_library(library_path: str) -> !WindowErr Self {
-        let lib = DynamicLib.open(library_path) match {
-            l! => l,
-            error _ => return error WindowErr.DisplayUnavailable,
-        };
-        let connect_fn = unsafe {
-            lib.require_symbol("wl_display_connect", PfnWlDisplayConnect)
-        } match {
-            f! => f,
-            error _ => return error WindowErr.SymbolNotFound,
-        };
-        let disconnect_fn = unsafe {
-            lib.require_symbol("wl_display_disconnect", PfnWlDisplayDisconnect)
-        } match {
-            f! => f,
-            error _ => return error WindowErr.SymbolNotFound,
-        };
-        let flush_fn = unsafe {
-            lib.require_symbol("wl_display_flush", PfnWlDisplayFlush)
-        } match {
-            f! => f,
-            error _ => return error WindowErr.SymbolNotFound,
-        };
-        let dispatch_pending_fn = unsafe {
-            lib.require_symbol("wl_display_dispatch_pending", PfnWlDisplayDispatchPending)
-        } match {
-            f! => f,
-            error _ => return error WindowErr.SymbolNotFound,
-        };
-        let roundtrip_fn = unsafe {
-            lib.require_symbol("wl_display_roundtrip", PfnWlDisplayRoundtrip)
-        } match {
-            f! => f,
-            error _ => return error WindowErr.SymbolNotFound,
-        };
+        let lib = DynamicLib.open(library_path)! {
+            _ => return error WindowErr.DisplayUnavailable,
+        }
+
+        -- Each function has the corresponding Wayland C ABI and is owned by lib.
+        let connect_fn? = unsafe { lib.weak_symbol("wl_display_connect", PfnWlDisplayConnect) } else { return error WindowErr.SymbolNotFound; }
+        let disconnect_fn? = unsafe { lib.weak_symbol("wl_display_disconnect", PfnWlDisplayDisconnect) } else {
+            return error WindowErr.SymbolNotFound;
+        }
+        let flush_fn? = unsafe { lib.weak_symbol("wl_display_flush", PfnWlDisplayFlush) } else { return error WindowErr.SymbolNotFound; }
+        let dispatch_pending_fn? = unsafe { lib.weak_symbol("wl_display_dispatch_pending", PfnWlDisplayDispatchPending) } else {
+            return error WindowErr.SymbolNotFound;
+        }
+        let roundtrip_fn? = unsafe { lib.weak_symbol("wl_display_roundtrip", PfnWlDisplayRoundtrip) } else { return error WindowErr.SymbolNotFound; }
         WaylandClient {
             lib: lib,
             display: null,
@@ -146,6 +126,9 @@ impl WaylandClient {
         Returns `WindowErr.DisplayUnavailable` cleanly on headless hosts without crashing.
     -}
     pub fn connect_default_display(*self) -> !WindowErr WlDisplay {
+        if self.display.* is active? do {
+            return active;
+        }
         let f = self.connect_fn.*;
         let raw = f(0usize);
         if raw == 0u64 {

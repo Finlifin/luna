@@ -5,8 +5,9 @@
     headlessly with zero hardware dependency.
 -}
 use std.collections.Vec;
+use std.mem.{AllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use types.{BlendMode, Extent2D, LinearColor, ScissorRect, clamp01, linear_to_srgb, srgb_to_linear};
+use types.{LinearColor, ScissorRect, clamp01}
 
 pub enum DrawCmd {
     clear(LinearColor),
@@ -23,9 +24,7 @@ pub struct CommandEncoder {
 
 impl CommandEncoder {
     pub fn new() -> Self {
-        CommandEncoder {
-            commands: Vec<DrawCmd>.new(),
-        }
+        CommandEncoder { commands: Vec<DrawCmd>.new() }
     }
 
     pub fn clear(*self, color: LinearColor) {
@@ -49,29 +48,26 @@ impl CommandEncoder {
     }
 
     pub fn execute_on(*self, fb: *Framebuffer) {
-        var i: usize = 0;
-        while i < self.commands.len() {
-            let cmd = self.commands[i].*;
-            cmd match {
-                DrawCmd.clear(c) => fb.clear(c),
-                DrawCmd.set_scissor(sc) => fb.set_scissor(sc),
-                DrawCmd.fill_rect(x, y, w, h, c) => {
-                    var py: i32 = y;
-                    let end_y = y + h.as(i32);
-                    let end_x = x + w.as(i32);
-                    while py < end_y {
-                        var px: i32 = x;
-                        while px < end_x {
-                            fb.blend_pixel(px, py, c);
-                            px += 1i32;
-                        }
-                        py += 1i32;
-                    }
-                },
-                DrawCmd.dispatch_compute(_, _, _) => {},
+        for i in 0usize..self.commands.len() {
+            self.commands[i].* match {
+                .clear(c) => fb.clear(c),
+                .set_scissor(sc) => fb.set_scissor(sc),
+                .fill_rect(x, y, w, h, c) => fb.fill_rect(ScissorRect { x: x, y: y, width: w, height: h }, c),
+                -- Compute commands have no effect on the CPU reference surface.
+                .dispatch_compute(_, _, _) => {},
             }
-            i += 1;
         }
+    }
+}
+
+-- Promote before addition so signed origins and full-width unsigned
+-- extents can be intersected without truncation.
+impl ScissorRect {
+    pure fn right(self) -> i64 = self.x.as(i64) + self.width.as(i64);
+    pure fn bottom(self) -> i64 = self.y.as(i64) + self.height.as(i64);
+
+    pure fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x and y >= self.y and x.as(i64) < self.right() and y.as(i64) < self.bottom()
     }
 }
 
@@ -88,24 +84,17 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
-        let total = width.as(usize) * height.as(usize) * 4usize;
-        var pixels = Vec<u8>.with_capacity(total);
-        var i: usize = 0;
-        while i < total {
-            pixels.push(0u8);
-            i += 1;
+        deliver_alloc<DefaultAllocator.default>(Self.try_new(width, height))
+    }
+
+    pub fn try_new(width: u32, height: u32) -> !AllocErr Self {
+        let count? = width.as(usize).checked_mul(height.as(usize)) else { return error AllocErr.InvalidLayout; }
+        let total? = count.checked_mul(4usize) else { return error AllocErr.InvalidLayout; }
+        var pixels = Vec<u8>.try_with_capacity(total)!;
+        for _ in 0usize..total {
+            pixels.try_push(0u8)!;
         }
-        Framebuffer {
-            width: width,
-            height: height,
-            scissor: ScissorRect {
-                x: 0i32,
-                y: 0i32,
-                width: width,
-                height: height,
-            },
-            pixels: pixels,
-        }
+        Framebuffer { width: width, height: height, scissor: ScissorRect { x: 0i32, y: 0i32, width: width, height: height }, pixels: pixels }
     }
 
     pub fn width(*self) -> u32 {
@@ -121,82 +110,81 @@ impl Framebuffer {
     }
 
     pub fn reset_scissor(*self) {
-        self.scissor.* = ScissorRect {
-            x: 0i32,
-            y: 0i32,
-            width: self.width.*,
-            height: self.height.*,
-        };
+        self.scissor.* = ScissorRect { x: 0i32, y: 0i32, width: self.width.*, height: self.height.* }
+    }
+
+    fn write(*self, base: usize, rgba: Tuple<u8, u8, u8, u8>) {
+        let (r, g, b, a) = rgba;
+        self.pixels[base].* = r;
+        self.pixels[base + 1].* = g;
+        self.pixels[base + 2].* = b;
+        self.pixels[base + 3].* = a;
     }
 
     pub fn clear(*self, color: LinearColor) {
-        let (r, g, b, a) = color.to_srgb_u8();
-        let total = self.width.*.as(usize) * self.height.*.as(usize);
-        var i: usize = 0;
-        while i < total {
-            let base = i * 4usize;
-            self.pixels[base].* = r;
-            self.pixels[base + 1usize].* = g;
-            self.pixels[base + 2usize].* = b;
-            self.pixels[base + 3usize].* = a;
-            i += 1;
+        let rgba = color.to_srgb_u8();
+        for i in 0usize..(self.pixels.len() / 4) {
+            self.write(i * 4, rgba);
         }
     }
 
-    {- Blend a linear-light RGBA color onto pixel `(x, y)` respecting scissor clip. -}
-    pub fn blend_pixel(*self, x: i32, y: i32, src: LinearColor) {
-        if x < 0i32 or y < 0i32 {
-            return;
+    -- A clear replaces straight alpha even when it is zero. Like clear(),
+    -- the caller supplies the complete region independently of scissoring.
+    pub fn clear_rect(*self, x: u32, y: u32, width: u32, height: u32, color: LinearColor) {
+        return while x >= self.width.* or y >= self.height.*;
+        let end_x = x + width.min(self.width.* - x);
+        let end_y = y + height.min(self.height.* - y);
+        let rgba = color.to_srgb_u8();
+        for py in y..end_y {
+            let row = py.as(usize) * self.width.*.as(usize);
+            for px in x..end_x {
+                self.write((row + px.as(usize)) * 4, rgba);
+            }
         }
-        let ux = x.as(u32);
-        let uy = y.as(u32);
-        if ux >= self.width.* or uy >= self.height.* {
-            return;
-        }
+    }
+
+    fn fill_rect(*self, rect: ScissorRect, color: LinearColor) {
         let sc = self.scissor.*;
-        if x < sc.x or y < sc.y {
-            return;
+        let x0 = rect.x.max(sc.x).max(0i32).as(i64);
+        let y0 = rect.y.max(sc.y).max(0i32).as(i64);
+        let x1 = rect.right().min(sc.right()).min(self.width.*.as(i64));
+        let y1 = rect.bottom().min(sc.bottom()).min(self.height.*.as(i64));
+        return while x1 <= x0 or y1 <= y0;
+        for py in y0..y1 {
+            let row = py.as(usize) * self.width.*.as(usize);
+            for px in x0..x1 {
+                self.blend((row + px.as(usize)) * 4, color);
+            }
         }
-        if x >= sc.x + sc.width.as(i32) or y >= sc.y + sc.height.as(i32) {
-            return;
-        }
+    }
+
+    pub fn blend_pixel(*self, x: i32, y: i32, src: LinearColor) {
+        return while x < 0 or y < 0 or not self.scissor.*.contains(x, y);
+        return while x.as(u32) >= self.width.* or y.as(u32) >= self.height.*;
+        self.blend((y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4, src);
+    }
+
+    fn blend(*self, base: usize, src: LinearColor) {
         let sa = clamp01(src.a);
-        if sa <= 0.0f32 {
+        return while sa <= 0.0f32;
+        if sa == 1.0f32 or self.pixels[base + 3].* == 0u8 {
+            self.write(base, src.to_srgb_u8());
             return;
         }
-        let base = (uy.as(usize) * self.width.*.as(usize) + ux.as(usize)) * 4usize;
-        if sa >= 0.9999f32 {
-            let (r, g, b, _) = src.to_srgb_u8();
-            self.pixels[base].* = r;
-            self.pixels[base + 1usize].* = g;
-            self.pixels[base + 2usize].* = b;
-            self.pixels[base + 3usize].* = 255u8;
-            return;
-        }
-        let dr = srgb_to_linear(self.pixels[base].*.as(f32) / 255.0f32);
-        let dg = srgb_to_linear(self.pixels[base + 1usize].*.as(f32) / 255.0f32);
-        let db = srgb_to_linear(self.pixels[base + 2usize].*.as(f32) / 255.0f32);
-        let da = self.pixels[base + 3usize].*.as(f32) / 255.0f32;
-        let inv = 1.0f32 - sa;
-        let out_a = sa + da * inv;
-        let out_r = src.r * sa + dr * inv;
-        let out_g = src.g * sa + dg * inv;
-        let out_b = src.b * sa + db * inv;
-        let (out_ru, out_gu, out_bu, out_au) =
-            LinearColor.new(out_r, out_g, out_b, out_a).to_srgb_u8();
-        self.pixels[base].* = out_ru;
-        self.pixels[base + 1usize].* = out_gu;
-        self.pixels[base + 2usize].* = out_bu;
-        self.pixels[base + 3usize].* = out_au;
+        let dst = LinearColor.from_srgb_u8(self.pixels[base].*, self.pixels[base + 1].*, self.pixels[base + 2].*, self.pixels[base + 3].*);
+
+        -- Storage is straight-alpha sRGB. Composite in premultiplied
+        -- linear light and normalize only the final output channels.
+        let weight = dst.a * (1.0f32 - sa);
+        let alpha = sa + weight;
+        let color =
+            LinearColor
+                .new((src.r * sa + dst.r * weight) / alpha, (src.g * sa + dst.g * weight) / alpha, (src.b * sa + dst.b * weight) / alpha, alpha);
+        self.write(base, color.to_srgb_u8());
     }
 
     pub fn pixel_rgba(*self, x: u32, y: u32) -> Tuple<u8, u8, u8, u8> {
         let base = (y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize;
-        (
-            self.pixels[base].*,
-            self.pixels[base + 1usize].*,
-            self.pixels[base + 2usize].*,
-            self.pixels[base + 3usize].*,
-        )
+        (self.pixels[base].*, self.pixels[base + 1usize].*, self.pixels[base + 2usize].*, self.pixels[base + 3usize].*)
     }
 }

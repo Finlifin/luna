@@ -1,0 +1,53 @@
+use myers.diff_bytes;
+use patch.apply_patch;
+use similarity.lcs_length;
+use std.prelude.*;
+use unified.unified_diff;
+
+test diff_shortest_script_walks_both_inputs {
+    let samples: Array<str, 10> = ["", "a", "b", "ba", "aba", "abb", "ababab", "abaaba", "xyz", "zzzzzzzz"];
+    for i in 0usize..samples.len() {
+        for j in 0usize..samples.len() {
+            let a = samples[i].*;
+            let b = samples[j].*;
+            let ops = diff_bytes(a, b);
+            assumes ops.ref.len() == a.len() + b.len() - lcs_length(a, b);
+            var x = 0usize;
+            var y = 0usize;
+            for k in 0usize..ops.ref.len() {
+                ops[k].* match {
+                    .equal(ix, iy) => {
+                        assumes ix == x and iy == y;
+                        assumes a.byte(x.as(u64)) == b.byte(y.as(u64));
+                        x += 1;
+                        y += 1;
+                    },
+                    .delete(ix) => {
+                        assumes ix == x;
+                        x += 1;
+                    },
+                    .insert(iy) => {
+                        assumes iy == y;
+                        y += 1;
+                    },
+                }
+            }
+            assumes x == a.len() and y == b.len();
+        }
+    }
+}
+
+fn roundtrip(a: str, b: str, context: usize) {
+    let delta = unified_diff(a, b, .context = context);
+    let restored = apply_patch(a, delta.ref.as_str())! {
+        _ => std.process.abort(),
+    }
+    assumes restored.ref.as_str() == b;
+}
+
+test diff_unterminated_line_becomes_interior {
+    roundtrip("a\nb", "a\nb\nc\n", 0);
+    roundtrip("x\ny\nz", "x\ny", 1);
+    roundtrip("a\na", "a\na\na\n", usize.MAX);
+    roundtrip("x\na\nb\ny\n", "p\na\nb\nq\n", usize.MAX);
+}

@@ -4,40 +4,20 @@
     constraint solver with RTL mirroring, Height-for-Width caching,
     RelayoutBoundary isolation, viewport occlusion culling, and hit-testing.
 -}
-use geometry.{
-    Dimension,
-    Insets,
-    Rect,
-    Size,
-    Vec2,
-    f32_max,
-    f32_min,
-    snap_rect_to_device_pixels,
-};
-use silver_i18n.{Direction, mirror_x};
-use soa_kit.{SoaRecord, SoaVec};
+use geometry.{Dimension, Insets, Rect, Size, Vec2, f32_max, f32_min, snap_rect_to_device_pixels}
+use silver_i18n.{Direction, mirror_x}
+use soa_kit.{SoaRecord, SoaVec}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle};
+use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle}
 
 -- ── Zero-Niche Node Handle (`?NodeId` == 4 bytes) ────────────────────────────
-
 pub struct NodeId {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, Debug for NodeId;
-
-impl OptionCase for NodeId {
-    fn option_case_is_some(*self) -> bool {
-        self.raw.* != 0u32
-    }
-
-    unsafe fn option_case_null() -> Self {
-        NodeId { raw: 0u32 }
-    }
-}
+derive Clone, Copy, Eq, Debug, OptionCase for NodeId;
 
 impl NodeId {
     pub pure fn from_index(index: usize) -> Self {
@@ -54,7 +34,6 @@ impl NodeId {
 }
 
 -- ── Packed 1-Byte Node & Dirty Bitfields (`^attrs.packed.bit`) ───────────────
-
 ^attrs.packed.bit
 pub struct NodeFlags {
     visible: bool,
@@ -121,7 +100,6 @@ impl NodeDirtyFlags {
 }
 
 -- ── SoA Node Row (stored column-wise in `soa_kit.SoaVec`) ────────────────────
-
 pub struct LayoutNodeRow {
     parent: ?NodeId,
     first_child: ?NodeId,
@@ -141,7 +119,6 @@ pub struct LayoutNodeRow {
 derive Clone, Copy, SoaRecord for LayoutNodeRow;
 
 -- ── LayoutScene ──────────────────────────────────────────────────────────────
-
 pub struct LayoutScene
 where
     .A: Type = DefaultAllocator,
@@ -161,7 +138,9 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        LayoutScene<.A = A, .allocator = alloc> {
+        LayoutScene<
+            .A = A,
+            .allocator = alloc> {
             nodes: SoaVec<LayoutNodeRow, .A = A, .allocator = alloc>.new(),
             direction: Direction.ltr,
             scale_factor: 1.0f32,
@@ -170,19 +149,57 @@ where
     }
 
     -- Direct SoA column-slice accessors (O(1) typed column reads)
-    fn col_parent(*self, idx: usize) -> ?NodeId { self.nodes.col(.parent)[idx].* }
-    fn col_first_child(*self, idx: usize) -> ?NodeId { self.nodes.col(.first_child)[idx].* }
-    fn col_last_child(*self, idx: usize) -> ?NodeId { self.nodes.col(.last_child)[idx].* }
-    fn col_next_sibling(*self, idx: usize) -> ?NodeId { self.nodes.col(.next_sibling)[idx].* }
-    fn col_child_count(*self, idx: usize) -> u32 { self.nodes.col(.child_count)[idx].* }
-    fn col_flags(*self, idx: usize) -> NodeFlags { self.nodes.col(.flags)[idx].* }
-    fn col_dirty(*self, idx: usize) -> NodeDirtyFlags { self.nodes.col(.dirty)[idx].* }
-    fn col_style(*self, idx: usize) -> LayoutStyle { self.nodes.col(.style)[idx].* }
-    fn col_intrinsic(*self, idx: usize) -> Size { self.nodes.col(.intrinsic)[idx].* }
-    fn col_computed(*self, idx: usize) -> Rect { self.nodes.col(.computed)[idx].* }
-    fn col_cached_avail(*self, idx: usize) -> Size { self.nodes.col(.cached_avail)[idx].* }
-    fn col_cached_measured(*self, idx: usize) -> Size { self.nodes.col(.cached_measured)[idx].* }
-    fn col_has_cache(*self, idx: usize) -> bool { self.nodes.col(.has_measure_cache)[idx].* }
+    fn col_parent(*self, idx: usize) -> ?NodeId {
+        self.nodes.col(.parent)[idx].*
+    }
+
+    fn col_first_child(*self, idx: usize) -> ?NodeId {
+        self.nodes.col(.first_child)[idx].*
+    }
+
+    fn col_last_child(*self, idx: usize) -> ?NodeId {
+        self.nodes.col(.last_child)[idx].*
+    }
+
+    fn col_next_sibling(*self, idx: usize) -> ?NodeId {
+        self.nodes.col(.next_sibling)[idx].*
+    }
+
+    fn col_child_count(*self, idx: usize) -> u32 {
+        self.nodes.col(.child_count)[idx].*
+    }
+
+    fn col_flags(*self, idx: usize) -> NodeFlags {
+        self.nodes.col(.flags)[idx].*
+    }
+
+    fn col_dirty(*self, idx: usize) -> NodeDirtyFlags {
+        self.nodes.col(.dirty)[idx].*
+    }
+
+    fn col_style(*self, idx: usize) -> LayoutStyle {
+        self.nodes.col(.style)[idx].*
+    }
+
+    fn col_intrinsic(*self, idx: usize) -> Size {
+        self.nodes.col(.intrinsic)[idx].*
+    }
+
+    fn col_computed(*self, idx: usize) -> Rect {
+        self.nodes.col(.computed)[idx].*
+    }
+
+    fn col_cached_avail(*self, idx: usize) -> Size {
+        self.nodes.col(.cached_avail)[idx].*
+    }
+
+    fn col_cached_measured(*self, idx: usize) -> Size {
+        self.nodes.col(.cached_measured)[idx].*
+    }
+
+    fn col_has_cache(*self, idx: usize) -> bool {
+        self.nodes.col(.has_measure_cache)[idx].*
+    }
 
     pub fn set_direction(*self, dir: Direction) {
         if self.direction.* != dir {
@@ -238,53 +255,62 @@ where
             cached_avail: Size.zero(),
             cached_measured: Size.zero(),
             has_measure_cache: false,
-        };
+        }
         self.nodes.push(row)!;
         NodeId.from_index(idx)
+    }
+
+    -- Detach the old sibling link before reusing the child's next pointer.
+    fn detach_child(*self, parent: NodeId, child: NodeId) {
+        let idx = parent.index();
+        let next = self.col_next_sibling(child.index());
+        var previous: ?NodeId = null;
+        var cursor = self.col_first_child(idx);
+        while cursor is node? do {
+            break while node == child;
+            previous = node;
+            cursor = self.col_next_sibling(node.index());
+        }
+        previous match {
+            prev? => self.nodes.col_set(.next_sibling, prev.index(), next),
+            null => self.nodes.col_set(.first_child, idx, next),
+        }
+        if next matches null {
+            self.nodes.col_set(.last_child, idx, previous);
+        }
+        let old_count = self.col_child_count(idx);
+        self.nodes.col_set(.child_count, idx, old_count - 1);
+        self.nodes.col_set(.next_sibling, child.index(), null);
+        self.mark_dirty(parent);
     }
 
     pub fn append_child(*self, parent: NodeId, child: NodeId) -> !LayoutErr void {
         let p_idx = parent.index();
         let c_idx = child.index();
         let count = self.nodes.len();
-        if p_idx >= count {
-            return error LayoutErr.NodeNotFound(parent.raw_id());
-        }
-        if c_idx >= count {
-            return error LayoutErr.NodeNotFound(child.raw_id());
-        }
-        if parent == child {
-            return error LayoutErr.CycleDetected;
-        }
+        return error LayoutErr.NodeNotFound(parent.raw_id()) while p_idx >= count;
+        return error LayoutErr.NodeNotFound(child.raw_id()) while c_idx >= count;
 
-        -- Guard against ancestor cycles
-        var cursor: ?NodeId = self.col_parent(p_idx);
-        while true {
-            cursor match {
-                anc? => {
-                    if anc == child {
-                        return error LayoutErr.CycleDetected;
-                    }
-                    cursor = self.col_parent(anc.index());
-                },
-                null => break,
+        -- Check the entire candidate ancestry before changing either subtree.
+        var cursor: ?NodeId = parent;
+        while cursor is node? do {
+            return error LayoutErr.CycleDetected while node == child;
+            cursor = self.col_parent(node.index());
+        }
+        if self.col_parent(c_idx) is old? do {
+            if old == parent {
+                return while self.col_next_sibling(c_idx) matches null;
             }
+            self.detach_child(old, child);
         }
-
         self.nodes.col_set(.parent, c_idx, parent);
-        let prev_last = self.col_last_child(p_idx);
-        prev_last match {
-            last_id? => {
-                self.nodes.col_set(.next_sibling, last_id.index(), child);
-                self.nodes.col_set(.last_child, p_idx, child);
-            },
-            null => {
-                self.nodes.col_set(.first_child, p_idx, child);
-                self.nodes.col_set(.last_child, p_idx, child);
-            },
-        };
+        self.col_last_child(p_idx) match {
+            last? => self.nodes.col_set(.next_sibling, last.index(), child),
+            null => self.nodes.col_set(.first_child, p_idx, child),
+        }
+        self.nodes.col_set(.last_child, p_idx, child);
         let cc = self.col_child_count(p_idx);
-        self.nodes.col_set(.child_count, p_idx, cc + 1u32);
+        self.nodes.col_set(.child_count, p_idx, cc + 1);
         self.mark_dirty(parent);
     }
 
@@ -417,26 +443,33 @@ where
     }
 
     -- ── Measure Pass (Height-for-Width with Constraint Cache) ────────────────
-
     fn clamp_dims(style: LayoutStyle, parent_w: f32, parent_h: f32, raw_w: f32, raw_h: f32) -> Size {
         var w = raw_w;
         var h = raw_h;
         style.min_width.resolve(parent_w) match {
-            mn? => { w = f32_max(w, mn); },
+            mn? => {
+                w = f32_max(w, mn);
+            },
             null => {},
-        };
+        }
         style.min_height.resolve(parent_h) match {
-            mn? => { h = f32_max(h, mn); },
+            mn? => {
+                h = f32_max(h, mn);
+            },
             null => {},
-        };
+        }
         style.max_width match {
-            mx? => { w = f32_min(w, mx); },
+            mx? => {
+                w = f32_min(w, mx);
+            },
             null => {},
-        };
+        }
         style.max_height match {
-            mx? => { h = f32_min(h, mx); },
+            mx? => {
+                h = f32_min(h, mx);
+            },
             null => {},
-        };
+        }
         Size.new(f32_max(0.0f32, w), f32_max(0.0f32, h))
     }
 
@@ -466,11 +499,11 @@ where
         let inner_avail_w = definite_w match {
             w? => f32_max(0.0f32, w - pad.horizontal()),
             null => f32_max(0.0f32, avail_w - pad.horizontal()),
-        };
+        }
         let inner_avail_h = definite_h match {
             h? => f32_max(0.0f32, h - pad.vertical()),
             null => f32_max(0.0f32, avail_h - pad.vertical()),
-        };
+        }
 
         var content_w: f32 = 0.0f32;
         var content_h: f32 = 0.0f32;
@@ -519,7 +552,7 @@ where
                     }
                 },
                 .grid => {
-                    let cols = if style.grid_cols == 0u16 { 1usize } else { style.grid_cols.as(usize) };
+                    let cols = if style.grid_cols == 0u16 { 1usize } else { style.grid_cols.as(usize) }
                     let total_col_gaps = style.gap * (cols - 1usize).as(f32);
                     let cell_w = f32_max(0.0f32, (inner_avail_w - total_col_gaps) / cols.as(f32));
                     var col_cursor: usize = 0usize;
@@ -532,8 +565,8 @@ where
                                 let c_idx = cid.index();
                                 if self.col_flags(c_idx).visible {
                                     let cs = self.col_style(c_idx);
-                                    let span_raw = if cs.grid_col_span == 0u16 { 1usize } else { cs.grid_col_span.as(usize) };
-                                    let span = if span_raw > cols { cols } else { span_raw };
+                                    let span_raw = if cs.grid_col_span == 0u16 { 1usize } else { cs.grid_col_span.as(usize) }
+                                    let span = if span_raw > cols { cols } else { span_raw }
                                     if col_cursor + span > cols and col_cursor > 0usize {
                                         content_h = content_h + row_max_h;
                                         row_count = row_count + 1usize;
@@ -565,11 +598,11 @@ where
         let raw_w = definite_w match {
             w? => w,
             null => content_w + pad.horizontal(),
-        };
+        }
         let raw_h = definite_h match {
             h? => h,
             null => content_h + pad.vertical(),
-        };
+        }
         let final_sz = Self.clamp_dims(style, avail_w, avail_h, raw_w, raw_h);
         self.nodes.col_set(.cached_avail, idx, avail);
         self.nodes.col_set(.cached_measured, idx, final_sz);
@@ -578,7 +611,6 @@ where
     }
 
     -- ── Layout Pass (Flexbox + Grid + RTL + Device-Pixel Snapping) ───────────
-
     pub fn compute_layout(*self, root: NodeId, viewport_w: f32, viewport_h: f32) -> !LayoutErr void {
         let idx = root.index();
         if idx >= self.nodes.len() {
@@ -588,11 +620,11 @@ where
         let root_w = style.width.resolve(viewport_w) match {
             w? => w,
             null => viewport_w,
-        };
+        }
         let root_h = style.height.resolve(viewport_h) match {
             h? => h,
             null => viewport_h,
-        };
+        }
         let clamped = Self.clamp_dims(style, viewport_w, viewport_h, root_w, root_h);
         self.layout_node(root, Rect.new(0.0f32, 0.0f32, clamped.width, clamped.height));
         self.layout_passes.* = self.layout_passes.* + 1u64;
@@ -604,11 +636,7 @@ where
             return;
         }
         let flags = self.col_flags(idx);
-        let snapped = if flags.snap_pixels {
-            snap_rect_to_device_pixels(bounds, self.scale_factor.*)
-        } else {
-            bounds
-        };
+        let snapped = if flags.snap_pixels { snap_rect_to_device_pixels(bounds, self.scale_factor.*) } else { bounds }
         self.nodes.col_set(.computed, idx, snapped);
         self.nodes.col_set(.dirty, idx, NodeDirtyFlags.clean());
 
@@ -627,17 +655,11 @@ where
         }
     }
 
-    fn layout_flex_children(
-        *self,
-        parent: NodeId,
-        style: LayoutStyle,
-        inner: Rect,
-        dir: Direction,
-    ) {
+    fn layout_flex_children(*self, parent: NodeId, style: LayoutStyle, inner: Rect, dir: Direction) {
         let p_idx = parent.index();
         let horiz = style.direction.is_horizontal();
-        let main_avail = if horiz { inner.width } else { inner.height };
-        let cross_avail = if horiz { inner.height } else { inner.width };
+        let main_avail = if horiz { inner.width } else { inner.height }
+        let cross_avail = if horiz { inner.height } else { inner.width }
 
         var kids = Vec<NodeId>.new();
         var base_sizes = Vec<Size>.new();
@@ -656,11 +678,7 @@ where
                         let sz = self.measure(cid, inner.width, inner.height);
                         kids.push(cid);
                         base_sizes.push(sz);
-                        let main_span = if horiz {
-                            sz.width + cm.horizontal()
-                        } else {
-                            sz.height + cm.vertical()
-                        };
+                        let main_span = if horiz { sz.width + cm.horizontal() } else { sz.height + cm.vertical() }
                         total_base_main = total_base_main + main_span;
                         total_grow = total_grow + f32_max(0.0f32, cs.flex_grow);
                         total_shrink = total_shrink + f32_max(0.0f32, cs.flex_shrink);
@@ -676,7 +694,7 @@ where
             return;
         }
 
-        let gaps_total = if n > 1usize { style.gap * (n - 1usize).as(f32) } else { 0.0f32 };
+        let gaps_total = if n > 1usize { style.gap * (n - 1usize).as(f32) } else { 0.0f32 }
         let free_space = main_avail - total_base_main - gaps_total;
 
         var resolved_main = Vec<f32>.new();
@@ -685,7 +703,7 @@ where
             let cid = kids[i].*;
             let cs = self.col_style(cid.index());
             let sz = base_sizes[i].*;
-            let base_m = if horiz { sz.width } else { sz.height };
+            let base_m = if horiz { sz.width } else { sz.height }
             var m = base_m;
             if free_space > 0.0f32 and total_grow > 0.0f32 and cs.flex_grow > 0.0f32 {
                 m = base_m + free_space * (cs.flex_grow / total_grow);
@@ -704,8 +722,12 @@ where
 
         style.justify_content match {
             .start => {},
-            .center => { start_offset = leftover * 0.5f32; },
-            .end => { start_offset = leftover; },
+            .center => {
+                start_offset = leftover * 0.5f32;
+            },
+            .end => {
+                start_offset = leftover;
+            },
             .space_between => {
                 if n > 1usize {
                     extra_gap = leftover / (n - 1usize).as(f32);
@@ -721,39 +743,35 @@ where
                 start_offset = slot;
                 extra_gap = slot;
             },
-        };
+        }
 
         let reverse_physical = if horiz {
             let base_rev = style.direction.is_reversed();
             if dir.is_rtl() { not base_rev } else { base_rev }
         } else {
             style.direction.is_reversed()
-        };
+        }
 
         var main_cursor = start_offset;
         for step in 0usize..n {
-            let i = if reverse_physical { n - 1usize - step } else { step };
+            let i = if reverse_physical { n - 1usize - step } else { step }
             let cid = kids[i].*;
             let cs = self.col_style(cid.index());
             let cm = cs.margin.resolve(dir);
             let sz = base_sizes[i].*;
             let child_main = resolved_main[i].*;
 
-            let cross_margin = if horiz { cm.vertical() } else { cm.horizontal() };
-            let child_cross_base = if horiz { sz.height } else { sz.width };
-            let has_definite_cross = if horiz { cs.height.is_definite() } else { cs.width.is_definite() };
+            let cross_margin = if horiz { cm.vertical() } else { cm.horizontal() }
+            let child_cross_base = if horiz { sz.height } else { sz.width }
+            let has_definite_cross = if horiz { cs.height.is_definite() } else { cs.width.is_definite() }
             let child_cross = style.align_items match {
                 .stretch => {
-                    if has_definite_cross {
-                        child_cross_base
-                    } else {
-                        f32_max(0.0f32, cross_avail - cross_margin)
-                    }
+                    if has_definite_cross { child_cross_base } else { f32_max(0.0f32, cross_avail - cross_margin) }
                 },
                 .start => child_cross_base,
                 .center => child_cross_base,
                 .end => child_cross_base,
-            };
+            }
 
             let cross_free = f32_max(0.0f32, cross_avail - child_cross - cross_margin);
             let cross_offset = style.align_items match {
@@ -761,7 +779,7 @@ where
                 .stretch => 0.0f32,
                 .center => cross_free * 0.5f32,
                 .end => cross_free,
-            };
+            }
 
             let child_rect = if horiz {
                 let cx = inner.x + main_cursor + cm.left;
@@ -772,23 +790,17 @@ where
                 let cx = mirror_x(dir, inner.x, inner.width, raw_x, child_cross);
                 let cy = inner.y + main_cursor + cm.top;
                 Rect.new(cx, cy, child_cross, child_main)
-            };
+            }
 
             self.layout_node(cid, child_rect);
-            let margin_main = if horiz { cm.horizontal() } else { cm.vertical() };
+            let margin_main = if horiz { cm.horizontal() } else { cm.vertical() }
             main_cursor = main_cursor + child_main + margin_main + style.gap + extra_gap;
         }
     }
 
-    fn layout_grid_children(
-        *self,
-        parent: NodeId,
-        style: LayoutStyle,
-        inner: Rect,
-        dir: Direction,
-    ) {
+    fn layout_grid_children(*self, parent: NodeId, style: LayoutStyle, inner: Rect, dir: Direction) {
         let p_idx = parent.index();
-        let cols = if style.grid_cols == 0u16 { 1usize } else { style.grid_cols.as(usize) };
+        let cols = if style.grid_cols == 0u16 { 1usize } else { style.grid_cols.as(usize) }
         let total_col_gaps = style.gap * (cols - 1usize).as(f32);
         let cell_w = f32_max(0.0f32, (inner.width - total_col_gaps) / cols.as(f32));
 
@@ -807,21 +819,22 @@ where
                     let c_idx = cid.index();
                     if self.col_flags(c_idx).visible {
                         let cs = self.col_style(c_idx);
-                        let span_raw = if cs.grid_col_span == 0u16 { 1usize } else { cs.grid_col_span.as(usize) };
-                        let span = if span_raw > cols { cols } else { span_raw };
+                        let span_raw = if cs.grid_col_span == 0u16 { 1usize } else { cs.grid_col_span.as(usize) }
+                        let span = if span_raw > cols { cols } else { span_raw }
                         if col_cursor + span > cols and col_cursor > 0usize {
-                            self.place_grid_row(
-                                row_kids.as_slice(),
-                                row_col_starts.as_slice(),
-                                row_spans.as_slice(),
-                                inner.x,
-                                inner.width,
-                                y_cursor,
-                                cell_w,
-                                row_h,
-                                style.gap,
-                                dir,
-                            );
+                            self
+                                .place_grid_row(
+                                    row_kids.as_slice(),
+                                    row_col_starts.as_slice(),
+                                    row_spans.as_slice(),
+                                    inner.x,
+                                    inner.width,
+                                    y_cursor,
+                                    cell_w,
+                                    row_h,
+                                    style.gap,
+                                    dir,
+                                );
                             row_kids.clear();
                             row_spans.clear();
                             row_col_starts.clear();
@@ -844,18 +857,19 @@ where
         }
 
         if row_kids.len() > 0usize {
-            self.place_grid_row(
-                row_kids.as_slice(),
-                row_col_starts.as_slice(),
-                row_spans.as_slice(),
-                inner.x,
-                inner.width,
-                y_cursor,
-                cell_w,
-                row_h,
-                style.gap,
-                dir,
-            );
+            self
+                .place_grid_row(
+                    row_kids.as_slice(),
+                    row_col_starts.as_slice(),
+                    row_spans.as_slice(),
+                    inner.x,
+                    inner.width,
+                    y_cursor,
+                    cell_w,
+                    row_h,
+                    style.gap,
+                    dir,
+                );
         }
     }
 
@@ -884,7 +898,6 @@ where
     }
 
     -- ── Viewport Occlusion Culling & Front-to-Back Hit-Testing ───────────────
-
     pub fn cull_viewport(*self, root: NodeId, viewport: Rect) -> usize {
         self.cull_recursive(root, viewport)
     }
@@ -900,7 +913,7 @@ where
         f.occluded = not visible_in_clip;
         self.nodes.col_set(.flags, idx, f);
 
-        var visible_count: usize = if visible_in_clip { 1usize } else { 0usize };
+        var visible_count: usize = if visible_in_clip { 1usize } else { 0usize }
         let child_clip = if f.clip_children {
             r.intersect(clip) match {
                 inter? => inter,
@@ -911,7 +924,7 @@ where
             }
         } else {
             clip
-        };
+        }
 
         var cur = self.col_first_child(idx);
         while true {
@@ -977,10 +990,6 @@ where
             }
         }
 
-        if f.hit_testable and r.contains(point) {
-            root
-        } else {
-            null
-        }
+        if f.hit_testable and r.contains(point) { root } else { null }
     }
 }
