@@ -5908,6 +5908,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::DropCall {
                 local,
                 drop_glue_idx,
+                action,
                 ..
             } => {
                 // OSDCU Move/Drop-Exactly-Once: clear live bit BEFORE invoking drop glue
@@ -5998,6 +5999,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             .unwrap_or_else(|| self.sink.const_null(ptr_ty));
                         call_args.push(env_val);
                     }
+                }
+                if action == crate::unit::CleanupActionKind::DropOnRoot {
+                    // The verifier charged a synchronous switch, not this
+                    // destructor's stack. A local call is not a valid fallback.
+                    let Some(exec_ctx) = ctx.exec_ctx else {
+                        return Err(EmitError::MalformedUnit(
+                            "root cleanup needs an execution context".into(),
+                        ));
+                    };
+                    if phys_env_count != 0 || ctx.owned_root_ctx.is_some() {
+                        return Err(EmitError::MalformedUnit(
+                            "invalid context or environment for root cleanup".into(),
+                        ));
+                    }
+                    let dispatcher = self.declare_runtime_fn(
+                        "flurry_cont_drop_on_root",
+                        &[ptr_ty, ptr_ty, ptr_ty],
+                        void_ty,
+                    );
+                    let glue = self.sink.fn_ptr_val(fid);
+                    return Ok(self.sink.build_call(
+                        dispatcher,
+                        &[exec_ctx, glue, slot],
+                        void_ty,
+                        "",
+                    ));
                 }
                 Ok(self.sink.build_call(fid, &call_args, void_ty, "drop_call"))
             }

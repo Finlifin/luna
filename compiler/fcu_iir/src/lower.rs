@@ -1805,6 +1805,7 @@ impl<'a> UnitLowerer<'a> {
             CleanupActionKind::InvokeDrop
             | CleanupActionKind::DropPartialField
             | CleanupActionKind::ScopeExitDrop
+            | CleanupActionKind::DropOnRoot
             | CleanupActionKind::Release
             | CleanupActionKind::SwitchVariant => {
                 let drop_ty = self.subst_term_concrete(TermId(site.payload));
@@ -1898,6 +1899,7 @@ impl<'a> UnitLowerer<'a> {
                         | CleanupActionKind::DropPartialField
                         | CleanupActionKind::ScopeExitDrop
                         | CleanupActionKind::RestoreStackPool
+                        | CleanupActionKind::DropOnRoot
                         | CleanupActionKind::Release
                         | CleanupActionKind::DropTraitObject
                         | CleanupActionKind::SwitchVariant

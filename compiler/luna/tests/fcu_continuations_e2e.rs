@@ -1774,6 +1774,37 @@ pub fn main() -> i32 {
     );
     assert_exit_code(&proj.run("bounded_stack_ok_o3"), 0, "bounded_stack_ok_o3");
 
+    // The bound excludes TinyGuard.drop only when the generated normal
+    // exit really hands the cleanup to S0, including a live glue address.
+    let ir = luna::fcu_driver::emit_artifact_path_fcu(
+        &proj.entry_file(),
+        &TempFcuProject::sysroot(),
+        &proj.cache_dir,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 1,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        luna::host::fcu_codegen::SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit root cleanup path");
+    let ir = String::from_utf8(ir).unwrap();
+    assert!(
+        ir.split("define ").any(|function| {
+            function
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("small_coro"))
+                && function.lines().any(|line| {
+                    line.contains("call void @flurry_cont_drop_on_root(")
+                        && line.contains("@_FL_drop_glue_")
+                })
+        }),
+        "small_coro must hand off its ordinary destructor"
+    );
+
     // Negative gate 1: `require_bounded_stack_bytes(big_coro, 512)` MUST fail at compile time!
     let reject_small = r#"
 use std.prelude.*;

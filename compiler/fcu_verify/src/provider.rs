@@ -1034,7 +1034,7 @@ fn type_contains_str_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
 /// Enforces `AGENTS.md` §5: error row (`ErrorResult`) and algebraic effect row (`Computation`)
 /// are extracted and kept strictly separate!
 pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
-    for _ in 0..8 {
+    loop {
         match fcu.pool.view(sig) {
             TermData::ComptimeFunction(_) | TermData::NormalFormFunction { .. } => return true,
             TermData::PureFunction(inner)
@@ -1043,7 +1043,6 @@ pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
             _ => return false,
         }
     }
-    false
 }
 
 pub fn inspect_fn_signature(
@@ -1052,7 +1051,7 @@ pub fn inspect_fn_signature(
 ) -> (Vec<TermId>, TermId, TermId, bool, bool) {
     let mut is_pure = false;
     let mut is_unsafe = false;
-    for _ in 0..8 {
+    loop {
         match fcu.pool.view(sig) {
             TermData::PureFunction(inner) => {
                 is_pure = true;
@@ -1093,7 +1092,7 @@ pub fn inspect_fn_signature(
 pub fn extract_result_rows(fcu: &Fcu, mut ty: TermId) -> (TermId, TermId) {
     let mut error_row = TermId::EMPTY_ROW;
     let mut effect_row = TermId::EMPTY_ROW;
-    for _ in 0..4 {
+    loop {
         match fcu.pool.view(ty) {
             TermData::Computation { effects, result } => {
                 if !effects.is_empty() && effect_row == TermId::EMPTY_ROW {

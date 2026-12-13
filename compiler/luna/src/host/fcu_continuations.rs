@@ -1800,7 +1800,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let end = self
             .sink
             .build_int_binop(IntegerOp::Add, addr, bytes, "end_i");
-        let mask = self.sink.const_int(self.t.i64_ty, (-16i64) as u64, true);
+        let align = i64::from(fcu::ContinuationStackLayout::ALIGNMENT);
+        let mask = self.sink.const_int(self.t.i64_ty, (-align) as u64, true);
         let top = self.sink.build_and(end, mask, "top_i");
         let start_ok = self
             .sink
@@ -1827,10 +1828,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let bytes = self.sink.fn_param(f, 1);
         let entry_target = self.sink.fn_param(f, 2);
 
-        let frame_bytes = match self.spec.arch {
-            ContinuationTargetArch::X86_64 => 72,
-            ContinuationTargetArch::AArch64 => 176,
+        let layout = match self.spec.arch {
+            ContinuationTargetArch::X86_64 => fcu::ContinuationStackLayout::X86_64,
+            ContinuationTargetArch::AArch64 => fcu::ContinuationStackLayout::AARCH64,
         };
+        let frame_bytes = u64::from(layout.initial_image_bytes);
         let frame_sz = self.sink.const_int(self.t.i64_ty, frame_bytes, false);
         let (top_i, fits) = self.stack_window(base, bytes, frame_sz);
         let write = self.sink.append_block(f, "write_frame");

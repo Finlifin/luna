@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v23: `.dst true` variable-width pattern enums).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4968; // "FCU_FLIh"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4969; // "FCU_FLIi"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

@@ -794,6 +794,8 @@ pub enum CleanupActionKind {
     SwitchVariant = 8,
     /// Restore the prior stack pool before destroying the installed pool.
     RestoreStackPool = 9,
+    /// Synchronous scope cleanup serviced by the root dispatcher.
+    DropOnRoot = 10,
 }
 
 impl CleanupActionKind {
@@ -807,6 +809,7 @@ impl CleanupActionKind {
             4 => Some(Self::DropPartialField),
             5 => Some(Self::ScopeExitDrop),
             9 => Some(Self::RestoreStackPool),
+            10 => Some(Self::DropOnRoot),
             6 => Some(Self::Release),
             7 => Some(Self::DropTraitObject),
             8 => Some(Self::SwitchVariant),
@@ -824,6 +827,7 @@ impl CleanupActionKind {
             Self::DropPartialField => "drop-partial-field",
             Self::ScopeExitDrop => "scope-exit-drop",
             Self::RestoreStackPool => "restore-stack-pool",
+            Self::DropOnRoot => "drop-on-root",
             Self::Release => "release",
             Self::DropTraitObject => "drop-trait-object",
             Self::SwitchVariant => "switch-variant",

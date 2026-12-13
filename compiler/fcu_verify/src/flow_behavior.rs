@@ -22,6 +22,74 @@ use crate::provider::{
     type_contains_str,
 };
 
+/// Issue a root-stack cleanup plan only when the function receives its
+/// caller's execution context and every destructor is a whole-value,
+/// environment-free scope cleanup. All other paths keep their original
+/// local destructor costs, including overwrites and partial drops.
+fn plan_root_cleanup(
+    fcu: &fcu::Fcu,
+    body: BodyIrRef<'_>,
+    effect_row: TermId,
+    affine: &mut AffineCleanupOutput,
+    mem: &MemoryEffectOutput,
+) {
+    use crate::codec::{CallsiteBehaviorFlags, CleanupAction};
+    if affine.has_implicit_drop || affine.drop_glue_roots.is_empty() || !mem.has_non_direct_effect {
+        return;
+    }
+    let Some(layout) = fcu.continuation_stack_layout() else {
+        return;
+    };
+    let TermData::Computation { effects, .. } = fcu.pool.view(effect_row) else {
+        return;
+    };
+    if !effects.iter().any(|op| {
+        mem.callsite_behaviors.iter().any(|site| {
+            site.flags
+                .contains(CallsiteBehaviorFlags::NON_DIRECT_EFFECT)
+                && site.target_id == op.decl.0
+        })
+    }) {
+        return;
+    }
+    let mut planned = FxHashSet::default();
+    for site in &affine.cleanup_sites {
+        match site.action {
+            CleanupAction::RestoreStackPool => continue,
+            CleanupAction::ScopeExitDrop => {
+                let Some(meta) = body.locals.get(site.local.index()) else {
+                    return;
+                };
+                if !meta.ty.env.is_empty()
+                    || meta.ty.core != site.drop_ty
+                    || !matches!(fcu.pool.view(site.drop_ty), TermData::Nominal { args, .. } if args.is_empty())
+                {
+                    return;
+                }
+                planned.insert(site.drop_ty);
+            }
+            _ => return,
+        }
+    }
+    if !affine.drop_glue_roots.iter().all(|ty| planned.contains(ty)) {
+        return;
+    }
+    // exec_ctx, glue, and slot travel together. Keep a call frame for
+    // the synchronous runtime bridge in addition to the switch image.
+    let Some(bridge) =
+        layout.suspension_bytes(3 * 8 + fcu::ContinuationStackLayout::CALL_BRIDGE_BYTES)
+    else {
+        return;
+    };
+    for site in &mut affine.cleanup_sites {
+        if site.action == CleanupAction::ScopeExitDrop {
+            site.action = CleanupAction::DropOnRoot;
+        }
+    }
+    affine.drop_stack_bound = StackBoundKind::UpperBounded;
+    affine.drop_max_stack_bytes = bridge;
+}
+
 /// Pre-isel estimate. Keep arithmetic checked all the way to the summary:
 /// an unknown layout, large slot or unresolved call cannot certify a stack.
 fn stack_estimate(
@@ -959,7 +1027,7 @@ pub fn verify_flow_and_certify_summary(
     declared_pure: bool,
     decl_sig: Option<DeclSigData>,
     body: BodyIrRef<'_>,
-    affine: AffineCleanupOutput,
+    mut affine: AffineCleanupOutput,
     mem: MemoryEffectOutput,
     provider: &dyn VerifyBodyProvider,
     oracle: &dyn CalleeOracle,
@@ -1032,6 +1100,10 @@ pub fn verify_flow_and_certify_summary(
 
     // 3. Initialization and execution reuse the same aligned stack image.
     // The entry on a disjoint stack does not include its outer handler's frame.
+    if let Some(sig) = decl_sig {
+        let (_, _, row, _, _) = inspect_fn_signature(checker.pt.fcu, sig.sig);
+        plan_root_cleanup(checker.pt.fcu, body, row, &mut affine, &mem);
+    }
     let in_cyclic_scc = checker.oracle.is_in_cyclic_scc();
     let (stack_bytes, stack_bound_kind) = if in_cyclic_scc || mem.has_dynamic_call {
         (0, StackBoundKind::Unbounded)
