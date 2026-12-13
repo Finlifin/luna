@@ -1,6 +1,6 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
-use util.{and64, load_u32_le_raw, or32, store_u32_le_raw, str_as_bytes, xor32};
+use util.{and64, load_u32_le, or32, str_as_bytes, xor32}
 
 pub const BLAKE3_BLOCK_LEN: usize = 64;
 pub const BLAKE3_CHUNK_LEN: usize = 1024;
@@ -41,13 +41,7 @@ fn g_ref(a: *u32, b: *u32, c: *u32, d: *u32, mx: u32, my: u32) {
 }
 
 {- Flat register-only 7-round BLAKE3 compression with static message schedule. -}
-fn blake3_compress(
-    cv: Array<u32, 8>,
-    m: Array<u32, 16>,
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> Array<u32, 16> {
+fn blake3_compress(cv: Array<u32, 8>, m: Array<u32, 16>, counter: u64, block_len: u32, flags: u32) -> Array<u32, 16> {
     var s0 = cv[0].*;
     var s1 = cv[1].*;
     var s2 = cv[2].*;
@@ -61,14 +55,26 @@ fn blake3_compress(
     var s10 = IV2;
     var s11 = IV3;
     var s12 = counter'bitvec[0..32].as(u32);
-    var s13 = counter.wrapping_shr(32u32)'bitvec[0..32].as(u32);
+    var s13 = counter'bitvec[32..64].as(u32);
     var s14 = block_len;
     var s15 = flags;
 
-    let m0 = m[0].*; let m1 = m[1].*; let m2 = m[2].*; let m3 = m[3].*;
-    let m4 = m[4].*; let m5 = m[5].*; let m6 = m[6].*; let m7 = m[7].*;
-    let m8 = m[8].*; let m9 = m[9].*; let m10 = m[10].*; let m11 = m[11].*;
-    let m12 = m[12].*; let m13 = m[13].*; let m14 = m[14].*; let m15 = m[15].*;
+    let m0 = m[0].*;
+    let m1 = m[1].*;
+    let m2 = m[2].*;
+    let m3 = m[3].*;
+    let m4 = m[4].*;
+    let m5 = m[5].*;
+    let m6 = m[6].*;
+    let m7 = m[7].*;
+    let m8 = m[8].*;
+    let m9 = m[9].*;
+    let m10 = m[10].*;
+    let m11 = m[11].*;
+    let m12 = m[12].*;
+    let m13 = m[13].*;
+    let m14 = m[14].*;
+    let m15 = m[15].*;
 
     -- Round 0
     g_ref(s0.ref, s4.ref, s8.ref, s12.ref, m0, m1);
@@ -140,42 +146,39 @@ fn blake3_compress(
     g_ref(s2.ref, s7.ref, s8.ref, s13.ref, m3, m4);
     g_ref(s3.ref, s4.ref, s9.ref, s14.ref, m7, m13);
 
-    var out = Array<u32, 16>.from_repeat(0u32);
-    out[0].* = xor32(s0, s8);
-    out[1].* = xor32(s1, s9);
-    out[2].* = xor32(s2, s10);
-    out[3].* = xor32(s3, s11);
-    out[4].* = xor32(s4, s12);
-    out[5].* = xor32(s5, s13);
-    out[6].* = xor32(s6, s14);
-    out[7].* = xor32(s7, s15);
-    out[8].* = xor32(s8, cv[0].*);
-    out[9].* = xor32(s9, cv[1].*);
-    out[10].* = xor32(s10, cv[2].*);
-    out[11].* = xor32(s11, cv[3].*);
-    out[12].* = xor32(s12, cv[4].*);
-    out[13].* = xor32(s13, cv[5].*);
-    out[14].* = xor32(s14, cv[6].*);
-    out[15].* = xor32(s15, cv[7].*);
-    out
+    [
+        xor32(s0, s8),
+        xor32(s1, s9),
+        xor32(s2, s10),
+        xor32(s3, s11),
+        xor32(s4, s12),
+        xor32(s5, s13),
+        xor32(s6, s14),
+        xor32(s7, s15),
+        xor32(s8, cv[0].*),
+        xor32(s9, cv[1].*),
+        xor32(s10, cv[2].*),
+        xor32(s11, cv[3].*),
+        xor32(s12, cv[4].*),
+        xor32(s13, cv[5].*),
+        xor32(s14, cv[6].*),
+        xor32(s15, cv[7].*),
+    ]
 }
 
 fn first_8_words(s: Array<u32, 16>) -> Array<u32, 8> {
     var out = Array<u32, 8>.from_repeat(0u32);
-    var i: usize = 0usize;
-    while i < 8usize {
+    for i in 0usize..8usize {
         out[i].* = s[i].*;
-        i = i.wrapping_add(1usize);
     }
     out
 }
 
-unsafe fn load_block_words_raw(addr: usize) -> Array<u32, 16> {
+fn load_block_words(block: Slice<u8>) -> Array<u32, 16> {
+    assumes block.len() == BLAKE3_BLOCK_LEN;
     var words = Array<u32, 16>.from_repeat(0u32);
-    var i: usize = 0usize;
-    while i < 16usize {
-        words[i].* = load_u32_le_raw(addr.wrapping_add(i.wrapping_shl(2u32)));
-        i = i.wrapping_add(1usize);
+    for i in 0usize..16usize {
+        words[i].* = load_u32_le(block, i * 4usize);
     }
     words
 }
@@ -194,13 +197,7 @@ pub struct Blake3Output {
 derive Clone, Copy, Eq, Debug for Blake3Output;
 
 impl Blake3Output {
-    fn new(
-        input_cv: Array<u32, 8>,
-        block_words: Array<u32, 16>,
-        counter: u64,
-        block_len: u32,
-        flags: u32,
-    ) -> Self {
+    fn new(input_cv: Array<u32, 8>, block_words: Array<u32, 16>, counter: u64, block_len: u32, flags: u32) -> Self {
         Blake3Output {
             input_cv: input_cv,
             block_words: block_words,
@@ -214,83 +211,62 @@ impl Blake3Output {
     }
 
     fn chaining_value(*self) -> Array<u32, 8> {
-        let compressed = blake3_compress(
-            self.input_cv.*,
-            self.block_words.*,
-            self.counter.*,
-            self.block_len.*,
-            self.flags.*,
-        );
+        let compressed = blake3_compress(self.input_cv.*, self.block_words.*, self.counter.*, self.block_len.*, self.flags.*);
         first_8_words(compressed)
     }
 
     fn root_output_bytes(*self, block_counter: u64) -> Array<u8, 64> {
-        let words = blake3_compress(
-            self.input_cv.*,
-            self.block_words.*,
-            block_counter,
-            self.block_len.*,
-            or32(self.flags.*, FLAG_ROOT),
-        );
+        let words = blake3_compress(self.input_cv.*, self.block_words.*, block_counter, self.block_len.*, or32(self.flags.*, FLAG_ROOT));
         var out = Array<u8, 64>.from_repeat(0u8);
-        unsafe {
-            let dst = builtin.mem.ptr_addr(out.as_mut_ptr());
-            var i: usize = 0usize;
-            while i < 16usize {
-                store_u32_le_raw(dst.wrapping_add(i.wrapping_shl(2u32)), words[i].*);
-                i = i.wrapping_add(1usize);
+        for i in 0usize..16usize {
+            let bytes = words[i].*.to_le_bytes();
+            for j in 0usize..4usize {
+                out[4usize * i + j].* = bytes[j].*;
             }
         }
         out
     }
 
-    {- Fill `dest` sequentially from the extendable output stream (XOF). -}
-    pub fn fill(*self, dest: Slice<u8>) {
-        let total = dest.len();
-        return while total == 0usize;
+    -- Only advance the cursor by the portion consumed by this read.
+    fn next_bytes(*self, remaining: usize) -> &self.out_block_buf Slice<u8> {
+        if self.out_block_pos.* == BLAKE3_BLOCK_LEN {
+            self.out_block_buf.* = self.root_output_bytes(self.out_block_counter.*);
+            self.out_block_counter.* += 1u64;
+            self.out_block_pos.* = 0usize;
+        }
+        let pos = self.out_block_pos.*;
+        let available = BLAKE3_BLOCK_LEN - pos;
+        let take = if remaining < available { remaining } else { available }
+        self.out_block_pos.* += take;
+        self.out_block_buf.as_slice().ref.slice(pos, pos + take).unwrap()
+    }
 
-        let dst_base = dest.ref.as_addr();
-        var written: usize = 0usize;
-        while written < total {
-            if self.out_block_pos.* >= 64usize {
-                self.out_block_buf.* = self.root_output_bytes(self.out_block_counter.*);
-                self.out_block_counter.* = self.out_block_counter.*.wrapping_add(1u64);
-                self.out_block_pos.* = 0usize;
-            }
-            let pos = self.out_block_pos.*;
-            let avail = 64usize - pos;
-            let rem = total - written;
-            let take = if avail < rem { avail } else { rem };
-            unsafe {
-                let src = builtin.mem.ptr_addr(self.out_block_buf.as_ptr()).wrapping_add(pos);
-                builtin.mem.copy_bytes_nonoverlapping(dst_base.wrapping_add(written), src, take);
-            }
-            self.out_block_pos.* = pos + take;
-            written = written + take;
+    pub fn fill(*self, dest: Slice<u8>) {
+        var written = 0usize;
+        while written < dest.len() {
+            let bytes = self.next_bytes(dest.len() - written);
+            let end = written + bytes.len();
+            let window = dest.ref.slice(written, end).unwrap();
+            window.ref.copy_from_slice(bytes).unwrap();
+            written = end;
         }
     }
 
-    fn read_vec_inner(
-        *self,
-        out_len: usize,
-    ) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
+    fn read_vec_inner(*self, out_len: usize) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
-        unsafe {
-            out.ref.set_len(out_len);
+        var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
+        while out.ref.len() < out_len {
+            let bytes = self.next_bytes(out_len - out.ref.len());
+            out.ref.extend_from_slice(bytes)!;
         }
-        self.fill(out.ref.as_slice());
         out
     }
 
-    pub fn read_vec(
-        *self,
-        out_len: usize,
-    ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+    pub fn read_vec(*self, out_len: usize) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -324,7 +300,7 @@ impl ChunkState {
     }
 
     fn len(*self) -> usize {
-        self.blocks_compressed.*.wrapping_shl(6u32).wrapping_add(self.block_len.*)
+        self.blocks_compressed.* * BLAKE3_BLOCK_LEN + self.block_len.*
     }
 
     fn start_flag(*self) -> u32 {
@@ -332,71 +308,52 @@ impl ChunkState {
     }
 
     fn compress_loaded(*self, words: Array<u32, 16>) {
-        let compressed = blake3_compress(
-            self.cv.*,
-            words,
-            self.chunk_counter.*,
-            64u32,
-            or32(self.flags.*, self.start_flag()),
-        );
+        let compressed = blake3_compress(self.cv.*, words, self.chunk_counter.*, 64u32, or32(self.flags.*, self.start_flag()));
         self.cv.* = first_8_words(compressed);
         self.blocks_compressed.* = self.blocks_compressed.* + 1usize;
     }
 
-    fn update_raw(*self, src_base: usize, count: usize) {
-        var cur = src_base;
-        let end = src_base.wrapping_add(count);
-
-        while cur < end {
-            if self.block_len.* == 64usize {
-                let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr(self.block.as_ptr())) };
+    fn update(*self, input: Slice<u8>) {
+        var pos = 0usize;
+        while pos < input.len() {
+            if self.block_len.* == BLAKE3_BLOCK_LEN {
+                let words = load_block_words(self.block.as_slice());
                 self.compress_loaded(words);
                 self.block_len.* = 0usize;
             }
-            -- Direct zero-copy fast path for full interior blocks (strictly > 64 bytes left)
-            if self.block_len.* == 0usize {
-                while end.wrapping_sub(cur) > 64usize {
-                    let words = unsafe { load_block_words_raw(cur) };
-                    self.compress_loaded(words);
-                    cur = cur.wrapping_add(64usize);
-                }
+            let remaining = input.len() - pos;
+
+            -- Keep the last block buffered, even if full, for CHUNK_END.
+            if self.block_len.* == 0usize and remaining > BLAKE3_BLOCK_LEN {
+                let block = input.ref.slice(pos, pos + BLAKE3_BLOCK_LEN).unwrap();
+                self.compress_loaded(load_block_words(block));
+                pos += BLAKE3_BLOCK_LEN;
+                continue;
             }
-            let bl = self.block_len.*;
-            let want = 64usize - bl;
-            let rem = end.wrapping_sub(cur);
-            let take = if want < rem { want } else { rem };
-            unsafe {
-                let dst = builtin.mem.ptr_addr(self.block.as_mut_ptr()).wrapping_add(bl);
-                builtin.mem.copy_bytes_nonoverlapping(dst, cur, take);
-            }
-            self.block_len.* = bl + take;
-            cur = cur.wrapping_add(take);
+            let start = self.block_len.*;
+            let room = BLAKE3_BLOCK_LEN - start;
+            let take = if room < remaining { room } else { remaining }
+            let dst = self.block.as_slice().ref.slice(start, start + take).unwrap();
+            dst.ref.copy_from_slice(input.ref.slice(pos, pos + take).unwrap()).unwrap();
+            self.block_len.* += take;
+            pos += take;
         }
     }
 
     fn output(*self) -> Blake3Output {
-        let bl = self.block_len.*;
-        var padded = Array<u8, 64>.from_repeat(0u8);
-        unsafe {
-            let dst = builtin.mem.ptr_addr(padded.as_mut_ptr());
-            let src = builtin.mem.ptr_addr(self.block.as_ptr());
-            if bl > 0usize {
-                builtin.mem.copy_bytes_nonoverlapping(dst, src, bl);
-            }
+        let len = self.block_len.*;
+        var padded = self.block.*;
+        for i in len..BLAKE3_BLOCK_LEN {
+            padded[i].* = 0u8;
         }
-        let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr(padded.as_ptr())) };
-        let bl_u32 = u32.as(TryFrom<usize>).try_from(bl) ! { _ => 0u32 };
+        let words = load_block_words(padded.ref.as_slice());
+        let bl_u32 = len'bitvec[0..32].as(u32);
         let fl = or32(or32(self.flags.*, self.start_flag()), FLAG_CHUNK_END);
         Blake3Output.new(self.cv.*, words, self.chunk_counter.*, bl_u32, fl)
     }
 }
 
-fn parent_output(
-    left_cv: Array<u32, 8>,
-    right_cv: Array<u32, 8>,
-    key_words: Array<u32, 8>,
-    flags: u32,
-) -> Blake3Output {
+fn parent_output(left_cv: Array<u32, 8>, right_cv: Array<u32, 8>, key_words: Array<u32, 8>, flags: u32) -> Blake3Output {
     var words = Array<u32, 16>.from_repeat(0u32);
     var i: usize = 0usize;
     while i < 8usize {
@@ -431,13 +388,8 @@ impl Blake3 {
 
     pub fn new_keyed(key: Array<u8, 32>) -> Self {
         var kw = Array<u32, 8>.from_repeat(0u32);
-        unsafe {
-            let addr = builtin.mem.ptr_addr(key.as_ptr());
-            var ki: usize = 0usize;
-            while ki < 8usize {
-                kw[ki].* = load_u32_le_raw(addr.wrapping_add(ki.wrapping_shl(2u32)));
-                ki = ki.wrapping_add(1usize);
-            }
+        for i in 0usize..8usize {
+            kw[i].* = load_u32_le(key.ref.as_slice(), i * 4usize);
         }
         Blake3 {
             chunk_state: ChunkState.new(kw, 0u64, FLAG_KEYED_HASH),
@@ -455,14 +407,14 @@ impl Blake3 {
 
     fn push_cv(*self, cv: Array<u32, 8>) {
         let idx = self.cv_stack_len.*;
-        return while idx >= 54usize;
+        assumes idx < 54usize;
         self.cv_stack[idx].* = cv;
         self.cv_stack_len.* = idx + 1usize;
     }
 
     fn pop_cv(*self) -> Array<u32, 8> {
         let len = self.cv_stack_len.*;
-        return Array<u32, 8>.from_repeat(0u32) while len == 0usize;
+        assumes len > 0usize;
         let idx = len - 1usize;
         self.cv_stack_len.* = idx;
         self.cv_stack[idx].*
@@ -484,7 +436,6 @@ impl Blake3 {
         let len = input.len();
         return while len == 0usize;
 
-        let base = input.ref.as_addr();
         var pos: usize = 0usize;
         while pos < len {
             if self.chunk_state.len() == BLAKE3_CHUNK_LEN {
@@ -496,8 +447,8 @@ impl Blake3 {
             }
             let want = BLAKE3_CHUNK_LEN - self.chunk_state.len();
             let rem = len - pos;
-            let take = if want < rem { want } else { rem };
-            self.chunk_state.update_raw(base.wrapping_add(pos), take);
+            let take = if want < rem { want } else { rem }
+            self.chunk_state.update(input.ref.slice(pos, pos + take).unwrap());
             pos = pos + take;
         }
     }
@@ -536,10 +487,7 @@ pub fn blake3_str(text: str) -> Array<u8, 32> {
     blake3(str_as_bytes(text))
 }
 
-pub fn blake3_xof(
-    data: Slice<u8>,
-    out_len: usize,
-) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+pub fn blake3_xof(data: Slice<u8>, out_len: usize) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

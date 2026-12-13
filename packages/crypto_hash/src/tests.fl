@@ -1,29 +1,39 @@
-use std.prelude.*;
-use std.mem.ArenaAllocator;
-use blake3_impl.{Blake3, blake3, blake3_xof};
+use blake3_impl.{Blake3, blake3, blake3_xof}
 use errors.CryptoHashErr;
-use hkdf_impl.{HkdfSha256, hkdf_sha256_expand_into, hkdf_sha256_extract};
-use hmac_impl.{HmacSha256, hmac_sha256, hmac_sha256_verify};
-use sha256_impl.{Sha256, sha256, sha256_str};
-use sha512_impl.{Sha512, sha512, sha512_str};
-use util.{ct_eq, from_hex, to_hex};
+use hkdf_impl.{HkdfSha256, hkdf_sha256_expand_into, hkdf_sha256_extract}
+use hmac_impl.{HmacSha256, hmac_sha256, hmac_sha256_verify}
+use sha256_impl.{Sha256, sha256, sha256_str}
+use sha512_impl.{Sha512, sha512, sha512_str}
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use util.{ct_eq, from_hex, to_hex}
 
 fn make_blake3_input(len: usize) -> Vec<u8> {
-    var out = Vec<u8>.new();
-    var i: usize = 0;
-    while i < len {
-        let b = u8.as(TryFrom<usize>).try_from(i % 251) ! { _ => 0 };
-        out.ref.push(b) ! { _ => { assumes false; } };
-        i = i + 1;
+    var out = Vec<u8>.with_capacity(len);
+
+    -- Official input repeats all byte values from zero through 250.
+    for i in 0usize..len {
+        out.ref.push((i % 251usize)'bitvec[0..8].as(u8));
     }
     out
+}
+
+test blake3_input_sequence_keeps_unsigned_bytes {
+    let input = make_blake3_input(503usize);
+    for i in 0usize..input.ref.len() {
+        assumes input.ref.get(i).unwrap().as(usize) == i % 251usize;
+    }
 }
 
 fn make_repeat(byte: u8, count: usize) -> Vec<u8> {
     var out = Vec<u8>.new();
     var i: usize = 0;
     while i < count {
-        out.ref.push(byte) ! { _ => { assumes false; } };
+        out.ref.push(byte)! {
+            _ => {
+                assumes false;
+            },
+        }
         i = i + 1;
     }
     out
@@ -33,8 +43,14 @@ fn make_range(start: u8, count: usize) -> Vec<u8> {
     var out = Vec<u8>.new();
     var i: usize = 0;
     while i < count {
-        let off = u8.as(TryFrom<usize>).try_from(i) ! { _ => 0 };
-        out.ref.push(start.wrapping_add(off)) ! { _ => { assumes false; } };
+        let off = u8.as(TryFrom<usize>).try_from(i)! {
+            _ => 0,
+        }
+        out.ref.push(start.wrapping_add(off))! {
+            _ => {
+                assumes false;
+            },
+        }
         i = i + 1;
     }
     out
@@ -65,9 +81,18 @@ test sha256_fips_180_4_vectors {
 
     var st = Sha256.new();
     let s = long_a.ref.as_slice();
-    s.ref.slice(0, 17) match { c? => st.ref.update(c), null => assumes false };
-    s.ref.slice(17, 199) match { c? => st.ref.update(c), null => assumes false };
-    s.ref.slice(199, 1000) match { c? => st.ref.update(c), null => assumes false };
+    s.ref.slice(0, 17) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
+    s.ref.slice(17, 199) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
+    s.ref.slice(199, 1000) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
     let d_stream = st.ref.finalize();
     let eq_stream = ct_eq(d_stream.as_slice(), d_long.as_slice());
     assumes eq_stream;
@@ -76,17 +101,32 @@ test sha256_fips_180_4_vectors {
 test sha512_fips_180_4_vectors {
     let d_empty = sha512_str("");
     let h_empty = to_hex(d_empty.as_slice());
-    let ok_empty = h_empty.ref.equals_str("cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+    let ok_empty =
+        h_empty
+            .ref
+            .equals_str(
+                "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+            );
     assumes ok_empty;
 
     let d_abc = sha512_str("abc");
     let h_abc = to_hex(d_abc.as_slice());
-    let ok_abc = h_abc.ref.equals_str("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    let ok_abc =
+        h_abc
+            .ref
+            .equals_str(
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            );
     assumes ok_abc;
 
     let d_112 = sha512_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu");
     let h_112 = to_hex(d_112.as_slice());
-    let ok_112 = h_112.ref.equals_str("8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    let ok_112 =
+        h_112
+            .ref
+            .equals_str(
+                "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+            );
     assumes ok_112;
 
     var st = Sha512.new();
@@ -138,7 +178,12 @@ test blake3_official_multichunk_and_xof_vectors {
     let in1025 = make_blake3_input(1025);
     let xof1025 = blake3_xof(in1025.ref.as_slice(), 64);
     let hex1025 = to_hex(xof1025.ref.as_slice());
-    let ok1025 = hex1025.ref.equals_str("d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bf");
+    let ok1025 =
+        hex1025
+            .ref
+            .equals_str(
+                "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bf",
+            );
     assumes ok1025;
 
     let in2048 = make_blake3_input(2048);
@@ -156,9 +201,18 @@ test blake3_official_multichunk_and_xof_vectors {
     let in3072 = make_blake3_input(3072);
     var st = Blake3.new();
     let s3072 = in3072.ref.as_slice();
-    s3072.ref.slice(0, 777) match { c? => st.ref.update(c), null => assumes false };
-    s3072.ref.slice(777, 2100) match { c? => st.ref.update(c), null => assumes false };
-    s3072.ref.slice(2100, 3072) match { c? => st.ref.update(c), null => assumes false };
+    s3072.ref.slice(0, 777) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
+    s3072.ref.slice(777, 2100) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
+    s3072.ref.slice(2100, 3072) match {
+        c? => st.ref.update(c),
+        null => assumes false,
+    }
     let b3072 = st.ref.finalize();
     let h3072 = to_hex(b3072.as_slice());
     let ok3072 = h3072.ref.equals_str("b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2");
@@ -224,14 +278,20 @@ test hmac_sha256_rfc4231_vectors {
     assumes ok6;
 
     -- Constant-time verify pass and tamper rejection
-    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), tag4.as_slice()) ! { _ => { assumes false; } };
+    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), tag4.as_slice())! {
+        _ => {
+            assumes false;
+        },
+    }
     var bad_tag = tag4;
     bad_tag[31].* = bad_tag[31].*.wrapping_add(1);
     var rejected = false;
-    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), bad_tag.as_slice()) ! {
-        CryptoHashErr.TagMismatch => { rejected = true; },
+    hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), bad_tag.as_slice())! {
+        CryptoHashErr.TagMismatch => {
+            rejected = true;
+        },
         _ => {},
-    };
+    }
     assumes rejected;
 }
 
@@ -248,45 +308,47 @@ test hkdf_sha256_rfc5869_and_custom_allocator {
 
     -- Verify custom ArenaAllocator integration for HKDF expand and to_hex
     var arena = ArenaAllocator<>.new();
-    let okm = hkdf.ref.expand<.A = ArenaAllocator<>, .allocator = arena.ref>(info.ref.as_slice(), 42) ! {
+    let okm = hkdf.ref.expand<.A = ArenaAllocator<>, .allocator = arena.ref>(info.ref.as_slice(), 42)! {
         _ => {
             assumes false;
             Vec<u8, .A = ArenaAllocator<>, .allocator = arena.ref>.new()
         },
-    };
-    let okm_hex = to_hex<.A = ArenaAllocator<>, .allocator = arena.ref>(okm.ref.as_slice()) ! {
+    }
+    let okm_hex = to_hex<.A = ArenaAllocator<>, .allocator = arena.ref>(okm.ref.as_slice())! {
         _ => {
             assumes false;
             String<.A = ArenaAllocator<>, .allocator = arena.ref>.new()
         },
-    };
+    }
     let ok_okm = okm_hex.ref.equals_str("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
     assumes ok_okm;
 
     -- Reject output length > 255 * 32
     var too_long = false;
-    let _ = hkdf.ref.expand(info.ref.as_slice(), 8161) ! {
+    let _ = hkdf.ref.expand(info.ref.as_slice(), 8161)! {
         CryptoHashErr.InvalidOutputLength => {
             too_long = true;
             Vec<u8>.new()
         },
         _ => Vec<u8>.new(),
-    };
+    }
     assumes too_long;
 }
 
 test ct_eq_and_hex_roundtrip {
-    let parsed = from_hex("deadBEEF0123456789abcdef") ! {
+    let parsed = from_hex("deadBEEF0123456789abcdef")! {
         _ => {
             assumes false;
             Vec<u8>.new()
         },
-    };
+    }
     let encoded = to_hex(parsed.ref.as_slice());
     let ok_rt = encoded.ref.equals_str("deadbeef0123456789abcdef");
     assumes ok_rt;
 
-    let same_bytes = from_hex("deadbeef0123456789abcdef") ! { _ => Vec<u8>.new() };
+    let same_bytes = from_hex("deadbeef0123456789abcdef")! {
+        _ => Vec<u8>.new(),
+    }
     let eq1 = ct_eq(parsed.ref.as_slice(), same_bytes.ref.as_slice());
     assumes eq1;
 
@@ -295,23 +357,47 @@ test ct_eq_and_hex_roundtrip {
     let eq2 = ct_eq(parsed.ref.as_slice(), diff_bytes.ref.as_slice());
     assumes not eq2;
 
-    var odd_err = false;
-    let _ = from_hex("abc") ! {
-        CryptoHashErr.InvalidHexLength => {
-            odd_err = true;
-            Vec<u8>.new()
-        },
-        _ => Vec<u8>.new(),
-    };
-    assumes odd_err;
+    assumes from_hex("abc") matches error .InvalidHexLength;
+    assumes from_hex("zz") matches error .InvalidHexChar;
+    assumes from_hex("90é0a") matches error .InvalidHexChar;
+    assumes from_hex("").unwrap().ref.is_empty();
+}
 
-    var bad_ch = false;
-    let _ = from_hex("zz") ! {
-        CryptoHashErr.InvalidHexChar => {
-            bad_ch = true;
-            Vec<u8>.new()
+test hex_all_bytes_and_arena_identity {
+    let arena = ArenaAllocator.new();
+    var input = Array<u8, 256>.from_repeat(0u8);
+    for i in 0usize..256usize {
+        input[i].* = i'bitvec[0..8].as(u8);
+    }
+    let text = to_hex(input.ref.as_slice());
+    assumes text.ref.len() == 512usize;
+    let decoded: Vec<u8, .A = ArenaAllocator, .allocator = arena.ref> = from_hex<.A = ArenaAllocator, .allocator = arena.ref>(text.ref.as_str())! {
+        _ => {
+            assumes false;
+            return;
         },
-        _ => Vec<u8>.new(),
-    };
-    assumes bad_ch;
+    }
+    assumes ct_eq(input.ref.as_slice(), decoded.ref.as_slice());
+    assumes arena.ref.total_allocated() > 0usize;
+}
+
+test blake3_segmented_reads_across_block_and_chunk_boundaries {
+    let input = make_blake3_input(2049usize);
+    let bytes = input.ref.as_slice();
+    let expected = blake3_xof(bytes, 137usize);
+    var state = Blake3.new();
+    var pos = 0usize;
+    while pos < bytes.len() {
+        let end = if bytes.len() - pos > 64usize { pos + 64usize } else { bytes.len() }
+        state.ref.update(bytes.ref.slice(pos, end).unwrap());
+        pos = end;
+    }
+    let reader = state.ref.finalize_xof();
+    reader.ref.fill(Slice<u8>.empty());
+    let prefix = reader.ref.read_vec(63usize);
+    let tail = Array<u8, 74>.from_repeat(0u8);
+    reader.ref.fill(tail.ref.as_slice());
+    let output = expected.ref.as_slice();
+    assumes ct_eq(output.ref.slice(0usize, 63usize).unwrap(), prefix.ref.as_slice());
+    assumes ct_eq(output.ref.slice(63usize, 137usize).unwrap(), tail.ref.as_slice());
 }

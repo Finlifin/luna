@@ -1,30 +1,17 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
 use errors.CryptoHashErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
 
-static HEX_LOWER_DIGITS: Array<u8, 16> = [
-    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
-    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
-];
+const HEX_DIGITS: str = "0123456789abcdef";
 
-static HEX_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-      0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+pure fn hex_nibble(b: u8) -> !CryptoHashErr u8 {
+    b match {
+        48u8..=57u8 => b - 48u8,
+        65u8..=70u8 => b - 65u8 + 10u8,
+        97u8..=102u8 => b - 97u8 + 10u8,
+        _ => error CryptoHashErr.InvalidHexChar,
+    }
+}
 
 pub pure fn and32(a: u32, b: u32) -> u32 {
     builtin.math.bit_and(a, b)
@@ -67,17 +54,17 @@ pub pure fn or8(a: u8, b: u8) -> u8 {
 }
 
 pub fn usize_to_u64(n: usize) -> u64 {
-    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
+    u64.as(TryFrom<usize>).try_from(n)! {
+        _ => 0u64,
+    }
 }
 
 pub fn str_as_bytes(text: str) -> &text Slice<u8> {
     let len = text.len();
     return Slice<u8>.empty() while len == 0usize;
-    var local_s = text;
-    unsafe {
-        let addr = builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref));
-        Slice<u8>.from_raw_parts(addr, len)
-    }
+
+    -- Borrow exactly the initialized UTF-8 bytes, tied to the text view.
+    unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(text.ptr()), len) }
 }
 
 pub unsafe fn load_u32_be_raw(addr: usize) -> u32 {
@@ -171,56 +158,31 @@ pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
     diff64 == 0u64 and diff8 == 0u8
 }
 
-pub fn ct_eq_array(a: *Array<u8, N>, b: *Array<u8, N>) -> bool
-where
-    N: usize,
-{
+pub fn ct_eq_array(a: *Array<u8, N>, b: *Array<u8, N>) -> bool where N: usize {
     ct_eq(a.as_slice(), b.as_slice())
 }
 
-fn hex_lower_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(HEX_LOWER_DIGITS.as_ptr()) }
-}
-
-fn hex_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(HEX_DEC_LUT.as_ptr()) }
-}
-
-fn to_hex_inner(
-    bytes: Slice<u8>,
-) -> !AllocErr String<.A = A, .allocator = allocator>
+fn to_hex_inner(bytes: Slice<u8>) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let len = bytes.len();
-    let out_len = len.wrapping_mul(2usize);
-    var raw = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
-    if len > 0usize {
-        var src = bytes.ref.as_addr();
-        let src_end = src.wrapping_add(len);
-        var dst = raw.ref.as_addr();
-        let lut = hex_lower_lut_addr();
-        unsafe {
-            while src < src_end {
-                let b = builtin.mem.raw_read(u8, src);
-                let hi = builtin.mem.raw_read(u8, lut.wrapping_add(b.wrapping_shr(4u32).as(usize)));
-                let lo = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.math.bit_and(b, 0x0Fu8).as(usize)));
-                builtin.mem.raw_write(dst, hi);
-                builtin.mem.raw_write(dst.wrapping_add(1usize), lo);
-                src = src.wrapping_add(1usize);
-                dst = dst.wrapping_add(2usize);
-            }
-            raw.ref.set_len(out_len);
-        }
+    let size = bytes.len().checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
+    var raw = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(size)!;
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        let hi = b'bitvec[4..8].as(u8);
+        let lo = b'bitvec[0..4].as(u8);
+        raw.ref.try_push(HEX_DIGITS.byte(hi.as(u64)).unwrap())!;
+        raw.ref.try_push(HEX_DIGITS.byte(lo.as(u64)).unwrap())!;
     }
+
+    -- Each byte was taken from the ASCII alphabet above.
     unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(raw) }
 }
 
-pub fn to_hex(
-    bytes: Slice<u8>,
-) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+pub fn to_hex(bytes: Slice<u8>) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -229,39 +191,20 @@ where
     deliver_alloc<allocator>(to_hex_inner<.A = A, .allocator = allocator>(bytes))
 }
 
-pub fn from_hex(
-    hex: str,
-) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+pub fn from_hex(hex: str) -> !DecideAllocErr(allocator) !CryptoHashErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let bytes = str_as_bytes(hex);
-    let n = bytes.len();
-    if builtin.math.bit_and(n, 1usize) != 0usize {
-        return error CryptoHashErr.InvalidHexLength;
-    }
-    let out_len = n.wrapping_shr(1u32);
-    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
-    return out while out_len == 0usize;
-
-    var src = bytes.ref.as_addr();
-    let src_end = src.wrapping_add(n);
-    var dst = out.ref.as_addr();
-    let lut = hex_dec_lut_addr();
-    unsafe {
-        while src < src_end {
-            let hi = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
-            let lo = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
-            if or8(hi, lo) >= 16u8 {
-                return error CryptoHashErr.InvalidHexChar;
-            }
-            builtin.mem.raw_write(dst, or8(hi.wrapping_shl(4u32), lo));
-            src = src.wrapping_add(2usize);
-            dst = dst.wrapping_add(1usize);
-        }
-        out.ref.set_len(out_len);
+    let n = hex.len();
+    return error CryptoHashErr.InvalidHexLength while n % 2usize != 0usize;
+    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(n / 2usize)!;
+    for i in 0usize..(n / 2usize) {
+        let offset = i * 2usize;
+        let hi = hex_nibble(hex.byte(offset.as(u64)).unwrap())!;
+        let lo = hex_nibble(hex.byte((offset + 1usize).as(u64)).unwrap())!;
+        out.ref.push((hi'bitvec[0..4] ++ lo'bitvec[0..4]).as(u8))!;
     }
     out
 }
