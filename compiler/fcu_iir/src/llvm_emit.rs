@@ -6783,7 +6783,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if pat.is_none() || pat.index() >= ctx.unit.patterns.len() {
             return Ok(());
         }
-        let unwrap_ptr = |ty: TermId, ptr_flag: bool| -> (TermId, bool) {
+        let unwrap_ptr = |mut ty: TermId, ptr_flag: bool| -> (TermId, bool) {
+            while let TermData::Computation { result, .. } = self.fcu.pool.view(ty) {
+                ty = result;
+            }
             if ptr_flag {
                 (ty, true)
             } else if let TermData::Pointer(inner) = self.fcu.pool.view(ty) {
@@ -7199,34 +7202,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     );
                     return Ok(());
                 }
-                let args: Vec<TermId> = match self.fcu.pool.view(eff_ty_term) {
-                    TermData::Nominal { args, .. } => args.into_iter().collect(),
-                    _ => Vec::new(),
-                };
                 let inner_llvm_ty = self.lower_type(eff_ty_term);
-                let (tag_val, tag_ty) = if enum_has_payload(self.fcu, declaration, &args) {
-                    let tty = match lower_term_to_physical_type(self.fcu, eff_ty_term) {
-                        PhysicalLlvmType::Struct { fields: sf, .. } if !sf.is_empty() => {
-                            self.intern_physical_type(&sf[0])
-                        }
-                        _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
-                    };
-                    let t = if is_ptr {
-                        let tptr =
-                            self.sink
-                                .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
-                        self.sink.build_load(tty, tptr, "ev_tag")
-                    } else {
-                        self.sink.build_extract_value(scrut_val, 0, "ev_tag")
-                    };
-                    (t, tty)
-                } else {
-                    let t = if is_ptr {
-                        self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
-                    } else {
-                        scrut_val
-                    };
-                    (t, inner_llvm_ty)
+                let eff_phys = lower_term_to_physical_type(self.fcu, eff_ty_term);
+                let (tag_val, tag_ty) = match eff_phys {
+                    PhysicalLlvmType::Struct { ref fields, .. } if !fields.is_empty() => {
+                        let tty = self.intern_physical_type(&fields[0]);
+                        let t = if is_ptr {
+                            let tptr =
+                                self.sink
+                                    .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
+                            self.sink.build_load(tty, tptr, "ev_tag")
+                        } else {
+                            self.sink.build_extract_value(scrut_val, 0, "ev_tag")
+                        };
+                        (t, tty)
+                    }
+                    _ => {
+                        let t = if is_ptr {
+                            self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                        } else {
+                            scrut_val
+                        };
+                        (t, inner_llvm_ty)
+                    }
                 };
                 let exp = self.sink.const_int(tag_ty, index as u64, false);
                 let eq = self.sink.build_icmp(LlvmCmpPred::Eq, tag_val, exp, "ev_eq");
@@ -7287,31 +7285,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
                 };
-                let has_pay = enum_has_payload(self.fcu, declaration, &args);
+                let eff_phys = lower_term_to_physical_type(self.fcu, eff_ty_term);
+                let has_pay = enum_has_payload(self.fcu, declaration, &args)
+                    || matches!(eff_phys, PhysicalLlvmType::Struct { ref fields, .. } if fields.len() >= 2);
                 let inner_llvm_ty = self.lower_type(eff_ty_term);
-                let (tag_val, tag_ty) = if has_pay {
-                    let tty = match lower_term_to_physical_type(self.fcu, eff_ty_term) {
-                        PhysicalLlvmType::Struct { fields: sf, .. } if !sf.is_empty() => {
-                            self.intern_physical_type(&sf[0])
-                        }
-                        _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
-                    };
-                    let t = if is_ptr {
-                        let tptr =
-                            self.sink
-                                .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
-                        self.sink.build_load(tty, tptr, "ev_tag")
-                    } else {
-                        self.sink.build_extract_value(scrut_val, 0, "ev_tag")
-                    };
-                    (t, tty)
-                } else {
-                    let t = if is_ptr {
-                        self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
-                    } else {
-                        scrut_val
-                    };
-                    (t, inner_llvm_ty)
+                let (tag_val, tag_ty) = match eff_phys {
+                    PhysicalLlvmType::Struct { ref fields, .. } if !fields.is_empty() => {
+                        let tty = self.intern_physical_type(&fields[0]);
+                        let t = if is_ptr {
+                            let tptr =
+                                self.sink
+                                    .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
+                            self.sink.build_load(tty, tptr, "ev_tag")
+                        } else {
+                            self.sink.build_extract_value(scrut_val, 0, "ev_tag")
+                        };
+                        (t, tty)
+                    }
+                    _ => {
+                        let t = if is_ptr {
+                            self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                        } else {
+                            scrut_val
+                        };
+                        (t, inner_llvm_ty)
+                    }
                 };
                 let exp = self.sink.const_int(tag_ty, index as u64, false);
                 let eq = self.sink.build_icmp(LlvmCmpPred::Eq, tag_val, exp, "ev_eq");

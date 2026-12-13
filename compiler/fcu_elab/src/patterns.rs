@@ -2487,8 +2487,11 @@ fn try_elaborate_case_view_pattern(
 
 fn unwrap_enum_scrutinee(
     pool: &semantic_pool::SemanticPool,
-    scrutinee: TermId,
+    mut scrutinee: TermId,
 ) -> Option<(DeclId, SmallVec<[TermId; 4]>, bool)> {
+    while let TermData::Computation { result, .. } = pool.view(scrutinee) {
+        scrutinee = result;
+    }
     match pool.view(scrutinee) {
         TermData::Nominal { decl, args } => Some((decl, args.into_iter().collect(), false)),
         TermData::Pointer(inner) => match pool.view(inner) {

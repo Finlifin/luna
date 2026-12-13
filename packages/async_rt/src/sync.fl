@@ -1,19 +1,19 @@
 use builtin.atomics.{atomic_fetch_sub, atomic_load, atomic_store, atomic_swap};
-use builtin.mem.{MaybeUninit, align_of, raw_ptr, raw_read, raw_write, size_of};
+use builtin.mem.{MaybeUninit, align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of};
 use builtin.{
     ASYNC_SLOT_CANCELLED,
     ASYNC_SLOT_COMPLETED,
     ASYNC_SLOT_PENDING,
     ASYNC_SLOT_TAKEN,
-    ASYNC_WAITER_DONE,
     AsyncRuntimeOps,
     AsyncSlot,
     AsyncSlotHeader,
     Await,
+    SyncWaitNode,
     async_slot_alloc,
+    async_slot_cancel,
     async_slot_complete,
 };
-use combinators.yield_now;
 use std.collections.VecDeque;
 use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
 use std.prelude.*;
@@ -32,6 +32,202 @@ pub enum ChannelErr {
 }
 
 derive Clone, Copy, Eq, Debug for ChannelErr;
+
+{-
+    Error variants for cooperative async `Semaphore`.
+-}
+pub enum SemaphoreErr {
+    Closed,
+    NoPermits,
+}
+
+derive Clone, Copy, Eq, Debug for SemaphoreErr;
+
+{-
+    Error variants for cooperative async `Barrier` (broken propagation prevents
+    N-1 deadlock when a waiting task is cancelled).
+-}
+pub enum BarrierErr {
+    Broken,
+}
+
+derive Clone, Copy, Eq, Debug for BarrierErr;
+
+-- ── Zero-Allocation Intrusive Wait Queue ─────────────────────────────────────
+
+struct IntrusiveWaitQueue {
+    head: usize,
+    tail: usize,
+}
+
+impl IntrusiveWaitQueue {
+    fn new() -> Self {
+        IntrusiveWaitQueue { head: 0usize, tail: 0usize }
+    }
+
+    fn is_empty(*self) -> bool {
+        self.head.* == 0usize
+    }
+
+    fn push_back(*self, node_addr: usize) {
+        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) };
+        let old_tail = self.tail.*;
+        node.set_prev(old_tail);
+        node.set_next(0usize);
+        if old_tail == 0usize {
+            self.head.* = node_addr;
+            self.tail.* = node_addr;
+        } else {
+            let tail_node = unsafe { raw_ptr(SyncWaitNode, old_tail) };
+            tail_node.set_next(node_addr);
+            self.tail.* = node_addr;
+        }
+    }
+
+    fn unlink(*self, node_addr: usize) {
+        if node_addr == 0usize {
+            return;
+        }
+        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) };
+        let prev = node.prev_addr();
+        let next = node.next_addr();
+        let is_head = self.head.* == node_addr;
+        let is_tail = self.tail.* == node_addr;
+        if not is_head and not is_tail and prev == 0usize and next == 0usize {
+            return;
+        }
+        if prev != 0usize {
+            let pn = unsafe { raw_ptr(SyncWaitNode, prev) };
+            pn.set_next(next);
+        } else if is_head {
+            self.head.* = next;
+        }
+        if next != 0usize {
+            let nn = unsafe { raw_ptr(SyncWaitNode, next) };
+            nn.set_prev(prev);
+        } else if is_tail {
+            self.tail.* = prev;
+        }
+        node.set_prev(0usize);
+        node.set_next(0usize);
+    }
+
+    fn pop_front_addr(*self) -> usize {
+        let h = self.head.*;
+        if h == 0usize {
+            return 0usize;
+        }
+        self.unlink(h);
+        h
+    }
+
+    fn wake_one(*self) -> bool {
+        while true {
+            let addr = self.pop_front_addr();
+            if addr == 0usize {
+                return false;
+            }
+            let node = unsafe { raw_ptr(SyncWaitNode, addr) };
+            if node.wake() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn wake_all(*self) {
+        while true {
+            let addr = self.pop_front_addr();
+            if addr == 0usize {
+                return;
+            }
+            let node = unsafe { raw_ptr(SyncWaitNode, addr) };
+            let _ = node.wake();
+        }
+    }
+}
+
+{-
+    Stack-resident RAII guard that guarantees O(1) unlinking of a parked
+    `SyncWaitNode` if the waiting task is cancelled via OSDCU.
+-}
+struct WaitQueueGuard {
+    queue_addr: usize,
+    node_addr: usize,
+}
+
+impl Drop for WaitQueueGuard {
+    fn drop(*self) {
+        let q_addr = self.queue_addr.*;
+        let n_addr = self.node_addr.*;
+        if q_addr != 0usize and n_addr != 0usize {
+            self.queue_addr.* = 0usize;
+            self.node_addr.* = 0usize;
+            let q = unsafe { raw_ptr(IntrusiveWaitQueue, q_addr) };
+            q.unlink(n_addr);
+        }
+    }
+}
+
+fn park_on_queue(q: *IntrusiveWaitQueue, payload: usize) -> #AsyncRuntimeOps void {
+    var waiter = SyncWaitNode.new(payload);
+    let q_addr = unsafe { ptr_addr(q) };
+    let n_addr = unsafe { ptr_addr(waiter.ref) };
+    q.push_back(n_addr);
+    var guard = WaitQueueGuard {
+        queue_addr: q_addr,
+        node_addr: n_addr,
+    };
+    AsyncRuntimeOps.park_wait_node(n_addr)#;
+    guard.queue_addr = 0usize;
+    guard.node_addr = 0usize;
+    q.unlink(n_addr);
+}
+
+-- ── Low-Level Box Helpers ────────────────────────────────────────────────────
+
+fn alloc_box(val: T) -> usize
+where
+    T,
+{
+    let sz = size_of(T);
+    let al = align_of(T);
+    let eff_sz = if sz == 0 { 1usize } else { sz };
+    let eff_al = if al == 0 { 1usize } else { al };
+    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
+        l? => l,
+        null => builtin.control.runtime_abort(),
+    };
+    let block = SystemAllocator.default.allocate(layout)! {
+        _ => builtin.control.runtime_abort(),
+    };
+    let addr = block.address();
+    unsafe {
+        raw_write(addr, val);
+    }
+    addr
+}
+
+fn free_box(comptime T: Type, addr: usize) {
+    if addr == 0 {
+        return;
+    }
+    let val = unsafe { raw_read(T, addr) };
+    let _ = val;
+    let sz = size_of(T);
+    let al = align_of(T);
+    let eff_sz = if sz == 0 { 1usize } else { sz };
+    let eff_al = if al == 0 { 1usize } else { al };
+    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
+        l? => l,
+        null => return,
+    };
+    unsafe {
+        SystemAllocator
+            .default
+            .deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
 
 -- ── Oneshot<T> ───────────────────────────────────────────────────────────────
 
@@ -78,7 +274,6 @@ where
         let hdr = unsafe { raw_ptr(AsyncSlotHeader, addr) };
         let refs = unsafe { atomic_load(hdr.refs_ptr(), ORDER_ACQUIRE) };
         if refs <= 1 {
-            -- Receiver already dropped: drop `value` and release the slot.
             let _ = value;
             let prev = unsafe { atomic_fetch_sub(hdr.refs_ptr(), 1usize, ORDER_ACQ_REL) };
             if prev == 1 {
@@ -99,22 +294,8 @@ where
         if addr == 0 {
             return;
         }
-        self.slot_addr.* = 0;
-        let hdr = unsafe { raw_ptr(AsyncSlotHeader, addr) };
-        unsafe {
-            atomic_store(hdr.state_ptr(), ASYNC_SLOT_CANCELLED, ORDER_RELEASE);
-        }
-        let waiter =
-            unsafe { atomic_swap(hdr.waiter_ptr(), ASYNC_WAITER_DONE, ORDER_ACQ_REL) };
-        if waiter != 0 and waiter != ASYNC_WAITER_DONE {
-            let wake = hdr.wake_fn.*;
-            let wake_ctx = hdr.wake_ctx.*;
-            wake(wake_ctx, waiter);
-        }
-        let prev = unsafe { atomic_fetch_sub(hdr.refs_ptr(), 1usize, ORDER_ACQ_REL) };
-        if prev == 1 {
-            free_oneshot_slot(addr);
-        }
+        self.slot_addr.* = 0usize;
+        async_slot_cancel(addr);
     }
 }
 
@@ -122,6 +303,10 @@ impl OneshotReceiver<T>
 where
     T,
 {
+    pub fn slot_addr(*self) -> usize {
+        self.slot_addr.*
+    }
+
     pub fn recv(self) -> #AsyncRuntimeOps !ChannelErr T {
         let addr = self.slot_addr;
         builtin.mem.forget(self);
@@ -164,7 +349,7 @@ where
         if addr == 0 {
             return;
         }
-        self.slot_addr.* = 0;
+        self.slot_addr.* = 0usize;
         let slot = unsafe { raw_ptr(AsyncSlot<T>, addr) };
         let prev = unsafe { atomic_fetch_sub(slot.header.refs_ptr(), 1usize, ORDER_ACQ_REL) };
         if prev == 1 {
@@ -180,7 +365,87 @@ where
     }
 }
 
--- ── Bounded Cooperative Channel<T> ───────────────────────────────────────────
+-- ── Zero-Busy-Wait Cooperative Channel<T> (Bounded + Rendezvous cap == 0) ────
+
+struct RendezvousSendNode
+where
+    T,
+{
+    waiter: SyncWaitNode,
+    value: MaybeUninit<T>,
+    delivered: bool,
+}
+
+struct RendezvousSendGuard
+where
+    T,
+{
+    queue_addr: usize,
+    node_addr: usize,
+}
+
+impl Drop for RendezvousSendGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let q_addr = self.queue_addr.*;
+        let n_addr = self.node_addr.*;
+        if q_addr != 0usize and n_addr != 0usize {
+            self.queue_addr.* = 0usize;
+            self.node_addr.* = 0usize;
+            let q = unsafe { raw_ptr(IntrusiveWaitQueue, q_addr) };
+            q.unlink(n_addr);
+            let rn = unsafe { raw_ptr(RendezvousSendNode<T>, n_addr) };
+            if not rn.delivered.* {
+                rn.delivered.* = true;
+                unsafe {
+                    rn.value.assume_init_drop();
+                }
+            }
+        }
+    }
+}
+
+struct RendezvousRecvNode
+where
+    T,
+{
+    waiter: SyncWaitNode,
+    value: MaybeUninit<T>,
+    received: bool,
+}
+
+struct RendezvousRecvGuard
+where
+    T,
+{
+    queue_addr: usize,
+    node_addr: usize,
+}
+
+impl Drop for RendezvousRecvGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let q_addr = self.queue_addr.*;
+        let n_addr = self.node_addr.*;
+        if q_addr != 0usize and n_addr != 0usize {
+            self.queue_addr.* = 0usize;
+            self.node_addr.* = 0usize;
+            let q = unsafe { raw_ptr(IntrusiveWaitQueue, q_addr) };
+            q.unlink(n_addr);
+            let rn = unsafe { raw_ptr(RendezvousRecvNode<T>, n_addr) };
+            if rn.received.* {
+                rn.received.* = false;
+                unsafe {
+                    rn.value.assume_init_drop();
+                }
+            }
+        }
+    }
+}
 
 struct ChannelState
 where
@@ -190,49 +455,8 @@ where
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
-}
-
-fn alloc_box(val: T) -> usize
-where
-    T,
-{
-    let sz = size_of(T);
-    let al = align_of(T);
-    let eff_sz = if sz == 0 { 1usize } else { sz };
-    let eff_al = if al == 0 { 1usize } else { al };
-    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
-        l? => l,
-        null => builtin.control.runtime_abort(),
-    };
-    let block = SystemAllocator.default.allocate(layout)! {
-        _ => builtin.control.runtime_abort(),
-    };
-    let addr = block.address();
-    unsafe {
-        raw_write(addr, val);
-    }
-    addr
-}
-
-fn free_box(comptime T: Type, addr: usize) {
-    if addr == 0 {
-        return;
-    }
-    let val = unsafe { raw_read(T, addr) };
-    let _ = val;
-    let sz = size_of(T);
-    let al = align_of(T);
-    let eff_sz = if sz == 0 { 1usize } else { sz };
-    let eff_al = if al == 0 { 1usize } else { al };
-    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
-        l? => l,
-        null => return,
-    };
-    unsafe {
-        SystemAllocator
-            .default
-            .deallocate(RawBlock.from_raw_parts(addr, layout));
-    }
+    send_waiters: IntrusiveWaitQueue,
+    recv_waiters: IntrusiveWaitQueue,
 }
 
 pub struct Sender
@@ -249,16 +473,23 @@ where
     state_addr: usize,
 }
 
+{-
+    Creates a cooperative MPSC/bounded channel.
+    - `capacity > 0`: bounded FIFO ring with zero-busy-wait backpressure.
+    - `capacity == 0`: unbuffered rendezvous channel with direct stack-to-stack
+      handoff and zero heap allocation per transfer.
+-}
 pub fn channel(capacity: usize) -> Tuple<Sender<T>, Receiver<T>>
 where
     T,
 {
-    let cap = if capacity == 0 { 1usize } else { capacity };
     let st = ChannelState<T> {
         buf: VecDeque<T>.new(),
-        capacity: cap,
+        capacity: capacity,
         senders: 1,
         receiver_alive: true,
+        send_waiters: IntrusiveWaitQueue.new(),
+        recv_waiters: IntrusiveWaitQueue.new(),
     };
     let addr = alloc_box<ChannelState<T>>(st);
     (Sender<T> { state_addr: addr }, Receiver<T> { state_addr: addr })
@@ -281,6 +512,22 @@ where
             let _ = value;
             return error ChannelErr.Closed;
         }
+        if st.capacity.* == 0usize {
+            -- Rendezvous direct handoff if a receiver is already parked!
+            while true {
+                let r_addr = st.recv_waiters.pop_front_addr();
+                if r_addr == 0usize {
+                    let _ = value;
+                    return error ChannelErr.Full;
+                }
+                let rnode = unsafe { raw_ptr(RendezvousRecvNode<T>, r_addr) };
+                if rnode.waiter.wake() {
+                    let _ = unsafe { rnode.value.write(value) };
+                    rnode.received.* = true;
+                    return;
+                }
+            }
+        }
         if st.buf.len() >= st.capacity.* {
             let _ = value;
             return error ChannelErr.Full;
@@ -288,12 +535,57 @@ where
         st.buf.push_back(value)! {
             _ => builtin.control.runtime_abort(),
         };
+        let _ = st.recv_waiters.wake_one();
     }
 
     pub fn send(*self, value: T) -> #AsyncRuntimeOps !ChannelErr void {
         let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        if st.capacity.* == 0usize {
+            if not st.receiver_alive.* {
+                let _ = value;
+                return error ChannelErr.Closed;
+            }
+            -- Try immediate handoff to a waiting receiver.
+            while true {
+                let r_addr = st.recv_waiters.pop_front_addr();
+                if r_addr == 0usize {
+                    break;
+                }
+                let rnode = unsafe { raw_ptr(RendezvousRecvNode<T>, r_addr) };
+                if rnode.waiter.wake() {
+                    let _ = unsafe { rnode.value.write(value) };
+                    rnode.received.* = true;
+                    return;
+                }
+            }
+            -- Park on stack-resident `RendezvousSendNode` until a receiver takes `value` or closes.
+            var snode = RendezvousSendNode<T> {
+                waiter: SyncWaitNode.new(0usize),
+                value: MaybeUninit<T>.new(value),
+                delivered: false,
+            };
+            let q_addr = unsafe { ptr_addr(st.send_waiters) };
+            let n_addr = unsafe { ptr_addr(snode.ref) };
+            st.send_waiters.push_back(n_addr);
+            var guard = RendezvousSendGuard<T> {
+                queue_addr: q_addr,
+                node_addr: n_addr,
+            };
+            AsyncRuntimeOps.park_wait_node(n_addr)#;
+            guard.queue_addr = 0usize;
+            guard.node_addr = 0usize;
+            st.send_waiters.unlink(n_addr);
+            if snode.delivered {
+                return;
+            }
+            unsafe {
+                snode.value.assume_init_drop();
+            }
+            return error ChannelErr.Closed;
+        }
+
         while st.receiver_alive.* and st.buf.len() >= st.capacity.* {
-            yield_now()#;
+            park_on_queue(st.send_waiters, 0usize)#;
         }
         if not st.receiver_alive.* {
             let _ = value;
@@ -302,6 +594,7 @@ where
         st.buf.push_back(value)! {
             _ => builtin.control.runtime_abort(),
         };
+        let _ = st.recv_waiters.wake_one();
     }
 }
 
@@ -314,13 +607,16 @@ where
         if addr == 0 {
             return;
         }
-        self.state_addr.* = 0;
+        self.state_addr.* = 0usize;
         let st = unsafe { raw_ptr(ChannelState<T>, addr) };
         if st.senders.* > 0 {
             st.senders.* -= 1;
         }
-        if st.senders.* == 0 and not st.receiver_alive.* {
-            free_box(ChannelState<T>, addr);
+        if st.senders.* == 0 {
+            st.recv_waiters.wake_all();
+            if not st.receiver_alive.* {
+                free_box(ChannelState<T>, addr);
+            }
         }
     }
 }
@@ -331,8 +627,27 @@ where
 {
     pub fn try_recv(*self) -> !ChannelErr T {
         let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        if st.capacity.* == 0usize {
+            while true {
+                let s_addr = st.send_waiters.pop_front_addr();
+                if s_addr == 0usize {
+                    if st.senders.* == 0 {
+                        return error ChannelErr.Closed;
+                    }
+                    return error ChannelErr.Empty;
+                }
+                let snode = unsafe { raw_ptr(RendezvousSendNode<T>, s_addr) };
+                if snode.waiter.wake() {
+                    snode.delivered.* = true;
+                    return unsafe { snode.value.assume_init_read() };
+                }
+            }
+        }
         st.buf.pop_front() match {
-            v? => v,
+            v? => {
+                let _ = st.send_waiters.wake_one();
+                v
+            },
             null => {
                 if st.senders.* == 0 {
                     error ChannelErr.Closed
@@ -345,14 +660,55 @@ where
 
     pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T {
         let st = unsafe { raw_ptr(ChannelState<T>, self.state_addr.*) };
+        if st.capacity.* == 0usize {
+            -- Try immediate handoff from a waiting sender.
+            while true {
+                let s_addr = st.send_waiters.pop_front_addr();
+                if s_addr == 0usize {
+                    break;
+                }
+                let snode = unsafe { raw_ptr(RendezvousSendNode<T>, s_addr) };
+                if snode.waiter.wake() {
+                    snode.delivered.* = true;
+                    return unsafe { snode.value.assume_init_read() };
+                }
+            }
+            if st.senders.* == 0 {
+                return error ChannelErr.Closed;
+            }
+            var rnode = RendezvousRecvNode<T> {
+                waiter: SyncWaitNode.new(0usize),
+                value: unsafe { MaybeUninit<T>.uninit() },
+                received: false,
+            };
+            let q_addr = unsafe { ptr_addr(st.recv_waiters) };
+            let n_addr = unsafe { ptr_addr(rnode.ref) };
+            st.recv_waiters.push_back(n_addr);
+            var guard = RendezvousRecvGuard<T> {
+                queue_addr: q_addr,
+                node_addr: n_addr,
+            };
+            AsyncRuntimeOps.park_wait_node(n_addr)#;
+            guard.queue_addr = 0usize;
+            guard.node_addr = 0usize;
+            st.recv_waiters.unlink(n_addr);
+            if rnode.received {
+                return unsafe { rnode.value.assume_init_read() };
+            }
+            return error ChannelErr.Closed;
+        }
+
         while true {
             st.buf.pop_front() match {
-                v? => return v,
+                v? => {
+                    let _ = st.send_waiters.wake_one();
+                    return v;
+                },
                 null => {
                     if st.senders.* == 0 {
                         return error ChannelErr.Closed;
                     }
-                    yield_now()#;
+                    park_on_queue(st.recv_waiters, 0usize)#;
                 },
             }
         }
@@ -369,22 +725,24 @@ where
         if addr == 0 {
             return;
         }
-        self.state_addr.* = 0;
+        self.state_addr.* = 0usize;
         let st = unsafe { raw_ptr(ChannelState<T>, addr) };
         st.receiver_alive.* = false;
+        st.send_waiters.wake_all();
         if st.senders.* == 0 {
             free_box(ChannelState<T>, addr);
         }
     }
 }
 
--- ── Cooperative AsyncMutex<T> ────────────────────────────────────────────────
+-- ── Zero-Busy-Wait Cooperative AsyncMutex<T> ─────────────────────────────────
 
 pub struct AsyncMutex
 where
     T,
 {
     locked: bool,
+    waiters: IntrusiveWaitQueue,
     value: T,
 }
 
@@ -402,13 +760,22 @@ where
     pub fn new(value: T) -> Self {
         AsyncMutex<T> {
             locked: false,
+            waiters: IntrusiveWaitQueue.new(),
             value: value,
         }
     }
 
+    pub fn try_lock(*self) -> &self ?AsyncMutexGuard<T> {
+        if self.locked.* {
+            return null;
+        }
+        self.locked.* = true;
+        AsyncMutexGuard<T> { mutex_ptr: self }
+    }
+
     pub fn lock(*self) -> #AsyncRuntimeOps &self AsyncMutexGuard<T> {
         while self.locked.* {
-            yield_now()#;
+            park_on_queue(self.waiters, 0usize)#;
         }
         self.locked.* = true;
         AsyncMutexGuard<T> { mutex_ptr: self }
@@ -432,5 +799,395 @@ where
     fn drop(*self) {
         let m = self.mutex_ptr.*;
         m.locked.* = false;
+        let _ = m.waiters.wake_one();
+    }
+}
+
+-- ── Zero-Busy-Wait Writer-Fair AsyncRwLock<T> ────────────────────────────────
+
+const RW_WAITER_READ: usize = 1usize;
+const RW_WAITER_WRITE: usize = 2usize;
+
+pub struct AsyncRwLock
+where
+    T,
+{
+    readers: usize,
+    writer_active: bool,
+    waiters: IntrusiveWaitQueue,
+    value: T,
+}
+
+pub struct AsyncRwLockReadGuard
+where
+    T,
+{
+    lock_ptr: *AsyncRwLock<T>,
+}
+
+pub struct AsyncRwLockWriteGuard
+where
+    T,
+{
+    lock_ptr: *AsyncRwLock<T>,
+}
+
+fn rwlock_wake_eligible(rw: *AsyncRwLock<T>)
+where
+    T,
+{
+    if rw.writer_active.* {
+        return;
+    }
+    -- Peek head waiter: if it's a writer and readers == 0, wake that single writer;
+    -- if it's a reader, wake all consecutive leading readers (writer-fair FIFO!).
+    while true {
+        let h_addr = rw.waiters.head.*;
+        if h_addr == 0usize {
+            return;
+        }
+        let h_node = unsafe { raw_ptr(SyncWaitNode, h_addr) };
+        let kind = h_node.payload();
+        if kind == RW_WAITER_WRITE {
+            if rw.readers.* == 0usize {
+                let _ = rw.waiters.wake_one();
+            }
+            return;
+        }
+        let _ = rw.waiters.pop_front_addr();
+        let _ = h_node.wake();
+    }
+}
+
+impl AsyncRwLock<T>
+where
+    T,
+{
+    pub fn new(value: T) -> Self {
+        AsyncRwLock<T> {
+            readers: 0usize,
+            writer_active: false,
+            waiters: IntrusiveWaitQueue.new(),
+            value: value,
+        }
+    }
+
+    pub fn read(*self) -> #AsyncRuntimeOps &self AsyncRwLockReadGuard<T> {
+        while self.writer_active.* or not self.waiters.is_empty() {
+            park_on_queue(self.waiters, RW_WAITER_READ)#;
+            if not self.writer_active.* {
+                break;
+            }
+        }
+        self.readers.* += 1usize;
+        AsyncRwLockReadGuard<T> { lock_ptr: self }
+    }
+
+    pub fn write(*self) -> #AsyncRuntimeOps &self AsyncRwLockWriteGuard<T> {
+        while self.writer_active.* or self.readers.* > 0usize {
+            park_on_queue(self.waiters, RW_WAITER_WRITE)#;
+        }
+        self.writer_active.* = true;
+        AsyncRwLockWriteGuard<T> { lock_ptr: self }
+    }
+}
+
+impl AsyncRwLockReadGuard<T>
+where
+    T,
+{
+    pub fn get(*self) -> &self.* *T {
+        let l = self.lock_ptr.*;
+        l.value
+    }
+}
+
+impl Drop for AsyncRwLockReadGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let l = self.lock_ptr.*;
+        if l.readers.* > 0usize {
+            l.readers.* -= 1usize;
+        }
+        if l.readers.* == 0usize {
+            rwlock_wake_eligible<T>(l);
+        }
+    }
+}
+
+impl AsyncRwLockWriteGuard<T>
+where
+    T,
+{
+    pub fn get(*self) -> &self.* *T {
+        let l = self.lock_ptr.*;
+        l.value
+    }
+}
+
+impl Drop for AsyncRwLockWriteGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        let l = self.lock_ptr.*;
+        l.writer_active.* = false;
+        rwlock_wake_eligible<T>(l);
+    }
+}
+
+-- ── Zero-Busy-Wait Cooperative Semaphore ─────────────────────────────────────
+
+pub struct Semaphore {
+    permits: usize,
+    closed: bool,
+    waiters: IntrusiveWaitQueue,
+}
+
+pub struct SemaphorePermit {
+    sem_ptr: *Semaphore,
+    count: usize,
+}
+
+impl Semaphore {
+    pub fn new(permits: usize) -> Self {
+        Semaphore {
+            permits: permits,
+            closed: false,
+            waiters: IntrusiveWaitQueue.new(),
+        }
+    }
+
+    pub fn available_permits(*self) -> usize {
+        self.permits.*
+    }
+
+    pub fn close(*self) {
+        self.closed.* = true;
+        self.waiters.wake_all();
+    }
+
+    pub fn add_permits(*self, n: usize) {
+        self.permits.* += n;
+        var woke: usize = 0usize;
+        while woke < n {
+            if not self.waiters.wake_one() {
+                break;
+            }
+            woke += 1usize;
+        }
+    }
+
+    pub fn try_acquire(*self) -> !SemaphoreErr &self SemaphorePermit {
+        if self.closed.* {
+            return error SemaphoreErr.Closed;
+        }
+        if self.permits.* == 0usize {
+            return error SemaphoreErr.NoPermits;
+        }
+        self.permits.* -= 1usize;
+        SemaphorePermit { sem_ptr: self, count: 1usize }
+    }
+
+    pub fn acquire(*self) -> #AsyncRuntimeOps !SemaphoreErr &self SemaphorePermit {
+        while not self.closed.* and self.permits.* == 0usize {
+            park_on_queue(self.waiters, 1usize)#;
+        }
+        if self.closed.* {
+            return error SemaphoreErr.Closed;
+        }
+        self.permits.* -= 1usize;
+        SemaphorePermit { sem_ptr: self, count: 1usize }
+    }
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(*self) {
+        let cnt = self.count.*;
+        if cnt > 0usize {
+            self.count.* = 0usize;
+            let s = self.sem_ptr.*;
+            s.add_permits(cnt);
+        }
+    }
+}
+
+-- ── Cooperative Barrier with Broken-Barrier Propagation ──────────────────────
+
+pub struct BarrierWaitResult {
+    leader: bool,
+}
+
+derive Clone, Copy, Eq, Debug for BarrierWaitResult;
+
+impl BarrierWaitResult {
+    pub pure fn is_leader(self) -> bool {
+        self.leader
+    }
+}
+
+pub struct Barrier {
+    parties: usize,
+    arrived: usize,
+    generation: u64,
+    broken: bool,
+    waiters: IntrusiveWaitQueue,
+}
+
+struct BarrierCancelGuard {
+    barrier_addr: usize,
+    armed: bool,
+}
+
+impl Drop for BarrierCancelGuard {
+    fn drop(*self) {
+        if self.armed.* and self.barrier_addr.* != 0usize {
+            self.armed.* = false;
+            let b = unsafe { raw_ptr(Barrier, self.barrier_addr.*) };
+            b.broken.* = true;
+            b.waiters.wake_all();
+        }
+    }
+}
+
+impl Barrier {
+    pub fn new(parties: usize) -> Self {
+        let p = if parties == 0usize { 1usize } else { parties };
+        Barrier {
+            parties: p,
+            arrived: 0usize,
+            generation: 0u64,
+            broken: false,
+            waiters: IntrusiveWaitQueue.new(),
+        }
+    }
+
+    pub fn is_broken(*self) -> bool {
+        self.broken.*
+    }
+
+    pub fn wait(*self) -> #AsyncRuntimeOps !BarrierErr BarrierWaitResult {
+        if self.broken.* {
+            return error BarrierErr.Broken;
+        }
+        let my_gen = self.generation.*;
+        self.arrived.* += 1usize;
+        if self.arrived.* >= self.parties.* {
+            self.arrived.* = 0usize;
+            self.generation.* += 1u64;
+            self.waiters.wake_all();
+            return BarrierWaitResult { leader: true };
+        }
+        var cancel_guard = BarrierCancelGuard {
+            barrier_addr: unsafe { ptr_addr(self) },
+            armed: true,
+        };
+        while not self.broken.* and self.generation.* == my_gen {
+            park_on_queue(self.waiters, 0usize)#;
+        }
+        cancel_guard.armed = false;
+        if self.broken.* {
+            return error BarrierErr.Broken;
+        }
+        BarrierWaitResult { leader: false }
+    }
+}
+
+-- ── Cooperative Async OnceCell<T> ────────────────────────────────────────────
+
+pub struct OnceCell
+where
+    T,
+{
+    initialized: bool,
+    initializing: bool,
+    waiters: IntrusiveWaitQueue,
+    value: MaybeUninit<T>,
+}
+
+struct OnceInitGuard
+where
+    T,
+{
+    cell_addr: usize,
+    armed: bool,
+}
+
+impl Drop for OnceInitGuard<T>
+where
+    T,
+{
+    fn drop(*self) {
+        if self.armed.* and self.cell_addr.* != 0usize {
+            self.armed.* = false;
+            let c = unsafe { raw_ptr(OnceCell<T>, self.cell_addr.*) };
+            c.initializing.* = false;
+            let _ = c.waiters.wake_one();
+        }
+    }
+}
+
+impl OnceCell<T>
+where
+    T,
+{
+    pub fn new() -> Self {
+        OnceCell<T> {
+            initialized: false,
+            initializing: false,
+            waiters: IntrusiveWaitQueue.new(),
+            value: unsafe { MaybeUninit<T>.uninit() },
+        }
+    }
+
+    pub fn is_initialized(*self) -> bool {
+        self.initialized.*
+    }
+
+    pub fn get(*self) -> &self ?*T {
+        if not self.initialized.* {
+            return null;
+        }
+        unsafe { self.value.as_ptr() }
+    }
+
+    pub fn get_or_init(*self, init: %c fn() -> #AsyncRuntimeOps T) -> #AsyncRuntimeOps &self *T
+    where
+        c: Type.vars.Closure,
+    {
+        while not self.initialized.* {
+            if not self.initializing.* {
+                self.initializing.* = true;
+                var init_guard = OnceInitGuard<T> {
+                    cell_addr: unsafe { ptr_addr(self) },
+                    armed: true,
+                };
+                let val = init()#;
+                let _ = unsafe { self.value.write(val) };
+                self.initialized.* = true;
+                self.initializing.* = false;
+                init_guard.armed = false;
+                self.waiters.wake_all();
+                break;
+            }
+            park_on_queue(self.waiters, 0usize)#;
+        }
+        unsafe { self.value.as_ptr() }
+    }
+}
+
+impl Drop for OnceCell<T>
+where
+    T,
+{
+    fn drop(*self) {
+        if self.initialized.* {
+            self.initialized.* = false;
+            unsafe {
+                self.value.assume_init_drop();
+            }
+        }
     }
 }

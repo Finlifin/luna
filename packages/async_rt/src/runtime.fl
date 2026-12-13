@@ -1,70 +1,231 @@
-use builtin.atomics.atomic_cmpxchg;
+use builtin.atomics.{atomic_cmpxchg, atomic_load};
+use builtin.math.{bit_and, bit_or, bit_xor, wrapping_add, wrapping_mul, wrapping_shl, wrapping_shr};
 use builtin.mem.{MaybeUninit, align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of};
 use builtin.{
+    ASYNC_SELECT_PENDING,
     ASYNC_SLOT_PENDING,
+    ASYNC_WAITER_DONE,
+    ASYNC_WAITER_NONE,
     AsyncRuntime,
     AsyncRuntimeOps,
     AsyncScopeGuard,
     AsyncSlotHeader,
     Continuation,
+    SelectGroup,
+    SyncWaitNode,
 };
-use std.collections.{Vec, VecDeque};
+use std.collections.Vec;
 use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
 use std.prelude.*;
+use std.runtime.{BoundedStackPool, GuardedStackPool, StackPool};
 use std.thread;
 use std.time.Duration;
 
 const ORDER_ACQUIRE: u8 = 1u8;
 const ORDER_ACQ_REL: u8 = 3u8;
 
-{-
-    Heap-boxed parked continuation stored in an `AsyncSlotHeader.waiter` slot
-    or on the runtime's ready/timer queues.
--}
-struct WaiterCell {
-    k: MaybeUninit<Continuation>,
+-- ── TaskArena Constants & TaskId Encoding ────────────────────────────────────
+
+const TASK_CHUNK_SHIFT: u32 = 12u32;
+const TASK_CHUNK_SIZE: usize = 4096usize; -- 2^12 slots per contiguous chunk
+const TASK_CHUNK_MASK: usize = 4095usize;
+const NO_FREE_SLOT: usize = 0usize -% 1usize;
+
+const TASK_STATE_FREE: u8 = 0u8;
+const TASK_STATE_READY: u8 = 1u8;
+const TASK_STATE_RUNNING: u8 = 2u8;
+const TASK_STATE_PARKED_SLOT: u8 = 3u8;
+const TASK_STATE_PARKED_WAIT_NODE: u8 = 4u8;
+const TASK_STATE_PARKED_SELECT: u8 = 5u8;
+const TASK_STATE_SLEEPING: u8 = 6u8;
+const TASK_STATE_DONE: u8 = 7u8;
+
+const CANCEL_NONE: u8 = 0u8;
+const CANCEL_REQUESTED: u8 = 1u8;
+const CANCEL_UNWINDING: u8 = 2u8;
+
+-- 4-level hierarchical timing wheel: 4 levels x 256 buckets = 1024 buckets total.
+-- Tick unit = 1 ms (1_000_000 ns):
+--   Level 0: 0..256 ms       (1 ms / bucket)
+--   Level 1: 256 ms..65.5 s  (256 ms / bucket)
+--   Level 2: 65.5 s..4.66 h  (65.536 s / bucket)
+--   Level 3: > 4.66 h        (16777.216 s / bucket)
+const WHEEL_SLOTS_PER_LEVEL: usize = 256usize;
+const WHEEL_TOTAL_BUCKETS: usize = 1024usize;
+const WHEEL_BITMAP_WORDS: usize = 16usize; -- 16 * 64 = 1024 bits
+const WHEEL_TICK_NS: u64 = 1_000_000u64;
+const NO_TIMER_BUCKET: usize = 0usize -% 1usize;
+
+pure fn encode_task_id(slot_idx: usize, gen: u32) -> u64 {
+    let lo = bit_and(slot_idx.as(u64) + 1u64, 4294967295u64);
+    let hi = wrapping_shl(gen.as(u64), 32u32);
+    bit_or(hi, lo)
 }
 
-struct SpawnedJob {
+pure fn decode_task_slot(tid: u64) -> usize {
+    let lo = bit_and(tid, 4294967295u64);
+    if lo == 0u64 {
+        return NO_FREE_SLOT;
+    }
+    (lo - 1u64).as(usize)
+}
+
+pure fn decode_task_gen(tid: u64) -> u32 {
+    wrapping_shr(tid, 32u32)'bitvec[0..32].as(u32)
+}
+
+fn noop_entry(_ctx: usize) -> #AsyncRuntimeOps void {}
+
+{-
+    Address-stable intrusive task descriptor stored inside contiguous 4096-slot
+    `TaskArena` chunks. Embeds continuation storage, ready-queue link, 4-level
+    timing-wheel links, and parent-child-sibling task tree links so parking,
+    yielding, sleeping, and cancellation perform zero heap allocations.
+-}
+struct TaskSlot {
+    generation: u32,
+    state: u8,
+    cancel_state: u8,
+    has_cont: bool,
+    in_ready_queue: bool,
     scope_id: usize,
+    parent_id: u64,
+    first_child: u64,
+    next_sibling: u64,
+    prev_sibling: u64,
+    scope_next: u64,
+    scope_prev: u64,
+    ready_next: u64,
+    timer_next: u64,
+    timer_prev: u64,
+    timer_bucket: usize,
+    deadline_ns: u64,
+    wait_target: usize,
     entry_fn: fn(usize) -> #AsyncRuntimeOps void,
     ctx_addr: usize,
+    cont: MaybeUninit<Continuation>,
+    free_next: usize,
 }
 
-struct TimerEntry {
-    deadline_ns: u64,
-    waiter_addr: usize,
+impl TaskSlot {
+    fn init_free(next_free: usize) -> Self {
+        TaskSlot {
+            generation: 1u32,
+            state: TASK_STATE_FREE,
+            cancel_state: CANCEL_NONE,
+            has_cont: false,
+            in_ready_queue: false,
+            scope_id: 0,
+            parent_id: 0u64,
+            first_child: 0u64,
+            next_sibling: 0u64,
+            prev_sibling: 0u64,
+            scope_next: 0u64,
+            scope_prev: 0u64,
+            ready_next: 0u64,
+            timer_next: 0u64,
+            timer_prev: 0u64,
+            timer_bucket: NO_TIMER_BUCKET,
+            deadline_ns: 0u64,
+            wait_target: 0,
+            entry_fn: noop_entry,
+            ctx_addr: 0,
+            cont: unsafe { MaybeUninit<Continuation>.uninit() },
+            free_next: next_free,
+        }
+    }
 }
 
 struct ScopeEntry {
     active_children: usize,
+    first_task: u64,
     cancelled: bool,
+    alive: bool,
+    next_free: usize,
 }
 
 {-
-    Stateless capturing-boundary outcome returned by both initial task entry
-    and `k.resume_raw(0, out_addr)`. Because the capturing arms capture zero
-    stack variables from the launcher frame, a continuation may suspend and
-    resume arbitrarily many times without referencing any popped stack frame.
+    Read-only snapshot of the cooperative task tree and scheduler statistics.
+-}
+pub struct TaskTreeSnapshot {
+    active_tasks: usize,
+    active_scopes: usize,
+    tasks_spawned: u64,
+    tasks_completed: u64,
+    tasks_cancelled: u64,
+    yields_count: u64,
+    timers_active: usize,
+    peak_active_tasks: usize,
+    arena_capacity: usize,
+}
+
+derive Clone, Copy, Eq, Debug for TaskTreeSnapshot;
+
+impl TaskTreeSnapshot {
+    pub pure fn active_tasks(self) -> usize { self.active_tasks }
+    pub pure fn active_scopes(self) -> usize { self.active_scopes }
+    pub pure fn tasks_spawned(self) -> u64 { self.tasks_spawned }
+    pub pure fn tasks_completed(self) -> u64 { self.tasks_completed }
+    pub pure fn tasks_cancelled(self) -> u64 { self.tasks_cancelled }
+    pub pure fn yields_count(self) -> u64 { self.yields_count }
+    pub pure fn timers_active(self) -> usize { self.timers_active }
+    pub pure fn peak_active_tasks(self) -> usize { self.peak_active_tasks }
+    pub pure fn arena_capacity(self) -> usize { self.arena_capacity }
+}
+
+{-
+    Stateless capturing-boundary outcome returned by initial task entry and
+    `k.resume_raw(0, out_addr)`. Captures zero stack variables from the driver
+    frame so continuations can suspend/resume arbitrarily many times.
 -}
 enum StepOutcome {
     done,
     parked(usize, Continuation),
+    parked_wait_node(usize, Continuation),
+    parked_select(usize, Continuation),
     yielded(Continuation),
     slept(u64, Continuation),
 }
 
 struct RuntimeState {
-    ready_jobs: VecDeque<SpawnedJob>,
-    ready_waiters: VecDeque<usize>,
-    timers: Vec<TimerEntry>,
+    -- Sharded generational TaskArena (each entry is base addr of a 4096-slot chunk)
+    chunks: Vec<usize>,
+    free_head: usize,
+    arena_capacity: usize,
+    active_tasks: usize,
+    peak_active_tasks: usize,
+    current_task: u64,
+
+    -- Intrusive FIFO ready queue (0 allocations!)
+    ready_head: u64,
+    ready_tail: u64,
+
+    -- Recycled structured scopes
     scopes: Vec<ScopeEntry>,
+    scope_free_head: usize,
+    active_scopes: usize,
+
+    -- 4-level hierarchical timing wheel (1024 intrusive doubly-linked buckets + 16x64 bitmap)
+    wheel_heads: Array<u64, 1024>,
+    wheel_bitmap: Array<u64, 16>,
+    wheel_cursor_tick: u64,
+    timers_active: usize,
+
+    -- Clock & counters
     now_ns: u64,
     virtual_clock: bool,
     tasks_spawned: u64,
     tasks_completed: u64,
+    tasks_cancelled: u64,
     yields_count: u64,
+
+    -- Type-erased task stack launcher (GuardedStackPool or BoundedStackPool<slot_bytes>)
+    pool_ctx: usize,
+    launch_on_pool: fn(usize, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
+    resume_on_pool: fn(usize, Continuation) -> #AsyncRuntimeOps StepOutcome,
 }
+
+-- ── Low-Level Allocation Helpers ─────────────────────────────────────────────
 
 fn default_alloc_raw(size: usize, align: usize) -> Tuple<usize, fn(usize, usize, usize) -> void> {
     let eff_size = if size == 0 { 1usize } else { size };
@@ -96,121 +257,879 @@ fn default_free_raw(addr: usize, size: usize, align: usize) {
     }
 }
 
-fn alloc_waiter_cell(k: Continuation) -> usize {
-    let sz = size_of(WaiterCell);
-    let al = align_of(WaiterCell);
-    let (addr, _) = default_alloc_raw(sz, al);
-    let cell = WaiterCell {
-        k: MaybeUninit<Continuation>.new(k),
+-- ── Generational TaskArena Operations (O(1)) ─────────────────────────────────
+
+fn task_arena_grow(state: *RuntimeState) {
+    let slot_sz = size_of(TaskSlot);
+    let slot_al = align_of(TaskSlot);
+    let total_bytes = wrapping_mul(slot_sz, TASK_CHUNK_SIZE);
+    let (chunk_addr, _) = default_alloc_raw(total_bytes, slot_al);
+    let base_idx = state.arena_capacity.*;
+    state.chunks.push(chunk_addr)! {
+        _ => builtin.control.runtime_abort(),
     };
-    unsafe {
-        raw_write(addr, cell);
+
+    var i = TASK_CHUNK_SIZE;
+    while i > 0usize {
+        i -= 1usize;
+        let global_idx = base_idx + i;
+        let elem_addr = wrapping_add(chunk_addr, wrapping_mul(i, slot_sz));
+        let slot = TaskSlot.init_free(state.free_head.*);
+        unsafe {
+            raw_write(elem_addr, slot);
+        }
+        state.free_head.* = global_idx;
     }
-    addr
+    state.arena_capacity.* = base_idx + TASK_CHUNK_SIZE;
 }
 
-fn take_waiter_cell(cell_addr: usize) -> Continuation {
-    let cell = unsafe { raw_read(WaiterCell, cell_addr) };
-    let k = unsafe { cell.k.assume_init() };
-    default_free_raw(cell_addr, size_of(WaiterCell), align_of(WaiterCell));
-    k
+fn task_slot_addr_by_idx(state: *RuntimeState, idx: usize) -> usize {
+    if idx >= state.arena_capacity.* {
+        return 0;
+    }
+    let chunk_i = wrapping_shr(idx, TASK_CHUNK_SHIFT);
+    let offset_i = bit_and(idx, TASK_CHUNK_MASK);
+    let chunk_base = state.chunks[chunk_i].*;
+    wrapping_add(chunk_base, wrapping_mul(offset_i, size_of(TaskSlot)))
 }
 
-fn push_waiter(state: *RuntimeState, waiter_addr: usize) {
-    state.ready_waiters.push_back(waiter_addr)! {
-        _ => builtin.control.runtime_abort(),
+fn task_slot_ptr_checked(state: *RuntimeState, tid: u64) -> ?*TaskSlot {
+    if tid == 0u64 {
+        return null;
+    }
+    let idx = decode_task_slot(tid);
+    if idx == NO_FREE_SLOT or idx >= state.arena_capacity.* {
+        return null;
+    }
+    let addr = task_slot_addr_by_idx(state, idx);
+    let slot = unsafe { raw_ptr(TaskSlot, addr) };
+    if slot.state.* == TASK_STATE_FREE or slot.generation.* != decode_task_gen(tid) {
+        return null;
+    }
+    slot
+}
+
+fn task_id_to_waiter_token(tid: u64) -> usize {
+    let idx = decode_task_slot(tid);
+    if idx == NO_FREE_SLOT {
+        return 0;
+    }
+    -- Shift left by 2 so low 2 bits are 00 (never collides with DONE=1 or SELECT_BIT=2).
+    wrapping_shl(idx + 1usize, 2u32)
+}
+
+fn waiter_token_to_slot_idx(token: usize) -> usize {
+    if token < 4usize {
+        return NO_FREE_SLOT;
+    }
+    wrapping_shr(token, 2u32) - 1usize
+}
+
+fn task_arena_alloc(
+    state: *RuntimeState,
+    scope_id: usize,
+    parent_id: u64,
+    entry_fn: fn(usize) -> #AsyncRuntimeOps void,
+    ctx_addr: usize,
+) -> u64 {
+    if state.free_head.* == NO_FREE_SLOT {
+        task_arena_grow(state);
+    }
+    let idx = state.free_head.*;
+    let addr = task_slot_addr_by_idx(state, idx);
+    let slot = unsafe { raw_ptr(TaskSlot, addr) };
+    state.free_head.* = slot.free_next.*;
+
+    let gen = slot.generation.*;
+    let tid = encode_task_id(idx, gen);
+    slot.state.* = TASK_STATE_READY;
+    slot.cancel_state.* = CANCEL_NONE;
+    slot.has_cont.* = false;
+    slot.in_ready_queue.* = false;
+    slot.scope_id.* = scope_id;
+    slot.parent_id.* = parent_id;
+    slot.first_child.* = 0u64;
+    slot.next_sibling.* = 0u64;
+    slot.prev_sibling.* = 0u64;
+    slot.scope_next.* = 0u64;
+    slot.scope_prev.* = 0u64;
+    slot.ready_next.* = 0u64;
+    slot.timer_next.* = 0u64;
+    slot.timer_prev.* = 0u64;
+    slot.timer_bucket.* = NO_TIMER_BUCKET;
+    slot.deadline_ns.* = 0u64;
+    slot.wait_target.* = 0;
+    slot.entry_fn.* = entry_fn;
+    slot.ctx_addr.* = ctx_addr;
+    slot.free_next.* = NO_FREE_SLOT;
+
+    -- Attach to parent task's intrusive child list (O(1), 0 allocations).
+    if parent_id != 0u64 {
+        task_slot_ptr_checked(state, parent_id) match {
+            parent? => {
+                let old_first = parent.first_child.*;
+                slot.next_sibling.* = old_first;
+                if old_first != 0u64 {
+                    task_slot_ptr_checked(state, old_first) match {
+                        old_child? => {
+                            old_child.prev_sibling.* = tid;
+                        },
+                        null => {},
+                    }
+                }
+                parent.first_child.* = tid;
+            },
+            null => {},
+        }
+    }
+
+    -- Attach to scope's intrusive task list (O(1), 0 allocations).
+    if scope_id < state.scopes.len() and state.scopes[scope_id].alive.* {
+        let old_first = state.scopes[scope_id].first_task.*;
+        slot.scope_next.* = old_first;
+        if old_first != 0u64 {
+            task_slot_ptr_checked(state, old_first) match {
+                old_t? => {
+                    old_t.scope_prev.* = tid;
+                },
+                null => {},
+            }
+        }
+        state.scopes[scope_id].first_task.* = tid;
+        state.scopes[scope_id].active_children.* += 1;
+    }
+
+    state.active_tasks.* += 1;
+    if state.active_tasks.* > state.peak_active_tasks.* {
+        state.peak_active_tasks.* = state.active_tasks.*;
+    }
+    tid
+}
+
+fn task_detach_and_free(state: *RuntimeState, tid: u64) {
+    let idx = decode_task_slot(tid);
+    if idx == NO_FREE_SLOT or idx >= state.arena_capacity.* {
+        return;
+    }
+    let addr = task_slot_addr_by_idx(state, idx);
+    let slot = unsafe { raw_ptr(TaskSlot, addr) };
+    if slot.state.* == TASK_STATE_FREE or slot.generation.* != decode_task_gen(tid) {
+        return;
+    }
+
+    -- Detach from parent task's intrusive child list (O(1)).
+    let pid = slot.parent_id.*;
+    let prev_s = slot.prev_sibling.*;
+    let next_s = slot.next_sibling.*;
+    if prev_s != 0u64 {
+        task_slot_ptr_checked(state, prev_s) match {
+            ps? => { ps.next_sibling.* = next_s; },
+            null => {},
+        }
+    } else if pid != 0u64 {
+        task_slot_ptr_checked(state, pid) match {
+            parent? => {
+                if parent.first_child.* == tid {
+                    parent.first_child.* = next_s;
+                }
+            },
+            null => {},
+        }
+    }
+    if next_s != 0u64 {
+        task_slot_ptr_checked(state, next_s) match {
+            ns? => { ns.prev_sibling.* = prev_s; },
+            null => {},
+        }
+    }
+
+    -- Detach from scope's intrusive task list (O(1)).
+    let sid = slot.scope_id.*;
+    let sprev = slot.scope_prev.*;
+    let snext = slot.scope_next.*;
+    if sprev != 0u64 {
+        task_slot_ptr_checked(state, sprev) match {
+            sp? => { sp.scope_next.* = snext; },
+            null => {},
+        }
+    } else if sid < state.scopes.len() {
+        if state.scopes[sid].first_task.* == tid {
+            state.scopes[sid].first_task.* = snext;
+        }
+    }
+    if snext != 0u64 {
+        task_slot_ptr_checked(state, snext) match {
+            sn? => { sn.scope_prev.* = sprev; },
+            null => {},
+        }
+    }
+    if sid < state.scopes.len() and state.scopes[sid].active_children.* > 0 {
+        state.scopes[sid].active_children.* -= 1;
+    }
+
+    -- Bump generation (wrapping, never 0) and return slot to free list.
+    let next_gen = if slot.generation.* == 4294967295u32 {
+        1u32
+    } else {
+        slot.generation.* + 1u32
     };
+    slot.generation.* = next_gen;
+    slot.state.* = TASK_STATE_FREE;
+    slot.cancel_state.* = CANCEL_NONE;
+    slot.has_cont.* = false;
+    slot.in_ready_queue.* = false;
+    slot.parent_id.* = 0u64;
+    slot.first_child.* = 0u64;
+    slot.next_sibling.* = 0u64;
+    slot.prev_sibling.* = 0u64;
+    slot.scope_next.* = 0u64;
+    slot.scope_prev.* = 0u64;
+    slot.wait_target.* = 0;
+    slot.free_next.* = state.free_head.*;
+    state.free_head.* = idx;
+    if state.active_tasks.* > 0 {
+        state.active_tasks.* -= 1;
+    }
 }
 
-fn push_job(state: *RuntimeState, job: SpawnedJob) {
-    state.ready_jobs.push_back(job)! {
-        _ => builtin.control.runtime_abort(),
-    };
+-- ── Intrusive FIFO Ready Queue (O(1), 0 Heap Allocations) ────────────────────
+
+fn ready_push(state: *RuntimeState, tid: u64) {
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            if slot.in_ready_queue.* or slot.state.* == TASK_STATE_DONE {
+                return;
+            }
+            slot.state.* = TASK_STATE_READY;
+            slot.in_ready_queue.* = true;
+            slot.ready_next.* = 0u64;
+            let tail = state.ready_tail.*;
+            if tail == 0u64 {
+                state.ready_head.* = tid;
+                state.ready_tail.* = tid;
+            } else {
+                task_slot_ptr_checked(state, tail) match {
+                    tail_slot? => {
+                        tail_slot.ready_next.* = tid;
+                    },
+                    null => {
+                        state.ready_head.* = tid;
+                    },
+                }
+                state.ready_tail.* = tid;
+            }
+        },
+        null => {},
+    }
 }
 
-fn wake_waiter_on_state(rt_ctx: usize, waiter_addr: usize) {
-    if rt_ctx == 0 or waiter_addr == 0 {
+fn ready_pop(state: *RuntimeState) -> u64 {
+    while state.ready_head.* != 0u64 {
+        let tid = state.ready_head.*;
+        let idx = decode_task_slot(tid);
+        if idx == NO_FREE_SLOT or idx >= state.arena_capacity.* {
+            state.ready_head.* = 0u64;
+            state.ready_tail.* = 0u64;
+            return 0u64;
+        }
+        let addr = task_slot_addr_by_idx(state, idx);
+        let slot = unsafe { raw_ptr(TaskSlot, addr) };
+        let next = slot.ready_next.*;
+        slot.ready_next.* = 0u64;
+        slot.in_ready_queue.* = false;
+        state.ready_head.* = next;
+        if next == 0u64 {
+            state.ready_tail.* = 0u64;
+        }
+        if slot.state.* != TASK_STATE_FREE
+            and slot.state.* != TASK_STATE_DONE
+            and slot.generation.* == decode_task_gen(tid)
+        {
+            return tid;
+        }
+    }
+    0u64
+}
+
+-- ── 4-Level Hierarchical Timing Wheel (O(1) Insert / Cancel / Fire) ──────────
+
+fn wheel_head_get(state: *RuntimeState, bucket: usize) -> u64 {
+    let base = unsafe { ptr_addr(state.wheel_heads) };
+    unsafe { raw_read(u64, wrapping_add(base, wrapping_mul(bucket, 8usize))) }
+}
+
+fn wheel_head_set(state: *RuntimeState, bucket: usize, tid: u64) {
+    let base = unsafe { ptr_addr(state.wheel_heads) };
+    unsafe { raw_write(wrapping_add(base, wrapping_mul(bucket, 8usize)), tid) }
+}
+
+fn wheel_bitmap_set(state: *RuntimeState, bucket: usize) {
+    let word_idx = wrapping_shr(bucket, 6u32);
+    let bit_idx = bit_and(bucket, 63usize).as(u32);
+    let base = unsafe { ptr_addr(state.wheel_bitmap) };
+    let addr = wrapping_add(base, wrapping_mul(word_idx, 8usize));
+    let cur = unsafe { raw_read(u64, addr) };
+    let next = bit_or(cur, wrapping_shl(1u64, bit_idx));
+    unsafe { raw_write(addr, next) }
+}
+
+fn wheel_bitmap_clear(state: *RuntimeState, bucket: usize) {
+    let word_idx = wrapping_shr(bucket, 6u32);
+    let bit_idx = bit_and(bucket, 63usize).as(u32);
+    let base = unsafe { ptr_addr(state.wheel_bitmap) };
+    let addr = wrapping_add(base, wrapping_mul(word_idx, 8usize));
+    let cur = unsafe { raw_read(u64, addr) };
+    let mask = bit_and(cur, bit_xor(0u64 -% 1u64, wrapping_shl(1u64, bit_idx)));
+    unsafe { raw_write(addr, mask) }
+}
+
+fn wheel_bitmap_word(state: *RuntimeState, word_idx: usize) -> u64 {
+    let base = unsafe { ptr_addr(state.wheel_bitmap) };
+    unsafe { raw_read(u64, wrapping_add(base, wrapping_mul(word_idx, 8usize))) }
+}
+
+pure fn wheel_bucket_for(now_tick: u64, deadline_ns: u64) -> usize {
+    let dl_tick = deadline_ns / WHEEL_TICK_NS;
+    let delta = if dl_tick <= now_tick { 0u64 } else { dl_tick - now_tick };
+    if delta < 256u64 {
+        bit_and(dl_tick, 255u64).as(usize)
+    } else if delta < 65536u64 {
+        256usize + bit_and(wrapping_shr(dl_tick, 8u32), 255u64).as(usize)
+    } else if delta < 16777216u64 {
+        512usize + bit_and(wrapping_shr(dl_tick, 16u32), 255u64).as(usize)
+    } else {
+        768usize + bit_and(wrapping_shr(dl_tick, 24u32), 255u64).as(usize)
+    }
+}
+
+fn timer_wheel_insert(state: *RuntimeState, tid: u64, deadline_ns: u64) {
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            let bucket = wheel_bucket_for(state.wheel_cursor_tick.*, deadline_ns);
+            let old_head = wheel_head_get(state, bucket);
+            slot.deadline_ns.* = deadline_ns;
+            slot.timer_bucket.* = bucket;
+            slot.timer_prev.* = 0u64;
+            slot.timer_next.* = old_head;
+            if old_head != 0u64 {
+                task_slot_ptr_checked(state, old_head) match {
+                    oh? => { oh.timer_prev.* = tid; },
+                    null => {},
+                }
+            }
+            wheel_head_set(state, bucket, tid);
+            wheel_bitmap_set(state, bucket);
+            state.timers_active.* += 1;
+        },
+        null => {},
+    }
+}
+
+fn timer_wheel_unlink(state: *RuntimeState, tid: u64) {
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            let bucket = slot.timer_bucket.*;
+            if bucket == NO_TIMER_BUCKET or bucket >= WHEEL_TOTAL_BUCKETS {
+                return;
+            }
+            let prev = slot.timer_prev.*;
+            let next = slot.timer_next.*;
+            if prev != 0u64 {
+                task_slot_ptr_checked(state, prev) match {
+                    ps? => { ps.timer_next.* = next; },
+                    null => {},
+                }
+            } else {
+                wheel_head_set(state, bucket, next);
+                if next == 0u64 {
+                    wheel_bitmap_clear(state, bucket);
+                }
+            }
+            if next != 0u64 {
+                task_slot_ptr_checked(state, next) match {
+                    ns? => { ns.timer_prev.* = prev; },
+                    null => {},
+                }
+            }
+            slot.timer_prev.* = 0u64;
+            slot.timer_next.* = 0u64;
+            slot.timer_bucket.* = NO_TIMER_BUCKET;
+            if state.timers_active.* > 0 {
+                state.timers_active.* -= 1;
+            }
+        },
+        null => {},
+    }
+}
+
+fn wheel_find_min_deadline(state: *RuntimeState) -> u64 {
+    var min_dl: u64 = 0u64 -% 1u64;
+    var w: usize = 0;
+    while w < WHEEL_BITMAP_WORDS {
+        var bits = wheel_bitmap_word(state, w);
+        while bits != 0u64 {
+            let lsb = bit_and(bits, 0u64 -% bits);
+            var bit_pos: usize = 0;
+            var tmp = lsb;
+            while tmp > 1u64 {
+                tmp = wrapping_shr(tmp, 1u32);
+                bit_pos += 1;
+            }
+            let bucket = wrapping_mul(w, 64usize) + bit_pos;
+            var cur = wheel_head_get(state, bucket);
+            while cur != 0u64 {
+                task_slot_ptr_checked(state, cur) match {
+                    slot? => {
+                        if slot.deadline_ns.* < min_dl {
+                            min_dl = slot.deadline_ns.*;
+                        }
+                        cur = slot.timer_next.*;
+                    },
+                    null => {
+                        cur = 0u64;
+                    },
+                }
+            }
+            bits = bit_and(bits, bits - 1u64);
+        }
+        -- Early stop once we found a non-empty lower level!
+        if min_dl != (0u64 -% 1u64) and (w == 3usize or w == 7usize or w == 11usize) {
+            return min_dl;
+        }
+        w += 1;
+    }
+    min_dl
+}
+
+fn wheel_cascade_bucket(state: *RuntimeState, bucket: usize) {
+    var cur = wheel_head_get(state, bucket);
+    if cur == 0u64 {
+        return;
+    }
+    wheel_head_set(state, bucket, 0u64);
+    wheel_bitmap_clear(state, bucket);
+    let now = state.now_ns.*;
+    let now_tick = state.wheel_cursor_tick.*;
+    while cur != 0u64 {
+        task_slot_ptr_checked(state, cur) match {
+            slot? => {
+                let next = slot.timer_next.*;
+                slot.timer_prev.* = 0u64;
+                slot.timer_next.* = 0u64;
+                slot.timer_bucket.* = NO_TIMER_BUCKET;
+                if state.timers_active.* > 0 {
+                    state.timers_active.* -= 1;
+                }
+                if slot.deadline_ns.* <= now {
+                    ready_push(state, cur);
+                } else {
+                    let nb = wheel_bucket_for(now_tick, slot.deadline_ns.*);
+                    let oh = wheel_head_get(state, nb);
+                    slot.timer_bucket.* = nb;
+                    slot.timer_next.* = oh;
+                    if oh != 0u64 {
+                        task_slot_ptr_checked(state, oh) match {
+                            ohs? => { ohs.timer_prev.* = cur; },
+                            null => {},
+                        }
+                    }
+                    wheel_head_set(state, nb, cur);
+                    wheel_bitmap_set(state, nb);
+                    state.timers_active.* += 1;
+                }
+                cur = next;
+            },
+            null => {
+                cur = 0u64;
+            },
+        }
+    }
+}
+
+fn fire_due_timers(state: *RuntimeState) -> bool {
+    if state.timers_active.* == 0 {
+        return false;
+    }
+    let min_dl = wheel_find_min_deadline(state);
+    if min_dl == (0u64 -% 1u64) {
+        return false;
+    }
+    if min_dl > state.now_ns.* {
+        let delta = min_dl - state.now_ns.*;
+        if not state.virtual_clock.* {
+            thread.sleep(Duration.from_nanos(delta));
+        }
+        state.now_ns.* = min_dl;
+    }
+    let now = state.now_ns.*;
+    let target_tick = now / WHEEL_TICK_NS;
+    let prev_tick = state.wheel_cursor_tick.*;
+    state.wheel_cursor_tick.* = target_tick;
+
+    var fired = false;
+    -- Scan all occupied buckets across levels and wake every timer with deadline <= now;
+    -- cascade crossed higher-level buckets down into lower levels.
+    var w: usize = 0;
+    while w < WHEEL_BITMAP_WORDS {
+        var bits = wheel_bitmap_word(state, w);
+        while bits != 0u64 {
+            let lsb = bit_and(bits, 0u64 -% bits);
+            var bit_pos: usize = 0;
+            var tmp = lsb;
+            while tmp > 1u64 {
+                tmp = wrapping_shr(tmp, 1u32);
+                bit_pos += 1;
+            }
+            let bucket = wrapping_mul(w, 64usize) + bit_pos;
+            var cur = wheel_head_get(state, bucket);
+            while cur != 0u64 {
+                task_slot_ptr_checked(state, cur) match {
+                    slot? => {
+                        let next = slot.timer_next.*;
+                        if slot.deadline_ns.* <= now {
+                            timer_wheel_unlink(state, cur);
+                            ready_push(state, cur);
+                            fired = true;
+                        }
+                        cur = next;
+                    },
+                    null => {
+                        cur = 0u64;
+                    },
+                }
+            }
+            -- If cursor crossed a higher-level tick boundary, re-bucket remaining entries.
+            if bucket >= 256usize and target_tick > prev_tick {
+                let rebucket = (bucket < 512usize and wrapping_shr(target_tick, 8u32) > wrapping_shr(prev_tick, 8u32))
+                    or (bucket >= 512usize and bucket < 768usize and wrapping_shr(target_tick, 16u32) > wrapping_shr(prev_tick, 16u32))
+                    or (bucket >= 768usize and wrapping_shr(target_tick, 24u32) > wrapping_shr(prev_tick, 24u32));
+                if rebucket {
+                    wheel_cascade_bucket(state, bucket);
+                }
+            }
+            bits = bit_and(bits, bits - 1u64);
+        }
+        w += 1;
+    }
+    fired
+}
+
+-- ── Waking & Suspension Handling (Zero Heap Alloc) ───────────────────────────
+
+fn wake_waiter_on_state(rt_ctx: usize, waiter_token: usize) {
+    if rt_ctx == 0 or waiter_token == 0 {
         return;
     }
     let state = unsafe { raw_ptr(RuntimeState, rt_ctx) };
-    push_waiter(state, waiter_addr);
+    let idx = waiter_token_to_slot_idx(waiter_token);
+    if idx == NO_FREE_SLOT or idx >= state.arena_capacity.* {
+        return;
+    }
+    let addr = task_slot_addr_by_idx(state, idx);
+    let slot = unsafe { raw_ptr(TaskSlot, addr) };
+    if slot.state.* == TASK_STATE_FREE or slot.state.* == TASK_STATE_DONE {
+        return;
+    }
+    let tid = encode_task_id(idx, slot.generation.*);
+    slot.wait_target.* = 0;
+    ready_push(state, tid);
 }
 
-fn handle_step_outcome(state: *RuntimeState, outcome: StepOutcome) {
+fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
+    let rt_ctx = unsafe { ptr_addr(state) };
     outcome match {
-        StepOutcome.done => {},
+        StepOutcome.done => {
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let was_cancelled = slot.cancel_state.* != CANCEL_NONE;
+                    slot.state.* = TASK_STATE_DONE;
+                    if was_cancelled {
+                        state.tasks_cancelled.* += 1u64;
+                    } else {
+                        state.tasks_completed.* += 1u64;
+                    }
+                },
+                null => {},
+            }
+            task_detach_and_free(state, tid);
+        },
         StepOutcome.parked(slot_addr, k) => {
-            let hdr = unsafe { raw_ptr(AsyncSlotHeader, slot_addr) };
-            let cell_addr = alloc_waiter_cell(k);
-            var expected: usize = 0;
-            let registered = unsafe {
-                atomic_cmpxchg(
-                    hdr.waiter_ptr(),
-                    expected.ref,
-                    cell_addr,
-                    ORDER_ACQ_REL,
-                    ORDER_ACQUIRE,
-                )
-            };
-            if registered {
-                if hdr.load_state() != ASYNC_SLOT_PENDING {
-                    var reclaim_exp: usize = cell_addr;
-                    let reclaimed = unsafe {
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let _ = unsafe { slot.cont.write(k) };
+                    slot.has_cont.* = true;
+                    slot.state.* = TASK_STATE_PARKED_SLOT;
+                    slot.wait_target.* = slot_addr;
+                    let token = task_id_to_waiter_token(tid);
+                    let hdr = unsafe { raw_ptr(AsyncSlotHeader, slot_addr) };
+                    var expected: usize = ASYNC_WAITER_NONE;
+                    let registered = unsafe {
                         atomic_cmpxchg(
                             hdr.waiter_ptr(),
-                            reclaim_exp.ref,
-                            0,
+                            expected.ref,
+                            token,
                             ORDER_ACQ_REL,
                             ORDER_ACQUIRE,
                         )
                     };
-                    if reclaimed {
-                        push_waiter(state, cell_addr);
+                    if registered {
+                        if hdr.load_state() != ASYNC_SLOT_PENDING {
+                            var reclaim_exp: usize = token;
+                            let reclaimed = unsafe {
+                                atomic_cmpxchg(
+                                    hdr.waiter_ptr(),
+                                    reclaim_exp.ref,
+                                    ASYNC_WAITER_NONE,
+                                    ORDER_ACQ_REL,
+                                    ORDER_ACQUIRE,
+                                )
+                            };
+                            if reclaimed {
+                                slot.wait_target.* = 0;
+                                ready_push(state, tid);
+                            }
+                        }
+                    } else {
+                        slot.wait_target.* = 0;
+                        ready_push(state, tid);
                     }
-                }
-            } else {
-                push_waiter(state, cell_addr);
+                },
+                null => {
+                    unsafe { k.abort_raw(); }
+                },
+            }
+        },
+        StepOutcome.parked_wait_node(node_addr, k) => {
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let _ = unsafe { slot.cont.write(k) };
+                    slot.has_cont.* = true;
+                    slot.state.* = TASK_STATE_PARKED_WAIT_NODE;
+                    slot.wait_target.* = node_addr;
+                    let token = task_id_to_waiter_token(tid);
+                    let wnode = unsafe { raw_ptr(SyncWaitNode, node_addr) };
+                    wnode.arm(tid, wake_waiter_on_state, rt_ctx, token);
+                    if wnode.is_woken() {
+                        slot.wait_target.* = 0;
+                        ready_push(state, tid);
+                    }
+                },
+                null => {
+                    unsafe { k.abort_raw(); }
+                },
+            }
+        },
+        StepOutcome.parked_select(group_addr, k) => {
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let _ = unsafe { slot.cont.write(k) };
+                    slot.has_cont.* = true;
+                    slot.state.* = TASK_STATE_PARKED_SELECT;
+                    slot.wait_target.* = group_addr;
+                    let token = task_id_to_waiter_token(tid);
+                    let grp = unsafe { raw_ptr(SelectGroup, group_addr) };
+                    grp.set_waker(wake_waiter_on_state, rt_ctx);
+                    var expected: usize = ASYNC_WAITER_NONE;
+                    let registered = unsafe {
+                        atomic_cmpxchg(
+                            grp.waiter_ptr(),
+                            expected.ref,
+                            token,
+                            ORDER_ACQ_REL,
+                            ORDER_ACQUIRE,
+                        )
+                    };
+                    if registered {
+                        if grp.is_resolved() {
+                            var reclaim_exp: usize = token;
+                            let reclaimed = unsafe {
+                                atomic_cmpxchg(
+                                    grp.waiter_ptr(),
+                                    reclaim_exp.ref,
+                                    ASYNC_WAITER_NONE,
+                                    ORDER_ACQ_REL,
+                                    ORDER_ACQUIRE,
+                                )
+                            };
+                            if reclaimed {
+                                slot.wait_target.* = 0;
+                                ready_push(state, tid);
+                            }
+                        }
+                    } else {
+                        slot.wait_target.* = 0;
+                        ready_push(state, tid);
+                    }
+                },
+                null => {
+                    unsafe { k.abort_raw(); }
+                },
             }
         },
         StepOutcome.yielded(k) => {
             state.yields_count.* += 1u64;
-            let cell_addr = alloc_waiter_cell(k);
-            push_waiter(state, cell_addr);
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let _ = unsafe { slot.cont.write(k) };
+                    slot.has_cont.* = true;
+                    ready_push(state, tid);
+                },
+                null => {
+                    unsafe { k.abort_raw(); }
+                },
+            }
         },
         StepOutcome.slept(nanos, k) => {
-            let cell_addr = alloc_waiter_cell(k);
-            if nanos == 0u64 {
-                push_waiter(state, cell_addr);
-            } else {
-                let deadline = state.now_ns.* + nanos;
-                state.timers.push(TimerEntry {
-                    deadline_ns: deadline,
-                    waiter_addr: cell_addr,
-                });
+            task_slot_ptr_checked(state, tid) match {
+                slot? => {
+                    let _ = unsafe { slot.cont.write(k) };
+                    slot.has_cont.* = true;
+                    if nanos == 0u64 {
+                        ready_push(state, tid);
+                    } else {
+                        slot.state.* = TASK_STATE_SLEEPING;
+                        let deadline = state.now_ns.* + nanos;
+                        timer_wheel_insert(state, tid, deadline);
+                    }
+                },
+                null => {
+                    unsafe { k.abort_raw(); }
+                },
             }
         },
     }
 }
 
-fn run_entry_outcome(entry: %c fn() -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps StepOutcome
-where
-    c: Type.vars.Closure,
-{
-    let local_entry = entry;
-    local_entry()#;
-    StepOutcome.done
+-- ── Cascading Cancellation + UnwindingCancel + Bottom-Up OSDCU Convergence ───
+
+fn mark_subtree_cancelled(state: *RuntimeState, tid: u64) {
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            if slot.cancel_state.* == CANCEL_NONE {
+                slot.cancel_state.* = CANCEL_REQUESTED;
+            }
+            var child = slot.first_child.*;
+            while child != 0u64 {
+                let next_sib = task_slot_ptr_checked(state, child) match {
+                    cs? => cs.next_sibling.*,
+                    null => 0u64,
+                };
+                mark_subtree_cancelled(state, child);
+                child = next_sib;
+            }
+        },
+        null => {},
+    }
 }
 
-fn launch_task(state: *RuntimeState, entry: %c fn() -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void
-where
-    c: Type.vars.Closure,
-{
-    let outcome = run_entry_outcome(entry)# {
-        AsyncRuntimeOps.park(slot_addr, k) => StepOutcome.parked(slot_addr, k),
-        AsyncRuntimeOps.yield_now(k) => StepOutcome.yielded(k),
-        AsyncRuntimeOps.sleep_ns(nanos, k) => StepOutcome.slept(nanos, k),
-    };
-    handle_step_outcome(state, outcome);
+fn run_task_cancel_hook(state: *RuntimeState, tid: u64, slot: *TaskSlot) {
+    let st = slot.state.*;
+    let target = slot.wait_target.*;
+    let token = task_id_to_waiter_token(tid);
+    if st == TASK_STATE_SLEEPING {
+        timer_wheel_unlink(state, tid);
+    } else if st == TASK_STATE_PARKED_SLOT and target != 0 {
+        let hdr = unsafe { raw_ptr(AsyncSlotHeader, target) };
+        var exp: usize = token;
+        let _ = unsafe {
+            atomic_cmpxchg(
+                hdr.waiter_ptr(),
+                exp.ref,
+                ASYNC_WAITER_NONE,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        };
+    } else if st == TASK_STATE_PARKED_SELECT and target != 0 {
+        let grp = unsafe { raw_ptr(SelectGroup, target) };
+        var exp: usize = token;
+        let _ = unsafe {
+            atomic_cmpxchg(
+                grp.waiter_ptr(),
+                exp.ref,
+                ASYNC_WAITER_NONE,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        };
+    } else if st == TASK_STATE_PARKED_WAIT_NODE and target != 0 {
+        let wnode = unsafe { raw_ptr(SyncWaitNode, target) };
+        let _ = wnode.mark_cancelled();
+    }
+    slot.wait_target.* = 0;
+}
+
+fn converge_cancelled_subtree(state: *RuntimeState, tid: u64) -> #AsyncRuntimeOps void {
+    -- Bottom-up convergence: cancel & converge ALL children before parent!
+    while true {
+        let child = task_slot_ptr_checked(state, tid) match {
+            slot? => slot.first_child.*,
+            null => 0u64,
+        };
+        if child == 0u64 {
+            break;
+        }
+        converge_cancelled_subtree(state, child)#;
+    }
+
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            if slot.cancel_state.* == CANCEL_UNWINDING or slot.state.* == TASK_STATE_DONE {
+                return;
+            }
+            -- Do not unwind the currently executing task in-place; it observes `is_cancelled()`.
+            if state.current_task.* == tid {
+                slot.cancel_state.* = CANCEL_REQUESTED;
+                return;
+            }
+            if slot.has_cont.* {
+                -- Suspended on a pooled stack S: set CANCEL_UNWINDING (UnwindingCancel
+                -- protection) and call `k.abort_raw()` on S0 to trigger Proposal 0004 OSDCU
+                -- out-of-stack LIFO Drop unwinding & return S to pool!
+                slot.cancel_state.* = CANCEL_UNWINDING;
+                run_task_cancel_hook(state, tid, slot);
+                slot.has_cont.* = false;
+                let prev_cur = state.current_task.*;
+                state.current_task.* = tid;
+                let k = unsafe { slot.cont.assume_init_read() };
+                unsafe { k.abort_raw(); }
+                state.current_task.* = prev_cur;
+                slot.state.* = TASK_STATE_DONE;
+                state.tasks_cancelled.* += 1u64;
+                task_detach_and_free(state, tid);
+            } else {
+                -- Unstarted task in ready queue: keep CANCEL_REQUESTED so `run_async_task_box`
+                -- sees `is_cancelled() == true`, frees `AsyncTaskBox`, drops captured
+                -- args, and runs `async_slot_cancel` cleanly without running user work!
+                slot.cancel_state.* = CANCEL_REQUESTED;
+                run_task_cancel_hook(state, tid, slot);
+                let entry_fn = slot.entry_fn.*;
+                let ctx_addr = slot.ctx_addr.*;
+                let prev_cur = state.current_task.*;
+                state.current_task.* = tid;
+                let launcher = state.launch_on_pool.*;
+                let outcome = launcher(state.pool_ctx.*, entry_fn, ctx_addr)#;
+                state.current_task.* = prev_cur;
+                handle_step_outcome(state, tid, outcome);
+            }
+        },
+        null => {},
+    }
+}
+
+fn cancel_task_and_converge(state: *RuntimeState, tid: u64) -> #AsyncRuntimeOps void {
+    mark_subtree_cancelled(state, tid);
+    converge_cancelled_subtree(state, tid)#;
+}
+
+-- ── Pool-Parameterized Task Launchers ────────────────────────────────────────
+
+fn run_entry_outcome(
+    entry_fn: fn(usize) -> #AsyncRuntimeOps void,
+    ctx_addr: usize,
+) -> #AsyncRuntimeOps StepOutcome {
+    entry_fn(ctx_addr)#;
+    StepOutcome.done
 }
 
 fn resume_raw_outcome(k: Continuation) -> #AsyncRuntimeOps StepOutcome {
@@ -219,82 +1138,113 @@ fn resume_raw_outcome(k: Continuation) -> #AsyncRuntimeOps StepOutcome {
     inner_out
 }
 
-fn resume_waiter(state: *RuntimeState, cell_addr: usize) -> #AsyncRuntimeOps void {
-    let k = take_waiter_cell(cell_addr);
-    let outcome = resume_raw_outcome(k)# {
+fn launch_on_pool_typed(
+    pool_ctx: usize,
+    entry_fn: fn(usize) -> #AsyncRuntimeOps void,
+    ctx_addr: usize,
+) -> #AsyncRuntimeOps StepOutcome
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    let pool = unsafe { raw_ptr(P, pool_ctx) };
+    (run_entry_outcome(entry_fn, ctx_addr)# {
+        AsyncRuntimeOps.park(slot_addr, k) => StepOutcome.parked(slot_addr, k),
+        AsyncRuntimeOps.park_wait_node(node_addr, k) => StepOutcome.parked_wait_node(node_addr, k),
+        AsyncRuntimeOps.select_park(group_addr, k) => StepOutcome.parked_select(group_addr, k),
+        AsyncRuntimeOps.yield_now(k) => StepOutcome.yielded(k),
+        AsyncRuntimeOps.sleep_ns(nanos, k) => StepOutcome.slept(nanos, k),
+    }).use(pool)
+}
+
+fn resume_on_pool_typed(
+    pool_ctx: usize,
+    k: Continuation,
+) -> #AsyncRuntimeOps StepOutcome
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    let pool = unsafe { raw_ptr(P, pool_ctx) };
+    (resume_raw_outcome(k)# {
         AsyncRuntimeOps.park(slot_addr, k2) => StepOutcome.parked(slot_addr, k2),
+        AsyncRuntimeOps.park_wait_node(node_addr, k2) => StepOutcome.parked_wait_node(node_addr, k2),
+        AsyncRuntimeOps.select_park(group_addr, k2) => StepOutcome.parked_select(group_addr, k2),
         AsyncRuntimeOps.yield_now(k2) => StepOutcome.yielded(k2),
         AsyncRuntimeOps.sleep_ns(nanos, k2) => StepOutcome.slept(nanos, k2),
-    };
-    handle_step_outcome(state, outcome);
+    }).use(pool)
 }
 
-fn fire_due_timers(state: *RuntimeState) -> bool {
-    if state.timers.is_empty() {
-        return false;
-    }
-    var min_deadline = state.timers[0].deadline_ns.*;
-    var i: usize = 1;
-    while i < state.timers.len() {
-        let d = state.timers[i].deadline_ns.*;
-        if d < min_deadline {
-            min_deadline = d;
-        }
-        i += 1;
-    }
-    if min_deadline > state.now_ns.* {
-        let delta = min_deadline - state.now_ns.*;
-        if not state.virtual_clock.* {
-            thread.sleep(Duration.from_nanos(delta));
-        }
-        state.now_ns.* = min_deadline;
-    }
-    let now = state.now_ns.*;
-    var fired = false;
-    var idx: usize = 0;
-    while idx < state.timers.len() {
-        if state.timers[idx].deadline_ns.* <= now {
-            state.timers.swap_remove(idx) match {
-                entry? => {
-                    push_waiter(state, entry.waiter_addr);
-                    fired = true;
-                },
-                null => {
-                    idx += 1;
-                },
-            }
-        } else {
-            idx += 1;
-        }
-    }
-    fired
-}
+-- ── Cooperative Scheduler Core ───────────────────────────────────────────────
 
 fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
-    state.ready_jobs.pop_front() match {
-        job? => {
-            let sid = job.scope_id;
-            let entry_fn = job.entry_fn;
-            let ctx_addr = job.ctx_addr;
-            launch_task(state, || -> #AsyncRuntimeOps void {
-                entry_fn(ctx_addr)#;
-                if sid < state.scopes.len() and state.scopes[sid].active_children.* > 0 {
-                    state.scopes[sid].active_children.* -= 1;
+    let tid = ready_pop(state);
+    if tid != 0u64 {
+        task_slot_ptr_checked(state, tid) match {
+            slot? => {
+                let prev_cur = state.current_task.*;
+                state.current_task.* = tid;
+                slot.state.* = TASK_STATE_RUNNING;
+                if slot.has_cont.* {
+                    slot.has_cont.* = false;
+                    let k = unsafe { slot.cont.assume_init_read() };
+                    let resumer = state.resume_on_pool.*;
+                    let outcome = resumer(state.pool_ctx.*, k)#;
+                    state.current_task.* = prev_cur;
+                    handle_step_outcome(state, tid, outcome);
+                } else {
+                    let entry_fn = slot.entry_fn.*;
+                    let ctx_addr = slot.ctx_addr.*;
+                    let launcher = state.launch_on_pool.*;
+                    let outcome = launcher(state.pool_ctx.*, entry_fn, ctx_addr)#;
+                    state.current_task.* = prev_cur;
+                    handle_step_outcome(state, tid, outcome);
                 }
-                state.tasks_completed.* += 1u64;
-            });
-            return true;
-        },
-        null => {},
-    }
-    state.ready_waiters.pop_front() match {
-        cell_addr? => {
-            resume_waiter(state, cell_addr)#;
-            return true;
-        },
-        null => {},
+                return true;
+            },
+            null => {},
+        }
     }
     fire_due_timers(state)
+}
+
+fn scope_alloc(state: *RuntimeState) -> usize {
+    if state.scope_free_head.* != NO_FREE_SLOT {
+        let sid = state.scope_free_head.*;
+        state.scope_free_head.* = state.scopes[sid].next_free.*;
+        state.scopes[sid].active_children.* = 0;
+        state.scopes[sid].first_task.* = 0u64;
+        state.scopes[sid].cancelled.* = false;
+        state.scopes[sid].alive.* = true;
+        state.scopes[sid].next_free.* = NO_FREE_SLOT;
+        state.active_scopes.* += 1;
+        return sid;
+    }
+    let sid = state.scopes.len();
+    state.scopes.push(ScopeEntry {
+        active_children: 0,
+        first_task: 0u64,
+        cancelled: false,
+        alive: true,
+        next_free: NO_FREE_SLOT,
+    })! {
+        _ => builtin.control.runtime_abort(),
+    };
+    state.active_scopes.* += 1;
+    sid
+}
+
+fn scope_release(state: *RuntimeState, scope_id: usize) {
+    if scope_id < state.scopes.len() and state.scopes[scope_id].alive.* {
+        state.scopes[scope_id].alive.* = false;
+        state.scopes[scope_id].first_task.* = 0u64;
+        state.scopes[scope_id].active_children.* = 0;
+        state.scopes[scope_id].next_free.* = state.scope_free_head.*;
+        state.scope_free_head.* = scope_id;
+        if state.active_scopes.* > 0 {
+            state.active_scopes.* -= 1;
+        }
+    }
 }
 
 fn pump_until_scope_done(state: *RuntimeState, scope_id: usize) -> #AsyncRuntimeOps void {
@@ -304,6 +1254,34 @@ fn pump_until_scope_done(state: *RuntimeState, scope_id: usize) -> #AsyncRuntime
             break;
         }
     }
+    scope_release(state, scope_id);
+}
+
+fn cancel_scope_inner(state: *RuntimeState, scope_id: usize) -> #AsyncRuntimeOps void {
+    if scope_id >= state.scopes.len() or not state.scopes[scope_id].alive.* {
+        return;
+    }
+    state.scopes[scope_id].cancelled.* = true;
+    -- Step 1: top-down mark all tasks in this scope & their subtrees as cancelled.
+    var cur = state.scopes[scope_id].first_task.*;
+    while cur != 0u64 {
+        let next = task_slot_ptr_checked(state, cur) match {
+            s? => s.scope_next.*,
+            null => 0u64,
+        };
+        mark_subtree_cancelled(state, cur);
+        cur = next;
+    }
+    -- Step 2: bottom-up OSDCU convergence for every remaining task in scope.
+    while state.scopes[scope_id].first_task.* != 0u64 {
+        let tid = state.scopes[scope_id].first_task.*;
+        if state.current_task.* == tid {
+            break;
+        }
+        converge_cancelled_subtree(state, tid)#;
+    }
+    -- Drain any residual tasks that were in UnwindingCancel async cleanup.
+    pump_until_scope_done(state, scope_id)#;
 }
 
 fn pump_all(state: *RuntimeState) -> #AsyncRuntimeOps void {
@@ -320,11 +1298,8 @@ fn cancel_scope_on_state(rt_ctx: usize, scope_id: usize) {
         return;
     }
     let state = unsafe { raw_ptr(RuntimeState, rt_ctx) };
-    if scope_id < state.scopes.len() {
-        state.scopes[scope_id].cancelled.* = true;
-    }
     run_direct_ops(state, || -> #AsyncRuntimeOps void {
-        pump_until_scope_done(state, scope_id);
+        cancel_scope_inner(state, scope_id)#;
     });
 }
 
@@ -335,27 +1310,14 @@ where
     let rt_ctx = unsafe { ptr_addr(state) };
     body()# {
         AsyncRuntimeOps.scope_enter() => {
-            let sid = state.scopes.len();
-            state.scopes.push(ScopeEntry {
-                active_children: 0,
-                cancelled: false,
-            });
+            let sid = scope_alloc(state);
             AsyncScopeGuard.from_parts(sid, rt_ctx, cancel_scope_on_state)
         },
         AsyncRuntimeOps.scope_spawn(scope_id, entry_fn, ctx_addr) => {
-            if scope_id < state.scopes.len() {
-                state.scopes[scope_id].active_children.* += 1;
-            }
+            let parent = state.current_task.*;
+            let tid = task_arena_alloc(state, scope_id, parent, entry_fn, ctx_addr);
             state.tasks_spawned.* += 1u64;
-            let tid = state.tasks_spawned.*;
-            push_job(
-                state,
-                SpawnedJob {
-                    scope_id: scope_id,
-                    entry_fn: entry_fn,
-                    ctx_addr: ctx_addr,
-                },
-            );
+            ready_push(state, tid);
             tid
         },
         AsyncRuntimeOps.scope_drain(scope_id) => {
@@ -364,7 +1326,9 @@ where
             });
         },
         AsyncRuntimeOps.scope_cancel(scope_id) => {
-            cancel_scope_on_state(rt_ctx, scope_id);
+            run_direct_ops(state, || -> #AsyncRuntimeOps void {
+                cancel_scope_inner(state, scope_id)#;
+            });
         },
         AsyncRuntimeOps.alloc_raw(size, align) => default_alloc_raw(size, align),
         AsyncRuntimeOps.slot_init_wake(slot_addr) => {
@@ -372,68 +1336,243 @@ where
             hdr.set_waker(wake_waiter_on_state, rt_ctx);
         },
         AsyncRuntimeOps.park(slot_addr, k) => {
-            handle_step_outcome(state, StepOutcome.parked(slot_addr, k));
+            let tid = state.current_task.*;
+            handle_step_outcome(state, tid, StepOutcome.parked(slot_addr, k));
         },
-        AsyncRuntimeOps.park_wait_node(_node_addr, k) => {
-            handle_step_outcome(state, StepOutcome.yielded(k));
+        AsyncRuntimeOps.park_wait_node(node_addr, k) => {
+            let tid = state.current_task.*;
+            handle_step_outcome(state, tid, StepOutcome.parked_wait_node(node_addr, k));
         },
-        AsyncRuntimeOps.select_park(_group_addr, k) => {
-            handle_step_outcome(state, StepOutcome.yielded(k));
+        AsyncRuntimeOps.select_park(group_addr, k) => {
+            let tid = state.current_task.*;
+            handle_step_outcome(state, tid, StepOutcome.parked_select(group_addr, k));
         },
         AsyncRuntimeOps.yield_now(k) => {
-            handle_step_outcome(state, StepOutcome.yielded(k));
+            let tid = state.current_task.*;
+            handle_step_outcome(state, tid, StepOutcome.yielded(k));
         },
         AsyncRuntimeOps.sleep_ns(nanos, k) => {
-            handle_step_outcome(state, StepOutcome.slept(nanos, k));
+            let tid = state.current_task.*;
+            handle_step_outcome(state, tid, StepOutcome.slept(nanos, k));
         },
-        AsyncRuntimeOps.current_task_id() => 0u64,
-        AsyncRuntimeOps.cancel_task(_task_id) => {},
-        AsyncRuntimeOps.is_cancelled() => false,
+        AsyncRuntimeOps.current_task_id() => state.current_task.*,
+        AsyncRuntimeOps.cancel_task(task_id) => {
+            run_direct_ops(state, || -> #AsyncRuntimeOps void {
+                cancel_task_and_converge(state, task_id)#;
+            });
+        },
+        AsyncRuntimeOps.is_cancelled() => {
+            let cur = state.current_task.*;
+            if cur == 0u64 {
+                false
+            } else {
+                task_slot_ptr_checked(state, cur) match {
+                    slot? => slot.cancel_state.* == CANCEL_REQUESTED,
+                    null => false,
+                }
+            }
+        },
     };
 }
 
+-- ── Shared RuntimeState Allocation / Teardown / Execution ────────────────────
+
+fn alloc_runtime_state(
+    virtual_clock: bool,
+    pool_ctx: usize,
+    launch_fn: fn(usize, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
+    resume_fn: fn(usize, Continuation) -> #AsyncRuntimeOps StepOutcome,
+) -> usize {
+    let sz = size_of(RuntimeState);
+    let al = align_of(RuntimeState);
+    let (addr, _) = default_alloc_raw(sz, al);
+    let init = RuntimeState {
+        chunks: Vec<usize>.new(),
+        free_head: NO_FREE_SLOT,
+        arena_capacity: 0,
+        active_tasks: 0,
+        peak_active_tasks: 0,
+        current_task: 0u64,
+        ready_head: 0u64,
+        ready_tail: 0u64,
+        scopes: Vec<ScopeEntry>.new(),
+        scope_free_head: NO_FREE_SLOT,
+        active_scopes: 0,
+        wheel_heads: unsafe { builtin.mem.zeroed(Array<u64, 1024>) },
+        wheel_bitmap: unsafe { builtin.mem.zeroed(Array<u64, 16>) },
+        wheel_cursor_tick: 0u64,
+        timers_active: 0,
+        now_ns: 0u64,
+        virtual_clock: virtual_clock,
+        tasks_spawned: 0u64,
+        tasks_completed: 0u64,
+        tasks_cancelled: 0u64,
+        yields_count: 0u64,
+        pool_ctx: pool_ctx,
+        launch_on_pool: launch_fn,
+        resume_on_pool: resume_fn,
+    };
+    unsafe {
+        raw_write(addr, init);
+    }
+    addr
+}
+
+fn free_runtime_state(addr: usize) {
+    if addr == 0 {
+        return;
+    }
+    let state = unsafe { raw_ptr(RuntimeState, addr) };
+    let chunk_bytes = wrapping_mul(size_of(TaskSlot), TASK_CHUNK_SIZE);
+    let chunk_al = align_of(TaskSlot);
+    var ci: usize = 0;
+    while ci < state.chunks.len() {
+        let caddr = state.chunks[ci].*;
+        default_free_raw(caddr, chunk_bytes, chunk_al);
+        ci += 1;
+    }
+    let _ = unsafe { raw_read(RuntimeState, addr) };
+    default_free_raw(addr, size_of(RuntimeState), align_of(RuntimeState));
+}
+
+fn snapshot_state(state: *RuntimeState) -> TaskTreeSnapshot {
+    TaskTreeSnapshot {
+        active_tasks: state.active_tasks.*,
+        active_scopes: state.active_scopes.*,
+        tasks_spawned: state.tasks_spawned.*,
+        tasks_completed: state.tasks_completed.*,
+        tasks_cancelled: state.tasks_cancelled.*,
+        yields_count: state.yields_count.*,
+        timers_active: state.timers_active.*,
+        peak_active_tasks: state.peak_active_tasks.*,
+        arena_capacity: state.arena_capacity.*,
+    }
+}
+
+struct RootRunBox
+where
+    R,
+    C,
+{
+    body: C,
+    out_ptr: *MaybeUninit<R>,
+}
+
+fn run_root_box(box_addr: usize) -> #AsyncRuntimeOps void
+where
+    R,
+    c: Type.vars.Closure,
+{
+    let b = unsafe { raw_read(RootRunBox<R, %c fn() -> #AsyncRuntimeOps R>, box_addr) };
+    let body = b.body;
+    let out_ptr = b.out_ptr;
+    let r = body()#;
+    let _ = unsafe { out_ptr.write(r) };
+}
+
+fn execute_root_on_state(
+    state: *RuntimeState,
+    root_pool: *GuardedStackPool,
+    body: %c fn() -> #AsyncRuntimeOps R,
+) -> R
+where
+    R,
+    c: Type.vars.Closure,
+{
+    var result_slot = unsafe { MaybeUninit<R>.uninit() };
+    var root_box = RootRunBox<R, %c fn() -> #AsyncRuntimeOps R> {
+        body: body,
+        out_ptr: result_slot.ref,
+    };
+    let box_addr = unsafe { ptr_addr(root_box.ref) };
+    let root_pool_addr = unsafe { ptr_addr(root_pool) };
+
+    -- Allocate root task slot (scope_id = usize::MAX so it does not belong to a child scope).
+    let root_tid = task_arena_alloc(
+        state,
+        NO_FREE_SLOT,
+        0u64,
+        |addr: usize| -> #AsyncRuntimeOps void {
+            run_root_box<R, c>(addr)#;
+        },
+        box_addr,
+    );
+
+    run_direct_ops(state, || -> #AsyncRuntimeOps void {
+        -- Launch root task on `root_pool` (GuardedStackPool) so the root driver
+        -- can hold large locals even when child tasks use `BoundedStackPool<1024>`.
+        let prev_cur = state.current_task.*;
+        state.current_task.* = root_tid;
+        task_slot_ptr_checked(state, root_tid) match {
+            rslot? => {
+                rslot.state.* = TASK_STATE_RUNNING;
+                let entry_fn = rslot.entry_fn.*;
+                let ctx_addr = rslot.ctx_addr.*;
+                let outcome = launch_on_pool_typed<GuardedStackPool>(root_pool_addr, entry_fn, ctx_addr)#;
+                state.current_task.* = prev_cur;
+                handle_step_outcome(state, root_tid, outcome);
+            },
+            null => {
+                state.current_task.* = prev_cur;
+            },
+        }
+        pump_all(state)#;
+    });
+
+    -- Root completion is not counted in child `tasks_completed`.
+    if state.tasks_completed.* > 0u64 {
+        state.tasks_completed.* -= 1u64;
+    }
+    unsafe { result_slot.assume_init() }
+}
+
+-- ── Public LocalRuntime (GuardedStackPool) ───────────────────────────────────
+
 {-
-    Single-threaded cooperative async runtime with structured scopes, FIFO task
-    scheduling, lock-free continuation waking, and deterministic timer support.
+    Single-threaded cooperative structured-concurrency runtime backed by
+    `GuardedStackPool`, generational sharded `TaskArena`, intrusive task tree,
+    4-level hierarchical timing wheel, and OSDCU cascading cancellation.
 
     Install on any async computation via `(do { ... }# { async ... }).use(rt)`.
 -}
 pub struct LocalRuntime {
     state_addr: usize,
+    pool_addr: usize,
     virtual_clock: bool,
 }
 
 impl LocalRuntime {
+    fn create(virtual_clock: bool) -> Self {
+        let gpool = GuardedStackPool.new(65536usize)! {
+            _ => builtin.control.runtime_abort(),
+        };
+        let (p_addr, _) = default_alloc_raw(size_of(GuardedStackPool), align_of(GuardedStackPool));
+        unsafe {
+            raw_write(p_addr, gpool);
+        }
+        let s_addr = alloc_runtime_state(
+            virtual_clock,
+            p_addr,
+            |pctx: usize, ef: fn(usize) -> #AsyncRuntimeOps void, ca: usize| -> #AsyncRuntimeOps StepOutcome {
+                launch_on_pool_typed<GuardedStackPool>(pctx, ef, ca)#
+            },
+            |pctx: usize, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
+                resume_on_pool_typed<GuardedStackPool>(pctx, k)#
+            },
+        );
+        LocalRuntime {
+            state_addr: s_addr,
+            pool_addr: p_addr,
+            virtual_clock: virtual_clock,
+        }
+    }
+
     pub fn new() -> Self {
-        Self.create_internal(false)
+        Self.create(false)
     }
 
     pub fn new_virtual() -> Self {
-        Self.create_internal(true)
-    }
-
-    fn create_internal(virtual_clock: bool) -> Self {
-        let sz = size_of(RuntimeState);
-        let al = align_of(RuntimeState);
-        let (addr, _) = default_alloc_raw(sz, al);
-        let st = RuntimeState {
-            ready_jobs: VecDeque<SpawnedJob>.new(),
-            ready_waiters: VecDeque<usize>.new(),
-            timers: Vec<TimerEntry>.new(),
-            scopes: Vec<ScopeEntry>.new(),
-            now_ns: 0u64,
-            virtual_clock: virtual_clock,
-            tasks_spawned: 0u64,
-            tasks_completed: 0u64,
-            yields_count: 0u64,
-        };
-        unsafe {
-            raw_write(addr, st);
-        }
-        LocalRuntime {
-            state_addr: addr,
-            virtual_clock: virtual_clock,
-        }
+        Self.create(true)
     }
 
     pub fn now_ns(*self) -> u64 {
@@ -451,49 +1590,39 @@ impl LocalRuntime {
         state.tasks_completed.*
     }
 
+    pub fn tasks_cancelled(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_cancelled.*
+    }
+
     pub fn yields_count(*self) -> u64 {
         let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
         state.yields_count.*
     }
 
-    pub fn block_on(
-        *self,
-        body: %c fn() -> #AsyncRuntimeOps R,
-    ) -> R
+    pub fn active_tasks(*self) -> usize {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.active_tasks.*
+    }
+
+    pub fn snapshot(*self) -> TaskTreeSnapshot {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        snapshot_state(state)
+    }
+
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
     where
         R,
         c: Type.vars.Closure,
     {
         let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
-        var out_slot: MaybeUninit<R> = unsafe { MaybeUninit<R>.uninit() };
-        var completed = false;
-        let out_ptr = out_slot.ref;
-        let done_ptr = completed.ref;
-        run_direct_ops(state, || -> #AsyncRuntimeOps void {
-            launch_task(state, || -> #AsyncRuntimeOps void {
-                let val = body();
-                unsafe {
-                    let _ = out_ptr.write(val);
-                }
-                done_ptr.* = true;
-            });
-            while not done_ptr.* {
-                let progressed = step_scheduler_once(state)#;
-                if not progressed {
-                    break;
-                }
-            }
-            pump_all(state)#;
-        });
-        unsafe { out_slot.assume_init() }
+        let gpool = unsafe { raw_ptr(GuardedStackPool, self.pool_addr.*) };
+        execute_root_on_state<R, c>(state, gpool, body)
     }
 }
 
 impl AsyncRuntime for LocalRuntime {
-    fn run_async(
-        *self,
-        body: %c fn() -> #AsyncRuntimeOps R,
-    ) -> R
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
     where
         R,
         c: Type.vars.Closure,
@@ -504,13 +1633,181 @@ impl AsyncRuntime for LocalRuntime {
 
 impl Drop for LocalRuntime {
     fn drop(*self) {
-        let addr = self.state_addr.*;
-        if addr == 0 {
-            return;
-        }
+        let s_addr = self.state_addr.*;
         self.state_addr.* = 0;
-        let state = unsafe { raw_read(RuntimeState, addr) };
-        let _ = state;
-        default_free_raw(addr, size_of(RuntimeState), align_of(RuntimeState));
+        free_runtime_state(s_addr);
+
+        let p_addr = self.pool_addr.*;
+        self.pool_addr.* = 0;
+        if p_addr != 0 {
+            let _ = unsafe { raw_read(GuardedStackPool, p_addr) };
+            default_free_raw(p_addr, size_of(GuardedStackPool), align_of(GuardedStackPool));
+        }
+    }
+}
+
+-- ── Public BoundedRuntime<slot_bytes> (1M Concurrency Contiguous Slab Pool) ──
+
+{-
+    High-density cooperative structured-concurrency runtime backed by
+    `BoundedStackPool<slot_bytes>` (16 MiB contiguous slabs, zero per-stack
+    `mprotect`, VMA < 128 at 1,000,000 concurrent `async effect` tasks).
+
+    The root driver body executes on an internal `GuardedStackPool` while all
+    spawned `async effect` child tasks execute on `BoundedStackPool<slot_bytes>`.
+-}
+pub struct BoundedRuntime
+where
+    slot_bytes: usize,
+{
+    state_addr: usize,
+    child_pool_addr: usize,
+    root_pool_addr: usize,
+    virtual_clock: bool,
+}
+
+impl BoundedRuntime<slot_bytes>
+where
+    slot_bytes: usize,
+{
+    fn create(virtual_clock: bool, slots_per_slab: usize) -> Self {
+        let bpool = BoundedStackPool<slot_bytes>.new(slots_per_slab)! {
+            _ => builtin.control.runtime_abort(),
+        };
+        let (bp_addr, _) = default_alloc_raw(
+            size_of(BoundedStackPool<slot_bytes>),
+            align_of(BoundedStackPool<slot_bytes>),
+        );
+        unsafe {
+            raw_write(bp_addr, bpool);
+        }
+
+        let rpool = GuardedStackPool.new(65536usize)! {
+            _ => builtin.control.runtime_abort(),
+        };
+        let (rp_addr, _) = default_alloc_raw(size_of(GuardedStackPool), align_of(GuardedStackPool));
+        unsafe {
+            raw_write(rp_addr, rpool);
+        }
+
+        let s_addr = alloc_runtime_state(
+            virtual_clock,
+            bp_addr,
+            |pctx: usize, ef: fn(usize) -> #AsyncRuntimeOps void, ca: usize| -> #AsyncRuntimeOps StepOutcome {
+                launch_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, ef, ca)#
+            },
+            |pctx: usize, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
+                resume_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, k)#
+            },
+        );
+        BoundedRuntime<slot_bytes> {
+            state_addr: s_addr,
+            child_pool_addr: bp_addr,
+            root_pool_addr: rp_addr,
+            virtual_clock: virtual_clock,
+        }
+    }
+
+    pub fn new() -> Self {
+        let raw_slots = 16777216usize / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots };
+        Self.create(false, slots)
+    }
+
+    pub fn new_virtual() -> Self {
+        let raw_slots = 16777216usize / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots };
+        Self.create(true, slots)
+    }
+
+    pub fn with_slots_per_slab(slots_per_slab: usize, virtual_clock: bool) -> Self {
+        Self.create(virtual_clock, slots_per_slab)
+    }
+
+    pub fn now_ns(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.now_ns.*
+    }
+
+    pub fn tasks_spawned(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_spawned.*
+    }
+
+    pub fn tasks_completed(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_completed.*
+    }
+
+    pub fn tasks_cancelled(*self) -> u64 {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.tasks_cancelled.*
+    }
+
+    pub fn active_tasks(*self) -> usize {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.active_tasks.*
+    }
+
+    pub fn active_stack_slots(*self) -> usize {
+        let bpool = unsafe { raw_ptr(BoundedStackPool<slot_bytes>, self.child_pool_addr.*) };
+        bpool.active_slots()
+    }
+
+    pub fn snapshot(*self) -> TaskTreeSnapshot {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        snapshot_state(state)
+    }
+
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        let rpool = unsafe { raw_ptr(GuardedStackPool, self.root_pool_addr.*) };
+        execute_root_on_state<R, c>(state, rpool, body)
+    }
+}
+
+impl AsyncRuntime for BoundedRuntime<slot_bytes>
+where
+    slot_bytes: usize,
+{
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        self.block_on(body)
+    }
+}
+
+impl Drop for BoundedRuntime<slot_bytes>
+where
+    slot_bytes: usize,
+{
+    fn drop(*self) {
+        let s_addr = self.state_addr.*;
+        self.state_addr.* = 0;
+        free_runtime_state(s_addr);
+
+        let bp_addr = self.child_pool_addr.*;
+        self.child_pool_addr.* = 0;
+        if bp_addr != 0 {
+            let _ = unsafe { raw_read(BoundedStackPool<slot_bytes>, bp_addr) };
+            default_free_raw(
+                bp_addr,
+                size_of(BoundedStackPool<slot_bytes>),
+                align_of(BoundedStackPool<slot_bytes>),
+            );
+        }
+
+        let rp_addr = self.root_pool_addr.*;
+        self.root_pool_addr.* = 0;
+        if rp_addr != 0 {
+            let _ = unsafe { raw_read(GuardedStackPool, rp_addr) };
+            default_free_raw(rp_addr, size_of(GuardedStackPool), align_of(GuardedStackPool));
+        }
     }
 }

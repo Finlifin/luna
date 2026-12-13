@@ -1,4 +1,15 @@
-use builtin.{AsyncHandle, AsyncRuntimeOps, Await};
+use builtin.mem.{ptr_addr, raw_ptr};
+use builtin.{
+    ASYNC_SELECT_PENDING,
+    AsyncHandle,
+    AsyncRuntimeOps,
+    AsyncSlotHeader,
+    Await,
+    SelectGroup,
+    SelectWaitEntry,
+};
+use std.collections.Vec;
+use std.prelude.*;
 use std.time.Duration;
 
 {-
@@ -23,6 +34,30 @@ pub fn sleep_ns(nanos: u64) -> #AsyncRuntimeOps void {
 pub fn sleep(dur: Duration) -> #AsyncRuntimeOps void {
     let total_ns = dur.as_secs() * 1_000_000_000u64 + dur.subsec_nanos().as(u64);
     AsyncRuntimeOps.sleep_ns(total_ns)#;
+}
+
+{-
+    Return the generational `TaskId` of the currently executing task (0 outside
+    a task).
+-}
+pub fn current_task_id() -> #AsyncRuntimeOps u64 {
+    AsyncRuntimeOps.current_task_id()#
+}
+
+{-
+    Return whether the currently executing task has been marked for cooperative
+    cancellation.
+-}
+pub fn is_cancelled() -> #AsyncRuntimeOps bool {
+    AsyncRuntimeOps.is_cancelled()#
+}
+
+{-
+    Trigger cascading cancellation and bottom-up OSDCU cleanup convergence on
+    `task_id` and all of its descendants.
+-}
+pub fn cancel_task(task_id: u64) -> #AsyncRuntimeOps void {
+    AsyncRuntimeOps.cancel_task(task_id)#;
 }
 
 {-
@@ -93,4 +128,361 @@ where
     let vb = b.await;
     let vc = c.await;
     (va, vb, vc)
+}
+
+{-
+    Await every handle in `pending` in order and collect all results.
+-}
+pub fn await_all(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Vec<T>
+where
+    T,
+{
+    var list = pending;
+    var rev = Vec<T>.new();
+    while true {
+        list.pop() match {
+            h? => {
+                let v = h.await;
+                rev.push(v);
+            },
+            null => break,
+        }
+    }
+    var out = Vec<T>.new();
+    while true {
+        rev.pop() match {
+            v? => { out.push(v); },
+            null => break,
+        }
+    }
+    out
+}
+
+{-
+    Result of racing two heterogeneous async handles (`await_first` / `race`).
+-}
+pub enum Either
+where
+    A,
+    B,
+{
+    left(A),
+    right(B),
+}
+
+struct SelectEntryCleanupGuard {
+    slot_addr: usize,
+    entry_addr: usize,
+}
+
+impl Drop for SelectEntryCleanupGuard {
+    fn drop(*self) {
+        let sa = self.slot_addr.*;
+        let ea = self.entry_addr.*;
+        if sa != 0usize and ea != 0usize {
+            self.slot_addr.* = 0usize;
+            self.entry_addr.* = 0usize;
+            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
+            let _ = hdr.unregister_select_entry(ea);
+        }
+    }
+}
+
+{-
+    Race two `AsyncHandle`s using stack-resident `SelectGroup` (zero heap
+    allocations, zero busy-waiting). Once the winner completes, cancels the
+    loser and waits for the loser's OSDCU `Drop` cleanup to converge before
+    returning the winner's result.
+-}
+pub fn await_first(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B>
+where
+    A,
+    B,
+{
+    if a.is_ready() {
+        b.cancel()#;
+        let _ = b;
+        return Either<A, B>.left(a.await);
+    }
+    if b.is_ready() {
+        a.cancel()#;
+        let _ = a;
+        return Either<A, B>.right(b.await);
+    }
+
+    var group = SelectGroup.new();
+    let grp_addr = unsafe { ptr_addr(group.ref) };
+    var entry_a = SelectWaitEntry.new(grp_addr, 0usize);
+    var entry_b = SelectWaitEntry.new(grp_addr, 1usize);
+    let ea_addr = unsafe { ptr_addr(entry_a.ref) };
+    let eb_addr = unsafe { ptr_addr(entry_b.ref) };
+
+    let sa = a.slot_addr();
+    let sb = b.slot_addr();
+    let hdr_a = unsafe { raw_ptr(AsyncSlotHeader, sa) };
+    let hdr_b = unsafe { raw_ptr(AsyncSlotHeader, sb) };
+
+    var guard_a = SelectEntryCleanupGuard { slot_addr: 0usize, entry_addr: 0usize };
+    var guard_b = SelectEntryCleanupGuard { slot_addr: 0usize, entry_addr: 0usize };
+
+    if not hdr_a.register_select_entry(ea_addr) {
+        let _ = SelectGroup.try_complete(grp_addr, 0usize);
+    } else {
+        guard_a.slot_addr = sa;
+        guard_a.entry_addr = ea_addr;
+    }
+
+    if not group.is_resolved() {
+        if not hdr_b.register_select_entry(eb_addr) {
+            let _ = SelectGroup.try_complete(grp_addr, 1usize);
+        } else {
+            guard_b.slot_addr = sb;
+            guard_b.entry_addr = eb_addr;
+        }
+    }
+
+    while not group.is_resolved() {
+        AsyncRuntimeOps.select_park(grp_addr)#;
+    }
+
+    -- Unregister entries BEFORE cancelling losers so stack-resident entries never dangle.
+    if guard_a.slot_addr != 0usize {
+        guard_a.slot_addr = 0usize;
+        guard_a.entry_addr = 0usize;
+        let _ = hdr_a.unregister_select_entry(ea_addr);
+    }
+    if guard_b.slot_addr != 0usize {
+        guard_b.slot_addr = 0usize;
+        guard_b.entry_addr = 0usize;
+        let _ = hdr_b.unregister_select_entry(eb_addr);
+    }
+
+    let winner = group.winner();
+    if winner == 0usize {
+        b.cancel()#;
+        let _ = b;
+        Either<A, B>.left(a.await)
+    } else {
+        a.cancel()#;
+        let _ = a;
+        Either<A, B>.right(b.await)
+    }
+}
+
+pub fn race(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B>
+where
+    A,
+    B,
+{
+    await_first<A, B>(a, b)#
+}
+
+{-
+    Race `N` homogeneous `AsyncHandle<T>`s via `SelectGroup`. Cancels all
+    `N - 1` losers and converges their OSDCU `Drop` cleanups before returning
+    `(winner_index, winner_value)`.
+-}
+pub fn await_any(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Tuple<usize, T>
+where
+    T,
+{
+    var list = pending;
+    let count = list.len();
+    if count == 0usize {
+        builtin.control.runtime_abort();
+    }
+
+    var group = SelectGroup.new();
+    let grp_addr = unsafe { ptr_addr(group.ref) };
+
+    -- Check for already-ready handle first (zero-allocation fast path).
+    var winner: usize = ASYNC_SELECT_PENDING;
+    var i: usize = 0usize;
+    while i < count {
+        if list[i].is_ready() {
+            winner = i;
+            break;
+        }
+        i += 1usize;
+    }
+
+    if winner == ASYNC_SELECT_PENDING {
+        var entries = Vec<SelectWaitEntry>.with_capacity(count);
+        var j: usize = 0usize;
+        while j < count {
+            entries.push(SelectWaitEntry.new(grp_addr, j));
+            j += 1usize;
+        }
+        var registered: usize = 0usize;
+        while registered < count and not group.is_resolved() {
+            let sa = list[registered].slot_addr();
+            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
+            let ea = unsafe { ptr_addr(entries[registered]) };
+            if not hdr.register_select_entry(ea) {
+                let _ = SelectGroup.try_complete(grp_addr, registered);
+                break;
+            }
+            registered += 1usize;
+        }
+        while not group.is_resolved() {
+            AsyncRuntimeOps.select_park(grp_addr)#;
+        }
+        var u: usize = 0usize;
+        while u < registered {
+            let sa = list[u].slot_addr();
+            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
+            let ea = unsafe { ptr_addr(entries[u]) };
+            let _ = hdr.unregister_select_entry(ea);
+            u += 1usize;
+        }
+        winner = group.winner();
+    }
+
+    -- Cancel and converge all N - 1 losers BEFORE extracting winner value.
+    var c: usize = 0usize;
+    while c < count {
+        if c != winner {
+            list[c].cancel()#;
+        }
+        c += 1usize;
+    }
+
+    -- Extract the winning handle without copying affine handles.
+    var win_val: ?T = null;
+    var idx = count;
+    while idx > 0usize {
+        idx -= 1usize;
+        list.pop() match {
+            h? => {
+                if idx == winner {
+                    win_val = h.await;
+                } else {
+                    let _ = h;
+                }
+            },
+            null => {},
+        }
+    }
+    win_val match {
+        v? => (winner, v),
+        null => builtin.control.runtime_abort(),
+    }
+}
+
+{-
+    Timeout error returned by `with_timeout`.
+-}
+pub enum TimeoutErr {
+    Elapsed,
+}
+
+derive Clone, Copy, Eq, Debug for TimeoutErr;
+
+async effect timeout_alarm(nanos: u64);
+
+{-
+    Race `handle` against a timer of `timeout_ns` nanoseconds.
+    - If `handle` finishes first: cancels the timer cleanly in O(1) and returns `T`.
+    - If timeout elapses first: cancels `handle`, converges its OSDCU `Drop`
+      cleanup, and returns `error TimeoutErr.Elapsed`.
+-}
+pub fn with_timeout(timeout_ns: u64, handle: AsyncHandle<T>) -> #AsyncRuntimeOps !TimeoutErr T
+where
+    T,
+{
+    if handle.is_ready() {
+        return handle.await;
+    }
+    let raced = do {
+        let alarm = timeout_alarm(timeout_ns)#;
+        await_first<T, void>(handle, alarm)#
+    }# {
+        async timeout_alarm(ns) => {
+            sleep_ns(ns)#;
+        },
+    };
+    raced match {
+        .left(v) => v,
+        .right(_) => error TimeoutErr.Elapsed,
+    }
+}
+
+async effect par_map_item(idx: usize);
+
+{-
+    Structured parallel map: spawns one cooperative child task per input element
+    in `items`, runs `f` concurrently across all items, and collects results in
+    input order.
+-}
+pub fn par_map(
+    items: Vec<T>,
+    f: %c fn(T) -> #AsyncRuntimeOps U,
+) -> #AsyncRuntimeOps Vec<U>
+where
+    T,
+    U,
+    c: Type.vars.Closure,
+{
+    var src = items;
+    let n = src.len();
+    var out = Vec<?U>.with_capacity(n);
+    var k: usize = 0usize;
+    while k < n {
+        out.push(null);
+        k += 1usize;
+    }
+    var slots = Vec<?T>.with_capacity(n);
+    while true {
+        src.pop() match {
+            item? => { slots.push(item); },
+            null => break,
+        }
+    }
+    -- Reverse `slots` so index `i` matches original input index `i`.
+    var lo: usize = 0usize;
+    var hi = if n > 0usize { n - 1usize } else { 0usize };
+    while lo < hi {
+        let a = slots[lo].*;
+        slots[lo].* = slots[hi].*;
+        slots[hi].* = a;
+        lo += 1usize;
+        hi -= 1usize;
+    }
+    let slots_ptr = slots.ref;
+    let out_ptr = out.ref;
+    let f_ptr = f.ref;
+    do {
+        var handles_vec = Vec<AsyncHandle<void>>.with_capacity(n);
+        var i: usize = 0usize;
+        while i < n {
+            let h = par_map_item(i)#;
+            handles_vec.push(h);
+            i += 1usize;
+        }
+        let _ = await_all<void>(handles_vec)#;
+    }# {
+        async par_map_item(idx) => {
+            let taken = slots_ptr[idx].*;
+            slots_ptr[idx].* = null;
+            taken match {
+                v? => {
+                    let res = f_ptr.*(v)#;
+                    out_ptr[idx].* = res;
+                },
+                null => {},
+            }
+        },
+    }
+    var result = Vec<U>.with_capacity(n);
+    var r: usize = 0usize;
+    while r < n {
+        let cell = out[r].*;
+        out[r].* = null;
+        cell match {
+            u? => { result.push(u); },
+            null => {},
+        }
+        r += 1usize;
+    }
+    result
 }

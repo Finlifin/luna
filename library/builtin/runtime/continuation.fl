@@ -140,6 +140,113 @@ impl WaitNode {
     }
 }
 
+pub const WAIT_NODE_WAITING: usize = 0;
+pub const WAIT_NODE_WOKEN: usize = 1;
+pub const WAIT_NODE_CANCELLED: usize = 2;
+
+{-
+    64-byte (single cache line) stack-resident intrusive wait node with wake
+    callback for zero-heap-allocation parking on `Channel`, `AsyncMutex`,
+    `AsyncRwLock`, `Semaphore`, `Barrier`, and `OnceCell`.
+-}
+pub struct SyncWaitNode {
+    node: WaitNode,
+    wake_fn: fn(usize, usize) -> void,
+    wake_ctx: usize,
+    waiter_token: usize,
+    state: usize,
+}
+
+impl SyncWaitNode {
+    pub fn new(payload: usize) -> Self {
+        SyncWaitNode {
+            node: WaitNode.new(0u64, payload),
+            wake_fn: noop_wake,
+            wake_ctx: 0,
+            waiter_token: 0,
+            state: WAIT_NODE_WAITING,
+        }
+    }
+
+    pub fn wait_node(*self) -> &self *WaitNode {
+        self.node
+    }
+
+    pub fn next_addr(*self) -> usize {
+        self.node.next.*
+    }
+
+    pub fn prev_addr(*self) -> usize {
+        self.node.prev.*
+    }
+
+    pub fn set_next(*self, addr: usize) {
+        self.node.next.* = addr;
+    }
+
+    pub fn set_prev(*self, addr: usize) {
+        self.node.prev.* = addr;
+    }
+
+    pub fn payload(*self) -> usize {
+        self.node.payload.*
+    }
+
+    pub fn set_payload(*self, val: usize) {
+        self.node.payload.* = val;
+    }
+
+    pub fn task_id(*self) -> u64 {
+        self.node.task_id.*
+    }
+
+    pub fn arm(*self, task_id: u64, wake_fn: fn(usize, usize) -> void, wake_ctx: usize, token: usize) {
+        self.node.task_id.* = task_id;
+        self.wake_fn.* = wake_fn;
+        self.wake_ctx.* = wake_ctx;
+        self.waiter_token.* = token;
+    }
+
+    pub fn is_woken(*self) -> bool {
+        unsafe { atomic_load(self.state, ORDER_ACQUIRE) == WAIT_NODE_WOKEN }
+    }
+
+    pub fn mark_cancelled(*self) -> bool {
+        var expected: usize = WAIT_NODE_WAITING;
+        unsafe {
+            atomic_cmpxchg(
+                self.state,
+                expected.ref,
+                WAIT_NODE_CANCELLED,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        }
+    }
+
+    pub fn wake(*self) -> bool {
+        var expected: usize = WAIT_NODE_WAITING;
+        let won = unsafe {
+            atomic_cmpxchg(
+                self.state,
+                expected.ref,
+                WAIT_NODE_WOKEN,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        };
+        if won {
+            let wf = self.wake_fn.*;
+            let ctx = self.wake_ctx.*;
+            let tok = self.waiter_token.*;
+            if tok != 0 {
+                wf(ctx, tok);
+            }
+        }
+        won
+    }
+}
+
 {-
     Stack-resident multi-slot racing coordinator (`await_any` / `await_first` /
     `with_timeout` / `race`). The first slot to complete atomically claims
@@ -644,9 +751,13 @@ where
     let work = boxed.work;
     free_fn(box_addr, box_size, box_align);
     var cancel_guard = AsyncSlotCancelGuard { slot_addr: slot_addr };
+    let cancelled = AsyncRuntimeOps.is_cancelled()#;
+    if cancelled {
+        return;
+    }
     let result = work();
     raw.forget(work);
-    cancel_guard.slot_addr = 0;
+    cancel_guard.slot_addr = 0usize;
     async_slot_complete<Y>(slot_addr, result);
 }
 

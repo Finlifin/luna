@@ -1,24 +1,55 @@
 {-
     `async_rt`: Cooperative structured-concurrency async runtime for Flurry.
 
-    Built directly on Flurry's algebraic effects (`async effect`,
-    `builtin.AsyncRuntimeOps`), pooled-stack delimited continuations
-    (`builtin.Continuation`), and protocol-driven `.await` / `.use(runtime)`.
+    Built directly on Flurry's Zero-TLS algebraic effects (`async effect`,
+    `builtin.AsyncRuntimeOps`), OSDCU out-of-stack drop unwinding, pooled-stack
+    delimited continuations (`BoundedStackPool` / `GuardedStackPool`), sharded
+    generational `TaskArena`, intrusive task tree, 4-level hierarchical timing
+    wheel, and zero-busy-wait stack-resident sync primitives.
 -}
 pub mod combinators;
 pub mod runtime;
 pub mod sync;
 mod tests;
 
-pub use combinators.{Ready, join2, join3, ready, sleep, sleep_ns, yield_now};
-pub use runtime.LocalRuntime;
+pub use combinators.{
+    Either,
+    Ready,
+    TimeoutErr,
+    await_all,
+    await_any,
+    await_first,
+    cancel_task,
+    current_task_id,
+    is_cancelled,
+    join2,
+    join3,
+    par_map,
+    race,
+    ready,
+    sleep,
+    sleep_ns,
+    with_timeout,
+    yield_now,
+};
+pub use runtime.{BoundedRuntime, LocalRuntime, TaskTreeSnapshot};
 pub use sync.{
     AsyncMutex,
     AsyncMutexGuard,
+    AsyncRwLock,
+    AsyncRwLockReadGuard,
+    AsyncRwLockWriteGuard,
+    Barrier,
+    BarrierErr,
+    BarrierWaitResult,
     ChannelErr,
+    OnceCell,
     OneshotReceiver,
     OneshotSender,
     Receiver,
+    Semaphore,
+    SemaphoreErr,
+    SemaphorePermit,
     Sender,
     channel,
     oneshot,
