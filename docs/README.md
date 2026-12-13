@@ -180,6 +180,7 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 | [FCU 架构总览与实施路线](compilation/fcu-architecture/00-overview-and-roadmap.md) | 淘汰 `nir::Package`、`SemanticPool`、`Fcu`/`PerThread`/`UnitElab`、`BodyIr`、直连 Comptime VM 与 20x 加速规格 |
 | [IIR 与代码交付](compilation/iir-and-codegen.md) | 高级操作、类型完成条件、后续转换与目标交付 |
 | [符号修饰与反解（提案）](proposal/0009-symbol-mangling.md) | FL3 链接名、单态共享、跨包符号解析与 ABI 冲突 |
+| [原生调试符号与源码定位（提案）](proposal/0010-debug-information.md) | 行表、内联来源、变量有效区间、共享入口与分离调试文件 |
 
 ## 程序合成
 
