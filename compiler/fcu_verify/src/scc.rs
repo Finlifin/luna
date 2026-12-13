@@ -373,6 +373,7 @@ pub fn run_scc_kleene_fixpoint(
             body_ref,
             affine,
             mem,
+            provider,
             &oracle,
         );
 

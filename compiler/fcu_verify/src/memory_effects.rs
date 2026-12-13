@@ -3177,30 +3177,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     EffectAbi::Capturing | EffectAbi::Async => {
                         cflags |= CallsiteBehaviorFlags::NON_DIRECT_EFFECT;
                         self.output.has_non_direct_effect = true;
-                        // Proposal 0004 §4.2: a Capturing/Async `perform` is a delimited boundary
-                        // truncation point whose handler executes on outer stack `S0`, NOT on `S`.
-                        // Account only for the minimum save cost on `S`: context-switch save (64B)
-                        // + call frame/RA alignment (32B) + aligned argument & yield payload bytes.
-                        let mut payload_bytes: u32 = 0;
-                        for a in arguments.iter() {
-                            let sz = crate::provider::estimate_type_size_bytes(
-                                self.pt.fcu,
-                                self.body.ty(a).core,
-                            )
-                            .unwrap_or(16);
-                            payload_bytes = payload_bytes.saturating_add(sz.next_multiple_of(8));
+                        // The handler runs on the outer stack. Arguments,
+                        // result and the target switch image remain on this stack.
+                        let slots = arguments
+                            .iter()
+                            .chain([expr])
+                            .map(|arg| self.body.ty(arg).core);
+                        let suspension =
+                            self.pt.fcu.continuation_stack_layout().and_then(|layout| {
+                                let payload = crate::provider::stack_slot_bytes(
+                                    self.pt,
+                                    self.provider,
+                                    slots,
+                                )?;
+                                layout.suspension_bytes(payload)
+                            });
+                        if let Some(bytes) = suspension {
+                            self.output.callee_max_stack_bytes =
+                                self.output.callee_max_stack_bytes.max(bytes);
+                            self.output.callee_stack_bound = join_stack_bound_kind(
+                                self.output.callee_stack_bound,
+                                StackBoundKind::UpperBounded,
+                            );
+                        } else {
+                            self.output.callee_stack_bound = StackBoundKind::Unbounded;
                         }
-                        let ret_sz = crate::provider::estimate_type_size_bytes(
-                            self.pt.fcu,
-                            self.body.ty(expr).core,
-                        )
-                        .unwrap_or(16);
-                        payload_bytes = payload_bytes.saturating_add(ret_sz.next_multiple_of(8));
-                        let suspend_bytes = 96u32
-                            .saturating_add(payload_bytes)
-                            .next_multiple_of(16);
-                        self.output.callee_max_stack_bytes =
-                            self.output.callee_max_stack_bytes.max(suspend_bytes);
                     }
                 }
                 self.output.callsite_behaviors.push(CallsiteBehaviorEntry {

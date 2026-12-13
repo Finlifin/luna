@@ -61,8 +61,8 @@ pub use scheduler::{
 pub use scratch::{BumpArena, BumpSlabLease, LocalDepSink, ThreadScratch, ThreadStats};
 pub use single_flight::{DecodedState, InFlightGuard, SlotTag, UnitSlot, UnitTable, WaitNode};
 pub use summary::{
-    ContractBoundary, DisplayWithFcu, FnVerificationSummary, MemoryEffect, PurityTier, SafetyLevel,
-    StackBoundKind, SummaryInput, SummaryStore, VerifyFlags,
+    ContinuationStackLayout, ContractBoundary, DisplayWithFcu, FnVerificationSummary, MemoryEffect,
+    PurityTier, SafetyLevel, StackBoundKind, SummaryInput, SummaryStore, VerifyFlags,
 };
 pub use tables::{
     BodyStore, BuildConfigTracker, ColdMetaStore, ComptimeMemoKey, ComptimeMemoTable,

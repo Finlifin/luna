@@ -236,6 +236,51 @@ fn cross_thread_memoized_call_dedup_and_dep_graph_recording() {
 }
 
 #[test]
+fn bounded_stack_reflection_records_the_switch_abi_and_omits_unknown_values() {
+    use comptime_vm::ComptimeHost;
+
+    let query = |arch: &str| {
+        let fcu = Fcu::with_config(fcu::FcuConfig {
+            target_arch: arch.into(),
+            target_os: "linux".into(),
+            target_pointer_bits: 64,
+            ..Default::default()
+        });
+        let decl = alloc_decl(&fcu, "worker", DeclKind::Function, DeclFlags::empty());
+        let sid = fcu.summaries.publish(&SummaryInput {
+            stack_bound_kind: StackBoundKind::Unbounded,
+            ..SummaryInput::default()
+        });
+        fcu.decls.verify_summaries.publish(decl.0, sid);
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let exec = CountingExec::default();
+        let mut host = FcuComptimeHost::new(&mut pt, &exec);
+        let staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+        let mut sensitive = false;
+        let worker = fcu
+            .pool
+            .intern_term(ThreadId::MAIN, &TermKey::ValFunction { decl, args: &[] });
+        let value = comptime_vm::reflection::eval_reflect_unary(
+            &mut host,
+            &staged,
+            &mut VmBudget::default(),
+            &mut sensitive,
+            ReflectUnaryOp::BoundedStackBytes,
+            worker,
+            TermId::TY_OPT_USIZE,
+        )
+        .unwrap();
+        assert!(sensitive);
+        assert!(matches!(
+            fcu.pool.view(value),
+            TermData::ValOptional { value: None, .. }
+        ));
+        host.target_tag()
+    };
+    assert_ne!(query("x86_64"), query("aarch64"));
+}
+
+#[test]
 fn direct_reflection_layout_type_id_and_bounded_stack_bytes_zero_package() {
     let fcu = Fcu::new(1);
     let exec = CountingExec::default();
