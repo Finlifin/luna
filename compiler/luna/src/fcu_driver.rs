@@ -2831,30 +2831,24 @@ fn synthesize_drop_glue_unit(
     let pkey = compute_physical_codegen_key(fcu, pt.tid, key, &shape, TermId::EMPTY_ROW, 0);
 
     let mut env_params = Vec::new();
-    let ptr_u8_tr = TypeRef::from_closed(TermId::TY_PTR_U8);
     let mut env_locals = Vec::new();
-    for slot in &shape.slots {
-        if matches!(
-            slot.kind,
-            fcu_iir::EnvSlotDeliveryKind::RuntimePointer
-                | fcu_iir::EnvSlotDeliveryKind::RuntimeValue
-        ) {
-            let env_loc = LocalIdx((1 + env_locals.len()) as u32);
-            env_locals.push(IirLocalMeta {
-                ty: ptr_u8_tr,
-                name: fcu::OptSymId::NONE,
-                flags: body_ir::LocalFlags::PARAM,
-                scope_depth: 0,
-            });
-            env_params.push(fcu_iir::IirEnvParam {
-                decl: DeclId(0),
-                hole_id: slot.hole_id,
-                local: env_loc,
-                ty: ptr_u8_tr,
-                delivery_kind: slot.kind,
-                global_id: None,
-            });
-        }
+    for slot in shape.physical_slots() {
+        let env_loc = LocalIdx((1 + env_locals.len()) as u32);
+        let ty = TypeRef::from_closed(slot.carrier_ty);
+        env_locals.push(IirLocalMeta {
+            ty,
+            name: fcu::OptSymId::NONE,
+            flags: body_ir::LocalFlags::PARAM,
+            scope_depth: 0,
+        });
+        env_params.push(fcu_iir::IirEnvParam {
+            decl: DeclId(0),
+            hole_id: slot.hole_id,
+            local: env_loc,
+            ty,
+            delivery_kind: slot.kind,
+            global_id: None,
+        });
     }
     let ptr_env = if let Some(max_h) = max_runtime_hole_in_term(&fcu.pool, ptr_ty, 0) {
         let mut atoms = Vec::with_capacity(max_h as usize + 1);

@@ -19,6 +19,7 @@ use body_ir::{
 use comptime_vm::{
     ComptimeServices, ComptimeVm, FcuComptimeHost, StagedSynthDefs, VmBudget, VmVal,
 };
+use fcu::runtime_env::collect_carried_runtime_holes;
 use fcu::{
     AnalUnit, AnalUnitKind, BodyIrHandle, BucketId, ConstValData, DeclFlags, DeclId, Dependee,
     DiagId, ElabError, ElabResult, Fcu, FileHirBacking, FileId, GlobalRuntimeOrigin, ModuleId,
@@ -2246,7 +2247,19 @@ impl FcuElabExecutor {
         let mut concrete_clauses = Vec::with_capacity(total_clauses);
         let mut runtime_env_holes: Vec<(u32, fcu::SymId, u32, TermId, bool)> = Vec::new();
         let mut own_env_clause_indices: Vec<u32> = Vec::new();
-        let mut hole_counter = 0u32;
+        // Generic inputs (including Self and comptime type arguments) can
+        // carry dependencies independently of this function's own quotes.
+        // Reserve their slots first so direct clauses cannot shadow them.
+        let mut carried = Vec::new();
+        for &arg in type_args {
+            collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), arg, &mut carried);
+        }
+        carried.sort_unstable_by_key(|&(hole, _)| hole);
+        let mut hole_counter = carried.len() as u32;
+        for (hole, carrier) in carried {
+            let sym = elab.intern_sym("__carried_env");
+            runtime_env_holes.push((hole, sym, crate::locals::NO_HIR_LOCAL, carrier, false));
+        }
         let mut trait_self_rigid_subst: Option<(DeclId, TermId)> = None;
 
         if parent_is_deriver || trait_has_prepended_self {
@@ -2277,23 +2290,6 @@ impl FcuElabExecutor {
                 {
                     trait_self_rigid_subst = Some((self_rigid_decl, self_term));
                 }
-            }
-            // If `Self` on a derived or trait default method carries non-default runtime
-            // `quote` holes (e.g. `BorrowedOrder<ArenaAllocator, Hole(0)>.deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>`),
-            // prepend `Self`'s carried `ENV_PARAM`(s) BEFORE the method's own `quote` params so
-            // `[self_env, method_env]` matches `exprs.rs` call-site prepending!
-            let mut self_carried: Vec<(u32, TermId)> = Vec::new();
-            collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), self_term, &mut self_carried, 0);
-            for (_, carrier) in self_carried {
-                let sym = elab.intern_sym("__self_carried_env");
-                runtime_env_holes.push((
-                    hole_counter,
-                    sym,
-                    crate::locals::NO_HIR_LOCAL,
-                    carrier,
-                    false,
-                ));
-                hole_counter += 1;
             }
         }
 
@@ -2356,22 +2352,21 @@ impl FcuElabExecutor {
             if pd.sort == fcu::Sort::Runtime || cp.is_quote {
                 let is_def = is_default_allocator
                     || crate::open_fn::is_default_allocator_term(elab.pt.fcu, bound_term);
-                let raw_carrier = match elab.pool().view(inst_dom) {
-                    TermData::Lift(inner) => inner,
-                    _ => inst_dom,
-                };
-                // `quote allocator: lift Type.vars.Any` (wildcard runtime identity domain like
-                // `std.mem.deliver_alloc`) carries an opaque runtime pointer `*u8` in LLVM!
-                let carrier = if raw_carrier == TermId::ANY_TYPE
-                    || matches!(
-                        elab.pool().view(raw_carrier),
-                        TermData::FieldType { .. } | TermData::AssociatedType { .. }
-                    ) {
-                    TermId::TY_PTR_U8
-                } else {
-                    raw_carrier
-                };
-                if !is_def {
+                let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, inst_dom);
+                if !is_def
+                    && let TermData::Hole {
+                        index,
+                        sort: fcu::Sort::Runtime,
+                    } = elab.pool().view(bound_term)
+                    && let Some(slot) = runtime_env_holes.iter_mut().find(|e| {
+                        e.0 == u32::from(index) && e.2 == crate::locals::NO_HIR_LOCAL && !e.4
+                    })
+                {
+                    // A quote with the same canonical identity as a carried
+                    // dependency names that slot rather than consuming a new one.
+                    *slot = (u32::from(index), sym, cp.local_id, carrier, false);
+                    own_env_clause_indices.push(concrete_clauses.len() as u32);
+                } else if !is_def {
                     let phys_hole_id = hole_counter;
                     hole_counter += 1;
                     // Re-index this physical `quote` parameter's `Hole` to its dense local
@@ -2405,11 +2400,6 @@ impl FcuElabExecutor {
             concrete_clauses.push(bound_term);
         }
 
-        // If `concrete_clauses` OR regular `comptime T: Type` arguments (in `type_args` after
-        // clause parameters) carry a nominal type containing a non-default runtime `Hole`
-        // (e.g. `from_json_str(BorrowedOrder<ArenaAllocator, Hole(0, Runtime)>, ...)`),
-        // synthesize a hidden physical `ENV_PARAM` slot so the live runtime allocator pointer
-        // flows seamlessly down to nested methods (`decode_json_raw` -> `Vec.with_capacity` -> `allocate`)!
         for (ci, &ct) in concrete_clauses.iter().enumerate() {
             if crate::exprs::term_contains_hole(elab.pool(), ct, 0)
                 && !own_env_clause_indices.contains(&(ci as u32))
@@ -2418,21 +2408,6 @@ impl FcuElabExecutor {
             }
         }
         let ct_tail_start = type_arg_offset + parent_clauses.len() + fn_sig.clause_params.len();
-        if !runtime_env_holes.iter().any(|(_, _, _, _, is_def)| !is_def) {
-            let mut carried: Vec<(u32, TermId)> = Vec::new();
-            for &ct in &concrete_clauses {
-                collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), ct, &mut carried, 0);
-            }
-            if ct_tail_start < type_args.len() {
-                for &ct in &type_args[ct_tail_start..] {
-                    collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), ct, &mut carried, 0);
-                }
-            }
-            for (hid, carrier) in carried {
-                let sym = elab.intern_sym("__carried_env");
-                runtime_env_holes.push((hid, sym, crate::locals::NO_HIR_LOCAL, carrier, false));
-            }
-        }
 
         // Allocate ordinary parameters (substituting concrete_clauses + any dependent comptime args).
         let owned_body = file.body(body_id);
@@ -3175,68 +3150,6 @@ pub(crate) fn remap_staged_decls_in_term(
             }
         }
         _ => term,
-    }
-}
-
-fn collect_carried_runtime_holes(
-    fcu: &fcu::Fcu,
-    tid: semantic_pool::ThreadId,
-    term: TermId,
-    out: &mut Vec<(u32, TermId)>,
-    depth: usize,
-) {
-    if depth > 12 {
-        return;
-    }
-    match fcu.pool.view(term) {
-        TermData::Nominal { decl, args } => {
-            let arg_vec: smallvec::SmallVec<[TermId; 8]> = args.into_iter().collect();
-            if let Some(sig) = fcu.decls.sigs.get(decl.0) {
-                let tparams = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params);
-                for (i, pd) in tparams.iter().enumerate() {
-                    if pd.sort == fcu::Sort::Runtime {
-                        if let Some(&at) = arg_vec.get(i) {
-                            if let TermData::Hole {
-                                index,
-                                sort: fcu::Sort::Runtime,
-                            } = fcu.pool.view(at)
-                            {
-                                let dom = semantic_pool::subst_term(
-                                    &fcu.pool, tid, pd.domain, 0, &arg_vec,
-                                );
-                                let raw_carrier = match fcu.pool.view(dom) {
-                                    TermData::Lift(inner) => inner,
-                                    _ => dom,
-                                };
-                                let carrier = if raw_carrier == TermId::ANY_TYPE {
-                                    TermId::TY_PTR_U8
-                                } else {
-                                    raw_carrier
-                                };
-                                if !out.iter().any(|&(h, _)| h == index as u32) {
-                                    out.push((index as u32, carrier));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for &a in &arg_vec {
-                collect_carried_runtime_holes(fcu, tid, a, out, depth + 1);
-            }
-        }
-        TermData::Tuple(elems) => {
-            for e in elems {
-                collect_carried_runtime_holes(fcu, tid, e, out, depth + 1);
-            }
-        }
-        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
-            collect_carried_runtime_holes(fcu, tid, inner, out, depth + 1);
-        }
-        TermData::ErrorResult { result, .. } | TermData::Computation { result, .. } => {
-            collect_carried_runtime_holes(fcu, tid, result, out, depth + 1);
-        }
-        _ => {}
     }
 }
 

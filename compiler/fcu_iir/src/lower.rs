@@ -369,6 +369,28 @@ impl<'a> UnitLowerer<'a> {
 
         // 3. Build RuntimeEnvDeliveryPlan & physical env_params.
         self.build_env_delivery_plan();
+        let expected = self.shape.physical_env_param_count() as usize;
+        if expected != self.unit.env_params.len() {
+            return Err(self.emit_lower_error(self.body.header.body_span, format!(
+                "runtime environment arity mismatch: caller delivers {expected} argument(s), body requires {}",
+                self.unit.env_params.len()
+            )));
+        }
+        for (slot, param) in self.shape.physical_slots().zip(&self.unit.env_params) {
+            let matches = match slot.kind {
+                EnvSlotDeliveryKind::RuntimePointer => {
+                    matches!(self.fcu.pool.view(param.ty.core), TermData::Pointer(_))
+                }
+                EnvSlotDeliveryKind::RuntimeValue => slot.carrier_ty == param.ty.core,
+                _ => unreachable!(),
+            };
+            if !matches {
+                return Err(self.emit_lower_error(self.body.header.body_span, format!(
+                    "runtime environment carrier mismatch for hole {}: caller delivers {:?}, body requires {:?}",
+                    slot.hole_id, slot.carrier_ty, param.ty.core
+                )));
+            }
+        }
 
         // 4. Lower error_row and effect_row (strictly separate, applying DefaultAllocator zero-AllocErr!).
         let mut raw_error_row = self.subst_term_concrete(self.summary.error_row);
@@ -712,7 +734,7 @@ impl<'a> UnitLowerer<'a> {
             ) {
                 if shape_physical_idx >= physical_seen {
                     let local_idx = LocalIdx(self.unit.locals.len() as u32);
-                    let carrier_ty = TypeRef::from_closed(TermId::TY_PTR_U8);
+                    let carrier_ty = TypeRef::from_closed(slot.carrier_ty);
                     self.unit.locals.push(IirLocalMeta {
                         ty: carrier_ty,
                         name: fcu::OptSymId::NONE,
@@ -2592,6 +2614,25 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn infer_env_shape_for_type(&self, ty: TypeRef) -> RuntimeEnvShapeId {
+        // TypeRef.env knows the source of each hole, but a local can
+        // supply either its address or its contents. Use the nominal domains
+        // to recover that distinction, including when building drop glue.
+        let mut carriers = Vec::new();
+        fcu::runtime_env::collect_carried_runtime_holes(self.fcu, self.tid, ty.core, &mut carriers);
+        if !carriers.is_empty() {
+            carriers.sort_unstable_by_key(|&(hole, _)| hole);
+            let slots = carriers
+                .into_iter()
+                .map(|(hole, ty)| {
+                    crate::mono::RuntimeEnvSlotSpec::physical(&self.fcu.pool, hole, ty)
+                })
+                .collect();
+            return intern_runtime_env_shape(RuntimeEnvShape {
+                slots,
+                eliminates_alloc_err: false,
+                alloc_err_ty: self.shape.alloc_err_ty,
+            });
+        }
         if ty.env.is_empty() {
             if self.term_has_runtime_hole(ty.core, 0) {
                 return RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
@@ -2620,7 +2661,8 @@ impl<'a> UnitLowerer<'a> {
         if env_args.is_empty() {
             return RuntimeEnvShapeId::EMPTY;
         }
-        // Inspect if caller is delivering DefaultAllocator or custom runtime pointer(s).
+        // Only a pointer has the uniform env ABI. Aggregate and scalar quote
+        // arguments must retain their concrete carrier even for a single slot.
         if env_args.len() == 1 {
             if let ExprView::Local(l) = self.body.expr_view(env_args[0]) {
                 if let Some(ep) = self.body.env_params.iter().find(|e| e.local == l) {
@@ -2631,13 +2673,14 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
             }
-            return RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
         }
         let mut slots = SmallVec::with_capacity(env_args.len());
         for (i, &ea) in env_args.iter().enumerate() {
             let carrier_ty = self.subst_term_concrete(self.body.ty(ea).core);
-            slots.push(crate::mono::RuntimeEnvSlotSpec::custom_allocator_ptr(
-                i as u32, i as u64, carrier_ty,
+            slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
+                &self.fcu.pool,
+                i as u32,
+                carrier_ty,
             ));
         }
         intern_runtime_env_shape(RuntimeEnvShape {
@@ -5326,76 +5369,80 @@ impl<'a> UnitLowerer<'a> {
             }
         }
 
-        // Generic bodies loaded from mounted upstream `.flimg` packages (e.g. `std.serde.Serialize.serialize`
-        // calling `self.serialize_into(out.ref)`) have empty `raw_env_args` in their unspecialized BodyIr.
-        // Whenever the concrete monomorphized callee carries a runtime `Hole` (in its type args
-        // or in a runtime argument's type when the callee declares a `quote` runtime clause param)
-        // and the caller has a live physical `env_param`, forward that live env pointer so callee
-        // and call-site ABIs match!
-        let direct_mono = direct_mono.map(|mut callee_key| {
-            let key_has_hole = self
-                .fcu
-                .pool
-                .term_slice(callee_key.type_args)
-                .iter()
-                .any(|&a| self.term_has_runtime_hole(a, 0));
-            let callee_decl_has_runtime_clause = self
-                .fcu
-                .decls
-                .sigs
-                .get(callee_key.decl.0)
-                .is_some_and(|sig| {
+        // A mounted generic body can acquire runtime holes only after
+        // substitution. Forward the actual enclosing slots in ABI order.
+        let direct_mono = if let Some(mut key) = direct_mono
+            && callee_takes_phys_env
+            && env_args.is_empty()
+            && !self.unit.env_params.is_empty()
+        {
+            let inputs = self.fcu.pool.term_slice(key.type_args);
+            let mut holes = Vec::new();
+            for &arg in &inputs {
+                fcu::runtime_env::collect_carried_runtime_holes(
+                    self.fcu, self.tid, arg, &mut holes,
+                );
+            }
+            holes.sort_unstable_by_key(|&(hole, _)| hole);
+            let mut forwarded: SmallVec<[u32; 4]> = holes.into_iter().map(|(h, _)| h).collect();
+            for &arg in &inputs {
+                if let TermData::Hole {
+                    index,
+                    sort: Sort::Runtime,
+                } = self.fcu.pool.view(arg)
+                {
+                    forwarded.push(u32::from(index));
+                }
+            }
+            // A generic declaration without concrete clause arguments can
+            // inherit a single unambiguous enclosing runtime parameter.
+            if forwarded.is_empty()
+                && self.unit.env_params.len() == 1
+                && self.fcu.decls.sigs.get(key.decl.0).is_some_and(|sig| {
                     self.fcu
                         .pool
                         .extra_slice(sig.type_params)
                         .chunks_exact(4)
-                        .any(|c| c[0] == Sort::Runtime as u32)
-                });
-            let key_is_default_alloc = callee_key.env_shape == RuntimeEnvShapeId::DEFAULT_ALLOCATOR
-                || self
-                    .fcu
-                    .pool
-                    .term_slice(callee_key.type_args)
-                    .iter()
-                    .any(|&a| {
-                        matches!(
-                            self.fcu.pool.view(a),
-                            TermData::RuntimeGlobal(gid)
-                                if gid == GlobalRuntimeId(0)
-                                    || self.fcu.runtime_origins.origin(gid)
-                                        == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
-                                    || self
-                                        .fcu
-                                        .pool
-                                        .global_runtime_info(gid)
-                                        .is_some_and(|d| {
-                                            d.label == "std.mem.DefaultAllocator.default"
-                                        })
-                        ) || matches!(
-                            self.fcu.pool.view(a),
-                            TermData::Nominal { decl, .. }
-                                if self.fcu.protocols.default_allocator_decl == Some(decl)
-                                    || self.fcu.decls.meta(decl).is_some_and(|m| {
-                                        self.fcu.pool.sym_str(m.name) == "DefaultAllocator"
-                                    })
-                        )
-                    });
-            let needs_forwarded_env =
-                key_has_hole || (callee_decl_has_runtime_clause && !key_is_default_alloc);
-            if callee_takes_phys_env
-                && env_args.is_empty()
-                && needs_forwarded_env
-                && !self.unit.env_params.is_empty()
+                        .enumerate()
+                        .any(|(i, c)| {
+                            c[0] == Sort::Runtime as u32
+                                && inputs.get(i).is_none_or(|&a| a == TermId::ANY_TYPE)
+                        })
+                })
             {
-                let ep = self.unit.env_params[0];
-                let load_ep = self
-                    .unit
-                    .push_inst(IirOp::Local, ep.local.0 as u64, ep.ty, span);
-                env_args.push(load_ep);
-                callee_key.env_shape = RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
+                forwarded.push(self.unit.env_params[0].hole_id);
             }
-            callee_key
-        });
+            let mut shape = RuntimeEnvShape::empty();
+            for hole in forwarded {
+                let ep = self
+                    .unit
+                    .env_params
+                    .iter()
+                    .find(|ep| ep.hole_id == hole)
+                    .copied()
+                    .ok_or_else(|| {
+                        self.emit_lower_error(
+                            span,
+                            format!("cannot forward runtime environment hole {hole} to the callee"),
+                        )
+                    })?;
+                shape.slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
+                    &self.fcu.pool,
+                    env_args.len() as u32,
+                    ep.ty.core,
+                ));
+                env_args.push(
+                    self.unit
+                        .push_inst(IirOp::Local, ep.local.0 as u64, ep.ty, span),
+                );
+            }
+            if !env_args.is_empty() {
+                key.env_shape = intern_runtime_env_shape(shape);
+            }
+            Some(key)
+        } else {
+            direct_mono
+        };
 
         if let Some(callee_key) = direct_mono {
             let callee_idx = self.register_callee(callee_key);

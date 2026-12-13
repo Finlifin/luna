@@ -655,3 +655,41 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
         .expect_err("emitter MUST reject invalid IirUnit");
     assert!(matches!(err, EmitError::VerificationFailed(_)));
 }
+
+#[test]
+fn drop_carrier_changes_invalidate_the_callers_cache_key() {
+    let fcu = Fcu::new(1);
+    let decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "caller",
+        "app.caller",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let body = make_add_const_body(decl, 1, None);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(decl),
+        body.as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .unwrap();
+    let mut key = |carrier| {
+        let mut shape = RuntimeEnvShape::empty();
+        shape
+            .slots
+            .push(fcu_iir::RuntimeEnvSlotSpec::physical(&fcu.pool, 0, carrier));
+        unit.drop_glues = vec![fcu_iir::DropGlueRoot::new(
+            TermId::U32,
+            intern_runtime_env_shape(shape),
+        )];
+        unit.recompute_hashes(&fcu);
+        unit.content_hash
+    };
+    assert_ne!(key(TermId::TY_PTR_U8), key(TermId::U32));
+    assert_ne!(key(TermId::U32), key(TermId::U64));
+    assert_eq!(key(TermId::TY_PTR_U8), key(TermId::TY_PTR_VOID));
+}

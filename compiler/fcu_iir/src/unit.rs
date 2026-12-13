@@ -2537,17 +2537,14 @@ impl IirUnit {
                 crate::mono::hash_term_canonical(fcu, a, &mut h);
             }
             let shape = crate::mono::resolve_runtime_env_shape(callee.env_shape);
-            h.update_bool(shape.eliminates_alloc_err);
-            h.update_u32(shape.slots.len() as u32);
-            for s in &shape.slots {
-                h.update_u32(s.hole_id);
-                h.update_u8(s.kind as u8);
-            }
+            h.update(&crate::symbol::env(fcu, &shape));
         }
 
         h.update_u32(self.drop_glues.len() as u32);
         for dg in &self.drop_glues {
             crate::mono::hash_term_canonical(fcu, dg.ty, &mut h);
+            let shape = crate::mono::resolve_runtime_env_shape(dg.env_shape);
+            h.update(&crate::symbol::env(fcu, &shape));
         }
 
         h.update_u32(self.vtables.len() as u32);

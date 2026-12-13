@@ -130,6 +130,16 @@ pub struct RuntimeEnvSlotSpec {
 }
 
 impl RuntimeEnvSlotSpec {
+    /// Erase only the pointee of a physical pointer. A by-value carrier
+    /// contributes its full type to both monomorphization and the LLVM ABI.
+    pub fn physical(pool: &SemanticPool, hole_id: u32, carrier: TermId) -> Self {
+        if matches!(pool.view(carrier), TermData::Pointer(_)) {
+            Self::custom_allocator_ptr(hole_id, u64::from(hole_id), TermId::TY_PTR_VOID)
+        } else {
+            Self::runtime_value(hole_id, u64::from(hole_id), carrier)
+        }
+    }
+
     #[inline]
     pub const fn default_allocator(hole_id: u32) -> Self {
         Self {
@@ -332,10 +342,16 @@ impl RuntimeEnvShape {
     /// Number of physical runtime env arguments that must actually be passed in registers/stack.
     /// Zero-size static singletons (`DefaultAllocator`, `GlobalSingleton`) take 0 physical args.
     pub fn physical_env_param_count(&self) -> u16 {
-        self.slots
-            .iter()
-            .filter(|s| !s.kind.is_zero_size_static())
-            .count() as u16
+        self.physical_slots().count() as u16
+    }
+
+    pub fn physical_slots(&self) -> impl Iterator<Item = &RuntimeEnvSlotSpec> {
+        self.slots.iter().filter(|s| {
+            matches!(
+                s.kind,
+                EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
+            )
+        })
     }
 
     /// Compute the physical ABI classification [`EnvAbiKind`] of this shape.

@@ -250,7 +250,7 @@ fn preview(fcu: &Fcu, args: &[TermId], v: &mut View) {
     }
 }
 
-fn env(fcu: &Fcu, shape: &RuntimeEnvShape) -> Digest {
+pub(crate) fn env(fcu: &Fcu, shape: &RuntimeEnvShape) -> Digest {
     let mut slots = Vec::new();
     if shape.eliminates_alloc_err {
         slots.push(empty("elide-alloc-error"));

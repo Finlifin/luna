@@ -1595,7 +1595,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         if unit.root.is_some() {
             let entry_live: FxHashSet<LocalIdx> = unit.params.iter().map(|p| p.local).collect();
-            self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol);
+            self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol)?;
             let root_val = self.emit_inst(&mut fn_ctx, unit.root)?;
             if !fn_ctx.terminated {
                 let mut tail = unit.root;
@@ -1764,7 +1764,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .copied()
                     .chain(cl.captures.iter().map(|&(l, _)| l))
                     .collect();
-                self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol);
+                self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol)?;
                 let body_val = self.emit_inst(&mut cl_ctx, cl.body)?;
                 if !cl_ctx.terminated {
                     self.emit_fn_epilogue_cleanup(&cl_ctx);
@@ -1967,7 +1967,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &hdl_arm_roots,
                     &FxHashSet::default(),
                     &hdl.symbol,
-                );
+                )?;
 
                 if hdl.arms.is_empty() {
                     if let Some((ev_entry, old_dis)) = ev_restore {
@@ -2209,7 +2209,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &[cap_body.computation],
                     &FxHashSet::default(),
                     &cap_body.symbol,
-                );
+                )?;
                 let val = self.emit_inst(&mut body_ctx, cap_body.computation)?;
                 if !body_ctx.terminated {
                     if !self.is_void_term(cap_body.b_term) {
@@ -2378,7 +2378,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &cap_arm_roots,
                     &FxHashSet::default(),
                     &cap_hdl.symbol,
-                );
+                )?;
 
                 let first_lbl = self.fresh_label("cap_arm");
                 let mut cur_test_bb = self.sink.append_block(hdl_fn, &first_lbl);
@@ -2591,11 +2591,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .add_param_attr(func, idx, LlvmParamAttr::NoCapture);
             }
         }
-        // Physical env pointers are always nonnull & nocapture.
+        // A value-carried quote may itself be an integer or aggregate.
         let env_base = unit.params.len() as u32;
-        for ei in 0..unit.env_params.len() {
-            self.sink
-                .add_param_attr(func, env_base + ei as u32, LlvmParamAttr::NonNull);
+        for (ei, ep) in unit.env_params.iter().enumerate() {
+            if matches!(self.fcu.pool.view(ep.ty.core), TermData::Pointer(_)) {
+                self.sink
+                    .add_param_attr(func, env_base + ei as u32, LlvmParamAttr::NonNull);
+            }
         }
     }
 
@@ -3153,6 +3155,113 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let id = self.intern_physical_type(&phys);
         self.type_cache.insert(term, id);
         id
+    }
+
+    fn drop_callee(&mut self, unit: &IirUnit, idx: u32) -> Result<LlvmFnId, EmitError> {
+        let root = unit
+            .drop_glues
+            .get(idx as usize)
+            .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
+        let sym = crate::mono::mangle_drop_glue_symbol(self.fcu, root);
+        if let Some(&fid) = self.fn_cache.get(&sym) {
+            return Ok(fid);
+        }
+        let shape = crate::mono::resolve_runtime_env_shape(root.env_shape);
+        let mut params = vec![self.sink.define_type(LlvmTypeDesc::Ptr)];
+        params.extend(
+            shape
+                .physical_slots()
+                .map(|s| self.lower_type(s.carrier_ty)),
+        );
+        let void = self.sink.define_type(LlvmTypeDesc::Void);
+        let fid = self
+            .sink
+            .declare_external_fn(&sym, CallConv::FlurryFast, &params, void);
+        self.fn_cache.insert(sym, fid);
+        Ok(fid)
+    }
+
+    // Both normal cleanup and the unwinding thunk must load the same carriers.
+    // The drop frame holds addresses of locals, never copies of their contents.
+    fn drop_env_sources(
+        &self,
+        unit: &IirUnit,
+        idx: u32,
+        local: Option<LocalIdx>,
+    ) -> Result<Vec<DropEnvSource>, EmitError> {
+        let root = unit
+            .drop_glues
+            .get(idx as usize)
+            .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
+        let shape = crate::mono::resolve_runtime_env_shape(root.env_shape);
+        let env = local
+            .and_then(|l| unit.locals.get(l.index()))
+            .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
+        let atoms = self.fcu.pool.env_atoms(env);
+        shape
+            .physical_slots()
+            .map(|slot| {
+                let hole = slot.hole_id;
+                let loc = match atoms.get(hole as usize).map(|a| a.as_entry()) {
+                    Some(semantic_pool::RuntimeAtomKind::Local { slot, .. }) => {
+                        Some(LocalIdx(slot))
+                    }
+                    _ => unit
+                        .env_params
+                        .iter()
+                        .find(|p| p.hole_id == hole)
+                        .map(|p| p.local),
+                }
+                .ok_or_else(|| {
+                    EmitError::MalformedUnit(format!("missing drop environment for hole {hole}"))
+                })?;
+                let ty = unit
+                    .locals
+                    .get(loc.index())
+                    .ok_or_else(|| {
+                        EmitError::MalformedUnit("invalid drop environment local".into())
+                    })?
+                    .ty
+                    .core;
+                let load_ty = if slot.kind == crate::mono::EnvSlotDeliveryKind::RuntimeValue
+                    || matches!(self.fcu.pool.view(ty), TermData::Pointer(_))
+                {
+                    Some(slot.carrier_ty)
+                } else {
+                    None
+                };
+                Ok(DropEnvSource {
+                    index: loc.0,
+                    load_ty,
+                })
+            })
+            .collect()
+    }
+
+    fn load_drop_env_arg(&mut self, slot: LlvmValId, source: DropEnvSource) -> LlvmValId {
+        if let Some(term) = source.load_ty {
+            let ty = self.lower_type(term);
+            self.sink.build_load(ty, slot, "drop_env")
+        } else {
+            slot
+        }
+    }
+
+    fn drop_call_args(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        idx: u32,
+        local: Option<LocalIdx>,
+        ptr: LlvmValId,
+    ) -> Result<Vec<LlvmValId>, EmitError> {
+        let sources = self.drop_env_sources(ctx.unit, idx, local)?;
+        let mut args = Vec::with_capacity(1 + sources.len());
+        args.push(ptr);
+        for source in sources {
+            let slot = ctx.local_slots[source.index as usize];
+            args.push(self.load_drop_env_arg(slot, source));
+        }
+        Ok(args)
     }
 
     fn fresh_label(&mut self, prefix: &str) -> String {
@@ -6086,85 +6195,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let null_p = self.sink.const_null(ptr_ty);
                     self.sink.build_store(null_p, cr.unconsumed_k_slot);
                 }
-                let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
-                let sym = root_opt
-                    .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                    .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
-                let phys_env_count = root_opt
-                    .map(|root| {
-                        crate::mono::resolve_runtime_env_shape(root.env_shape)
-                            .slots
-                            .iter()
-                            .filter(|s| {
-                                matches!(
-                                    s.kind,
-                                    crate::mono::EnvSlotDeliveryKind::RuntimePointer
-                                        | crate::mono::EnvSlotDeliveryKind::RuntimeValue
-                                )
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let fid = self.drop_callee(ctx.unit, drop_glue_idx)?;
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-                let fid = if let Some(&f) = self.fn_cache.get(&sym) {
-                    f
-                } else {
-                    let param_tys = vec![ptr_ty; 1 + phys_env_count];
-                    let f = self.sink.declare_external_fn(
-                        &sym,
-                        CallConv::FlurryFast,
-                        &param_tys,
-                        void_ty,
-                    );
-                    self.fn_cache.insert(sym, f);
-                    f
-                };
                 let slot = ctx.local_slots[local.index()];
-                let mut call_args: Vec<LlvmValId> = Vec::with_capacity(1 + phys_env_count);
-                call_args.push(slot);
-                if phys_env_count > 0 {
-                    let local_env = ctx
-                        .unit
-                        .locals
-                        .get(local.index())
-                        .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
-                    let atoms = if local_env.is_empty() {
-                        smallvec::SmallVec::new()
-                    } else {
-                        self.fcu.pool.env_atoms(local_env)
-                    };
-                    for ei in 0..phys_env_count {
-                        let env_val = atoms
-                            .get(ei)
-                            .and_then(|atom| match atom.as_entry() {
-                                semantic_pool::RuntimeAtomKind::Local { slot: env_loc, .. } => {
-                                    let idx = env_loc as usize;
-                                    let env_slot = *ctx.local_slots.get(idx)?;
-                                    let is_ptr = ctx.unit.locals.get(idx).is_some_and(|l| {
-                                        matches!(
-                                            self.fcu.pool.view(l.ty.core),
-                                            TermData::Pointer(_)
-                                        )
-                                    });
-                                    Some(if is_ptr {
-                                        self.sink.build_load(ptr_ty, env_slot, "drop_env_ptr")
-                                    } else {
-                                        env_slot
-                                    })
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                ctx.unit.env_params.get(ei).and_then(|ep| {
-                                    let ep_slot = *ctx.local_slots.get(ep.local.index())?;
-                                    Some(self.sink.build_load(ptr_ty, ep_slot, "drop_env_fwd"))
-                                })
-                            })
-                            .unwrap_or_else(|| self.sink.const_null(ptr_ty));
-                        call_args.push(env_val);
-                    }
-                }
+                let call_args = self.drop_call_args(ctx, drop_glue_idx, Some(local), slot)?;
                 if action == crate::unit::CleanupActionKind::DropOnRoot {
                     // The verifier charged a synchronous switch, not this
                     // destructor's stack. A local call is not a valid fallback.
@@ -6173,11 +6207,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             "root cleanup needs an execution context".into(),
                         ));
                     };
-                    if phys_env_count != 0 || ctx.owned_root_ctx.is_some() {
+                    if call_args.len() != 1 || ctx.owned_root_ctx.is_some() {
                         return Err(EmitError::MalformedUnit(
                             "invalid context or environment for root cleanup".into(),
                         ));
                     }
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                     let dispatcher = self.declare_runtime_fn(
                         "flurry_cont_drop_on_root",
                         &[ptr_ty, ptr_ty, ptr_ty],
@@ -6196,58 +6231,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::DropCallPtr {
                 ptr, drop_glue_idx, ..
             } => {
-                if let Some((p_local, p_fidx)) = Self::extract_partial_drop_target(ctx.unit, ptr) {
+                let partial = Self::extract_partial_drop_target(ctx.unit, ptr);
+                if let Some((p_local, p_fidx)) = partial {
                     self.emit_osdc_clear_drop_live(ctx, p_local, Some(p_fidx));
                 }
                 let slot = self.emit_inst(ctx, ptr)?;
-                let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
-                let sym = root_opt
-                    .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                    .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
-                let phys_env_count = root_opt
-                    .map(|root| {
-                        crate::mono::resolve_runtime_env_shape(root.env_shape)
-                            .slots
-                            .iter()
-                            .filter(|s| {
-                                matches!(
-                                    s.kind,
-                                    crate::mono::EnvSlotDeliveryKind::RuntimePointer
-                                        | crate::mono::EnvSlotDeliveryKind::RuntimeValue
-                                )
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let fid = self.drop_callee(ctx.unit, drop_glue_idx)?;
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-                let fid = if let Some(&f) = self.fn_cache.get(&sym) {
-                    f
-                } else {
-                    let param_tys = vec![ptr_ty; 1 + phys_env_count];
-                    let f = self.sink.declare_external_fn(
-                        &sym,
-                        CallConv::FlurryFast,
-                        &param_tys,
-                        void_ty,
-                    );
-                    self.fn_cache.insert(sym, f);
-                    f
-                };
-                let mut call_args: Vec<LlvmValId> = Vec::with_capacity(1 + phys_env_count);
-                call_args.push(slot);
-                for ei in 0..phys_env_count {
-                    let env_val = ctx
-                        .unit
-                        .env_params
-                        .get(ei)
-                        .and_then(|ep| {
-                            let ep_slot = *ctx.local_slots.get(ep.local.index())?;
-                            Some(self.sink.build_load(ptr_ty, ep_slot, "drop_env_fwd"))
-                        })
-                        .unwrap_or_else(|| self.sink.const_null(ptr_ty));
-                    call_args.push(env_val);
-                }
+                let call_args =
+                    self.drop_call_args(ctx, drop_glue_idx, partial.map(|p| p.0), slot)?;
                 Ok(self
                     .sink
                     .build_call(fid, &call_args, void_ty, "drop_call_ptr"))
@@ -8781,21 +8773,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         roots: &[IirId],
         entry_live_locals: &FxHashSet<LocalIdx>,
         fn_symbol: &str,
-    ) {
+    ) -> Result<(), EmitError> {
         if !self.sink.supports_direct_effect_dispatch() {
-            return;
+            return Ok(());
         }
         let Some(exec_ctx) = ctx.exec_ctx else {
-            return;
+            return Ok(());
         };
         let mut seen_insts: FxHashSet<IirId> = FxHashSet::default();
         let mut seen_keys: FxHashMap<(LocalIdx, Option<u32>), usize> = FxHashMap::default();
         let mut raw_entries: Vec<RawOsdcDropEntry> = Vec::new();
         for &r in roots {
-            self.collect_raw_osdc_drops(ctx.unit, r, &mut seen_insts, &mut seen_keys, &mut raw_entries);
+            self.collect_raw_osdc_drops(
+                ctx.unit,
+                r,
+                &mut seen_insts,
+                &mut seen_keys,
+                &mut raw_entries,
+            );
         }
         if raw_entries.is_empty() {
-            return;
+            return Ok(());
         }
 
         // Build compact `DropFrame` holding ONLY pointers to drop locals, drop flags, and
@@ -8830,76 +8828,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let cond_flag_frame_idx = raw.cond_flag.and_then(&mut intern_frame_local);
 
             let build_env_sources =
-                |drop_glue_idx: u32,
-                 local_opt: Option<LocalIdx>,
-                 intern_fn: &mut dyn FnMut(LocalIdx) -> Option<u32>|
-                 -> Vec<OsdcEnvSource> {
-                    let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
-                    let phys_env_count = root_opt
-                        .map(|root| {
-                            crate::mono::resolve_runtime_env_shape(root.env_shape)
-                                .slots
-                                .iter()
-                                .filter(|s| {
-                                    matches!(
-                                        s.kind,
-                                        crate::mono::EnvSlotDeliveryKind::RuntimePointer
-                                            | crate::mono::EnvSlotDeliveryKind::RuntimeValue
-                                    )
-                                })
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    if phys_env_count == 0 {
-                        return Vec::new();
+                |idx, intern: &mut dyn FnMut(LocalIdx) -> Option<u32>| -> Result<_, EmitError> {
+                    let mut sources = self.drop_env_sources(ctx.unit, idx, Some(raw.local))?;
+                    for src in &mut sources {
+                        src.index = intern(LocalIdx(src.index)).ok_or_else(|| {
+                            EmitError::MalformedUnit("invalid drop frame local".into())
+                        })?;
                     }
-                    let local_env = local_opt
-                        .and_then(|l| ctx.unit.locals.get(l.index()))
-                        .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
-                    let atoms = if local_env.is_empty() {
-                        smallvec::SmallVec::new()
-                    } else {
-                        self.fcu.pool.env_atoms(local_env)
-                    };
-                    let mut sources = Vec::with_capacity(phys_env_count);
-                    for ei in 0..phys_env_count {
-                        let src = atoms
-                            .get(ei)
-                            .and_then(|atom| match atom.as_entry() {
-                                semantic_pool::RuntimeAtomKind::Local { slot: env_loc, .. } => {
-                                    let env_local = LocalIdx(env_loc);
-                                    let fidx = intern_fn(env_local)?;
-                                    let is_ptr =
-                                        ctx.unit.locals.get(env_local.index()).is_some_and(|l| {
-                                            matches!(
-                                                self.fcu.pool.view(l.ty.core),
-                                                TermData::Pointer(_)
-                                            )
-                                        });
-                                    Some(OsdcEnvSource::LocalSlot {
-                                        frame_idx: fidx,
-                                        is_ptr,
-                                    })
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                ctx.unit.env_params.get(ei).and_then(|ep| {
-                                    let fidx = intern_fn(ep.local)?;
-                                    Some(OsdcEnvSource::EnvParam { frame_idx: fidx })
-                                })
-                            })
-                            .unwrap_or(OsdcEnvSource::Null);
-                        sources.push(src);
-                    }
-                    sources
+                    Ok(sources)
                 };
 
             let kind = match raw.kind {
                 RawOsdcDropKind::RestoreStackPool => OsdcDropKind::RestoreStackPool,
                 RawOsdcDropKind::DropCall { drop_glue_idx } => {
-                    let env_sources =
-                        build_env_sources(drop_glue_idx, Some(raw.local), &mut intern_frame_local);
+                    let env_sources = build_env_sources(drop_glue_idx, &mut intern_frame_local)?;
                     OsdcDropKind::DropCall {
                         drop_glue_idx,
                         env_sources,
@@ -8910,8 +8852,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     struct_ty_term,
                     drop_glue_idx,
                 } => {
-                    let env_sources =
-                        build_env_sources(drop_glue_idx, None, &mut intern_frame_local);
+                    let env_sources = build_env_sources(drop_glue_idx, &mut intern_frame_local)?;
                     OsdcDropKind::DropPartialField {
                         field_idx,
                         struct_ty_term,
@@ -8938,7 +8879,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         if items.is_empty() {
-            return;
+            return Ok(());
         }
 
         let use_ext_words = items.len() >= 31;
@@ -9069,6 +9010,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             by_local,
             by_local_field,
         });
+        Ok(())
     }
 
     fn emit_osdc_thunk(
@@ -9162,23 +9104,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     drop_glue_idx,
                     env_sources,
                 } => {
-                    let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
-                    let sym = root_opt
-                        .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                        .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
-                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
-                        existing
-                    } else {
-                        let param_tys = vec![ptr_ty; 1 + env_sources.len()];
-                        let decl = self.sink.declare_external_fn(
-                            &sym,
-                            CallConv::FlurryFast,
-                            &param_tys,
-                            void_ty,
-                        );
-                        self.fn_cache.insert(sym, decl);
-                        decl
-                    };
+                    let fid = self.drop_callee(unit, *drop_glue_idx)?;
                     let mut call_args = Vec::with_capacity(1 + env_sources.len());
                     call_args.push(slot_ptr);
                     for &es in env_sources {
@@ -9196,23 +9122,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let fld_ptr =
                         self.sink
                             .build_struct_gep(st_ty, slot_ptr, *field_idx, "osdc_fld_ptr");
-                    let root_opt = unit.drop_glues.get(*drop_glue_idx as usize).copied();
-                    let sym = root_opt
-                        .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                        .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
-                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
-                        existing
-                    } else {
-                        let param_tys = vec![ptr_ty; 1 + env_sources.len()];
-                        let decl = self.sink.declare_external_fn(
-                            &sym,
-                            CallConv::FlurryFast,
-                            &param_tys,
-                            void_ty,
-                        );
-                        self.fn_cache.insert(sym, decl);
-                        decl
-                    };
+                    let fid = self.drop_callee(unit, *drop_glue_idx)?;
                     let mut call_args = Vec::with_capacity(1 + env_sources.len());
                     call_args.push(fld_ptr);
                     for &es in env_sources {
@@ -9249,30 +9159,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         drop_frame_ty: LlvmTypeId,
         frame_ptr: LlvmValId,
-        src: OsdcEnvSource,
+        src: DropEnvSource,
     ) -> LlvmValId {
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-        match src {
-            OsdcEnvSource::LocalSlot { frame_idx, is_ptr } => {
-                let gep = self
-                    .sink
-                    .build_struct_gep(drop_frame_ty, frame_ptr, frame_idx, "osdc_env_fp");
-                let slot = self.sink.build_load(ptr_ty, gep, "osdc_env_slot");
-                if is_ptr {
-                    self.sink.build_load(ptr_ty, slot, "osdc_env_ptr")
-                } else {
-                    slot
-                }
-            }
-            OsdcEnvSource::EnvParam { frame_idx } => {
-                let gep = self
-                    .sink
-                    .build_struct_gep(drop_frame_ty, frame_ptr, frame_idx, "osdc_ep_fp");
-                let slot = self.sink.build_load(ptr_ty, gep, "osdc_ep_slot");
-                self.sink.build_load(ptr_ty, slot, "osdc_ep_val")
-            }
-            OsdcEnvSource::Null => self.sink.const_null(ptr_ty),
-        }
+        let gep = self
+            .sink
+            .build_struct_gep(drop_frame_ty, frame_ptr, src.index, "osdc_env_fp");
+        let slot = self.sink.build_load(ptr_ty, gep, "osdc_env_slot");
+        self.load_drop_env_arg(slot, src)
     }
 }
 
@@ -9783,10 +9677,10 @@ struct DirectEarlyReturnTarget {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum OsdcEnvSource {
-    LocalSlot { frame_idx: u32, is_ptr: bool },
-    EnvParam { frame_idx: u32 },
-    Null,
+struct DropEnvSource {
+    // Local index during ordinary cleanup, frame index during unwinding.
+    index: u32,
+    load_ty: Option<TermId>,
 }
 
 #[derive(Clone, Debug)]
@@ -9818,13 +9712,13 @@ enum OsdcDropKind {
     RestoreStackPool,
     DropCall {
         drop_glue_idx: u32,
-        env_sources: Vec<OsdcEnvSource>,
+        env_sources: Vec<DropEnvSource>,
     },
     DropPartialField {
         field_idx: u32,
         struct_ty_term: TermId,
         drop_glue_idx: u32,
-        env_sources: Vec<OsdcEnvSource>,
+        env_sources: Vec<DropEnvSource>,
     },
     DropTraitObject {
         interface: DeclId,

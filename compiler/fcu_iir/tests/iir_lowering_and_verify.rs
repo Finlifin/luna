@@ -1272,3 +1272,49 @@ fn execution_context_follows_deep_value_storage_but_not_pointees() {
     assert!(fcu_iir::unit::type_carries_continuation(&fcu, term));
     assert!(!fcu_iir::unit::type_carries_continuation(&fcu, ptr));
 }
+
+#[test]
+fn value_environment_rejects_missing_and_pointer_carriers_before_llvm() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "read_key",
+        "app.read_key",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 10),
+    );
+    let ty = TypeRef::from_closed(TermId::U32);
+    let key = b.push_env_param(decl, 0, ty, OptSymId::NONE);
+    let root = b.emit_local(key, ty, span(4, 7));
+    let body = b.finish(root);
+    let summary = publish_summary(&fcu, SummaryInput::default());
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut lower = |shape| {
+        lower_mono_unit(
+            &mut pt,
+            MonoKey::new(decl, ExtraSlice::EMPTY, shape),
+            body.as_ref(),
+            &summary,
+        )
+    };
+    assert!(lower(RuntimeEnvShapeId::EMPTY).is_err());
+    assert!(lower(RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR).is_err());
+    let mut shape = RuntimeEnvShape::empty();
+    shape.slots.push(fcu_iir::RuntimeEnvSlotSpec::runtime_value(
+        0,
+        0,
+        TermId::U32,
+    ));
+    let unit = lower(intern_runtime_env_shape(shape)).unwrap();
+    assert_eq!(unit.env_params[0].ty, ty);
+}

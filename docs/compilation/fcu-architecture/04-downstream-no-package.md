@@ -390,6 +390,31 @@ pub struct PhysicalCodegenKey {
 }
 ```
 
+#### Runtime environment delivery
+
+An environment atom identifies the source of a dependency. Its declared
+`lift` domain determines how to pass it. For `lift *A` a local `A` supplies
+its address and a local `*A` supplies the pointer it holds. For `lift K`
+where `K` is a record, the caller loads and passes the record by value.
+Only pointer carriers receive LLVM pointer attributes.
+
+Specialization reserves the holes carried by generic inputs, including
+`Self` and ordinary comptime type arguments, in hole order before the
+function's own physical quote parameters in declaration order. A direct
+quote that names a carried dependency reuses its canonical slot. Two
+independent inputs may both use hole zero locally, so their runtime atoms
+determine whether they share a slot. A default allocator consumes no slot.
+A container can therefore carry an element's
+dependencies alongside its own allocator without enlarging each element.
+Associated constructors take their local bindings from the type receiver.
+Subsequent operations recover them from the instantiated type environment.
+
+Normal cleanup and unwind cleanup use the same carrier types as the
+specialized destructor. A cleanup frame stores addresses of live locals.
+The thunk loads by-value carriers from those addresses when invoking the
+destructor. The caller's CGU hash includes the environment shape of each
+callee and drop root so a carrier change invalidates old calls.
+
 #### Flat SoA `IirUnit` Layout
 
 ```rust

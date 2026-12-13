@@ -4573,3 +4573,100 @@ fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn runtime_env_for_nested_elements_and_value_quotes() {
+    build_and_run_ok(
+        "runtime_env_carriers",
+        r#"
+use std.collections.Vec;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+
+struct Key { raw: u32, }
+derive Copy, Clone for Key;
+
+struct Span where quote map: lift *u32, quote key: lift Key {
+    offset: u32,
+}
+
+impl Span<map, key>
+where quote map: lift *u32, quote key: lift Key
+{
+    fn new(offset: u32) -> Self = Self { offset: offset }
+    fn read(self) -> u32 = map.* + key.raw + self.offset;
+}
+
+impl Clone for Span<map, key>
+where quote map: lift *u32, quote key: lift Key
+{
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Span<map, key> where quote map: lift *u32, quote key: lift Key {}
+
+fn get_file(s: Span<map, key>) -> u32
+where quote map: lift *u32, quote key: lift Key
+{
+    map.* + key.raw + s.offset
+}
+
+fn relay(x: T) -> T where T { x }
+
+struct Ticket where quote counter: lift *u32, quote key: lift Key {
+    delta: u32,
+}
+
+impl Ticket<counter, key>
+where quote counter: lift *u32, quote key: lift Key
+{
+    fn new(delta: u32) -> Self = Self { delta: delta }
+}
+
+impl Drop for Ticket<counter, key>
+where quote counter: lift *u32, quote key: lift Key
+{
+    fn drop(*self) {
+        counter.* += key.raw + self.delta.*;
+    }
+}
+
+pub fn main() -> i32 {
+    let map = 10u32;
+    let key = Key { raw: 27u32 }
+    var spans = Vec<Span<map.ref, key>>.new();
+    spans.push(Span<map.ref, key>.new(5u32));
+    let s = spans.get(0usize).unwrap();
+    return 1i32 while Type.size_of(Span<map.ref, key>) != 4usize;
+    return 2i32 while get_file(relay(s)) != 42u32;
+    return 3i32 while s.read() != 42u32;
+
+    var arena = ArenaAllocator.new();
+    var custom = Vec<Span<map.ref, key>, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    custom.push(Span<map.ref, key>.new(6u32))! { _ => return 4i32 }
+    return 5i32 while get_file(custom.get(0usize).unwrap()) != 43u32;
+
+    var counter = 0u32;
+    do {
+        let ticket = Ticket<counter.ref, key>.new(4u32);
+    }
+    return 6i32 while counter != 31u32;
+
+    -- The inner and outer vectors can share one identity or use distinct
+    -- allocator objects of the same type. Both must reach Drop correctly.
+    var other = ArenaAllocator.new();
+    var shared = Vec<Vec<u32, .A = ArenaAllocator, .allocator = arena.ref>, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    var distinct = Vec<Vec<u32, .A = ArenaAllocator, .allocator = arena.ref>, .A = ArenaAllocator, .allocator = other.ref>.new();
+    var first = Vec<u32, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    var second = Vec<u32, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    first.push(11u32)! { _ => return 7i32 }
+    second.push(12u32)! { _ => return 8i32 }
+    shared.push(first)! { _ => return 9i32 }
+    distinct.push(second)! { _ => return 10i32 }
+    return 11i32 while shared.get_ref(0usize).unwrap().get(0usize).unwrap() != 11u32;
+    return 12i32 while distinct.get_ref(0usize).unwrap().get(0usize).unwrap() != 12u32;
+    0i32
+}
+"#,
+    );
+}

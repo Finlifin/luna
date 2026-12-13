@@ -9811,6 +9811,21 @@ fn elaborate_call_expr(
                     fallback_clauses.extend_from_slice(&nom_args);
                 }
                 combined_clauses.extend_from_slice(&explicit_clause_terms);
+                // The receiver of an associated function is a type, not an
+                // ordinary argument. Preserve its local identities (including
+                // those nested in generic arguments) before discarding its HIR.
+                let mut receiver_deps = SmallVec::new();
+                if term_contains_hole(elab.pool(), target_ty, 0) {
+                    collect_type_expr_runtime_args(
+                        exec,
+                        elab,
+                        file,
+                        *recv_id,
+                        &mut receiver_deps,
+                        0,
+                    );
+                }
+                receiver_deps.extend_from_slice(&carried_env_hir);
                 return finish_decl_call_full(
                     exec,
                     elab,
@@ -9820,7 +9835,7 @@ fn elaborate_call_expr(
                     &combined_clauses,
                     &combined_named_clauses,
                     &fallback_clauses,
-                    &carried_env_hir,
+                    &receiver_deps,
                     args,
                     expected,
                     rigid_self_override,
@@ -11561,13 +11576,18 @@ pub(crate) fn finish_decl_call_full(
         clause_metas.push(elab.inf.meta_term(m));
     }
 
+    let carried_atoms = local_runtime_atoms(elab, file, carried_env_hir);
     // Bind explicit clause arguments (from `foo<T, U>(...)` or `Slice<T>.from_raw_parts(...)`).
     for (ci, &cterm) in explicit_clause_terms.iter().enumerate() {
         if cterm == TermId::ANY_TYPE {
             continue;
         }
         if let Some(&meta_id) = clause_metas.get(ci) {
-            let cterm_env = if term_contains_hole(elab.pool(), cterm, 0) {
+            let cterm_env = if !carried_atoms.is_empty()
+                && term_contains_hole(elab.pool(), cterm, 0)
+            {
+                elab.intern_runtime_env(&carried_atoms)
+            } else if term_contains_hole(elab.pool(), cterm, 0) {
                 let mut env_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
                 for li in 0..elab.locals.slots.len() {
                     let loc = LocalIdx(li as u32);
@@ -11746,8 +11766,8 @@ pub(crate) fn finish_decl_call_full(
     // Route named arguments: match clause parameters by name (runtime `quote` params like
     // `.allocator`, or type/comptime clause params like `.A`), and elaborate any remaining
     // named ordinary value parameters (like `.max_depth = 32usize`) without polluting runtime deps!
-    let mut env_arg_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
-    let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef); 4]> = SmallVec::new();
+    let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef, ExprId); 4]> =
+        SmallVec::new();
 
     let call_site_id = elab.norm_cont.alloc_call_site();
     let mut deferred_clause_goals: SmallVec<[(GoalId, usize, OwnedExprId); 4]> = SmallVec::new();
@@ -11772,8 +11792,7 @@ pub(crate) fn finish_decl_call_full(
             if pd.sort == Sort::Runtime {
                 let (val_e, val_ty) = elaborate_expr(exec, elab, file, expr_id, None)?;
                 let dep_tr = extract_runtime_identity_of_expr(elab, file, expr_id, val_e, val_ty);
-                env_arg_exprs.push(val_e);
-                explicit_runtime_deps.push((ci, dep_tr, val_ty));
+                explicit_runtime_deps.push((ci, dep_tr, val_ty, val_e));
                 if let Some(&meta_id) = clause_metas.get(ci) {
                     let arg_inf = elab.inf.frozen(dep_tr);
                     let pool = elab.pool();
@@ -13627,8 +13646,9 @@ pub(crate) fn finish_decl_call_full(
     for (idx, &m_id) in clause_metas.iter().enumerate() {
         let pd = type_param_decls[idx];
         let tr = if pd.sort == Sort::Runtime {
-            if let Some(&(_, dep_tr, _)) =
-                explicit_runtime_deps.iter().find(|&&(ci, _, _)| ci == idx)
+            if let Some(&(_, dep_tr, _, _)) = explicit_runtime_deps
+                .iter()
+                .find(|&&(ci, _, _, _)| ci == idx)
             {
                 dep_tr
             } else if let Ok(solved) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m_id) {
@@ -13697,10 +13717,14 @@ pub(crate) fn finish_decl_call_full(
                         };
                     if let Some((loc, maybe_take_ref)) = env_local_opt {
                         let loc_ty = elab.current_local_ty(loc);
+                        let domain =
+                            subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                        let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                        let take_ref = maybe_take_ref
+                            && matches!(elab.pool().view(carrier), TermData::Pointer(_));
                         let (env_e, env_ty) =
-                            emit_env_local_expr(elab, loc, loc_ty, maybe_take_ref, range);
-                        env_arg_exprs.push(env_e);
-                        explicit_runtime_deps.push((idx, solved, env_ty));
+                            emit_env_local_expr(elab, loc, loc_ty, take_ref, range);
+                        explicit_runtime_deps.push((idx, solved, env_ty, env_e));
                     }
                     solved
                 } else if let Some(&fb) = fallback_clauses
@@ -14130,23 +14154,30 @@ pub(crate) fn finish_decl_call_full(
         || has_runtime_quote_param;
 
     let mut call_env = fcu::RuntimeEnvId::EMPTY;
+    let mut canonical_inputs = None;
     if is_open && !frozen_decl_inputs.is_empty() {
         let sig_tr = TypeRef::from_closed(sig_data.sig);
-        let dep_domains = explicit_runtime_deps.clone();
         let (inst_id, canon) = canonicalize_and_intern_open_instance(
             elab.pt,
             decl,
             &frozen_decl_inputs,
             &[],
             sig_tr,
-            |_atom| {
-                dep_domains
-                    .first()
-                    .map(|&(_, _, ty)| ty)
+            |atom| {
+                explicit_runtime_deps
+                    .iter()
+                    .find(|(_, dep, _, _)| {
+                        matches!(elab.pool().view(dep.core), TermData::Hole { index, sort: Sort::Runtime }
+                            if elab.pool().env_atoms(dep.env).get(index as usize) == Some(&atom))
+                    })
+                    .map(|&(_, _, ty, _)| ty)
                     .unwrap_or(TypeRef::from_closed(TermId::TY_PTR_U8))
             },
         );
         call_env = canon.call_site_env;
+        if !call_env.is_empty() {
+            canonical_inputs = Some(canon.key.decl_inputs);
+        }
         let inst_unit = fcu::AnalUnit::open_instance(inst_id);
         let cur_tid = elab.tid();
         let already_active = elab.pt.fcu.units.lookup(inst_unit).is_some_and(|slot_idx| {
@@ -14464,7 +14495,13 @@ pub(crate) fn finish_decl_call_full(
 
     // Clause arguments belong on `FunctionInstance`; `comptime` ordinary parameter values and
     // dependent/variadic argument types are forwarded in exact parameter order by `fcu_iir`.
-    let mono_args: SmallVec<[TermId; 8]> = frozen_core_inputs.clone();
+    // Different TypeRefs have independent hole numbers. Use the open
+    // instance's common numbering so two Hole(0)s alias only when their
+    // runtime atoms actually agree.
+    let mono_args: SmallVec<[TermId; 8]> = match canonical_inputs {
+        Some(inputs) => elab.pool().term_slice(inputs).into_iter().collect(),
+        None => frozen_core_inputs.clone(),
+    };
 
     // If `decl` is still a trait member declaration (`parent == Trait`), emit `TraitMethod`
     // so downstream monomorphization dispatches to the concrete `impl` method!
@@ -14508,14 +14545,18 @@ pub(crate) fn finish_decl_call_full(
             .emit_function(decl, TypeRef::from_closed(sig_data.sig), range)
     };
 
-    // Deliver carried runtime `quote` env arguments from nested nominal type args
-    // (e.g. `from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(...)`
-    // or `UserRecord<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.json>).deserialize(...)`),
-    // or forward the caller's live `ENV_PARAM` / arg runtime-env local transitively when a generic
-    // wrapper passes `T`!
-    // For a `TraitMethod` whose `Self` subject carries runtime holes (`trait_subj_has_hole`),
-    // the concrete `impl`'s parent `ENV_PARAM`(s) precede the trait method's own `ENV_PARAM`(s),
-    // so prepend `carried_exprs` in front of any method-own `env_arg_exprs`!
+    // Direct quotes are delivered in declaration order, even if some were
+    // named and others inferred. A static allocator takes no physical slot.
+    explicit_runtime_deps.sort_by_key(|d| d.0);
+    let mut env_arg_exprs: SmallVec<[ExprId; 4]> = explicit_runtime_deps
+        .iter()
+        .filter_map(|&(_, dep, _, e)| {
+            (!crate::open_fn::is_default_allocator_term(elab.pt.fcu, dep.core)).then_some(e)
+        })
+        .collect();
+
+    // The specialized body reserves slots carried by Self and generic inputs
+    // before the function's own runtime clauses.
     let parent_is_deriver = meta
         .and_then(|m| m.parent.get())
         .and_then(|p| elab.pt.fcu.decls.meta(p))
@@ -14553,76 +14594,118 @@ pub(crate) fn finish_decl_call_full(
     }
     let mut final_ret = final_ret;
     let need_carried = self_subj_has_hole
-        || (env_arg_exprs.is_empty()
-            && (!effective_carried_env_hir.is_empty()
-                || mono_args
-                    .iter()
-                    .any(|&a| term_contains_hole(elab.pool(), a, 0))
-                || (has_dep_param_val
-                    && dep_param_vals
-                        .iter()
-                        .any(|&a| term_contains_hole(elab.pool(), a, 0)))));
+        || !effective_carried_env_hir.is_empty()
+        || mono_args
+            .iter()
+            .any(|&a| term_contains_hole(elab.pool(), a, 0))
+        || (has_dep_param_val
+            && dep_param_vals
+                .iter()
+                .any(|&a| term_contains_hole(elab.pool(), a, 0)));
     if need_carried {
         let mut carried_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
-        if !effective_carried_env_hir.is_empty() {
-            let mut carried_ret_env = fcu::RuntimeEnvId::EMPTY;
+        if !effective_carried_env_hir.is_empty() && (env_arg_exprs.is_empty() || self_subj_has_hole)
+        {
+            let mut result_atoms = SmallVec::<[RuntimeAtom; 4]>::new();
             for &ce_id in &effective_carried_env_hir {
                 let (val_e, val_ty) = elaborate_expr(exec, elab, file, ce_id, None)?;
                 let dep_tr = extract_runtime_identity_of_expr(elab, file, ce_id, val_e, val_ty);
                 if !crate::open_fn::is_default_allocator_term(elab.pt.fcu, dep_tr.core) {
                     carried_exprs.push(val_e);
-                    if carried_ret_env == fcu::RuntimeEnvId::EMPTY
-                        && dep_tr.env != fcu::RuntimeEnvId::EMPTY
-                    {
-                        carried_ret_env = dep_tr.env;
-                    }
+                    result_atoms.extend(elab.pool().env_atoms(dep_tr.env));
                 }
             }
-            if final_ret.env == fcu::RuntimeEnvId::EMPTY
-                && carried_ret_env != fcu::RuntimeEnvId::EMPTY
+            if final_ret.env.is_empty()
+                && !result_atoms.is_empty()
                 && term_contains_hole(elab.pool(), final_ret.core, 0)
             {
-                final_ret.env = carried_ret_env;
+                final_ret.env = elab.intern_runtime_env(&result_atoms);
             }
-        } else if let Some((li, _)) = elab
-            .locals
-            .slots
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.flags.contains(LocalSlotFlags::ENV_PARAM))
-        {
-            let loc = LocalIdx(li as u32);
-            let loc_ty = elab.current_local_ty(loc);
-            let (loc_e, _) = emit_env_local_expr(elab, loc, loc_ty, false, range);
-            carried_exprs.push(loc_e);
-        } else if let Some(arg_env) = pre_args
-            .iter()
-            .find_map(|&(_, ty)| (ty.env != fcu::RuntimeEnvId::EMPTY).then_some(ty.env))
-        {
-            let atoms = elab.pool().env_atoms(arg_env);
-            for atom in atoms {
-                if let semantic_pool::RuntimeAtomKind::Local {
-                    owner: atom_decl,
-                    slot,
-                } = atom.as_entry()
+        } else {
+            // The same hole may occur in several inputs. Forward it once, in
+            // specialization order, using its own atom and declared carrier.
+            let mut holes = Vec::new();
+            let mut sources = SmallVec::<[fcu::RuntimeEnvId; 4]>::new();
+            let mut collect = |tr: TypeRef| {
+                fcu::runtime_env::collect_carried_runtime_holes(
+                    elab.pt.fcu,
+                    elab.tid(),
+                    tr.core,
+                    &mut holes,
+                );
+                sources.resize(holes.len(), tr.env);
+            };
+            if self_subj_has_hole {
+                if let Some(&(_, tr)) = pre_args.first() {
+                    collect(tr);
+                } else if let Some(core) = self_override {
+                    collect(TypeRef::from_closed(core));
+                }
+            }
+            for (&tr, &core) in frozen_decl_inputs.iter().zip(&mono_args) {
+                collect(if canonical_inputs.is_some() {
+                    TypeRef::new(core, call_env)
+                } else {
+                    tr
+                });
+            }
+            if has_dep_param_val {
+                for &core in &dep_param_vals {
+                    collect(TypeRef::from_closed(core));
+                }
+            }
+            // A nested element can depend on the very same allocator
+            // as its container. Bind the direct clause to that carried slot.
+            for &(ci, _, _, expr) in &explicit_runtime_deps {
+                if let Some(&arg) = mono_args.get(ci)
+                    && let TermData::Hole {
+                        index,
+                        sort: Sort::Runtime,
+                    } = elab.pool().view(arg)
+                    && holes.iter().any(|&(h, _)| h == u32::from(index))
                 {
-                    if atom_decl == elab.owner_decl.0 && (slot as usize) < elab.locals.slots.len() {
-                        let loc = LocalIdx(slot);
-                        let loc_ty = elab.current_local_ty(loc);
-                        let (env_e, _) = emit_env_local_expr(elab, loc, loc_ty, true, range);
-                        carried_exprs.push(env_e);
-                        break;
+                    env_arg_exprs.retain(|&mut e| e != expr);
+                }
+            }
+            let mut bindings: SmallVec<[_; 4]> = holes.into_iter().zip(sources).collect();
+            bindings.sort_unstable_by_key(|&((hole, _), _)| hole);
+            for ((hole, carrier), env) in bindings {
+                let idx = hole as usize;
+                let atom = elab.pool().env_atoms(env).get(idx).copied().or_else(|| {
+                    pre_args
+                        .iter()
+                        .find_map(|&(_, ty)| elab.pool().env_atoms(ty.env).get(idx).copied())
+                });
+                let loc = match atom.map(|a| a.as_entry()) {
+                    Some(semantic_pool::RuntimeAtomKind::Local { owner, slot })
+                        if owner == elab.owner_decl.0
+                            && (slot as usize) < elab.locals.slots.len() =>
+                    {
+                        Some(LocalIdx(slot))
                     }
+                    _ => elab
+                        .locals
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            s.flags.contains(LocalSlotFlags::ENV_PARAM)
+                                && !s.flags.contains(LocalSlotFlags::COMPTIME)
+                        })
+                        .nth(idx)
+                        .map(|(li, _)| LocalIdx(li as u32)),
+                };
+                if let Some(loc) = loc {
+                    let loc_ty = elab.current_local_ty(loc);
+                    let take_ref = matches!(elab.pool().view(carrier), TermData::Pointer(_));
+                    let (e, _) = emit_env_local_expr(elab, loc, loc_ty, take_ref, range);
+                    carried_exprs.push(e);
                 }
             }
         }
         if !carried_exprs.is_empty() {
-            if self_subj_has_hole && !env_arg_exprs.is_empty() {
-                carried_exprs.extend(env_arg_exprs.iter().copied());
-                env_arg_exprs = carried_exprs;
-            } else if env_arg_exprs.is_empty() {
-                env_arg_exprs = carried_exprs;
-            }
+            carried_exprs.extend_from_slice(&env_arg_exprs);
+            env_arg_exprs = carried_exprs;
         }
     }
 
@@ -22727,23 +22810,9 @@ fn eval_type_expr_to_type_ref(
         core,
     )?;
     let env = if term_contains_hole(elab.pool(), core, 0) {
-        let mut atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
         let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
         collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-        for ce_id in ce_hir {
-            let target_e = match &file.expr(ce_id).kind {
-                OwnedExprKind::Ref(inner) => *inner,
-                _ => ce_id,
-            };
-            if let Some(loc) = lookup_local_from_expr(elab, file, target_e) {
-                let atom = elab
-                    .locals
-                    .extra(loc)
-                    .and_then(|ex| ex.runtime_atom)
-                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
-                atoms.push(atom);
-            }
-        }
+        let mut atoms = local_runtime_atoms(elab, file, &ce_hir);
         if atoms.is_empty() {
             for li in 0..elab.locals.slots.len() {
                 let loc = LocalIdx(li as u32);
@@ -23370,6 +23439,28 @@ fn extract_runtime_identity_of_expr(
         return TypeRef::new(hole, env);
     }
     ty
+}
+
+fn local_runtime_atoms(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    args: &[OwnedExprId],
+) -> SmallVec<[RuntimeAtom; 4]> {
+    args.iter()
+        .filter_map(|&arg| {
+            let target = match file.expr(arg).kind {
+                OwnedExprKind::Ref(inner) => inner,
+                _ => arg,
+            };
+            let loc = lookup_local_from_expr(elab, file, target)?;
+            Some(
+                elab.locals
+                    .extra(loc)
+                    .and_then(|ex| ex.runtime_atom)
+                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0)),
+            )
+        })
+        .collect()
 }
 
 fn lookup_local_from_expr(

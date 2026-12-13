@@ -11,6 +11,7 @@ pub mod flimg;
 pub mod handles;
 pub mod hash;
 pub mod per_thread;
+pub mod runtime_env;
 pub mod scheduler;
 pub mod scratch;
 pub mod single_flight;
