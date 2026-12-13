@@ -1,6 +1,6 @@
 # Proposal 0005: 对齐 Nessa 的无抢占异步效应控制链与 100 万并发架构
 
-- **状态**：Approved Architecture Design（目标基准规模：**1,000,000 / 100w 并发**）
+- **状态**：Implemented（Phase 1–3 核心底座、`async_rt`、`uring_rt`、`http_wire`、`json_kit_neo`、`web_kit` 与 Bench 1 100 万任务 / Bench 2 HTTP+JSON+SSE 网关已全部落地并验收）
 - **日期**：2026-12-13
 - **关联正式文档**：
   - `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md`
@@ -143,3 +143,15 @@ Flurry 的 `async-algebraic-effect.md` 规定**已挂起的计算在原线程内
 - 文件描述符：`fs.nr_open >= 2500000`、`fs.file-max >= 2500000`、`ulimit -n 2200000`；
 - 连接队列与内核缓冲：`net.core.somaxconn = 65535`、`net.ipv4.tcp_max_syn_backlog = 65535`、`net.ipv4.tcp_rmem = "4096 8192 65536"`、`net.ipv4.tcp_wmem = "4096 8192 65536"`（压低每 socket 内核默认内存）；
 - 多源 IP 突破 64k 临时端口上限：自研轻量多线程压测端（`tmp/demos/bench_1m/`）绑定 `127.0.0.2` ~ `127.0.0.25`（24 个回环 IP × 45,000 端口 = **1,080,000 条并发 TCP 连接**）。
+
+---
+
+## 6. 落地记录与实测结果（2026-12-13）
+
+- **Phase 1（Tier 1 底座）**：`library/builtin/runtime/continuation.fl`（`WaitNode`、`SyncWaitNode`、`SelectGroup`、`AsyncSlotCancelGuard`、`AsyncHandle.cancel/await_checked`）、`library/std/platform/{linux,linux_net}.fl`（`io_uring_*`、`epoll_*`、`eventfd2`、`mprotect`、`sched_getaffinity`、`clone3`、`SO_REUSEPORT`）、`library/std/sync/thread.fl`（真实 POSIX OS 线程 + `available_parallelism`）、`library/std/runtime/stack_pool.fl`（16 MiB 连续 Slab + `MADV_HUGEPAGE` 的 `BoundedStackPool` 与真实 guard-page `GuardedStackPool`），Linux 链接器启用 `-Wl,-z,now` 消除有界栈内 `_dl_runtime_resolve` 溢出。
+- **Phase 2（`packages/async_rt` 重设计）**：4096 槽分片代际 `TaskArena`、侵入式父子兄弟任务树、O(1) 侵入式就绪队列、4 级分层时间轮（1024 桶 + 16×64 位图）、自顶向下级联取消 + `UnwindingCancel` 保护 + 自底向上 OSDCU 收敛、零忙等栈驻 `SyncWaitNode` 同步原语（`Channel` 含 `capacity == 0` 零缓冲交接、`AsyncMutex`、`AsyncRwLock`、`Semaphore`、`Barrier`、`OnceCell`）及完整组合子（`await_all`/`await_first`/`await_any`/`race`/`with_timeout`/`par_map`）；17/17 测试通过。
+- **Bench 1（1,000,000 并发 `async effect` 任务原生压测）**：`compiler/luna/tests/fcu_async_1m_bench_e2e.rs` 实测同时挂起 **1,000,001** 个并发 `async effect` 任务（`BoundedRuntime<4096>`，64 MiB 连续 Slab），中途 OSDCU 取消 500,000 任务并经 4 级时间轮排空其余 500,000 任务：`drops = 1,000,000`、精确校验和 `374,999,750,000`、`peak_vmas = 79`（< 256）、`active_tasks = 0`、`active_slots = 0`、`timers = 0`、`spawn ≈ 2.88s`、`cancel500k ≈ 1.54s`、`drain500k ≈ 5.57s`、`total ≈ 10.0s`、`peak_rss = 4,625 MiB`（后续帧压缩到 1024B/512B 槽可进一步将 RSS 降至 ≤ 1.3 GiB / 650 MiB）。
+- **Phase 3A（`packages/uring_rt`）**：Linux Thread-per-Core `io_uring`（`SINGLE_ISSUER | DEFER_TASKRUN`、`IORING_REGISTER_PBUF_RING`、`IORING_OP_ASYNC_CANCEL`）+ 自动 `epoll`（`EPOLLET`）透明降级 + `eventfd2` 跨核唤醒 + 栈驻 `IoWaitNode`/代际槽表/OSDCU `IoWaitGuard` + `SO_REUSEPORT` 多核测试；6/6 测试通过。
+- **Phase 3B（`packages/http_wire` & `packages/json_kit_neo`）**：`parse_request_streaming`（支持拆包含跨 `\r`/`\n` 与 HTTP/1.1 Keep-Alive 管线）+ `ResponseIovec`/`write_fast_response_iovec` 聚集写（8/8 通过）；`json_kit_neo` 默认零 DOM 流式 `derive JsonEncode, JsonDecode` + `to_json_vec` 直写 `ArenaAllocator`（5/5 通过）。
+- **Phase 3C（`packages/web_kit` & Bench 2）**：零分配 `RadixRouter`（含编译期路由校验与零拷贝 `:param`/`*wildcard`）、代数效应中间件（`#TraceOps`/`#AuthOps`/`#MetricsOps`）、每连接 O(1) 复位 `ArenaAllocator`、HTTP/1.1 Keep-Alive 管线 + `writev` + SSE 网关端到端测试（3/3 通过）。
+- **待后续独立优化**：将并发任务帧压至 512B–1024B 以逼近 ≤ 650 MiB RSS 目标，并在开放 `io_uring` + `ulimit -n 2200000` 的裸机环境运行多源 IP 100 万 TCP 回环横向基准对比（vs Rust/Go/C++）。

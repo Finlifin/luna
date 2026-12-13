@@ -45,6 +45,7 @@ pub const UMBRELLA = {
         "observability",
         "async_rt",
         "uring_rt",
+        "web_kit",
         "vk_kit",
         "wgpu_kit",
         "silver_i18n",

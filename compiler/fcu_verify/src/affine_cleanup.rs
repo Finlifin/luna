@@ -1825,7 +1825,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_expr(state, cap.initializer);
                 }
                 // Verify closure body in a nested frame where params & captures are live.
+                // Clear outer function scopes so `return` inside the closure only drops
+                // locals belonging to the closure's own frame, never outer locals.
                 let mut closure_state = state.clone();
+                closure_state.scopes.clear();
+                closure_state.diverged = false;
                 closure_state.push_scope();
                 for p in parameters.iter() {
                     closure_state.declare_in_scope(p);

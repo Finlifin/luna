@@ -1,0 +1,433 @@
+{-
+    High-concurrency HTTP/1.1 Keep-Alive + Pipelining + Scatter-Gather `writev`
+    + SSE Server Engine built on `uring_rt`, `http_wire`, `json_kit_neo`, and
+    per-connection reusable `ArenaAllocator` (`ScratchArena`).
+-}
+use builtin.AsyncRuntimeOps;
+use builtin.mem.{ptr_addr, raw_read, raw_write};
+use http_wire.{
+    Method,
+    RequestView,
+    StatusCode,
+    StreamParseResult,
+    parse_request,
+    parse_request_streaming,
+    write_fast_response_iovec,
+};
+use json_kit_neo.{JsonEncode, to_json_vec};
+use router.{RadixRouter, RouteMatch};
+use std.collections.Vec;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use uring_rt.{AsyncTcpStream, UringErr};
+
+pub enum WebErr {
+    Io(UringErr),
+    BadRequest,
+    JsonFailed,
+    OutOfMemory,
+}
+
+derive Clone, Copy, Eq, Debug for WebErr;
+
+{-
+    Zero-copy incoming request context passed to route handlers.
+-}
+pub struct RequestCtx {
+    method: Method,
+    raw_addr: usize,
+    raw_len: usize,
+    target_start: usize,
+    target_end: usize,
+    body_start: usize,
+    body_end: usize,
+    route: RouteMatch,
+    keep_alive: bool,
+}
+
+unsafe fn str_from_raw(addr: usize, len: usize) -> str {
+    if len == 0usize or addr == 0usize {
+        return "";
+    }
+    builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, len)
+}
+
+impl RequestCtx {
+    pub fn method(*self) -> Method { self.method.* }
+    pub fn handler_id(*self) -> usize { self.route.*.handler_id() }
+    pub fn keep_alive(*self) -> bool { self.keep_alive.* }
+
+    pub fn raw_str(*self) -> str {
+        unsafe { str_from_raw(self.raw_addr.*, self.raw_len.*) }
+    }
+
+    pub fn path(*self) -> str {
+        let len = self.target_end.* - self.target_start.*;
+        unsafe { str_from_raw(self.raw_addr.*.wrapping_add(self.target_start.*), len) }
+    }
+
+    pub fn body(*self) -> str {
+        let len = self.body_end.* - self.body_start.*;
+        unsafe { str_from_raw(self.raw_addr.*.wrapping_add(self.body_start.*), len) }
+    }
+
+    pub fn param(*self, idx: usize) -> str {
+        self.route.param_str(self.path(), idx)
+    }
+}
+
+{-
+    Server-Sent Events (`text/event-stream`) async writer for live push &
+    1M-connection heartbeat broadcasts.
+-}
+pub struct SseWriter {
+    reactor_addr: usize,
+    stream_addr: usize,
+}
+
+impl SseWriter {
+    pub fn send_event(*self, event_name: str, data: str) -> #AsyncRuntimeOps !UringErr void {
+        let stream = unsafe { builtin.mem.raw_ptr(AsyncTcpStream, self.stream_addr.*) };
+        var frame = Vec<u8>.with_capacity(event_name.len() + data.len() + 24usize) match {
+            v! => v,
+            error _ => return error UringErr.RingFull,
+        };
+        let _ = frame.extend_from_slice(unsafe {
+            builtin.Slice<u8>.from_raw_parts(event_name.ptr().addr(), event_name.len())
+        });
+        -- Format: "event: <name>\ndata: <data>\n\n"
+        var wire = Vec<u8>.with_capacity(event_name.len() + data.len() + 24usize) match {
+            v! => v,
+            error _ => return error UringErr.RingFull,
+        };
+        append_str_to_vec(wire.ref, "event: ");
+        append_str_to_vec(wire.ref, event_name);
+        append_str_to_vec(wire.ref, "\ndata: ");
+        append_str_to_vec(wire.ref, data);
+        append_str_to_vec(wire.ref, "\n\n");
+        let _ = frame;
+        stream.write_all_on(self.reactor_addr.*, unsafe { wire.as_ptr().addr() }, wire.len())#
+    }
+
+    pub fn send_heartbeat(*self) -> #AsyncRuntimeOps !UringErr void {
+        let stream = unsafe { builtin.mem.raw_ptr(AsyncTcpStream, self.stream_addr.*) };
+        let hb = ": ping\n\n";
+        stream.write_all_on(self.reactor_addr.*, unsafe { hb.ptr().addr() }, hb.len())#
+    }
+}
+
+fn append_str_to_vec(
+    v: *Vec<u8, .A = A, .allocator = alloc>,
+    s: str,
+)
+where
+    A: Type,
+    requires A :- std.mem.Allocator,
+    quote alloc: lift *A,
+{
+    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) };
+    let _ = v.extend_from_slice(sl);
+}
+
+{-
+    Per-request zero-malloc response writer backed by the connection's reusable
+    `ArenaAllocator` scratchpad and single-syscall `writev` scatter-gather.
+-}
+pub struct ResponseWriter {
+    reactor_addr: usize,
+    stream_addr: usize,
+    arena_addr: usize,
+    keep_alive: bool,
+    bytes_sent: usize,
+    status_sent: u16,
+}
+
+impl ResponseWriter {
+    pub fn bytes_sent(*self) -> usize { self.bytes_sent.* }
+    pub fn status_sent(*self) -> u16 { self.status_sent.* }
+
+    pub fn send_raw(
+        *self,
+        status_code: u16,
+        content_type: str,
+        body_addr: usize,
+        body_len: usize,
+    ) -> #AsyncRuntimeOps !WebErr void {
+        let st = StatusCode.new(status_code) match {
+            s! => s,
+            error _ => return error WebErr.BadRequest,
+        };
+        let arena = unsafe { builtin.mem.raw_ptr(ArenaAllocator, self.arena_addr.*) };
+        var head_buf = Vec<u8, .A = ArenaAllocator, .allocator = arena>.with_capacity(192usize) match {
+            v! => v,
+            error _ => return error WebErr.OutOfMemory,
+        };
+        let iov = write_fast_response_iovec(
+            st,
+            content_type,
+            self.keep_alive.*,
+            body_addr,
+            body_len,
+            head_buf.ref,
+        ) match {
+            v! => v,
+            error _ => return error WebErr.BadRequest,
+        };
+        let stream = unsafe { builtin.mem.raw_ptr(AsyncTcpStream, self.stream_addr.*) };
+        let written = stream.write_vectored_on(self.reactor_addr.*, iov.ref.as_slices())# match {
+            n! => n,
+            error e => return error WebErr.Io(e),
+        };
+        -- Handle rare partial writev cleanly by flushing any remaining bytes.
+        if written < iov.ref.total_bytes() {
+            let head_len = head_buf.len();
+            if written < head_len {
+                let rem_h = head_len - written;
+                let _ = stream.write_all_on(
+                    self.reactor_addr.*,
+                    unsafe { head_buf.as_ptr().addr() }.wrapping_add(written),
+                    rem_h,
+                )# match {
+                    _! => {},
+                    error e => return error WebErr.Io(e),
+                };
+                if body_len > 0usize {
+                    let _ = stream.write_all_on(self.reactor_addr.*, body_addr, body_len)# match {
+                        _! => {},
+                        error e => return error WebErr.Io(e),
+                    };
+                }
+            } else {
+                let body_off = written - head_len;
+                let rem_b = body_len - body_off;
+                if rem_b > 0usize {
+                    let _ = stream.write_all_on(
+                        self.reactor_addr.*,
+                        body_addr.wrapping_add(body_off),
+                        rem_b,
+                    )# match {
+                        _! => {},
+                        error e => return error WebErr.Io(e),
+                    };
+                }
+            }
+        }
+        self.bytes_sent.* = iov.ref.total_bytes();
+        self.status_sent.* = status_code;
+    }
+
+    pub fn send_text(*self, status_code: u16, text: str) -> #AsyncRuntimeOps !WebErr void {
+        self.send_raw(status_code, "text/plain; charset=utf-8", unsafe { text.ptr().addr() }, text.len())#
+    }
+
+    pub fn send_json(*self, status_code: u16, value: *T) -> #AsyncRuntimeOps !WebErr void
+    where
+        T: Type,
+        requires T :- JsonEncode,
+    {
+        let arena = unsafe { builtin.mem.raw_ptr(ArenaAllocator, self.arena_addr.*) };
+        var body_buf = Vec<u8, .A = ArenaAllocator, .allocator = arena>.with_capacity(128usize) match {
+            v! => v,
+            error _ => return error WebErr.OutOfMemory,
+        };
+        to_json_vec(value, body_buf.ref) match {
+            _! => {},
+            error _ => return error WebErr.JsonFailed,
+        };
+        self.send_raw(
+            status_code,
+            "application/json",
+            unsafe { body_buf.as_ptr().addr() },
+            body_buf.len(),
+        )#
+    }
+
+    pub fn begin_sse(*self) -> #AsyncRuntimeOps !WebErr SseWriter {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+        let stream = unsafe { builtin.mem.raw_ptr(AsyncTcpStream, self.stream_addr.*) };
+        stream.write_all_on(self.reactor_addr.*, unsafe { head.ptr().addr() }, head.len())# match {
+            _! => {},
+            error e => return error WebErr.Io(e),
+        };
+        self.bytes_sent.* = head.len();
+        self.status_sent.* = 200u16;
+        SseWriter {
+            reactor_addr: self.reactor_addr.*,
+            stream_addr: self.stream_addr.*,
+        }
+    }
+}
+
+fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let pa = unsafe { a.ptr().addr() };
+    let pb = unsafe { b.ptr().addr() };
+    var i: usize = 0usize;
+    while i < a.len() {
+        var ca = unsafe { raw_read(u8, pa.wrapping_add(i)) };
+        var cb = unsafe { raw_read(u8, pb.wrapping_add(i)) };
+        if ca >= 65u8 and ca <= 90u8 { ca += 32u8; }
+        if cb >= 65u8 and cb <= 90u8 { cb += 32u8; }
+        if ca != cb {
+            return false;
+        }
+        i += 1usize;
+    }
+    true
+}
+
+fn shift_vec_left(buf: *Vec<u8>, consumed: usize) {
+    let total = buf.len();
+    if consumed >= total {
+        buf.clear();
+        return;
+    }
+    let rem = total - consumed;
+    let base = unsafe { buf.as_ptr().addr() };
+    var i: usize = 0usize;
+    while i < rem {
+        let b = unsafe { raw_read(u8, base.wrapping_add(consumed + i)) };
+        unsafe { raw_write(base.wrapping_add(i), b); }
+        i += 1usize;
+    }
+    buf.truncate(rem);
+}
+
+{-
+    Serves HTTP/1.1 Keep-Alive and pipelined requests over `stream` using a
+    single reusable `ArenaAllocator` (`ScratchArena`) reset in O(1) between
+    requests (0 system `malloc`/`free` per warm request!).
+
+    `dispatch` returns `true` to keep serving subsequent Keep-Alive requests on
+    this connection, or `false` to terminate the connection loop cleanly.
+-}
+pub fn serve_http1_connection(
+    reactor_addr: usize,
+    stream: *AsyncTcpStream,
+    router: *RadixRouter,
+    dispatch: %c fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps bool,
+) -> #AsyncRuntimeOps u64
+where
+    c: Type.vars.Closure,
+{
+    var rx_buf = Vec<u8>.with_capacity(4096usize) match {
+        v! => v,
+        error _ => return 0u64,
+    };
+    var tmp_chunk = unsafe { builtin.mem.zeroed(Array<u8, 4096>) };
+    var scratch = ArenaAllocator.new();
+    let scratch_addr = unsafe { ptr_addr(scratch.ref) };
+    let stream_addr = unsafe { ptr_addr(stream) };
+
+    var served: u64 = 0u64;
+    while true {
+        -- Try to parse a full HTTP/1.1 request from currently buffered bytes first (pipelining!).
+        var parsed_done = false;
+        var keep_running = true;
+        if rx_buf.len() > 0usize {
+            let raw_addr = unsafe { rx_buf.as_ptr().addr() };
+            let raw_len = rx_buf.len();
+            let raw_s = unsafe { str_from_raw(raw_addr, raw_len) };
+            let parse_res = parse_request_streaming(raw_s) match {
+                r! => r,
+                error _ => {
+                    -- Send 400 Bad Request and close connection.
+                    var rw = ResponseWriter {
+                        reactor_addr: reactor_addr,
+                        stream_addr: stream_addr,
+                        arena_addr: scratch_addr,
+                        keep_alive: false,
+                        bytes_sent: 0usize,
+                        status_sent: 0u16,
+                    };
+                    let _ = rw.send_text(400u16, "Bad Request")#;
+                    break;
+                },
+            };
+            parse_res match {
+                .need_more => {},
+                .complete(req, consumed) => {
+                    parsed_done = true;
+                    let target_s = req.ref.target(raw_s);
+                    let target_start = unsafe { target_s.ptr().addr() } - raw_addr;
+                    let target_end = target_start + target_s.len();
+                    let body_start = req.ref.body_offset();
+                    let want_ka = req.ref.headers().get(raw_s, "connection") match {
+                        cval? => not str_eq_ascii_ci(cval, "close"),
+                        null => true,
+                    };
+                    router.match_path(req.ref.method(), target_s) match {
+                        rm? => {
+                            var ctx = RequestCtx {
+                                method: req.ref.method(),
+                                raw_addr: raw_addr,
+                                raw_len: raw_len,
+                                target_start: target_start,
+                                target_end: target_end,
+                                body_start: body_start,
+                                body_end: consumed,
+                                route: rm,
+                                keep_alive: want_ka,
+                            };
+                            var rw = ResponseWriter {
+                                reactor_addr: reactor_addr,
+                                stream_addr: stream_addr,
+                                arena_addr: scratch_addr,
+                                keep_alive: want_ka,
+                                bytes_sent: 0usize,
+                                status_sent: 0u16,
+                            };
+                            let cont = dispatch(ctx.ref, rw.ref)#;
+                            served += 1u64;
+                            if not cont or not want_ka {
+                                keep_running = false;
+                            }
+                        },
+                        null => {
+                            var rw = ResponseWriter {
+                                reactor_addr: reactor_addr,
+                                stream_addr: stream_addr,
+                                arena_addr: scratch_addr,
+                                keep_alive: want_ka,
+                                bytes_sent: 0usize,
+                                status_sent: 0u16,
+                            };
+                            let _ = rw.send_text(404u16, "Not Found")#;
+                            served += 1u64;
+                            if not want_ka {
+                                keep_running = false;
+                            }
+                        },
+                    }
+                    shift_vec_left(rx_buf.ref, consumed);
+                    -- O(1) scratchpad rewind: 0 system malloc/free across warm Keep-Alive requests!
+                    scratch.reset();
+                },
+            }
+        }
+
+        if not keep_running {
+            break;
+        }
+        if parsed_done and rx_buf.len() > 0usize {
+            -- More pipelined bytes already buffered: loop immediately without reading!
+            continue;
+        }
+
+        let n = stream.read_on(reactor_addr, unsafe { ptr_addr(tmp_chunk.ref) }, 4096usize)# match {
+            k! => k,
+            error _ => break,
+        };
+        if n == 0usize {
+            break;
+        }
+        let chunk_sl = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(tmp_chunk.ref), n) };
+        rx_buf.extend_from_slice(chunk_sl) match {
+            _! => {},
+            error _ => break,
+        };
+    }
+    served
+}
