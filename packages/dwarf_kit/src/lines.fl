@@ -1,0 +1,73 @@
+use binary_kit.{BinaryErr, Cursor}
+use builtin.fmt.ByteWriter;
+use codec_base.{encode_sleb128_i64_into, encode_varint_u64_into}
+use unit.{DebugUnit, DwarfErr, Routine, finish, string}
+
+fn header(out: *Cursor, source: str) -> !BinaryErr void {
+    out.put(4usize, 0u64)!;
+    out.put(2usize, 4u64)!;
+    out.put(4usize, 0u64)!;
+
+    -- Minimum instruction length, maximum operations, is_stmt,
+    -- line base (-5), line range and first special opcode.
+    let parameters = [1u8, 1u8, 1u8, 251u8, 14u8, 13u8];
+    let operands = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8];
+    out.write(parameters.as_slice())!;
+    out.write(operands.as_slice())!;
+    out.write_byte(0u8)!;
+    string(out, source)!;
+
+    -- Directory index, time, size and end of file table.
+    out.put(4usize, 0u64)!;
+    out.write_at(6usize, 4usize, out.position().as(u64) - 10u64)
+}
+
+fn advance(out: *Cursor, delta: u64) -> !BinaryErr void {
+    return while delta == 0u64;
+    out.write_byte(2u8)!;
+    let _ = encode_varint_u64_into(delta, out)!;
+}
+
+fn sequence(out: *Cursor, routine: Routine) -> ![DwarfErr, BinaryErr] void {
+    -- DW_LNE_set_address, followed by absolute machine address.
+    let begin = [0u8, 9u8, 2u8];
+    out.write(begin.as_slice())!;
+    out.put(8usize, routine.start)!;
+    var pc = routine.start;
+    var line = 1i64;
+    var column = 0u32;
+    for i in 0usize..routine.rows.len() {
+        let row? = routine.rows.get(i) else { return error DwarfErr.Empty; }
+        advance(out, row.address - pc)!;
+        pc = row.address;
+        if row.number.as(i64) != line {
+            out.write_byte(3u8)!;
+            let _ = encode_sleb128_i64_into(row.number.as(i64) - line, out)!;
+            line = row.number.as(i64);
+        }
+        if row.column != column {
+            out.write_byte(5u8)!;
+            let _ = encode_varint_u64_into(row.column.as(u64), out)!;
+            column = row.column;
+        }
+        out.write_byte(1u8)!;
+    }
+    advance(out, routine.end - pc)!;
+
+    -- DW_LNE_end_sequence resets all line machine registers.
+    let end = [0u8, 1u8, 1u8];
+    out.write(end.as_slice())!;
+}
+
+impl DebugUnit {
+    pub fn write_lines(self, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
+        self.validate()!;
+        let out = Cursor.new(output);
+        header(out.ref, self.source)!;
+        for i in 0usize..self.routines.len() {
+            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
+            sequence(out.ref, routine)!;
+        }
+        finish(out.ref)!
+    }
+}

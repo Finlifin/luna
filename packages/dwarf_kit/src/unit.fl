@@ -1,0 +1,139 @@
+use binary_kit.{BinaryErr, Cursor}
+use builtin.fmt.ByteWriter;
+use std.prelude.*;
+
+pub enum DwarfErr {
+    Name,
+    Empty,
+    TypeSize,
+    InvalidRange,
+    InvalidLine,
+    Order,
+}
+
+derive Clone, Copy, Eq, Debug for DwarfErr;
+
+pub enum Encoding {
+    signed,
+    unsigned,
+    boolean,
+    float,
+}
+
+derive Clone, Copy, Eq, Debug for Encoding;
+
+impl Encoding {
+    fn code(self) -> u8 {
+        self match {
+            .signed => 5u8,
+            .unsigned => 7u8,
+            .boolean => 2u8,
+            .float => 4u8,
+        }
+    }
+}
+
+pub struct BaseType {
+    name: str,
+    encoding: Encoding,
+    bytes: u8,
+}
+
+derive Clone, Copy, Eq, Debug for BaseType;
+
+impl AsCell for BaseType {
+    spec fn as_cell(self) -> builtin.MemoryView = self.name;
+}
+
+pub struct Line {
+    address: u64,
+    number: u32,
+    column: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Line;
+
+pub struct Routine {
+    name: str,
+    start: u64,
+    end: u64,
+    result: BaseType,
+    rows: Slice<Line>,
+}
+
+derive Clone, Copy for Routine;
+
+impl AsCell for Routine {
+    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.name, self.result, self.rows);
+}
+
+pub struct DebugUnit {
+    source: str,
+    routines: Slice<Routine>,
+}
+
+derive Clone, Copy for DebugUnit;
+
+impl AsCell for DebugUnit {
+    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.source, self.routines);
+}
+
+fn valid(name: str) -> bool = not name.is_empty() and not name.contains("\0");
+
+impl Routine {
+    fn validate(self) -> !DwarfErr void {
+        return error DwarfErr.Name while not valid(self.name) or not valid(self.result.name);
+        return error DwarfErr.TypeSize while self.result.bytes == 0u8;
+        return error DwarfErr.InvalidRange while self.end <= self.start or self.end - self.start > u32.MAX.as(u64);
+        return error DwarfErr.Empty while self.rows.is_empty();
+        var pc = self.start;
+        for i in 0usize..self.rows.len() {
+            let row? = self.rows.get(i) else { return error DwarfErr.Empty; }
+            return error DwarfErr.InvalidLine while row.number == 0u32 or row.address >= self.end or (i == 0usize and row.address != self.start);
+            return error DwarfErr.Order while row.address < pc;
+            pc = row.address;
+        }
+    }
+}
+
+impl DebugUnit {
+    fn validate(self) -> !DwarfErr void {
+        return error DwarfErr.Name while not valid(self.source);
+        return error DwarfErr.Empty while self.routines.is_empty();
+        var end = 0u64;
+        for i in 0usize..self.routines.len() {
+            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
+            return error DwarfErr.Order while routine.start < end;
+            routine.validate()!;
+            end = routine.end;
+        }
+    }
+
+    pub fn row_for(self, address: u64) -> !DwarfErr ?Line {
+        self.validate()!;
+        for i in 0usize..self.routines.len() {
+            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
+            continue while address < routine.start or address >= routine.end;
+            var result: ?Line = null;
+            for j in 0usize..routine.rows.len() {
+                let row? = routine.rows.get(j) else { return error DwarfErr.Empty; }
+                break while row.address > address;
+                result = row;
+            }
+            return result;
+        }
+        null
+    }
+}
+
+fn string(out: *Cursor, s: str) -> !BinaryErr void {
+    out.write_str(s)!;
+    out.write_byte(0u8)
+}
+
+fn finish(out: *Cursor) -> !BinaryErr usize {
+    let size = out.position();
+    return error BinaryErr.Overflow while size.as(u64) - 4u64 >= 0xfffffff0u64;
+    out.write_at(0usize, 4usize, size.as(u64) - 4u64)!;
+    size
+}
