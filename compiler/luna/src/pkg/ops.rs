@@ -5,7 +5,7 @@
 use crate::cli::{Emit, HostOutput, Options};
 use crate::fcu_driver::{
     FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_default_lto_mode,
-    fcu_opt_level, format_test_report, test_path_fcu,
+    fcu_opt_level, test_path_fcu,
 };
 use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
@@ -1572,12 +1572,22 @@ impl WorkspaceRequest {
     }
 
     fn execute_workspace_tests(&self, selection: &SelectedPackages) -> Result<(), String> {
+        use crate::agent::format::OutputFormat;
+        use crate::agent::test_render::{
+            render_test_report, render_workspace_package_error_line, render_workspace_package_line,
+            render_workspace_summary, test_report_to_json, workspace_summary_to_json,
+        };
+
+        let started = std::time::Instant::now();
+        let opts = &self.options.output_options;
+        let use_ansi = opts.use_ansi_stdout();
         let mut total_pkgs = 0usize;
         let mut passed_pkgs = 0usize;
         let mut total_tests = 0usize;
         let mut total_failures = 0usize;
         let mut total_filtered = 0usize;
         let mut failed_packages: Vec<String> = Vec::new();
+        let mut package_jsons: Vec<anar::json::JsonValue> = Vec::new();
 
         let (list_only, filter) = match &self.action {
             WorkspaceAction::Test {
@@ -1599,52 +1609,120 @@ impl WorkspaceRequest {
                     let count = report.total_tests;
                     let fails = report.failed_tests;
                     let filtered = report.filtered_out;
-                    let passed = report.passed_tests;
                     total_tests += count;
                     total_failures += fails;
                     total_filtered += filtered;
                     if fails == 0 {
                         passed_pkgs += 1;
-                        let _ = writeln!(
-                            io::stdout().lock(),
-                            "Testing {} v{} ... ok ({passed} passed, {fails} failed, {filtered} filtered)",
-                            pkg.name,
-                            pkg.version_display()
-                        );
                     } else {
-                        let _ = writeln!(
-                            io::stdout().lock(),
-                            "Testing {} v{} ... FAILED ({passed} passed, {fails} failed, {filtered} filtered)",
-                            pkg.name,
-                            pkg.version_display()
-                        );
-                        let rendered = format_test_report(&report, list_only);
-                        let _ = writeln!(io::stderr().lock(), "  {rendered}");
                         failed_packages.push(pkg.name.clone());
+                    }
+                    match opts.format {
+                        OutputFormat::Json => {
+                            package_jsons.push(test_report_to_json(&report, list_only));
+                        }
+                        OutputFormat::Jsonl => {
+                            let rendered = render_test_report(&report, list_only, opts);
+                            let _ = io::stdout().lock().write_all(rendered.as_bytes());
+                        }
+                        OutputFormat::Text | OutputFormat::Concise => {
+                            let line = render_workspace_package_line(
+                                &pkg.name,
+                                &pkg.version_display(),
+                                &report,
+                                use_ansi,
+                            );
+                            if !opts.quiet || fails > 0 {
+                                let _ = writeln!(io::stdout().lock(), "{line}");
+                            }
+                            if list_only && !report.cases.is_empty() {
+                                let rendered = render_test_report(&report, true, opts);
+                                let _ = io::stdout().lock().write_all(rendered.as_bytes());
+                            } else if fails > 0 {
+                                let rendered = render_test_report(&report, false, opts);
+                                let _ = io::stdout().lock().write_all(rendered.as_bytes());
+                            }
+                        }
                     }
                 }
                 Err(err) => {
-                    let _ = writeln!(
-                        io::stdout().lock(),
-                        "Testing {} v{} ... FAILED (error)",
-                        pkg.name,
-                        pkg.version_display()
-                    );
-                    let _ = writeln!(io::stderr().lock(), "  {err}");
                     failed_packages.push(pkg.name.clone());
+                    match opts.format {
+                        OutputFormat::Json => {
+                            package_jsons.push(anar::json::JsonValue::object([
+                                ("package", anar::json::JsonValue::from(pkg.name.as_str())),
+                                ("ok", anar::json::JsonValue::from(false)),
+                                ("error", anar::json::JsonValue::from(err.as_str())),
+                            ]));
+                        }
+                        OutputFormat::Jsonl => {
+                            let evt = anar::json::JsonValue::object([
+                                ("kind", anar::json::JsonValue::from("package_error")),
+                                ("package", anar::json::JsonValue::from(pkg.name.as_str())),
+                                ("error", anar::json::JsonValue::from(err.as_str())),
+                            ]);
+                            let _ = writeln!(io::stdout().lock(), "{}", evt.to_json_string());
+                        }
+                        OutputFormat::Text | OutputFormat::Concise => {
+                            let line = render_workspace_package_error_line(
+                                &pkg.name,
+                                &pkg.version_display(),
+                                use_ansi,
+                            );
+                            let _ = writeln!(io::stdout().lock(), "{line}");
+                            let _ = writeln!(io::stderr().lock(), "  {err}");
+                        }
+                    }
                 }
             }
         }
 
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let total_passed_tests = total_tests.saturating_sub(total_failures);
-        let _ = writeln!(
-            io::stdout().lock(),
-            "Workspace test summary: {passed_pkgs}/{total_pkgs} packages passed ({total_passed_tests} passed, {total_failures} failed, {total_filtered} filtered)"
-        );
+        match opts.format {
+            OutputFormat::Json => {
+                let summary_json = workspace_summary_to_json(
+                    passed_pkgs,
+                    total_pkgs,
+                    total_passed_tests,
+                    total_failures,
+                    total_filtered,
+                    elapsed_ms,
+                    package_jsons,
+                );
+                let _ = writeln!(io::stdout().lock(), "{}", summary_json.to_json_string());
+            }
+            OutputFormat::Jsonl => {
+                let summary_evt = anar::json::JsonValue::object([
+                    ("kind", anar::json::JsonValue::from("workspace_end")),
+                    ("ok", anar::json::JsonValue::from(failed_packages.is_empty())),
+                    ("passed_packages", anar::json::JsonValue::from(passed_pkgs)),
+                    ("total_packages", anar::json::JsonValue::from(total_pkgs)),
+                    ("passed", anar::json::JsonValue::from(total_passed_tests)),
+                    ("failed", anar::json::JsonValue::from(total_failures)),
+                    ("filtered_out", anar::json::JsonValue::from(total_filtered)),
+                    ("duration_ms", anar::json::JsonValue::Float((elapsed_ms * 100.0).round() / 100.0)),
+                ]);
+                let _ = writeln!(io::stdout().lock(), "{}", summary_evt.to_json_string());
+            }
+            OutputFormat::Text | OutputFormat::Concise => {
+                let summary = render_workspace_summary(
+                    passed_pkgs,
+                    total_pkgs,
+                    total_passed_tests,
+                    total_failures,
+                    total_filtered,
+                    elapsed_ms,
+                    use_ansi,
+                );
+                let _ = writeln!(io::stdout().lock(), "{summary}");
+            }
+        }
 
         if failed_packages.is_empty() {
             Ok(())
         } else {
+            crate::diagnostic_render::mark_emitted_diagnostic();
             Err(format!(
                 "workspace tests failed in: {}",
                 failed_packages.join(", ")
@@ -1700,13 +1778,37 @@ impl WorkspaceRequest {
                 let (entry, sysroot, cache_dir, jobs) =
                     self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
                 let target = self.options.build_targets.effective_fcu_target();
+                let _materialized = if !self.options.overlays.is_empty() {
+                    Some(crate::agent::overlay::materialize_overlay_workspace(
+                        &entry,
+                        &self.options.overlays,
+                    )?)
+                } else {
+                    None
+                };
+                let effective_entry = _materialized
+                    .as_ref()
+                    .map(|m| m.effective_entry.as_path())
+                    .unwrap_or(entry.as_path());
                 let report = crate::fcu_driver::check_path_fcu_for_target(
-                    &entry,
+                    effective_entry,
                     &sysroot,
                     &cache_dir,
                     jobs,
                     Some(&target),
                 )?;
+                let opts = &self.options.output_options;
+                if opts.format != crate::agent::format::OutputFormat::Text {
+                    let rendered = crate::agent::format::render_check_report(&report, opts);
+                    if !rendered.is_empty() {
+                        emit_text_output(self.options.output.as_deref(), &rendered)?;
+                    }
+                    if report.has_errors() {
+                        crate::diagnostic_render::mark_emitted_diagnostic();
+                        return Err("compilation failed".into());
+                    }
+                    return Ok(());
+                }
                 if report.has_errors() {
                     return Err(format_fcu_errors(&report.diagnostics));
                 }
@@ -1776,26 +1878,56 @@ impl WorkspaceRequest {
                     *list_only,
                     filter.clone(),
                 )?;
-                let rendered = format_test_report(&report, *list_only);
+                let rendered = crate::fcu_driver::format_test_report_with_options(
+                    &report,
+                    *list_only,
+                    &self.options.output_options,
+                );
                 if !*list_only && report.failed_tests > 0 {
-                    return Err(rendered);
+                    let _ = io::stdout().lock().write_all(rendered.as_bytes());
+                    crate::diagnostic_render::mark_emitted_diagnostic();
+                    return Err(format!("{} test(s) failed", report.failed_tests));
                 }
                 emit_text_output(self.options.output.as_deref(), &rendered)?;
                 Ok(())
             }
             WorkspaceAction::DumpIr => {
                 let (entry_path, _) = pkg.resolve_target(&effective_target)?;
+                let _materialized = if !self.options.overlays.is_empty() {
+                    Some(crate::agent::overlay::materialize_overlay_workspace(
+                        &entry_path,
+                        &self.options.overlays,
+                    )?)
+                } else {
+                    None
+                };
+                let effective_entry = _materialized
+                    .as_ref()
+                    .map(|m| m.effective_entry.as_path())
+                    .unwrap_or(entry_path.as_path());
                 match self.options.emit {
                     Emit::Ast => {
-                        let dump = dump_ast_or_hir(&entry_path, true)?;
-                        emit_text_output(self.options.output.as_deref(), &dump)
+                        let dump = dump_ast_or_hir(effective_entry, true)?;
+                        let (filtered, _) = crate::agent::inspect::filter_dump_by_item(
+                            "ast",
+                            &dump,
+                            self.options.dump_item.as_deref(),
+                            self.options.dump_max_lines,
+                        );
+                        emit_text_output(self.options.output.as_deref(), &filtered)
                     }
                     Emit::Hir => {
-                        let dump = dump_ast_or_hir(&entry_path, false)?;
-                        emit_text_output(self.options.output.as_deref(), &dump)
+                        let dump = dump_ast_or_hir(effective_entry, false)?;
+                        let (filtered, _) = crate::agent::inspect::filter_dump_by_item(
+                            "hir",
+                            &dump,
+                            self.options.dump_item.as_deref(),
+                            self.options.dump_max_lines,
+                        );
+                        emit_text_output(self.options.output.as_deref(), &filtered)
                     }
                     other => Err(format!(
-                        "`luna dump --emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit llvm`, or `--emit asm`"
+                        "`luna dump --emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit iir`, `--emit llvm`, or `--emit asm`"
                     )),
                 }
             }
@@ -1806,9 +1938,21 @@ impl WorkspaceRequest {
             } => {
                 let (entry, sysroot, cache_dir, jobs) =
                     self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
+                let _materialized = if !self.options.overlays.is_empty() {
+                    Some(crate::agent::overlay::materialize_overlay_workspace(
+                        &entry,
+                        &self.options.overlays,
+                    )?)
+                } else {
+                    None
+                };
+                let effective_entry = _materialized
+                    .as_ref()
+                    .map(|m| m.effective_entry.as_path())
+                    .unwrap_or(entry.as_path());
                 let opt_level = fcu_opt_level(*optimization);
                 let fcu_opts = FcuBuildOptions {
-            debug:self.options.debug.clone(),
+                    debug: self.options.debug.clone(),
                     opt_level,
                     lto_mode: fcu_iir::LtoMode::None,
                     jobs,
@@ -1825,14 +1969,21 @@ impl WorkspaceRequest {
                     crate::host::fcu_codegen::SingleModuleArtifact::LlvmIr
                 };
                 let bytes = crate::fcu_driver::emit_artifact_path_fcu(
-                    &entry,
+                    effective_entry,
                     &sysroot,
                     &cache_dir,
                     fcu_opts,
                     kind,
                 )?;
                 let text = String::from_utf8_lossy(&bytes);
-                emit_text_output(self.options.output.as_deref(), &text)
+                let emit_kind = if *assembly { "asm" } else { "llvm" };
+                let (filtered, _) = crate::agent::inspect::filter_dump_by_item(
+                    emit_kind,
+                    &text,
+                    self.options.dump_item.as_deref(),
+                    self.options.dump_max_lines,
+                );
+                emit_text_output(self.options.output.as_deref(), &filtered)
             }
             WorkspaceAction::Invoke { entry: fn_name, .. } => {
                 let (entry, sysroot, cache_dir, jobs) =
@@ -1846,11 +1997,39 @@ impl WorkspaceRequest {
                 )?;
                 emit_text_output(self.options.output.as_deref(), &out)
             }
-            WorkspaceAction::Instantiate { .. }
-            | WorkspaceAction::Interpret { .. }
+            WorkspaceAction::Instantiate { .. } => {
+                let (entry, sysroot, cache_dir, jobs) =
+                    self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
+                let _materialized = if !self.options.overlays.is_empty() {
+                    Some(crate::agent::overlay::materialize_overlay_workspace(
+                        &entry,
+                        &self.options.overlays,
+                    )?)
+                } else {
+                    None
+                };
+                let effective_entry = _materialized
+                    .as_ref()
+                    .map(|m| m.effective_entry.as_path())
+                    .unwrap_or(entry.as_path());
+                let dump = crate::fcu_driver::dump_iir_path_fcu(
+                    effective_entry,
+                    &sysroot,
+                    &cache_dir,
+                    jobs,
+                )?;
+                let (filtered, _) = crate::agent::inspect::filter_dump_by_item(
+                    "iir",
+                    &dump,
+                    self.options.dump_item.as_deref(),
+                    self.options.dump_max_lines,
+                );
+                emit_text_output(self.options.output.as_deref(), &filtered)
+            }
+            WorkspaceAction::Interpret { .. }
             | WorkspaceAction::AnalyzeTextRegions { .. }
             | WorkspaceAction::AnalyzeResources { .. } => Err(
-                "legacy NIR inspection/interpreter subcommands were retired in the pure-FCU architecture; use `luna check`, `luna build`, `luna test`, or `luna run`".into(),
+                "legacy NIR inspection/interpreter subcommands were retired in the pure-FCU architecture; use `luna check`, `luna build`, `luna test`, `luna inspect`, or `luna eval`".into(),
             ),
         }
     }
@@ -1899,6 +2078,18 @@ impl WorkspaceRequest {
     ) -> Result<crate::fcu_driver::FcuTestReport, String> {
         let (entry, sysroot, cache_dir, jobs) =
             self.resolve_fcu_inputs(pkg, umbrella, target, true)?;
+        let _materialized = if !self.options.overlays.is_empty() {
+            Some(crate::agent::overlay::materialize_overlay_workspace(
+                &entry,
+                &self.options.overlays,
+            )?)
+        } else {
+            None
+        };
+        let effective_entry = _materialized
+            .as_ref()
+            .map(|m| m.effective_entry.as_path())
+            .unwrap_or(entry.as_path());
         let effective_opt = self.effective_opt_level(pkg);
         let test_out_dir = pkg.root_dir.join("target").join("luna").join("tests");
         fs::create_dir_all(&test_out_dir).map_err(|e| {
@@ -1920,7 +2111,7 @@ impl WorkspaceRequest {
             include_dev_dependencies: true,
             ..FcuBuildOptions::default()
         };
-        test_path_fcu(&entry, &sysroot, &cache_dir, &test_out_dir, fcu_opts)
+        test_path_fcu(effective_entry, &sysroot, &cache_dir, &test_out_dir, fcu_opts)
     }
 
     fn effective_opt_level(&self, pkg: &PackageManifest) -> Option<OptimizationLevel> {

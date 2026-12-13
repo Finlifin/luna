@@ -181,6 +181,7 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 | [IIR 与代码交付](compilation/iir-and-codegen.md) | 高级操作、类型完成条件、后续转换与目标交付 |
 | [符号修饰与反解（提案）](proposal/0009-symbol-mangling.md) | FL3 链接名、单态共享、跨包符号解析与 ABI 冲突 |
 | [原生调试符号与源码定位（提案）](proposal/0010-debug-information.md) | 行表、内联来源、变量有效区间、共享入口与分离调试文件 |
+| [Luna Agent CLI、语义查询与原生 MCP（提案）](proposal/0011-luna-agent-cli-and-mcp.md) | 结构化诊断、新版 `luna test` 输出、虚拟覆盖、语义查询/检视/求值/重构与 `luna mcp` |
 
 ## 程序合成
 

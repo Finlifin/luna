@@ -1,3 +1,8 @@
+pub mod structured;
+pub use structured::{
+    StructuredDiagnostic, StructuredLabel, StructuredSpan, StructuredSuggestion, stage_for_code,
+};
+
 use ariadne::{Color, Config, Label, Report, ReportKind};
 use rustc_span::{FileNameDisplayPreference, SourceMap, Span};
 use std::{
@@ -319,6 +324,16 @@ impl<'a> DiagnosticContext<'a> {
     /// The borrow guard keeps stored diagnostics alive until the reader is done.
     pub fn diagnostics(&self) -> Ref<'_, [Diagnostic]> {
         Ref::map(self.emitted_diagnostics.borrow(), Vec::as_slice)
+    }
+
+    /// Convert all emitted diagnostics into structured, machine-readable records
+    /// with 1-based line/column spans and plain-text rendered fallbacks.
+    pub fn structured_diagnostics(&self) -> Vec<structured::StructuredDiagnostic> {
+        self.emitted_diagnostics
+            .borrow()
+            .iter()
+            .map(|diag| structured::StructuredDiagnostic::from_diagnostic(self, diag))
+            .collect()
     }
 
     /// Plain, stable diagnostics for library callers, independent of terminal

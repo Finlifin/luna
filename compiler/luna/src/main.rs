@@ -1,9 +1,10 @@
 //! Pure-FCU Flurry CLI entrypoint (`check`, `build`, `test`, `run`, `dump`, `clean`, `fmt`, `lsp`, and package management).
 
-use luna::cli::{self, Command, Emit, HostOutput};
+use luna::agent::format::{OutputFormat, render_check_report};
+use luna::cli::{self, Command, Emit, HostOutput, InspectCommand, QueryCommand};
 use luna::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, dump_ast_or_hir, emit_artifact_path_fcu,
-    fcu_default_lto_mode, fcu_opt_level, format_test_report, test_path_fcu,
+    FcuBuildOptions, build_path_fcu, dump_ast_or_hir, dump_iir_path_fcu, emit_artifact_path_fcu,
+    fcu_default_lto_mode, fcu_opt_level, format_test_report_with_options, test_path_fcu,
 };
 use luna::host::fcu_codegen::SingleModuleArtifact;
 use luna::pkg::sysroot::{SysrootContext, resolve_sysroot};
@@ -31,6 +32,9 @@ fn main() -> ExitCode {
     }
     if let Command::Lsp(sub_args) = command {
         return anar::cli::run(sub_args);
+    }
+    if let Command::Mcp(sub_args) = command {
+        return luna::mcp::McpServer::run_cli(sub_args);
     }
 
     luna::diagnostic_render::reset_emitted_diagnostic();
@@ -70,6 +74,14 @@ fn main() -> ExitCode {
         | Command::Symbolize(_)
         | Command::Demangle { .. }
         | Command::Lsp(_)
+        | Command::Mcp(_)
+        | Command::Explain { .. }
+        | Command::Outline { .. }
+        | Command::Query(_)
+        | Command::Inspect(_)
+        | Command::Expand { .. }
+        | Command::Eval { .. }
+        | Command::RefactorRename { .. }
         | Command::PackageStream { .. }
         | Command::Help
         | Command::HelpTopic(_)
@@ -82,7 +94,95 @@ fn main() -> ExitCode {
     }
 
     let result = match command {
-        Command::Fmt(_) | Command::Lsp(_) | Command::Run(_) => unreachable!(),
+        Command::Fmt(_) | Command::Lsp(_) | Command::Mcp(_) | Command::Run(_) => unreachable!(),
+        Command::Explain {
+            code,
+            list,
+            stage,
+            format,
+        } => {
+            let text = if list || code.is_none() {
+                Ok(luna::agent::explain::list_codes(stage.as_deref(), format))
+            } else {
+                luna::agent::explain::explain_code(code.as_deref().unwrap_or(""), format)
+            };
+            text.and_then(|s| output::write_stdout(&s))
+        }
+        Command::Outline {
+            input,
+            format,
+            include_private,
+            max_items,
+            expand_macros,
+            overlays,
+            output: out_path,
+        } => {
+            let opts = luna::agent::outline::OutlineOptions {
+                include_private,
+                max_items,
+                expand_macros,
+            };
+            luna::agent::outline::outline_path(&input, &overlays, &opts).and_then(|json| {
+                let text = if format == "json" {
+                    json.to_json_string()
+                } else {
+                    luna::agent::outline::render_outline_flurry(&json)
+                };
+                write_optional_output(&input, out_path.as_deref(), &text)
+            })
+        }
+        Command::Query(cmd) => run_query(cmd),
+        Command::Inspect(cmd) => run_inspect(cmd),
+        Command::Expand {
+            input,
+            item,
+            line,
+            format,
+            overlays,
+            output: out_path,
+        } => luna::agent::inspect::expand_source(&input, item.as_deref(), line, &overlays)
+            .and_then(|json| {
+                let text = if format == "json" {
+                    json.to_json_string()
+                } else {
+                    luna::agent::inspect::render_expand_flurry(&json)
+                };
+                write_optional_output(&input, out_path.as_deref(), &text)
+            }),
+        Command::Eval {
+            expr,
+            pkg,
+            comptime,
+            layout,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        } => run_eval(
+            &expr,
+            pkg.as_deref(),
+            comptime,
+            layout,
+            format,
+            sysroot.as_deref(),
+            cache_dir.as_deref(),
+            &overlays,
+        ),
+        Command::RefactorRename {
+            target,
+            new_name,
+            dry_run,
+            format,
+            sysroot,
+            overlays,
+        } => run_refactor_rename(
+            &target,
+            &new_name,
+            dry_run,
+            format,
+            sysroot.as_deref(),
+            &overlays,
+        ),
         Command::Symbolize(q)=>q.execute().and_then(|text|output::write_stdout(&text)),
         Command::Demangle { detailed, names } => demangle(detailed, names).map_err(|e| e.to_string()),
         Command::Workspace(request) => request.execute(),
@@ -122,15 +222,51 @@ fn main() -> ExitCode {
             protocols,
             ..
         } => run_fcu_test(&options, optimization, list_only, filter, protocols),
-        Command::Compile(options) => match options.emit {
-            Emit::Ast => dump_ast_or_hir(&options.input, true)
-                .and_then(|dump| write_text_output(&options, &dump)),
-            Emit::Hir => dump_ast_or_hir(&options.input, false)
-                .and_then(|dump| write_text_output(&options, &dump)),
-            other => Err(format!(
-                "`--emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit llvm`, or `--emit asm`"
-            )),
-        },
+        Command::Compile(options) => {
+            let materialized = if !options.overlays.is_empty() {
+                Some(luna::agent::overlay::materialize_overlay_workspace(
+                    &options.input,
+                    &options.overlays,
+                ))
+            } else {
+                None
+            };
+            let effective_res = match materialized {
+                Some(Ok(m)) => Ok((Some(m), ())),
+                Some(Err(e)) => Err(e),
+                None => Ok((None, ())),
+            };
+            effective_res.and_then(|(mat, ())| {
+                let effective = mat
+                    .as_ref()
+                    .map(|m| m.effective_entry.as_path())
+                    .unwrap_or(options.input.as_path());
+                match options.emit {
+                    Emit::Ast => dump_ast_or_hir(effective, true).and_then(|dump| {
+                        let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
+                            "ast",
+                            &dump,
+                            options.dump_item.as_deref(),
+                            options.dump_max_lines,
+                        );
+                        write_text_output(&options, &filtered)
+                    }),
+                    Emit::Hir => dump_ast_or_hir(effective, false).and_then(|dump| {
+                        let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
+                            "hir",
+                            &dump,
+                            options.dump_item.as_deref(),
+                            options.dump_max_lines,
+                        );
+                        write_text_output(&options, &filtered)
+                    }),
+                    other => Err(format!(
+                        "`--emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit iir`, `--emit llvm`, or `--emit asm`"
+                    )),
+                }
+            })
+        }
+        Command::Instantiate { options, entry, .. } => run_fcu_dump_iir(&options, &entry),
         Command::PackageStream { .. } => Err(
             "`--packages-stream-v1` was retired in the pure-FCU architecture; use `luna check|build|test|run` directly"
                 .into(),
@@ -149,10 +285,9 @@ fn main() -> ExitCode {
             })
             .and_then(|out| write_text_output(&options, &out)),
         Command::Interpret { .. }
-        | Command::Instantiate { .. }
         | Command::AnalyzeTextRegions { .. }
         | Command::AnalyzeResources { .. } => Err(
-            "legacy NIR inspection/interpreter subcommands were retired in the pure-FCU architecture; use `luna check`, `luna build`, `luna test`, or `luna run`"
+            "legacy NIR inspection/interpreter subcommands were retired in the pure-FCU architecture; use `luna check`, `luna build`, `luna test`, `luna inspect`, or `luna eval`"
                 .into(),
         ),
     };
@@ -191,13 +326,36 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let target = options.build_targets.effective_fcu_target();
+    let _materialized = if !options.overlays.is_empty() {
+        Some(luna::agent::overlay::materialize_overlay_workspace(
+            &options.input,
+            &options.overlays,
+        )?)
+    } else {
+        None
+    };
+    let effective_entry = _materialized
+        .as_ref()
+        .map(|m| m.effective_entry.as_path())
+        .unwrap_or(options.input.as_path());
     let report = luna::fcu_driver::check_path_fcu_for_target(
-        &options.input,
+        effective_entry,
         &sysroot,
         &cache_dir,
         jobs,
         Some(&target),
     )?;
+    if options.output_options.format != OutputFormat::Text {
+        let rendered = render_check_report(&report, &options.output_options);
+        if !rendered.is_empty() {
+            output::write_stdout(&rendered)?;
+        }
+        if report.has_errors() {
+            luna::diagnostic_render::mark_emitted_diagnostic();
+            return Err("compilation failed".into());
+        }
+        return Ok(());
+    }
     if report.has_errors() {
         luna::fcu_driver::emit_fcu_diagnostics_to_stderr(&report.diagnostics);
         return Err(if report.diagnostics.is_empty() {
@@ -207,6 +365,32 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+fn run_fcu_dump_iir(options: &cli::Options, _entry: &str) -> Result<(), String> {
+    let sysroot = resolve_bare_sysroot(options)?;
+    let cache_dir = options.incremental.effective_cache_dir();
+    let jobs = options.incremental.effective_jobs();
+    let _materialized = if !options.overlays.is_empty() {
+        Some(luna::agent::overlay::materialize_overlay_workspace(
+            &options.input,
+            &options.overlays,
+        )?)
+    } else {
+        None
+    };
+    let effective_entry = _materialized
+        .as_ref()
+        .map(|m| m.effective_entry.as_path())
+        .unwrap_or(options.input.as_path());
+    let dump = dump_iir_path_fcu(effective_entry, &sysroot, &cache_dir, jobs)?;
+    let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
+        "iir",
+        &dump,
+        options.dump_item.as_deref(),
+        options.dump_max_lines,
+    );
+    write_text_output(options, &filtered)
 }
 
 fn run_fcu_build(
@@ -247,7 +431,18 @@ fn run_fcu_build(
         };
         let bytes = emit_artifact_path_fcu(&options.input, &sysroot, &cache_dir, fcu_opts, kind)?;
         let text = String::from_utf8_lossy(&bytes);
-        return write_text_output(options, &text);
+        let emit_kind = if output_kind == HostOutput::Assembly {
+            "asm"
+        } else {
+            "llvm"
+        };
+        let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
+            emit_kind,
+            &text,
+            options.dump_item.as_deref(),
+            options.dump_max_lines,
+        );
+        return write_text_output(options, &filtered);
     }
 
     let out_path = match &options.output {
@@ -364,15 +559,315 @@ fn run_fcu_test(
         copy_protocol,
         drop_protocol,
     };
-    let report = test_path_fcu(&options.input, &sysroot, &cache_dir, &out_dir, fcu_opts);
+    let _materialized = if !options.overlays.is_empty() {
+        Some(luna::agent::overlay::materialize_overlay_workspace(
+            &options.input,
+            &options.overlays,
+        )?)
+    } else {
+        None
+    };
+    let effective_entry = _materialized
+        .as_ref()
+        .map(|m| m.effective_entry.as_path())
+        .unwrap_or(options.input.as_path());
+    let report = test_path_fcu(effective_entry, &sysroot, &cache_dir, &out_dir, fcu_opts);
     let _ = std::fs::remove_dir_all(&out_dir);
     let report = report?;
-    let rendered = format_test_report(&report, list_only);
+    let rendered = format_test_report_with_options(&report, list_only, &options.output_options);
     if !list_only && report.failed_tests > 0 {
-        return Err(rendered);
+        output::write_stdout(&rendered)?;
+        luna::diagnostic_render::mark_emitted_diagnostic();
+        return Err(format!("{} test(s) failed", report.failed_tests));
     }
     write_text_output(options, &rendered)?;
     Ok(())
+}
+
+fn write_optional_output(input: &Path, out: Option<&Path>, text: &str) -> Result<(), String> {
+    if let Some(path) = out {
+        output::write_file(input, path, text)
+    } else {
+        output::write_stdout(text)
+    }
+}
+
+fn resolve_agent_sysroot(override_path: Option<&Path>, start: &Path) -> Result<PathBuf, String> {
+    let start_dir = if start.is_dir() {
+        Some(start)
+    } else {
+        start.parent()
+    };
+    resolve_sysroot(override_path, false, SysrootContext::Package, start_dir)?.ok_or_else(|| {
+        "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".into()
+    })
+}
+
+fn default_cache_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        dir.to_path_buf()
+    } else {
+        luna::package_cache::IncrementalConfig::default().effective_cache_dir()
+    }
+}
+
+fn parse_file_line_col_cli(target: &str) -> Result<(PathBuf, usize, usize), String> {
+    let mut parts = target.rsplitn(3, ':');
+    let col_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid target '{target}'; expected <file>:<line>:<col>"))?;
+    let line_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid target '{target}'; expected <file>:<line>:<col>"))?;
+    let file_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid target '{target}'; expected <file>:<line>:<col>"))?;
+    let line = line_str
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("invalid 1-based line number '{line_str}' in '{target}'"))?;
+    let col = col_str
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("invalid 1-based column number '{col_str}' in '{target}'"))?;
+    Ok((PathBuf::from(file_str), line, col))
+}
+
+fn run_query(cmd: QueryCommand) -> Result<(), String> {
+    use luna::agent::query::{
+        create_oneshot_analyzer, query_def, query_impls, query_refs, query_symbol, query_type,
+        render_query_text,
+    };
+    match cmd {
+        QueryCommand::Symbol {
+            pattern,
+            root,
+            max_results,
+            format,
+            sysroot,
+            overlays,
+        } => {
+            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
+                .ok()
+                .flatten();
+            let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
+            let guard = overlays.apply_to_analyzer(&mut analyzer);
+            let res = query_symbol(&mut analyzer, &root, &pattern, max_results);
+            guard.restore(&mut analyzer);
+            let json = res?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_query_text("symbol", &json)
+            };
+            output::write_stdout(&text)
+        }
+        QueryCommand::Def {
+            target,
+            format,
+            sysroot,
+            overlays,
+        } => {
+            let (file, line, col) = parse_file_line_col_cli(&target)?;
+            let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
+                .ok()
+                .flatten();
+            let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
+            let json = query_def(&mut analyzer, &file, line, col, &overlays)?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_query_text("def", &json)
+            };
+            output::write_stdout(&text)
+        }
+        QueryCommand::Refs {
+            target,
+            root,
+            max_results,
+            format,
+            sysroot,
+            overlays,
+        } => {
+            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
+                .ok()
+                .flatten();
+            let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
+            let json = query_refs(&mut analyzer, &root, &target, max_results, &overlays)?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_query_text("refs", &json)
+            };
+            output::write_stdout(&text)
+        }
+        QueryCommand::Impls {
+            target,
+            root,
+            why_not,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        } => {
+            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
+                .ok()
+                .flatten();
+            let cd = default_cache_dir(cache_dir.as_deref());
+            let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
+            let json = query_impls(
+                &mut analyzer,
+                &root,
+                &target,
+                why_not.as_deref(),
+                sr.as_deref(),
+                Some(&cd),
+                &overlays,
+            )?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_query_text("impls", &json)
+            };
+            output::write_stdout(&text)
+        }
+        QueryCommand::Type {
+            target,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        } => {
+            let (file, line, col) = parse_file_line_col_cli(&target)?;
+            let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
+                .ok()
+                .flatten();
+            let cd = default_cache_dir(cache_dir.as_deref());
+            let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
+            let json = query_type(
+                &mut analyzer,
+                &file,
+                line,
+                col,
+                sr.as_deref(),
+                Some(&cd),
+                &overlays,
+            )?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_query_text("type", &json)
+            };
+            output::write_stdout(&text)
+        }
+    }
+}
+
+fn run_inspect(cmd: InspectCommand) -> Result<(), String> {
+    use luna::agent::inspect::{inspect_item, inspect_verify, render_inspect_text};
+    match cmd {
+        InspectCommand::Item {
+            qualified_path,
+            input,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        } => {
+            let sr = resolve_agent_sysroot(sysroot.as_deref(), &input)?;
+            let cd = default_cache_dir(cache_dir.as_deref());
+            let json = inspect_item(&input, &qualified_path, &sr, &cd, &overlays)?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_inspect_text("item", &json)
+            };
+            output::write_stdout(&text)
+        }
+        InspectCommand::Verify {
+            qualified_path,
+            input,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        } => {
+            let sr = resolve_agent_sysroot(sysroot.as_deref(), &input)?;
+            let cd = default_cache_dir(cache_dir.as_deref());
+            let json = inspect_verify(&input, &qualified_path, &sr, &cd, &overlays)?;
+            let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+                json.to_json_string()
+            } else {
+                render_inspect_text("verify", &json)
+            };
+            output::write_stdout(&text)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_eval(
+    expr: &str,
+    pkg: Option<&Path>,
+    comptime: bool,
+    layout: bool,
+    format: OutputFormat,
+    sysroot: Option<&Path>,
+    cache_dir: Option<&Path>,
+    overlays: &luna::agent::overlay::FileOverlays,
+) -> Result<(), String> {
+    let start = pkg.unwrap_or_else(|| Path::new("."));
+    let sr = resolve_agent_sysroot(sysroot, start)?;
+    let cd = default_cache_dir(cache_dir);
+    let json =
+        luna::agent::inspect::eval_expression(expr, pkg, comptime, layout, &sr, &cd, overlays)?;
+    let ok = json.get_bool("ok").unwrap_or(false);
+    let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+        json.to_json_string()
+    } else {
+        luna::agent::inspect::render_inspect_text("eval", &json)
+    };
+    output::write_stdout(&text)?;
+    if !ok {
+        luna::diagnostic_render::mark_emitted_diagnostic();
+        return Err("eval failed".into());
+    }
+    Ok(())
+}
+
+fn run_refactor_rename(
+    target: &str,
+    new_name: &str,
+    dry_run: bool,
+    format: OutputFormat,
+    sysroot: Option<&Path>,
+    overlays: &luna::agent::overlay::FileOverlays,
+) -> Result<(), String> {
+    let (file, line, col) = parse_file_line_col_cli(target)?;
+    let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let sr = resolve_sysroot(sysroot, false, SysrootContext::Package, Some(&root))
+        .ok()
+        .flatten();
+    let mut analyzer = luna::agent::query::create_oneshot_analyzer(&root, sr.as_deref());
+    let json = luna::agent::inspect::refactor_rename(
+        &mut analyzer,
+        &file,
+        line,
+        col,
+        new_name,
+        dry_run,
+        overlays,
+    )?;
+    let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
+        json.to_json_string()
+    } else {
+        luna::agent::inspect::render_inspect_text("rename", &json)
+    };
+    output::write_stdout(&text)
 }
 
 fn write_text_output(options: &cli::Options, dump: &str) -> Result<(), String> {

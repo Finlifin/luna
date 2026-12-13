@@ -374,12 +374,7 @@ test failing { assumes false; }
         String::from_utf8_lossy(&list_out.stderr)
     );
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    for expected in [
-        "\"anonymous\"",
-        "\"passing\"",
-        "\"templated\"",
-        "\"failing\"",
-    ] {
+    for expected in ["anonymous", "passing", "templated", "failing"] {
         assert!(list_stdout.contains(expected), "{list_stdout}");
     }
 
@@ -398,8 +393,8 @@ test failing { assumes false; }
         .unwrap();
     assert!(anon_list.status.success());
     let anon_stdout = String::from_utf8_lossy(&anon_list.stdout);
-    assert!(anon_stdout.contains("\"anonymous\""), "{anon_stdout}");
-    assert!(!anon_stdout.contains("\"passing\""), "{anon_stdout}");
+    assert!(anon_stdout.contains("anonymous"), "{anon_stdout}");
+    assert!(!anon_stdout.contains("passing"), "{anon_stdout}");
 
     let absent_list = Process::new(luna)
         .args(["test", "--list", "--filter", "absent"])
@@ -409,10 +404,10 @@ test failing { assumes false; }
     assert!(absent_list.status.success());
     let absent_stdout = String::from_utf8_lossy(&absent_list.stdout);
     assert!(
-        absent_stdout.contains("(test-inventory (count 0) (filtered-out 4))"),
+        absent_stdout.contains("No tests found (4 filtered out)"),
         "{absent_stdout}"
     );
-    assert!(!absent_stdout.contains("\"passing\""), "{absent_stdout}");
+    assert!(!absent_stdout.contains("passing"), "{absent_stdout}");
 
     let saved_pass = Process::new(luna)
         .args(["test", "--engine", "reference", "--filter", "passing", "-o"])
@@ -428,7 +423,7 @@ test failing { assumes false; }
     assert!(saved_pass.stdout.is_empty());
     let initial_report = std::fs::read_to_string(&report_path).unwrap();
     assert!(
-        initial_report.contains("(test-results ") && initial_report.contains("\"passing\""),
+        initial_report.contains("test result: ok.") && initial_report.contains("passing"),
         "{initial_report}"
     );
 
@@ -446,7 +441,7 @@ test failing { assumes false; }
             );
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
-                stdout.contains("(test-results ") && stdout.contains(&format!("\"{filter}\"")),
+                stdout.contains("test result: ok.") && stdout.contains(filter),
                 "{engine}/{filter}: {stdout}"
             );
         }
@@ -458,15 +453,11 @@ test failing { assumes false; }
         }
         let fail_out = cmd.arg(&input).output().unwrap();
         assert_eq!(fail_out.status.code(), Some(1), "{engine}: {fail_out:?}");
+        let stdout = String::from_utf8_lossy(&fail_out.stdout);
         assert!(
-            fail_out.stdout.is_empty(),
-            "{engine}: {:?}",
-            fail_out.stdout
-        );
-        let stderr = String::from_utf8_lossy(&fail_out.stderr);
-        assert!(
-            stderr.contains("(test-results ") && stderr.contains("\"failing\""),
-            "{engine}: {stderr}"
+            stdout.contains("test result: FAILED.") && stdout.contains("failing"),
+            "{engine}: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&fail_out.stderr)
         );
     }
     let saved_report = std::fs::read_to_string(&report_path).unwrap();

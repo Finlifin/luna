@@ -61,7 +61,6 @@ pub struct Options {
     pub try_variadic_collector_protocol: Option<String>,
     pub extended_variadic_collector_protocol: Option<String>,
     pub index_protocol: Option<String>,
-    pub index_mut_protocol: Option<String>,
     pub space_apply_protocol: Option<String>,
     pub comptime_index_protocol: Option<String>,
     pub ord_protocol: Option<String>,
@@ -93,6 +92,73 @@ pub struct Options {
     pub maybe_uninit_storage_type: Option<String>,
     pub manually_drop_storage_type: Option<String>,
     pub incremental: crate::package_cache::IncrementalConfig,
+    pub output_options: crate::agent::format::OutputOptions,
+    pub overlays: crate::agent::overlay::FileOverlays,
+    pub dump_item: Option<String>,
+    pub dump_max_lines: Option<usize>,
+    pub dump_with_deps: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryCommand {
+    Symbol {
+        pattern: String,
+        root: PathBuf,
+        max_results: Option<usize>,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    Def {
+        target: String,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    Refs {
+        target: String,
+        root: PathBuf,
+        max_results: Option<usize>,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    Impls {
+        target: String,
+        root: PathBuf,
+        why_not: Option<String>,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    Type {
+        target: String,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectCommand {
+    Item {
+        qualified_path: String,
+        input: PathBuf,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    Verify {
+        qualified_path: String,
+        input: PathBuf,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +179,50 @@ pub enum Command {
     HelpTopic(String),
     Fmt(Vec<OsString>),
     Lsp(Vec<OsString>),
+    Mcp(Vec<OsString>),
+    Explain {
+        code: Option<String>,
+        list: bool,
+        stage: Option<String>,
+        format: crate::agent::format::OutputFormat,
+    },
+    Outline {
+        input: PathBuf,
+        format: String,
+        include_private: bool,
+        max_items: Option<usize>,
+        expand_macros: bool,
+        overlays: crate::agent::overlay::FileOverlays,
+        output: Option<PathBuf>,
+    },
+    Query(QueryCommand),
+    Inspect(InspectCommand),
+    Expand {
+        input: PathBuf,
+        item: Option<String>,
+        line: Option<usize>,
+        format: String,
+        overlays: crate::agent::overlay::FileOverlays,
+        output: Option<PathBuf>,
+    },
+    Eval {
+        expr: String,
+        pkg: Option<PathBuf>,
+        comptime: bool,
+        layout: bool,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
+    RefactorRename {
+        target: String,
+        new_name: String,
+        dry_run: bool,
+        format: crate::agent::format::OutputFormat,
+        sysroot: Option<PathBuf>,
+        overlays: crate::agent::overlay::FileOverlays,
+    },
     Symbolize(crate::symbolize::Query),
     Demangle {
         detailed: bool,
@@ -277,7 +387,6 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     let mut try_variadic_collector_protocol = None;
     let mut extended_variadic_collector_protocol = None;
     let mut index_protocol = None;
-    let mut index_mut_protocol = None;
     let mut space_apply_protocol = None;
     let mut comptime_index_protocol = None;
     let mut ord_protocol = None;
@@ -334,6 +443,12 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     let mut cache_dir = None;
     let mut no_cache = false;
     let mut jobs = None;
+    let mut output_options = crate::agent::format::OutputOptions::default();
+    let mut format_set = false;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut dump_item = None;
+    let mut dump_max_lines = None;
+    let mut dump_with_deps = false;
     while let Some(arg) = args.next() {
         if !positional {
             match arg.to_str() {
@@ -342,6 +457,82 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     continue;
                 }
                 Some("--help") => return Err("--help must be used alone".into()),
+                Some("--format") => {
+                    if format_set {
+                        return Err("--format may only be specified once".into());
+                    }
+                    let raw = option_value(&mut args, "--format")?
+                        .into_string()
+                        .map_err(|_| "--format value must be UTF-8")?;
+                    output_options.format = crate::agent::format::OutputFormat::parse(&raw)?;
+                    format_set = true;
+                    continue;
+                }
+                Some("--max-diagnostics") => {
+                    if output_options.max_diagnostics.is_some() {
+                        return Err("--max-diagnostics may only be specified once".into());
+                    }
+                    let raw = option_value(&mut args, "--max-diagnostics")?
+                        .into_string()
+                        .map_err(|_| "--max-diagnostics must be a non-negative integer")?;
+                    let n = raw
+                        .parse::<usize>()
+                        .map_err(|_| "--max-diagnostics must be a non-negative integer")?;
+                    output_options.max_diagnostics = Some(n);
+                    continue;
+                }
+                Some("--no-ansi") => {
+                    output_options.no_ansi = true;
+                    continue;
+                }
+                Some("--quiet" | "-q") => {
+                    output_options.quiet = true;
+                    continue;
+                }
+                Some("--overlay") => {
+                    let raw = option_value(&mut args, "--overlay")?
+                        .into_string()
+                        .map_err(|_| "--overlay value must be UTF-8")?;
+                    overlays.parse_overlay_arg(&raw)?;
+                    continue;
+                }
+                Some("--overlay-json") => {
+                    let raw = option_value_allow_dash(&mut args, "--overlay-json")?
+                        .into_string()
+                        .map_err(|_| "--overlay-json value must be UTF-8")?;
+                    overlays.parse_overlay_json_arg(&raw)?;
+                    continue;
+                }
+                Some("--item") => {
+                    if dump_item.is_some() {
+                        return Err("--item may only be specified once".into());
+                    }
+                    dump_item = Some(
+                        option_value(&mut args, "--item")?
+                            .into_string()
+                            .map_err(|_| "--item value must be UTF-8")?,
+                    );
+                    continue;
+                }
+                Some("--max-lines") => {
+                    if dump_max_lines.is_some() {
+                        return Err("--max-lines may only be specified once".into());
+                    }
+                    let raw = option_value(&mut args, "--max-lines")?
+                        .into_string()
+                        .map_err(|_| "--max-lines must be a positive integer")?;
+                    let n = raw
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or("--max-lines must be a positive integer")?;
+                    dump_max_lines = Some(n);
+                    continue;
+                }
+                Some("--with-deps") => {
+                    dump_with_deps = true;
+                    continue;
+                }
                 Some(
                     flag @ ("--build-target"
                     | "--package-build-target"
@@ -1026,17 +1217,6 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     );
                     continue;
                 }
-                Some("--index-mut-protocol") => {
-                    if index_mut_protocol.is_some() {
-                        return Err("--index-mut-protocol may only be specified once".into());
-                    }
-                    index_mut_protocol = Some(
-                        option_value(&mut args, "--index-mut-protocol")?
-                            .into_string()
-                            .map_err(|_| "IndexMut protocol selector must be valid UTF-8")?,
-                    );
-                    continue;
-                }
                 Some("--space-apply-protocol") => {
                     if space_apply_protocol.is_some() {
                         return Err("--space-apply-protocol may only be specified once".into());
@@ -1656,7 +1836,6 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
         try_variadic_collector_protocol,
         extended_variadic_collector_protocol,
         index_protocol,
-        index_mut_protocol,
         space_apply_protocol,
         comptime_index_protocol,
         ord_protocol,
@@ -1679,6 +1858,11 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
             jobs,
             single_shot: false,
         },
+        output_options,
+        overlays,
+        dump_item,
+        dump_max_lines,
+        dump_with_deps,
     };
     options.build_modes.validate_stage(options.emit)?;
     options.build_targets.validate_stage(options.emit)?;
@@ -1769,6 +1953,15 @@ fn option_value(
         .ok_or_else(|| format!("{option} requires a value"))
 }
 
+fn option_value_allow_dash(
+    args: &mut impl Iterator<Item = OsString>,
+    option: &str,
+) -> Result<OsString, String> {
+    args.next()
+        .filter(|value| !value.is_empty() && (value == "-" || !is_option(value)))
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
 fn is_option(value: &OsStr) -> bool {
     value.to_string_lossy().starts_with('-')
 }
@@ -1829,7 +2022,6 @@ mod tests {
                 splice_protocol: None,
                 meta_list_type: None,
                 index_protocol: None,
-                index_mut_protocol: None,
                 space_apply_protocol: None,
                 comptime_index_protocol: None,
                 ord_protocol: None,
@@ -1885,6 +2077,11 @@ mod tests {
                 maybe_uninit_storage_type: None,
                 manually_drop_storage_type: None,
                 incremental: Default::default(),
+                output_options: Default::default(),
+                overlays: Default::default(),
+                dump_item: None,
+                dump_max_lines: None,
+                dump_with_deps: false,
             })
         );
     }
@@ -1915,7 +2112,6 @@ mod tests {
                 splice_protocol: None,
                 meta_list_type: None,
                 index_protocol: None,
-                index_mut_protocol: None,
                 space_apply_protocol: None,
                 comptime_index_protocol: None,
                 ord_protocol: None,
@@ -1971,6 +2167,11 @@ mod tests {
                 maybe_uninit_storage_type: None,
                 manually_drop_storage_type: None,
                 incremental: Default::default(),
+                output_options: Default::default(),
+                overlays: Default::default(),
+                dump_item: None,
+                dump_max_lines: None,
+                dump_with_deps: false,
             })
         );
     }

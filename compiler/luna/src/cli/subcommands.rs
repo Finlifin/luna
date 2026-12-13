@@ -36,6 +36,27 @@ fn value_allow_empty(args: &[OsString], index: &mut usize, flag: &str) -> Result
     value_with_empty(args, index, flag, true)
 }
 
+fn value_allow_dash(args: &[OsString], index: &mut usize, flag: &str) -> Result<OsString, String> {
+    *index += 1;
+    let v = args
+        .get(*index)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    if v.is_empty() || (v != "-" && v.to_string_lossy().starts_with('-')) {
+        return Err(format!("{flag} requires a value"));
+    }
+    Ok(v.clone())
+}
+
+fn value_utf8_allow_dash(
+    args: &[OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
+    value_allow_dash(args, index, flag)?
+        .into_string()
+        .map_err(|_| format!("{flag} value must be UTF-8"))
+}
+
 fn value_utf8(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, String> {
     value(args, index, flag)?
         .into_string()
@@ -172,6 +193,30 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     if first == "lsp" {
         return Ok(Command::Lsp(args.into_iter().skip(1).collect()));
     }
+    if first == "mcp" {
+        return Ok(Command::Mcp(args.into_iter().skip(1).collect()));
+    }
+    if first == "explain" {
+        return parse_explain(&args);
+    }
+    if first == "outline" {
+        return parse_outline(&args);
+    }
+    if first == "query" {
+        return parse_query(&args);
+    }
+    if first == "inspect" {
+        return parse_inspect(&args);
+    }
+    if first == "expand" {
+        return parse_expand(&args);
+    }
+    if first == "eval" {
+        return parse_eval(&args);
+    }
+    if first == "refactor" {
+        return parse_refactor(&args);
+    }
     if first == "clean" {
         let mut cache_dir = None;
         let mut index = 1;
@@ -240,6 +285,14 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             | "serve"
             | "fmt"
             | "lsp"
+            | "mcp"
+            | "outline"
+            | "query"
+            | "inspect"
+            | "expand"
+            | "explain"
+            | "eval"
+            | "refactor"
             | "clean"
             | "run"
             | "init"
@@ -406,9 +459,29 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
                 forwarded.push("--output".into());
                 forwarded.push(value(&args, &mut index, flag)?);
             }
+            "--overlay-json" => {
+                forwarded.push("--overlay-json".into());
+                forwarded.push(value_allow_dash(&args, &mut index, "--overlay-json")?);
+            }
+            "--item" | "--max-lines" | "--with-deps" => {
+                if command != "dump" {
+                    return Err(format!("{flag} is only valid for dump"));
+                }
+                forwarded.push(arg.clone());
+                if flag != "--with-deps" {
+                    forwarded.push(value(&args, &mut index, flag)?);
+                }
+            }
             _ if flag.starts_with('-') => {
                 let count = match flag {
-                    "--inline-functions" | "--discard-result" | "--no-cache" | "-g" | "-g0" => 0,
+                    "--inline-functions"
+                    | "--discard-result"
+                    | "--no-cache"
+                    | "--no-ansi"
+                    | "--quiet"
+                    | "-q"
+                    | "-g"
+                    | "-g0" => 0,
                     "--with-inputs" if packages && command != "check" => 0,
                     "--package" if packages => 4,
                     "--dependency" if packages => 3,
@@ -1328,7 +1401,6 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--maybe-uninit-storage-type"
             | "--manually-drop-storage-type"
             | "--index-protocol"
-            | "--index-mut-protocol"
             | "--space-apply-protocol"
             | "--comptime-index-protocol"
             | "--ord-protocol"
@@ -1408,5 +1480,586 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--host-fma"
             | "--host-sqrt"
             | "--host-copysign"
+            | "--format"
+            | "--max-diagnostics"
+            | "--overlay"
     )
+}
+
+fn parse_explain(args: &[OsString]) -> Result<Command, String> {
+    let mut code: Option<String> = None;
+    let mut list = false;
+    let mut stage: Option<String> = None;
+    let mut format = crate::agent::format::OutputFormat::Text;
+    let mut format_set = false;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["explain"])?)),
+            "--list" => list = true,
+            "--stage" => once_string(&mut stage, value_utf8(args, &mut i, "--stage")?, "--stage")?,
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                format = crate::agent::format::OutputFormat::parse(&value_utf8(
+                    args, &mut i, "--format",
+                )?)?;
+                format_set = true;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}' for explain")),
+            _ => {
+                let s = args[i]
+                    .to_str()
+                    .ok_or("diagnostic code must be UTF-8")?
+                    .to_owned();
+                once_string(&mut code, s, "diagnostic code")?;
+            }
+        }
+        i += 1;
+    }
+    if !list && code.is_none() {
+        return Err("explain requires a diagnostic code (e.g. `luna explain E6001`) or `--list`".into());
+    }
+    Ok(Command::Explain {
+        code,
+        list,
+        stage,
+        format,
+    })
+}
+
+fn parse_outline(args: &[OsString]) -> Result<Command, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut format = "flurry".to_string();
+    let mut format_set = false;
+    let mut include_private = false;
+    let mut max_items: Option<usize> = None;
+    let mut expand_macros = true;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut output: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["outline"])?)),
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                let v = value_utf8(args, &mut i, "--format")?;
+                match v.as_str() {
+                    "flurry" | "text" | "json" => format = v,
+                    _ => return Err("--format for outline expects flurry, text, or json".into()),
+                }
+                format_set = true;
+            }
+            "--private" => include_private = true,
+            "--no-expand" => expand_macros = false,
+            "--max-items" => {
+                if max_items.is_some() {
+                    return Err("--max-items may only be specified once".into());
+                }
+                let raw = value_utf8(args, &mut i, "--max-items")?;
+                max_items = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| "--max-items must be a non-negative integer")?,
+                );
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            "-o" | "--output" => {
+                if output.is_some() {
+                    return Err("--output may only be specified once".into());
+                }
+                output = Some(PathBuf::from(value(args, &mut i, flag)?));
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}' for outline")),
+            _ => {
+                if input.is_some() {
+                    return Err("outline accepts at most one input path".into());
+                }
+                input = Some(PathBuf::from(&args[i]));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Outline {
+        input: input.unwrap_or_else(|| PathBuf::from(".")),
+        format,
+        include_private,
+        max_items,
+        expand_macros,
+        overlays,
+        output,
+    })
+}
+
+fn parse_query(args: &[OsString]) -> Result<Command, String> {
+    let Some(sub) = args.get(1).and_then(|s| s.to_str()) else {
+        return Err("query requires a subcommand: symbol, def, refs, impls, or type".into());
+    };
+    if matches!(sub, "--help" | "-h") {
+        return Ok(Command::HelpTopic(help(&["query"])?));
+    }
+    let mut positionals: Vec<OsString> = Vec::new();
+    let mut max_results: Option<usize> = None;
+    let mut why_not: Option<String> = None;
+    let mut format = crate::agent::format::OutputFormat::Text;
+    let mut format_set = false;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["query"])?)),
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                format = crate::agent::format::OutputFormat::parse(&value_utf8(
+                    args, &mut i, "--format",
+                )?)?;
+                format_set = true;
+            }
+            "--max-results" => {
+                if max_results.is_some() {
+                    return Err("--max-results may only be specified once".into());
+                }
+                let raw = value_utf8(args, &mut i, "--max-results")?;
+                max_results = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| "--max-results must be a non-negative integer")?,
+                );
+            }
+            "--why-not" => once_string(
+                &mut why_not,
+                value_utf8(args, &mut i, "--why-not")?,
+                "--why-not",
+            )?,
+            "--sysroot" => {
+                if sysroot.is_some() {
+                    return Err("--sysroot may only be specified once".into());
+                }
+                sysroot = Some(PathBuf::from(value(args, &mut i, "--sysroot")?));
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err("--cache-dir may only be specified once".into());
+                }
+                cache_dir = Some(PathBuf::from(value(args, &mut i, "--cache-dir")?));
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}' for query {sub}")),
+            _ => positionals.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    let first_utf8 = |name: &str| -> Result<String, String> {
+        positionals
+            .first()
+            .ok_or_else(|| format!("query {sub} requires <{name}>"))?
+            .to_str()
+            .ok_or_else(|| format!("<{name}> must be UTF-8"))
+            .map(str::to_owned)
+    };
+    let root = positionals
+        .get(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let cmd = match sub {
+        "symbol" => super::QueryCommand::Symbol {
+            pattern: first_utf8("pattern")?,
+            root,
+            max_results,
+            format,
+            sysroot,
+            overlays,
+        },
+        "def" => super::QueryCommand::Def {
+            target: first_utf8("file:line:col")?,
+            format,
+            sysroot,
+            overlays,
+        },
+        "refs" => super::QueryCommand::Refs {
+            target: first_utf8("target")?,
+            root,
+            max_results,
+            format,
+            sysroot,
+            overlays,
+        },
+        "impls" => super::QueryCommand::Impls {
+            target: first_utf8("Type_or_Trait")?,
+            root,
+            why_not,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        },
+        "type" => super::QueryCommand::Type {
+            target: first_utf8("file:line:col")?,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        },
+        _ => {
+            return Err(format!(
+                "unknown query subcommand '{sub}'; expected symbol, def, refs, impls, or type"
+            ));
+        }
+    };
+    Ok(Command::Query(cmd))
+}
+
+fn parse_inspect(args: &[OsString]) -> Result<Command, String> {
+    let Some(sub) = args.get(1).and_then(|s| s.to_str()) else {
+        return Err("inspect requires a subcommand: item or verify".into());
+    };
+    if matches!(sub, "--help" | "-h") {
+        return Ok(Command::HelpTopic(help(&["inspect"])?));
+    }
+    let mut positionals: Vec<OsString> = Vec::new();
+    let mut format = crate::agent::format::OutputFormat::Text;
+    let mut format_set = false;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["inspect"])?)),
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                format = crate::agent::format::OutputFormat::parse(&value_utf8(
+                    args, &mut i, "--format",
+                )?)?;
+                format_set = true;
+            }
+            "--sysroot" => {
+                if sysroot.is_some() {
+                    return Err("--sysroot may only be specified once".into());
+                }
+                sysroot = Some(PathBuf::from(value(args, &mut i, "--sysroot")?));
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err("--cache-dir may only be specified once".into());
+                }
+                cache_dir = Some(PathBuf::from(value(args, &mut i, "--cache-dir")?));
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{s}' for inspect {sub}"));
+            }
+            _ => positionals.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let qualified_path = positionals
+        .first()
+        .ok_or_else(|| format!("inspect {sub} requires <qualified_path>"))?
+        .to_str()
+        .ok_or("<qualified_path> must be UTF-8")?
+        .to_owned();
+    let input = positionals
+        .get(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cmd = match sub {
+        "item" => super::InspectCommand::Item {
+            qualified_path,
+            input,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        },
+        "verify" => super::InspectCommand::Verify {
+            qualified_path,
+            input,
+            format,
+            sysroot,
+            cache_dir,
+            overlays,
+        },
+        _ => return Err(format!("unknown inspect subcommand '{sub}'; expected item or verify")),
+    };
+    Ok(Command::Inspect(cmd))
+}
+
+fn parse_expand(args: &[OsString]) -> Result<Command, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut item: Option<String> = None;
+    let mut line: Option<usize> = None;
+    let mut format = "flurry".to_string();
+    let mut format_set = false;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut output: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["expand"])?)),
+            "--item" => once_string(&mut item, value_utf8(args, &mut i, "--item")?, "--item")?,
+            "--line" => {
+                if line.is_some() {
+                    return Err("--line may only be specified once".into());
+                }
+                let raw = value_utf8(args, &mut i, "--line")?;
+                line = Some(
+                    raw.parse::<usize>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or("--line must be a positive 1-based line number")?,
+                );
+            }
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                let v = value_utf8(args, &mut i, "--format")?;
+                match v.as_str() {
+                    "flurry" | "text" | "json" => format = v,
+                    _ => return Err("--format for expand expects flurry, text, or json".into()),
+                }
+                format_set = true;
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            "-o" | "--output" => {
+                if output.is_some() {
+                    return Err("--output may only be specified once".into());
+                }
+                output = Some(PathBuf::from(value(args, &mut i, flag)?));
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}' for expand")),
+            _ => {
+                if input.is_some() {
+                    return Err("expand accepts at most one input path".into());
+                }
+                input = Some(PathBuf::from(&args[i]));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Expand {
+        input: input.unwrap_or_else(|| PathBuf::from(".")),
+        item,
+        line,
+        format,
+        overlays,
+        output,
+    })
+}
+
+fn parse_eval(args: &[OsString]) -> Result<Command, String> {
+    let mut expr: Option<String> = None;
+    let mut pkg: Option<PathBuf> = None;
+    let mut comptime = true;
+    let mut mode_set = false;
+    let mut layout = false;
+    let mut format = crate::agent::format::OutputFormat::Text;
+    let mut format_set = false;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["eval"])?)),
+            "--pkg" => {
+                if pkg.is_some() {
+                    return Err("--pkg may only be specified once".into());
+                }
+                pkg = Some(PathBuf::from(value(args, &mut i, "--pkg")?));
+            }
+            "--comptime" => {
+                if mode_set {
+                    return Err("--comptime and --runtime are mutually exclusive".into());
+                }
+                comptime = true;
+                mode_set = true;
+            }
+            "--runtime" => {
+                if mode_set {
+                    return Err("--comptime and --runtime are mutually exclusive".into());
+                }
+                comptime = false;
+                mode_set = true;
+            }
+            "--layout" => layout = true,
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                format = crate::agent::format::OutputFormat::parse(&value_utf8(
+                    args, &mut i, "--format",
+                )?)?;
+                format_set = true;
+            }
+            "--sysroot" => {
+                if sysroot.is_some() {
+                    return Err("--sysroot may only be specified once".into());
+                }
+                sysroot = Some(PathBuf::from(value(args, &mut i, "--sysroot")?));
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err("--cache-dir may only be specified once".into());
+                }
+                cache_dir = Some(PathBuf::from(value(args, &mut i, "--cache-dir")?));
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            "--" => {
+                i += 1;
+                if i < args.len() {
+                    let s = args[i]
+                        .to_str()
+                        .ok_or("expression must be UTF-8")?
+                        .to_owned();
+                    once_string(&mut expr, s, "expression")?;
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}' for eval")),
+            _ => {
+                let s = args[i]
+                    .to_str()
+                    .ok_or("expression must be UTF-8")?
+                    .to_owned();
+                once_string(&mut expr, s, "expression")?;
+            }
+        }
+        i += 1;
+    }
+    let expr = expr.ok_or("eval requires an expression argument")?;
+    Ok(Command::Eval {
+        expr,
+        pkg,
+        comptime,
+        layout,
+        format,
+        sysroot,
+        cache_dir,
+        overlays,
+    })
+}
+
+fn parse_refactor(args: &[OsString]) -> Result<Command, String> {
+    let Some(sub) = args.get(1).and_then(|s| s.to_str()) else {
+        return Err("refactor requires a subcommand: rename".into());
+    };
+    if matches!(sub, "--help" | "-h") {
+        return Ok(Command::HelpTopic(help(&["refactor"])?));
+    }
+    if sub != "rename" {
+        return Err(format!("unknown refactor subcommand '{sub}'; expected rename"));
+    }
+    let mut positionals: Vec<String> = Vec::new();
+    let mut dry_run = false;
+    let mut format = crate::agent::format::OutputFormat::Text;
+    let mut format_set = false;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut overlays = crate::agent::overlay::FileOverlays::default();
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        match flag {
+            "--help" | "-h" => return Ok(Command::HelpTopic(help(&["refactor"])?)),
+            "--dry-run" => dry_run = true,
+            "--format" => {
+                if format_set {
+                    return Err("--format may only be specified once".into());
+                }
+                format = crate::agent::format::OutputFormat::parse(&value_utf8(
+                    args, &mut i, "--format",
+                )?)?;
+                format_set = true;
+            }
+            "--sysroot" => {
+                if sysroot.is_some() {
+                    return Err("--sysroot may only be specified once".into());
+                }
+                sysroot = Some(PathBuf::from(value(args, &mut i, "--sysroot")?));
+            }
+            "--overlay" => overlays.parse_overlay_arg(&value_utf8(args, &mut i, "--overlay")?)?,
+            "--overlay-json" => {
+                overlays.parse_overlay_json_arg(&value_utf8_allow_dash(
+                    args,
+                    &mut i,
+                    "--overlay-json",
+                )?)?;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{s}' for refactor rename"));
+            }
+            _ => {
+                let s = args[i]
+                    .to_str()
+                    .ok_or("refactor rename arguments must be UTF-8")?
+                    .to_owned();
+                positionals.push(s);
+            }
+        }
+        i += 1;
+    }
+    if positionals.len() != 2 {
+        return Err(
+            "usage: luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|json]"
+                .into(),
+        );
+    }
+    Ok(Command::RefactorRename {
+        target: positionals.remove(0),
+        new_name: positionals.remove(0),
+        dry_run,
+        format,
+        sysroot,
+        overlays,
+    })
 }

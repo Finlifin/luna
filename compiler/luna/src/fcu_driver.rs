@@ -242,48 +242,21 @@ pub fn fcu_default_lto_mode(opt: OptimizationLevel) -> LtoMode {
 /// Format an [`FcuTestReport`] in the canonical CLI output format for both `--list`
 /// inventory runs and native test executions.
 pub fn format_test_report(report: &FcuTestReport, list_only: bool) -> String {
-    let mut out = String::new();
-    if list_only {
-        if report.cases.is_empty() {
-            out.push_str(&format!(
-                "(test-inventory (count 0) (filtered-out {}))\n",
-                report.filtered_out
-            ));
-        } else {
-            out.push_str(&format!(
-                "(test-inventory (count {}) (filtered-out {})\n",
-                report.total_tests, report.filtered_out
-            ));
-            for c in &report.cases {
-                out.push_str(&format!("  (test {:?})\n", c.name));
-            }
-            out.push_str(")\n");
-        }
-        return out;
-    }
+    format_test_report_with_options(
+        report,
+        list_only,
+        &crate::agent::format::OutputOptions::default(),
+    )
+}
 
-    out.push_str(&format!(
-        "(test-results (count {}) (failures {}) (filtered-out {})",
-        report.total_tests, report.failed_tests, report.filtered_out
-    ));
-    if report.cases.is_empty() {
-        out.push_str(")\n");
-    } else {
-        out.push('\n');
-        for c in &report.cases {
-            if c.passed {
-                out.push_str(&format!("  (test {:?} ok)\n", c.name));
-            } else {
-                let code = c.exit_code.unwrap_or(-1);
-                out.push_str(&format!("  (test {:?} FAILED (exit {code}))\n", c.name));
-                if !c.stderr.trim().is_empty() {
-                    out.push_str(&format!("    stderr: {}\n", c.stderr.trim()));
-                }
-            }
-        }
-        out.push_str(")\n");
-    }
-    out
+/// Format an [`FcuTestReport`] honoring explicit [`crate::agent::format::OutputOptions`]
+/// (`text`, `concise`, `json`, `jsonl`, `--no-ansi`).
+pub fn format_test_report_with_options(
+    report: &FcuTestReport,
+    list_only: bool,
+    opts: &crate::agent::format::OutputOptions,
+) -> String {
+    crate::agent::test_render::render_test_report(report, list_only, opts)
 }
 
 /// Parse a single Flurry file (and optionally lower to HIR) for `luna dump --emit ast|hir`.
@@ -391,6 +364,54 @@ struct PreparedFcuSession {
     total_fast_hits: u64,
     error_count: usize,
     diagnostics: Vec<String>,
+}
+
+/// Live elaborated FCU snapshot retained for `luna inspect` and `luna query` operations.
+///
+/// Drops any still-live `BodyIr` allocations automatically when dropped.
+pub struct FcuInspectSnapshot {
+    pub fcu: Fcu,
+    pub exec: FcuElabExecutor,
+    pub primary_fcu_id: PackageId,
+    pub primary_package: String,
+    pub error_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+impl Drop for FcuInspectSnapshot {
+    fn drop(&mut self) {
+        release_all_remaining_bodies(&self.fcu);
+    }
+}
+
+/// Elaborate a source file or package and return a live [`FcuInspectSnapshot`] for
+/// semantic inspection (`luna inspect item`, `luna inspect verify`, `luna query type`, etc.).
+pub fn prepare_fcu_inspect_snapshot(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    include_bodies: bool,
+) -> Result<FcuInspectSnapshot, String> {
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        include_bodies,
+        false,
+        None,
+        &FcuTargetSpec::host(),
+        false,
+    )?;
+    Ok(FcuInspectSnapshot {
+        fcu: sess.fcu,
+        exec: sess.exec,
+        primary_fcu_id: sess.primary_fcu_id,
+        primary_package: sess.primary_package,
+        error_count: sess.error_count,
+        diagnostics: sess.diagnostics,
+    })
 }
 
 /// Invoke a top-level `comptime fn` (or evaluate a top-level `const`) named `entry_name`

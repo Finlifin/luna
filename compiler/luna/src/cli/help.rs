@@ -1,10 +1,16 @@
 //! Command-scoped help for the public CLI.
 pub const USAGE: &str = "Usage: luna <command> [options]\n       luna help [command]";
 
-pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  demangle    Decode FL3 symbols from arguments or stdin\n  symbolize   Resolve a linked ELF address or Flurry path\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, NIR, IIR, LLVM, assembly or attributes\n  comptime    Invoke a comptime function\n  interpret   Execute a runtime entry in the reference interpreter\n  analyze     Inspect resources or text regions\n  packages    Apply a command to explicit package inputs\n  serve       Serve the versioned package stream protocol\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
+pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  outline     Render public API declarations for a file, module, or package\n  query       Query symbols, definitions, references, impls, or inferred types\n  inspect     Inspect elaborated items or FCU verification/resource summaries\n  expand      Show macro-expanded Flurry code and provenance\n  explain     Explain a Flurry diagnostic code (e.g. E6001) or list codes\n  eval        Evaluate a comptime/runtime expression or inspect type layout\n  refactor    Perform semantic refactoring (e.g. cross-file rename)\n  demangle    Decode FL3 symbols from arguments or stdin\n  symbolize   Resolve a linked ELF address or Flurry path\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  mcp         Serve the Model Context Protocol (MCP) over stdio\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, IIR, LLVM, or assembly (supports --item filtering)\n  comptime    Invoke a comptime function\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
 
 const FRONTEND: &str = "
-Frontend options:
+Frontend & Agent options:
+  --format text|json|jsonl|concise
+  --max-diagnostics <count>
+  --no-ansi
+  -q, --quiet
+  --overlay <target>=<source> (repeatable; source '-' reads stdin)
+  --overlay-json <path|->
   --sysroot <path>
   --no-sysroot
   --cache-dir <path>
@@ -60,8 +66,7 @@ const BINDINGS: &str = "Compiler binding overrides:
   --copy-protocol <trait>, --drop-protocol <trait>
   --splice-protocol, --meta-list-type, --tuple-type, --array-type,
   --maybe-uninit-storage-type, --manually-drop-storage-type, --index-protocol,
-  --index-mut-protocol, --space-apply-protocol,
-  --comptime-index-protocol,
+  --space-apply-protocol, --comptime-index-protocol,
   --ord-protocol, --eq-protocol, --comptime-ord-protocol,
   --comptime-eq-protocol, --list-pattern-protocol,
   --comptime-list-pattern-protocol, --stable-list-pattern-protocol,
@@ -97,6 +102,30 @@ pipeline. Normal applications obtain bindings from --sysroot.
 fn command_help(name: &str) -> Result<String, String> {
     if name == "lsp" {
         return Ok(anar::cli::help());
+    }
+    if name == "mcp" {
+        return Ok("Usage: luna mcp [--workspace <dir>] [--sysroot <path>] [--cache-dir <path>]\n  Serve the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio\n  with persistent in-memory workspace snapshots and .flimg caching.\n".into());
+    }
+    if name == "outline" {
+        return Ok("Usage: luna outline [<path>] [--format flurry|json] [--private] [--max-items <N>] [--no-expand] [--overlay <target>=<src>] [--overlay-json <path|->] [-o <path>]\n  Extract public API declarations (types, traits, impls, function signatures)\n  without function bodies, including macro-expanded declarations.\n".into());
+    }
+    if name == "query" {
+        return Ok("Usage: luna query <symbol|def|refs|impls|type> [args] [options]\n\nSubcommands:\n  symbol <pattern> [<path>] [--max-results <N>]\n  def <file>:<line>:<col>\n  refs <file:line:col|symbol> [<path>] [--max-results <N>]\n  impls <Type|Trait> [<path>] [--why-not <Trait>]\n  type <file>:<line>:<col>\n\nOptions:\n  --format text|json         Output format (default text)\n  --sysroot <path>           Override Flurry sysroot\n  --cache-dir <path>         Override .flimg cache directory\n  --overlay <target>=<src>   In-memory file overlay (repeatable)\n  --overlay-json <path|->    JSON file or stdin map of overlays\n".into());
+    }
+    if name == "inspect" {
+        return Ok("Usage: luna inspect <item|verify> <qualified_path> [<path>] [options]\n\nSubcommands:\n  item <qualified_path> [<path>]     Elaborated declaration signature, types, rows, and deps\n  verify <qualified_path> [<path>]   FCU verification summary (moves, drops, Once, reachability)\n\nOptions:\n  --format text|json         Output format (default text)\n  --sysroot <path>           Override Flurry sysroot\n  --cache-dir <path>         Override .flimg cache directory\n  --overlay <target>=<src>   In-memory file overlay (repeatable)\n  --overlay-json <path|->    JSON file or stdin map of overlays\n".into());
+    }
+    if name == "expand" {
+        return Ok("Usage: luna expand [<path>] [--item <name>] [--line <N>] [--format flurry|json] [--overlay <target>=<src>] [--overlay-json <path|->] [-o <path>]\n  Run macro expansion and emit expanded Flurry tokens/items with provenance.\n".into());
+    }
+    if name == "explain" {
+        return Ok("Usage: luna explain [<E-code>] [--list] [--stage <stage>] [--format text|json]\n  Show structured explanation, examples, and fixes for a Flurry diagnostic code\n  (e.g. E6001, W4001), or list documented codes with --list.\n".into());
+    }
+    if name == "eval" {
+        return Ok("Usage: luna eval <expr> [--pkg <path>] [--comptime|--runtime] [--layout] [--format text|json] [--sysroot <path>] [--cache-dir <path>] [--overlay ...]\n  Evaluate an ad-hoc Flurry expression in a temporary overlay context without\n  modifying workspace files (defaults to --comptime).\n".into());
+    }
+    if name == "refactor" {
+        return Ok("Usage: luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|json] [--sysroot <path>] [--overlay ...]\n  Perform semantic cross-file rename via the workspace analyzer.\n".into());
     }
     if name == "fmt" {
         return Ok(fmt::render_help());
@@ -139,7 +168,7 @@ fn command_help(name: &str) -> Result<String, String> {
             "metadata [path] [--format json|text]\n  Emit resolved package and umbrella workspace metadata (defaults to json)."
         }
         "dump" => {
-            "dump [<input.fl|dir>] [--emit ast|hir|nir|iir|llvm|asm|attributes|merged-attributes]\n  Defaults to nir. --entry <name> (default main) applies to iir, llvm and asm."
+            "dump [<input.fl|dir>] [--emit ast|hir|iir|llvm|asm] [--item <path>] [--max-lines <N>] [--with-deps]\n  Defaults to hir. --entry <name> (default main) applies to iir, llvm and asm."
         }
         "comptime" => {
             "comptime [<input.fl|dir>] --entry <name> [--definition-fuel <steps>]\n  Invoke a comptime function and print its result.\n  --fuel includes source phase preparation and execution."
@@ -221,6 +250,9 @@ pub fn help(path: &[&str]) -> Result<String, String> {
         ["bindings"] => Ok(BINDINGS.into()),
         [name] => command_help(name),
         ["serve", "packages-v1"] => command_help("serve"),
+        ["query", _] => command_help("query"),
+        ["inspect", _] => command_help("inspect"),
+        ["refactor", "rename"] => command_help("refactor"),
         ["analyze", topic @ ("resources" | "text-regions")] => {
             let details = if *topic == "resources" {
                 "Requires --copy-protocol <trait>; optional --drop-protocol <trait>."
@@ -240,6 +272,14 @@ pub fn help(path: &[&str]) -> Result<String, String> {
                         | "bindings"
                         | "fmt"
                         | "lsp"
+                        | "mcp"
+                        | "outline"
+                        | "query"
+                        | "inspect"
+                        | "expand"
+                        | "explain"
+                        | "eval"
+                        | "refactor"
                         | "clean"
                         | "run"
                         | "init"

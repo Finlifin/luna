@@ -97,7 +97,8 @@ fn new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot() {
     assert_ok(&lib_test, "luna test (omitted input)");
     let lib_test_out = String::from_utf8_lossy(&lib_test.stdout);
     assert!(
-        lib_test_out.contains("\"add_works\"") && lib_test_out.contains("(failures 0)"),
+        lib_test_out.contains("test add_works ... ok")
+            && lib_test_out.contains("test result: ok. 1 passed; 0 failed;"),
         "unexpected lib test output:\n{lib_test_out}"
     );
 
@@ -582,9 +583,7 @@ test app_computes_84 {
     );
     assert!(test_out.contains("Testing app v0.1.0 ... ok"), "{test_out}");
     assert!(
-        test_out.contains(
-            "Workspace test summary: 4/4 packages passed (3 passed, 0 failed, 0 filtered)"
-        ),
+        test_out.contains("workspace test result: ok. 4/4 packages passed; 3 passed; 0 failed; 0 filtered out;"),
         "{test_out}"
     );
 
@@ -924,9 +923,7 @@ pub const UMBRELLA = {
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "Workspace test summary: 1/2 packages passed (1 passed, 1 failed, 0 filtered)"
-        ),
+        stdout.contains("workspace test result: FAILED. 1/2 packages passed; 1 passed; 1 failed; 0 filtered out;"),
         "{stdout}"
     );
 
