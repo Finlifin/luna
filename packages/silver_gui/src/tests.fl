@@ -1,5 +1,17 @@
 use app.SilverApp;
-use async_rt.LocalRuntime;
+use async_rt.{LocalRuntime, sleep_ns, yield_now};
+use control_chain.{
+    DebouncedSearchState,
+    GestureCardState,
+    SilverLoopDriver,
+    SpringCardTelemetry,
+    SpringState,
+    UnmountTelemetry,
+    debounced_search_controller,
+    interruptible_spring_card,
+    multi_phase_gesture_card,
+    nested_panel_controller,
+};
 use dsl.{
     DirtyMask,
     State,
@@ -30,6 +42,7 @@ use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx, tr
 use silver_layout.{AlignItems, JustifyContent, Vec2, f32_abs};
 use silver_window.window_config;
 use std.prelude.*;
+use std.runtime.BoundedStackPool;
 use theme.{Theme, theme_ctx};
 
 fn check(cond: bool) {
@@ -237,4 +250,425 @@ test silver_gui_async_rt_and_i18n_integration {
     }).use(rt);
     check(title.equals_str("Welcome to Silver"));
     check(rt.tasks_completed() == 1u64);
+}
+
+-- ── Proposal 0006: Interruptible Async Control Chains ────────────────────────
+
+async effect spawn_card_task();
+async effect spawn_card_a();
+async effect spawn_card_b();
+
+fn yield_rounds(n: usize) -> #builtin.AsyncRuntimeOps void {
+    for _ in 0usize..n {
+        yield_now()#;
+    }
+}
+
+test silver_gui_proposal0006_interruptible_spring_handoff {
+    var rt = LocalRuntime.new_virtual();
+    var driver = SilverLoopDriver.new(32usize);
+    let drv = driver.ref;
+    var spring = SpringState.at_rest(0.0f32);
+    let sp = spring.ref;
+    var tel = SpringCardTelemetry.new();
+    let tp = tel.ref;
+
+    let _ = rt.block_on<void>(|| {
+        drv.run_component<void>(|| {
+            let _ = do {
+                let card = spawn_card_task()#;
+                yield_rounds(4usize)#;
+
+                -- Idle: 0 active animations, 0 VSync subscriptions!
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+
+                -- Click #1: start animating toward 1.0
+                check(drv.push_event(WidgetEvent.click));
+                yield_rounds(6usize)#;
+                check(drv.active_anims() == 1u32);
+                check(drv.vsync_waiter_count() == 1usize);
+
+                -- Advance 8 frames at 60Hz (~133ms): card is mid-flight with positive velocity
+                var ts: u64 = 0u64;
+                for _ in 0usize..8usize {
+                    ts = ts + 16_666_667u64;
+                    let _ = drv.tick_vsync(0.016666668f32, ts);
+                    yield_rounds(4usize)#;
+                }
+                let mid_pos = sp.pos.*;
+                let mid_vel = sp.vel.*;
+                check(mid_pos > 0.20f32 and mid_pos < 0.95f32);
+                check(mid_vel > 0.50f32);
+                check(drv.active_anims() == 1u32);
+                check(drv.dirty_count() >= 8u64);
+
+                -- Mid-flight Click #2: OSDCU cancels forward spring, preserves (pos, vel),
+                -- runs ActiveAnimGuard.drop, and immediately starts reverse spring toward 0.0!
+                check(drv.push_event(WidgetEvent.click));
+                yield_rounds(6usize)#;
+                check(tp.interruptions.* == 1u32);
+                check(not tp.expanded.*);
+                check(drv.active_anims() == 1u32);
+                check(drv.vsync_waiter_count() == 1usize);
+                -- Position & velocity were NOT reset to 0 or 1 at the moment of interruption!
+                check_near(sp.pos.*, mid_pos, 0.0001f32);
+                check_near(sp.vel.*, mid_vel, 0.0001f32);
+
+                -- One frame later: positive inertia carries slightly forward while decelerating
+                ts = ts + 16_666_667u64;
+                let _ = drv.tick_vsync(0.016666668f32, ts);
+                yield_rounds(4usize)#;
+                check(sp.vel.* < mid_vel);
+
+                -- Step VSync until reverse spring settles cleanly at 0.0
+                for _ in 0usize..120usize {
+                    if drv.active_anims() == 0u32 {
+                        break;
+                    }
+                    ts = ts + 16_666_667u64;
+                    let _ = drv.tick_vsync(0.016666668f32, ts);
+                    yield_rounds(4usize)#;
+                }
+                check_near(sp.pos.*, 0.0f32, 0.001f32);
+                check_near(sp.vel.*, 0.0f32, 0.001f32);
+                check(tp.settled_transitions.* == 1u32);
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+
+                -- Unmount cleanly
+                check(drv.push_event(WidgetEvent.unmount));
+                card.await
+            }# {
+                async spawn_card_task() => {
+                    interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                },
+            };
+        })#;
+    });
+    check(rt.active_tasks() == 0usize);
+    check(rt.snapshot().timers_active() == 0usize);
+}
+
+test silver_gui_proposal0006_multi_phase_gesture_and_midair_recatch {
+    var rt = LocalRuntime.new_virtual();
+    var driver = SilverLoopDriver.new(32usize);
+    let drv = driver.ref;
+    var gstate = GestureCardState.new();
+    let gp = gstate.ref;
+
+    let _ = rt.block_on<void>(|| {
+        drv.run_component<void>(|| {
+            let _ = do {
+                let card = spawn_card_task()#;
+                yield_rounds(4usize)#;
+
+                -- 1. Short tap (< 300ms): cancels long-press timer cleanly
+                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(10.0f32, 10.0f32))));
+                yield_rounds(4usize)#;
+                sleep_ns(50_000_000u64)#;
+                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(10.0f32, 10.0f32))));
+                yield_rounds(6usize)#;
+                check(gp.short_taps.* == 1u32);
+                check(gp.long_press_count.* == 0u32);
+
+                -- 2. Long press (>= 300ms) -> live drag -> pointer_up rebound
+                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(20.0f32, 20.0f32))));
+                yield_rounds(4usize)#;
+                sleep_ns(320_000_000u64)#;
+                yield_rounds(6usize)#;
+                check(gp.is_long_pressed.*);
+                check(gp.long_press_count.* == 1u32);
+                check(gp.is_dragging.*);
+
+                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
+                yield_rounds(4usize)#;
+                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(140.0f32, 80.0f32))));
+                yield_rounds(4usize)#;
+                check_near(gp.spring.*.pos.x, 120.0f32, 0.1f32);
+                check_near(gp.spring.*.pos.y, 60.0f32, 0.1f32);
+
+                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(140.0f32, 80.0f32))));
+                yield_rounds(6usize)#;
+                check(not gp.is_dragging.*);
+                check(gp.is_rebounding.*);
+                check(drv.active_anims() == 1u32);
+                check(drv.vsync_waiter_count() == 1usize);
+
+                -- Step 6 rebound frames -> card is mid-air heading back toward origin
+                var ts: u64 = 0u64;
+                for _ in 0usize..6usize {
+                    ts = ts + 16_666_667u64;
+                    let _ = drv.tick_vsync(0.016666668f32, ts);
+                    yield_rounds(4usize)#;
+                }
+                let mid_x = gp.spring.*.pos.x;
+                check(mid_x > 10.0f32 and mid_x < 135.0f32);
+
+                -- 3. Mid-air re-catch! Cancels rebound via OSDCU & resumes drag seamlessly
+                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(50.0f32, 50.0f32))));
+                yield_rounds(6usize)#;
+                check(gp.midair_catches.* == 1u32);
+                check(gp.is_dragging.*);
+                check(not gp.is_rebounding.*);
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+                check_near(gp.spring.*.pos.x, mid_x, 0.01f32);
+
+                -- Drag +30px from catch position then release to settle cleanly at (0, 0)
+                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
+                yield_rounds(4usize)#;
+                check_near(gp.spring.*.pos.x, mid_x + 30.0f32, 0.1f32);
+                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(80.0f32, 50.0f32))));
+                yield_rounds(6usize)#;
+                check(gp.is_rebounding.*);
+
+                for _ in 0usize..150usize {
+                    if not gp.is_rebounding.* {
+                        break;
+                    }
+                    ts = ts + 16_666_667u64;
+                    let _ = drv.tick_vsync(0.016666668f32, ts);
+                    yield_rounds(4usize)#;
+                }
+                check(not gp.is_rebounding.*);
+                check(gp.rebounds_settled.* == 1u32);
+                check_near(gp.spring.*.pos.x, 0.0f32, 0.1f32);
+                check_near(gp.spring.*.pos.y, 0.0f32, 0.1f32);
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+
+                check(drv.push_event(WidgetEvent.unmount));
+                card.await
+            }# {
+                async spawn_card_task() => {
+                    multi_phase_gesture_card(gp, drv.active_anims_ptr(), 300u64)#;
+                },
+            };
+        })#;
+    });
+    check(rt.active_tasks() == 0usize);
+    check(rt.snapshot().timers_active() == 0usize);
+}
+
+test silver_gui_proposal0006_debounced_search_and_shimmer_autocancel {
+    var rt = LocalRuntime.new_virtual();
+    var driver = SilverLoopDriver.new(32usize);
+    let drv = driver.ref;
+    var sstate = DebouncedSearchState.new(150u64, 200u64);
+    let st = sstate.ref;
+
+    let _ = rt.block_on<void>(|| {
+        drv.run_component<void>(|| {
+            let _ = do {
+                let search = spawn_card_task()#;
+                yield_rounds(4usize)#;
+
+                -- Query 1 interrupted during 150ms debounce -> 0 fetches started!
+                check(drv.push_event(WidgetEvent.search_input(1u32)));
+                yield_rounds(4usize)#;
+                sleep_ns(80_000_000u64)#;
+                check(st.fetches_started.* == 0u32);
+
+                -- Query 2 replaces query 1, passes debounce, starts fetch + shimmer!
+                check(drv.push_event(WidgetEvent.search_input(2u32)));
+                yield_rounds(4usize)#;
+                sleep_ns(170_000_000u64)#;
+                yield_rounds(6usize)#;
+                check(st.fetches_started.* == 1u32);
+                check(drv.active_anims() == 1u32);
+                check(drv.vsync_waiter_count() == 1usize);
+                let _ = drv.tick_vsync(0.016666668f32, 170_000_000u64);
+                yield_rounds(4usize)#;
+                let _ = drv.tick_vsync(0.016666668f32, 186_666_667u64);
+                yield_rounds(4usize)#;
+                check(st.shimmer_frames.* >= 2u32);
+                check(st.committed_query.* == 0u32);
+
+                -- Query 3 arrives MID-FETCH -> OSDCU cancels query 2 fetch + shimmer!
+                check(drv.push_event(WidgetEvent.search_input(3u32)));
+                yield_rounds(6usize)#;
+                check(st.fetches_cancelled.* == 1u32);
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+                check(st.committed_query.* == 0u32);
+
+                -- Query 3 debounces (150ms), fetches (200ms) while shimmering, then commits!
+                sleep_ns(170_000_000u64)#;
+                yield_rounds(6usize)#;
+                check(st.fetches_started.* == 2u32);
+                check(drv.active_anims() == 1u32);
+                let _ = drv.tick_vsync(0.016666668f32, 400_000_000u64);
+                yield_rounds(4usize)#;
+                sleep_ns(220_000_000u64)#;
+                yield_rounds(8usize)#;
+
+                check(st.fetches_completed.* == 1u32);
+                check(st.committed_query.* == 3u32);
+                check(st.committed_result.* == 307u32);
+                check(drv.active_anims() == 0u32);
+                check(drv.vsync_waiter_count() == 0usize);
+
+                check(drv.push_event(WidgetEvent.unmount));
+                search.await
+            }# {
+                async spawn_card_task() => {
+                    debounced_search_controller(st, drv.active_anims_ptr())#;
+                },
+            };
+        })#;
+    });
+    check(rt.active_tasks() == 0usize);
+    check(rt.snapshot().timers_active() == 0usize);
+}
+
+test silver_gui_proposal0006_nested_unmount_cascading_osdc_cleanup {
+    var rt = LocalRuntime.new_virtual();
+    var driver = SilverLoopDriver.new(32usize);
+    let drv = driver.ref;
+    var utel = UnmountTelemetry.new();
+    let up = utel.ref;
+
+    let _ = rt.block_on<void>(|| {
+        drv.run_component<void>(|| {
+            let _ = do {
+                let panel = spawn_card_task()#;
+                yield_rounds(8usize)#;
+
+                check(up.download_started.*);
+                check(drv.active_anims() == 1u32);
+                check(drv.vsync_waiter_count() == 1usize);
+                let _ = drv.tick_vsync(0.016666668f32, 16_666_667u64);
+                yield_rounds(4usize)#;
+                let _ = drv.tick_vsync(0.016666668f32, 33_333_334u64);
+                yield_rounds(4usize)#;
+                check(up.child_frames.* >= 2u32);
+                check(up.drops_recorded.* == 0u32);
+
+                -- Unmount cascades OSDCU Drop across child animation, child widget,
+                -- background download timer, and parent guard!
+                check(drv.push_event(WidgetEvent.unmount));
+                panel.await
+            }# {
+                async spawn_card_task() => {
+                    nested_panel_controller(up, drv.active_anims_ptr())#;
+                },
+            };
+        })#;
+    });
+
+    check(up.drops_recorded.* == 4u32);
+    -- Parent guard (tag 1) must be the LAST guard dropped (after all children converged!)
+    check(up.drop_tag_at(3usize) == 1u32);
+    check(drv.active_anims() == 0u32);
+    check(drv.vsync_waiter_count() == 0usize);
+    check(rt.active_tasks() == 0usize);
+    check(rt.snapshot().timers_active() == 0usize);
+}
+
+test silver_gui_proposal0006_dual_isolated_drivers_ancestor_snapshot {
+    -- Exercises O(1) immutable ancestor handler snapshots across two sibling
+    -- component tasks with separate `SilverLoopDriver` instances on one runtime!
+    var rt = LocalRuntime.new_virtual();
+    var drv_a = SilverLoopDriver.new(16usize);
+    var drv_b = SilverLoopDriver.new(16usize);
+    var spring_a = SpringState.at_rest(0.0f32);
+    var spring_b = SpringState.at_rest(0.0f32);
+    var tel_a = SpringCardTelemetry.new();
+    var tel_b = SpringCardTelemetry.new();
+    let da = drv_a.ref;
+    let db = drv_b.ref;
+    let sa = spring_a.ref;
+    let sb = spring_b.ref;
+    let ta = tel_a.ref;
+    let tb = tel_b.ref;
+
+    let _ = rt.block_on<void>(|| {
+        let _ = do {
+            let ha = spawn_card_a()#;
+            let hb = spawn_card_b()#;
+            yield_rounds(6usize)#;
+
+            -- Click ONLY Card A and tick ONLY Driver A
+            check(da.push_event(WidgetEvent.click));
+            yield_rounds(6usize)#;
+            check(da.active_anims() == 1u32);
+            check(db.active_anims() == 0u32);
+            check(da.vsync_waiter_count() == 1usize);
+            check(db.vsync_waiter_count() == 0usize);
+
+            let _ = da.tick_vsync(0.016666668f32, 16_666_667u64);
+            yield_rounds(4usize)#;
+            let _ = da.tick_vsync(0.016666668f32, 33_333_334u64);
+            yield_rounds(4usize)#;
+            check(sa.pos.* > 0.05f32);
+            check_near(sb.pos.*, 0.0f32, 0.0001f32);
+            check(da.dirty_count() >= 2u64);
+            check(db.dirty_count() == 0u64);
+
+            check(da.push_event(WidgetEvent.unmount));
+            check(db.push_event(WidgetEvent.unmount));
+            ha.await;
+            hb.await;
+        }# {
+            async spawn_card_a() => {
+                da.run_component<void>(|| {
+                    interruptible_spring_card(sa, da.active_anims_ptr(), ta)#;
+                })#;
+            },
+            async spawn_card_b() => {
+                db.run_component<void>(|| {
+                    interruptible_spring_card(sb, db.active_anims_ptr(), tb)#;
+                })#;
+            },
+        };
+    });
+    check(da.active_anims() == 0u32);
+    check(db.active_anims() == 0u32);
+    check(rt.active_tasks() == 0usize);
+}
+
+fn counter_widget(total_clicks: *u64) -> #pull_event CoroutineStep {
+    while true {
+        let ev = pull_event()#;
+        ev match {
+            .click => {
+                total_clicks.* = total_clicks.* + 1u64;
+            },
+            .unmount => return CoroutineStep.done,
+            _ => {},
+        }
+    }
+    CoroutineStep.done
+}
+
+test silver_gui_proposal0006_pooled_stack_instances_1000_bounded_pool {
+    -- Mount 1,000 concurrent Layer-1 StackInstance widget coroutines on a single
+    -- contiguous BoundedStackPool slab via Zero-TLS `.use(pool)`!
+    var pool = BoundedStackPool<16384usize>.new(1024usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    var total_clicks: u64 = 0u64;
+    let tc = total_clicks.ref;
+    do {
+        var widgets = Vec<StackInstance>.new();
+        for i in 0usize..1000usize {
+            let inst = StackInstance.spawn_on_pool<BoundedStackPool<16384usize>>(
+                WidgetId.from_index(i),
+                pool.ref,
+                || counter_widget(tc)#,
+            );
+            widgets.push(inst);
+        }
+        check(pool.active_slots() == 1000usize);
+        for i in 0usize..1000usize {
+            check(widgets[i].send(WidgetEvent.click));
+        }
+        check(tc.* == 1000u64);
+        -- Dropping `widgets` unmounts all 1,000 instances and returns every slab slot!
+    };
+    check(pool.active_slots() == 0usize);
 }

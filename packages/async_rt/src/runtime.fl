@@ -13,6 +13,8 @@ use builtin.{
     Continuation,
     SelectGroup,
     SyncWaitNode,
+    ev_capture_slice,
+    ev_swap_ancestor,
 };
 use std.collections.Vec;
 use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
@@ -93,6 +95,12 @@ fn monotonic_clock_ns() -> u64 {
     timing-wheel links, and parent-child-sibling task tree links so parking,
     yielding, sleeping, and cancellation perform zero heap allocations.
 -}
+struct AncestorEvLink {
+    cont_ptr: usize,
+    ev_head: usize,
+    parent: usize,
+}
+
 struct TaskSlot {
     generation: u32,
     state: u8,
@@ -107,6 +115,7 @@ struct TaskSlot {
     scope_next: u64,
     scope_prev: u64,
     ready_next: u64,
+    ready_prev: u64,
     timer_next: u64,
     timer_prev: u64,
     timer_bucket: usize,
@@ -114,6 +123,8 @@ struct TaskSlot {
     wait_target: usize,
     entry_fn: fn(usize) -> #AsyncRuntimeOps void,
     ctx_addr: usize,
+    ancestor_ev_link: AncestorEvLink,
+    ancestor_ev_ptr: usize,
     cont: MaybeUninit<Continuation>,
     free_next: usize,
 }
@@ -134,6 +145,7 @@ impl TaskSlot {
             scope_next: 0u64,
             scope_prev: 0u64,
             ready_next: 0u64,
+            ready_prev: 0u64,
             timer_next: 0u64,
             timer_prev: 0u64,
             timer_bucket: NO_TIMER_BUCKET,
@@ -141,6 +153,12 @@ impl TaskSlot {
             wait_target: 0,
             entry_fn: noop_entry,
             ctx_addr: 0,
+            ancestor_ev_link: AncestorEvLink {
+                cont_ptr: 0usize,
+                ev_head: 0usize,
+                parent: 0usize,
+            },
+            ancestor_ev_ptr: 0usize,
             cont: unsafe { MaybeUninit<Continuation>.uninit() },
             free_next: next_free,
         }
@@ -369,6 +387,7 @@ fn task_arena_alloc(
     slot.scope_next.* = 0u64;
     slot.scope_prev.* = 0u64;
     slot.ready_next.* = 0u64;
+    slot.ready_prev.* = 0u64;
     slot.timer_next.* = 0u64;
     slot.timer_prev.* = 0u64;
     slot.timer_bucket.* = NO_TIMER_BUCKET;
@@ -376,6 +395,8 @@ fn task_arena_alloc(
     slot.wait_target.* = 0;
     slot.entry_fn.* = entry_fn;
     slot.ctx_addr.* = ctx_addr;
+    slot.ancestor_ev_link.* = AncestorEvLink { cont_ptr: 0usize, ev_head: 0usize, parent: 0usize };
+    slot.ancestor_ev_ptr.* = 0usize;
     slot.free_next.* = NO_FREE_SLOT;
 
     -- Attach to parent task's intrusive child list (O(1), 0 allocations).
@@ -482,6 +503,10 @@ fn task_detach_and_free(state: *RuntimeState, tid: u64) {
         state.scopes[sid].active_children.* -= 1;
     }
 
+    if slot.in_ready_queue.* {
+        ready_unlink(state, tid);
+    }
+
     -- Bump generation (wrapping, never 0) and return slot to free list.
     let next_gen = if slot.generation.* == 4294967295u32 {
         1u32
@@ -517,8 +542,9 @@ fn ready_push(state: *RuntimeState, tid: u64) {
             }
             slot.state.* = TASK_STATE_READY;
             slot.in_ready_queue.* = true;
-            slot.ready_next.* = 0u64;
             let tail = state.ready_tail.*;
+            slot.ready_next.* = 0u64;
+            slot.ready_prev.* = tail;
             if tail == 0u64 {
                 state.ready_head.* = tid;
                 state.ready_tail.* = tid;
@@ -528,11 +554,44 @@ fn ready_push(state: *RuntimeState, tid: u64) {
                         tail_slot.ready_next.* = tid;
                     },
                     null => {
+                        slot.ready_prev.* = 0u64;
                         state.ready_head.* = tid;
                     },
                 }
                 state.ready_tail.* = tid;
             }
+        },
+        null => {},
+    }
+}
+
+fn ready_unlink(state: *RuntimeState, tid: u64) {
+    task_slot_ptr_checked(state, tid) match {
+        slot? => {
+            if not slot.in_ready_queue.* {
+                return;
+            }
+            let prev = slot.ready_prev.*;
+            let next = slot.ready_next.*;
+            if prev != 0u64 {
+                task_slot_ptr_checked(state, prev) match {
+                    ps? => { ps.ready_next.* = next; },
+                    null => {},
+                }
+            } else if state.ready_head.* == tid {
+                state.ready_head.* = next;
+            }
+            if next != 0u64 {
+                task_slot_ptr_checked(state, next) match {
+                    ns? => { ns.ready_prev.* = prev; },
+                    null => {},
+                }
+            } else if state.ready_tail.* == tid {
+                state.ready_tail.* = prev;
+            }
+            slot.ready_prev.* = 0u64;
+            slot.ready_next.* = 0u64;
+            slot.in_ready_queue.* = false;
         },
         null => {},
     }
@@ -551,10 +610,16 @@ fn ready_pop(state: *RuntimeState) -> u64 {
         let slot = unsafe { raw_ptr(TaskSlot, addr) };
         let next = slot.ready_next.*;
         slot.ready_next.* = 0u64;
+        slot.ready_prev.* = 0u64;
         slot.in_ready_queue.* = false;
         state.ready_head.* = next;
         if next == 0u64 {
             state.ready_tail.* = 0u64;
+        } else {
+            task_slot_ptr_checked(state, next) match {
+                ns? => { ns.ready_prev.* = 0u64; },
+                null => {},
+            }
         }
         if slot.state.* != TASK_STATE_FREE
             and slot.state.* != TASK_STATE_DONE
@@ -1210,11 +1275,20 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                 let prev_cur = state.current_task.*;
                 state.current_task.* = tid;
                 slot.state.* = TASK_STATE_RUNNING;
+                let anc_ptr = slot.ancestor_ev_ptr.*;
+                let prev_anc = if anc_ptr != 0usize {
+                    unsafe { ev_swap_ancestor(anc_ptr) }
+                } else {
+                    0usize
+                };
                 if slot.has_cont.* {
                     slot.has_cont.* = false;
                     let k = unsafe { slot.cont.assume_init_read() };
                     let resumer = state.resume_on_pool.*;
                     let outcome = resumer(state.pool_ctx.*, k)#;
+                    if anc_ptr != 0usize {
+                        let _ = unsafe { ev_swap_ancestor(prev_anc) };
+                    }
                     state.current_task.* = prev_cur;
                     handle_step_outcome(state, tid, outcome);
                 } else {
@@ -1222,6 +1296,9 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                     let ctx_addr = slot.ctx_addr.*;
                     let launcher = state.launch_on_pool.*;
                     let outcome = launcher(state.pool_ctx.*, entry_fn, ctx_addr)#;
+                    if anc_ptr != 0usize {
+                        let _ = unsafe { ev_swap_ancestor(prev_anc) };
+                    }
                     state.current_task.* = prev_cur;
                     handle_step_outcome(state, tid, outcome);
                 }
@@ -1372,6 +1449,33 @@ where
         AsyncRuntimeOps.scope_spawn(scope_id, entry_fn, ctx_addr) => {
             let parent = state.current_task.*;
             let tid = task_arena_alloc(state, scope_id, parent, entry_fn, ctx_addr);
+            -- Capture O(1) immutable ancestor handler snapshot from spawning task.
+            var cap_cont: usize = 0usize;
+            var cap_head: usize = 0usize;
+            unsafe { ev_capture_slice(cap_cont.ref, cap_head.ref) };
+            let parent_anc = if parent != 0u64 {
+                task_slot_ptr_checked(state, parent) match {
+                    ps? => ps.ancestor_ev_ptr.*,
+                    null => 0usize,
+                }
+            } else {
+                0usize
+            };
+            task_slot_ptr_checked(state, tid) match {
+                child_s? => {
+                    if cap_cont != 0usize and cap_head != 0usize {
+                        child_s.ancestor_ev_link.* = AncestorEvLink {
+                            cont_ptr: cap_cont,
+                            ev_head: cap_head,
+                            parent: parent_anc,
+                        };
+                        child_s.ancestor_ev_ptr.* = unsafe { ptr_addr(child_s.ancestor_ev_link) };
+                    } else {
+                        child_s.ancestor_ev_ptr.* = parent_anc;
+                    }
+                },
+                null => {},
+            };
             state.tasks_spawned.* += 1u64;
             ready_push(state, tid);
             tid

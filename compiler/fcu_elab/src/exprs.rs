@@ -866,6 +866,7 @@ fn elaborate_expr_guarded(
                     return Ok((e, ty));
                 }
                 let ty = elab.current_local_ty(local);
+                record_closure_capture_if_needed(elab, local, ty);
                 let e = elab.body.emit_local(local, ty, range);
                 return Ok((e, ty));
             }
@@ -5505,6 +5506,23 @@ fn elaborate_as_async_thunk(
     let prev_handled_len = elab.handled_effect_ops.len();
     if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
         elab.handled_effect_ops.push(ops_decl);
+    }
+    // Proposal 0005/0006: `async` handler arm bodies inherit the enclosing
+    // function's effect row (dispatched at runtime via O(1) immutable ancestor
+    // handler snapshots in `ExecCtx.ancestor_ev`).
+    if let Some(outer_exp) = elab.expected_return_ty {
+        let mut cur = outer_exp.core;
+        for _ in 0..8 {
+            match elab.pool().view(cur) {
+                TermData::Computation { effects, result } => {
+                    for op in effects {
+                        elab.handled_effect_ops.push(op.decl);
+                    }
+                    cur = result;
+                }
+                _ => break,
+            }
+        }
     }
     let inner_expected = expected_ret.map(|t| unwrap_computation(elab.pool(), t));
     let thunk_ret_exp = inner_expected.map(|t| wrap_async_runtime_comp_ty(elab, t));

@@ -3993,6 +3993,45 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(self.sink.const_undef(inst_ty));
                 }
                 if self.sink.supports_direct_effect_dispatch()
+                    && op_short == "ev_capture_slice"
+                    && inputs.len() == 2
+                {
+                    let out_c = self.emit_inst(ctx, inputs[0])?;
+                    let out_h = self.emit_inst(ctx, inputs[1])?;
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                    let exec_ctx = ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty));
+                    let cap_fn = self.declare_runtime_fn(
+                        "flurry_ev_capture_slice",
+                        &[ptr_ty, ptr_ty, ptr_ty],
+                        void_ty,
+                    );
+                    let _ = self
+                        .sink
+                        .build_call(cap_fn, &[exec_ctx, out_c, out_h], void_ty, "");
+                    return Ok(self.sink.const_null(inst_ty));
+                }
+                if self.sink.supports_direct_effect_dispatch()
+                    && op_short == "ev_swap_ancestor"
+                    && inputs.len() == 1
+                {
+                    let new_anc = self.emit_inst(ctx, inputs[0])?;
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let exec_ctx = ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty));
+                    let swap_fn = self.declare_runtime_fn(
+                        "flurry_ev_swap_ancestor",
+                        &[ptr_ty, i64_ty],
+                        i64_ty,
+                    );
+                    return Ok(self.sink.build_call(
+                        swap_fn,
+                        &[exec_ctx, new_anc],
+                        i64_ty,
+                        "anc_prev",
+                    ));
+                }
+                if self.sink.supports_direct_effect_dispatch()
                     && op_short == "resume_raw"
                     && inputs.len() == 3
                 {
@@ -7645,7 +7684,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
                 ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
-                ptr_ty,
+                ptr_ty, ptr_ty,
             ],
             packed: false,
         })

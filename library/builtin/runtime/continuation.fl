@@ -18,6 +18,8 @@ pub mod target {
         abort_raw,
         crosses_c_frame,
         origin_thread_id,
+        ev_capture_slice,
+        ev_swap_ancestor,
     }
 }
 
@@ -59,6 +61,25 @@ impl Drop for Continuation {
             k.abort_raw();
         }
     }
+}
+
+{-
+    Capture the currently active continuation's own evidence handler slice
+    `(cont_ptr, ev_head)` for O(1) immutable ancestor handler snapshots.
+-}
+pub unsafe fn ev_capture_slice(out_cont: *usize, out_head: *usize) {
+    target.Continuation.ev_capture_slice'intrinsic(out_cont, out_head);
+}
+
+{-
+    Swap the active execution context's immutable ancestor handler snapshot
+    chain pointer and return the previous pointer.
+-}
+pub unsafe fn ev_swap_ancestor(new_anc: usize) -> usize {
+    target
+        .Continuation
+        .ev_swap_ancestor'intrinsic(new_anc)
+        .as(usize)
 }
 
 -- ── Async Algebraic Effect Core Protocol ─────────────────────────────────────

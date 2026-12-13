@@ -8,10 +8,11 @@
     - RAII `Drop` of `StackInstance` aborts the suspended `TypedContinuation`,
       unwinding the live stack frame so every local guard's `Drop` IS Unmount.
 -}
+use builtin.mem.{ptr_addr, raw_ptr};
 use silver_layout.Vec2;
 use silver_window.KeyCode;
 use std.prelude.*;
-use std.runtime.TypedContinuation;
+use std.runtime.{StackPool, TypedContinuation};
 
 -- ── Zero-Niche Widget Handle (`?WidgetId` == 4 bytes) ────────────────────────
 
@@ -86,6 +87,7 @@ pub enum WidgetEvent {
     pointer_up(Vec2),
     click,
     key_press(KeyCode),
+    search_input(u32),
     frame_tick(f32),
     state_changed,
     unmount,
@@ -110,6 +112,8 @@ pub struct StackInstance {
     id: WidgetId,
     state: CoroutineStep,
     events_delivered: u64,
+    pool_ctx: usize,
+    resume_fn: fn(usize, TypedContinuation<WidgetEvent, CoroutineStep>, WidgetEvent) -> CoroutineStep,
 }
 
 fn resume_pull_step(
@@ -119,12 +123,43 @@ fn resume_pull_step(
     k.resume_with(ev)
 }
 
+fn resume_unpooled(
+    _pool_ctx: usize,
+    k: TypedContinuation<WidgetEvent, CoroutineStep>,
+    ev: WidgetEvent,
+) -> CoroutineStep {
+    resume_pull_step(k, ev)# {
+        pull_event(k2) => CoroutineStep.waiting(
+            unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
+        ),
+    }
+}
+
+fn resume_pooled(
+    pool_ctx: usize,
+    k: TypedContinuation<WidgetEvent, CoroutineStep>,
+    ev: WidgetEvent,
+) -> CoroutineStep
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    let pool = unsafe { raw_ptr(P, pool_ctx) };
+    (resume_pull_step(k, ev)# {
+        pull_event(k2) => CoroutineStep.waiting(
+            unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
+        ),
+    }).use(pool)
+}
+
 impl StackInstance {
     pub fn from_step(id: WidgetId, initial: CoroutineStep) -> &initial Self {
         StackInstance {
             id: id,
             state: initial,
             events_delivered: 0u64,
+            pool_ctx: 0usize,
+            resume_fn: resume_unpooled,
         }
     }
 
@@ -144,6 +179,37 @@ impl StackInstance {
             id: id,
             state: initial,
             events_delivered: 0u64,
+            pool_ctx: 0usize,
+            resume_fn: resume_unpooled,
+        }
+    }
+
+    {-
+        Spawn a Layer-1 coroutine component instance on a Zero-TLS address-stable
+        `StackPool` (e.g. `BoundedStackPool<slot_bytes>`) via `.use(pool)`.
+        The pool must outlive this `StackInstance` (verified by `BoundedStackPool.drop`).
+    -}
+    pub fn spawn_on_pool(
+        id: WidgetId,
+        pool: *P,
+        entry: %c fn() -> #pull_event CoroutineStep,
+    ) -> &pool Self
+    where
+        P: Type,
+        requires P :- StackPool,
+        c: Type.vars.Closure,
+    {
+        let initial = (entry()# {
+            pull_event(k) => CoroutineStep.waiting(
+                unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
+            ),
+        }).use(pool);
+        StackInstance {
+            id: id,
+            state: initial,
+            events_delivered: 0u64,
+            pool_ctx: unsafe { ptr_addr(pool) },
+            resume_fn: |pctx, k, ev| resume_pooled<P>(pctx, k, ev),
         }
     }
 
@@ -166,11 +232,8 @@ impl StackInstance {
         prev match {
             .waiting(k) => {
                 self.events_delivered.* = self.events_delivered.* + 1u64;
-                let next = resume_pull_step(k, ev)# {
-                    pull_event(k2) => CoroutineStep.waiting(
-                        unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
-                    ),
-                };
+                let rf = self.resume_fn.*;
+                let next = rf(self.pool_ctx.*, k, ev);
                 self.state.* = next;
                 self.is_alive()
             },
@@ -182,11 +245,8 @@ impl StackInstance {
         let prev = unsafe { builtin.mem.replace(self.state, CoroutineStep.done) };
         prev match {
             .waiting(k) => {
-                let next = resume_pull_step(k, WidgetEvent.unmount)# {
-                    pull_event(k2) => CoroutineStep.waiting(
-                        unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
-                    ),
-                };
+                let rf = self.resume_fn.*;
+                let next = rf(self.pool_ctx.*, k, WidgetEvent.unmount);
                 next match {
                     .waiting(rem) => rem.abort(),
                     .done => {},

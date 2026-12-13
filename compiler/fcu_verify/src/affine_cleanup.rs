@@ -1845,7 +1845,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         t.init_expr = Some(expr);
                     }
                 }
+                self.effect_handler_min_scope_depth.push(0);
                 self.check_expr(&mut closure_state, body);
+                self.effect_handler_min_scope_depth.pop();
                 let captures_linear = captures.iter().any(|cap| {
                     let cidx = cap.binding.index();
                     self.local_is_linear.get(cidx).copied().unwrap_or(false)

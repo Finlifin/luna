@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 5;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 6;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -416,6 +416,7 @@ struct RuntimeTypes {
     pair_ty: LlvmTypeId,
     ctx_ty: LlvmTypeId,
     ev_ty: LlvmTypeId,
+    anc_link_ty: LlvmTypeId,
     drop_node_ty: LlvmTypeId,
     cont_ty: LlvmTypeId,
 }
@@ -448,6 +449,8 @@ struct RuntimeFns {
     ev_pop: LlvmFnId,
     ev_lookup: LlvmFnId,
     ev_set_disabled: LlvmFnId,
+    ev_capture_slice: LlvmFnId,
+    ev_swap_ancestor: LlvmFnId,
     swap_pool: LlvmFnId,
     is_aborting: LlvmFnId,
     set_direct_abort: LlvmFnId,
@@ -501,6 +504,15 @@ const C_DIRECT_ABORT: u32 = 8;
 const C_STATE_FLAGS: u32 = 9;
 
 const C_DROP_HEAD: u32 = 10;
+
+const C_ANCESTOR_EV: u32 = 11;
+
+// `%flurry.anc_link` field indices (24-byte immutable ancestor handler slice link).
+const A_CONT: u32 = 0;
+
+const A_HEAD: u32 = 1;
+
+const A_PARENT: u32 = 2;
 
 // `%flurry.ev` field indices (5 fields, stack-allocated evidence chain node).
 const E_PREV: u32 = 0;
@@ -650,6 +662,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i8_ty,  // 8: direct_abort
                 i32_ty, // 9: state_flags
                 ptr_ty, // 10: drop_head
+                ptr_ty, // 11: ancestor_ev (O(1) immutable ancestor handler snapshot chain)
             ],
             packed: false,
         });
@@ -660,6 +673,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 ptr_ty, // 2: fn_ptr
                 ptr_ty, // 3: env_ptr
                 i8_ty,  // 4: disabled
+            ],
+            packed: false,
+        });
+        let anc_link_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, // 0: cont_ptr
+                ptr_ty, // 1: ev_head
+                ptr_ty, // 2: parent
             ],
             packed: false,
         });
@@ -783,6 +804,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 CallConv::C,
                 &[ptr_ty, i8_ty],
                 i8_ty,
+            ),
+            ev_capture_slice: sink.define_fn(
+                "flurry_ev_capture_slice",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty],
+                void_ty,
+            ),
+            ev_swap_ancestor: sink.define_fn(
+                "flurry_ev_swap_ancestor",
+                CallConv::C,
+                &[ptr_ty, i64_ty],
+                i64_ty,
             ),
             swap_pool: sink.define_fn(
                 "flurry_cont_swap_pool",
@@ -953,6 +986,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 pair_ty,
                 ctx_ty,
                 ev_ty,
+                anc_link_ty,
                 drop_node_ty,
                 cont_ty,
             },
@@ -1098,6 +1132,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.build_store_aligned(z32, p9, 4);
             let p10 = self.ctx_field(ctx, C_DROP_HEAD, "c_dh");
             self.sink.build_store_aligned(null_p, p10, 8);
+            let p11 = self.ctx_field(ctx, C_ANCESTOR_EV, "c_anc");
+            self.sink.build_store_aligned(null_p, p11, 8);
             self.sink.build_ret_void();
         }
         // flurry_ctx_destroy(ptr %ctx): munmaps any default cached stacks owned by a root ctx.
@@ -1230,6 +1266,13 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let loop_bb = self.sink.append_block(f, "loop");
             let check_bb = self.sink.append_block(f, "check");
             let step_bb = self.sink.append_block(f, "step");
+            let anc_init_bb = self.sink.append_block(f, "anc_init");
+            let anc_loop_bb = self.sink.append_block(f, "anc_loop");
+            let anc_load_bb = self.sink.append_block(f, "anc_load");
+            let anc_ev_loop_bb = self.sink.append_block(f, "anc_ev_loop");
+            let anc_ev_check_bb = self.sink.append_block(f, "anc_ev_check");
+            let anc_ev_step_bb = self.sink.append_block(f, "anc_ev_step");
+            let anc_next_bb = self.sink.append_block(f, "anc_next");
             let found_bb = self.sink.append_block(f, "found");
             let store_fn_bb = self.sink.append_block(f, "store_fn");
             let ret_env_bb = self.sink.append_block(f, "ret_env");
@@ -1241,6 +1284,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
             self.sink.position_at_end(entry);
             let cur_slot = self.sink.build_alloca(self.t.ptr_ty, "ev_cur_slot");
+            let anc_slot = self.sink.build_alloca(self.t.ptr_ty, "anc_slot");
+            let stop_slot = self.sink.build_alloca(self.t.ptr_ty, "stop_slot");
             let root = self
                 .sink
                 .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
@@ -1252,17 +1297,17 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.build_br(loop_bb);
 
             let null_p = self.sink.const_null(self.t.ptr_ty);
+            let z8 = self.sink.const_int(self.t.i8_ty, 0, false);
             self.sink.position_at_end(loop_bb);
             let cur = self
                 .sink
                 .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "cur");
             let nn = self.sink.build_icmp(LlvmCmpPred::Ne, cur, null_p, "nn");
-            self.sink.build_cond_br(nn, check_bb, miss_bb);
+            self.sink.build_cond_br(nn, check_bb, anc_init_bb);
 
             self.sink.position_at_end(check_bb);
             let dis_p = self.ev_field(cur, E_DISABLED, "dis_p");
             let dis = self.sink.build_load_aligned(self.t.i8_ty, dis_p, 1, "dis");
-            let z8 = self.sink.const_int(self.t.i8_ty, 0, false);
             let enabled = self.sink.build_icmp(LlvmCmpPred::Eq, dis, z8, "en");
             let key_p = self.ev_field(cur, E_OP_KEY, "key_p");
             let k = self.sink.build_load_aligned(self.t.i64_ty, key_p, 8, "k");
@@ -1278,20 +1323,100 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.build_store_aligned(prev, cur_slot, 8);
             self.sink.build_br(loop_bb);
 
+            // Walk O(1) immutable ancestor handler snapshot chain (`root->ancestor_ev`).
+            self.sink.position_at_end(anc_init_bb);
+            let anc_p = self.ctx_field(root, C_ANCESTOR_EV, "anc_p");
+            let anc0 = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, anc_p, 8, "anc0");
+            self.sink.build_store_aligned(anc0, anc_slot, 8);
+            self.sink.build_br(anc_loop_bb);
+
+            self.sink.position_at_end(anc_loop_bb);
+            let link = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, anc_slot, 8, "link");
+            let link_nn = self.sink.build_icmp(LlvmCmpPred::Ne, link, null_p, "lnn");
+            self.sink.build_cond_br(link_nn, anc_load_bb, miss_bb);
+
+            self.sink.position_at_end(anc_load_bb);
+            let ac_p = self
+                .sink
+                .build_struct_gep(self.t.anc_link_ty, link, A_CONT, "ac_p");
+            let acont = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, ac_p, 8, "acont");
+            let ah_p = self
+                .sink
+                .build_struct_gep(self.t.anc_link_ty, link, A_HEAD, "ah_p");
+            let ahead = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, ah_p, 8, "ahead");
+            let astop_p = self.cont_field(acont, F_EV_TAIL, "astop_p");
+            let astop = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, astop_p, 8, "astop");
+            self.sink.build_store_aligned(ahead, cur_slot, 8);
+            self.sink.build_store_aligned(astop, stop_slot, 8);
+            self.sink.build_br(anc_ev_loop_bb);
+
+            self.sink.position_at_end(anc_ev_loop_bb);
+            let acur = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "acur");
+            let stop_v = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, stop_slot, 8, "stop_v");
+            let acur_nn = self.sink.build_icmp(LlvmCmpPred::Ne, acur, null_p, "ann");
+            let not_stop = self.sink.build_icmp(LlvmCmpPred::Ne, acur, stop_v, "nst");
+            let keep_go = self.sink.build_and(acur_nn, not_stop, "keep");
+            self.sink.build_cond_br(keep_go, anc_ev_check_bb, anc_next_bb);
+
+            self.sink.position_at_end(anc_ev_check_bb);
+            let adis_p = self.ev_field(acur, E_DISABLED, "adis_p");
+            let adis = self.sink.build_load_aligned(self.t.i8_ty, adis_p, 1, "adis");
+            let aen = self.sink.build_icmp(LlvmCmpPred::Eq, adis, z8, "aen");
+            let akey_p = self.ev_field(acur, E_OP_KEY, "akey_p");
+            let ak = self.sink.build_load_aligned(self.t.i64_ty, akey_p, 8, "ak");
+            let akeq = self.sink.build_icmp(LlvmCmpPred::Eq, ak, op_key, "akeq");
+            let ahit = self.sink.build_and(aen, akeq, "ahit");
+            self.sink.build_cond_br(ahit, found_bb, anc_ev_step_bb);
+
+            self.sink.position_at_end(anc_ev_step_bb);
+            let aprev_p = self.ev_field(acur, E_PREV, "aprev_p");
+            let aprev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, aprev_p, 8, "aprev");
+            self.sink.build_store_aligned(aprev, cur_slot, 8);
+            self.sink.build_br(anc_ev_loop_bb);
+
+            self.sink.position_at_end(anc_next_bb);
+            let apar_p = self
+                .sink
+                .build_struct_gep(self.t.anc_link_ty, link, A_PARENT, "apar_p");
+            let apar = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, apar_p, 8, "apar");
+            self.sink.build_store_aligned(apar, anc_slot, 8);
+            self.sink.build_br(anc_loop_bb);
+
             self.sink.position_at_end(found_bb);
+            let hit_ev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "hit_ev");
             let want_fn = self
                 .sink
                 .build_icmp(LlvmCmpPred::Ne, out_fn_ptr, null_p, "want_fn");
             self.sink.build_cond_br(want_fn, store_fn_bb, ret_env_bb);
 
             self.sink.position_at_end(store_fn_bb);
-            let fn_p = self.ev_field(cur, E_FN_PTR, "fn_p");
+            let fn_p = self.ev_field(hit_ev, E_FN_PTR, "fn_p");
             let fv = self.sink.build_load_aligned(self.t.ptr_ty, fn_p, 8, "fv");
             self.sink.build_store_aligned(fv, out_fn_ptr, 8);
             self.sink.build_br(ret_env_bb);
 
             self.sink.position_at_end(ret_env_bb);
-            let env_p = self.ev_field(cur, E_ENV_PTR, "env_p");
+            let env_p = self.ev_field(hit_ev, E_ENV_PTR, "env_p");
             let env = self.sink.build_load_aligned(self.t.ptr_ty, env_p, 8, "env");
             self.sink.build_ret(env);
 
@@ -1310,6 +1435,92 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let old = self.sink.build_load_aligned(self.t.i8_ty, dis_p, 1, "old");
             self.sink.build_store_aligned(val, dis_p, 1);
             self.sink.build_ret(old);
+        }
+        // flurry_ev_capture_slice(ptr %ctx, ptr %out_cont, ptr %out_head) -> void
+        {
+            let f = self.fns.ev_capture_slice;
+            let entry = self.sink.append_block(f, "entry");
+            let has_ctx_bb = self.sink.append_block(f, "has_ctx");
+            let has_act_bb = self.sink.append_block(f, "has_act");
+            let store_bb = self.sink.append_block(f, "store_slice");
+            let empty_bb = self.sink.append_block(f, "empty_slice");
+            let ctx = self.sink.fn_param(f, 0);
+            let out_cont = self.sink.fn_param(f, 1);
+            let out_head = self.sink.fn_param(f, 2);
+
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let z64 = self.sink.const_int(self.t.i64_ty, 0, false);
+            let ctx_nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "cnn");
+            self.sink.build_cond_br(ctx_nn, has_ctx_bb, empty_bb);
+
+            self.sink.position_at_end(has_ctx_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+            let act = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, act_p, 8, "act");
+            let act_nn = self.sink.build_icmp(LlvmCmpPred::Ne, act, null_p, "ann");
+            self.sink.build_cond_br(act_nn, has_act_bb, empty_bb);
+
+            self.sink.position_at_end(has_act_bb);
+            let ev_p = self.ctx_field(root, C_EV_HEAD, "ev_p");
+            let ev_h = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, ev_p, 8, "ev_h");
+            let tail_p = self.cont_field(act, F_EV_TAIL, "tail_p");
+            let ev_t = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, tail_p, 8, "ev_t");
+            let has_own = self.sink.build_icmp(LlvmCmpPred::Ne, ev_h, ev_t, "own");
+            self.sink.build_cond_br(has_own, store_bb, empty_bb);
+
+            self.sink.position_at_end(store_bb);
+            let act_i = self.sink.build_ptr_to_int(act, self.t.i64_ty, "act_i");
+            let ev_i = self.sink.build_ptr_to_int(ev_h, self.t.i64_ty, "ev_i");
+            self.sink.build_store_aligned(act_i, out_cont, 8);
+            self.sink.build_store_aligned(ev_i, out_head, 8);
+            self.sink.build_ret_void();
+
+            self.sink.position_at_end(empty_bb);
+            self.sink.build_store_aligned(z64, out_cont, 8);
+            self.sink.build_store_aligned(z64, out_head, 8);
+            self.sink.build_ret_void();
+        }
+        // flurry_ev_swap_ancestor(ptr %ctx, i64 %new_anc) -> i64
+        {
+            let f = self.fns.ev_swap_ancestor;
+            let entry = self.sink.append_block(f, "entry");
+            let swap_bb = self.sink.append_block(f, "swap");
+            let null_bb = self.sink.append_block(f, "null_ctx");
+            let ctx = self.sink.fn_param(f, 0);
+            let new_anc_i = self.sink.fn_param(f, 1);
+
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let ctx_nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "cnn");
+            self.sink.build_cond_br(ctx_nn, swap_bb, null_bb);
+
+            self.sink.position_at_end(swap_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let anc_p = self.ctx_field(root, C_ANCESTOR_EV, "anc_p");
+            let old = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, anc_p, 8, "old_anc");
+            let new_p = self
+                .sink
+                .build_int_to_ptr(new_anc_i, self.t.ptr_ty, "new_anc_p");
+            self.sink.build_store_aligned(new_p, anc_p, 8);
+            let old_i = self.sink.build_ptr_to_int(old, self.t.i64_ty, "old_i");
+            self.sink.build_ret(old_i);
+
+            self.sink.position_at_end(null_bb);
+            let z64 = self.sink.const_int(self.t.i64_ty, 0, false);
+            self.sink.build_ret(z64);
         }
         // flurry_cont_swap_pool(ptr %ctx, ptr %new_pool) -> ptr (previous pool vtable)
         {
@@ -3517,6 +3728,8 @@ mod tests {
             "flurry_ev_pop",
             "flurry_ev_lookup",
             "flurry_ev_set_disabled",
+            "flurry_ev_capture_slice",
+            "flurry_ev_swap_ancestor",
             "flurry_cont_swap_pool",
             "flurry_cont_is_aborting",
             "flurry_ctx_set_direct_abort",

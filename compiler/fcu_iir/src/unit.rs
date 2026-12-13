@@ -1676,6 +1676,21 @@ impl IirUnit {
         false
     }
 
+    pub fn uses_ev_ctx_intrinsics(&self, fcu: &Fcu) -> bool {
+        for raw_idx in 0..self.ops.len() {
+            let id = IirId(raw_idx as u32);
+            if let Some(IirInstView::Intrinsic { variant, .. }) = self.inst_view(id)
+                && let Some(vname) = fcu.pool.try_sym_str(SymId(variant))
+            {
+                let short = vname.rsplit('.').next().unwrap_or(vname);
+                if matches!(short, "ev_capture_slice" | "ev_swap_ancestor") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Decode instruction `id` into a structured [`IirInstView`].
     pub fn inst_view(&self, id: IirId) -> Option<IirInstView> {
         let idx = id.index();
@@ -3288,7 +3303,8 @@ pub fn unit_takes_exec_ctx(fcu: &Fcu, unit: &IirUnit) -> bool {
             || unit
                 .params
                 .iter()
-                .any(|p| type_carries_continuation(fcu, p.ty.core)))
+                .any(|p| type_carries_continuation(fcu, p.ty.core))
+            || unit.uses_ev_ctx_intrinsics(fcu))
 }
 
 /// Canonical signature-only predicate for whether an indirect callable (`fn` / `%c fn`)

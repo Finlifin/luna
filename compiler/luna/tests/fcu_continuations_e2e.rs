@@ -1412,7 +1412,7 @@ fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
         let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
                 ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
-                ptr_ty,
+                ptr_ty, ptr_ty,
             ],
             packed: false,
         });
@@ -1454,7 +1454,7 @@ fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
         let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
                 ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
-                ptr_ty,
+                ptr_ty, ptr_ty,
             ],
             packed: false,
         });
@@ -1549,7 +1549,7 @@ fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
         let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
                 ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i8_ty, i8_ty, i32_ty,
-                ptr_ty,
+                ptr_ty, ptr_ty,
             ],
             packed: false,
         });

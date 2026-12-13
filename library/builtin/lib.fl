@@ -57,6 +57,8 @@ pub use runtime_continuation.{
     async_slot_cancel,
     async_slot_complete,
     async_spawn_task,
+    ev_capture_slice,
+    ev_swap_ancestor,
     wake_slot_waiter,
 };
 pub use capability_errors.HandleError;

@@ -14,12 +14,33 @@
       and direct-passing `#theme_ctx`.
 -}
 pub mod app;
+pub mod control_chain;
 pub mod dsl;
 pub mod runtime;
 pub mod theme;
 mod tests;
 
 pub use app.{GuiErr, SilverApp};
+pub use control_chain.{
+    ActiveAnimGuard,
+    DebouncedSearchState,
+    FrameTick,
+    GestureCardState,
+    SilverLoopDriver,
+    SilverLoopOps,
+    SpringCardTelemetry,
+    SpringState,
+    SpringState2D,
+    UnmountTelemetry,
+    VsyncHub,
+    debounced_search_controller,
+    interruptible_spring_card,
+    multi_phase_gesture_card,
+    nested_panel_controller,
+    render_dirty,
+    run_spring,
+    run_spring_2d,
+};
 pub use dsl.{
     DirtyMask,
     State,
