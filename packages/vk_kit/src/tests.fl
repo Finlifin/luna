@@ -13,7 +13,7 @@ use structs.{
     VkRect2D,
     VkRenderingAttachmentInfo,
     VkRenderingInfo,
-};
+}
 use types.{
     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
     VK_ACCESS_2_SHADER_READ_BIT,
@@ -35,7 +35,7 @@ use types.{
     vk_api_version_patch,
     vk_check,
     vk_make_api_version,
-};
+}
 
 fn check(cond: bool) {
     if not cond {
@@ -57,15 +57,19 @@ test vk_handle_zero_niche_option_case {
     check(size_of(?VkDevice) == 8usize);
     check(size_of(?VkBuffer) == 8usize);
     let none_buf: ?VkBuffer = null;
-    check(none_buf match {
-        _? => false,
-        null => true,
-    });
+    check(
+        none_buf match {
+            _? => false,
+            null => true,
+        },
+    );
     let some_buf: ?VkBuffer = VkBuffer.from_raw(0x1234u64);
-    check(some_buf match {
-        b? => b.raw_handle() == 0x1234u64,
-        null => false,
-    });
+    check(
+        some_buf match {
+            b? => b.raw_handle() == 0x1234u64,
+            null => false,
+        },
+    );
 }
 
 test vk_c_abi_struct_layouts_and_sync2_builders {
@@ -81,42 +85,38 @@ test vk_c_abi_struct_layouts_and_sync2_builders {
     check(feats.synchronization2 == VK_TRUE);
     check(feats.dynamic_rendering == VK_TRUE);
 
-    let bci = VkBufferCreateInfo.exclusive(
-        4096u64,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT + VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-    );
+    let bci =
+        VkBufferCreateInfo
+            .exclusive(4096u64, (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT'bitvec or VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT'bitvec).as(u32));
     check(bci.size == 4096u64);
 
-    let bar = VkMemoryBarrier2.new(
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_READ_BIT,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-    );
+    let bar =
+        VkMemoryBarrier2
+            .new(
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            );
     check(bar.src_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-    let img_bar = VkImageMemoryBarrier2.transition(
-        VkImage.from_raw(99u64),
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_READ_BIT,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    );
+    let img_bar =
+        VkImageMemoryBarrier2
+            .transition(
+                VkImage.from_raw(99u64),
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            );
     check(img_bar.image.raw_handle() == 99u64);
 
-    let att = VkRenderingAttachmentInfo.color_clear(
-        VkImageView { raw: 7u64 },
-        VkClearColorValue { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 },
-    );
-    let ri = VkRenderingInfo.single_color(
-        VkRect2D {
-            offset: VkOffset2D { x: 0i32, y: 0i32 },
-            extent: VkExtent2D { width: 1920u32, height: 1080u32 },
-        },
-        0usize,
-    );
+    let att = VkRenderingAttachmentInfo.color_clear(VkImageView { raw: 7u64 }, VkClearColorValue { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 });
+    let ri =
+        VkRenderingInfo
+            .single_color(VkRect2D { offset: VkOffset2D { x: 0i32, y: 0i32 }, extent: VkExtent2D { width: 1920u32, height: 1080u32 } }, 0usize);
     check(att.image_view.raw == 7u64);
     check(ri.render_area.extent.width == 1920u32);
 }
@@ -125,19 +125,19 @@ test vk_result_error_mapping {
     let ok_res = vk_check(0i32) match {
         _! => true,
         error _ => false,
-    };
+    }
     check(ok_res);
     let oom = vk_check(-2i32) match {
         _! => false,
         error VkErr.OutOfDeviceMemory => true,
         error _ => false,
-    };
+    }
     check(oom);
     let ood = vk_check(-1000001004i32) match {
         _! => false,
         error VkErr.OutOfDateKhr => true,
         error _ => false,
-    };
+    }
     check(ood);
 }
 
@@ -146,7 +146,7 @@ test vk_loader_missing_library_returns_loader_unavailable_and_optional_host_prob
         _! => false,
         error VkErr.LoaderUnavailable => true,
         error _ => false,
-    };
+    }
     check(missing);
 
     -- If the host has `libvulkan.so.1`, probe `vkEnumerateInstanceVersion` live!
@@ -159,4 +159,16 @@ test vk_loader_missing_library_returns_loader_unavailable_and_optional_host_prob
         },
         error _ => {},
     }
+}
+
+test vk_version_fields_and_future_results {
+    let all = vk_make_api_version(u32.MAX, u32.MAX, u32.MAX, u32.MAX);
+    check(all == u32.MAX);
+    check(vk_api_version_major(all) == 127u32);
+    check(vk_api_version_minor(all) == 1023u32);
+    check(vk_api_version_patch(all) == 4095u32);
+    check(vk_make_api_version(8u32, 128u32, 1024u32, 4096u32) == 0u32);
+    check(vk_check(42i32) matches error .Unknown(42i32));
+    check(vk_check(-4i32) matches error .DeviceLost);
+    check(vk_check(1i32) matches error .NotReady);
 }

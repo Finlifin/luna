@@ -4,14 +4,21 @@
 -}
 use builtin.mem.ptr_addr;
 use std.ffi.c.DynamicLib;
-use structs.{VkApplicationInfo, VkInstanceCreateInfo};
-use types.{VK_API_VERSION_1_0, VkErr, VkInstance, VkResultRaw, vk_check};
+use structs.{VkApplicationInfo, VkInstanceCreateInfo}
+use types.{VK_API_VERSION_1_0, VkErr, VkInstance, VkResultRaw, vk_check}
 
-typealias PfnVkGetInstanceProcAddr = ^attrs.abi(.c) fn(VkInstance, usize) -> usize;
-typealias PfnVkEnumerateInstanceVersion = ^attrs.abi(.c) fn(*u32) -> VkResultRaw;
+typealias PfnVkGetInstanceProcAddr =
+    ^attrs.abi(.c)
+    fn(VkInstance, usize) -> usize;
+typealias PfnVkEnumerateInstanceVersion =
+    ^attrs.abi(.c)
+    fn(*u32) -> VkResultRaw;
 typealias PfnVkCreateInstance =
-    ^attrs.abi(.c) fn(*VkInstanceCreateInfo, usize, *VkInstance) -> VkResultRaw;
-typealias PfnVkDestroyInstance = ^attrs.abi(.c) fn(VkInstance, usize) -> void;
+    ^attrs.abi(.c)
+    fn(*VkInstanceCreateInfo, usize, *VkInstance) -> VkResultRaw;
+typealias PfnVkDestroyInstance =
+    ^attrs.abi(.c)
+    fn(VkInstance, usize) -> void;
 
 {-
     Owned handle to the dynamically loaded Vulkan ICD loader (`libvulkan`).
@@ -31,29 +38,22 @@ impl VkLoader {
     }
 
     pub fn open(library_path: str) -> !VkErr Self {
-        let lib = DynamicLib.open(library_path) match {
-            l! => l,
-            error _ => return error VkErr.LoaderUnavailable,
-        };
-        let gipa = unsafe { lib.require_symbol("vkGetInstanceProcAddr", PfnVkGetInstanceProcAddr) } match {
-            f! => f,
-            error _ => return error VkErr.SymbolNotFound,
-        };
-        let eiv = unsafe {
-            lib.weak_symbol("vkEnumerateInstanceVersion", PfnVkEnumerateInstanceVersion)
-        };
-        let create_fn = unsafe { lib.require_symbol("vkCreateInstance", PfnVkCreateInstance) } match {
-            f! => f,
-            error _ => return error VkErr.SymbolNotFound,
-        };
-        let destroy_fn =
-            unsafe { lib.require_symbol("vkDestroyInstance", PfnVkDestroyInstance) } match {
-                f! => f,
-                error _ => return error VkErr.SymbolNotFound,
-            };
+        let lib = DynamicLib.open(library_path)! {
+            _ => return error VkErr.LoaderUnavailable,
+        }
+
+        -- Each imported symbol has the matching Vulkan C signature. The
+        -- loader owns the library for as long as these pointers are used.
+        let gipa = unsafe { lib.weak_symbol("vkGetInstanceProcAddr", PfnVkGetInstanceProcAddr) }
+        let eiv = unsafe { lib.weak_symbol("vkEnumerateInstanceVersion", PfnVkEnumerateInstanceVersion) }
+        let create = unsafe { lib.weak_symbol("vkCreateInstance", PfnVkCreateInstance) }
+        let destroy = unsafe { lib.weak_symbol("vkDestroyInstance", PfnVkDestroyInstance) }
+        let get_proc? = gipa else { return error VkErr.SymbolNotFound; }
+        let create_fn? = create else { return error VkErr.SymbolNotFound; }
+        let destroy_fn? = destroy else { return error VkErr.SymbolNotFound; }
         VkLoader {
             lib: lib,
-            get_instance_proc_addr: gipa,
+            get_instance_proc_addr: get_proc,
             enumerate_instance_version: eiv,
             create_instance_fn: create_fn,
             destroy_instance_fn: destroy_fn,
@@ -62,29 +62,28 @@ impl VkLoader {
 
     {- Query the highest Vulkan instance API version supported by the host loader. -}
     pub fn instance_version(*self) -> !VkErr u32 {
-        self.enumerate_instance_version.* match {
-            f? => {
-                var ver: u32 = VK_API_VERSION_1_0;
-                let res = f(ver.ref);
-                vk_check(res)!;
-                ver
-            },
-            null => VK_API_VERSION_1_0,
-        }
+        -- Vulkan 1.0 loaders predate vkEnumerateInstanceVersion.
+        let f? = self.enumerate_instance_version.* else { return VK_API_VERSION_1_0; }
+        var version = VK_API_VERSION_1_0;
+        vk_check(f(version.ref))!;
+        version
     }
 
-    {- Create an affine RAII `VkInstanceGuard` targeting Vulkan 1.3. -}
+    {-
+        Create an affine guard targeting Vulkan 1.3. Its destroy callback
+        belongs to this loader, so drop the guard before unloading the library.
+    -}
     pub fn create_instance(*self) -> !VkErr VkInstanceGuard {
         var app_info = VkApplicationInfo.new(0usize, 0usize);
+
+        -- vkCreateInstance reads app_info synchronously before this call returns.
         var create_info = VkInstanceCreateInfo.new(unsafe { ptr_addr(app_info.ref) });
         var instance = VkInstance.from_raw(0u64);
         let create_fn = self.create_instance_fn.*;
         let res = create_fn(create_info.ref, 0usize, instance.ref);
         vk_check(res)!;
-        VkInstanceGuard {
-            handle: instance,
-            destroy_fn: self.destroy_instance_fn.*,
-        }
+        return error VkErr.InitializationFailed while instance.raw_handle() == 0u64;
+        VkInstanceGuard { handle: instance, destroy_fn: self.destroy_instance_fn.* }
     }
 }
 
