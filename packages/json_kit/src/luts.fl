@@ -50,147 +50,166 @@ pure comptime fn pack_256(xs: meta.List<u8>) -> Array<Array<u8, 16>, 16> {
     ]
 }
 
-pure comptime fn gen_hex_val_list() -> meta.List<u8> {
-    var xs: meta.List<u8> = [];
+-- The reader rejects the combined nibbles if any has a high bit set.
+const INVALID_HEX: u8 = 0xFFu8;
+
+pure comptime fn hex_value(byte: Integer) -> u8 {
+    when {
+        byte >= 0x30 and byte <= 0x39 => (byte - 0x30).as(u8),
+        byte >= 0x41 and byte <= 0x46 => (byte - 0x41 + 10).as(u8),
+        byte >= 0x61 and byte <= 0x66 => (byte - 0x61 + 10).as(u8),
+        else => INVALID_HEX,
+    }
+}
+
+-- JSON accepts an escaped slash, but the writer never needs to emit it.
+pure comptime fn decode_escape(byte: Integer) -> u8 {
+    when {
+        byte == 0x22 or byte == 0x2F or byte == 0x5C => byte.as(u8),
+        byte == 0x62 => 0x08u8,
+        byte == 0x66 => 0x0Cu8,
+        byte == 0x6E => 0x0Au8,
+        byte == 0x72 => 0x0Du8,
+        byte == 0x74 => 0x09u8,
+        else => 0u8,
+    }
+}
+
+pure comptime fn encode_escape(byte: Integer) -> u8 {
+    when {
+        byte == 0x22 or byte == 0x5C => byte.as(u8),
+        byte == 0x08 => 0x62u8,
+        byte == 0x0C => 0x66u8,
+        byte == 0x0A => 0x6Eu8,
+        byte == 0x0D => 0x72u8,
+        byte == 0x09 => 0x74u8,
+        else => 0u8,
+    }
+}
+
+pure comptime fn clean_string_byte(byte: Integer) -> u8 {
+    if byte >= 0x20 and byte != 0x22 and byte != 0x5C { 1u8 } else { 0u8 }
+}
+
+{-
+    Classes 0..6 are ordered as in structural_kind_from_cls. The scanner
+    also distinguishes strings, numbers, literals, whitespace and invalid
+    bytes without allocating token objects.
+-}
+pure comptime fn scan_class(byte: Integer) -> u8 {
+    when {
+        byte == 0x7B => 0u8,
+        byte == 0x7D => 1u8,
+        byte == 0x5B => 2u8,
+        byte == 0x5D => 3u8,
+        byte == 0x3A => 4u8,
+        byte == 0x2C => 5u8,
+        byte == 0x22 => 6u8,
+        byte == 0x2D or (byte >= 0x30 and byte <= 0x39) => 7u8,
+        byte == 0x66 or byte == 0x6E or byte == 0x74 => 8u8,
+        byte == 0x09 or byte == 0x0A or byte == 0x0D or byte == 0x20 => 9u8,
+        else => 10u8,
+    }
+}
+
+enum ByteTable {
+    hex_value,
+    decode_escape,
+    clean_string_byte,
+    scan_class,
+    encode_escape,
+}
+
+pure comptime fn byte_table(kind: ByteTable) -> meta.List<u8> {
+    let size: Integer = if kind matches .encode_escape { 128 } else { 256 }
+    var values: meta.List<u8> = [];
     var i: Integer = 0;
-    while i < 256 {
-        let v: u8 = if i >= 48 and i <= 57 {
-            (i - 48).as(u8)
-        } else if i >= 65 and i <= 70 {
-            (i - 55).as(u8)
-        } else if i >= 97 and i <= 102 {
-            (i - 87).as(u8)
-        } else {
-            255
+    while i < size {
+        let value = kind match {
+            .hex_value => hex_value(i),
+            .decode_escape => decode_escape(i),
+            .clean_string_byte => clean_string_byte(i),
+            .scan_class => scan_class(i),
+            .encode_escape => encode_escape(i),
         }
-        xs.append(v);
+        values.append(value);
         i = i + 1;
     }
-    xs
+    values
 }
 
-pure comptime fn gen_unesc_char_list() -> meta.List<u8> {
-    var xs: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < 256 {
-        let v: u8 = i match {
-            34 => 34,
-            47 => 47,
-            92 => 92,
-            98 => 8,
-            102 => 12,
-            110 => 10,
-            114 => 13,
-            116 => 9,
-            _ => 0,
-        }
-        xs.append(v);
-        i = i + 1;
-    }
-    xs
+-- The packed word stores the tens digit in its least significant byte.
+pure comptime fn digit_pair(tens: u8, ones: u8) -> u16 {
+    let first = tens + 0x30u8;
+    let second = ones + 0x30u8;
+    (second'bitvec ++ first'bitvec).as(u16)
 }
 
-pure comptime fn gen_str_clean_list() -> meta.List<u8> {
-    var xs: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < 256 {
-        let v: u8 = if i >= 32 and i != 34 and i != 92 { 1 } else { 0 }
-        xs.append(v);
-        i = i + 1;
-    }
-    xs
-}
-
-pure comptime fn gen_scan_class_list() -> meta.List<u8> {
-    var xs: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < 256 {
-        let v: u8 = if i == 123 {
-            0
-        } else if i == 125 {
-            1
-        } else if i == 91 {
-            2
-        } else if i == 93 {
-            3
-        } else if i == 58 {
-            4
-        } else if i == 44 {
-            5
-        } else if i == 34 {
-            6
-        } else if i == 45 or (i >= 48 and i <= 57) {
-            7
-        } else if i == 102 or i == 110 or i == 116 {
-            8
-        } else if i == 9 or i == 10 or i == 13 or i == 32 {
-            9
-        } else {
-            10
-        }
-        xs.append(v);
-        i = i + 1;
-    }
-    xs
-}
-
-pure comptime fn gen_esc_char_list() -> meta.List<u8> {
-    var xs: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < 128 {
-        let v: u8 = i match {
-            8 => 98,
-            9 => 116,
-            10 => 110,
-            12 => 102,
-            13 => 114,
-            34 => 34,
-            92 => 92,
-            _ => 0,
-        }
-        xs.append(v);
-        i = i + 1;
-    }
-    xs
-}
-
-pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
-    let hi = 48 + base.div_trunc(10);
+pure comptime fn digits_row10(tens: u8) -> Array<u16, 10> {
     [
-        (hi + 48 * 256).as(u16),
-        (hi + 49 * 256).as(u16),
-        (hi + 50 * 256).as(u16),
-        (hi + 51 * 256).as(u16),
-        (hi + 52 * 256).as(u16),
-        (hi + 53 * 256).as(u16),
-        (hi + 54 * 256).as(u16),
-        (hi + 55 * 256).as(u16),
-        (hi + 56 * 256).as(u16),
-        (hi + 57 * 256).as(u16),
+        digit_pair(tens, 0u8),
+        digit_pair(tens, 1u8),
+        digit_pair(tens, 2u8),
+        digit_pair(tens, 3u8),
+        digit_pair(tens, 4u8),
+        digit_pair(tens, 5u8),
+        digit_pair(tens, 6u8),
+        digit_pair(tens, 7u8),
+        digit_pair(tens, 8u8),
+        digit_pair(tens, 9u8),
     ]
 }
 
-const HEX_VAL_LIST: meta.List<u8> = gen_hex_val_list();
-const UNESC_CHAR_LIST: meta.List<u8> = gen_unesc_char_list();
-const STR_CLEAN_LIST: meta.List<u8> = gen_str_clean_list();
-const SCAN_CLASS_LIST: meta.List<u8> = gen_scan_class_list();
-const ESC_CHAR_LIST: meta.List<u8> = gen_esc_char_list();
-
-pub static HEX_VAL_LUT: Array<Array<u8, 16>, 16> = pack_256(HEX_VAL_LIST);
-pub static UNESC_CHAR_LUT: Array<Array<u8, 16>, 16> = pack_256(UNESC_CHAR_LIST);
-pub static JSON_STR_CLEAN_LUT: Array<Array<u8, 16>, 16> = pack_256(STR_CLEAN_LIST);
-pub static SCAN_CLASS_LUT: Array<Array<u8, 16>, 16> = pack_256(SCAN_CLASS_LIST);
-pub static ESC_CHAR_LUT: Array<Array<u8, 16>, 8> = pack_128(ESC_CHAR_LIST);
+pub static HEX_VAL_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.hex_value));
+pub static UNESC_CHAR_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.decode_escape));
+pub static JSON_STR_CLEAN_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.clean_string_byte));
+pub static SCAN_CLASS_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.scan_class));
+pub static ESC_CHAR_LUT: Array<Array<u8, 16>, 8> = pack_128(byte_table(ByteTable.encode_escape));
 pub static DIGITS_100_U16: Array<Array<u16, 10>, 10> =
     [
-        digits_row10(0),
-        digits_row10(10),
-        digits_row10(20),
-        digits_row10(30),
-        digits_row10(40),
-        digits_row10(50),
-        digits_row10(60),
-        digits_row10(70),
-        digits_row10(80),
-        digits_row10(90),
+        digits_row10(0u8),
+        digits_row10(1u8),
+        digits_row10(2u8),
+        digits_row10(3u8),
+        digits_row10(4u8),
+        digits_row10(5u8),
+        digits_row10(6u8),
+        digits_row10(7u8),
+        digits_row10(8u8),
+        digits_row10(9u8),
     ];
+
+test json_hex_and_decimal_tables {
+    for i in 0usize..256usize {
+        let expected = std.text.utf8.decode_hex_digit(i.as(u8)) match {
+            value? => value.as(u8),
+            null => 0xFFu8,
+        }
+        assumes HEX_VAL_LUT[i / 16usize][i % 16usize].* == expected;
+    }
+    for i in 0usize..100usize {
+        let word = DIGITS_100_U16[i / 10usize][i % 10usize].*;
+        assumes word'bitvec[0..8].as(u8) == 0x30u8 + (i / 10usize).as(u8);
+        assumes word'bitvec[8..16].as(u8) == 0x30u8 + (i % 10usize).as(u8);
+    }
+}
+
+test json_byte_classes_and_escape_roundtrip {
+    for i in 0usize..128usize {
+        let escaped = ESC_CHAR_LUT[i / 16usize][i % 16usize].*.as(usize);
+        if escaped != 0usize {
+            assumes UNESC_CHAR_LUT[escaped / 16usize][escaped % 16usize].* == i.as(u8);
+        }
+        let clean = JSON_STR_CLEAN_LUT[i / 16usize][i % 16usize].* != 0u8;
+        assumes clean == (i >= 0x20usize and escaped == 0usize);
+    }
+    assumes ESC_CHAR_LUT[0usize][10usize].* == 0x6Eu8;
+    assumes ESC_CHAR_LUT[0usize][9usize].* == 0x74u8;
+    assumes ESC_CHAR_LUT[2usize][2usize].* == 0x22u8;
+    assumes ESC_CHAR_LUT[5usize][12usize].* == 0x5Cu8;
+    assumes UNESC_CHAR_LUT[2usize][15usize].* == 0x2Fu8;
+    assumes ESC_CHAR_LUT[2usize][15usize].* == 0u8;
+    assumes SCAN_CLASS_LUT[0usize][9usize].* == 9u8;
+    assumes SCAN_CLASS_LUT[3usize][6usize].* == 7u8;
+    assumes SCAN_CLASS_LUT[15usize][15usize].* == 10u8;
+}
