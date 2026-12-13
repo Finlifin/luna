@@ -9526,6 +9526,26 @@ fn elaborate_call_expr(
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => *e,
                         };
+                        // A layout query consumes a type identity. A type
+                        // application here must follow the same normalization
+                        // path as a type alias. Ordinary values (Type.of) and
+                        // live comptime locals still use expression evaluation.
+                        if ir_inputs.is_empty()
+                            && variant_id != comptime_vm::comptime_intrinsic::TYPE_OF
+                            && !matches!(
+                                file.expr(ae).kind,
+                                OwnedExprKind::ResolvedLocal(..)
+                                    | OwnedExprKind::ResolvedFnParam(..)
+                            )
+                            && let Some(subject) = try_eval_type_receiver(exec, elab, file, ae)?
+                        {
+                            ir_inputs.push(elab.body.emit_type_value(
+                                TypeRef::from_closed(subject),
+                                TypeRef::from_closed(TermId::TYPE),
+                                UnitElab::to_range(file.expr(ae).span),
+                            ));
+                            continue;
+                        }
                         let (ir_a, _) = elaborate_expr(exec, elab, file, ae, None)?;
                         ir_inputs.push(ir_a);
                     }

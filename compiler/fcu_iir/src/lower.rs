@@ -3437,6 +3437,12 @@ impl<'a> UnitLowerer<'a> {
                             .map(|t| self.subst_term_concrete(t))
                     });
                     if let Some(target_ty) = raw_ty_arg {
+                        if target_ty == TermId::ANY_TYPE
+                            || matches!(self.fcu.pool.view(target_ty),
+                                TermData::Bound { .. } | TermData::Rigid { .. })
+                        {
+                            return Err(self.emit_lower_error(span, "unresolved layout subject"));
+                        }
                         let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, target_ty);
                         let (sz, al) = crate::llvm_emit::physical_type_size_align(
                             &phys,
@@ -3458,7 +3464,7 @@ impl<'a> UnitLowerer<'a> {
                             }
                             105 => {
                                 // `Type.field_offset_of(T, .field)`
-                                let mut offset = 0u64;
+                                let mut offset = None;
                                 if let Some(f_inp) = inputs.iter().nth(1) {
                                     let field_sym = match self.body.expr_view(f_inp) {
                                         ExprView::LitSym(s) => Some(s),
@@ -3508,7 +3514,7 @@ impl<'a> UnitLowerer<'a> {
                                                 };
                                                 cur_off = cur_off.div_ceil(eff_a) * eff_a;
                                                 if fcu::SymId(chunk[0]) == fsym {
-                                                    offset = cur_off;
+                                                    offset = Some(cur_off);
                                                     break;
                                                 }
                                                 cur_off = cur_off.saturating_add(fs);
@@ -3516,6 +3522,9 @@ impl<'a> UnitLowerer<'a> {
                                         }
                                     }
                                 }
+                                let offset = offset.ok_or_else(|| self.emit_lower_error(
+                                    span, "unresolved field in Type.field_offset_of",
+                                ))?;
                                 return Ok(self.unit.push_inst(IirOp::LitU64, offset, ty, span));
                             }
                             106 => return Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
@@ -3548,6 +3557,8 @@ impl<'a> UnitLowerer<'a> {
                             }
                             _ => {}
                         }
+                    } else {
+                        return Err(self.emit_lower_error(span, "expected a concrete type for layout query"));
                     }
                 }
                 // Lower named runtime builtin intrinsics (`BUILTIN_OP_FAMILY_ID = 0x4249_4C54`),
@@ -4396,7 +4407,11 @@ impl<'a> UnitLowerer<'a> {
                         Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span))
                     }
                     body_ir::TypeLayoutQuery::BitWidthOf => {
-                        Ok(self.unit.push_inst(IirOp::LitU64, size * 8, ty, span))
+                        let bits = match phys {
+                            crate::llvm_emit::PhysicalLlvmType::Int(bits) => u64::from(bits),
+                            _ => size.saturating_mul(8),
+                        };
+                        Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span))
                     }
                     body_ir::TypeLayoutQuery::HasNiche => {
                         let has_niche = self.fcu.has_option_case_impl(subj)

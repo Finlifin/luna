@@ -1139,10 +1139,11 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
         PhysicalLlvmType::Void => (0, 1),
         PhysicalLlvmType::Alignment(bytes) => (0, u64::from(*bytes)),
         PhysicalLlvmType::Int(bits) => {
-            let bytes = (*bits as u64).div_ceil(8).max(1);
-            let sz = bytes.next_power_of_two();
-            let align = sz.min(16);
-            (sz, align)
+            // LLVM allocates whole alignment units, not the next power of
+            // two in bytes. A u32 width cannot overflow a u64 byte layout.
+            let layout = semantic_pool::layout::integer_layout((*bits).max(1))
+                .expect("physical integer width fits the layout domain");
+            (layout.size, layout.align)
         }
         PhysicalLlvmType::Float16 | PhysicalLlvmType::BFloat16 => (2, 2),
         PhysicalLlvmType::Float32 => (4, 4),

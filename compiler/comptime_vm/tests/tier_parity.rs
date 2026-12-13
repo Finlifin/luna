@@ -1328,3 +1328,53 @@ fn parity_bridged_match_break_and_continue_inside_loop() {
         .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(13));
     assert_tier_parity(&fcu, &exec, &body, &[], expected);
 }
+
+#[test]
+fn parity_intrinsic_layout_uses_padded_storage_and_logical_width() {
+    use comptime_vm::comptime_intrinsic;
+
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let tid = ThreadId::MAIN;
+    let decl = alloc_fn_decl(&fcu, "layout", true);
+    let trio = fcu
+        .pool
+        .intern_term(tid, &TermKey::Tuple(&[TermId::U64; 3]));
+    for (bits, bytes) in [(256, 32), (257, 48), (384, 48), (385, 64)] {
+        let wide = fcu
+            .pool
+            .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(bits)));
+        for (query, ty, expected) in [
+            (comptime_intrinsic::TYPE_SIZE_OF, trio, 24),
+            (comptime_intrinsic::TYPE_SIZE_OF, wide, bytes),
+            (comptime_intrinsic::TYPE_ALIGN_OF, wide, 16),
+            (comptime_intrinsic::TYPE_STRIDE_OF, wide, bytes),
+            (comptime_intrinsic::TYPE_BIT_WIDTH_OF, wide, bits as i32),
+        ] {
+            let mut b = BodyIrBuilder::new(
+                body_ir::AnalUnitId(0),
+                decl,
+                FunctionPhase::Comptime,
+                SafetyLevel::Safe,
+                ContractBoundary::Public,
+                SPAN,
+            );
+            let input = b.emit_type_value(
+                TypeRef::from_closed(ty),
+                TypeRef::from_closed(TermId::TYPE),
+                SPAN,
+            );
+            let root = b.emit_intrinsic(
+                DeclId(0),
+                query,
+                None,
+                &[input],
+                TypeRef::from_closed(TermId::USIZE),
+                SPAN,
+            );
+            let body = Arc::new(b.finish(root));
+            let expected = fcu.pool.intern_term(tid, &TermKey::ValIntI32(expected));
+            assert_tier_parity(&fcu, &exec, &body, &[], expected);
+        }
+    }
+}
