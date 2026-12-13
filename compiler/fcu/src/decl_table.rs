@@ -446,6 +446,79 @@ pub struct DeclSigData {
     pub attrs: DeclAttrBits,
 }
 
+/// Interface guarantees in `DeclSigData::result_guarantees`. Field paths use
+/// declaration-order indices, never worker-local identities or pool symbols.
+/// An empty path denotes the complete argument. Keep packet traversal here so
+/// field indices cannot be mistaken for the tags of unrelated guarantees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureGuarantee<'a> {
+    Separated(u32, u32),
+    System,
+    Kill(u32),
+    Reach(u32, &'a [u32]),
+    Empty,
+    KillInterior(u32),
+    ReachDeref(u32),
+    Read(u32, &'a [u32]),
+    Write(u32, &'a [u32]),
+}
+
+impl<'a> SignatureGuarantee<'a> {
+    pub fn encode(self, out: &mut Vec<u32>) {
+        match self {
+            Self::Separated(a, b) => out.extend([1, a, b]),
+            Self::System => out.push(2),
+            Self::Kill(slot) => out.extend([3, slot]),
+            Self::Reach(slot, []) => out.extend([4, slot]),
+            Self::Empty => out.push(5),
+            Self::KillInterior(slot) => out.extend([6, slot]),
+            Self::ReachDeref(slot) => out.extend([7, slot]),
+            Self::Reach(slot, path) | Self::Read(slot, path) | Self::Write(slot, path) => {
+                let tag = match self {
+                    Self::Reach(..) => 8,
+                    Self::Read(..) => 9,
+                    _ => 10,
+                };
+                out.extend([tag, slot, path.len() as u32]);
+                out.extend_from_slice(path);
+            }
+        }
+    }
+
+    pub fn decode(mut words: &'a [u32]) -> impl Iterator<Item = Self> {
+        std::iter::from_fn(move || {
+            let (&tag, rest) = words.split_first()?;
+            words = rest;
+            Some(match tag {
+                2 => Self::System,
+                5 => Self::Empty,
+                _ => {
+                    let (&slot, rest) = words.split_first()?;
+                    words = rest;
+                    match tag {
+                        1 => Self::Separated(slot, *words.split_off_first()?),
+                        3 => Self::Kill(slot),
+                        4 => Self::Reach(slot, &[]),
+                        6 => Self::KillInterior(slot),
+                        7 => Self::ReachDeref(slot),
+                        8..=10 => {
+                            let n = *words.split_off_first()? as usize;
+                            let path = words.split_off(..n)?;
+                            match tag {
+                                8 => Self::Reach(slot, path),
+                                9 => Self::Read(slot, path),
+                                _ => Self::Write(slot, path),
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            })
+        })
+        .fuse()
+    }
+}
+
 /// Published by `AnalUnit::NominalHeader`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NominalHeaderData {

@@ -1,4 +1,4 @@
-//! Zero-copy `.flimg` (`FLIM` v1) immutable package/module binary image persistence
+//! Zero-copy `.flimg` (`FLIM` v2) immutable package/module binary image persistence
 //! (`04-downstream-no-package.md` §4).
 //!
 //! Safety guarantees:
@@ -31,7 +31,8 @@ use crate::tables::{SWISS_GROUP_WIDTH, build_static_swiss_table, probe_swiss_ctr
 
 pub const FLIMG_MAGIC: [u8; 4] = *b"FLIM";
 
-pub const FLIMG_FORMAT_VERSION: u32 = 1;
+// v2 carries complete field paths in signature guarantees and verification summaries.
+pub const FLIMG_FORMAT_VERSION: u32 = 2;
 
 pub const FLIMG_PAGE_SIZE: usize = 4096;
 

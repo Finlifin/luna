@@ -1,0 +1,82 @@
+use fcu::{ContractBoundary, SafetyLevel, decl_table::SignatureGuarantee};
+use fcu_verify::{
+    DepStrength, FootprintEntry, FootprintKind, FootprintRootKind, Projection, ReachSourceKind,
+    ReachabilityEdge, SummaryDraft, decode_footprint, decode_reachability, encode_footprint,
+    encode_reachability,
+};
+
+#[test]
+fn structural_containment_and_separation_use_the_entire_path() {
+    let parent = Projection::fields(&[2, 0]);
+    let child = parent.project(&Projection::Field(1));
+    let peer = Projection::fields(&[3, 0, 1]);
+    assert_eq!(child, Projection::fields(&[2, 0, 1]));
+    assert!(Projection::Whole.covers(&child));
+    assert!(parent.covers(&child) && !child.covers(&parent));
+    assert!(!parent.disjoint(&child) && !child.disjoint(&parent));
+    assert!(!peer.covers(&child) && child.disjoint(&peer));
+    assert!(!child.disjoint(&Projection::Interior));
+}
+
+#[test]
+fn interface_packet_boundaries_are_independent_of_field_indices() {
+    use SignatureGuarantee::*;
+    let guarantees = [
+        Read(2, &[3, 7, 4]),
+        Write(0, &[1, 2]),
+        Reach(1, &[5, 6, 0]),
+        Reach(0, &[]),
+        ReachDeref(1),
+        KillInterior(4),
+        Separated(1, 3),
+        System,
+        Kill(3),
+    ];
+    let mut words = Vec::new();
+    for g in guarantees {
+        g.encode(&mut words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
+        guarantees
+    );
+    assert_eq!(SignatureGuarantee::decode(&words[..4]).next(), None);
+}
+
+#[test]
+fn summary_codecs_and_hashes_preserve_projection_prefixes() {
+    let mut draft = SummaryDraft::scc_bottom(ContractBoundary::Private, SafetyLevel::Safe);
+    for path in [
+        Projection::Whole,
+        Projection::Field(1),
+        Projection::fields(&[0, 2, 1]),
+    ] {
+        draft.footprint.push(FootprintEntry {
+            kind: FootprintKind::Write,
+            root_kind: FootprintRootKind::Param,
+            slot: 0,
+            field_or_target: path.clone(),
+        });
+        draft.reachability.push(ReachabilityEdge {
+            source_kind: ReachSourceKind::Param,
+            strength: DepStrength::Alive,
+            param_slot: 0,
+            field_index: path,
+        });
+    }
+    let fp = encode_footprint(&draft.footprint);
+    let reach = encode_reachability(&draft.reachability);
+    assert_eq!(decode_footprint(&fp), draft.footprint);
+    assert_eq!(decode_reachability(&reach), draft.reachability);
+    assert_eq!(decode_footprint(&fp[..fp.len() - 1]), draft.footprint[..2]);
+    assert_eq!(
+        decode_reachability(&reach[..reach.len() - 1]),
+        draft.reachability[..2]
+    );
+    let first = draft.compute_summary_hash();
+    draft.reachability[2].field_index = Projection::fields(&[1, 2, 1]);
+    let second = draft.compute_summary_hash();
+    assert_ne!(first, second);
+    draft.footprint[2].field_or_target = Projection::fields(&[1, 2, 1]);
+    assert_ne!(second, draft.compute_summary_hash());
+}
