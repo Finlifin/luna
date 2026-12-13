@@ -1,34 +1,54 @@
 {-
-    Generational Dense `SlotMap<V, .A, .allocator>`:
-    - O(1) insert, get, set, replace, remove, contains, len, clear, reserve
-    - Intrusive O(1) free-list reuse embedded in vacant slot metadata
-    - Odd/even generation parity prevents ABA across reuse AND clear()
-    - Retired slots at generation saturation (u32.MAX) prevent wraparound ABA
-    - Single contiguous `Vec<DenseEntry<V>>` storage works for both Copy and Drop values
-    - Borrowed `DenseView<V>` (`AsCell`) memory views and runtime-dependent allocators
+    Dense generational map with O(1) lookup, swap removal and slot reuse.
+    Live keys have odd generations. Removal and clear advance each live
+    generation or retire it permanently at u32.MAX.
 -}
-use key.{
-    DenseEntry,
-    DenseView,
-    FREE_LIST_END,
-    MAX_LIVE_GENERATION,
-    SlotKey,
-    SlotMapErr,
-    usize_to_u32_checked,
-};
+use key.{DenseEntry, DenseView, FREE_LIST_END, MAX_LIVE_GENERATION, SlotKey, SlotMapErr, usize_to_u32_checked}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
--- 8-byte slot directory entry:
---   When `version` is odd:  slot is occupied, `payload` = dense index into `entries`.
---   When `version` is even: slot is vacant,   `payload` = next slot index in intrusive free list (or FREE_LIST_END).
-struct SlotDir {
-    version: u32,
-    payload: u32,
+-- The reserved index lies outside both vectors. Optional links therefore
+-- fit in a single u32, even when the directory is completely full.
+struct Position {
+    index: u32,
 }
 
-derive Copy, Clone, Eq, Debug for SlotDir;
+derive Copy, Clone, Eq for Position;
+
+impl OptionCase for Position {
+    fn option_case_is_some(*self) -> bool = self.index.* != FREE_LIST_END;
+    unsafe fn option_case_null() -> Self = Position { index: FREE_LIST_END }
+}
+
+struct SlotDir {
+    generation: u32,
+    position: ?Position,
+}
+
+derive Copy, Clone for SlotDir;
+
+impl SlotDir {
+    fn occupied(key: SlotKey, dense_idx: u32) -> Self {
+        SlotDir { generation: key.generation(), position: Position { index: dense_idx } }
+    }
+
+    fn vacant(key: SlotKey, next: ?Position) -> Self {
+        SlotDir { generation: key.generation() + 1u32, position: next }
+    }
+
+    fn retired() -> Self = SlotDir { generation: 0u32, position: null }
+
+    fn resolve(self, key: SlotKey) -> ?usize {
+        return null while not key.is_valid_parity() or self.generation != key.generation();
+        self.position.map(|p| p.index.as(usize))
+    }
+
+    fn reuse(self, head: Position) -> Tuple<SlotKey, ?Position> {
+        assumes self.generation > 0u32 and self.generation % 2u32 == 0u32;
+        (SlotKey.from_parts(head.index, self.generation + 1u32), self.position)
+    }
+}
 
 pub struct SlotMap
 where
@@ -39,7 +59,7 @@ where
 {
     slots: Vec<SlotDir, .A = A, .allocator = allocator>,
     entries: Vec<DenseEntry<V>, .A = A, .allocator = allocator>,
-    free_head: u32,
+    free_head: ?Position,
     free_len: usize,
     retired_len: usize,
 }
@@ -59,58 +79,43 @@ where
         SlotMap<V, .A = A, .allocator = alloc> {
             slots: Vec<SlotDir, .A = A, .allocator = alloc>.new(),
             entries: Vec<DenseEntry<V>, .A = A, .allocator = alloc>.new(),
-            free_head: FREE_LIST_END,
+            free_head: null,
             free_len: 0,
             retired_len: 0,
         }
     }
 
-    fn with_capacity_raw(cap: usize) -> !AllocErr Self {
-        let slots = Vec<SlotDir, .A = A, .allocator = alloc>.with_capacity(cap)!;
-        let entries = Vec<DenseEntry<V>, .A = A, .allocator = alloc>.with_capacity(cap)!;
-        SlotMap<V, .A = A, .allocator = alloc> {
-            slots: slots,
-            entries: entries,
-            free_head: FREE_LIST_END,
-            free_len: 0,
-            retired_len: 0,
-        }
+    pub fn try_with_capacity(cap: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while cap > FREE_LIST_END.as(usize);
+        let slots = Vec<SlotDir, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        let entries = Vec<DenseEntry<V>, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        SlotMap<V, .A = A, .allocator = alloc> { slots: slots, entries: entries, free_head: null, free_len: 0, retired_len: 0 }
     }
 
     pub fn with_capacity(cap: usize) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(Self.with_capacity_raw(cap))
+        deliver_alloc<alloc>(Self.try_with_capacity(cap))
     }
 
-    fn reserve_raw(*self, additional: usize) -> !AllocErr void {
-        self.entries.reserve(additional)!;
-        if additional > self.free_len.* {
-            self.slots.reserve(additional - self.free_len.*)!;
-        }
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        let fresh = additional.saturating_sub(self.free_len.*);
+        return error AllocErr.InvalidLayout while fresh > FREE_LIST_END.as(usize) - self.slots.len();
+        self.slots.try_reserve(fresh)!;
+        self.entries.try_reserve(additional)
     }
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
-        deliver_alloc<alloc>(self.reserve_raw(additional))
+        deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
-    pub fn len(*self) -> usize {
-        self.entries.len()
-    }
+    pub fn len(*self) -> usize = self.entries.len();
 
-    pub fn is_empty(*self) -> bool {
-        self.entries.is_empty()
-    }
+    pub fn is_empty(*self) -> bool = self.entries.is_empty();
 
-    pub fn slot_count(*self) -> usize {
-        self.slots.len()
-    }
+    pub fn slot_count(*self) -> usize = self.slots.len();
 
-    pub fn free_count(*self) -> usize {
-        self.free_len.*
-    }
+    pub fn free_count(*self) -> usize = self.free_len.*;
 
-    pub fn retired_count(*self) -> usize {
-        self.retired_len.*
-    }
+    pub fn retired_count(*self) -> usize = self.retired_len.*;
 
     pub fn entries_slice(*self) -> &self.buffer() Slice<DenseEntry<V>> {
         self.entries.as_slice()
@@ -120,108 +125,71 @@ where
         DenseView<V>.from_slice(self.entries.as_slice())
     }
 
-    -- Resolves a `SlotKey` to its dense array index in O(1), enforcing strict generation equality.
     fn dense_index_of(*self, key: SlotKey) -> ?usize {
-        return null while not key.is_valid_parity();
-        let entry = self.slots.get(key.index().as(usize)) match {
-            e? => e,
-            null => return null,
-        };
-        return null while entry.version != key.generation();
-        entry.payload.as(usize)
+        let slot? = self.slots.get(key.index().as(usize)) else { return null; }
+        slot.resolve(key)
     }
 
-    pub fn contains(*self, key: SlotKey) -> bool {
-        self.dense_index_of(key).is_some()
-    }
+    pub fn contains(*self, key: SlotKey) -> bool = self.dense_index_of(key).is_some();
 
-    -- Advances a live slot's generation to vacant (even), retiring it if generation saturates.
-    fn retire_or_free_slot(*self, slot_idx: u32, old_gen: u32) {
-        let idx = slot_idx.as(usize);
-        if old_gen >= MAX_LIVE_GENERATION {
-            let _ = self.slots.set(
-                idx,
-                SlotDir { version: MAX_LIVE_GENERATION - 1u32, payload: FREE_LIST_END },
-            );
-            self.retired_len.* = self.retired_len.* + 1;
+    fn retire_or_free_slot(*self, key: SlotKey) {
+        let slot = self.slots[key.index().as(usize)];
+        if key.generation() == MAX_LIVE_GENERATION {
+            slot.* = SlotDir.retired();
+            self.retired_len.* += 1usize;
             return;
         }
-        let _ = self.slots.set(
-            idx,
-            SlotDir { version: old_gen + 1u32, payload: self.free_head.* },
-        );
-        self.free_head.* = slot_idx;
-        self.free_len.* = self.free_len.* + 1;
+        slot.* = SlotDir.vacant(key, self.free_head.*);
+        self.free_head.* = Position { index: key.index() }
+        self.free_len.* += 1usize;
     }
 
-    -- Updates the slot directory for the dense entry swapped into `dense_idx`.
     fn patch_moved_dense_slot(*self, dense_idx: usize) {
-        return while dense_idx >= self.entries.len();
-        let moved_key = self.entries.with_ref(dense_idx, |ep| ep.key()) match {
-            k? => k,
-            null => return,
-        };
-        let dense_u32 = usize_to_u32_checked(dense_idx).unwrap_or(0u32);
-        let _ = self.slots.set(
-            moved_key.index().as(usize),
-            SlotDir { version: moved_key.generation(), payload: dense_u32 },
-        );
+        let moved? = self.entries.get_ref(dense_idx) else { return; }
+        let key = moved.key();
+        let position = usize_to_u32_checked(dense_idx).expect("existing dense index");
+        self.slots[key.index().as(usize)].* = SlotDir.occupied(key, position);
     }
 
-    -- O(1) insert: pops from intrusive free list when available, otherwise allocates a fresh slot.
-    fn insert_raw(*self, value: V) -> !AllocErr SlotKey {
-        let dense_idx = usize_to_u32_checked(self.entries.len()).ok_or(AllocErr.InvalidLayout)!;
-        let head = self.free_head.*;
-        if head != FREE_LIST_END {
-            let slot_usize = head.as(usize);
-            let old_dir = self.slots.get(slot_usize).ok_or(AllocErr.InvalidLayout)!;
-            let key = SlotKey.from_parts(head, old_dir.version + 1u32);
-            self.entries.reserve(1)!;
-            self.entries.push(DenseEntry<V>.new(key, value))!;
-            let _ = self.slots.set(
-                slot_usize,
-                SlotDir { version: key.generation(), payload: dense_idx },
-            );
-            self.free_head.* = old_dir.payload;
-            if self.free_len.* > 0 {
-                self.free_len.* = self.free_len.* - 1;
-            }
+    pub fn try_insert(*self, value: V) -> !AllocErr SlotKey {
+        let dense_idx = usize_to_u32_checked(self.len()).ok_or(AllocErr.InvalidLayout)!;
+        if self.free_head.* is head? do {
+            let index = head.index.as(usize);
+            let (key, next) = self.slots[index].*.reuse(head);
+
+            -- Publish the reused slot only after the entry has been accepted.
+            self.entries.try_push(DenseEntry<V>.new(key, value))!;
+            self.slots[index].* = SlotDir.occupied(key, dense_idx);
+            self.free_head.* = next;
+            self.free_len.* -= 1usize;
             return key;
         }
 
-        let new_slot = usize_to_u32_checked(self.slots.len()).ok_or(AllocErr.InvalidLayout)!;
-        let key = SlotKey.from_parts(new_slot, 1u32);
-        self.slots.reserve(1)!;
-        self.entries.reserve(1)!;
-        self.slots.push(SlotDir { version: 1u32, payload: dense_idx })!;
-        self.entries.push(DenseEntry<V>.new(key, value))!;
+        let index = usize_to_u32_checked(self.slot_count()).ok_or(AllocErr.InvalidLayout)!;
+        let key = SlotKey.from_parts(index, 1u32);
+
+        -- Both pushes fit before either vector changes length.
+        self.try_reserve(1usize)!;
+        self.slots.try_push(SlotDir.occupied(key, dense_idx))!;
+        self.entries.try_push(DenseEntry<V>.new(key, value))!;
         key
     }
 
     pub fn insert(*self, value: V) -> !DecideAllocErr(alloc) SlotKey {
-        deliver_alloc<alloc>(self.insert_raw(value))
+        deliver_alloc<alloc>(self.try_insert(value))
     }
 
     -- O(1) in-place access/mutation via closure (works for both Copy and non-Copy Drop values!).
-    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
-        let dense_idx = self.dense_index_of(key) match {
-            idx? => idx,
-            null => return null,
-        };
-        self.entries.with_ref(dense_idx, |ep| f(ep.value_ptr()))
+    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R where R, c: Type.vars.Closure {
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        f(self.entries[dense_idx].value_ptr())
     }
 
     -- O(1) replace value for live key, returning the previous value (or null if stale/absent).
     pub fn replace(*self, key: SlotKey, value: V) -> ?V {
-        let dense_idx = self.dense_index_of(key) match {
-            idx? => idx,
-            null => return null,
-        };
-        self.entries.replace(dense_idx, DenseEntry<V>.new(key, value)).map(|e| e.into_value())
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        let old? = self.entries.replace(dense_idx, DenseEntry<V>.new(key, value)) else { return null; }
+        old.into_value()
     }
 
     -- O(1) checked replace returning `SlotMapErr.KeyStaleOrInvalid` when key is stale.
@@ -231,53 +199,32 @@ where
 
     -- O(1) overwrite value for live key, returning true on success or false if stale/absent.
     pub fn set(*self, key: SlotKey, value: V) -> bool {
-        let dense_idx = self.dense_index_of(key) match {
-            idx? => idx,
-            null => return false,
-        };
+        let dense_idx? = self.dense_index_of(key) else { return false; }
         self.entries.set(dense_idx, DenseEntry<V>.new(key, value))
     }
 
     -- O(1) remove: swap-removes dense entry, patches moved slot's dense pointer,
     -- increments generation to even (invalidating all copies of `key`), and pushes to free list.
     pub fn remove(*self, key: SlotKey) -> ?V {
-        let dense_idx = self.dense_index_of(key) match {
-            idx? => idx,
-            null => return null,
-        };
-        let removed_entry = self.entries.swap_remove(dense_idx);
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        let removed? = self.entries.swap_remove(dense_idx) else { return null; }
         self.patch_moved_dense_slot(dense_idx);
-        self.retire_or_free_slot(key.index(), key.generation());
-        removed_entry.map(|e| e.into_value())
+        self.retire_or_free_slot(key);
+        removed.into_value()
     }
 
-    -- Clears all live entries while advancing every live slot's generation so all
-    -- previously issued keys remain permanently invalidated (ABA-safe across clear!).
     pub fn clear(*self) {
-        let n = self.entries.len();
-        var i: usize = 0;
-        while i < n {
-            if self.entries.with_ref(i, |ep| ep.key()) is k? do {
-                self.retire_or_free_slot(k.index(), k.generation());
-            }
-            i = i + 1;
+        for i in 0usize..self.len() {
+            self.retire_or_free_slot(self.entries[i].key());
         }
         self.entries.clear();
     }
 
     -- Visits every live `(SlotKey, *V)` entry in cache-friendly contiguous dense order.
-    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
-    where
-        c: Type.vars.Closure,
-    {
-        let n = self.entries.len();
-        var i: usize = 0;
-        while i < n {
-            self.entries.get_ref(i) match {
-                ep? => f(ep.key(), ep.value_ptr()),
-                null => {},
-            };
-            i = i + 1;
+    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V)) where c: Type.vars.Closure {
+        for i in 0usize..self.len() {
+            let entry = self.entries[i];
+            f(entry.key(), entry.value_ptr());
         }
     }
 }
@@ -290,11 +237,8 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self, key: SlotKey) -> ?V {
-        let dense_idx = self.dense_index_of(key) match {
-            idx? => idx,
-            null => return null,
-        };
-        self.entries.get(dense_idx).map(|e| e.get_value())
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        self.entries[dense_idx].value_ptr().*
     }
 }
 

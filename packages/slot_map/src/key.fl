@@ -66,7 +66,11 @@ pub struct DenseEntry where V {
     value: V,
 }
 
-derive Copy, Clone for DenseEntry<V> where V :- Copy;
+impl Clone for DenseEntry<V> where V :- Clone {
+    fn clone(*self) -> Self {
+        Self.new(self.key.*, V.clone(self.value))
+    }
+}
 
 impl DenseEntry<V> where V {
     pub fn new(key: SlotKey, value: V) -> Self {
@@ -81,9 +85,9 @@ impl DenseEntry<V> where V {
 }
 
 impl DenseEntry<V> where V :- Copy {
-    pub fn get_key(self) -> SlotKey = self.key;
+    pub fn get_key(*self) -> SlotKey = self.key.*;
 
-    pub fn get_value(self) -> V = self.value;
+    pub fn get_value(*self) -> V = self.value.*;
 }
 
 -- Zero-copy borrowed dense view over contiguous `Slice<DenseEntry<V>>`, implementing `AsCell`.
@@ -118,7 +122,14 @@ impl DenseView<V> where V {
 }
 
 impl DenseView<V> where V :- Copy {
-    pub fn entry_at(self, dense_idx: usize) -> ?DenseEntry<V> = self.entries.get(dense_idx);
+    -- The view may copy a payload, while the stored entry owns its value.
+    pub fn entry_at(self, dense_idx: usize) -> ?DenseEntry<V> {
+        let entry? = self.entries.get_ref(dense_idx) else { return null; }
+        DenseEntry<V>.new(entry.key(), entry.get_value())
+    }
 
-    pub fn value_at(self, dense_idx: usize) -> ?V = self.entries.get(dense_idx).map(|e| e.get_value());
+    pub fn value_at(self, dense_idx: usize) -> ?V {
+        let entry? = self.entries.get_ref(dense_idx) else { return null; }
+        entry.get_value()
+    }
 }

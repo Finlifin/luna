@@ -8,9 +8,9 @@
     - Custom `ArenaAllocator` and `FixedBufferAllocator` OOM handling
     - High-frequency churn stress test verifying bounded slot_count reuse
 -}
-use key.{SlotKey, SlotMapErr, usize_to_u32_checked}
-use secondary_map.SecondaryMap;
-use slot_map.SlotMap;
+use key.{DenseEntry, SlotKey, SlotMapErr, usize_to_u32_checked}
+use secondary_map.{SecondaryMap, SparseSlot}
+use slot_map.{Position, SlotDir, SlotMap}
 use std.collections.Vec;
 use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
@@ -350,4 +350,124 @@ test slot_map_custom_arena_and_fixed_buffer_allocators {
         check(hit_oom);
     }
     check(fba.live_allocations() == 0usize);
+}
+
+test secondary_map_rejects_old_insertions_and_sparse_holes {
+    var components = SecondaryMap<u64>.new();
+    let old = SlotKey.from_parts(127u32, 1u32);
+    let current = SlotKey.from_parts(127u32, 3u32);
+    let later = SlotKey.from_parts(127u32, 5u32);
+    let first = SlotKey.from_parts(0u32, 1u32);
+    check(components.insert(current, 20u64).is_none());
+    check(components.insert(first, 10u64).is_none());
+    check(components.insert(old, 999u64).is_none());
+    check(components.get(current).contains(20u64));
+    check(components.get(old).is_none());
+    check(components.len() == 2usize);
+    check(components.insert(later, 30u64).is_none());
+    check(components.get(current).is_none());
+    check(components.remove(later).contains(30u64));
+    check(components.get(first).contains(10u64));
+    check(components.as_view().key_at(0usize).contains(first));
+    check(components.insert(SlotKey.from_parts(u32.MAX, 1u32), 45u64).is_none());
+    check(components.len() == 1usize);
+    components.clear();
+    check(not components.contains(first));
+}
+
+struct CountedComponent {
+    drops: *usize,
+}
+
+impl Drop for CountedComponent {
+    fn drop(*self) {
+        let count = self.drops.*;
+        count.* += 1usize;
+    }
+}
+
+test secondary_map_replacement_and_rejection_drop_once {
+    var drops = 0usize;
+    do {
+        var components = SecondaryMap<CountedComponent>.new();
+        let old = SlotKey.from_parts(0u32, 1u32);
+        let new = SlotKey.from_parts(0u32, 3u32);
+        let _ = components.insert(old, CountedComponent { drops: drops.ref });
+        check(drops == 0usize);
+        let _ = components.insert(new, CountedComponent { drops: drops.ref });
+        check(drops == 1usize);
+        let _ = components.insert(old, CountedComponent { drops: drops.ref });
+        check(drops == 2usize);
+        check(components.contains(new));
+    }
+    check(drops == 3usize);
+}
+
+test slot_map_failed_reserve_preserves_live_keys_and_free_list {
+    let layout = Layout.new(256u64, 8u64).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- Both directories and dense buffers are released while backing is live.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var primary = SlotMap<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+        var secondary = SecondaryMap<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+        let first = primary.insert(11u64).unwrap();
+        let second = primary.insert(22u64).unwrap();
+        let _ = secondary.insert(first, 33u64).unwrap();
+        check(primary.remove(second).contains(22u64));
+        check(primary.reserve(usize.MAX).contains_err(AllocErr.InvalidLayout));
+        check(primary.reserve(128usize).contains_err(AllocErr.OutOfMemory));
+        let far = SlotKey.from_parts(1024u32, 1u32);
+        check(secondary.insert(far, 44u64).contains_err(AllocErr.OutOfMemory));
+        check(primary.free_count() == 1usize and primary.len() == 1usize);
+        check(primary.get(first).contains(11u64));
+        check(secondary.get(first).contains(33u64));
+        check(not secondary.contains(far));
+        let reused = primary.insert(55u64).unwrap();
+        check(reused.index() == second.index());
+        check(not primary.contains(second));
+    }
+    check(fixed.live_allocations() == 0usize);
+}
+
+test slot_map_dense_entry_owns_affine_value {
+    var drops = 0usize;
+    do {
+        let item = DenseEntry<CountedComponent>.new(SlotKey.null_key(), CountedComponent { drops: drops.ref });
+        check(item.key().is_null());
+    }
+    check(drops == 1usize);
+    do {
+        var primary = SlotMap<CountedComponent>.new();
+        let first = primary.insert(CountedComponent { drops: drops.ref });
+        check(primary.as_view().key_at(0usize).contains(first));
+        primary.clear();
+        check(drops == 2usize);
+        let _ = primary.insert(CountedComponent { drops: drops.ref });
+    }
+    check(drops == 3usize);
+}
+
+test slot_map_view_copies_payload_without_moving_entry {
+    var primary = SlotMap<u64>.new();
+    let key = primary.insert(123u64);
+    let item = primary.as_view().entry_at(0usize).unwrap();
+    check(item.get_key() == key);
+    check(item.get_value() == 123u64);
+    let duplicate = item.clone();
+    check(primary.set(key, 555u64));
+    check(item.get_value() == 123u64);
+    check(duplicate.into_value() == 123u64);
+    check(primary.as_view().value_at(0usize).contains(555u64));
+}
+
+test slot_map_compact_directory_and_optional_positions {
+    check(Type.size_of(?Position) == Type.size_of(u32));
+    check(Type.size_of(SlotDir) == 2usize * Type.size_of(u32));
+    check(Type.size_of(?SparseSlot) == Type.size_of(SparseSlot));
+    let last_live = SlotKey.from_parts(3u32, u32.MAX);
+    check(SlotDir.occupied(last_live, 9u32).resolve(last_live).contains(9usize));
+    check(SlotDir.retired().resolve(last_live).is_none());
 }
