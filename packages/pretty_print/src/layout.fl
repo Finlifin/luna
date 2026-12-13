@@ -191,6 +191,16 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         true
     }
 
+    fn reserve_line(out: *String<.A = A, .allocator = alloc>, pending: usize, bytes: usize) -> ![AllocErr, LayoutErr] void {
+        let extra = pending.checked_add(bytes).ok_or(LayoutErr.WidthOverflow)!;
+        let total = out.len().checked_add(extra).ok_or(LayoutErr.WidthOverflow)!;
+        return error LayoutErr.WidthOverflow while total > isize.MAX.as(usize);
+        out.reserve(extra)!;
+        for i in 0usize..pending {
+            out.push_char(' ')!;
+        }
+    }
+
     pub fn try_render(*self, doc: Doc, width: usize) -> ![AllocErr, LayoutErr] String<.A = A, .allocator = alloc> {
         let size = self.size(doc)!;
         var stack = Vec<Command, .A = A, .allocator = alloc>.new();
@@ -205,13 +215,10 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             node.op.* match {
                 .text => {
                     continue while node.text.is_empty();
-                    out.reserve(pending)!;
-                    for i in 0usize..pending {
-                        out.push_char(' ')!;
-                    }
+                    col = col.checked_add(node.size.*.unwrap().first).ok_or(LayoutErr.WidthOverflow)!;
+                    Self.reserve_line(out.ref, pending, node.text.len())!;
                     pending = 0usize;
                     out.push_str(node.text.as_str())!;
-                    col = col.checked_add(node.size.*.unwrap().first).ok_or(LayoutErr.WidthOverflow)!;
                 },
                 .concat { left, right } => {
                     stack.try_push(Command { doc: right, indent: indent, flat: flat })!;
@@ -229,13 +236,10 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
                 _ => {
                     if flat {
                         if node.op.* matches .line {
-                            out.reserve(pending)!;
-                            for i in 0usize..pending {
-                                out.push_char(' ')!;
-                            }
+                            col = col.checked_add(1usize).ok_or(LayoutErr.WidthOverflow)!;
+                            Self.reserve_line(out.ref, pending, 1usize)!;
                             pending = 0usize;
                             out.push_char(' ')!;
-                            col += 1usize;
                         }
                     } else {
                         out.push_char('\n')!;
