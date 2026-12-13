@@ -1557,37 +1557,20 @@ impl IirUnit {
     /// (an effect operation whose signature carries a trailing `builtin.Continuation`
     /// catch parameter).
     pub fn effect_row_may_capture(&self, fcu: &Fcu) -> bool {
-        if self.effect_row == TermId::EMPTY_ROW {
-            return false;
-        }
-        if let semantic_pool::TermData::Computation { effects, .. } = fcu.pool.view(self.effect_row)
-        {
-            for op in effects {
-                if effect_decl_is_capturing(fcu, op.decl) {
-                    return true;
-                }
-            }
-        }
-        false
+        effect_operations(fcu, self.effect_row).any(|op| effect_decl_is_capturing(fcu, op.decl))
     }
 
     /// Returns `true` if `self` may execute or propagate a `Direct`/`Async` effect
     /// whose handler might abort via an early `return` out of the enclosing scope.
     /// Pure functions and `DirectPassing`-only units return `false`.
     pub fn may_direct_effect_abort(&self, fcu: &Fcu) -> bool {
-        if self.effect_row != TermId::EMPTY_ROW {
-            if let semantic_pool::TermData::Computation { effects, .. } =
-                fcu.pool.view(self.effect_row)
-            {
-                for op in effects {
-                    if matches!(
-                        effect_decl_abi(fcu, op.decl),
-                        EffectAbi::Direct | EffectAbi::Async
-                    ) {
-                        return true;
-                    }
-                }
-            }
+        if effect_operations(fcu, self.effect_row).any(|op| {
+            matches!(
+                effect_decl_abi(fcu, op.decl),
+                EffectAbi::Direct | EffectAbi::Async
+            )
+        }) {
+            return true;
         }
         for i in 0..self.ops.len() {
             if IirOp::from_raw(self.ops[i]) == Some(IirOp::EffectRequest) {
@@ -2382,7 +2365,7 @@ impl IirUnit {
 
         // 1. External ABI + certified behavior hash (consumed by caller CGU cache keys).
         let mut abi_h = Sha256::new();
-        abi_h.update(b"FLURRY_IIR_ABI_V1");
+        abi_h.update(b"FLURRY_IIR_ABI_V2");
         abi_h.update_str(&self.symbol);
         abi_h.update_u8(self.link_attrs.abi as u8);
         abi_h.update_u8(self.link_attrs.inline_hint as u8);
@@ -2418,6 +2401,15 @@ impl IirUnit {
         crate::mono::hash_runtime_env_canonical(fcu, self.return_ty.env, &mut abi_h);
         crate::mono::hash_term_canonical(fcu, self.error_row, &mut abi_h);
         crate::mono::hash_term_canonical(fcu, self.effect_row, &mut abi_h);
+        // Identically typed pointers can serve different ABI roles.
+        let slots = collect_evidence_slots(fcu, self.effect_row);
+        abi_h.update_u32(slots.len() as u32);
+        for slot in slots {
+            crate::mono::hash_decl_canonical(fcu, slot.op_decl, &mut abi_h);
+            abi_h.update_u64(slot.op_args_hash);
+            abi_h.update_u8(slot.abi as u8);
+        }
+        abi_h.update_bool(unit_takes_exec_ctx(fcu, self));
         let abi_digest = abi_h.finalize();
         self.abi_signature_hash.copy_from_slice(&abi_digest[..16]);
 
@@ -3069,7 +3061,7 @@ pub fn effect_decl_is_capturing(fcu: &Fcu, op_decl: DeclId) -> bool {
         return false;
     };
     let mut cur = sig.sig;
-    for _ in 0..4 {
+    loop {
         match fcu.pool.view(cur) {
             semantic_pool::TermData::Function { params, .. } => {
                 return params.into_iter().last().is_some_and(|p| {
@@ -3108,16 +3100,39 @@ pub fn effect_decl_abi(fcu: &Fcu, op_decl: DeclId) -> EffectAbi {
 
 /// Canonical hash of an effect operation's generic argument slice for Evidence Passing keys.
 pub fn hash_effect_op_args(fcu: &Fcu, op_args: ExtraSlice) -> u64 {
-    let slice = fcu.pool.term_slice(op_args);
-    if slice.is_empty() {
+    hash_effect_arguments(fcu, &fcu.pool.term_slice(op_args))
+}
+
+fn hash_effect_arguments(fcu: &Fcu, args: &[TermId]) -> u64 {
+    if args.is_empty() {
         return 0;
     }
-    let mut h: u64 = 0xcbf29ce484222325;
-    for t in slice {
-        h ^= fcu.pool.stable_hash(t);
-        h = h.wrapping_mul(0x100000001b3);
+    let mut digest = Sha256::new();
+    digest.update(b"FLURRY_EFFECT_ARGUMENTS_V1");
+    digest.update_u32(args.len() as u32);
+    for &arg in args {
+        crate::mono::hash_term_canonical(fcu, arg, &mut digest);
     }
-    h
+    u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap())
+}
+
+// Computation.result is a strict subterm in the interned type DAG. Walk
+// every layer, stopping before any nested function's own effect row.
+fn effect_operations(
+    fcu: &Fcu,
+    mut row: TermId,
+) -> impl Iterator<Item = semantic_pool::EffectOp> + '_ {
+    std::iter::from_fn(move || {
+        if row == TermId::EMPTY_ROW {
+            return None;
+        }
+        let semantic_pool::TermData::Computation { effects, result } = fcu.pool.view(row) else {
+            return None;
+        };
+        row = result;
+        Some(effects)
+    })
+    .flatten()
 }
 
 /// Canonical key identifying an active evidence slot for `(op_decl, op_args)`.
@@ -3151,45 +3166,28 @@ impl EvidenceSlot {
 /// Extract the canonically sorted, deduplicated list of `Direct` / `DirectPassing`
 /// evidence slots required by `effect_row` for the Evidence Passing ABI.
 pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot> {
-    if effect_row == TermId::EMPTY_ROW {
-        return Vec::new();
-    }
-    let mut slots: Vec<EvidenceSlot> = Vec::new();
-    let mut cur = effect_row;
-    for _ in 0..8 {
-        match fcu.pool.view(cur) {
-            semantic_pool::TermData::Computation { effects, result } => {
-                for op in effects {
-                    let abi = effect_decl_abi(fcu, op.decl);
-                    if !matches!(abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
-                        continue;
-                    }
-                    let mut h: u64 = 0;
-                    if !op.args.is_empty() {
-                        h = 0xcbf29ce484222325;
-                        for t in op.args {
-                            h ^= fcu.pool.stable_hash(t);
-                            h = h.wrapping_mul(0x100000001b3);
-                        }
-                    }
-                    let slot = EvidenceSlot {
-                        op_decl: op.decl,
-                        op_args_hash: h,
-                        abi,
-                    };
-                    if !slots
-                        .iter()
-                        .any(|s| s.op_decl == slot.op_decl && s.op_args_hash == slot.op_args_hash)
-                    {
-                        slots.push(slot);
-                    }
-                }
-                cur = result;
-            }
-            _ => break,
+    let mut slots = Vec::new();
+    for op in effect_operations(fcu, effect_row) {
+        let abi = effect_decl_abi(fcu, op.decl);
+        if !matches!(abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
+            continue;
+        }
+        let slot = EvidenceSlot {
+            op_decl: op.decl,
+            op_args_hash: hash_effect_arguments(fcu, &op.args),
+            abi,
+        };
+        if !slots.contains(&slot) {
+            slots.push(slot);
         }
     }
-    slots.sort_by_key(|s| (s.op_decl.0, s.op_args_hash));
+    // Declaration numbers reflect ingestion order, which can differ between
+    // sessions. Caller and callee must order slots by the same stable name.
+    slots.sort_by_cached_key(|slot| {
+        let mut digest = Sha256::new();
+        crate::mono::hash_decl_canonical(fcu, slot.op_decl, &mut digest);
+        (digest.finalize(), slot.op_args_hash)
+    });
     slots
 }
 
@@ -3261,27 +3259,12 @@ pub fn type_carries_continuation(fcu: &Fcu, ty: TermId) -> bool {
 
 /// Returns `true` iff `effect_row` contains any `Capturing` or `Async` effect operation.
 pub fn effect_row_needs_exec_ctx(fcu: &Fcu, effect_row: TermId) -> bool {
-    if effect_row == TermId::EMPTY_ROW {
-        return false;
-    }
-    let mut cur = effect_row;
-    for _ in 0..8 {
-        match fcu.pool.view(cur) {
-            semantic_pool::TermData::Computation { effects, result } => {
-                for op in effects {
-                    if matches!(
-                        effect_decl_abi(fcu, op.decl),
-                        EffectAbi::Capturing | EffectAbi::Async
-                    ) {
-                        return true;
-                    }
-                }
-                cur = result;
-            }
-            _ => break,
-        }
-    }
-    false
+    effect_operations(fcu, effect_row).any(|op| {
+        matches!(
+            effect_decl_abi(fcu, op.decl),
+            EffectAbi::Capturing | EffectAbi::Async
+        )
+    })
 }
 
 /// Canonical signature-only predicate for whether a `FlurryFast` [`IirUnit`] receives
@@ -3309,7 +3292,7 @@ pub fn callable_type_takes_exec_ctx(fcu: &Fcu, callee_ty: TermId, eff_row: TermI
         return true;
     }
     let mut cur = callee_ty;
-    for _ in 0..8 {
+    loop {
         match fcu.pool.view(cur) {
             semantic_pool::TermData::Function { params, .. } => {
                 return params

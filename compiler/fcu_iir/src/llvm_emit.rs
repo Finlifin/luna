@@ -2988,7 +2988,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn callable_effect_row(&self, mut ty: TermId) -> TermId {
-        for _ in 0..8 {
+        loop {
             match self.fcu.pool.view(ty) {
                 TermData::Function { result, .. } => {
                     return match self.fcu.pool.view(result) {
@@ -2998,6 +2998,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 TermData::PureFunction(inner)
                 | TermData::UnsafeFunction(inner)
+                | TermData::ComptimeFunction(inner)
+                | TermData::NormalFormFunction { inner, .. }
                 | TermData::Lift(inner)
                 | TermData::AbiFunction { inner, .. } => ty = inner,
                 TermData::Closure { signature, .. }
@@ -3005,7 +3007,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 _ => return TermId::EMPTY_ROW,
             }
         }
-        TermId::EMPTY_ROW
     }
 
     fn is_void_term(&self, term: TermId) -> bool {
@@ -7110,12 +7111,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             PatView::ErrorResult { label, inner } => {
                 let mut eff_scrut_ty = scrut_ty_term;
-                for _ in 0..8 {
-                    if let TermData::Computation { result, .. } = self.fcu.pool.view(eff_scrut_ty) {
-                        eff_scrut_ty = result;
-                    } else {
-                        break;
-                    }
+                while let TermData::Computation { result, .. } = self.fcu.pool.view(eff_scrut_ty) {
+                    eff_scrut_ty = result;
                 }
                 match self.fcu.pool.view(eff_scrut_ty) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {

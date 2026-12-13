@@ -427,32 +427,23 @@ impl<'a> UnitLowerer<'a> {
             ) {
                 let mut flat_effects: Vec<(DeclId, Vec<TermId>)> = Vec::new();
                 let mut cur = ret_ty.core;
-                for _ in 0..8 {
-                    if let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+                for (is_result, mut row) in [(true, ret_ty.core), (false, self.unit.effect_row)] {
+                    while row != TermId::EMPTY_ROW
+                        && let TermData::Computation { effects, result } = self.fcu.pool.view(row)
+                    {
                         for op in effects {
-                            let op_args: Vec<TermId> = op.args.into_iter().collect();
-                            let entry = (op.decl, op_args);
+                            let entry = (op.decl, op.args.into_iter().collect());
                             if !flat_effects.contains(&entry) {
                                 flat_effects.push(entry);
                             }
                         }
-                        cur = result;
-                    } else {
-                        break;
+                        row = result;
+                    }
+                    if is_result {
+                        cur = row;
                     }
                 }
                 if !flat_effects.is_empty() {
-                    if let TermData::Computation { effects, .. } =
-                        self.fcu.pool.view(self.unit.effect_row)
-                    {
-                        for op in effects {
-                            let op_args: Vec<TermId> = op.args.into_iter().collect();
-                            let entry = (op.decl, op_args);
-                            if !flat_effects.contains(&entry) {
-                                flat_effects.push(entry);
-                            }
-                        }
-                    }
                     let eff_refs: Vec<semantic_pool::EffectOpRef<'_>> = flat_effects
                         .iter()
                         .map(|(decl, args)| semantic_pool::EffectOpRef {

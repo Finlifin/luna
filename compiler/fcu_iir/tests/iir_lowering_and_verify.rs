@@ -1210,3 +1210,49 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
             .contains(PointerParamAttrs::NONNULL)
     );
 }
+
+#[test]
+fn evidence_order_survives_decl_renumbering_and_deep_computation_rows() {
+    fn signature(names: [&str; 2]) -> Vec<(String, u64)> {
+        let fcu = Fcu::new(1);
+        let [first, second] = names.map(|name| {
+            register_fn_decl(
+                &fcu,
+                PackageId(0),
+                ModuleId(0),
+                name,
+                &format!("app.{name}"),
+                DeclKind::EffectOp,
+                DeclAttrBits::empty(),
+            )
+        });
+        let mut result = TermId::U32;
+        for n in 0..12 {
+            result = fcu.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Computation {
+                    effects: &[EffectOpRef {
+                        decl: if n == 0 { first } else { second },
+                        args: &[TermId::U32],
+                    }],
+                    result,
+                },
+            );
+        }
+        let slots = fcu_iir::unit::collect_evidence_slots(&fcu, result);
+        assert_eq!(slots.len(), 2);
+        let args = fcu.pool.alloc_term_slice(ThreadId::MAIN, &[TermId::U32]);
+        let key = fcu_iir::unit::hash_effect_op_args(&fcu, args);
+        slots
+            .into_iter()
+            .map(|slot| {
+                assert_eq!(slot.op_args_hash, key);
+                (
+                    fcu.cold_meta.decl_path(slot.op_decl).unwrap().to_string(),
+                    slot.op_args_hash,
+                )
+            })
+            .collect()
+    }
+    assert_eq!(signature(["askα", "askβ"]), signature(["askβ", "askα"]));
+}
