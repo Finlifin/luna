@@ -1634,7 +1634,12 @@ impl IirUnit {
                             }) || fcu
                                 .decls
                                 .meta(family)
-                                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Continuation");
+                                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Continuation")
+                                || (family == DeclId(0x4249_4C54)
+                                    && matches!(
+                                        fcu.pool.try_sym_str(fcu::SymId(variant)),
+                                        Some("stack_pool_enter" | "stack_pool_exit")
+                                    ));
                         if fam_is_cont {
                             return true;
                         }

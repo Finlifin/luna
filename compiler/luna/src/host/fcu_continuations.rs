@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 1;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 2;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -444,6 +444,7 @@ struct RuntimeFns {
     task_poll: LlvmFnId,
     task_pool: LlvmFnId,
     current_task: LlvmFnId,
+    swap_pool: LlvmFnId,
     is_aborting: LlvmFnId,
     c_frame_enter: LlvmFnId,
     c_frame_exit: LlvmFnId,
@@ -666,6 +667,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             task_poll: sink.define_fn("flurry_task_poll", CallConv::C, &[ptr_ty], ptr_ty),
             task_pool: sink.define_fn("flurry_task_pool", CallConv::C, &[ptr_ty], ptr_ty),
             current_task: sink.define_fn("flurry_cont_current_task", CallConv::C, &[], ptr_ty),
+            swap_pool: sink.define_fn("flurry_cont_swap_pool", CallConv::C, &[ptr_ty], ptr_ty),
             is_aborting: sink.define_fn("flurry_cont_is_aborting", CallConv::C, &[], i1_ty),
             c_frame_enter: sink.define_fn("flurry_c_frame_enter", CallConv::C, &[], i64_ty),
             c_frame_exit: sink.define_fn("flurry_c_frame_exit", CallConv::C, &[i64_ty], void_ty),
@@ -901,6 +903,22 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.build_ret(inner);
             self.sink.position_at_end(def_bb);
             self.sink.build_ret(self.g.default_task);
+        }
+        // flurry_cont_swap_pool(ptr %new_pool) -> ptr (returns previous pool vtable ptr)
+        {
+            let f = self.fns.swap_pool;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let new_pool = self.sink.fn_param(f, 0);
+            let task = self
+                .sink
+                .build_call(self.fns.current_task, &[], self.t.ptr_ty, "task");
+            let owner = self.sink.build_struct_gep(self.t.task_ty, task, 1, "owner");
+            let prev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, owner, 8, "prev_pool");
+            self.sink.build_store_aligned(new_pool, owner, 8);
+            self.sink.build_ret(prev);
         }
         // flurry_cont_is_aborting() -> i1
         {
@@ -1980,7 +1998,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     }
 
     fn emit_cap_run_wrappers(&mut self) {
-        // flurry_cap_run_with_handlers -> default 256 KiB stack
+        // flurry_cap_run_with_handlers -> active pool default stack size (`0` => 256 KiB for default TLS pool, or custom pool's `slot_capacity_bytes`)
         {
             let f = self.fns.cap_run_with_handlers;
             let bb = self.sink.append_block(f, "entry");
@@ -1992,9 +2010,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let p4 = self.sink.fn_param(f, 4);
             let p5 = self.sink.fn_param(f, 5);
             let p6 = self.sink.fn_param(f, 6);
-            let sz = self
-                .sink
-                .const_int(self.t.i64_ty, DEFAULT_STACK_BYTES, false);
+            let sz = self.sink.const_int(self.t.i64_ty, 0, false);
             let ctrl = self.sink.build_call(
                 self.fns.cap_run_sized,
                 &[p0, p1, p2, p3, p4, p5, p6, sz],
@@ -2329,6 +2345,7 @@ mod tests {
             "flurry_task_poll",
             "flurry_task_pool",
             "flurry_cont_current_task",
+            "flurry_cont_swap_pool",
             "flurry_cont_is_aborting",
             "flurry_cont_init_frame",
             "flurry_stack_acquire",

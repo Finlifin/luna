@@ -1262,6 +1262,15 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "HandleError", DeclKind::Trait) => {
             fcu.protocols.handle_error_trait = Some(decl);
         }
+        ("std", "StackPool", DeclKind::Trait) => {
+            fcu.protocols.stack_pool_trait = Some(decl);
+        }
+        ("std", "stack_pool_vtable_acquire", DeclKind::Function) => {
+            fcu.protocols.stack_pool_vtable_acquire_fn = Some(decl);
+        }
+        ("std", "stack_pool_vtable_release", DeclKind::Function) => {
+            fcu.protocols.stack_pool_vtable_release_fn = Some(decl);
+        }
         ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.tuple_nf_decl = Some(decl);
         }

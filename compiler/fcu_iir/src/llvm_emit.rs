@@ -3807,6 +3807,50 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                 if family == DeclId(0x4249_4C54)
+                    && canon_name == "stack_pool_enter"
+                    && inputs.len() == 3
+                {
+                    let acq_fn_ptr = self.emit_inst(ctx, inputs[0])?;
+                    let rel_fn_ptr = self.emit_inst(ctx, inputs[1])?;
+                    let pool_ctx_ptr = self.emit_inst(ctx, inputs[2])?;
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let vtable_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                        fields: vec![ptr_ty, ptr_ty, ptr_ty],
+                        packed: false,
+                    });
+                    let vtable_slot = self.sink.build_alloca(vtable_ty, "sp_vtable");
+                    let g0 = self
+                        .sink
+                        .build_struct_gep(vtable_ty, vtable_slot, 0, "sp_acq");
+                    self.sink.build_store(acq_fn_ptr, g0);
+                    let g1 = self
+                        .sink
+                        .build_struct_gep(vtable_ty, vtable_slot, 1, "sp_rel");
+                    self.sink.build_store(rel_fn_ptr, g1);
+                    let g2 = self
+                        .sink
+                        .build_struct_gep(vtable_ty, vtable_slot, 2, "sp_ctx");
+                    self.sink.build_store(pool_ctx_ptr, g2);
+                    let swap_fn =
+                        self.declare_runtime_fn("flurry_cont_swap_pool", &[ptr_ty], ptr_ty);
+                    return Ok(self
+                        .sink
+                        .build_call(swap_fn, &[vtable_slot], ptr_ty, "sp_prev"));
+                }
+                if family == DeclId(0x4249_4C54)
+                    && canon_name == "stack_pool_exit"
+                    && inputs.len() == 1
+                {
+                    let prev_pool = self.emit_inst(ctx, inputs[0])?;
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let swap_fn =
+                        self.declare_runtime_fn("flurry_cont_swap_pool", &[ptr_ty], ptr_ty);
+                    let _ = self
+                        .sink
+                        .build_call(swap_fn, &[prev_pool], ptr_ty, "sp_restored");
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
+                if family == DeclId(0x4249_4C54)
                     && canon_name == "enum_variant_index"
                     && inputs.len() == 1
                 {

@@ -1344,6 +1344,9 @@ pub struct Protocols {
     pub async_runtime_ops_effect: Option<DeclId>,
     pub async_spawn_task_fn: Option<DeclId>,
     pub handle_error_trait: Option<DeclId>,
+    pub stack_pool_trait: Option<DeclId>,
+    pub stack_pool_vtable_acquire_fn: Option<DeclId>,
+    pub stack_pool_vtable_release_fn: Option<DeclId>,
     pub tuple_nf_decl: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,
 }

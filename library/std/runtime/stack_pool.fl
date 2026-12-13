@@ -89,6 +89,63 @@ pub trait StackPool {
     fn slot_capacity_bytes(*self) -> ?usize;
 }
 
+{-
+    C-ABI bridge callbacks adapting any `P :- StackPool` to the runtime
+    `FlurryStackPoolVtable { acquire, release, ctx }` installed by `.use(pool)`.
+-}
+^attrs.abi(.c)
+pub unsafe fn stack_pool_vtable_acquire(
+    ctx: *P,
+    req_bytes: usize,
+    out_bytes: *usize,
+) -> *u8
+where
+    P,
+    requires P :- StackPool,
+{
+    let effective_req = if req_bytes == 0usize {
+        ctx.as(StackPool).slot_capacity_bytes() match {
+            cap? => cap,
+            null => 262144usize,
+        }
+    } else {
+        req_bytes
+    };
+    ctx.as(StackPool).acquire_stack(effective_req) match {
+        slot! => {
+            out_bytes.* = slot.size_bytes();
+            builtin.mem.raw_ptr(u8, slot.base_addr())
+        },
+        error _ => {
+            out_bytes.* = 0usize;
+            builtin.mem.null_ptr(u8)
+        },
+    }
+}
+
+^attrs.abi(.c)
+pub unsafe fn stack_pool_vtable_release(
+    ctx: *P,
+    base: *u8,
+    bytes: usize,
+) -> void
+where
+    P,
+    requires P :- StackPool,
+{
+    let base_addr = builtin.mem.ptr_addr(base);
+    if base_addr == 0usize {
+        return;
+    }
+    let top_addr = builtin.mem.checked_add_usize(base_addr, bytes) match {
+        t? => t,
+        null => base_addr,
+    };
+    let pid = ctx.as(StackPool).pool_id();
+    let slot = StackSlot.from_raw_parts(base_addr, top_addr, bytes, pid, base_addr);
+    ctx.as(StackPool).release_stack(slot);
+}
+
 static next_pool_uid: AtomicU64 = static_atomic_u64(1);
 
 fn allocate_pool_uid() -> u64 {

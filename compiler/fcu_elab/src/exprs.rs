@@ -7948,6 +7948,125 @@ fn elaborate_handler_application_expr(
         return Ok((call_e, out_ty));
     }
 
+    // Check if `handler_ty` implements `std.runtime.StackPool` (`acquire_stack`), supporting
+    // synchronous pooled delimited continuations `(expr).use(pool)` (`docs/algebraic-effect-and-delimited-continuation/effect-abi.md:50, 111-126`).
+    if let (Some(sp_trait), Some(acq_bridge_fn), Some(rel_bridge_fn)) = (
+        elab.pt.fcu.protocols.stack_pool_trait,
+        elab.pt.fcu.protocols.stack_pool_vtable_acquire_fn,
+        elab.pt.fcu.protocols.stack_pool_vtable_release_fn,
+    ) {
+        let acq_sym = elab.intern_sym("acquire_stack");
+        let mut sp_search_ty = handler_ty.core;
+        let mut matched_pool_ty = None;
+        for _ in 0..4 {
+            let search_inf = elab.inf.frozen(TypeRef::from_closed(sp_search_ty));
+            if find_specific_trait_method_for_receiver(
+                exec,
+                elab,
+                search_inf,
+                sp_trait,
+                &[],
+                acq_sym,
+            )
+            .is_some()
+            {
+                matched_pool_ty = Some(sp_search_ty);
+                break;
+            }
+            match elab.pool().view(sp_search_ty) {
+                TermData::Pointer(inner) | TermData::Lift(inner) => sp_search_ty = inner,
+                _ => break,
+            }
+        }
+        if let Some(pool_pointee_ty) = matched_pool_ty {
+            let p_loc = elab.alloc_local(
+                handler_ty,
+                LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let p_let =
+                elab.body
+                    .emit_let(p_loc, handler_e, TypeRef::from_closed(TermId::VOID), range);
+            let p_val = elab.body.emit_local(p_loc, handler_ty, range);
+            let pool_ptr_ty = TypeRef::from_closed(
+                elab.pool()
+                    .intern_term(elab.tid(), &TermKey::Pointer(pool_pointee_ty)),
+            );
+            let pool_ctx_e = if matches!(elab.pool().view(handler_ty.core), TermData::Pointer(_)) {
+                p_val
+            } else {
+                elab.body.emit_address_of(p_val, pool_ptr_ty, range)
+            };
+            let pool_arg_slice = elab.pool().alloc_term_slice(elab.tid(), &[pool_pointee_ty]);
+            let ptr_u8_ty = TypeRef::from_closed(TermId::TY_PTR_U8);
+            let acq_fn_e =
+                elab.body
+                    .emit_function_instance(acq_bridge_fn, pool_arg_slice, ptr_u8_ty, range);
+            let rel_fn_e =
+                elab.body
+                    .emit_function_instance(rel_bridge_fn, pool_arg_slice, ptr_u8_ty, range);
+            let enter_sym = elab.intern_sym("stack_pool_enter");
+            let exit_sym = elab.intern_sym("stack_pool_exit");
+            let prev_pool_e = elab.body.emit_intrinsic(
+                DeclId(0x4249_4C54),
+                enter_sym.0,
+                None,
+                &[acq_fn_e, rel_fn_e, pool_ctx_e],
+                ptr_u8_ty,
+                range,
+            );
+            let prev_loc = elab.alloc_local(
+                ptr_u8_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let prev_let = elab.body.emit_let(
+                prev_loc,
+                prev_pool_e,
+                TypeRef::from_closed(TermId::VOID),
+                range,
+            );
+            let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, expected)?;
+            let prev_val = elab.body.emit_local(prev_loc, ptr_u8_ty, range);
+            let exit_e = elab.body.emit_intrinsic(
+                DeclId(0x4249_4C54),
+                exit_sym.0,
+                None,
+                &[prev_val],
+                TypeRef::from_closed(TermId::VOID),
+                range,
+            );
+            if comp_ty.core == TermId::VOID || comp_ty.core == TermId::NEVER {
+                let unit_e = elab
+                    .body
+                    .emit_unit(TypeRef::from_closed(TermId::VOID), range);
+                let blk = elab.body.emit_block(
+                    &[p_let, prev_let, comp_e, exit_e],
+                    unit_e,
+                    comp_ty,
+                    range,
+                );
+                return Ok((blk, comp_ty));
+            }
+            let res_loc = elab.alloc_local(
+                comp_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let res_let =
+                elab.body
+                    .emit_let(res_loc, comp_e, TypeRef::from_closed(TermId::VOID), range);
+            let res_val = elab.body.emit_local(res_loc, comp_ty, range);
+            let blk =
+                elab.body
+                    .emit_block(&[p_let, prev_let, res_let, exit_e], res_val, comp_ty, range);
+            return Ok((blk, comp_ty));
+        }
+    }
+
     let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, None)?;
     let method_sym = elab.intern_sym("handle_error");
     let handle_err_trait = elab.pt.fcu.protocols.handle_error_trait;
