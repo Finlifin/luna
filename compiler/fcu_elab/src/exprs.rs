@@ -17582,6 +17582,90 @@ fn check_local_mutable(
     Err(ElabError::Failed(diag))
 }
 
+/// A forwarded quote and a parameter occupy different physical slots. Rebase
+/// the caller's equality assumptions into the same environment as the call
+/// before asking PTC whether the two instantiated types are equal.
+fn caller_proves_equality(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    canon: &mut semantic_pool::OpenInstanceCanonicalizer<'_>,
+    left: TermId,
+    right: TermId,
+) -> bool {
+    let Ok(owner) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() else {
+        return false;
+    };
+    let equalities: SmallVec<[_; 4]> = fcu_tyres::decode_clauses(elab.pool(), owner.capabilities)
+        .into_iter()
+        .filter_map(|c| match c {
+            fcu_tyres::ClauseItem::TypeEq { left, right } => Some((left, right)),
+            _ => None,
+        })
+        .collect();
+    if equalities.is_empty() {
+        return false;
+    }
+    let atoms: SmallVec<[_; 4]> = elab
+        .runtime_atoms
+        .iter()
+        .filter(|(loc, _)| {
+            elab.locals
+                .get(*loc)
+                .is_some_and(|s| s.flags.contains(LocalSlotFlags::ENV_PARAM))
+        })
+        .map(|&(_, atom)| atom)
+        .collect();
+    let owner_env = elab.intern_runtime_env(&atoms);
+    let mut args: SmallVec<[TermId; 8]> = elab
+        .clause_scope
+        .iter()
+        .map(|&(_, _, term, _)| canon.canon_type_ref(TypeRef::new(term, owner_env)))
+        .collect();
+    for (index, slot) in elab.locals.slots.iter().enumerate() {
+        if slot.flags.contains(LocalSlotFlags::PARAM) && !slot.is_comptime() {
+            args.push(canon.canon_type_ref(local_identity(elab, LocalIdx(index as u32))));
+        }
+    }
+    // A parameter slot represents a caller-supplied identity, not a fresh
+    // local allocation. Treating two such slots as disjoint makes an equality
+    // premise inconsistent. Project each term onto just the roots it uses.
+    let mut roots = elab.pool().env_atoms(canon.call_site_env());
+    for (index, atom) in roots.iter_mut().enumerate() {
+        if let semantic_pool::RuntimeAtomKind::Local { owner, slot } = atom.as_entry()
+            && owner == elab.owner_decl.0
+            && elab.locals.get(LocalIdx(slot)).is_some_and(|s| {
+                s.flags
+                    .intersects(LocalSlotFlags::PARAM | LocalSlotFlags::ENV_PARAM)
+            })
+        {
+            *atom = RuntimeAtom::bound(0, index as u32);
+        }
+    }
+    let env = elab.intern_runtime_env(&roots);
+    let scoped = |term| {
+        let mut projection = semantic_pool::OpenInstanceCanonicalizer::new(elab.pool(), elab.tid());
+        let core = projection.canon_type_ref(TypeRef::new(term, env));
+        TypeRef::new(core, projection.call_site_env())
+    };
+    let mut stack = fcu_ptc::LocalPtcStack::new();
+    for (lhs, rhs) in equalities {
+        let lhs = subst_term(elab.pool(), elab.tid(), lhs, 0, &args);
+        let rhs = subst_term(elab.pool(), elab.tid(), rhs, 0, &args);
+        if is_closed_concrete_term_rec(elab.pool(), lhs, 0, true)
+            && is_closed_concrete_term_rec(elab.pool(), rhs, 0, true)
+        {
+            stack.assume_type_eq(scoped(lhs), scoped(rhs));
+        }
+    }
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    stack.prove_type_eq(
+        &mut world,
+        scoped(left),
+        scoped(right),
+        PtcBudget::default(),
+    ) == QueryOutcome::Valid
+}
+
 fn enforce_instantiated_capabilities(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -17615,6 +17699,7 @@ fn enforce_instantiated_capabilities(
     };
     // A local hole number is only meaningful within its own environment.
     // Rebase both sides together. Leave unbound/abstract dependencies open.
+    let mut canon = semantic_pool::OpenInstanceCanonicalizer::new(elab.pool(), elab.tid());
     let mut equality_inputs = SmallVec::<[TermId; 8]>::new();
     if caps.iter().any(|c| {
         matches!(
@@ -17626,7 +17711,6 @@ fn enforce_instantiated_capabilities(
             arg.and_then(|expr| argument_identity(elab, expr))
                 .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
         });
-        let mut canon = semantic_pool::OpenInstanceCanonicalizer::new(elab.pool(), elab.tid());
         for tr in inputs.iter().copied().chain(ordinary) {
             if !term_contains_hole(elab.pool(), tr.core, 0) {
                 equality_inputs.push(tr.core);
@@ -17863,10 +17947,16 @@ fn enforce_instantiated_capabilities(
                 // Only holes introduced by the rebased inputs denote known identities.
                 let bound = !term_contains_hole(elab.pool(), left, 0)
                     && !term_contains_hole(elab.pool(), right, 0);
-                if is_closed_concrete_term_rec(elab.pool(), l, 0, bound)
-                    && is_closed_concrete_term_rec(elab.pool(), r, 0, bound)
-                    && (l == r) != require_eq
+                if !is_closed_concrete_term_rec(elab.pool(), l, 0, bound)
+                    || !is_closed_concrete_term_rec(elab.pool(), r, 0, bound)
                 {
+                    continue;
+                }
+                let equal = l == r
+                    || ((term_contains_hole(elab.pool(), l, 0)
+                        || term_contains_hole(elab.pool(), r, 0))
+                        && caller_proves_equality(exec, elab, &mut canon, l, r));
+                if equal != require_eq {
                     let op = if require_eq { "==" } else { "!=" };
                     let ls = elab.format_term(l);
                     let rs = elab.format_term(r);

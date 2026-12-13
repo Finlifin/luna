@@ -173,7 +173,7 @@ impl<'a> OpenInstanceCanonicalizer<'a> {
         let decl_slice = self.pool.alloc_term_slice(self.tid, &canon_decl);
         let ord_slice = self.pool.alloc_extra(self.tid, &canon_ord_words);
         let dom_slice = self.pool.alloc_term_slice(self.tid, &canon_domains);
-        let call_site_env = self.pool.intern_env(self.tid, &self.call_site_atoms);
+        let call_site_env = self.call_site_env();
 
         CanonicalizedOpenInstance {
             key: OpenInstanceKey {
@@ -185,6 +185,11 @@ impl<'a> OpenInstanceCanonicalizer<'a> {
             },
             call_site_env,
         }
+    }
+
+    /// The shared environment for all terms canonicalized so far.
+    pub fn call_site_env(&self) -> RuntimeEnvId {
+        self.pool.intern_env(self.tid, &self.call_site_atoms)
     }
 
     /// Canonicalize a single `TypeRef` within the current alpha-mapping state.

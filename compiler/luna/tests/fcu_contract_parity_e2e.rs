@@ -4702,6 +4702,12 @@ where quote root: *Cell, requires Identity<root> == Identity<target>
     target.raw.* + w.value
 }}
 
+fn forward(target: *Cell, w: Witness<root>) -> u32
+where quote root: *Cell, requires Identity<root> == Identity<target>
+{{
+    target.read(w)
+}}
+
 fn distinct(a: *Cell, b: *Cell) -> bool
 where requires Identity<a> != Identity<b>
 {{
@@ -4725,8 +4731,33 @@ pub fn main() -> i32 {{
     return 1i32 while a.read(w) != 42u32;
     return 2i32 while read(a.ref, a.make<a.ref>(2u32)) != 42u32;
     return 3i32 while not distinct(a.ref, b.ref);
+    return 4i32 while forward(a.ref, a.make<a.ref>(2u32)) != 42u32;
 "#,
         ),
+    );
+    // The premise relates target to root only. It must not identify a
+    // different object allocated inside the specialization.
+    let wrong = program("let n = forward(a.ref, w);").replace(
+        "target.read(w)",
+        "var other = Cell { raw: 40u32 }\n    other.read(w)",
+    );
+    let case = TempCase::new("runtime_env_unrelated_local");
+    let entry = case.write("main.fl", &wrong);
+    let error = build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &case.root.join("prog_bin"),
+        FcuBuildOptions {
+            jobs: 2,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .err()
+    .expect("forwarding through an unrelated local must fail");
+    assert!(
+        error.to_string().contains("requires clause violated"),
+        "{error}"
     );
     for (case, body) in [
         ("receiver", "let n = b.read(w);"),
