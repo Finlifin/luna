@@ -20,7 +20,18 @@ pub enum EvictionReason {
 derive Copy, Clone, Eq, Debug for EvictionReason;
 
 -- Algebraic effect raised whenever a cache evicts an entry due to capacity pressure.
-pub effect on_evict(key: K, value: V, reason: EvictionReason) -> void
-where
-    K,
-    V;
+pub effect on_evict(key: K, value: V, reason: EvictionReason) -> void where K, V;
+
+-- A committed eviction owns both values until the caller either handles
+-- the event or drops it. Neither replacement nor failed admission emits.
+struct Eviction where K, V {
+    key: K,
+    value: V,
+    reason: EvictionReason,
+}
+
+impl Eviction<K, V> where K, V {
+    fn emit(self) -> #on_evict<K, V> void {
+        on_evict<K, V>(self.key, self.value, self.reason)#;
+    }
+}

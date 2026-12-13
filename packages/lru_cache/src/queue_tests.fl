@@ -1,3 +1,4 @@
+use effects.{EvictionReason, on_evict}
 use lru.LruCache;
 use s3_fifo.S3FifoCache;
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -118,4 +119,130 @@ test cache_single_slot_turnover {
         assumes cache.small_len() == 0usize;
         assumes cache.ghost_len() == 0usize;
     }
+}
+
+test cache_fallible_effect_reports_owned_value {
+    var lru = LruCache<u64, String>.new(1usize).unwrap();
+    assumes lru.try_put(1u64, String.from_str("first").unwrap()).unwrap().is_none();
+    var deliveries = 0usize;
+    let calls = deliveries.ref;
+    let added = (lru.try_put_with_evict(2u64, String.from_str("second").unwrap()))# {
+        on_evict<u64, String>(key, value, reason) => {
+            assumes key == 1u64;
+            assumes value.equals_str("first");
+            assumes reason matches EvictionReason.lru_capacity;
+            calls.* += 1usize;
+        },
+    }
+    assumes added.unwrap().is_none();
+    assumes deliveries == 1usize;
+}
+
+test cache_s3_effect_reports_each_committed_eviction {
+    var cache = S3FifoCache<u64, u64>.new(2usize).unwrap();
+    var calls = 0usize;
+    let count = calls.ref;
+
+    assumes cache.put(1u64, 10u64).is_none();
+    let second = (cache.try_put_with_evict(2u64, 20u64))# {
+        on_evict<u64, u64>(key, value, reason) => {
+            assumes key == 1u64 and value == 10u64;
+            assumes reason matches EvictionReason.s3_small_evict;
+            count.* += 1usize;
+        },
+    }
+    assumes second.unwrap().is_none();
+    assumes calls == 1usize;
+
+    let readmitted = (cache.try_put_with_evict(1u64, 11u64))# {
+        on_evict<u64, u64>(_key, _value, _reason) => {
+            count.* += 1usize;
+        },
+    }
+    assumes readmitted.unwrap().is_none();
+    let updated = (cache.try_put_with_evict(2u64, 22u64))# {
+        on_evict<u64, u64>(_key, _value, _reason) => {
+            count.* += 1usize;
+        },
+    }
+    assumes updated.unwrap().contains(20u64);
+    assumes calls == 1usize;
+
+    -- The updated small admission gets promoted and displaces main's oldest key.
+    let third = (cache.try_put_with_evict(3u64, 30u64))# {
+        on_evict<u64, u64>(key, value, reason) => {
+            assumes key == 1u64 and value == 11u64;
+            assumes reason matches EvictionReason.s3_main_evict;
+            count.* += 1usize;
+        },
+    }
+    assumes third.unwrap().is_none();
+    assumes calls == 2usize;
+    assumes cache.len() == 2usize;
+}
+
+test cache_failed_admission_never_emits {
+    let layout = Layout.new(8u64, 8u64).unwrap();
+    var backing = Array<u64, 1>.from_repeat(0u64);
+
+    -- The backing store remains live through both failed admissions.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var calls = 0usize;
+    let count = calls.ref;
+    do {
+        var lru = LruCache<u64, u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new(1usize).unwrap();
+        var s3 = S3FifoCache<u64, u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new(2usize).unwrap();
+        let first = (lru.try_put_with_evict(1u64, 10u64))# {
+            on_evict<u64, u64>(_key, _value, _reason) => {
+                count.* += 1usize;
+            },
+        }
+        assumes first.contains_err(AllocErr.OutOfMemory);
+        let second = (s3.try_put_with_evict(2u64, 20u64))# {
+            on_evict<u64, u64>(_key, _value, _reason) => {
+                count.* += 1usize;
+            },
+        }
+        assumes second.contains_err(AllocErr.OutOfMemory);
+        assumes lru.is_empty() and s3.is_empty();
+        assumes s3.ghost_len() == 0usize;
+        assumes calls == 0usize;
+    }
+    assumes fixed.live_allocations() == 0usize;
+}
+
+struct CountedValue {
+    drops: *usize,
+}
+
+impl Drop for CountedValue {
+    fn drop(*self) {
+        let counter = self.drops.*;
+        counter.* += 1usize;
+    }
+}
+
+test cache_owned_evictions_and_replacements_drop_once {
+    var drops = 0usize;
+    do {
+        var lru = LruCache<u64, CountedValue>.new(1usize).unwrap();
+        let _ = lru.put(1u64, CountedValue { drops: drops.ref });
+        let _ = lru.put(2u64, CountedValue { drops: drops.ref });
+        assumes drops == 1usize;
+        do {
+            let prior = lru.put(2u64, CountedValue { drops: drops.ref }).unwrap();
+            assumes drops == 1usize;
+        }
+        assumes drops == 2usize;
+        let admission = (lru.try_put_with_evict(3u64, CountedValue { drops: drops.ref }))# {
+            on_evict<u64, CountedValue>(key, previous, _reason) => {
+                assumes key == 2u64;
+                assumes previous.drops.* == 2usize;
+            },
+        }
+        assumes admission.unwrap().is_none();
+        assumes drops == 3usize;
+    }
+    assumes drops == 4usize;
 }

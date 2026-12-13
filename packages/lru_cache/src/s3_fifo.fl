@@ -3,7 +3,7 @@
     changing position. The ghost queue stores only keys. It reuses the bounded
     LRU list without touching on lookup, so consumption unlinks the key in O(1).
 -}
-use effects.{CacheErr, EvictionReason, on_evict}
+use effects.{CacheErr, Eviction, EvictionReason, on_evict}
 use lru.LruCache;
 use queue.{Node, NodeId, Queue}
 use std.collections.{HashMap, Vec}
@@ -28,12 +28,6 @@ impl Admission {
             self.freq.* += 1u8;
         }
     }
-}
-
-struct S3Evicted where K, V {
-    key: K,
-    value: V,
-    reason: EvictionReason,
 }
 
 pub struct S3FifoCache
@@ -100,17 +94,17 @@ where
         }
     }
 
-    fn evict(*self, id: NodeId, reason: EvictionReason) -> S3Evicted<K, V> {
+    fn evict(*self, id: NodeId, reason: EvictionReason) -> Eviction<K, V> {
         self.detach(id);
         let slot = self.nodes[id.index];
         slot.next.* = self.free_head.*;
         self.free_head.* = id;
         let p = slot.payload.take().expect("resident slot");
         let _ = self.index.remove_ref(p.key.ref);
-        S3Evicted<K, V> { key: p.key, value: p.value, reason: reason }
+        Eviction<K, V> { key: p.key, value: p.value, reason: reason }
     }
 
-    fn evict_main(*self) -> S3Evicted<K, V> {
+    fn evict_main(*self) -> Eviction<K, V> {
         while true {
             let id = self.main_q.tail.*.expect("full main queue");
             let freq = self.nodes[id.index].meta.freq.*;
@@ -121,7 +115,7 @@ where
         }
     }
 
-    fn make_room(*self, destination: QueueKind) -> !AllocErr ?S3Evicted<K, V> {
+    fn make_room(*self, destination: QueueKind) -> !AllocErr ?Eviction<K, V> {
         if destination matches .main {
             return self.evict_main() while self.main_len() == self.main_capacity();
             return null;
@@ -138,7 +132,7 @@ where
 
         -- One promotion frees exactly one small slot. Give main residents
         -- their second chances before admitting the promoted entry.
-        var evicted: ?S3Evicted<K, V> = null;
+        var evicted: ?Eviction<K, V> = null;
         if self.main_len() == self.main_capacity() {
             evicted = self.evict_main();
         }
@@ -159,7 +153,7 @@ where
         self.nodes[id.index].with_payload(|p| f(p.value))
     }
 
-    fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?S3Evicted<K, V>> {
+    fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?Eviction<K, V>> {
         if self.index.get_ref(key.ref) is id? do {
             self.nodes[id.index].meta.hit();
             return (self.nodes[id.index].replace_value(key, value), null);
@@ -199,16 +193,16 @@ where
         old
     }
 
-    fn put_with_evict_raw(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
+    pub fn try_put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
         let (old, evicted) = self.put_internal_raw(key, value)!;
         if evicted is ev? do {
-            on_evict<K, V>(ev.key, ev.value, ev.reason)#;
+            ev.emit()#;
         }
         old
     }
 
     pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V {
-        deliver_alloc<alloc>(self.put_with_evict_raw(key, value))
+        deliver_alloc<alloc>(self.try_put_with_evict(key, value)#)
     }
 
     pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {

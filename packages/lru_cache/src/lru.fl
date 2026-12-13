@@ -2,8 +2,8 @@
     O(1) LRU with stable slots and a free list. A full cache transfers its
     tail slot to the incoming key only after the hash insertion succeeds.
 -}
-use effects.{CacheErr, EvictionReason, on_evict}
-use queue.{Node, NodeId, Payload, Queue}
+use effects.{CacheErr, Eviction, EvictionReason, on_evict}
+use queue.{Node, NodeId, Queue}
 use std.collections.{HashMap, Vec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -67,7 +67,7 @@ where
         self.nodes[id.index].with_payload(|p| f(p.value))
     }
 
-    fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?Payload<K, V>> {
+    fn put_internal_raw(*self, key: K, value: V) -> !AllocErr Tuple<?V, ?Eviction<K, V>> {
         if self.index.get_ref(key.ref) is id? do {
             self.touch(id);
             return (self.nodes[id.index].replace_value(key, value), null);
@@ -80,12 +80,12 @@ where
         let id = reuse.unwrap_or(NodeId { index: self.nodes.len() });
         let incoming = Node<K, V, LruMeta>.occupied(K.clone(key.ref), value, LruMeta {});
         let _ = self.index.insert(key, id)!;
-        var evicted: ?Payload<K, V> = null;
+        var evicted: ?Eviction<K, V> = null;
         if full {
             self.recency.detach(self.nodes.as_slice(), id);
             let old = self.nodes[id.index].payload.take().expect("occupied tail");
             let _ = self.index.remove_ref(old.key.ref);
-            evicted = old;
+            evicted = Eviction<K, V> { key: old.key, value: old.value, reason: .lru_capacity }
         } else if reuse.is_some() {
             self.free_head.* = self.nodes[id.index].next.*;
         }
@@ -103,16 +103,16 @@ where
         old
     }
 
-    fn put_with_evict_raw(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
+    pub fn try_put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V {
         let (old, evicted) = self.put_internal_raw(key, value)!;
         if evicted is ev? do {
-            on_evict<K, V>(ev.key, ev.value, EvictionReason.lru_capacity)#;
+            ev.emit()#;
         }
         old
     }
 
     pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V {
-        deliver_alloc<alloc>(self.put_with_evict_raw(key, value))
+        deliver_alloc<alloc>(self.try_put_with_evict(key, value)#)
     }
 
     pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {

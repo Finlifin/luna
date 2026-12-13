@@ -9,10 +9,9 @@
       while classic LRU thrashes to 0/15!
     - Custom `ArenaAllocator` backing both `LruCache` and `S3FifoCache`
 -}
-use effects.{CacheErr, EvictionReason, on_evict};
+use effects.{CacheErr, EvictionReason, on_evict}
 use lru.LruCache;
 use s3_fifo.S3FifoCache;
-use std.collections.Vec;
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use std.string.String;
@@ -22,21 +21,13 @@ fn check(cond: bool) {
 }
 
 fn expect_i64(opt: ?i64, expected: i64) {
-    opt match {
-        v? => assumes v == expected,
-        null => assumes false,
-    }
+    check(opt.contains(expected));
 }
 
 test lru_basic_recency_peek_remove_and_clear {
     check(LruCache<i64, i64>.new(0) matches error CacheErr.ZeroCapacity);
 
-    var cache = LruCache<i64, i64>.new(3) ! {
-        _ => {
-            check(false);
-            return;
-        },
-    };
+    var cache = LruCache<i64, i64>.new(3).expect("valid cache operation");
     check(cache.capacity() == 3);
     check(cache.is_empty());
     check(cache.len() == 0);
@@ -47,16 +38,8 @@ test lru_basic_recency_peek_remove_and_clear {
     check(cache.len() == 3);
 
     -- MRU = 3, LRU = 1
-    if cache.peek_mru() is (mk, mv)? do {
-        check(mk == 3i64 and mv == 30i64);
-    } else {
-        check(false);
-    }
-    if cache.peek_lru() is (lk, lv)? do {
-        check(lk == 1i64 and lv == 10i64);
-    } else {
-        check(false);
-    }
+    check(cache.peek_mru() matches (3i64, 30i64)?);
+    check(cache.peek_lru() matches (1i64, 10i64)?);
 
     -- `peek(1)` must NOT promote key 1!
     let k1 = 1i64;
@@ -64,18 +47,12 @@ test lru_basic_recency_peek_remove_and_clear {
     let k3 = 3i64;
     let k4 = 4i64;
     expect_i64(cache.peek(k1.ref), 10i64);
-    if cache.peek_lru() is (lk, _)? do {
-        check(lk == 1i64);
-    }
+    check(cache.peek_lru() matches (1i64, _)?);
 
     -- `get(1)` DOES promote key 1 to MRU; now LRU is key 2!
     expect_i64(cache.get(k1.ref), 10i64);
-    if cache.peek_mru() is (mk, _)? do {
-        check(mk == 1i64);
-    }
-    if cache.peek_lru() is (lk, _)? do {
-        check(lk == 2i64);
-    }
+    check(cache.peek_mru() matches (1i64, _)?);
+    check(cache.peek_lru() matches (2i64, _)?);
 
     -- Inserting key 4 evicts LRU (key 2)!
     check(cache.put(4i64, 40i64) matches null);
@@ -88,9 +65,7 @@ test lru_basic_recency_peek_remove_and_clear {
     -- Overwrite existing key 3 returns old value 30 and promotes 3 to MRU
     expect_i64(cache.put(3i64, 300i64), 30i64);
     expect_i64(cache.peek(k3.ref), 300i64);
-    if cache.peek_mru() is (mk, _)? do {
-        check(mk == 3i64);
-    }
+    check(cache.peek_mru() matches (3i64, _)?);
 
     -- Remove key 1 and re-insert key 5 reusing vacated node slot
     expect_i64(cache.remove(k1.ref), 10i64);
@@ -106,24 +81,24 @@ test lru_basic_recency_peek_remove_and_clear {
 }
 
 fn run_lru_evict_ops(cache: *LruCache<i64, i64>) -> #on_evict<i64, i64> void {
-    let _ = cache.put_with_evict(10i64, 100i64);
-    let _ = cache.put_with_evict(20i64, 200i64);
+    let previous_1: ?i64 = cache.put_with_evict(10i64, 100i64)#;
+    let previous_2: ?i64 = cache.put_with_evict(20i64, 200i64)#;
+
     -- Touch 10 so 20 becomes LRU
     let k10 = 10i64;
     let _ = cache.get(k10.ref);
+
     -- Put 30 -> evicts (20, 200, lru_capacity)
-    let _ = cache.put_with_evict(30i64, 300i64);
+    let previous_3: ?i64 = cache.put_with_evict(30i64, 300i64)#;
+
     -- Put 40 -> evicts (10, 100, lru_capacity)
-    let _ = cache.put_with_evict(40i64, 400i64);
+    let previous_4: ?i64 = cache.put_with_evict(40i64, 400i64)#;
+    check(previous_1.is_none() and previous_2.is_none());
+    check(previous_3.is_none() and previous_4.is_none());
 }
 
 test lru_algebraic_effect_on_evict_telemetry {
-    var cache = LruCache<i64, i64>.new(2) ! {
-        _ => {
-            check(false);
-            return;
-        },
-    };
+    var cache = LruCache<i64, i64>.new(2).expect("valid cache operation");
     var count: usize = 0;
     var k0: i64 = 0;
     var v0: i64 = 0;
@@ -147,12 +122,12 @@ test lru_algebraic_effect_on_evict_telemetry {
                 k1_ptr.* = k;
                 v1_ptr.* = v;
             }
-            cnt_ptr.* = cnt_ptr.* + 1;
+            cnt_ptr.* += 1;
             if not (reason matches EvictionReason.lru_capacity) {
                 ok_ptr.* = false;
             }
         },
-    };
+    }
 
     check(reason_ok);
     check(count == 2);
@@ -161,25 +136,25 @@ test lru_algebraic_effect_on_evict_telemetry {
 }
 
 test lru_affine_drop_strings_and_effectful_evict {
-    var cache = LruCache<i64, String>.new(2) ! {
-        _ => {
-            check(false);
-            return;
-        },
-    };
-    let s1 = String.from_str("first") ! { _ => { check(false); return; } };
-    let s2 = String.from_str("second") ! { _ => { check(false); return; } };
-    let s3 = String.from_str("third") ! { _ => { check(false); return; } };
+    var cache = LruCache<i64, String>.new(2).expect("valid cache operation");
+    let s1 = String.from_str("first").expect("valid cache operation");
+    let s2 = String.from_str("second").expect("valid cache operation");
+    let s3 = String.from_str("third").expect("valid cache operation");
 
     let _ = cache.put(1i64, s1);
     let _ = cache.put(2i64, s2);
 
     -- Mutate key 1 in-place via `get_with` (promotes 1 to MRU; key 2 is now LRU)
     let k1 = 1i64;
-    let len1 = cache.get_with(k1.ref, |sp| {
-        let _ = sp.push_str("!");
-        sp.len()
-    });
+    let len1 =
+        cache
+            .get_with(
+                k1.ref,
+                |sp| {
+                    sp.push_str("!").expect("test allocation");
+                    sp.len()
+                },
+            );
     check(len1 matches 6usize?);
 
     -- Insert key 3 with `on_evict` effect handler receiving owned evicted affine `String` ("second")!
@@ -195,7 +170,7 @@ test lru_affine_drop_strings_and_effectful_evict {
                 em_ptr.* = true;
             }
         },
-    };
+    }
 
     check(evicted_len == 6);
     check(evicted_matched);
@@ -208,12 +183,7 @@ test s3_fifo_promotion_ghost_readmission_and_evict_effect {
     check(S3FifoCache<i64, i64>.new(10, .small_percent = 60) matches error CacheErr.InvalidSmallRatio);
 
     -- Capacity 10 with small_percent = 20 -> Small cap = 2, Main cap = 8, Ghost cap = 8
-    var cache = S3FifoCache<i64, i64>.new(10, .small_percent = 20) ! {
-        _ => {
-            check(false);
-            return;
-        },
-    };
+    var cache = S3FifoCache<i64, i64>.new(10, .small_percent = 20).expect("valid cache operation");
     check(cache.capacity() == 10);
     check(cache.small_capacity() == 2);
     check(cache.main_capacity() == 8);
@@ -240,10 +210,10 @@ test s3_fifo_promotion_ghost_readmission_and_evict_effect {
         on_evict<i64, i64>(ek, ev, reason) => {
             check(ek == 1i64 and ev == 10i64);
             if reason matches EvictionReason.s3_small_evict {
-                se_ptr.* = se_ptr.* + 1;
+                se_ptr.* += 1;
             }
         },
-    };
+    }
     check(small_evicts == 1);
     check(not cache.contains(k1.ref));
     check(cache.ghost_contains(k1.ref));
@@ -261,20 +231,23 @@ test s3_fifo_promotion_ghost_readmission_and_evict_effect {
     check(cache.main_len() == 2);
 
     -- Fill Main queue beyond capacity 8 to verify `s3_main_evict` second-chance eviction
-    var i: i64 = 10;
-    while i < 30i64 {
+    for i in 10i64..30i64 {
         let _ = (cache.put_with_evict(i, i * 10i64))# {
             on_evict<i64, i64>(_ek, _ev, reason) => {
                 reason match {
-                    .s3_small_evict => { se_ptr.* = se_ptr.* + 1; },
-                    .s3_main_evict => { me_ptr.* = me_ptr.* + 1; },
+                    .s3_small_evict => {
+                        se_ptr.* += 1;
+                    },
+                    .s3_main_evict => {
+                        me_ptr.* += 1;
+                    },
                     .lru_capacity => do {},
                 }
             },
-        };
+        }
+
         -- Touch every key once so it promotes to Main and puts pressure on Main!
         let _ = cache.get(i.ref);
-        i = i + 1i64;
     }
     check(main_evicts > 0);
     check(cache.len() <= 10);
@@ -282,47 +255,44 @@ test s3_fifo_promotion_ghost_readmission_and_evict_effect {
 
 test s3_fifo_scan_resistance_beats_classic_lru {
     -- Head-to-head workload: capacity = 20, 15 hot working-set keys + 100-key cold sequential scan!
-    var lru = LruCache<i64, i64>.new(20) ! { _ => { check(false); return; } };
-    var s3 = S3FifoCache<i64, i64>.new(20, .small_percent = 10) ! { _ => { check(false); return; } };
+    var lru = LruCache<i64, i64>.new(20).expect("valid cache operation");
+    var s3 = S3FifoCache<i64, i64>.new(20, .small_percent = 10).expect("valid cache operation");
 
     -- Step 1: Load 15 hot keys [0..15) and touch each twice so S3-FIFO promotes all 15 into Main!
-    var i: i64 = 0;
-    while i < 15i64 {
+    for i in 0i64..15i64 {
         let _ = lru.put(i, i * 100i64);
         let _ = s3.put(i, i * 100i64);
         let _ = lru.get(i.ref);
         let _ = s3.get(i.ref);
         let _ = s3.get(i.ref);
-        i = i + 1i64;
     }
+
     -- Trigger promotion of the final 2 hot keys sitting in Small (cap 2) by pushing 2 cold keys
     let _ = s3.put(500i64, 0i64);
     let _ = s3.put(501i64, 0i64);
     check(s3.main_len() == 15);
 
     -- Step 2: Stream a 100-key one-hit-wonder cold scan [1000..1100) through BOTH caches!
-    var scan: i64 = 1000;
-    while scan < 1100i64 {
+    for scan in 1000i64..1100i64 {
         let _ = lru.put(scan, scan);
         let _ = s3.put(scan, scan);
-        scan = scan + 1i64;
     }
 
     -- Step 3: Count surviving hot working-set keys [0..15) in each cache!
     var lru_hits: usize = 0;
     var s3_hits: usize = 0;
-    i = 0;
-    while i < 15i64 {
+    for i in 0i64..15i64 {
         if lru.contains(i.ref) {
-            lru_hits = lru_hits + 1;
+            lru_hits += 1;
         }
         if s3.contains(i.ref) {
-            s3_hits = s3_hits + 1;
+            s3_hits += 1;
         }
-        i = i + 1i64;
     }
+
     -- Classic LRU is completely thrashed by the sequential scan (0/15 retained)!
     check(lru_hits == 0);
+
     -- S3-FIFO protects 100% of the hot working set (15/15 retained!) in Main while scan cycles in Small!
     check(s3_hits == 15);
 }
@@ -330,40 +300,20 @@ test s3_fifo_scan_resistance_beats_classic_lru {
 test lru_and_s3_fifo_custom_arena_allocator {
     var arena = ArenaAllocator.new();
     do {
-        var lru = LruCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(8) ! {
-            _ => {
-                check(false);
-                return;
-            },
-        };
-        var s3 = S3FifoCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(10) ! {
-            _ => {
-                check(false);
-                return;
-            },
-        };
+        var lru = LruCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(8).expect("valid cache operation");
+        var s3 = S3FifoCache<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(10).expect("valid cache operation");
 
         var evict_count: usize = 0;
         let ec_ptr = evict_count.ref;
-        var i: i64 = 0;
-        while i < 32i64 {
-            let _ = (lru.put_with_evict(i, i * 2i64))# {
-                on_evict<i64, i64>(_k, _v, _r) => {
-                    ec_ptr.* = ec_ptr.* + 1;
-                },
-            } ! {
-                _ => {
-                    check(false);
-                    return;
-                },
-            };
-            let _ = s3.put(i, i * 3i64) ! {
-                _ => {
-                    check(false);
-                    return;
-                },
-            };
-            i = i + 1i64;
+        for i in 0i64..32i64 {
+            let _ =
+                (lru.put_with_evict(i, i * 2i64))# {
+                    on_evict<i64, i64>(_k, _v, _r) => {
+                        ec_ptr.* += 1;
+                    },
+                }
+                    .expect("valid cache operation");
+            let _ = s3.put(i, i * 3i64).expect("valid cache operation");
         }
 
         check(lru.len() == 8);
