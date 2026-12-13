@@ -17,8 +17,13 @@ handles or mutate the module through foreign calls while using safe wrappers.
 
 `Context.integer` supports widths 1–64. `Module.function` accepts up to 32
 parameters with a common result and argument type. `Function.entry` reopens
-the same block. `Builder` checks operand ownership and rejects instructions
-after a return. It supports integer constants, addition, subtraction,
+the same block. `Builder` checks both operands against the current module and
+function before issuing an arithmetic instruction. The returned `Value` borrows
+the same module as the left operand. It survives dropping the builder, so the
+caller can resume the function with a new builder as in the example. A return
+closes the block for all builders.
+
+The API supports integer constants, addition, subtraction,
 multiplication and return. Verification reports malformed IR through
 `LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones
 the module before code generation. `ObjectEmitter.bytes()` borrows the native
@@ -41,4 +46,5 @@ clang packages/llvm_kit/examples/emit/caller.c target/weighted.o -o target/weigh
 
 The C caller checks positive and negative arguments. The rejection fixture
 `luna check packages/llvm_kit/tests/escape_context --sysroot library`
-should report E7306 when a module escapes its local context.
+should report E7306 twice, once for a module escaping a local context and
+once for an instruction escaping a local module despite a live context.

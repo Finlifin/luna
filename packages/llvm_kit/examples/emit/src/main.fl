@@ -1,5 +1,11 @@
-use llvm_kit.{Context, Llvm, LlvmErr, TargetMachine}
+use llvm_kit.{Context, Function, Llvm, LlvmErr, TargetMachine, Value}
 use std.io.IoErr;
+
+-- The caller can finish the function with a fresh builder.
+fn scale(f: Function, x: Value) -> &x !LlvmErr Value {
+    let builder = f.entry().builder();
+    builder.mul(x, f.constant(3u64))
+}
 
 fn emit() -> ![LlvmErr, IoErr] void {
     let lib = Llvm.system_library()!;
@@ -10,10 +16,10 @@ fn emit() -> ![LlvmErr, IoErr] void {
     let module = context.module("arithmetic")!;
     let i: llvm_kit.Type = context.integer(32u32)!;
     let weighted = module.function("weighted", i, 2u32)!;
-    let builder = weighted.entry().builder();
     let x = weighted.parameter(0u32)!;
     let y = weighted.parameter(1u32)!;
-    let scaled = builder.mul(x, weighted.constant(3u64))!;
+    let scaled = scale(weighted, x)!;
+    let builder = weighted.entry().builder();
     let total = builder.add(scaled, y)!;
     builder.ret(total)!;
     module.verify()!;

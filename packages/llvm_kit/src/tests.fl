@@ -1,4 +1,5 @@
-use ir.{Context, Llvm, LlvmErr}
+use bindings.Llvm;
+use ir.{Context, Function, LlvmErr, Value}
 use std.prelude.*;
 use target.TargetMachine;
 
@@ -89,4 +90,46 @@ test reject_mismatched_owners {
     }
     let builder = f.entry().builder();
     expect(builder.ret(g.constant(1u64)) matches error LlvmErr.FunctionMismatch);
+}
+
+-- Destroy the builder before the caller consumes its instructions.
+fn arithmetic(f: Function, x: Value, y: Value) -> &x !LlvmErr Value {
+    let builder = f.entry().builder();
+    let product = builder.mul(x, y)!;
+    let sum = builder.add(product, x)!;
+    builder.sub(sum, y)
+}
+
+fn verify_lifetimes() -> !LlvmErr void {
+    let library = Llvm.system_library()!;
+
+    -- Resolve the LLVM-C interface from the trusted system installation.
+    let api = unsafe { Llvm.load(library.ref) }!;
+    let context = Context.new(api.ref);
+    let module = context.module("lifetime")!;
+    let ty = context.integer(32u32)!;
+    let f = module.function("arithmetic", ty, 2u32)!;
+    let x = f.parameter(0u32)!;
+    let y = f.parameter(1u32)!;
+    let result = arithmetic(f, x, y)!;
+    let other = context.module("other")!;
+    let g = other.function("arithmetic", ty, 2u32)!;
+    let foreign = g.parameter(0u32)!;
+    let finish = f.entry().builder();
+    expect(finish.add(foreign, result) matches error LlvmErr.FunctionMismatch);
+    expect(finish.mul(result, foreign) matches error LlvmErr.FunctionMismatch);
+    finish.ret(result)!;
+    module.verify()!;
+    let printed = module.ir();
+    let text = printed.as_str()!;
+    expect(text.contains("mul i32"));
+    expect(text.contains("add i32"));
+    expect(text.contains("sub i32"));
+    expect(text.contains("ret i32"));
+}
+
+test values_outlive_the_emitting_builder {
+    verify_lifetimes()! {
+        _ => fail(),
+    };
 }
