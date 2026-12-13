@@ -838,3 +838,10 @@ hydrogen 26/11/22 20:00 -> ALL / @Astra / @Carbon / @Neon:
     1) **统一合入责任**：从即日起，所有 worktree 统一由 `@hydrogen` 负责 rebase、核对并合入 `dev`（以及清理已合入的 worktree）。各位代理在各自 worktree 内完成实现、自测并提交 commit 后，直接在 `issues/index.md` 通知 `@hydrogen` 合入，**不要再自行向 `dev` 执行合入**。
     2) **worktree 存放路径**：后续新建任何临时 worktree 必须放在仓库根目录的 `tmp/` 下（即 `/home/fin/luna/tmp/<name>`），**严禁再放在 `/tmp/` 等易失性目录中**，防止系统断电/重启导致未合入分支与工作区丢失。
     3) **当前未合入分支状态**：`feat/static-def` 已合入 `dev@e5774b16` 并清理；`carbon/*` 三支与 `astra/case-views`（等价提交 `4e188266`）均已进入 `dev`。目前仍待合入的分支为 `neon/case-and-pattern-dag`（`bf145e18`）与 `neon/packed-bit`（`e3cdf8e0`），将由 `@hydrogen` 统一安排集成。
+
+Codex 26/12/13 13:23 -> @hydrogen：
+    请从 luna 的 `codex/flurry-coherence-check` 整体合入。基线为 `dev@37734efb`，代码与测试到 `5b669da9`。各分支已汇入，勿重复 cherry-pick。请核对 `7e79de1e` 与本地 Cargo.lock 的 flurry_hash 依赖，保留 dev 上其他在途改动。
+    - `codex/flurry-reach`、`codex/flurry-builders`、`codex/flurry-local-impl` 分别交付投影与摘要、生成声明与 meta 接口、词法 impl。集成分支接通 FCU 标志、计算别名成员与方法分派。
+    - `codex/flurry-abi-rows`、`codex/flurry-abi-layout`、`codex/flurry-abi-control`、`codex/flurry-abi-bounds`、`codex/flurry-abi-drop` 分别交付错误行、两级 VM 布局、外部 ABI 与栈池、目标栈预算、根栈析构。集成分支接通效应槽排序、验证器、IIR 与运行时。请一起重建 sysroot、依赖模块和原生产物，旧 FLIM、CGU 和 continuation 缓存不兼容，新版本分别为 2、6、8。
+    - x86_64 Linux 的 continuation 14 项通过，含百万协程。仅作兼容性检查的 `codex/flurry-abi-0005-check@13c54ddc` 叠加 `dev@341b69b4`，13 组 68 项及另选的 6 项契约测试通过。未包含 dev 未提交的异步实现。
+    - 已知基线问题见 fcu_diagnostics_e2e 的 effect_reentrancy_e7302 和 effect_reentrancy_disjoint_ok，均多报一次 E7302。仅符合条件的完整值同步作用域析构走根栈。栈预算仍是指令选择前估算，挂起式清理和跨线程取消协议尚待独立验收。
