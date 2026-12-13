@@ -1,0 +1,100 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use fixed_point.{Direction, Solution}
+use graph_kit.{Csr, Graph}
+use queue.{FlowErr, Worklist}
+
+fn cycle() -> Csr {
+    var g = Graph<usize, usize>.new();
+    for i in 0usize..5usize {
+        let _ = g.add_node(i);
+    }
+    for i in 0usize..3usize {
+        let _ = g.add_edge(i, i + 1usize, 1usize)! {
+            _ => std.process.abort(),
+        }
+    }
+    let _ = g.add_edge(2usize, 1usize, 1usize)! {
+        _ => std.process.abort(),
+    }
+    g.csr()
+}
+
+test fifo {
+    var q = Worklist.new(2usize);
+    for i in 0usize..10usize {
+        check(q.schedule(1usize).unwrap());
+        check(not q.schedule(1usize).unwrap());
+        check(q.schedule(0usize).unwrap());
+        check(q.pop().contains(1usize));
+        check(q.pop().contains(0usize));
+        check(q.pop().is_none());
+    }
+    check(q.schedule(2usize) matches error FlowErr.UnknownNode);
+}
+
+fn combine(a: bool, b: bool) -> bool = a or b;
+fn empty_seed(v: usize) -> bool = false;
+
+test forward_reachability {
+    let graph = cycle();
+    var solution = Solution<bool>.new(graph.len(), false);
+    let entry = 2usize;
+    let steps = solution.solve(graph.ref, Direction.forward, |v| v == entry, combine, |v, x| x).unwrap();
+    check(steps > graph.len());
+    check(solution.before(1usize).contains(true));
+    check(solution.after(3usize).contains(true));
+    check(solution.after(0usize).contains(false));
+    check(solution.after(4usize).contains(false));
+}
+
+-- The variable is used at node 3 and redefined at 1. A definition
+-- kills the old value even though the loop successor requires it.
+test backward_liveness {
+    let graph = cycle();
+    var solution = Solution<bool>.new(graph.len(), false);
+    let _ = solution.solve(graph.ref, Direction.backward, empty_seed, combine, |v, live| v == 3usize or (v != 1usize and live)).unwrap();
+    check(solution.before(3usize).contains(true));
+    check(solution.after(3usize).contains(false));
+    check(solution.before(2usize).contains(true));
+    check(solution.after(1usize).contains(true));
+    check(solution.before(1usize).contains(false));
+    check(solution.before(0usize).contains(false));
+}
+
+test divergence_and_restart {
+    var g = Graph<usize, usize>.new();
+    let v = g.add_node(0usize);
+    let _ = g.add_edge(v, v, 1usize)! {
+        _ => std.process.abort(),
+    }
+    let graph = g.csr();
+    var solution = Solution<bool>.new(1usize, false);
+    check(solution.solve(graph.ref, Direction.forward, empty_seed, combine, |v, x| not x, .max_steps = 8usize) matches error FlowErr.IterationLimit);
+    check(solution.after(v).is_none());
+    check(solution.solve(graph.ref, Direction.forward, empty_seed, combine, |v, x| x).unwrap() == 1usize);
+    check(solution.after(v).contains(false));
+    let larger = cycle();
+    check(solution.solve(larger.ref, Direction.forward, empty_seed, combine, |v, x| x) matches error FlowErr.WrongSize);
+    check(not solution.converged());
+}
+
+test oom {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        check(Solution<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new(12usize, 0usize) matches error AllocErr.OutOfMemory);
+    }
+    check(arena.live_allocations() == 0usize);
+}

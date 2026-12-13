@@ -1,0 +1,101 @@
+use graph_kit.Csr;
+use queue.{FlowErr, Worklist}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum Direction {
+    forward,
+    backward,
+}
+
+derive Clone, Copy, Eq, Debug for Direction;
+
+pub struct Solution
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    work: Worklist<.A = A, .allocator = allocator>,
+    incoming: Vec<T, .A = A, .allocator = allocator>,
+    outgoing: Vec<T, .A = A, .allocator = allocator>,
+    bottom: T,
+    converged: bool,
+}
+
+impl Solution<T, .A = A, .allocator = alloc>
+where
+    T :- Copy + Eq,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_new(n: usize, bottom: T) -> !AllocErr Self {
+        let work = Worklist<.A = A, .allocator = alloc>.try_new(n)!;
+        var incoming = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var outgoing = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            incoming.try_push(bottom)!;
+            outgoing.try_push(bottom)!;
+        }
+        Self { work: work, incoming: incoming, outgoing: outgoing, bottom: bottom, converged: false }
+    }
+
+    pub fn new(n: usize, bottom: T) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n, bottom));
+
+    pub fn converged(*self) -> bool = self.converged.*;
+
+    pub fn before(*self, node: usize) -> ?T {
+        return null while not self.converged();
+        self.incoming.get(node)
+    }
+
+    pub fn after(*self, node: usize) -> ?T {
+        return null while not self.converged();
+        self.outgoing.get(node)
+    }
+
+    pub fn solve(
+        *self,
+        graph: *Csr<.A = G, .allocator = ga>,
+        direction: Direction,
+        seed: %s fn(usize) -> T,
+        join: %j fn(T, T) -> T,
+        transfer: %f fn(usize, T) -> T,
+        .max_steps: usize = usize.MAX,
+    ) -> !FlowErr usize where G :- Allocator, quote ga: lift *G, s: Type.vars.Closure, j: Type.vars.Closure, f: Type.vars.Closure {
+        self.converged.* = false;
+        let n = graph.len();
+        return error FlowErr.WrongSize while n != self.incoming.len();
+        self.work.clear();
+        let backward = direction == Direction.backward;
+        for i in 0usize..n {
+            self.incoming[i].* = self.bottom.*;
+            self.outgoing[i].* = self.bottom.*;
+            let node = if backward { n - 1usize - i } else { i }
+            let _ = self.work.schedule(node)!;
+        }
+        var steps = 0usize;
+        while self.work.pop() is v? do {
+            return error FlowErr.IterationLimit while steps == max_steps;
+            steps += 1usize;
+            var fact = seed(v);
+            for i in 0usize..graph.degree(v, .reverse = not backward).unwrap() {
+                let w = graph.neighbor(v, i, .reverse = not backward).unwrap();
+                let previous = if backward { self.incoming[w].* } else { self.outgoing[w].* }
+                fact = join(fact, previous);
+            }
+            let result = transfer(v, fact);
+            let old = if backward { self.incoming[v].* } else { self.outgoing[v].* }
+            self.incoming[v].* = if backward { result } else { fact }
+            self.outgoing[v].* = if backward { fact } else { result }
+            continue while old == result;
+            for i in 0usize..graph.degree(v, .reverse = backward).unwrap() {
+                let w = graph.neighbor(v, i, .reverse = backward).unwrap();
+                let _ = self.work.schedule(w)!;
+            }
+        }
+        self.converged.* = true;
+        steps
+    }
+}
