@@ -29,7 +29,7 @@ use fcu_ptc::{Budget as PtcBudget, FcuPtcWorld, Formula, QueryOutcome};
 use fcu_tyres::{
     Budget as TyBudget, CapabilityEnv, FcuPtcAdapter, ImplQueryContext, ImplSelection, QueryPhase,
     UnifyOptions, collect_unresolved_metas, decode_decl_slice, decode_param_decls, freeze_type_ref,
-    resolve_inherent_members, select_impl_driving, unify_with_ptc,
+    select_impl_driving, unify_with_ptc,
 };
 use pattern_automata::MatchArm as PaMatchArm;
 use semantic_pool::{Primitive, RuntimeAtom, TermData, TermKey, subst_term};
@@ -45,6 +45,7 @@ use crate::hir_repr::{
     OwnedFileHir, OwnedLit, OwnedObjectEntry, OwnedPatId, OwnedPatternArm, OwnedPatternKind,
     OwnedUnOp,
 };
+use crate::impl_scope::{inherent_members, select_inherent_member};
 use crate::locals::LocalSlotFlags;
 use crate::norm_cont::{
     DeferredGoalKind, DeferredResidual, DeferredResidualKind, GoalId, WaitKey,
@@ -507,6 +508,7 @@ fn elaborate_expr_guarded(
                 let src_inf = elab.inf.frozen(src_ty);
                 let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), src_inf);
                 let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr_decl, head);
+                cands.extend(elab.local_impl_overlay.candidates(tr_decl, head));
                 cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr_decl));
                 for impl_decl in cands {
                     let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
@@ -873,6 +875,29 @@ fn elaborate_expr_guarded(
             let e = elab.body.emit_unit(ty, range);
             Ok((e, ty))
         }
+        OwnedExprKind::Item(decl) => {
+            if elab.pt.fcu.decls.meta(*decl).is_some_and(|meta| {
+                meta.kind == DeclKind::Impl && meta.flags.contains(DeclFlags::IS_LOCAL_IMPL)
+            }) {
+                crate::impl_scope::install(exec, elab, *decl, span)?;
+                if matches!(
+                    file.item_for_decl(*decl).map(|it| &it.kind),
+                    Some(crate::hir_repr::OwnedItemKind::Derive { .. })
+                ) {
+                    for target in &file.items {
+                        if target.parent_decl == Some(*decl)
+                            && matches!(target.kind, crate::hir_repr::OwnedItemKind::Derive { .. })
+                        {
+                            crate::impl_scope::install(exec, elab, target.decl_id, span)?;
+                        }
+                    }
+                }
+            }
+            Ok((
+                elab.emit_void_unit(span),
+                TypeRef::from_closed(TermId::VOID),
+            ))
+        }
         OwnedExprKind::Block(blk) => elaborate_block(exec, elab, file, blk, expected),
         OwnedExprKind::UnsafeBlock(blk) => {
             let prev = elab.modal;
@@ -884,7 +909,14 @@ fn elaborate_expr_guarded(
             Ok((e, ty))
         }
         OwnedExprKind::ComptimeBlock(blk) => {
-            elaborate_comptime_block_expr(exec, elab, file, blk, expected, span)
+            // A successful comptime statement introduces definitions into the
+            // surrounding loose environment at this point, never before it.
+            let mark = elab.local_impl_overlay.checkpoint();
+            let result = elaborate_comptime_block_expr(exec, elab, file, blk, expected, span);
+            if result.is_err() {
+                elab.local_impl_overlay.rollback(mark);
+            }
+            result
         }
         OwnedExprKind::Let(decl) => {
             let ann_ty = match decl.ty {
@@ -3640,6 +3672,19 @@ fn elaborate_block(
     blk: &OwnedBlock,
     expected: Option<TypeRef>,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    let mark = elab.local_impl_overlay.checkpoint();
+    let result = elaborate_block_contents(exec, elab, file, blk, expected);
+    elab.local_impl_overlay.rollback(mark);
+    result
+}
+
+fn elaborate_block_contents(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    blk: &OwnedBlock,
+    expected: Option<TypeRef>,
+) -> ElabResult<(ExprId, TypeRef)> {
     elab.locals.push_scope();
     let mut stmts = SmallVec::<[ExprId; 8]>::with_capacity(blk.stmts.len());
     for &s in &blk.stmts {
@@ -4248,7 +4293,7 @@ fn elaborate_comptime_block_expr(
     std::mem::swap(&mut elab.body, &mut ct_builder);
     std::mem::swap(&mut elab.locals, &mut ct_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut ct_expr_handles);
-    let blk_res = elaborate_block(exec, elab, file, blk, expected);
+    let blk_res = elaborate_block_contents(exec, elab, file, blk, expected);
     std::mem::swap(&mut elab.expr_code_handles, &mut ct_expr_handles);
     std::mem::swap(&mut elab.locals, &mut ct_locals);
     std::mem::swap(&mut elab.body, &mut ct_builder);
@@ -4296,6 +4341,7 @@ fn elaborate_comptime_block_expr(
 
     let ct_body = Arc::new(ct_builder.finish(root));
 
+    let start = elab.staged_synth.checkpoint();
     let term_val = {
         let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
         let mut diags = Vec::new();
@@ -4326,6 +4372,7 @@ fn elaborate_comptime_block_expr(
                 TermId::ANY_TYPE
             }
             Err(vm_err) => {
+                elab.staged_synth.rollback(start);
                 if !elab.undo.in_speculative_probe() {
                     let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
                     let diag = elab.emit_error(
@@ -4340,6 +4387,7 @@ fn elaborate_comptime_block_expr(
         }
     };
 
+    let term_val = crate::impl_scope::commit_generated(exec, elab, start, term_val, span)?;
     let frozen_val = TypeRef::from_closed(term_val);
     let e = if ty.core == TermId::TYPE {
         elab.body.emit_type_value(frozen_val, ty, range)
@@ -6664,15 +6712,12 @@ fn elaborate_effect_handle_expr(
         let enter_sym = elab.intern_sym("enter");
         let id_sym = elab.intern_sym("id");
         let finish_sym = elab.intern_sym("finish");
-        let enter_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, enter_sym)
-            .into_iter()
-            .next();
-        let id_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, id_sym)
-            .into_iter()
-            .next();
-        let finish_m = resolve_inherent_members(elab.pt, &elab.inf, guard_inf, finish_sym)
-            .into_iter()
-            .next();
+        let candidates = inherent_members(elab, guard_inf, enter_sym);
+        let enter_m = select_inherent_member(exec, elab, &candidates, guard_ty.core, span)?;
+        let candidates = inherent_members(elab, guard_inf, id_sym);
+        let id_m = select_inherent_member(exec, elab, &candidates, guard_ty.core, span)?;
+        let candidates = inherent_members(elab, guard_inf, finish_sym);
+        let finish_m = select_inherent_member(exec, elab, &candidates, guard_ty.core, span)?;
         if let (Some(enter_decl), Some(id_decl), Some(finish_decl)) = (enter_m, id_m, finish_m) {
             let void_ty = TypeRef::from_closed(TermId::VOID);
             let prev_h = elab.handled_effect_ops.len();
@@ -8696,9 +8741,9 @@ fn elaborate_index_expr(
         );
     let idx_sym = elab.intern_sym("index");
     let inner_inf = elab.inf.frozen(TypeRef::new(inner_core, base_ty.env));
-    let inherent = resolve_inherent_members(elab.pt, &elab.inf, inner_inf, idx_sym);
+    let inherent = inherent_members(elab, inner_inf, idx_sym);
     let index_method = if args.len() == 1 {
-        select_inherent_member(exec, elab, &inherent, inner_core).or_else(|| {
+        select_inherent_member(exec, elab, &inherent, inner_core, span)?.or_else(|| {
             if !is_comptime {
                 find_trait_method_for_receiver(exec, elab, inner_inf, idx_sym)
             } else {
@@ -9641,8 +9686,8 @@ fn elaborate_call_expr(
             }
 
             let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
-            let inherent = resolve_inherent_members(elab.pt, &elab.inf, target_inf, method_sym);
-            let inherent_method = select_inherent_member(exec, elab, &inherent, target_ty);
+            let inherent = inherent_members(elab, target_inf, method_sym);
+            let inherent_method = select_inherent_member(exec, elab, &inherent, target_ty, span)?;
             // Builtin safe & pure checked constructor `PatternEnum.try_from(raw) -> ?PatternEnum`
             // for discrete-tag / bit-pattern enums (higher priority than blanket `TryFrom` trait,
             // lower priority than an explicit inherent `impl E { fn try_from(...) }`).
@@ -10240,8 +10285,8 @@ fn elaborate_call_expr(
                 }
             }
             let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
-            let inherent = resolve_inherent_members(elab.pt, &elab.inf, search_inf, method_sym);
-            if let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty) {
+            let inherent = inherent_members(elab, search_inf, method_sym);
+            if let Some(m) = select_inherent_member(exec, elab, &inherent, search_ty, span)? {
                 target_method = Some(m);
                 break;
             }
@@ -14768,6 +14813,7 @@ fn resolve_and_eval_implicit_passing(
     if target_ty != TermId::ANY_TYPE {
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
         let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), target_inf);
+        candidates.extend(elab.local_impl_overlay.candidates(imp_trait, head));
         for c in elab.pt.fcu.impl_index.lookup_bucket(imp_trait, head) {
             if !candidates.contains(&c) {
                 candidates.push(c);
@@ -15446,7 +15492,7 @@ fn try_eval_variadic_comptime_call(
     else {
         return Ok(None);
     };
-    let mut staged = comptime_vm::StagedSynthDefs::new(elab.unit, elab.pkg, elab.file, elab.module);
+    let start = elab.staged_synth.checkpoint();
     let mut vm_diags = Vec::new();
     let vm_res = {
         let mut host =
@@ -15455,24 +15501,15 @@ fn try_eval_variadic_comptime_call(
             &mut host,
             elab.unit,
             comptime_vm::VmBudget::default(),
-            &mut staged,
+            &mut elab.staged_synth,
             &mut vm_diags,
         );
         vm.eval_body(&spec_body, &vm_args)
     };
     match vm_res {
         Ok(val_term) => {
-            let commit = staged.commit_to_fcu(elab.pt.fcu, elab.tid());
-            let committed_term = if commit.staged_to_committed.is_empty() {
-                val_term
-            } else {
-                crate::executor::remap_staged_decls_in_term(
-                    elab.pool(),
-                    elab.tid(),
-                    val_term,
-                    &commit.staged_to_committed,
-                )
-            };
+            let committed_term =
+                crate::impl_scope::commit_generated(exec, elab, start, val_term, span)?;
             let e = elab.body.emit_comptime_value(
                 TypeRef::from_closed(committed_term),
                 final_ret,
@@ -15481,6 +15518,7 @@ fn try_eval_variadic_comptime_call(
             Ok(Some((e, final_ret)))
         }
         Err(vm_err) => {
+            elab.staged_synth.rollback(start);
             if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
                 let fn_name = meta
                     .map(|m| elab.pool().sym_str(m.name).to_string())
@@ -15524,7 +15562,7 @@ fn try_eval_runtime_comptime_call(
         }
         vm_args.push(comptime_vm::VmVal::term(t));
     }
-    let mut staged = comptime_vm::StagedSynthDefs::new(elab.unit, elab.pkg, elab.file, elab.module);
+    let start = elab.staged_synth.checkpoint();
     let mut vm_diags = Vec::new();
     let vm_res = {
         let mut host =
@@ -15533,24 +15571,15 @@ fn try_eval_runtime_comptime_call(
             &mut host,
             elab.unit,
             comptime_vm::VmBudget::default(),
-            &mut staged,
+            &mut elab.staged_synth,
             &mut vm_diags,
         );
         vm.call_decl(decl, &vm_args)
     };
     match vm_res {
         Ok(val_term) => {
-            let commit = staged.commit_to_fcu(elab.pt.fcu, elab.tid());
-            let committed_term = if commit.staged_to_committed.is_empty() {
-                val_term
-            } else {
-                crate::executor::remap_staged_decls_in_term(
-                    elab.pool(),
-                    elab.tid(),
-                    val_term,
-                    &commit.staged_to_committed,
-                )
-            };
+            let committed_term =
+                crate::impl_scope::commit_generated(exec, elab, start, val_term, span)?;
             let e = elab.body.emit_comptime_value(
                 TypeRef::from_closed(committed_term),
                 final_ret,
@@ -15559,6 +15588,7 @@ fn try_eval_runtime_comptime_call(
             Ok(Some((e, final_ret)))
         }
         Err(vm_err) => {
+            elab.staged_synth.rollback(start);
             if !elab.undo.in_speculative_probe()
                 && !elab.in_symbolic_inline_fallback
                 && !elab.in_const_eval_probe
@@ -15836,8 +15866,8 @@ fn elaborate_projection_inner(
             }
         }
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
-        let inherent = resolve_inherent_members(elab.pt, &elab.inf, target_inf, field_sym);
-        let assoc_decl = select_inherent_member(exec, elab, &inherent, target_ty)
+        let inherent = inherent_members(elab, target_inf, field_sym);
+        let assoc_decl = select_inherent_member(exec, elab, &inherent, target_ty, span)?
             .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, field_sym));
         if let Some(member_decl) = assoc_decl {
             return elaborate_decl_ref(exec, elab, member_decl, expected, span);
@@ -17612,7 +17642,7 @@ fn check_binary_op_types(
             }
             let sym = elab.intern_sym(method_name);
             let ty_inf = elab.inf.frozen(TypeRef::from_closed(ty));
-            !resolve_inherent_members(elab.pt, &elab.inf, ty_inf, sym).is_empty()
+            !inherent_members(elab, ty_inf, sym).is_empty()
                 || find_trait_method_for_receiver(exec, elab, ty_inf, sym).is_some()
         };
     let op_str = match op {
@@ -19909,9 +19939,8 @@ fn elaborate_for_impl(
     }
     let next_sym = elab.intern_sym("next");
     let recv_inf = elab.inf.frozen(iter_ty);
-    let next_decl = resolve_inherent_members(elab.pt, &elab.inf, recv_inf, next_sym)
-        .first()
-        .copied()
+    let candidates = inherent_members(elab, recv_inf, next_sym);
+    let next_decl = select_inherent_member(exec, elab, &candidates, iter_ty.core, span)?
         .or_else(|| find_trait_method_for_receiver(exec, elab, recv_inf, next_sym));
 
     if let Some(next_m) = next_decl {
@@ -21605,6 +21634,7 @@ pub(crate) fn find_trait_method_for_receiver(
                 // `recv_inf` for phase-compatible candidates!
                 let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
                 let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
+                cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
                 if cands.is_empty() {
                     cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
                 }
@@ -21810,6 +21840,7 @@ pub(crate) fn find_specific_trait_method_for_receiver(
         ImplSelection::Pending { .. } if used_fresh_trait_args => {
             let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
             let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
+            cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
             if cands.is_empty() {
                 cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
             }
@@ -22434,38 +22465,6 @@ fn extract_callable_sig(
             _ => return (SmallVec::new(), cur),
         }
     }
-}
-
-/// Select the best matching inherent member from `candidates` for `subject_ty`:
-/// 1. Exact subject match (`impl Mask<4>` over `impl Mask<2>`, `impl BitVec<8>` over `impl BitVec<1>`).
-/// 2. Parametric/generic impl block (`impl Mask<N>` for `Mask<4>`).
-/// 3. Fallback to first candidate.
-fn select_inherent_member(
-    exec: &FcuElabExecutor,
-    elab: &mut UnitElab<'_, '_, '_>,
-    candidates: &[DeclId],
-    subject_ty: TermId,
-) -> Option<DeclId> {
-    if candidates.len() <= 1 {
-        return candidates.first().copied();
-    }
-    let mut generic_fallback: Option<DeclId> = None;
-    for &cand in candidates {
-        let Some(parent_impl) = elab.pt.fcu.decls.meta(cand).and_then(|m| m.parent.get()) else {
-            continue;
-        };
-        if let Ok(hdr) = elab.pt.ensure_impl_header(parent_impl, exec).copied() {
-            if hdr.subject == subject_ty {
-                return Some(cand);
-            }
-            if generic_fallback.is_none()
-                && term_contains_symbolic_binder(elab.pool(), hdr.subject, 0)
-            {
-                generic_fallback = Some(cand);
-            }
-        }
-    }
-    generic_fallback.or_else(|| candidates.first().copied())
 }
 
 fn is_integer_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {

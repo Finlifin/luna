@@ -15,6 +15,7 @@ pub mod executor;
 pub mod exprs;
 pub mod flimg_codec;
 pub mod hir_repr;
+mod impl_scope;
 pub mod ingest;
 pub mod locals;
 pub mod nominals;
