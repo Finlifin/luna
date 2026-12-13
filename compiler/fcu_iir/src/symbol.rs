@@ -504,3 +504,77 @@ pub fn validate_definitions(units: &[IirUnit]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Lifted code is scoped to its parent contract. Count only sibling sites of
+/// the same kind so inserting an unrelated expression cannot rename them.
+pub(crate) enum Helper<'a> {
+    Closure(crate::IirId),
+    Handler {
+        site: crate::IirId,
+        index: usize,
+        capturing: bool,
+    },
+    Computation(crate::IirId),
+    Cleanup(&'a str),
+}
+
+pub(crate) fn helper(fcu: &Fcu, u: &IirUnit, helper: Helper<'_>) -> String {
+    let mut path = View::default();
+    if let Some(meta) = fcu.decls.meta(u.key.decl) {
+        parts(fcu, u.key.decl, &mut path);
+        path.segment('L', fcu.pool.sym_str(meta.name));
+    } else {
+        path.segment('P', "builtin");
+    }
+    let mut fields = vec![u.link_digest];
+    let (tag, role, leaf, site) = match helper {
+        Helper::Closure(id) => ('C', "closure", "closure", Some(id)),
+        Helper::Handler {
+            site,
+            index,
+            capturing,
+        } => {
+            fields.push(atom(index.to_string()));
+            (
+                'E',
+                if capturing {
+                    "capturing-handler"
+                } else {
+                    "direct-handler"
+                },
+                "effect",
+                Some(site),
+            )
+        }
+        Helper::Computation(id) => ('E', "computation", "effect", Some(id)),
+        Helper::Cleanup(owner) => {
+            fields.push(atom(owner));
+            ('T', "osdc-cleanup", "thunk", None)
+        }
+    };
+    if let Some(id) = site {
+        let op = u.ops[id.index()].0;
+        let ordinal = u.ops[..id.index()].iter().filter(|o| o.0 == op).count();
+        fields.push(atom(ordinal.to_string()));
+        fields.push(term(fcu, u.tys[id.index()].core));
+        path.segment('L', &format!("{role}{ordinal}"));
+    }
+    let mut av = View::default();
+    preview(fcu, &fcu.pool.term_slice(u.key.type_args), &mut av);
+    path.finish(tag, leaf, &av, full_digest(node(role, &fields)))
+}
+
+pub(crate) fn dynamic_drop(fcu: &Fcu, interface: DeclId) -> Result<String, crate::EmitError> {
+    let m = fcu
+        .decls
+        .meta(interface)
+        .ok_or_else(|| crate::EmitError::MalformedUnit("missing dynamic drop interface".into()))?;
+    let mut path = View::default();
+    let mut owner = parts(fcu, interface, &mut path);
+    path.segment('T', fcu.pool.sym_str(m.name));
+    owner.push(decl_digest(fcu, interface));
+    let mut args = View::default();
+    args.arguments(0);
+    let digest = full_digest(node("dyn-drop", &[target(fcu), node("owner", &owner)]));
+    Ok(path.finish('D', "drop", &args, digest))
+}

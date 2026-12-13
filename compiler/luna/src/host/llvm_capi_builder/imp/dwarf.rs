@@ -121,6 +121,12 @@ impl Session {
         })
     }
 
+    pub(super) fn clear_builder(&self, builder: LLVMBuilderRef) {
+        unsafe {
+            (self.api.set_location)(builder, null_mut());
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.scopes.clear();
         self.scope = null_mut();
@@ -153,9 +159,16 @@ impl Session {
         unsafe { (self.api.scalar)(self.di, name.as_ptr().cast(), name.len(), bits, encoding, 0) }
     }
 
-    pub(super) fn function(&mut self, fcu: &Fcu, u: &IirUnit, value: LLVMValueRef) {
+    pub(super) fn function(
+        &mut self,
+        fcu: &Fcu,
+        u: &IirUnit,
+        value: LLVMValueRef,
+        lifted: Option<(&str, u32)>,
+    ) {
         self.clear();
-        self.start = function_start(fcu, u);
+        let (symbol, start) = lifted.unwrap_or_else(|| (&u.symbol, function_start(fcu, u)));
+        self.start = start;
         let Some((path, line, _)) = self.sources.lookup(self.start) else {
             return;
         };
@@ -178,16 +191,15 @@ impl Session {
                 )
             }
         });
-        let symbol = &u.symbol;
         let name = fcu_iir::fl3::decode(symbol)
             .map(|s| s.name)
             .unwrap_or_else(|_| {
                 fcu.cold_meta
                     .decl_path(u.key.decl)
-                    .unwrap_or_else(|| symbol.clone())
+                    .unwrap_or_else(|| symbol.to_owned())
             });
         let mut tys = Vec::new();
-        if self.full {
+        if self.full && lifted.is_none() {
             tys.push(self.ty(fcu, u.return_ty.core));
             tys.extend(u.params.iter().map(|p| self.ty(fcu, p.ty.core)));
         }
@@ -232,7 +244,7 @@ impl Session {
                 0,
                 1,
                 line,
-                0,
+                if lifted.is_some() { 1 << 6 } else { 0 }, // LLVMDIFlagArtificial
                 self.optimized,
             );
             (api.attach)(value, self.scope);

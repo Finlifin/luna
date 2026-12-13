@@ -64,7 +64,7 @@ impl DebugOptions {
         let mut plan = plan.clone();
         for cgu in &mut plan.cgus {
             let mut h = Sha256::new();
-            h.update(b"luna.dwarf.v2");
+            h.update(b"luna.dwarf.v3");
             h.update(&cgu.cache_key.0);
             h.update_bool(self.level == DebugLevel::Full);
             for &idx in &cgu.unit_indices {

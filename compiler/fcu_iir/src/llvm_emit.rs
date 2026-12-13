@@ -25,6 +25,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
 
 use crate::cgu::{CguArtifactKind, CguDescriptor};
+use crate::symbol::{Helper, helper};
 use crate::unit::{
     CallConv, IirId, IirInstView, IirUnit, InlineHint, PointerParamAttrs, ScalarCmpOp,
 };
@@ -216,7 +217,16 @@ pub trait LlvmBuilderSink {
 
     fn end_module(&mut self);
 
-    fn debug_function(&mut self, _fcu: &Fcu, _unit: &IirUnit, _func: LlvmFnId) {}
+    fn debug_function(
+        &mut self,
+        _fcu: &Fcu,
+        _unit: &IirUnit,
+        _func: LlvmFnId,
+        _lifted: Option<(&str, u32)>,
+    ) {
+    }
+
+    fn debug_end_function(&mut self) {}
 
     fn debug_location(&mut self, _pos: u32) -> u32 {
         0
@@ -1473,7 +1483,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             .sink
             .define_fn(&unit.symbol, unit.link_attrs.abi, &param_tys, ret_ty);
         self.fn_cache.insert(unit.symbol.clone(), func);
-        self.sink.debug_function(self.fcu, unit, func);
+        self.sink.debug_function(self.fcu, unit, func, None);
 
         // Attach ALL certified function attributes directly from `FnVerificationSummary`!
         self.attach_certified_fn_attrs(func, unit);
@@ -1611,6 +1621,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.build_ret_void();
         }
 
+        self.sink.debug_end_function();
+
         // Emit all lifted closures, direct effect handlers, capturing continuation
         // bodies/handlers, and cold OSDCU drop thunks discovered inside `unit`.
         let mut pending = std::mem::take(&mut fn_ctx.pending_closures);
@@ -1628,6 +1640,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let cl_fn =
                     self.sink
                         .define_fn(&cl.symbol, CallConv::FlurryFast, &cl.param_tys, cl.ret_ty);
+                self.sink.debug_function(
+                    self.fcu,
+                    unit,
+                    cl_fn,
+                    Some((&cl.symbol, unit.span(cl.body).start)),
+                );
                 self.sink.add_fn_attr(cl_fn, LlvmFnAttr::NoUnwind);
                 let cl_entry = self.sink.append_block(cl_fn, "entry");
                 self.sink.position_at_end(cl_entry);
@@ -1767,6 +1785,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let hdl_fn =
                     self.sink
                         .define_fn(&hdl.symbol, CallConv::C, &hdl.param_tys, hdl.ret_ty);
+                self.sink.debug_function(
+                    self.fcu,
+                    unit,
+                    hdl_fn,
+                    Some((
+                        &hdl.symbol,
+                        hdl.arms.first().map_or(0, |a| unit.span(a.body).start),
+                    )),
+                );
                 self.sink.add_fn_attr(hdl_fn, LlvmFnAttr::NoUnwind);
                 let hdl_entry = self.sink.append_block(hdl_fn, "entry");
                 self.sink.position_at_end(hdl_entry);
@@ -2106,6 +2133,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &[ptr_ty, ptr_ty, ptr_ty],
                     ptr_ty,
                 );
+                self.sink.debug_function(
+                    self.fcu,
+                    unit,
+                    body_fn,
+                    Some((&cap_body.symbol, unit.span(cap_body.computation).start)),
+                );
                 self.sink.add_fn_attr(body_fn, LlvmFnAttr::NoUnwind);
                 let body_entry = self.sink.append_block(body_fn, "entry");
                 self.sink.position_at_end(body_entry);
@@ -2201,6 +2234,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     CallConv::C,
                     &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty],
                     ptr_ty,
+                );
+                self.sink.debug_function(
+                    self.fcu,
+                    unit,
+                    hdl_fn,
+                    Some((
+                        &cap_hdl.symbol,
+                        cap_hdl.arms.first().map_or(0, |a| unit.span(a.body).start),
+                    )),
                 );
                 self.sink.add_fn_attr(hdl_fn, LlvmFnAttr::NoUnwind);
                 let hdl_entry = self.sink.append_block(hdl_fn, "entry");
@@ -2484,6 +2526,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 pending_osdc_thunks.extend(hdl_ctx.pending_osdc_thunks);
             }
 
+            self.sink.debug_end_function();
             while let Some(thunk) = pending_osdc_thunks.pop() {
                 self.emit_osdc_thunk(unit, &thunk)?;
             }
@@ -4627,7 +4670,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     self.lower_type(ret_term)
                 };
-                let cl_sym = format!("{}_cl_{}", ctx.unit.symbol, id.0);
+                let cl_sym = helper(self.fcu, ctx.unit, Helper::Closure(id));
                 let cl_fn = self.sink.declare_external_fn(
                     &cl_sym,
                     CallConv::FlurryFast,
@@ -5501,7 +5544,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }) {
                                 arg_terms.pop();
                             }
-                            let hdl_sym = format!("{}_cap_hdl_{}_{}", ctx.unit.symbol, id.0, hi);
+                            let hdl_sym = helper(
+                                self.fcu,
+                                ctx.unit,
+                                Helper::Handler {
+                                    site: id,
+                                    index: hi,
+                                    capturing: true,
+                                },
+                            );
                             let hdl_fn = self.sink.declare_external_fn(
                                 &hdl_sym,
                                 CallConv::C,
@@ -5565,7 +5616,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             } else {
                                 self.lower_type(ret_term)
                             };
-                            let hdl_sym = format!("{}_eff_{}_{}", ctx.unit.symbol, id.0, hi);
+                            let hdl_sym = helper(
+                                self.fcu,
+                                ctx.unit,
+                                Helper::Handler {
+                                    site: id,
+                                    index: hi,
+                                    capturing: false,
+                                },
+                            );
                             let hdl_fn = self.sink.declare_external_fn(
                                 &hdl_sym,
                                 CallConv::C,
@@ -5817,7 +5876,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 // via `flurry_cap_run_with_handlers`.
                 let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
                 let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
-                let body_sym = format!("{}_cap_body_{}", ctx.unit.symbol, id.0);
+                let body_sym = helper(self.fcu, ctx.unit, Helper::Computation(id));
                 let body_fn = self.sink.declare_external_fn(
                     &body_sym,
                     CallConv::C,
@@ -6205,7 +6264,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::DropTraitObject { local, interface } => {
                 self.emit_osdc_clear_drop_live(ctx, local, None);
-                let sym = format!("_FL_dyn_drop_{}", interface.0);
+                let sym = crate::symbol::dynamic_drop(self.fcu, interface)?;
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
                 let fid = if let Some(&f) = self.fn_cache.get(&sym) {
@@ -8935,7 +8994,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         // Pre-define the cold thunk in `.text.unlikely` with `coldcc`, `cold`, `noinline`, `nounwind`.
-        let thunk_sym = format!("{fn_symbol}_osdc_drop_thunk");
+        let thunk_sym = helper(self.fcu, ctx.unit, Helper::Cleanup(fn_symbol));
         let thunk_fn = self.sink.define_fn(
             &thunk_sym,
             CallConv::Cold,
@@ -9162,7 +9221,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let _ = self.sink.build_call(fid, &call_args, void_ty, "");
                 }
                 OsdcDropKind::DropTraitObject { interface } => {
-                    let sym = format!("_FL_dyn_drop_{}", interface.0);
+                    let sym = crate::symbol::dynamic_drop(self.fcu, *interface)?;
                     let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
                         existing
                     } else {

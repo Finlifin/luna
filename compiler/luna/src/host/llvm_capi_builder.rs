@@ -1810,6 +1810,12 @@ mod imp {
                         } else {
                             unsafe { (sym.position_builder_at_end)(self.entry_builder, entry_bb) };
                         }
+                        // Positioning before an instruction copies its debug location.
+                        // Synthetic allocas have no source location, and the auxiliary
+                        // builder is reused across function boundaries.
+                        if let Some(d) = &self.debug {
+                            d.clear_builder(self.entry_builder);
+                        }
                         return unsafe { (sym.build_alloca)(self.entry_builder, elem_ty, c_name) };
                     }
                 }
@@ -2483,7 +2489,13 @@ mod imp {
             self.alloca_elem_types.clear();
         }
 
-        fn debug_function(&mut self, fcu: &Fcu, unit: &IirUnit, func: LlvmFnId) {
+        fn debug_function(
+            &mut self,
+            fcu: &Fcu,
+            unit: &IirUnit,
+            func: LlvmFnId,
+            lifted: Option<(&str, u32)>,
+        ) {
             if !self.options.debug.enabled() {
                 return;
             }
@@ -2502,7 +2514,17 @@ mod imp {
                     }
                 }
             }
-            active.debug.as_mut().unwrap().function(fcu, unit, value);
+            active
+                .debug
+                .as_mut()
+                .unwrap()
+                .function(fcu, unit, value, lifted);
+        }
+
+        fn debug_end_function(&mut self) {
+            if let Some(d) = self.active.as_mut().and_then(|m| m.debug.as_mut()) {
+                d.clear();
+            }
         }
 
         fn debug_location(&mut self, pos: u32) -> u32 {
@@ -2739,9 +2761,8 @@ mod imp {
             param_tys: &[LlvmTypeId],
             ret_ty: LlvmTypeId,
         ) -> LlvmFnId {
-            if let Some(d) = self.active.as_mut().and_then(|m| m.debug.as_mut()) {
-                d.clear();
-            }
+            // Defining a cleanup thunk can happen in the middle of a source
+            // function. Only actual body transitions change the debug scope.
             // Preserve the enclosing `IirUnit`'s symbol when emitting lifted closures or effect
             // handlers so `PlaceholderCallee` lookups still resolve against the parent unit's
             // `unit.callees` table!
@@ -4641,28 +4662,12 @@ mod imp {
             let ctx = active.context;
             let module = active.module;
             let builder = active.builder;
-            let entry_builder = active.entry_builder;
             let sym = &self.engine.sym;
-            let entry_alloca = |elem_ty: LLVMTypeRef, cname: *const c_char| -> LLVMValueRef {
-                unsafe {
-                    let cur_bb = (sym.get_insert_block)(builder);
-                    if !cur_bb.is_null() {
-                        let func = (sym.get_basic_block_parent)(cur_bb);
-                        if !func.is_null() {
-                            let entry_bb = (sym.get_entry_basic_block)(func);
-                            if !entry_bb.is_null() {
-                                let first_inst = (sym.get_first_instruction)(entry_bb);
-                                if !first_inst.is_null() {
-                                    (sym.position_builder_before)(entry_builder, first_inst);
-                                } else {
-                                    (sym.position_builder_at_end)(entry_builder, entry_bb);
-                                }
-                                return (sym.build_alloca)(entry_builder, elem_ty, cname);
-                            }
-                        }
-                    }
-                    (sym.build_alloca)(builder, elem_ty, cname)
-                }
+            let entry_alloca = |sink: &Self, elem_ty: LLVMTypeRef, cname: *const c_char| unsafe {
+                sink.active
+                    .as_ref()
+                    .unwrap()
+                    .build_entry_alloca(elem_ty, cname)
             };
             let ptr_bits = self.options.target.pointer_bits.max(32);
             let i1_ty = unsafe { (sym.int_type_in_context)(ctx, 1) };
@@ -5841,7 +5846,7 @@ mod imp {
                     } else {
                         vals[0]
                     };
-                    let sign_slot = entry_alloca(i32_ty, c"lg_signp".as_ptr());
+                    let sign_slot = entry_alloca(self, i32_ty, c"lg_signp".as_ptr());
                     let mut ptys = [work_ty, ptr_ty];
                     let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 2, 0) };
                     let c_fn = Self::to_cstring(fn_name);
@@ -5880,7 +5885,7 @@ mod imp {
                     } else {
                         vals[1]
                     };
-                    let quo_slot = entry_alloca(i32_ty, c"rq_quop".as_ptr());
+                    let quo_slot = entry_alloca(self, i32_ty, c"rq_quop".as_ptr());
                     let mut ptys = [work_ty, work_ty, ptr_ty];
                     let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 3, 0) };
                     let c_fn = Self::to_cstring(fn_name);
@@ -6082,7 +6087,7 @@ mod imp {
                 "pclmulqdq" => {
                     let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
                     let to_v2 = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = entry_alloca(v2i64, c"pc_a".as_ptr());
+                        let slot = entry_alloca(self, v2i64, c"pc_a".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 16) };
                         unsafe { (sym.build_store)(builder, v, slot) };
                         let ld =
@@ -6094,7 +6099,7 @@ mod imp {
                     let vb = to_v2(vals[1]);
                     let mut ca = [va, vb, vals[2]];
                     let prod = call_llvm_intr("llvm.x86.pclmulqdq", &mut [], &mut ca, false);
-                    let slot = entry_alloca(v2i64, c"pc_r".as_ptr());
+                    let slot = entry_alloca(self, v2i64, c"pc_r".as_ptr());
                     unsafe { (sym.set_alignment)(slot, 16) };
                     let st = unsafe { (sym.build_store)(builder, prod, slot) };
                     unsafe { (sym.set_alignment)(st, 16) };
@@ -6118,7 +6123,7 @@ mod imp {
                     };
                     let vld = unsafe { (sym.build_load2)(builder, vty, p, c"vl_v".as_ptr()) };
                     unsafe { (sym.set_alignment)(vld, if aligned { bytes } else { 1 }) };
-                    let slot = entry_alloca(vty, c"vl_s".as_ptr());
+                    let slot = entry_alloca(self, vty, c"vl_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, vld, slot) };
                     unsafe { (sym.set_alignment)(st, bytes) };
@@ -6137,7 +6142,7 @@ mod imp {
                         16u32
                     };
                     let vty = unsafe { (sym.vector_type)(i8_ty, bytes) };
-                    let slot = entry_alloca(vty, c"vs_s".as_ptr());
+                    let slot = entry_alloca(self, vty, c"vs_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st0 = unsafe { (sym.build_store)(builder, vals[1], slot) };
                     unsafe { (sym.set_alignment)(st0, bytes) };
@@ -6177,7 +6182,7 @@ mod imp {
                     let sv = unsafe {
                         (sym.build_shuffle_vector)(builder, v0, undef, mask, c"splat".as_ptr())
                     };
-                    let slot = entry_alloca(vty, c"sp_s".as_ptr());
+                    let slot = entry_alloca(self, vty, c"sp_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, sv, slot) };
                     unsafe { (sym.set_alignment)(st, bytes) };
@@ -6189,7 +6194,7 @@ mod imp {
                 | "vpcmpgtb_mask" => {
                     let vty = unsafe { (sym.vector_type)(i8_ty, 64) };
                     let to_vec64 = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = entry_alloca(vty, c"tv64".as_ptr());
+                        let slot = entry_alloca(self, vty, c"tv64".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 64) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, 64) };
@@ -6249,7 +6254,7 @@ mod imp {
                     let lanes = bytes / elem_bytes;
                     let vty = unsafe { (sym.vector_type)(elem_ty, lanes) };
                     let to_vec = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = entry_alloca(vty, c"tv".as_ptr());
+                        let slot = entry_alloca(self, vty, c"tv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, bytes) };
@@ -6258,7 +6263,7 @@ mod imp {
                         ld
                     };
                     let from_vec = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = entry_alloca(vty, c"fv".as_ptr());
+                        let slot = entry_alloca(self, vty, c"fv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, bytes) };

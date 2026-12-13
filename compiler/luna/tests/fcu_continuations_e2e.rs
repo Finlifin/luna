@@ -1105,8 +1105,8 @@ pub fn main() -> i32 {
 /// - Move-Exactly-Once across suspend points (`let g = ...; yield#; consume(g); yield#;`);
 /// - Loop-scoped Drop locals without re-linking `DropNode` inside the loop;
 /// - Nested capturing continuations (`S2 -> S1`) cancelled from `S1` run `S2` Drops before `S1` Drops;
-/// - ELF verification: Drop-bearing functions emit `_osdc_drop_thunk` in `.text.unlikely`,
-///   Drop-free functions emit NO `_osdc_drop_thunk`, ZERO `flurry_cont_is_aborting` calls in user code,
+/// - ELF verification: Drop-bearing functions emit FL3 cleanup thunks in `.text.unlikely`,
+///   Drop-free functions emit NO FL3 cleanup thunks, ZERO `flurry_cont_is_aborting` calls in user code,
 ///   and ZERO ELF TLS sections/symbols.
 #[test]
 fn osdc_lifo_skip_frames_move_once_and_cold_thunk_section_e2e() {
@@ -1133,7 +1133,7 @@ fn consume_drop(g: DropLog) -> u32 {
     g.id.as(u32)
 }
 
--- Drop-free intermediate frame: MUST NOT emit `_osdc_drop_thunk`!
+-- Drop-free intermediate frame: MUST NOT emit FL3 cleanup thunks!
 fn drop_free_middle(seq: *u64, cnt: *u32) -> #[yield_a] u32 {
     inner_with_drop(seq, cnt)# + 1u32
 }
@@ -1290,6 +1290,14 @@ pub fn main() -> i32 {
         let rep = proj.build(
             name,
             FcuBuildOptions {
+                debug: luna::debug_info::DebugOptions {
+                    level: if opt == OptimizationLevel::O0 {
+                        luna::debug_info::DebugLevel::Full
+                    } else {
+                        luna::debug_info::DebugLevel::None
+                    },
+                    ..Default::default()
+                },
                 opt_level: opt,
                 lto_mode: LtoMode::None,
                 jobs: 1,
@@ -1356,16 +1364,26 @@ pub fn main() -> i32 {
             && sym_out.status.success()
         {
             let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+            let decoded: Vec<_> = sym_txt
+                .lines()
+                .filter_map(|line| fcu_iir::fl3::decode(line.split_whitespace().last()?).ok())
+                .collect();
             assert!(
-                sym_txt.contains("_osdc_drop_thunk"),
-                "{name}: OSDCU binary must contain cold `_osdc_drop_thunk` symbols"
+                decoded.iter().any(|s| s.role == "thunk"),
+                "{name}: no FL3 cleanup thunk"
             );
             assert!(
-                !sym_txt
-                    .lines()
-                    .any(|l| l.contains("drop_free_middle") && l.contains("_osdc_drop_thunk")),
-                "{name}: Drop-free function `drop_free_middle` must NOT emit an OSDCU drop thunk"
+                !decoded
+                    .iter()
+                    .any(|s| s.name.contains("drop_free_middle") && s.role == "thunk"),
+                "{name}: drop-free frame must not emit an OSDCU drop thunk"
             );
+            if opt == OptimizationLevel::O0 {
+                assert!(
+                    decoded.iter().any(|s| s.role == "effect"),
+                    "missing lifted handler"
+                );
+            }
             let tls_lines: Vec<&str> = sym_txt
                 .lines()
                 .filter(|line| line.split_whitespace().any(|tok| tok == "TLS"))
