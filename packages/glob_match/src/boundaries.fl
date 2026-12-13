@@ -1,0 +1,30 @@
+use errors.GlobErr;
+use glob.Glob;
+use std.prelude.*;
+
+test glob_class_delimiters_and_escaped_wildcards {
+    let glob = Glob.compile("[]a-]\\*\\?")! {
+        _ => std.process.abort(),
+    }
+    assumes glob.ref.is_match("]*?");
+    assumes glob.ref.is_match("-*?");
+    assumes not glob.ref.is_match("/*?");
+    assumes not glob.ref.is_match("ax?");
+    assumes Glob.compile("[z-a]") matches error .InvalidCharRange;
+    assumes Glob.compile("[a-") matches error .UnclosedCharClass;
+    assumes Glob.compile("abc\\") matches error .TrailingEscape;
+}
+
+test globstar_does_not_match_partial_components {
+    let path = Glob.compile("**/foo/bar")! {
+        _ => std.process.abort(),
+    }
+    assumes path.ref.is_match("foo/bar");
+    assumes path.ref.is_match("a/foo/bar");
+    assumes not path.ref.is_match("a/xfoo/bar");
+    let tail = Glob.compile("**/*/bar")! {
+        _ => std.process.abort(),
+    }
+    assumes not tail.ref.is_match("bar");
+    assumes tail.ref.is_match("a/b/bar");
+}
