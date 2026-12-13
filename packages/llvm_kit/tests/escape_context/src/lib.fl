@@ -1,0 +1,10 @@
+use llvm_kit.{Context, Llvm, LlvmErr, Module}
+
+pub fn dangling() -> !LlvmErr Module {
+    let lib = Llvm.system_library()!;
+
+    -- The trusted system LLVM library provides the LLVM-C ABI.
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    ctx.module("dangling")
+}

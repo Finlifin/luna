@@ -1,0 +1,105 @@
+use bindings.{Handle, Llvm, MessagePtr}
+use ir.{LlvmErr, Module}
+use std.prelude.*;
+use text.Message;
+
+pub struct TargetMachine {
+    api: *Llvm,
+    raw: Handle,
+}
+
+impl Drop for TargetMachine {
+    fn drop(*self) {
+        -- The target machine is managed independently from LLVM contexts.
+        unsafe { self.api.*.LLVMDisposeTargetMachine.get()(self.raw.*) }
+    }
+}
+
+pub struct ObjectEmitter {
+    api: *Llvm,
+    buffer: Handle,
+}
+
+impl Drop for ObjectEmitter {
+    fn drop(*self) {
+        -- One buffer is transferred to the caller on successful emission.
+        unsafe { self.api.*.LLVMDisposeMemoryBuffer.get()(self.buffer.*) }
+    }
+}
+
+impl ObjectEmitter {
+    pub fn bytes(*self) -> &self Slice<u8> {
+        -- The live LLVM buffer owns exactly this contiguous byte span.
+        unsafe {
+            let p = self.api.*.LLVMGetBufferStart.get()(self.buffer.*);
+            Slice<u8>.from_raw_parts(p.addr(), self.api.*.LLVMGetBufferSize.get()(self.buffer.*))
+        }
+    }
+
+    pub fn write(*self, path: str) -> !std.io.IoErr void = std.fs.write_slice(path, self.bytes());
+}
+
+impl TargetMachine {
+    pub fn host(api: *Llvm) -> &api !LlvmErr Self {
+        let raw = Self.create_native(api)!;
+        TargetMachine { api: api, raw: raw }
+    }
+
+    fn create_native(api: *Llvm) -> !LlvmErr Handle {
+        inline if not (build.target.is_arch(.x86_64) or build.target.is_arch(.x86)) {
+            return error LlvmErr.Unsupported;
+        }
+
+        -- Register the x86 object backend, then use LLVM's native triple.
+        let triple = unsafe {
+            api.LLVMInitializeX86TargetInfo.get()();
+            api.LLVMInitializeX86Target.get()();
+            api.LLVMInitializeX86TargetMC.get()();
+            api.LLVMInitializeX86AsmPrinter.get()();
+            Message.take(api, api.LLVMGetDefaultTargetTriple.get()())
+        }
+        Self.lookup(api, triple.ref)
+    }
+
+    fn lookup(api: *Llvm, triple: *Message) -> !LlvmErr Handle {
+        var target: ?Handle = null;
+        var diagnostic: ?MessagePtr = null;
+
+        -- Triple is NUL-terminated. LLVM writes only to the two out slots.
+        let status = unsafe { api.LLVMGetTargetFromTriple.get()(triple.c_str(), target.ref, diagnostic.ref) }
+        Message.dispose(api, diagnostic);
+        return error LlvmErr.Target while status != 0i32;
+        let backend? = target else { return error LlvmErr.Target; }
+
+        -- LLVMCodeGenLevelDefault, LLVMRelocDefault and LLVMCodeModelDefault.
+        let machine = unsafe { api.LLVMCreateTargetMachine.get()(backend, triple.c_str(), "generic\0".ptr(), "\0".ptr(), 2i32, 0i32, 0i32) }
+        let raw? = machine else { return error LlvmErr.Target; }
+        raw
+    }
+
+    pub fn emit(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter {
+        let api = self.api.*;
+        return error LlvmErr.ContextMismatch while api != module.context.*.api.*;
+        module.verify()!;
+
+        -- Codegen may transform IR. Cloning preserves all borrowed instructions.
+        let work = Module { raw: unsafe { api.LLVMCloneModule.get()(module.raw.*) }, context: module.context.* }
+        var diagnostic: ?MessagePtr = null;
+        var output: ?Handle = null;
+
+        -- LLVM copies the target layout. The clone is disposed on every exit.
+        let status = unsafe {
+            let triple = Message.take(api, api.LLVMGetDefaultTargetTriple.get()());
+            api.LLVMSetTarget.get()(work.raw, triple.c_str());
+            let layout = api.LLVMCreateTargetDataLayout.get()(self.raw.*);
+            api.LLVMSetModuleDataLayout.get()(work.raw, layout);
+            api.LLVMDisposeTargetData.get()(layout);
+            api.LLVMTargetMachineEmitToMemoryBuffer.get()(self.raw.*, work.raw, 1i32, diagnostic.ref, output.ref)
+        }
+        Message.dispose(api, diagnostic);
+        let buffer? = output else { return error LlvmErr.Emit; }
+        let object = ObjectEmitter { api: api, buffer: buffer }
+        return error LlvmErr.Emit while status != 0i32;
+        object
+    }
+}

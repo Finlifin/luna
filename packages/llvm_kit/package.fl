@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "llvm_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "LLVM-C context, integer IR builder, verifier and x86 object emission.",
+    dependencies: { dynlib: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../dynlib" }, std: { namespace: "lang.flurry" } },
+}
