@@ -672,3 +672,108 @@ test silver_gui_proposal0006_pooled_stack_instances_1000_bounded_pool {
     };
     check(pool.active_slots() == 0usize);
 }
+
+test silver_gui_proposal0006_retained_layout_scene_differential_patch {
+    let cfg = window_config {
+        title: "Retained Diff Patch",
+        width: 320u32,
+        height: 200u32,
+        scale_factor: 1.0f32,
+        target_hz: 60u32,
+    };
+    let dark = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, dark)! { _ => { check(false); return; } };
+    var dirty = DirtyMask.empty();
+    var prog_state = State<u32>.new(25u32, 0u8, dirty.ref);
+    let ps = prog_state.ref;
+
+    -- 1. Initial mount: 1 full rebuild, 1 layout pass
+    dirty.mark(0u8);
+    var builds: u32 = 0u32;
+    let bp = builds.ref;
+    let sub1 = app.render_if_dirty(
+        dirty.ref,
+        || {
+            bp.* = bp.* + 1u32;
+            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                theme_ctx() => dark,
+            }
+        },
+        null,
+    )! { _ => { check(false); return; } };
+    check(sub1.frame_number == 1u64);
+    check(app.full_rebuilds() == 1u64);
+    check(app.layout_passes() == 1u64);
+    check(not dirty.any_dirty());
+    check(bp.* == 1u32);
+
+    -- 2. Static clean frame via `render_if_dirty`: 0 DSL builds, 0 layout, 0 repaint!
+    let sub2 = app.render_if_dirty(
+        dirty.ref,
+        || {
+            bp.* = bp.* + 1u32;
+            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                theme_ctx() => dark,
+            }
+        },
+        null,
+    )! { _ => { check(false); return; } };
+    check(sub2.frame_number == 1u64);
+    check(bp.* == 1u32);
+    check(app.full_rebuilds() == 1u64);
+    check(app.layout_passes() == 1u64);
+    check(app.layout_skipped_frames() == 1u64);
+    check(app.repaint_skipped_frames() == 1u64);
+
+    -- 3. Identical `render_tree`: incremental patch detects 0 layout & 0 visual diff -> 0 repaint!
+    let identical = build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+        theme_ctx() => dark,
+    };
+    let sub3 = app.render_tree(identical, null)! { _ => { check(false); return; } };
+    check(sub3.frame_number == 1u64);
+    check(app.full_rebuilds() == 1u64);
+    check(app.incremental_patches() == 1u64);
+    check(app.layout_passes() == 1u64);
+    check(app.layout_skipped_frames() == 2u64);
+    check(app.repaint_skipped_frames() == 2u64);
+
+    -- 4. Visual-only change (progress 25% -> 80%): repaints frame 2 with ZERO layout recalculation!
+    prog_state.set(80u32);
+    check(dirty.is_dirty(0u8));
+    let sub4 = app.render_if_dirty(
+        dirty.ref,
+        || {
+            bp.* = bp.* + 1u32;
+            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                theme_ctx() => dark,
+            }
+        },
+        null,
+    )! { _ => { check(false); return; } };
+    check(sub4.frame_number == 2u64);
+    check(bp.* == 2u32);
+    check(app.full_rebuilds() == 1u64);
+    check(app.incremental_patches() == 2u64);
+    check(app.layout_passes() == 1u64);
+    check(app.layout_skipped_frames() == 3u64);
+    check(app.repaint_skipped_frames() == 2u64);
+
+    -- 5. Text change on matching topology: incremental layout patch WITHOUT full rebuild!
+    let updated_text = build_dashboard_view("Retained Updated", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+        theme_ctx() => dark,
+    };
+    let sub5 = app.render_tree(updated_text, null)! { _ => { check(false); return; } };
+    check(sub5.frame_number == 3u64);
+    check(app.full_rebuilds() == 1u64);
+    check(app.incremental_patches() == 3u64);
+    check(app.layout_passes() == 2u64);
+
+    -- 6. Structural topology change (hide badge): triggers clean full rebuild!
+    let structural = build_dashboard_view("Retained Updated", ps.get().as(f32) / 100.0f32, false, 0u32)# {
+        theme_ctx() => dark,
+    };
+    let sub6 = app.render_tree(structural, null)! { _ => { check(false); return; } };
+    check(sub6.frame_number == 4u64);
+    check(app.full_rebuilds() == 2u64);
+    check(app.layout_passes() == 1u64);
+}

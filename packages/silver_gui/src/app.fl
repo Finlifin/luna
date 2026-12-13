@@ -2,11 +2,22 @@
     `SilverApp` — End-to-end orchestrator connecting:
     - `silver_window` (`WindowManager`, `WindowId`, HiDPI scaling, events)
     - `silver_i18n` (`Direction` / RTL mirroring)
-    - `silver_layout` (SoA `LayoutScene`, Flexbox/Grid, hit-testing, culling)
+    - `silver_layout` (retained SoA `LayoutScene`, differential patching, Flexbox/Grid, culling)
     - `silver_text` (dual-channel `GlyphAtlas` + `TextShaper`)
     - `silver_draw` (`PrimitiveStream` + Vulkan-first / WGPU-fallback `DualRenderBackend`)
+
+    Proposal 0006 §4.1 Retained `LayoutScene` Differential Patching:
+    - Static clean frames (`render_if_dirty` with empty `DirtyMask`, or structurally
+      and visually unchanged `render_tree`): 0 layout passes, 0 stream rebuilds,
+      0 backend submissions.
+    - Visual-only updates (e.g. progress bar fill, highlight color, border, spring
+      slot): in-place retained patch with 0 layout recalculations (`layout_passes()`
+      unchanged).
+    - Layout-property updates on matching topology: in-place `LayoutScene.set_style`
+      / `set_intrinsic_size` patch without reconstructing `LayoutScene`.
+    - Structural changes (mount/unmount/direction switch): full rebuild.
 -}
-use dsl.{UiNode, UiNodeKind, UiProps};
+use dsl.{DirtyMask, UiNode, UiNodeKind, UiProps};
 use silver_draw.{
     BackendKind,
     DualRenderBackend,
@@ -21,8 +32,11 @@ use silver_draw.{
 use silver_i18n.Direction;
 use silver_layout.{
     CornerRadii,
+    Dimension,
     LayoutErr,
     LayoutScene,
+    LayoutStyle,
+    LogicalInsets,
     NodeId,
     Rect,
     Size,
@@ -30,7 +44,7 @@ use silver_layout.{
     f32_clamp,
     f32_max,
 };
-use silver_raster.FillStyle;
+use silver_raster.{FillStyle, OklchColor};
 use silver_text.{FontErr, GlyphAtlas, TextShaper, TextStyle};
 use silver_window.{WindowConfig, WindowErr, WindowId, WindowManager};
 use std.collections.Vec;
@@ -48,11 +62,139 @@ pub enum GuiErr {
 
 derive Clone, Copy, Eq, Debug for GuiErr;
 
+-- ── Exact Differential Comparison Helpers ────────────────────────────────────
+
+pure fn opt_f32_eq(a: ?f32, b: ?f32) -> bool {
+    a match {
+        av? => b match { bv? => av == bv, null => false },
+        null => b match { _? => false, null => true },
+    }
+}
+
+pure fn opt_bool_eq(a: ?bool, b: ?bool) -> bool {
+    a match {
+        av? => b match { bv? => av == bv, null => false },
+        null => b match { _? => false, null => true },
+    }
+}
+
+pure fn opt_u32_eq(a: ?u32, b: ?u32) -> bool {
+    a match {
+        av? => b match { bv? => av == bv, null => false },
+        null => b match { _? => false, null => true },
+    }
+}
+
+pure fn dim_eq(a: Dimension, b: Dimension) -> bool {
+    a match {
+        .auto => b match { .auto => true, _ => false },
+        .px(av) => b match { .px(bv) => av == bv, _ => false },
+        .percent(av) => b match { .percent(bv) => av == bv, _ => false },
+    }
+}
+
+pure fn insets_eq(a: LogicalInsets, b: LogicalInsets) -> bool {
+    a.inline_start == b.inline_start
+        and a.inline_end == b.inline_end
+        and a.block_start == b.block_start
+        and a.block_end == b.block_end
+}
+
+pure fn layout_style_eq(a: LayoutStyle, b: LayoutStyle) -> bool {
+    a.mode == b.mode
+        and a.direction == b.direction
+        and a.align_items == b.align_items
+        and a.justify_content == b.justify_content
+        and dim_eq(a.width, b.width)
+        and dim_eq(a.height, b.height)
+        and dim_eq(a.min_width, b.min_width)
+        and dim_eq(a.min_height, b.min_height)
+        and opt_f32_eq(a.max_width, b.max_width)
+        and opt_f32_eq(a.max_height, b.max_height)
+        and insets_eq(a.padding, b.padding)
+        and insets_eq(a.margin, b.margin)
+        and a.gap == b.gap
+        and a.row_gap == b.row_gap
+        and a.flex_grow == b.flex_grow
+        and a.flex_shrink == b.flex_shrink
+        and a.grid_cols == b.grid_cols
+        and a.grid_col_span == b.grid_col_span
+        and a.is_relayout_boundary == b.is_relayout_boundary
+}
+
+pure fn color_eq(a: LinearColor, b: LinearColor) -> bool {
+    a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a
+}
+
+pure fn oklch_eq(a: OklchColor, b: OklchColor) -> bool {
+    a.l == b.l and a.c == b.c and a.h_deg == b.h_deg and a.alpha == b.alpha
+}
+
+pure fn vec2_eq(a: Vec2, b: Vec2) -> bool {
+    a.x == b.x and a.y == b.y
+}
+
+pure fn fill_eq(a: FillStyle, b: FillStyle) -> bool {
+    a match {
+        .solid(ac) => b match { .solid(bc) => color_eq(ac, bc), _ => false },
+        .linear_gradient(ac0, ac1, ap0, ap1) => b match {
+            .linear_gradient(bc0, bc1, bp0, bp1) => {
+                color_eq(ac0, bc0)
+                    and color_eq(ac1, bc1)
+                    and vec2_eq(ap0, bp0)
+                    and vec2_eq(ap1, bp1)
+            },
+            _ => false,
+        },
+        .oklch_gradient(ac0, ac1, ap0, ap1) => b match {
+            .oklch_gradient(bc0, bc1, bp0, bp1) => {
+                oklch_eq(ac0, bc0)
+                    and oklch_eq(ac1, bc1)
+                    and vec2_eq(ap0, bp0)
+                    and vec2_eq(ap1, bp1)
+            },
+            _ => false,
+        },
+    }
+}
+
+pure fn opt_fill_eq(a: ?FillStyle, b: ?FillStyle) -> bool {
+    a match {
+        av? => b match { bv? => fill_eq(av, bv), null => false },
+        null => b match { _? => false, null => true },
+    }
+}
+
+pure fn opt_color_eq(a: ?LinearColor, b: ?LinearColor) -> bool {
+    a match {
+        av? => b match { bv? => color_eq(av, bv), null => false },
+        null => b match { _? => false, null => true },
+    }
+}
+
+pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
+    opt_fill_eq(a.fill, b.fill)
+        and opt_color_eq(a.text_color, b.text_color)
+        and opt_color_eq(a.border_color, b.border_color)
+        and a.border_width == b.border_width
+        and opt_f32_eq(a.radius, b.radius)
+        and opt_bool_eq(a.squircle, b.squircle)
+        and a.elevated == b.elevated
+        and a.font_px == b.font_px
+        and opt_u32_eq(a.tag, b.tag)
+        and a.progress_value == b.progress_value
+        and opt_u32_eq(a.spring_slot, b.spring_slot)
+        and a.clip_children == b.clip_children
+}
+
+-- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
+
 struct MountedNodeMeta {
     layout_id: NodeId,
     kind: UiNodeKind,
     props: UiProps,
     text: String,
+    child_count: usize,
 }
 
 pub struct SilverApp {
@@ -67,6 +209,17 @@ pub struct SilverApp {
     direction: Direction,
     mounted: Vec<MountedNodeMeta>,
     root_node: ?NodeId,
+    last_viewport_w: f32,
+    last_viewport_h: f32,
+    last_scale_factor: f32,
+    last_direction: Direction,
+    theme_dirty: bool,
+    springs_dirty: bool,
+    last_submission: ?FrameSubmission,
+    full_rebuilds: u64,
+    incremental_patches: u64,
+    layout_skipped_frames: u64,
+    repaint_skipped_frames: u64,
 }
 
 impl SilverApp {
@@ -113,13 +266,28 @@ impl SilverApp {
             direction: Direction.ltr,
             mounted: Vec<MountedNodeMeta>.new(),
             root_node: null,
+            last_viewport_w: 0.0f32,
+            last_viewport_h: 0.0f32,
+            last_scale_factor: 0.0f32,
+            last_direction: Direction.ltr,
+            theme_dirty: true,
+            springs_dirty: false,
+            last_submission: null,
+            full_rebuilds: 0u64,
+            incremental_patches: 0u64,
+            layout_skipped_frames: 0u64,
+            repaint_skipped_frames: 0u64,
         }
     }
 
     pub fn backend_kind(*self) -> BackendKind { self.backend.backend_kind() }
     pub fn window_id(*self) -> WindowId { self.window_id.* }
     pub fn theme(*self) -> Theme { self.theme.* }
-    pub fn set_theme(*self, theme: Theme) { self.theme.* = theme; }
+
+    pub fn set_theme(*self, theme: Theme) {
+        self.theme.* = theme;
+        self.theme_dirty.* = true;
+    }
 
     pub fn set_direction(*self, dir: Direction) {
         self.direction.* = dir;
@@ -127,11 +295,16 @@ impl SilverApp {
     }
 
     pub fn add_spring(*self, spring: SpringTrack) -> u32 {
+        self.springs_dirty.* = true;
         self.stream.add_spring(spring)
     }
 
     pub fn step_springs(*self, dt_sec: f32) -> bool {
-        self.stream.step_springs(dt_sec)
+        let moved = self.stream.step_springs(dt_sec);
+        if moved {
+            self.springs_dirty.* = true;
+        }
+        moved
     }
 
     pub fn pixel_srgb(*self, x: u32, y: u32) -> Array<u8, 4> {
@@ -142,15 +315,138 @@ impl SilverApp {
         self.backend.encode_ppm_rgb()
     }
 
+    pub fn layout_passes(*self) -> u64 { self.scene.layout_passes() }
+    pub fn full_rebuilds(*self) -> u64 { self.full_rebuilds.* }
+    pub fn incremental_patches(*self) -> u64 { self.incremental_patches.* }
+    pub fn layout_skipped_frames(*self) -> u64 { self.layout_skipped_frames.* }
+    pub fn repaint_skipped_frames(*self) -> u64 { self.repaint_skipped_frames.* }
+    pub fn mounted_count(*self) -> usize { self.mounted.len() }
+
     {-
-        Lower a declarative `UiNode` tree into the SoA `LayoutScene`, run O(N)
-        RTL-aware Flexbox/Grid layout + viewport culling, emit a zero-pointer POD
-        `PrimitiveStream`, and submit the frame to the dual render backend.
+        DirtyMask-gated retained render entry point (Proposal 0006 §4.1):
+        When `dirty_mask` has zero dirty bits and neither viewport, theme, nor
+        springs changed, skips DSL tree construction, layout, command emission,
+        and backend submission completely (0 layout, 0 repaint).
+    -}
+    pub fn render_if_dirty(
+        *self,
+        dirty_mask: *DirtyMask,
+        build_ui: %c fn() -> UiNode,
+        damage: ?Rect,
+    ) -> !GuiErr FrameSubmission
+    where
+        c: Type.vars.Closure,
+    {
+        let metrics = self.windows.window_metrics_of(self.window_id.*)! {
+            e => return error GuiErr.WindowFailed(e),
+        };
+        let has_damage = damage match { _? => true, null => false };
+        let env_same = self.last_viewport_w.* == metrics.logical_width
+            and self.last_viewport_h.* == metrics.logical_height
+            and self.last_scale_factor.* == metrics.scale_factor
+            and self.last_direction.* == self.direction.*;
+        if not dirty_mask.any_dirty()
+            and not self.theme_dirty.*
+            and not self.springs_dirty.*
+            and not has_damage
+            and env_same
+        {
+            self.last_submission.* match {
+                cached? => {
+                    self.layout_skipped_frames.* = self.layout_skipped_frames.* + 1u64;
+                    self.repaint_skipped_frames.* = self.repaint_skipped_frames.* + 1u64;
+                    return cached;
+                },
+                null => {},
+            };
+        }
+        let ui = build_ui();
+        let sub = self.render_tree(ui, damage)!;
+        dirty_mask.clear();
+        sub
+    }
+
+    {-
+        Reconcile a declarative `UiNode` tree against the retained SoA `LayoutScene`:
+        - Matching topology patches in-place (skipping layout when only visual props
+          changed, and skipping both layout & repaint on static clean frames).
+        - Structural or direction/scale changes mount a fresh `LayoutScene`.
     -}
     pub fn render_tree(*self, root_ui: UiNode, damage: ?Rect) -> !GuiErr FrameSubmission {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
         };
+        let env_same = self.last_viewport_w.* == metrics.logical_width
+            and self.last_viewport_h.* == metrics.logical_height
+            and self.last_scale_factor.* == metrics.scale_factor
+            and self.last_direction.* == self.direction.*;
+        let has_damage = damage match { _? => true, null => false };
+
+        let existing_root = self.root_node.*;
+        var can_patch = false;
+        if env_same {
+            existing_root match {
+                _? => {
+                    var check_cursor: usize = 0usize;
+                    if self.topology_matches(root_ui.ref, check_cursor.ref)
+                        and check_cursor == self.mounted.len()
+                    {
+                        can_patch = true;
+                    }
+                },
+                null => {},
+            };
+        }
+
+        if can_patch {
+            let root_id = existing_root match {
+                r? => r,
+                null => return error GuiErr.NotMounted,
+            };
+            var cursor: usize = 0usize;
+            var needs_layout = false;
+            var needs_paint = self.theme_dirty.* or self.springs_dirty.* or has_damage;
+            self.patch_ui_node(root_ui, cursor.ref, needs_layout.ref, needs_paint.ref)!;
+            self.incremental_patches.* = self.incremental_patches.* + 1u64;
+
+            if not needs_layout and not needs_paint {
+                self.last_submission.* match {
+                    cached? => {
+                        self.layout_skipped_frames.* = self.layout_skipped_frames.* + 1u64;
+                        self.repaint_skipped_frames.* = self.repaint_skipped_frames.* + 1u64;
+                        return cached;
+                    },
+                    null => {},
+                };
+            }
+
+            if needs_layout {
+                self.scene.compute_layout(root_id, metrics.logical_width, metrics.logical_height)! {
+                    e => return error GuiErr.LayoutFailed(e),
+                };
+                let _ = self.scene.cull_viewport(
+                    root_id,
+                    Rect.new(0.0f32, 0.0f32, metrics.logical_width, metrics.logical_height),
+                );
+            } else {
+                self.layout_skipped_frames.* = self.layout_skipped_frames.* + 1u64;
+            }
+
+            self.stream.clear_commands();
+            self.stream.emit_clear(self.theme.*.surface);
+            self.emit_subtree_commands(root_id)!;
+            self.theme_dirty.* = false;
+            self.springs_dirty.* = false;
+
+            let sub = self.backend.submit_frame(self.stream, self.atlas, damage)! {
+                e => return error GuiErr.RenderFailed(e),
+            };
+            self.last_submission.* = sub;
+            return sub;
+        }
+
+        -- Full mount / structural rebuild path
+        self.full_rebuilds.* = self.full_rebuilds.* + 1u64;
         self.scene.* = LayoutScene.new();
         self.scene.set_direction(self.direction.*);
         self.scene.set_scale_factor(metrics.scale_factor);
@@ -158,6 +454,10 @@ impl SilverApp {
 
         let root_id = self.flatten_ui_node(root_ui)!;
         self.root_node.* = root_id;
+        self.last_viewport_w.* = metrics.logical_width;
+        self.last_viewport_h.* = metrics.logical_height;
+        self.last_scale_factor.* = metrics.scale_factor;
+        self.last_direction.* = self.direction.*;
 
         self.scene.compute_layout(root_id, metrics.logical_width, metrics.logical_height)! {
             e => return error GuiErr.LayoutFailed(e),
@@ -171,9 +471,113 @@ impl SilverApp {
         self.stream.clear_commands();
         self.stream.emit_clear(self.theme.*.surface);
         self.emit_subtree_commands(root_id)!;
+        self.theme_dirty.* = false;
+        self.springs_dirty.* = false;
 
-        self.backend.submit_frame(self.stream, self.atlas, damage)! {
+        let sub = self.backend.submit_frame(self.stream, self.atlas, damage)! {
             e => return error GuiErr.RenderFailed(e),
+        };
+        self.last_submission.* = sub;
+        sub
+    }
+
+    fn topology_matches(*self, node: *UiNode, cursor: *usize) -> bool {
+        let idx = cursor.*;
+        if idx >= self.mounted.len() {
+            return false;
+        }
+        if self.mounted[idx].kind.* != node.kind() {
+            return false;
+        }
+        let cc = node.child_count();
+        if self.mounted[idx].child_count.* != cc {
+            return false;
+        }
+        cursor.* = idx + 1usize;
+        for i in 0usize..cc {
+            if not self.topology_matches(node.child_at(i), cursor) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn patch_ui_node(
+        *self,
+        node: UiNode,
+        cursor: *usize,
+        needs_layout: *bool,
+        needs_paint: *bool,
+    ) -> !GuiErr void {
+        let idx = cursor.*;
+        cursor.* = idx + 1usize;
+        let nid = self.mounted[idx].layout_id.*;
+        let old_props = self.mounted[idx].props.*;
+
+        if not layout_style_eq(old_props.style, node.props.style) {
+            self.scene.set_style(nid, node.props.style)! {
+                e => return error GuiErr.LayoutFailed(e),
+            };
+            needs_layout.* = true;
+            needs_paint.* = true;
+        }
+
+        let text_changed = not self.mounted[idx].text.equals_str(node.text.as_str());
+        let font_changed = old_props.font_px != node.props.font_px;
+        if text_changed or font_changed {
+            let text_ref = node.text.as_str();
+            if text_ref.len() > 0usize {
+                let tstyle = TextStyle.new(node.props.font_px).with_direction(self.direction.*);
+                let measured = self.shaper.layout_text(self.atlas, text_ref, tstyle, 0.0f32)! {
+                    e => return error GuiErr.FontFailed(e),
+                };
+                let intr = if node.kind == UiNodeKind.button {
+                    Size.new(
+                        measured.bounds().width + 28.0f32,
+                        f32_max(32.0f32, measured.bounds().height + 14.0f32),
+                    )
+                } else {
+                    measured.bounds()
+                };
+                self.scene.set_intrinsic_size(nid, intr)! {
+                    e => return error GuiErr.LayoutFailed(e),
+                };
+            } else {
+                self.scene.set_intrinsic_size(nid, Size.new(0.0f32, 0.0f32))! {
+                    e => return error GuiErr.LayoutFailed(e),
+                };
+            }
+            self.mounted[idx].text.* = node.text;
+            needs_layout.* = true;
+            needs_paint.* = true;
+        }
+
+        if old_props.clip_children != node.props.clip_children {
+            self.scene.flags(nid) match {
+                f? => {
+                    var nf = f;
+                    nf.clip_children = node.props.clip_children;
+                    self.scene.set_flags(nid, nf)! {
+                        e => return error GuiErr.LayoutFailed(e),
+                    };
+                },
+                null => {},
+            };
+            needs_paint.* = true;
+        }
+
+        if not props_visual_eq(old_props, node.props) {
+            needs_paint.* = true;
+        }
+        self.mounted[idx].props.* = node.props;
+
+        var mut_children = node.children;
+        while mut_children.len() > 0usize {
+            let child = mut_children.remove(0usize) match {
+                c? => c,
+                null => break,
+            };
+            self.patch_ui_node(child, cursor, needs_layout, needs_paint)!;
         }
     }
 
@@ -207,11 +611,13 @@ impl SilverApp {
             };
         }
 
+        let cc = node.children.len();
         self.mounted.push(MountedNodeMeta {
             layout_id: nid,
             kind: node.kind,
             props: node.props,
             text: node.text,
+            child_count: cc,
         });
 
         var mut_children = node.children;
