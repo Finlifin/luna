@@ -385,6 +385,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
 
     let mut pt = fcu.per_thread(ThreadId::MAIN);
     let mut checked_buckets: HashSet<(DeclId, fcu::TypeHeadKey)> = HashSet::new();
+    let mut inherent = crate::impl_scope::InherentSlots::default();
     let empty_overlay = LocalImplOverlay::new();
     let empty_named = MountedNamedImpls::new();
 
@@ -397,17 +398,31 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             continue;
         };
         let trait_decl = impl_hdr.trait_decl;
-        if trait_decl == DeclId(u32::MAX) {
-            continue;
-        }
         let impl_meta = fcu.decls.meta(impl_decl).copied();
         let impl_file = impl_meta.map_or(FileId(0), |m| m.file);
         let impl_span = exec
             .load_decl_hir(fcu, impl_decl)
             .map_or(SourceSpan::DUMMY, |(_, it)| it.span);
 
+        // Local impls join their visible world at the declaration statement.
+        // Retain signature checking below, without adding them to static buckets.
+        let is_local = impl_meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_LOCAL_IMPL));
+        if trait_decl == crate::impl_scope::INHERENT {
+            if !is_local && let Err(message) = inherent.insert(fcu, &impl_hdr) {
+                fcu.diags.emit(
+                    unit,
+                    impl_file,
+                    impl_span,
+                    Severity::Error,
+                    Some(2601),
+                    message,
+                );
+            }
+            continue;
+        }
+
         // 1. Eager bucket coherence check (duplicate / overlapping anonymous trait impls, even uncalled).
-        if impl_hdr.named_impl.is_none() {
+        if !is_local && impl_hdr.named_impl.is_none() {
             let head = fcu_tyres::type_head_key_of_term(&fcu.pool, impl_hdr.subject);
             if checked_buckets.insert((trait_decl, head)) {
                 let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);

@@ -4113,6 +4113,18 @@ pub fn elaborate_impl_header(
         _ => return Err(ElabError::MissingData(AnalUnit::impl_header(decl))),
     };
 
+    if !clause_params.is_empty()
+        && let Some(meta) = pt.fcu.decls.meta(decl)
+        && meta.flags.contains(DeclFlags::IS_LOCAL_IMPL)
+    {
+        return Err(sig_error(
+            pt.fcu,
+            AnalUnit::impl_header(decl),
+            meta.file,
+            item.span,
+            "a local impl or derive cannot declare its own clause parameters",
+        ));
+    }
     let mut scope = TypeEvalScope::new();
     let (tparams, mut clauses) = elaborate_clauses(
         exec,
