@@ -117,6 +117,18 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             std::iter::once(OsString::from("--packages-stream-v1")).chain(args.into_iter().skip(2)),
         );
     }
+    if first == "demangle" {
+        let mut detailed = false;
+        let mut names = Vec::new();
+        for arg in &args[1..] {
+            match arg.to_str().ok_or("expected UTF-8 symbol")? {
+                "--verbose" | "-v" => detailed = true,
+                s if s.starts_with('-') => return Err(format!("unknown demangle option '{s}'")),
+                s => names.push(s.to_owned()),
+            }
+        }
+        return Ok(Command::Demangle { detailed, names });
+    }
     if first == "fmt" {
         return Ok(Command::Fmt(args.into_iter().skip(1).collect()));
     }

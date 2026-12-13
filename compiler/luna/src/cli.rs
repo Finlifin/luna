@@ -112,6 +112,10 @@ pub enum Command {
     HelpTopic(String),
     Fmt(Vec<OsString>),
     Lsp(Vec<OsString>),
+    Demangle {
+        detailed: bool,
+        names: Vec<String>,
+    },
     Clean {
         cache_dir: Option<PathBuf>,
     },

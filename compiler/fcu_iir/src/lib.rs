@@ -10,6 +10,7 @@
 
 pub mod cgu;
 pub mod display;
+pub mod fl3;
 pub mod inline_effects;
 pub mod llvm_emit;
 pub mod lower;

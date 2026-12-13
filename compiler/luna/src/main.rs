@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         }
         Command::Run(_)
         | Command::Fmt(_)
+        | Command::Demangle { .. }
         | Command::Lsp(_)
         | Command::PackageStream { .. }
         | Command::Help
@@ -81,6 +82,7 @@ fn main() -> ExitCode {
 
     let result = match command {
         Command::Fmt(_) | Command::Lsp(_) | Command::Run(_) => unreachable!(),
+        Command::Demangle { detailed, names } => demangle(detailed, names).map_err(|e| e.to_string()),
         Command::Workspace(request) => request.execute(),
         Command::PkgInit(opts) => {
             luna::pkg::ops::init_package(&opts).and_then(|msg| output::write_stdout(&msg))
@@ -378,4 +380,25 @@ fn write_text_output(options: &cli::Options, dump: &str) -> Result<(), String> {
 fn report_error(message: &str) {
     // Even an unavailable stderr must not turn a user-facing error into a panic.
     let _ = writeln!(io::stderr().lock(), "luna: error: {message}");
+}
+
+fn demangle(detailed: bool, names: Vec<String>) -> io::Result<()> {
+    use std::io::BufRead;
+    let mut out = io::stdout().lock();
+    let mut emit = |s: &str| match fcu_iir::fl3::decode(s) {
+        Ok(decoded) if detailed => writeln!(out, "{decoded:#}"),
+        Ok(decoded) => writeln!(out, "{decoded}"),
+        Err(kind) if detailed => writeln!(out, "{s} [{kind:?}]"),
+        Err(_) => writeln!(out, "{s}"),
+    };
+    if names.is_empty() {
+        for line in io::stdin().lock().lines() {
+            emit(&line?)?;
+        }
+    } else {
+        for name in names {
+            emit(&name)?;
+        }
+    }
+    Ok(())
 }
