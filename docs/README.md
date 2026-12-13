@@ -184,6 +184,7 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 | 文档 | 内容 |
 |------|------|
 | [BitVec 代数与程序合成](program-synthesis/bitvec-algebra.md) | 定宽值、切片与回写、转换、基准降码与等价优化 |
+| [匹配自动机与位向量合成](program-synthesis/matching-automata.md) | 从有序匹配推导首事件、有限窗口与块扫描，分析机械优化和后验搜索的边界 |
 
 ## 代码风格与工程实践
 

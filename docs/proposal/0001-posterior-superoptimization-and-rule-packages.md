@@ -4,6 +4,7 @@
 - **日期**：2026-12-11
 - **核心驱动靶场**：`library/std/text/utf8.fl`、`packages/json_kit_neo`
 - **关联提案**：
+  - [Proposal 0007 — BitVec 与匹配自动机的优化上限及双驱动验证](0007-bitvec-and-matching-automata.md)
   - [Proposal 0002: `meta.runtime.invoke` 分层信任模型与 WASM 沙箱执行](0002-meta-runtime-invoke-and-layered-execution.md)
   - [Proposal 0003: `pipeline-projection` 分层 IR 与规则/后端插件架构](0003-pipeline-projection-ir-and-plugin-architecture.md)
 - **直接灵感来源**：Tacit Research — *Optimizing beyond the compiler with kernel-checked equivalence proofs*（https://tacitresearch.com/blog/proved-faster-machine-code/），其通过 AI 改写热点 Arm64 机器码并结合 Lean 内核等价性证明（含密码学 constant-time 约束）在 `unzip`/`ICU`/`libsignal` 上取得平均 1.33× 加速。Flurry 将这一范式前移至保留纯度、效应、`BitVec` 与 `pattern enum` 语义的多层 IR 与可复用规则包，避免二进制级一次性补丁的脆弱性。
