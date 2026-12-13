@@ -91,14 +91,21 @@ pub trait StackPool {
 }
 
 {-
-    C-ABI bridge callbacks adapting any `P :- StackPool` to the runtime
-    `FlurryStackPoolVtable { acquire, release, ctx }` installed by `.use(pool)`.
+    The continuation owns this opaque three-word receipt until release.
+    Together with the stack base and size it preserves the entire StackSlot,
+    even for pools whose token is independent of the base address.
 -}
+pub struct StackPoolReceipt {
+    top: usize,
+    owner: u64,
+    token: usize,
+}
 ^attrs.abi(.c)
 pub unsafe fn stack_pool_vtable_acquire(
     ctx: *P,
     req_bytes: usize,
     out_bytes: *usize,
+    receipt: *StackPoolReceipt,
 ) -> *u8
 where
     P,
@@ -114,8 +121,25 @@ where
     };
     ctx.as(StackPool).acquire_stack(effective_req) match {
         slot! => {
-            out_bytes.* = slot.size_bytes();
-            builtin.mem.raw_ptr(u8, slot.base_addr())
+            let base = slot.base_addr();
+            let bytes = slot.size_bytes();
+            let top = slot.top_addr();
+            let valid = builtin.mem.checked_add_usize(base, bytes) match {
+                end? => base != 0usize and end == top and bytes >= effective_req,
+                null => false,
+            };
+            if not valid {
+                ctx.as(StackPool).release_stack(slot);
+                out_bytes.* = 0usize;
+                return builtin.mem.null_ptr(u8);
+            }
+            receipt.* = StackPoolReceipt {
+                top: top,
+                owner: slot.owner_pool_id(),
+                token: slot.raw_token(),
+            };
+            out_bytes.* = bytes;
+            builtin.mem.raw_ptr(u8, base)
         },
         error _ => {
             out_bytes.* = 0usize;
@@ -129,6 +153,7 @@ pub unsafe fn stack_pool_vtable_release(
     ctx: *P,
     base: *u8,
     bytes: usize,
+    receipt: *StackPoolReceipt,
 ) -> void
 where
     P,
@@ -138,12 +163,9 @@ where
     if base_addr == 0usize {
         return;
     }
-    let top_addr = builtin.mem.checked_add_usize(base_addr, bytes) match {
-        t? => t,
-        null => base_addr,
-    };
-    let pid = ctx.as(StackPool).pool_id();
-    let slot = StackSlot.from_raw_parts(base_addr, top_addr, bytes, pid, base_addr);
+    let slot = StackSlot.from_raw_parts(
+        base_addr, receipt.top.*, bytes, receipt.owner.*, receipt.token.*,
+    );
     ctx.as(StackPool).release_stack(slot);
 }
 

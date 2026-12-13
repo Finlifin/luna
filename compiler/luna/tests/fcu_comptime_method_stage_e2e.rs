@@ -1,0 +1,108 @@
+//! Check source method execution phase independently from its enclosing impl phase.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use luna::fcu_driver::check_path_fcu;
+
+fn sysroot() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library")
+}
+
+struct Program(PathBuf);
+
+impl Program {
+    fn new(src: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "luna-builder-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("main.fl"), src).unwrap();
+        Self(dir)
+    }
+
+    fn run(&self) {
+        let out = Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("run")
+            .arg(self.0.join("main.fl"))
+            .arg("--sysroot")
+            .arg(sysroot())
+            .args(["--no-cache", "-j", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "status={} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const METHODS: &str = r#"
+struct Made { value: i32 }
+
+comptime impl Made {
+    pub comptime fn answer(input: i32) -> i32 = input;
+    pub pure comptime fn named(.input: i32 = 1i32) -> i32 = input;
+    pub comptime fn extract(self) -> i32 = self.value;
+}
+
+impl Made {
+    pub pure comptime fn twice(input: i32) -> i32 = 2i32 * input;
+}
+
+fn runtime_number() -> i32 = 21i32;
+"#;
+
+#[test]
+fn reject_runtime_inputs_during_check() {
+    let p = Program::new(&format!(
+        "{METHODS}{}",
+        r#"
+fn positional(input: i32) -> i32 { Made.answer(input) }
+fn named(input: i32) -> i32 { Made.named(.input = input) }
+fn receiver(input: Made) -> i32 { input.extract() }
+fn other_phase(input: i32) -> i32 { Made.twice(input) }
+fn nested() -> i32 { Made.answer(runtime_number()) }
+fn main() -> i32 { 0i32 }
+"#
+    ));
+    let r = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = r.diagnostics.join("\n");
+    assert_eq!(errors.matches("E2268").count(), 4, "{errors}");
+    assert!(
+        errors.contains("cannot call runtime function `runtime_number`"),
+        "{errors}"
+    );
+    assert_eq!(r.error_count, 5, "{errors}");
+}
+
+#[test]
+fn fold_constant_inputs_from_a_runtime_function() {
+    Program::new(&format!(
+        "{METHODS}{}",
+        r#"
+fn main() -> i32 {
+    let plain = Made.answer(19i32);
+    let computed = Made.twice(17i32 + 4i32);
+    let named = Made.named(.input = 9i32);
+    let receiver = Made { value: 8i32 }.extract();
+    plain + computed + named + receiver - 78i32
+}
+"#
+    ))
+    .run();
+}

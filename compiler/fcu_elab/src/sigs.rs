@@ -10,6 +10,7 @@
 //!   `FrozenImplIndex`.
 //! - Non-root module-subtree locality and 6-builtin-package impl exemption are enforced.
 
+use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     AliasDefData, AnalUnit, AssociatedRecipeData, BodyIrHandle, BucketId, ContractBoundary,
     ContractData, DeclAttrBits, DeclFlags, DeclId, DeclKind, DeclSigData, Dependee, ElabError,
@@ -949,6 +950,17 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    if pt.fcu.decls.meta(decl).is_some_and(|m| {
+        m.flags.intersects(
+            DeclFlags::C_ABI
+                | DeclFlags::SYSTEM_ABI
+                | DeclFlags::WIN64_ABI
+                | DeclFlags::SYSV64_ABI
+                | DeclFlags::STDCALL_ABI,
+        )
+    }) {
+        check_foreign_result(pt.fcu, sig_unit, item_file, item.span, result_ty)?;
+    }
     if is_effect_decl && eff_mods.is_async && is_type_linear(pt.fcu, result_ty, 0) {
         let rt_str = crate::type_display::format_term(pt.fcu, result_ty);
         return Err(sig_error(
@@ -1017,20 +1029,22 @@ fn elaborate_fn_sig_data(
 
     // Encode `ContractData` and interface-boundary guarantees (`result_guarantees`) strictly from
     // declared signature clauses (NEVER inspecting callee bodies — preserving interface isolation!).
-    // Tag format in `result_guarantees`:
-    //   [1, param_a, param_b] => `requires separated(param_a, param_b)`
-    //   [2]                   => `outcomes` includes `system()` (incl. open-trait spec override)
-    //   [3, param_slot]       => `outcomes` includes whole-slot `kill(param_slot)`
-    //   [4, param_slot]       => return type declares `&param_slot...` reachability
-    //   [5]                   => `outcomes` is explicitly `empty_effect()`
-    //   [6, param_slot]       => `outcomes` includes interior sub-view `kill(param_slot.buffer())`
-    //   [7, param_slot]       => return type declares `&param_slot.*` dereferenced value provenance
+    // Only publish precise parameter accesses if we can represent the entire
+    // outcome bound. Abstract or opaque specifications retain a conservative bound.
+    let mut accesses = Some(Vec::<u32>::new());
     let mut pre_words = Vec::new();
     let mut post_words = Vec::new();
     let mut dec_words = Vec::new();
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    let mut collect_accesses = |expr| {
+        if let Some(words) = &mut accesses
+            && !collect_sig_accesses(exec, pt, file, expr, &param_names, &param_domains, words)
+        {
+            accesses = None;
+        }
+    };
     let mut has_explicit_system = false;
     let mut has_explicit_empty = false;
     let mut has_explicit_kill = false;
@@ -1044,6 +1058,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Decreases(_) => dec_words.push(ci as u32),
             OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
                 outcome_words.push(ci as u32);
+                collect_accesses(*e);
                 collect_sig_outcome_guarantees(
                     file,
                     *e,
@@ -1057,6 +1072,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::OutcomeCases(cases) => {
                 outcome_words.push(ci as u32);
                 for oc in cases {
+                    collect_accesses(oc.effect);
                     collect_sig_outcome_guarantees(
                         file,
                         oc.effect,
@@ -1071,7 +1087,15 @@ fn elaborate_fn_sig_data(
         }
     }
     if let Some(ret_e) = fn_sig.return_ty {
-        collect_sig_return_reachability(file, ret_e, &param_names, &mut guarantee_words);
+        collect_sig_return_reachability(
+            exec,
+            pt,
+            file,
+            ret_e,
+            &param_names,
+            &param_domains,
+            &mut guarantee_words,
+        );
     }
     // If this method belongs to a `trait` `impl`:
     // - inherit `system()` outcome if the impl has no explicit `outcomes` of its own;
@@ -1089,23 +1113,13 @@ fn elaborate_fn_sig_data(
         {
             has_explicit_system = true;
         }
-        let has_own_reach = {
-            let mut wi = 0usize;
-            let mut found = false;
-            while wi < guarantee_words.len() {
-                match guarantee_words[wi] {
-                    1 => wi += 3,
-                    2 | 5 => wi += 1,
-                    3 | 6 => wi += 2,
-                    4 | 7 => {
-                        found = true;
-                        break;
-                    }
-                    _ => wi += 1,
-                }
-            }
-            found
+        let is_reach = |g: SignatureGuarantee| {
+            matches!(
+                g,
+                SignatureGuarantee::Reach(..) | SignatureGuarantee::ReachDeref(_)
+            )
         };
+        let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
         if !has_own_reach && let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
             for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members) {
                 if pt
@@ -1117,18 +1131,9 @@ fn elaborate_fn_sig_data(
                     && !tr_sig.result_guarantees.is_empty()
                 {
                     let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
-                    let mut wi = 0usize;
-                    while wi < words.len() {
-                        match words[wi] {
-                            1 => wi += 3,
-                            2 | 5 => wi += 1,
-                            3 | 6 => wi += 2,
-                            4 | 7 if wi + 1 < words.len() => {
-                                guarantee_words.push(words[wi]);
-                                guarantee_words.push(words[wi + 1]);
-                                wi += 2;
-                            }
-                            _ => wi += 1,
+                    for g in SignatureGuarantee::decode(words) {
+                        if is_reach(g) {
+                            g.encode(&mut guarantee_words);
                         }
                     }
                     break;
@@ -1137,9 +1142,15 @@ fn elaborate_fn_sig_data(
         }
     }
     if has_explicit_system {
-        guarantee_words.push(2);
-    } else if has_explicit_empty && !has_explicit_kill {
-        guarantee_words.push(5);
+        SignatureGuarantee::System.encode(&mut guarantee_words);
+    } else if has_explicit_empty
+        && !has_explicit_kill
+        && accesses.as_ref().is_some_and(Vec::is_empty)
+    {
+        SignatureGuarantee::Empty.encode(&mut guarantee_words);
+    }
+    if let Some(words) = accesses {
+        guarantee_words.extend(words);
     }
 
     let boundary = pt
@@ -1892,6 +1903,27 @@ pub fn eval_type_expr(
                     }
                     _ => eval_type_expr(exec, pt, file, target, scope)?,
                 };
+                let mut base = inner_ty;
+                loop {
+                    match pool.view(base) {
+                        TermData::PureFunction(inner)
+                        | TermData::UnsafeFunction(inner)
+                        | TermData::ComptimeFunction(inner)
+                        | TermData::AbiFunction { inner, .. }
+                        | TermData::NormalFormFunction { inner, .. } => base = inner,
+                        TermData::Function { result, .. } => {
+                            check_foreign_result(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                expr.span,
+                                result,
+                            )?;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 return Ok(pool.intern_term(
                     tid,
                     &TermKey::AbiFunction {
@@ -3957,6 +3989,12 @@ pub fn elaborate_alias_def(
         &mut scope,
     )?;
     let target_ty = eval_type_expr(exec, pt, &file, *target, &scope)?;
+    // A computed typealias may have only a provisional syntactic head at ingest.
+    // Bind its explicit implementation members before readers see the alias.
+    pt.fcu.inherent_index.bind_alias(
+        decl,
+        fcu_tyres::type_head_key_of_term(&pt.fcu.pool, target_ty),
+    );
     pt.fcu.decls.aliases.publish(
         decl.0,
         AliasDefData {
@@ -4107,6 +4145,18 @@ pub fn elaborate_impl_header(
         _ => return Err(ElabError::MissingData(AnalUnit::impl_header(decl))),
     };
 
+    if !clause_params.is_empty()
+        && let Some(meta) = pt.fcu.decls.meta(decl)
+        && meta.flags.contains(DeclFlags::IS_LOCAL_IMPL)
+    {
+        return Err(sig_error(
+            pt.fcu,
+            AnalUnit::impl_header(decl),
+            meta.file,
+            item.span,
+            "a local impl or derive cannot declare its own clause parameters",
+        ));
+    }
     let mut scope = TypeEvalScope::new();
     let (tparams, mut clauses) = elaborate_clauses(
         exec,
@@ -5519,7 +5569,12 @@ pub fn lookup_module_or_prelude_export(
 
 fn fingerprint_decl_sig(pool: &semantic_pool::SemanticPool, sig: &DeclSigData) -> u128 {
     let mut h = flurry_hash::Sha256::new();
-    h.update(b"fcu-decl-sig-v1:");
+    h.update(b"fcu-decl-sig-v2:");
+    let guarantees = pool.extra_slice(sig.result_guarantees);
+    h.update(&(guarantees.len() as u32).to_le_bytes());
+    for &word in guarantees {
+        h.update(&word.to_le_bytes());
+    }
     h.update(&pool.stable_hash(sig.sig).to_le_bytes());
     for &w in pool.extra_slice(sig.type_params) {
         h.update(&w.to_le_bytes());
@@ -5670,7 +5725,7 @@ fn sig_expr_head_name<'a>(file: &'a OwnedFileHir, expr: OwnedExprId) -> Option<&
 }
 
 fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&str]) -> Option<u32> {
-    for _ in 0..12 {
+    loop {
         if expr.is_none() {
             return None;
         }
@@ -5724,7 +5779,6 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             _ => return None,
         }
     }
-    None
 }
 
 fn collect_sig_separated_pairs(
@@ -5756,9 +5810,7 @@ fn collect_sig_separated_pairs(
                 sig_expr_root_param(file, arg_expr(&args[1]), params),
             ) {
                 if pa != pb {
-                    out.push(1);
-                    out.push(pa);
-                    out.push(pb);
+                    SignatureGuarantee::Separated(pa, pb).encode(out);
                 }
             }
         }
@@ -5812,8 +5864,12 @@ fn collect_sig_outcome_guarantees(
                                 | OwnedExprKind::UnresolvedIdent(_)
                                 | OwnedExprKind::SelfValue
                         );
-                        out.push(if is_bare_param { 3 } else { 6 });
-                        out.push(slot);
+                        if is_bare_param {
+                            SignatureGuarantee::Kill(slot)
+                        } else {
+                            SignatureGuarantee::KillInterior(slot)
+                        }
+                        .encode(out);
                         *has_kill = true;
                     }
                 }
@@ -5824,23 +5880,128 @@ fn collect_sig_outcome_guarantees(
     }
 }
 
-fn collect_sig_return_reachability(
+/// Resolve field names against the declared nominal layout. Including the
+/// instantiated field type at each step allows paths through generic records.
+/// Calls to abstract view functions cannot be represented as structural paths.
+fn sig_param_path(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     mut expr: OwnedExprId,
     params: &[&str],
+    domains: &[TermId],
+) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    let mut names = SmallVec::<[&str; 4]>::new();
+    while !expr.is_none() {
+        match &file.expr(expr).kind {
+            OwnedExprKind::Projection(base, name) => {
+                names.push(name);
+                expr = *base;
+            }
+            OwnedExprKind::TakeCell(base)
+            | OwnedExprKind::TakeRefCell { target: base, .. }
+            | OwnedExprKind::Ref(base)
+            | OwnedExprKind::Deref(base) => expr = *base,
+            OwnedExprKind::Application(..) => return None,
+            _ => break,
+        }
+    }
+    let slot = sig_expr_root_param(file, expr, params)?;
+    let mut ty = *domains.get(slot as usize)?;
+    let mut path = SmallVec::new();
+    for name in names.into_iter().rev() {
+        while let TermData::Pointer(inner) | TermData::Lift(inner) = pt.fcu.pool.view(ty) {
+            ty = inner;
+        }
+        let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
+            return None;
+        };
+        let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+        let hdr = pt.ensure_nominal_header(decl, exec).ok().copied()?;
+        let (index, field) = pt
+            .fcu
+            .pool
+            .extra_slice(hdr.fields)
+            .chunks_exact(2)
+            .enumerate()
+            .find(|(_, field)| pt.fcu.pool.sym_str(fcu::SymId(field[0])) == name)?;
+        path.push(index as u32);
+        ty = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args);
+    }
+    Some((slot, path))
+}
+
+fn collect_sig_accesses(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+    out: &mut Vec<u32>,
+) -> bool {
+    if expr.is_none() {
+        return false;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_sig_accesses(exec, pt, file, *l, params, domains, out)
+                && collect_sig_accesses(exec, pt, file, *r, params, domains, out)
+        }
+        OwnedExprKind::Application(head, args) => {
+            let (read, write) = match sig_expr_head_name(file, *head) {
+                Some("read" | "mem_read_eff") => (true, false),
+                Some("write" | "mem_write_eff") => (false, true),
+                Some("modify" | "mem_modify_eff") => (true, true),
+                Some(
+                    "system" | "mem_system_eff" | "empty_effect" | "mem_empty_eff" | "kill"
+                    | "mem_kill_eff",
+                ) => return true,
+                _ => return false,
+            };
+            for arg in args {
+                let ae = match arg {
+                    OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
+                    _ => return false,
+                };
+                let Some((slot, path)) = sig_param_path(exec, pt, file, ae, params, domains) else {
+                    return false;
+                };
+                if read {
+                    SignatureGuarantee::Read(slot, &path).encode(out);
+                }
+                if write {
+                    SignatureGuarantee::Write(slot, &path).encode(out);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn collect_sig_return_reachability(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    mut expr: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
     out: &mut Vec<u32>,
 ) {
-    for _ in 0..8 {
-        if expr.is_none() {
-            break;
-        }
+    while !expr.is_none() {
         match &file.expr(expr).kind {
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
                 for &t in targets {
                     if let Some(slot) = sig_expr_root_param(file, t, params) {
-                        let is_deref_value = matches!(file.expr(t).kind, OwnedExprKind::Deref(_));
-                        out.push(if is_deref_value { 7 } else { 4 });
-                        out.push(slot);
+                        if matches!(file.expr(t).kind, OwnedExprKind::Deref(_)) {
+                            SignatureGuarantee::ReachDeref(slot).encode(out);
+                        } else {
+                            let path = sig_param_path(exec, pt, file, t, params, domains)
+                                .map(|(_, path)| path)
+                                .unwrap_or_default();
+                            SignatureGuarantee::Reach(slot, &path).encode(out);
+                        }
                     }
                 }
                 expr = *inner;
@@ -6177,6 +6338,31 @@ pub(crate) fn extract_type_abi_attr(
         OwnedExprKind::ResolvedDef { name, .. } => semantic_pool::AbiKind::from_sym_str(name),
         _ => None,
     }
+}
+
+/// Foreign entry points and function pointers have no Flurry evidence slots.
+/// Check before ABI erasure. Do not descend into a function-valued result or
+/// turn a user error row into an algebraic effect.
+fn check_foreign_result(
+    fcu: &Fcu,
+    unit: AnalUnit,
+    file: fcu::FileId,
+    span: fcu::SourceSpan,
+    mut ty: TermId,
+) -> ElabResult<()> {
+    while let TermData::Computation { effects, result } = fcu.pool.view(ty) {
+        if !effects.is_empty() {
+            return Err(sig_error(
+                fcu,
+                unit,
+                file,
+                span,
+                "C ABI requires an empty effect row; install handlers inside a Flurry wrapper",
+            ));
+        }
+        ty = result;
+    }
+    Ok(())
 }
 
 /// Emit an elaboration error for an invalid signature item and return `Err(ElabError::Failed)`.

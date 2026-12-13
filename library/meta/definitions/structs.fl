@@ -204,24 +204,48 @@ impl StructBuilder {
         if self.clauses.len() > 0 {
             return error BuildErr.UnresolvedClause;
         }
+        var alignment = 0usize;
+        var byte_packed = false;
         self.repr match {
-            .bit_packed(width) => {
-                if width == 0usize {
-                    return error BuildErr.InvalidLayout;
-                }
-            },
+            .standard => {},
+            .byte_packed => { byte_packed = true; },
             .custom_aligned(align) => {
-                if align == 0usize {
+                -- Alignment uses a u32 in the published nominal header.
+                if align == 0usize or align > 2147483648usize {
                     return error BuildErr.InvalidLayout;
                 }
+                var value = align;
+                while value > 1usize {
+                    if value % 2usize != 0usize {
+                        return error BuildErr.InvalidLayout;
+                    }
+                    value = value / 2usize;
+                }
+                alignment = align;
             },
-            _ => {},
+            -- Reject representations that the concrete struct packet cannot preserve.
+            _ => return error BuildErr.InvalidLayout,
         }
         validate_symbol_names(self.field_names)!;
-        bindings.BuildStruct(self.name, self.field_names, self.field_types)
+        bindings.BuildStructWithLayout(
+            self.name,
+            self.field_names,
+            self.field_types,
+            alignment,
+            byte_packed,
+        )
     }
 
     pub comptime fn Build(self) -> Type {
-        bindings.BuildStruct(self.name, self.field_names, self.field_types)
+        self.TryBuild() match {
+            built! => built,
+            error err => err match {
+                BuildErr.DuplicateField => bindings.compile_error("duplicate field in StructBuilder.Build"),
+                BuildErr.ReservedName => bindings.compile_error("reserved name in StructBuilder.Build"),
+                BuildErr.InvalidLayout => bindings.compile_error("invalid layout in StructBuilder.Build"),
+                BuildErr.UnresolvedClause => bindings.compile_error("unresolved clause in StructBuilder.Build"),
+                _ => bindings.compile_error("invalid struct definition in StructBuilder.Build"),
+            },
+        }
     }
 }

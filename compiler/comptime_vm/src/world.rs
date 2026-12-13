@@ -42,10 +42,13 @@ pub trait ComptimeHost {
         TargetData::x86_64()
     }
 
-    /// Compact non-zero target layout fingerprint tag (e.g. pointer bits) used for
-    /// target-sensitive `MemoizedCall` entries.
+    /// Pointer width and continuation ABI both affect target-sensitive reflection.
     fn target_tag(&self) -> u16 {
-        self.target_data().pointer_bits() as u16
+        let abi = self
+            .fcu()
+            .and_then(Fcu::continuation_stack_layout)
+            .map_or(0, |layout| layout.context_save_bytes as u16);
+        (abi << 8) | self.target_data().pointer_bits() as u16
     }
 
     /// Record a fine-grained `Dependee` edge (also used when replaying memoized deps).

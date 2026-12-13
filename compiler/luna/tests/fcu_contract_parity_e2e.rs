@@ -319,6 +319,41 @@ fn build_and_run_ok(tag: &str, source: &str) -> Output {
     out
 }
 
+#[test]
+fn foreign_abi_rejects_effect_evidence_before_erasure() {
+    assert_rejects_semantic(
+        "foreign_effect_row",
+        r#"
+effect sample() -> i32;
+^attrs.abi(.c)
+pub fn exported() -> #sample i32 { sample()# }
+fn main() -> i32 { exported()# { sample() => 13i32, } }
+"#,
+        &["requires an empty effect row"],
+    );
+    assert_rejects_semantic(
+        "foreign_effect_type",
+        r#"
+effect sample() -> i32;
+pub fn install(f: ^attrs.abi(.c) fn() -> #sample i32) {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["requires an empty effect row"],
+    );
+    build_and_run_ok(
+        "foreign_handled_row",
+        r#"
+effect sample() -> i32;
+fn inner() -> #sample i32 { sample()# }
+^attrs.abi(.c)
+pub fn exported(x: i32) -> i32 {
+    inner()# { sample() => x, }
+}
+fn main() -> i32 { exported(13i32) - 13i32 }
+"#,
+    );
+}
+
 /// Create a two-package workspace (`base` + `app` depending on `base` and `std`)
 /// and return the path to `app/` for `check_path_fcu`.
 fn make_two_package_case(tag: &str, base_lib: &str, app_main: &str) -> (TempCase, PathBuf) {
@@ -4504,4 +4539,37 @@ pub fn main() -> i32 {
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);
+}
+
+#[test]
+fn computed_alias_inherent_members_follow_the_result_head() {
+    build_and_run_ok(
+        "computed_alias_members",
+        r#"
+comptime fn Record() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Pair);
+    draft.add_field(.left, i32);
+    draft.add_field(.right, i32);
+    draft.Build()
+}
+
+typealias Pair = Record();
+typealias PairView = Pair;
+
+impl Pair {
+    pub fn project(*self) -> &self.right *i32 {
+        self.right
+    }
+}
+
+fn main() -> i32 {
+    let pair = PairView { left: 11i32, right: 22i32 }
+    if pair.project().* == 22i32 and Pair.project(pair.ref).* == 22i32 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#,
+    );
 }

@@ -236,6 +236,51 @@ fn cross_thread_memoized_call_dedup_and_dep_graph_recording() {
 }
 
 #[test]
+fn bounded_stack_reflection_records_the_switch_abi_and_omits_unknown_values() {
+    use comptime_vm::ComptimeHost;
+
+    let query = |arch: &str| {
+        let fcu = Fcu::with_config(fcu::FcuConfig {
+            target_arch: arch.into(),
+            target_os: "linux".into(),
+            target_pointer_bits: 64,
+            ..Default::default()
+        });
+        let decl = alloc_decl(&fcu, "worker", DeclKind::Function, DeclFlags::empty());
+        let sid = fcu.summaries.publish(&SummaryInput {
+            stack_bound_kind: StackBoundKind::Unbounded,
+            ..SummaryInput::default()
+        });
+        fcu.decls.verify_summaries.publish(decl.0, sid);
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let exec = CountingExec::default();
+        let mut host = FcuComptimeHost::new(&mut pt, &exec);
+        let staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+        let mut sensitive = false;
+        let worker = fcu
+            .pool
+            .intern_term(ThreadId::MAIN, &TermKey::ValFunction { decl, args: &[] });
+        let value = comptime_vm::reflection::eval_reflect_unary(
+            &mut host,
+            &staged,
+            &mut VmBudget::default(),
+            &mut sensitive,
+            ReflectUnaryOp::BoundedStackBytes,
+            worker,
+            TermId::TY_OPT_USIZE,
+        )
+        .unwrap();
+        assert!(sensitive);
+        assert!(matches!(
+            fcu.pool.view(value),
+            TermData::ValOptional { value: None, .. }
+        ));
+        host.target_tag()
+    };
+    assert_ne!(query("x86_64"), query("aarch64"));
+}
+
+#[test]
 fn direct_reflection_layout_type_id_and_bounded_stack_bytes_zero_package() {
     let fcu = Fcu::new(1);
     let exec = CountingExec::default();
@@ -548,6 +593,47 @@ fn transactional_staged_synth_defs_commit_vs_rollback_and_inline_reflection() {
         staged.commit_to_fcu(&fcu, ThreadId::MAIN)
     };
     assert_eq!(commit2.committed[0].1, committed_decl);
+}
+
+#[test]
+fn nested_builder_fields_commit_their_nominal_identities() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let owner = alloc_decl(&fcu, "make", DeclKind::Function, DeclFlags::IS_COMPTIME);
+    let mut staged = StagedSynthDefs::new(
+        AnalUnit::fn_body(owner),
+        PackageId(0),
+        FileId(0),
+        ModuleId(0),
+    );
+    let name = |s| fcu.pool.intern_sym(tid, s);
+    let ty = |decl| {
+        fcu.pool
+            .intern_term(tid, &TermKey::Nominal { decl, args: &[] })
+    };
+    let inner = staged
+        .stage_struct(
+            &fcu.pool,
+            name("Inner"),
+            vec![SynthFieldSpec {
+                name: name("value"),
+                ty: TermId::U8,
+            }],
+            semantic_pool::PackedMode::None,
+            32,
+            false,
+            2,
+        )
+        .unwrap();
+    let outer = staged
+        .stage_newtype(&fcu.pool, name("Outer"), ty(inner), 0, false, 2)
+        .unwrap();
+    let commit = staged.commit_to_fcu(&fcu, tid);
+    let actual = commit.staged_to_committed[&outer];
+    let expected = ty(commit.staged_to_committed[&inner]);
+    let header = fcu.decls.nominals.get(actual.0).unwrap();
+    assert_eq!(header.nf_result_ty.get(), Some(expected));
+    assert_eq!(fcu.pool.extra_slice(header.fields)[1], expected.0);
 }
 
 #[test]

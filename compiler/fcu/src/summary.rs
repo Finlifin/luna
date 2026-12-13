@@ -201,6 +201,51 @@ impl ContractBoundary {
     }
 }
 
+/// Stack images shared by continuation lowering and the FCU estimate.
+/// Sizes follow the context switch assembly and the initial trampoline image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuationStackLayout {
+    pub initial_image_bytes: u32,
+    pub context_save_bytes: u32,
+}
+
+impl ContinuationStackLayout {
+    pub const ALIGNMENT: u32 = 16;
+    pub const CALL_BRIDGE_BYTES: u32 = 32;
+
+    // SysV saves six registers, the control word area and the return address.
+    // Initial entry also needs a dummy address for the ABI stack alignment.
+    pub const X86_64: Self = Self {
+        initial_image_bytes: 72,
+        context_save_bytes: 64,
+    };
+    pub const AARCH64: Self = Self {
+        initial_image_bytes: 176,
+        context_save_bytes: 176,
+    };
+
+    pub fn suspension_bytes(self, payload_bytes: u32) -> Option<u32> {
+        self.context_save_bytes
+            .checked_add(Self::CALL_BRIDGE_BYTES)?
+            .checked_add(payload_bytes)?
+            .checked_next_multiple_of(Self::ALIGNMENT)
+    }
+}
+
+impl Fcu {
+    /// Unsupported continuation ABIs cannot borrow a bound from the host.
+    pub fn continuation_stack_layout(&self) -> Option<ContinuationStackLayout> {
+        if self.target_pointer_bits != 64 || !(self.is_target_unix() || self.target_os == "ios") {
+            return None;
+        }
+        match self.target_arch.as_str() {
+            "x86_64" | "amd64" => Some(ContinuationStackLayout::X86_64),
+            "aarch64" | "aarch64_be" | "arm64" => Some(ContinuationStackLayout::AARCH64),
+            _ => None,
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum StackBoundKind {

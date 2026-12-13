@@ -3760,6 +3760,38 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         handled.unwrap_or(Err(VmError::NonExhaustiveMatch))
     }
 
+    /// Layout calls and dedicated BodyIr layout nodes use the same semantic
+    /// world in both interpreters. This also records target sensitivity and
+    /// charges the recursive walk against the caller's budget.
+    pub(crate) fn eval_layout_intrinsic(&mut self, op_id: u32, args: &[TermId]) -> VmResult<VmVal> {
+        use body_ir::TypeLayoutQuery;
+        let (query, operand) = match (op_id, args) {
+            (comptime_intrinsic::TYPE_SIZE_OF, &[ty]) => (TypeLayoutQuery::SizeOf, ty),
+            (comptime_intrinsic::TYPE_ALIGN_OF, &[ty]) => (TypeLayoutQuery::AlignOf, ty),
+            (comptime_intrinsic::TYPE_STRIDE_OF, &[ty]) => (TypeLayoutQuery::StrideOf, ty),
+            (comptime_intrinsic::TYPE_BIT_WIDTH_OF, &[ty]) => (TypeLayoutQuery::BitWidthOf, ty),
+            (comptime_intrinsic::TYPE_FIELD_OFFSET_OF, &[_, _]) => (
+                TypeLayoutQuery::FieldOffset,
+                self.pool()
+                    .intern_term(self.host.tid(), &TermKey::ValTuple(args)),
+            ),
+            _ => {
+                return Err(VmError::InvalidOperation(
+                    "invalid Type layout query arguments".into(),
+                ));
+            }
+        };
+        eval_type_layout(
+            self.host,
+            self.staged_synth,
+            &mut self.budget,
+            &mut self.target_sensitive,
+            query,
+            operand,
+        )
+        .map(VmVal::term)
+    }
+
     fn eval_intrinsic_op(
         &mut self,
         body: &Arc<BodyIr>,
@@ -3860,70 +3892,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             comptime_intrinsic::TYPE_SIZE_OF
             | comptime_intrinsic::TYPE_ALIGN_OF
             | comptime_intrinsic::TYPE_STRIDE_OF
-            | comptime_intrinsic::TYPE_BIT_WIDTH_OF => {
-                let Some(arg_e) = inputs.get(0) else {
-                    return Err(VmError::InvalidOperation(
-                        "Type layout query expects 1 argument".into(),
-                    ));
-                };
-                let ty_term = match self.eval_expr_tier0(body, arg_e)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
-                    flow => return Ok(flow),
-                };
-                let ptr_bytes = u64::from(self.host.target_data().pointer_bytes());
-                use semantic_pool::Primitive;
-                let (size, align, bits): (u64, u64, u64) = match self.pool().view(ty_term) {
-                    TermData::Primitive(Primitive::Bool | Primitive::I8 | Primitive::U8) => {
-                        (1, 1, 8)
-                    }
-                    TermData::Primitive(
-                        Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16,
-                    ) => (2, 2, 16),
-                    TermData::Primitive(
-                        Primitive::I32 | Primitive::U32 | Primitive::F32 | Primitive::Char,
-                    ) => (4, 4, 32),
-                    TermData::Primitive(Primitive::I64 | Primitive::U64 | Primitive::F64) => {
-                        (8, 8, 64)
-                    }
-                    TermData::Primitive(Primitive::I128 | Primitive::U128) => (16, 16, 128),
-                    TermData::Primitive(Primitive::Isize | Primitive::Usize)
-                    | TermData::Pointer(_) => (ptr_bytes, ptr_bytes, ptr_bytes * 8),
-                    TermData::Primitive(Primitive::Unit | Primitive::Void | Primitive::Never) => {
-                        (0, 1, 0)
-                    }
-                    TermData::Primitive(Primitive::Str) => {
-                        (ptr_bytes * 2, ptr_bytes, ptr_bytes * 16)
-                    }
-                    TermData::Primitive(Primitive::BitVec(w)) => {
-                        let bytes = (u64::from(w) + 7) / 8;
-                        (
-                            bytes,
-                            bytes.next_power_of_two().min(16).max(1),
-                            u64::from(w),
-                        )
-                    }
-                    _ => (ptr_bytes, ptr_bytes, ptr_bytes * 8),
-                };
-                let val = match op_id {
-                    comptime_intrinsic::TYPE_SIZE_OF => size,
-                    comptime_intrinsic::TYPE_ALIGN_OF => align,
-                    comptime_intrinsic::TYPE_STRIDE_OF => {
-                        if align == 0 {
-                            size
-                        } else {
-                            (size + align - 1) & !(align - 1)
-                        }
-                    }
-                    _ => bits,
-                };
-                let term = crate::ops_kernel::intern_u64_term(self.pool(), tid, val);
-                Ok(EvalFlow::Value(VmVal::term(term)))
+            | comptime_intrinsic::TYPE_BIT_WIDTH_OF
+            | comptime_intrinsic::TYPE_FIELD_OFFSET_OF => {
+                let mut args = SmallVec::<[TermId; 2]>::new();
+                for expr in inputs.iter() {
+                    let value = match self.eval_expr_tier0(body, expr)? {
+                        EvalFlow::Value(v) => v,
+                        flow => return Ok(flow),
+                    };
+                    args.push(self.freeze_to_term(value, FreezeMode::MaterializeClosed)?);
+                }
+                Ok(EvalFlow::Value(self.eval_layout_intrinsic(op_id, &args)?))
             }
             comptime_intrinsic::TYPE_HAS_NICHE | comptime_intrinsic::TYPE_NEEDS_DROP => {
                 Ok(EvalFlow::Value(VmVal::term(TermId::VAL_FALSE)))
             }
-            comptime_intrinsic::TYPE_FIELD_OFFSET_OF
-            | comptime_intrinsic::TYPE_VARIANT_TAG_OFFSET_OF => {
+            comptime_intrinsic::TYPE_VARIANT_TAG_OFFSET_OF => {
                 let term = crate::ops_kernel::intern_u64_term(self.pool(), tid, 0);
                 Ok(EvalFlow::Value(VmVal::term(term)))
             }
@@ -6370,7 +6354,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if let Some(&t) = args.get(2) {
                     crate::reflection::flatten_list_term(self.pool(), t, &mut ftypes)?;
                 }
-                let mut fields = Vec::with_capacity(fnames.len().min(ftypes.len()));
+                if fnames.len() != ftypes.len() {
+                    return Err(VmError::InvalidOperation(
+                        "inconsistent struct field packet".into(),
+                    ));
+                }
+                let align = match args.get(3) {
+                    Some(&arg) => u32::try_from(term_to_usize(self.pool(), arg)?)
+                        .map_err(|_| VmError::IntegerOverflow)?,
+                    None => 0,
+                };
+                let packed = match args.get(4).map(|&arg| self.pool().view(arg)) {
+                    Some(TermData::ValBool(true)) => semantic_pool::PackedMode::Byte,
+                    Some(TermData::ValBool(false)) | None => semantic_pool::PackedMode::None,
+                    _ => {
+                        return Err(VmError::InvalidOperation(
+                            "invalid struct packing mode".into(),
+                        ));
+                    }
+                };
+                let mut fields = Vec::with_capacity(fnames.len());
                 for (&fn_t, &ft_t) in fnames.iter().zip(ftypes.iter()) {
                     let fsym = match self.pool().view(fn_t) {
                         TermData::ValSymbol(s) | TermData::ValString(s) => s,
@@ -6386,8 +6389,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     self.host.pool(),
                     name,
                     fields,
-                    semantic_pool::PackedMode::None,
-                    0,
+                    packed,
+                    align,
                     false,
                     max_synth,
                 )?;
@@ -6643,7 +6646,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             "value_as" => Ok(args.first().copied().unwrap_or(TermId::VAL_UNIT)),
             "build_impl" => {
                 self.allow_memoize = false;
+                // None is an ownership failure. A well-owned batch can still
+                // conflict with an earlier publication (Some(false)).
+                let status = |pool: &semantic_pool::SemanticPool, value| {
+                    pool.intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value,
+                        },
+                    )
+                };
                 let target_ty = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                if !self
+                    .staged_synth
+                    .owns_impl_target(self.pool(), self.host.fcu(), target_ty)
+                {
+                    return Ok(status(self.pool(), None));
+                }
+                let sym_visibility = self.pool().intern_sym(tid, "visibility");
+                let sym_stage = self.pool().intern_sym(tid, "stage");
                 let mut method_vals = Vec::new();
                 if let Some(&t) = args.get(1) {
                     crate::reflection::flatten_list_term(self.pool(), t, &mut method_vals)?;
@@ -6665,6 +6687,38 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
                 let mut staged_methods = Vec::with_capacity(method_vals.len());
                 for mv in method_vals {
+                    // Resolve enum labels instead of relying on declaration order.
+                    let mut variant_field = |field| -> VmResult<SymId> {
+                        let value = self.read_named_field_resolved(mv, field)?;
+                        let TermData::ValNominal {
+                            ty,
+                            variant: Some(i),
+                            ..
+                        } = self.pool().view(value)
+                        else {
+                            return Err(VmError::InvalidOperation(
+                                "malformed method metadata".into(),
+                            ));
+                        };
+                        let TermData::Nominal { decl, .. } = self.pool().view(ty) else {
+                            return Err(VmError::InvalidOperation(
+                                "missing method metadata type".into(),
+                            ));
+                        };
+                        self.resolve_variant_name(decl, i).ok_or_else(|| {
+                            VmError::InvalidOperation("unknown method metadata variant".into())
+                        })
+                    };
+                    let visibility = variant_field(sym_visibility)?;
+                    let stage = variant_field(sym_stage)?;
+                    let is_public = match self.pool().sym_str(visibility) {
+                        "public" => true,
+                        "package" => false,
+                        _ => return Ok(status(self.pool(), Some(TermId::VAL_FALSE))),
+                    };
+                    if self.pool().sym_str(stage) != "runtime_fn" {
+                        return Ok(status(self.pool(), Some(TermId::VAL_FALSE)));
+                    }
                     let m_name = self
                         .read_named_field_resolved(mv, sym_name)
                         .ok()
@@ -6785,6 +6839,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                     staged_methods.push(crate::synth::StagedMethodDef {
                         name: m_name,
+                        is_public,
                         is_unsafe,
                         is_inline,
                         is_variadic,
@@ -6799,13 +6854,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     });
                 }
                 let max_synth = self.budget.max_synth_defs;
-                self.staged_synth.stage_impl(
+                let result = self.staged_synth.stage_impl(
                     self.host.pool(),
                     target_ty,
                     staged_methods,
                     max_synth,
                 )?;
-                Ok(TermId::VAL_TRUE)
+                Ok(status(
+                    self.pool(),
+                    Some(if result.is_some() {
+                        TermId::VAL_TRUE
+                    } else {
+                        TermId::VAL_FALSE
+                    }),
+                ))
             }
             "build_enum_paths" => {
                 self.allow_memoize = false;

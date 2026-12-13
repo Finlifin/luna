@@ -22,7 +22,7 @@ pub use codec::{
     AffineParamDisposition, CallsiteBehaviorEntry, CallsiteBehaviorFlags, CleanupAction,
     CleanupSite, DecodedCleanupPlan, DecodedParamContracts, DepStrength, FlowElisionBitset,
     FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry, PointerParamAttrs,
-    ReachSourceKind, ReachabilityEdge, SeparatedPair, SummaryDraft, TextRegionEntry,
+    Projection, ReachSourceKind, ReachabilityEdge, SeparatedPair, SummaryDraft, TextRegionEntry,
     TextRegionKind, compute_summary_hash_sha256, convert_boundary, convert_safety,
     decode_callsite_behaviors, decode_cleanup_plan, decode_footprint, decode_param_contracts,
     decode_reachability, decode_text_regions, diag_code, encode_callsite_behaviors,

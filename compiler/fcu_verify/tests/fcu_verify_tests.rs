@@ -806,6 +806,136 @@ fn reachability_public_enforcement_local_escape_and_enum_layout_invalidation() {
 // ============================================================================
 
 #[test]
+fn suspension_uses_target_stack_images_and_checked_payload_slots() {
+    use body_ir::{EffectAbi, EffectOp};
+
+    let estimate = |arch: &str, abi: EffectAbi, local_bytes: u64, result: TermId| {
+        let fcu = Fcu::with_config(fcu::FcuConfig {
+            target_arch: arch.into(),
+            target_os: "linux".into(),
+            target_pointer_bits: 64,
+            ..Default::default()
+        });
+        let mut provider = FcuVerifyProvider::new();
+        let (_, ty) = alloc_nominal_type(&fcu, DeclKind::Struct, "Live", local_bytes);
+        provider.mark_copy(ty);
+        let entry = alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            "entry",
+            ContractBoundary::Private,
+            DeclFlags::empty(),
+        );
+        let op = alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            "yield_value",
+            ContractBoundary::Public,
+            DeclFlags::IS_PUBLIC,
+        );
+        let mut body = new_builder(entry, ContractBoundary::Private);
+        body.push_param(tr(ty), OptSymId::NONE, false);
+        let root = body.emit_effect_request(
+            EffectOp {
+                declaration: op,
+                arguments: ExtraSlice::EMPTY,
+            },
+            abi,
+            0,
+            tr(TermId::ANY_TYPE),
+            &[],
+            tr(result),
+            SPAN,
+        );
+        attach_body(&fcu, entry, body.finish(root));
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let id = verify_unit(&mut pt, VerifyKey::Decl(entry), &provider).unwrap();
+        let summary = fcu.summaries.get(id).unwrap();
+        (summary.stack_bytes, summary.stack_bound_kind_enum())
+    };
+    for abi in [EffectAbi::Capturing, EffectAbi::Async] {
+        // 320 bytes of locals plus 64 bytes of frame space are live at the
+        // switch. The same 512-byte slot cannot accommodate both targets.
+        assert_eq!(
+            estimate("x86_64", abi, 320, TermId::VOID),
+            (480, StackBoundKind::UpperBounded)
+        );
+        assert_eq!(
+            estimate("aarch64", abi, 320, TermId::VOID),
+            (592, StackBoundKind::UpperBounded)
+        );
+        assert_eq!(
+            estimate("aarch64", abi, 320, TermId::U32),
+            (608, StackBoundKind::UpperBounded)
+        );
+        assert_eq!(
+            estimate("riscv64", abi, 0, TermId::VOID),
+            (0, StackBoundKind::Unbounded)
+        );
+        assert_eq!(
+            estimate("x86_64", abi, 0, TermId::ANY_TYPE),
+            (0, StackBoundKind::Unbounded)
+        );
+        // Rounding a slot, adding the frame, and adding the switch can
+        // overflow independently. No saturated value can be a certificate.
+        for oversized in [u32::MAX as u64, u32::MAX as u64 - 15, u32::MAX as u64 - 127] {
+            assert_eq!(
+                estimate("x86_64", abi, oversized, TermId::VOID),
+                (0, StackBoundKind::Unbounded)
+            );
+        }
+    }
+    assert_eq!(
+        estimate("x86_64", EffectAbi::Direct, 320, TermId::VOID),
+        (320, StackBoundKind::ExactBounded)
+    );
+}
+
+#[test]
+fn stack_size_rejects_unknown_locals_and_counts_ordinary_cleanup() {
+    let fcu = Fcu::new(1);
+    let mut provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let (_, guard) = alloc_nominal_type(&fcu, DeclKind::Struct, "Guard", 8);
+    provider.mark_affine_drop(guard);
+    let drop_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "cleanup",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut cleanup = new_builder(drop_decl, ContractBoundary::Private);
+    for _ in 0..80 {
+        cleanup.push_param(tr(TermId::U64), OptSymId::NONE, false);
+    }
+    let ret = cleanup.emit_unit(tr(TermId::VOID), SPAN);
+    provider.register_drop_glue_body(guard, fcu.body_store.insert(Arc::new(cleanup.finish(ret))));
+    for (ty, expected) in [
+        (guard, (648, StackBoundKind::ExactBounded)),
+        (TermId::ANY_TYPE, (0, StackBoundKind::Unbounded)),
+    ] {
+        let entry = alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            "entry",
+            ContractBoundary::Private,
+            DeclFlags::empty(),
+        );
+        let mut body = new_builder(entry, ContractBoundary::Private);
+        body.push_param(tr(ty), OptSymId::NONE, false);
+        let root = body.emit_unit(tr(TermId::VOID), SPAN);
+        attach_body(&fcu, entry, body.finish(root));
+        let id = verify_unit(&mut pt, VerifyKey::Decl(entry), &provider).unwrap();
+        let summary = fcu.summaries.get(id).unwrap();
+        assert_eq!(
+            (summary.stack_bytes, summary.stack_bound_kind_enum()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn flow_elision_stack_bound_text_gate_and_row_separation() {
     let fcu = Fcu::new(1);
     let provider = FcuVerifyProvider::new();

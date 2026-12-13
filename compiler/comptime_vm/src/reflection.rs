@@ -227,7 +227,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
         ty: TermId,
         _fuel: &mut usize,
     ) -> Result<Option<NominalLayoutIds>, LayoutError> {
-        let TermData::Nominal { decl, .. } = self.host.pool().view(ty) else {
+        let TermData::Nominal { decl, args } = self.host.pool().view(ty) else {
             return Ok(None);
         };
         let (kind, packed, is_comptime_only, rep) = if is_staged_decl(decl) {
@@ -263,10 +263,22 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             return Err(LayoutError::ComptimeOnly(ty));
         }
 
+        // Stored field signatures refer to the nominal's type parameters.
+        // Instantiate those signatures without unfolding normal-form heads.
+        let instantiate = |host: &H, term| {
+            if args.is_empty() {
+                term
+            } else {
+                semantic_pool::subst_term(host.pool(), host.tid(), term, 0, &args)
+            }
+        };
         match kind {
             NominalKind::Struct => {
                 let fields = self.resolve_nominal_fields(decl)?;
-                let tys: SmallVec<[TermId; 8]> = fields.into_iter().map(|f| f.ty).collect();
+                let tys: SmallVec<[TermId; 8]> = fields
+                    .into_iter()
+                    .map(|f| instantiate(self.host, f.ty))
+                    .collect();
                 Ok(Some(match packed {
                     PackedMode::None => NominalLayoutIds::Struct(tys),
                     PackedMode::Byte => NominalLayoutIds::PackedStruct(tys),
@@ -275,11 +287,13 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             }
             NominalKind::Newtype => {
                 if let Some(r) = rep.get() {
-                    return Ok(Some(NominalLayoutIds::Newtype(r)));
+                    return Ok(Some(NominalLayoutIds::Newtype(instantiate(self.host, r))));
                 }
                 let fields = self.resolve_nominal_fields(decl)?;
                 if let Some(first) = fields.first() {
-                    Ok(Some(NominalLayoutIds::Newtype(first.ty)))
+                    Ok(Some(NominalLayoutIds::Newtype(instantiate(
+                        self.host, first.ty,
+                    ))))
                 } else {
                     Ok(Some(NominalLayoutIds::Newtype(TermId::VOID)))
                 }
@@ -302,7 +316,12 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
                 } else {
                     let payloads = variants
                         .into_iter()
-                        .map(|v| v.fields.into_iter().map(|f| f.ty).collect())
+                        .map(|v| {
+                            v.fields
+                                .into_iter()
+                                .map(|f| instantiate(self.host, f.ty))
+                                .collect()
+                        })
                         .collect();
                     Ok(Some(NominalLayoutIds::EnumAggregate(payloads)))
                 }
@@ -473,6 +492,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
         }
         ReflectUnaryOp::BoundedStackBytes => {
+            *target_sensitive = true;
             let target_decl = match host.pool().view(operand) {
                 TermData::ValFunction { decl, .. } => decl,
                 other => {

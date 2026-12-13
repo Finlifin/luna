@@ -18,9 +18,119 @@ use crate::codec::{
 };
 use crate::memory_effects::MemoryEffectOutput;
 use crate::provider::{
-    CalleeOracle, estimate_type_size_bytes, extract_result_rows, inspect_fn_signature,
+    CalleeOracle, VerifyBodyProvider, extract_result_rows, inspect_fn_signature, stack_slot_bytes,
     type_contains_str,
 };
+
+/// Issue a root-stack cleanup plan only when the function receives its
+/// caller's execution context and every destructor is a whole-value,
+/// environment-free scope cleanup. All other paths keep their original
+/// local destructor costs, including overwrites and partial drops.
+fn plan_root_cleanup(
+    fcu: &fcu::Fcu,
+    body: BodyIrRef<'_>,
+    effect_row: TermId,
+    affine: &mut AffineCleanupOutput,
+    mem: &MemoryEffectOutput,
+) {
+    use crate::codec::{CallsiteBehaviorFlags, CleanupAction};
+    if affine.has_implicit_drop || affine.drop_glue_roots.is_empty() || !mem.has_non_direct_effect {
+        return;
+    }
+    let Some(layout) = fcu.continuation_stack_layout() else {
+        return;
+    };
+    let TermData::Computation { effects, .. } = fcu.pool.view(effect_row) else {
+        return;
+    };
+    if !effects.iter().any(|op| {
+        mem.callsite_behaviors.iter().any(|site| {
+            site.flags
+                .contains(CallsiteBehaviorFlags::NON_DIRECT_EFFECT)
+                && site.target_id == op.decl.0
+        })
+    }) {
+        return;
+    }
+    let mut planned = FxHashSet::default();
+    for site in &affine.cleanup_sites {
+        match site.action {
+            CleanupAction::RestoreStackPool => continue,
+            CleanupAction::ScopeExitDrop => {
+                let Some(meta) = body.locals.get(site.local.index()) else {
+                    return;
+                };
+                if !meta.ty.env.is_empty()
+                    || meta.ty.core != site.drop_ty
+                    || !matches!(fcu.pool.view(site.drop_ty), TermData::Nominal { args, .. } if args.is_empty())
+                {
+                    return;
+                }
+                planned.insert(site.drop_ty);
+            }
+            _ => return,
+        }
+    }
+    if !affine.drop_glue_roots.iter().all(|ty| planned.contains(ty)) {
+        return;
+    }
+    // exec_ctx, glue, and slot travel together. Keep a call frame for
+    // the synchronous runtime bridge in addition to the switch image.
+    let Some(bridge) =
+        layout.suspension_bytes(3 * 8 + fcu::ContinuationStackLayout::CALL_BRIDGE_BYTES)
+    else {
+        return;
+    };
+    for site in &mut affine.cleanup_sites {
+        if site.action == CleanupAction::ScopeExitDrop {
+            site.action = CleanupAction::DropOnRoot;
+        }
+    }
+    affine.drop_stack_bound = StackBoundKind::UpperBounded;
+    affine.drop_max_stack_bytes = bridge;
+}
+
+/// Pre-isel estimate. Keep arithmetic checked all the way to the summary:
+/// an unknown layout, large slot or unresolved call cannot certify a stack.
+fn stack_estimate(
+    pt: &mut PerThread<'_>,
+    provider: &dyn VerifyBodyProvider,
+    body: BodyIrRef<'_>,
+    affine: &AffineCleanupOutput,
+    mem: &MemoryEffectOutput,
+) -> Option<(u32, StackBoundKind)> {
+    let mut kind =
+        crate::codec::join_stack_bound_kind(mem.callee_stack_bound, affine.drop_stack_bound);
+    if kind == StackBoundKind::Unbounded {
+        return None;
+    }
+    let locals = stack_slot_bytes(pt, provider, body.locals.iter().map(|slot| slot.ty.core))?;
+    let mut frame = locals;
+    if mem.has_non_direct_effect || affine.has_drop_across_unwind_point {
+        // One intrusive node (32 bytes) and its compact frame header (16)
+        // per linked frame. A separate margin covers frame setup and spills.
+        let cleanup = if affine.has_drop_across_unwind_point {
+            48
+        } else {
+            0
+        };
+        frame = locals
+            .checked_add(cleanup)?
+            .checked_add(64)?
+            .checked_next_multiple_of(fcu::ContinuationStackLayout::ALIGNMENT)?;
+        kind = StackBoundKind::UpperBounded;
+    }
+    // Calls and sequential local destructors share scratch space. Nested
+    // cleanup is accounted for by each destructor's own summary.
+    let extra = mem.callee_max_stack_bytes.max(affine.drop_max_stack_bytes);
+    let runtime = frame.checked_add(extra)?;
+    let initial = if mem.has_non_direct_effect {
+        pt.fcu.continuation_stack_layout()?.initial_image_bytes
+    } else {
+        0
+    };
+    Some((initial.max(runtime), kind))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScalarVal {
@@ -917,8 +1027,9 @@ pub fn verify_flow_and_certify_summary(
     declared_pure: bool,
     decl_sig: Option<DeclSigData>,
     body: BodyIrRef<'_>,
-    affine: AffineCleanupOutput,
+    mut affine: AffineCleanupOutput,
     mem: MemoryEffectOutput,
+    provider: &dyn VerifyBodyProvider,
     oracle: &dyn CalleeOracle,
 ) -> (SummaryDraft, Option<DiagId>) {
     // 1. O(1) gate for text region provenance (`04-downstream-no-package.md` §2.3).
@@ -987,55 +1098,18 @@ pub fn verify_flow_and_certify_summary(
         checker.walk_expr(&mut env, post);
     }
 
-    // 3. Estimate bounded stack frame size (`stack_bytes`, `StackBoundKind`).
-    let mut local_stack_bytes = 0u32;
-    let mut unknown_local_size = false;
-    for meta in body.locals {
-        if let Some(sz) = estimate_type_size_bytes(checker.pt.fcu, meta.ty.core) {
-            // Round each local slot to 8-byte stack alignment.
-            let aligned = if sz == 0 { 0 } else { sz.next_multiple_of(8) };
-            local_stack_bytes = local_stack_bytes.saturating_add(aligned);
-        } else {
-            unknown_local_size = true;
-            // Conservative placeholder slot size when layout is not yet materialized.
-            local_stack_bytes = local_stack_bytes.saturating_add(8);
-        }
+    // 3. Initialization and execution reuse the same aligned stack image.
+    // The entry on a disjoint stack does not include its outer handler's frame.
+    if let Some(sig) = decl_sig {
+        let (_, _, row, _, _) = inspect_fn_signature(checker.pt.fcu, sig.sig);
+        plan_root_cleanup(checker.pt.fcu, body, row, &mut affine, &mem);
     }
-
-    // Proposal 0004 §4.2: under OSDCU, `Drop` call-chain stack depth runs on outer stack `S0`
-    // and is NOT charged to coroutine stack `S` (only the 32B `DropNode` + compact `DropFrame`
-    // header live on `S`). Capturing/Async `perform` is a delimited boundary truncation point
-    // (handled in `memory_effects.rs`), NOT an `Unbounded` trigger.
-    let drop_node_bytes: u32 = if affine.has_drop_across_unwind_point {
-        48
-    } else {
-        0
-    };
-    let frame_bytes: u32 = if mem.has_non_direct_effect || affine.has_drop_across_unwind_point {
-        local_stack_bytes
-            .saturating_add(drop_node_bytes)
-            .saturating_add(64)
-            .next_multiple_of(16)
-    } else {
-        local_stack_bytes
-    };
-
     let in_cyclic_scc = checker.oracle.is_in_cyclic_scc();
-    let (stack_bytes, stack_bound_kind) = if in_cyclic_scc
-        || mem.callee_stack_bound == StackBoundKind::Unbounded
-        || mem.has_dynamic_call
-    {
+    let (stack_bytes, stack_bound_kind) = if in_cyclic_scc || mem.has_dynamic_call {
         (0, StackBoundKind::Unbounded)
-    } else if unknown_local_size || mem.callee_stack_bound == StackBoundKind::UpperBounded {
-        (
-            frame_bytes.saturating_add(mem.callee_max_stack_bytes),
-            StackBoundKind::UpperBounded,
-        )
     } else {
-        (
-            frame_bytes.saturating_add(mem.callee_max_stack_bytes),
-            StackBoundKind::ExactBounded,
-        )
+        stack_estimate(checker.pt, provider, body, &affine, &mem)
+            .unwrap_or((0, StackBoundKind::Unbounded))
     };
 
     // 4. Extract strictly separated `error_row` and `effect_row` (`AGENTS.md` §5).

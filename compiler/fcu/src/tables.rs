@@ -821,6 +821,9 @@ impl InherentBucketKey {
 
 /// Head-indexed inherent method/const index keyed by `(TypeHeadKey, SymId)`.
 pub struct FrozenInherentIndex {
+    /// Syntactic alias subjects whose semantic head is computed during elaboration.
+    /// Keep the declaration identity, never the name of a type-producing function.
+    alias_members: RwLock<FxHashMap<DeclId, Vec<(SymId, DeclId)>>>,
     dynamic: RwLock<FxHashMap<InherentBucketKey, SmallVec<[DeclId; 2]>>>,
     post_freeze: RwLock<FxHashMap<InherentBucketKey, SmallVec<[DeclId; 2]>>>,
     frozen_table: RwLock<FrozenSwissTable<InherentBucketKey, (u32, u32)>>,
@@ -831,11 +834,33 @@ pub struct FrozenInherentIndex {
 impl FrozenInherentIndex {
     pub fn new() -> Self {
         Self {
+            alias_members: RwLock::new(FxHashMap::default()),
             dynamic: RwLock::new(FxHashMap::default()),
             post_freeze: RwLock::new(FxHashMap::default()),
             frozen_table: RwLock::new(FrozenSwissTable::empty()),
             frozen_decls: RwLock::new(Box::new([])),
             is_frozen: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn register_alias_member(&self, alias: DeclId, name: SymId, member: DeclId) {
+        self.alias_members
+            .write()
+            .entry(alias)
+            .or_default()
+            .push((name, member));
+    }
+
+    /// Publish under the actual result of a transparent alias, without changing
+    /// the canonical identity of a normal-form head or a generated nominal.
+    pub fn bind_alias(&self, alias: DeclId, head: TypeHeadKey) {
+        if head.kind == crate::TypeHeadKind::Any {
+            return;
+        }
+        if let Some(members) = self.alias_members.read().get(&alias) {
+            for &(name, member) in members {
+                self.insert(head, name, member);
+            }
         }
     }
 

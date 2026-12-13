@@ -34,6 +34,7 @@ bitflags! {
         const LOOP_LABEL       = 1 << 9;
         const SYNTHETIC        = 1 << 10;
         const PATTERN_OBSERVE  = 1 << 11;
+        const STACK_POOL_GUARD = 1 << 12;
     }
 }
 

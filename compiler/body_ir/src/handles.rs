@@ -674,6 +674,8 @@ bitflags! {
         const COMPTIME_REF    = 1 << 5;
         const NO_REBIND       = 1 << 6;
         const PATTERN_OBSERVE = 1 << 7;
+        /// Previous execution-context stack-pool vtable, restored on lexical exit.
+        const STACK_POOL_GUARD = 1 << 8;
     }
 }
 

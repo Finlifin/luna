@@ -739,7 +739,10 @@ impl FcuElabExecutor {
         let sig_data = *pt.ensure_decl_sig(decl, self)?;
         let meta = pt.fcu.decls.meta(decl).copied();
 
-        if let Some(sm) = pt.fcu.decls.synth_methods.read().get(&decl).cloned() {
+        // The generated body can itself invoke a builder. Release the read
+        // guard before entering elaboration, which may need the write lock.
+        let synth_method = pt.fcu.decls.synth_methods.read().get(&decl).cloned();
+        if let Some(sm) = synth_method {
             return self.elaborate_synth_method_body(pt, decl, unit, meta.as_ref(), &sm);
         }
 
@@ -1641,7 +1644,11 @@ impl FcuElabExecutor {
             sm.scope_module,
             FunctionPhase::Runtime,
             safety,
-            ContractBoundary::Public,
+            if meta.is_some_and(|m| m.boundary == fcu::ContractBoundary::Public) {
+                ContractBoundary::Public
+            } else {
+                ContractBoundary::Private
+            },
             UnitElab::to_range(fcu::SourceSpan::DUMMY),
         );
         if is_inline {
@@ -2777,6 +2784,18 @@ struct ElabVerifyProvider<'a> {
 }
 
 impl VerifyBodyProvider for ElabVerifyProvider<'_> {
+    fn stack_layout(
+        &self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Option<semantic_pool::TypeLayout> {
+        let mut world = crate::nominals::FcuLayoutWorld {
+            pt,
+            exec: self.exec,
+        };
+        semantic_pool::compute_layout(&mut world, ty, &mut 4096).ok()
+    }
+
     fn body_for(
         &self,
         pt: &mut PerThread<'_>,

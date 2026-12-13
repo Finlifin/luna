@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v23: `.dst true` variable-width pattern enums).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4967; // "FCU_FLIg"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4969; // "FCU_FLIi"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -2994,6 +2994,12 @@ pub fn mount_upstream_flimg(
                 .set_decl_path(decl_id, format!("{name}.{name_str}"));
         }
 
+        report.decls.push(decl_id);
+        decl_ids.push(decl_id);
+        pod_cache.push(pod);
+        if decl_flags.contains(DeclFlags::IS_LOCAL_IMPL) {
+            continue;
+        }
         register_protocol_if_match(fcu, name, &name_str, kind, decl_id);
         if fcu.protocols.default_allocator_decl == Some(decl_id) {
             let _ = fcu
@@ -3014,7 +3020,6 @@ pub fn mount_upstream_flimg(
             }
         }
 
-        report.decls.push(decl_id);
         if parent.is_none() {
             report.name_to_decl.insert((pkg_id, name_str), decl_id);
         } else {
@@ -3023,8 +3028,6 @@ pub fn mount_upstream_flimg(
                 .entry((pkg_id, name_str))
                 .or_insert(decl_id);
         }
-        decl_ids.push(decl_id);
-        pod_cache.push(pod);
     }
 
     // Pass 2: Decode `TermSection` once and restore ALL semantic tables + `FrozenImplIndex` + `FrozenInherentIndex`!
@@ -3356,26 +3359,28 @@ pub fn mount_upstream_flimg(
 
                 // Populate `FrozenImplIndex` / `FrozenInherentIndex` from restored `ImplHeaderData`!
                 let head = type_head_key_of_term(&fcu.pool, subject);
-                if trait_decl.0 != u32::MAX {
-                    if named_impl.is_none() {
-                        if head.kind == TypeHeadKind::Any {
-                            impl_blankets.entry(trait_decl).or_default().push(decl_id);
-                        } else {
-                            impl_buckets
-                                .entry((trait_decl, head))
-                                .or_default()
-                                .push(decl_id);
+                if !DeclFlags::from_bits_truncate(pod.flags).contains(DeclFlags::IS_LOCAL_IMPL) {
+                    if trait_decl.0 != u32::MAX {
+                        if named_impl.is_none() {
+                            if head.kind == TypeHeadKind::Any {
+                                impl_blankets.entry(trait_decl).or_default().push(decl_id);
+                            } else {
+                                impl_buckets
+                                    .entry((trait_decl, head))
+                                    .or_default()
+                                    .push(decl_id);
+                            }
                         }
-                    }
-                } else if head.kind != TypeHeadKind::Any {
-                    for &m_decl in &methods_vec {
-                        if let Some(m_meta) = fcu.decls.meta(m_decl) {
-                            fcu.inherent_index.insert(head, m_meta.name, m_decl);
+                    } else if head.kind != TypeHeadKind::Any {
+                        for &m_decl in &methods_vec {
+                            if let Some(m_meta) = fcu.decls.meta(m_decl) {
+                                fcu.inherent_index.insert(head, m_meta.name, m_decl);
+                            }
                         }
-                    }
-                    for &a_decl in &assoc_vec {
-                        if let Some(a_meta) = fcu.decls.meta(a_decl) {
-                            fcu.inherent_index.insert(head, a_meta.name, a_decl);
+                        for &a_decl in &assoc_vec {
+                            if let Some(a_meta) = fcu.decls.meta(a_decl) {
+                                fcu.inherent_index.insert(head, a_meta.name, a_decl);
+                            }
                         }
                     }
                 }

@@ -230,6 +230,19 @@ pub fn ingest_packages_into(
                         }
                     }
 
+                    // Lowering records the lexical owner even in nested control
+                    // flow. Do not infer scope from a declaration's source range.
+                    let mut lexical_impls = FxHashSet::default();
+                    for (&child, &owner) in &file_in.hir.lexical_parents {
+                        if matches!(
+                            file_in.hir.item(child).map(|it| &it.kind),
+                            Some(hir::ItemKind::Impl(_) | hir::ItemKind::Derive(_))
+                        ) {
+                            lexical_impls.insert(child.def_id.raw());
+                            owner_parent_raw.insert(child.def_id.raw(), owner.def_id.raw());
+                        }
+                    }
+
                     let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut system_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut stdcall_abi_owners: FxHashSet<u32> = FxHashSet::default();
@@ -293,6 +306,13 @@ pub fn ingest_packages_into(
                             is_named_impl,
                             owner_parent_raw.contains_key(&ow.def_id.raw()),
                         );
+                        if lexical_impls.contains(&ow.def_id.raw())
+                            || owner_parent_raw
+                                .get(&ow.def_id.raw())
+                                .is_some_and(|p| lexical_impls.contains(p))
+                        {
+                            flags |= DeclFlags::IS_LOCAL_IMPL;
+                        }
                         if c_abi_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::C_ABI;
                         }
@@ -367,6 +387,9 @@ pub fn ingest_packages_into(
                         }
                         ordered_owners.push((ow, decl_id, parent_decl));
                         report.decls.push(decl_id);
+                        if flags.contains(DeclFlags::IS_LOCAL_IMPL) {
+                            continue;
+                        }
                         report
                             .name_to_decl
                             .insert((pkg_id, name_str.clone()), decl_id);
@@ -579,7 +602,13 @@ pub fn ingest_packages_into(
                             parent: OptDeclId::some(item.decl_id),
                             name: syn_name,
                             boundary: ContractBoundary::Public,
-                            flags: DeclFlags::IS_PUBLIC,
+                            flags: DeclFlags::IS_PUBLIC
+                                | fcu
+                                    .decls
+                                    .meta(item.decl_id)
+                                    .map_or(DeclFlags::empty(), |m| {
+                                        m.flags & DeclFlags::IS_LOCAL_IMPL
+                                    }),
                             stable_hash: syn_hash,
                         });
                         extra_derive_items.push(crate::hir_repr::OwnedItem {
@@ -630,6 +659,14 @@ pub fn ingest_packages_into(
                 body_weight,
             });
 
+            if fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_LOCAL_IMPL))
+            {
+                continue;
+            }
+
             // Syntactic head pre-index for anonymous impls, derives, and inherent impls!
             if let OwnedItemKind::Derive {
                 ref targets,
@@ -679,8 +716,22 @@ pub fn ingest_packages_into(
                     }
                 } else if let Some(head) = self_head {
                     // Inherent impl block: register each member into `FrozenInherentIndex`.
+                    let alias =
+                        resolve_syntactic_decl(&owned, imp.self_ty, &report.name_to_decl, pkg)
+                            .filter(|&id| {
+                                fcu.decls
+                                    .meta(id)
+                                    .is_some_and(|m| m.kind == DeclKind::TypeAlias)
+                            });
                     for &member_decl in &imp.items {
                         if let Some(member_meta) = fcu.decls.meta(member_decl) {
+                            if let Some(alias) = alias {
+                                fcu.inherent_index.register_alias_member(
+                                    alias,
+                                    member_meta.name,
+                                    member_decl,
+                                );
+                            }
                             fcu.inherent_index
                                 .insert(head, member_meta.name, member_decl);
                         }
@@ -874,15 +925,22 @@ fn mount_flimg_into_fcu(
                 .set_decl_path(decl_id, format!("{pkg_name}.{name_str}"));
         }
 
-        register_protocol_if_match(fcu, pkg_name, &name_str, kind, decl_id);
-        fcu.modules.insert_export(root_mod, name_sym, decl_id);
+        if !flags.contains(DeclFlags::IS_LOCAL_IMPL) {
+            register_protocol_if_match(fcu, pkg_name, &name_str, kind, decl_id);
+            fcu.modules.insert_export(root_mod, name_sym, decl_id);
+            report.name_to_decl.insert((pkg_id, name_str), decl_id);
+        }
         report.decls.push(decl_id);
-        report.name_to_decl.insert((pkg_id, name_str), decl_id);
         decl_ids.push(decl_id);
     }
 
     for (exp_name, local_decl) in exports {
-        if let Some(&decl_id) = decl_ids.get(*local_decl as usize) {
+        if let Some(&decl_id) = decl_ids.get(*local_decl as usize)
+            && !fcu
+                .decls
+                .meta(decl_id)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_LOCAL_IMPL))
+        {
             let sym = fcu.pool.intern_sym(ThreadId::MAIN, exp_name);
             fcu.modules.insert_export(root_mod, sym, decl_id);
         }

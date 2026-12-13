@@ -23,6 +23,10 @@ use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 pub struct AffineCleanupOutput {
     pub cleanup_sites: Vec<CleanupSite>,
     pub drop_glue_roots: Vec<TermId>,
+    /// Ordinary scope exit, early return and overwrite cleanup run on the
+    /// caller's stack. Only abandoned continuations unwind on the outer stack.
+    pub drop_stack_bound: fcu::StackBoundKind,
+    pub drop_max_stack_bytes: u32,
     pub param_contracts: Vec<ParamContractEntry>,
     /// Aggregated memory effect contributed by implicit `DropGlue(TermId)` invocations.
     pub drop_memory_effect: MemoryEffect,
@@ -44,6 +48,9 @@ pub struct AffineCleanupOutput {
     /// True iff at least one live droppable local spans an effect request, effect handle, or
     /// potentially unwinding/suspending call (gates OSDCU `DropNode` + cold thunk generation).
     pub has_drop_across_unwind_point: bool,
+    /// A discarded value may require glue outside any local cleanup site,
+    /// even if its type also occurs in a scheduled exit cleanup.
+    pub has_implicit_drop: bool,
     pub first_error: Option<DiagId>,
 }
 
@@ -52,6 +59,8 @@ impl Default for AffineCleanupOutput {
         Self {
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
+            drop_stack_bound: fcu::StackBoundKind::ExactBounded,
+            drop_max_stack_bytes: 0,
             param_contracts: Vec::new(),
             drop_memory_effect: MemoryEffect::None,
             drop_purity_tier: PurityTier::P5,
@@ -65,6 +74,7 @@ impl Default for AffineCleanupOutput {
             drop_footprint_sources: Vec::new(),
             impure_drop_site: None,
             has_drop_across_unwind_point: false,
+            has_implicit_drop: false,
             first_error: None,
         }
     }
@@ -274,6 +284,7 @@ struct AffineChecker<'a, 'fcu> {
     last_expr_is_oneshot_closure: bool,
     last_expr_is_linear_closure: bool,
     has_drop_across_unwind_point: bool,
+    has_implicit_drop: bool,
     first_error: Option<DiagId>,
 }
 
@@ -842,6 +853,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         0,
                     ) && self.provider.needs_drop_type(self.pt, vty)
                     {
+                        self.has_implicit_drop = true;
                         self.record_drop_root(vty);
                     }
                 } else {
@@ -1253,6 +1265,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             "linear value discarded by expression statement; linear values must be consumed exactly once",
                         );
                     } else if self.provider.needs_drop_type(self.pt, inner_ty) {
+                        self.has_implicit_drop = true;
                         self.record_drop_root(inner_ty);
                     }
                 }
@@ -2626,6 +2639,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     "before leaving scope",
                 );
             }
+            if self.body.locals[idx]
+                .flags
+                .contains(LocalFlags::STACK_POOL_GUARD)
+            {
+                if matches!(state.locals[idx].state, InitState::Live) {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::RestoreStackPool, local, ty);
+                }
+                continue;
+            }
             if !self.local_needs_drop[idx] {
                 continue;
             }
@@ -2808,6 +2830,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         return_expr,
                         "before returning",
                     );
+                }
+                if self.body.locals[idx]
+                    .flags
+                    .contains(LocalFlags::STACK_POOL_GUARD)
+                {
+                    if matches!(state.locals[idx].state, InitState::Live) {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::RestoreStackPool,
+                            local,
+                            ty,
+                        );
+                    }
+                    continue;
                 }
                 if !self.local_needs_drop[idx] {
                     continue;
@@ -3182,6 +3218,7 @@ pub fn verify_affine_and_cleanup(
         last_expr_is_oneshot_closure: false,
         last_expr_is_linear_closure: false,
         has_drop_across_unwind_point: false,
+        has_implicit_drop: false,
         first_error: None,
     };
 
@@ -3197,6 +3234,7 @@ pub fn verify_affine_and_cleanup(
         cleanup_sites: checker.cleanup_sites,
         drop_glue_roots: checker.drop_glue_roots,
         has_drop_across_unwind_point: checker.has_drop_across_unwind_point,
+        has_implicit_drop: checker.has_implicit_drop,
         param_contracts: checker
             .param_dispositions
             .into_iter()
@@ -3253,6 +3291,11 @@ pub fn verify_affine_and_cleanup(
             });
         match checker.oracle.resolve_drop_glue(checker.pt, ty) {
             Ok(drop_summary) => {
+                out.drop_stack_bound = crate::codec::join_stack_bound_kind(
+                    out.drop_stack_bound,
+                    drop_summary.stack_bound_kind,
+                );
+                out.drop_max_stack_bytes = out.drop_max_stack_bytes.max(drop_summary.stack_bytes);
                 out.drop_memory_effect =
                     join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
                 out.drop_purity_tier =
@@ -3290,11 +3333,12 @@ pub fn verify_affine_and_cleanup(
                     if fp.root_kind == crate::codec::FootprintRootKind::Param {
                         continue;
                     }
-                    out.drop_footprint_sources.push((fp, ty, drop_site));
+                    out.drop_footprint_sources.push((fp.clone(), ty, drop_site));
                     out.drop_footprints.push(fp);
                 }
             }
             Err(diag) => {
+                out.drop_stack_bound = fcu::StackBoundKind::Unbounded;
                 if !checker.oracle.suppress_diagnostics() {
                     let span =
                         SourceSpan::new(body.header.body_span.start, body.header.body_span.end);

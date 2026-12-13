@@ -427,32 +427,23 @@ impl<'a> UnitLowerer<'a> {
             ) {
                 let mut flat_effects: Vec<(DeclId, Vec<TermId>)> = Vec::new();
                 let mut cur = ret_ty.core;
-                for _ in 0..8 {
-                    if let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+                for (is_result, mut row) in [(true, ret_ty.core), (false, self.unit.effect_row)] {
+                    while row != TermId::EMPTY_ROW
+                        && let TermData::Computation { effects, result } = self.fcu.pool.view(row)
+                    {
                         for op in effects {
-                            let op_args: Vec<TermId> = op.args.into_iter().collect();
-                            let entry = (op.decl, op_args);
+                            let entry = (op.decl, op.args.into_iter().collect());
                             if !flat_effects.contains(&entry) {
                                 flat_effects.push(entry);
                             }
                         }
-                        cur = result;
-                    } else {
-                        break;
+                        row = result;
+                    }
+                    if is_result {
+                        cur = row;
                     }
                 }
                 if !flat_effects.is_empty() {
-                    if let TermData::Computation { effects, .. } =
-                        self.fcu.pool.view(self.unit.effect_row)
-                    {
-                        for op in effects {
-                            let op_args: Vec<TermId> = op.args.into_iter().collect();
-                            let entry = (op.decl, op_args);
-                            if !flat_effects.contains(&entry) {
-                                flat_effects.push(entry);
-                            }
-                        }
-                    }
                     let eff_refs: Vec<semantic_pool::EffectOpRef<'_>> = flat_effects
                         .iter()
                         .map(|(decl, args)| semantic_pool::EffectOpRef {
@@ -1695,6 +1686,26 @@ impl<'a> UnitLowerer<'a> {
         span: SourceRange,
     ) -> (IirId, OptTermId, Option<u32>) {
         match site.action {
+            CleanupActionKind::RestoreStackPool => {
+                let prev = self.unit.push_inst(
+                    IirOp::Local,
+                    site.local.0 as u64,
+                    TypeRef::from_closed(TermId::TY_PTR_U8),
+                    span,
+                );
+                let sym = self.fcu.pool.intern_sym(self.tid, "stack_pool_exit");
+                let extra = self.unit.extra.len() as u32;
+                self.unit
+                    .extra
+                    .extend_from_slice(&[0x4249_4C54, sym.0, TermId::VOID.0, 1, prev.0]);
+                let restore = self.unit.push_inst(
+                    IirOp::Intrinsic,
+                    pack_flags24(0, 0, extra),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (restore, OptTermId::NONE, None)
+            }
             CleanupActionKind::DropTraitObject => {
                 let iface = DeclId(site.payload);
                 let drop_id = self.unit.push_inst(
@@ -1794,6 +1805,7 @@ impl<'a> UnitLowerer<'a> {
             CleanupActionKind::InvokeDrop
             | CleanupActionKind::DropPartialField
             | CleanupActionKind::ScopeExitDrop
+            | CleanupActionKind::DropOnRoot
             | CleanupActionKind::Release
             | CleanupActionKind::SwitchVariant => {
                 let drop_ty = self.subst_term_concrete(TermId(site.payload));
@@ -1886,6 +1898,8 @@ impl<'a> UnitLowerer<'a> {
                         | CleanupActionKind::ConditionalDrop
                         | CleanupActionKind::DropPartialField
                         | CleanupActionKind::ScopeExitDrop
+                        | CleanupActionKind::RestoreStackPool
+                        | CleanupActionKind::DropOnRoot
                         | CleanupActionKind::Release
                         | CleanupActionKind::DropTraitObject
                         | CleanupActionKind::SwitchVariant
@@ -3437,6 +3451,12 @@ impl<'a> UnitLowerer<'a> {
                             .map(|t| self.subst_term_concrete(t))
                     });
                     if let Some(target_ty) = raw_ty_arg {
+                        if target_ty == TermId::ANY_TYPE
+                            || matches!(self.fcu.pool.view(target_ty),
+                                TermData::Bound { .. } | TermData::Rigid { .. })
+                        {
+                            return Err(self.emit_lower_error(span, "unresolved layout subject"));
+                        }
                         let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, target_ty);
                         let (sz, al) = crate::llvm_emit::physical_type_size_align(
                             &phys,
@@ -3458,7 +3478,7 @@ impl<'a> UnitLowerer<'a> {
                             }
                             105 => {
                                 // `Type.field_offset_of(T, .field)`
-                                let mut offset = 0u64;
+                                let mut offset = None;
                                 if let Some(f_inp) = inputs.iter().nth(1) {
                                     let field_sym = match self.body.expr_view(f_inp) {
                                         ExprView::LitSym(s) => Some(s),
@@ -3508,7 +3528,7 @@ impl<'a> UnitLowerer<'a> {
                                                 };
                                                 cur_off = cur_off.div_ceil(eff_a) * eff_a;
                                                 if fcu::SymId(chunk[0]) == fsym {
-                                                    offset = cur_off;
+                                                    offset = Some(cur_off);
                                                     break;
                                                 }
                                                 cur_off = cur_off.saturating_add(fs);
@@ -3516,6 +3536,9 @@ impl<'a> UnitLowerer<'a> {
                                         }
                                     }
                                 }
+                                let offset = offset.ok_or_else(|| self.emit_lower_error(
+                                    span, "unresolved field in Type.field_offset_of",
+                                ))?;
                                 return Ok(self.unit.push_inst(IirOp::LitU64, offset, ty, span));
                             }
                             106 => return Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
@@ -3548,6 +3571,8 @@ impl<'a> UnitLowerer<'a> {
                             }
                             _ => {}
                         }
+                    } else {
+                        return Err(self.emit_lower_error(span, "expected a concrete type for layout query"));
                     }
                 }
                 // Lower named runtime builtin intrinsics (`BUILTIN_OP_FAMILY_ID = 0x4249_4C54`),
@@ -4396,7 +4421,11 @@ impl<'a> UnitLowerer<'a> {
                         Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span))
                     }
                     body_ir::TypeLayoutQuery::BitWidthOf => {
-                        Ok(self.unit.push_inst(IirOp::LitU64, size * 8, ty, span))
+                        let bits = match phys {
+                            crate::llvm_emit::PhysicalLlvmType::Int(bits) => u64::from(bits),
+                            _ => size.saturating_mul(8),
+                        };
+                        Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span))
                     }
                     body_ir::TypeLayoutQuery::HasNiche => {
                         let has_niche = self.fcu.has_option_case_impl(subj)

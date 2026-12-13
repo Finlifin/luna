@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 6;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 9;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -56,6 +56,7 @@ pub struct ContinuationTargetSpec {
     pub is_darwin: bool,
     pub is_darwin_or_bsd: bool,
     pub mmap_anon_flags: u64,
+    /// Nominal target page size for planning only. Generated code queries the running OS.
     pub guard_bytes: u64,
 }
 
@@ -421,13 +422,14 @@ struct RuntimeTypes {
     cont_ty: LlvmTypeId,
 }
 
-/// ZERO TLS globals: only two read-only platform constants!
+/// Read-only target constants. Page size is a runtime property.
 struct RuntimeGlobals {
     mmap_anon_flags: LlvmValId,
-    stack_guard_bytes: LlvmValId,
+
 }
 
 struct RuntimeExterns {
+    getpagesize_fn: LlvmFnId,
     malloc_fn: LlvmFnId,
     free_fn: LlvmFnId,
     mmap_fn: LlvmFnId,
@@ -471,6 +473,7 @@ struct RuntimeFns {
     owns_handler: LlvmFnId,
     cont_suspend: LlvmFnId,
     cont_free: LlvmFnId,
+    drop_on_root: LlvmFnId,
     dispatch_loop: LlvmFnId,
     cap_run_sized: LlvmFnId,
     cap_run_with_handlers: LlvmFnId,
@@ -546,7 +549,7 @@ const STATE_UNWINDING_CANCEL: u64 = 1 << 1;
 
 const STATE_UNWINDING_ABORT: u64 = 1 << 2;
 
-// `%flurry.cont` field indices (29 fields total).
+// `%flurry.cont` field indices (35 fields total).
 const F_SAVED_SP: u32 = 0;
 
 const F_STACK_BASE: u32 = 1;
@@ -606,6 +609,13 @@ const F_BOUNDARY_NODE: u32 = 27;
 const F_SAVED_DROP_HEAD: u32 = 28;
 
 const F_POOL_VTABLE: u32 = 29;
+// Three opaque words owned by the paired Flurry acquire/release callbacks.
+const F_POOL_RECEIPT: u32 = 30;
+
+// A synchronous request borrows its slot from S until the direct switch
+// back. These fields never overlap user suspension or pool state.
+const F_SYNC_GLUE: u32 = 33;
+const F_SYNC_SLOT: u32 = 34;
 
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
@@ -617,6 +627,8 @@ const STATUS_COMPLETED: u64 = 2;
 const STATUS_UNWIND_PANIC: u64 = 3;
 
 const STATUS_ABORTING: u64 = 4;
+
+const STATUS_SYNC_DROP: u64 = 5;
 
 struct RuntimeBuilder<'a, S: LlvmBuilderSink> {
     sink: &'a mut S,
@@ -725,13 +737,17 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 ptr_ty,       // 26: origin_root
                 drop_node_ty, // 27: boundary_node (OSDCU sentinel)
                 ptr_ty,       // 28: saved_drop_head
-                pool_ty,      // 29: value-copied pool vtable `{ acquire, release, ctx }`
+                pool_ty,      // 29: value-copied pool prefix
+                i64_ty,       // 30..32: StackPoolReceipt (LP64 targets only)
+                i64_ty,
+                i64_ty,
+                ptr_ty,       // 33: synchronous Drop glue
+                ptr_ty,       // 34: synchronous Drop slot
             ],
             packed: false,
         });
 
         let flags_c = sink.const_int(i32_ty, spec.mmap_anon_flags, false);
-        let guard_c = sink.const_int(i64_ty, spec.guard_bytes, false);
 
         // ZERO TLS globals: only read-only target constants!
         let g = RuntimeGlobals {
@@ -740,14 +756,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i32_ty,
                 flags_c,
             ),
-            stack_guard_bytes: sink.define_internal_const_global(
-                "flurry_stack_guard_bytes",
-                i64_ty,
-                guard_c,
-            ),
+
         };
 
         let ext = RuntimeExterns {
+            getpagesize_fn: sink.declare_external_fn("getpagesize", CallConv::C, &[], i32_ty),
             malloc_fn: sink.declare_external_fn("malloc", CallConv::C, &[i64_ty], ptr_ty),
             free_fn: sink.declare_external_fn("free", CallConv::C, &[ptr_ty], void_ty),
             mmap_fn: sink.declare_external_fn(
@@ -917,6 +930,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i8_ty,
             ),
             cont_free: sink.define_fn("flurry_cont_free", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
+            drop_on_root: sink.define_fn(
+                "flurry_cont_drop_on_root",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty],
+                void_ty,
+            ),
             dispatch_loop: sink.define_fn(
                 "flurry_cont_dispatch_loop",
                 CallConv::C,
@@ -1007,6 +1026,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.emit_owns_handler();
         self.emit_cont_suspend();
         self.emit_cont_free();
+        self.emit_drop_on_root();
         self.emit_dispatch_loop();
         self.emit_cap_run_sized();
         self.emit_cap_run_wrappers();
@@ -1158,9 +1178,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.position_at_end(unmap_bb);
             let next = self.sink.build_load_aligned(self.t.ptr_ty, head, 8, "next");
             self.sink.build_store_aligned(next, head_p, 8);
-            let guard =
-                self.sink
-                    .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+            let guard = self.stack_guard_bytes();
             let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
             let neg_guard = self
                 .sink
@@ -1969,6 +1987,50 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     // ── 2. Target Initial Frame Layout ───────────────────────────────────────
 
+    fn stack_guard_bytes(&mut self) -> LlvmValId {
+        let page = self
+            .sink
+            .build_call(self.ext.getpagesize_fn, &[], self.t.i32_ty, "page_size");
+        self.sink.build_conv(
+            body_ir::UnaryConvOp::PrimitiveConvert,
+            page,
+            self.t.i64_ty,
+            "guard",
+        )
+    }
+
+    // Work in unsigned integers until both ends of the interval are checked.
+    // The saved image and the requested stack share the same aligned top.
+    fn stack_window(
+        &mut self,
+        base: LlvmValId,
+        bytes: LlvmValId,
+        required: LlvmValId,
+    ) -> (LlvmValId, LlvmValId) {
+        let addr = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
+        let end = self
+            .sink
+            .build_int_binop(IntegerOp::Add, addr, bytes, "end_i");
+        let align = i64::from(fcu::ContinuationStackLayout::ALIGNMENT);
+        let mask = self.sink.const_int(self.t.i64_ty, (-align) as u64, true);
+        let top = self.sink.build_and(end, mask, "top_i");
+        let start_ok = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, top, addr, "in_range");
+        let usable = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, top, addr, "usable");
+        let size_ok = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, usable, required, "fits");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let nonnull = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, base, null, "has_slot");
+        let span_ok = self.sink.build_and(start_ok, size_ok, "span_ok");
+        (top, self.sink.build_and(nonnull, span_ok, "slot_ok"))
+    }
+
     fn emit_init_frame(&mut self) {
         let f = self.fns.init_frame;
         let bb = self.sink.append_block(f, "entry");
@@ -1977,10 +2039,20 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let bytes = self.sink.fn_param(f, 1);
         let entry_target = self.sink.fn_param(f, 2);
 
-        let end = self.sink.build_gep(self.t.i8_ty, base, &[bytes], "end");
-        let end_i = self.sink.build_ptr_to_int(end, self.t.i64_ty, "end_i");
-        let align_mask = self.sink.const_int(self.t.i64_ty, (-16i64) as u64, true);
-        let top_i = self.sink.build_and(end_i, align_mask, "top_i");
+        let layout = match self.spec.arch {
+            ContinuationTargetArch::X86_64 => fcu::ContinuationStackLayout::X86_64,
+            ContinuationTargetArch::AArch64 => fcu::ContinuationStackLayout::AARCH64,
+        };
+        let frame_bytes = u64::from(layout.initial_image_bytes);
+        let frame_sz = self.sink.const_int(self.t.i64_ty, frame_bytes, false);
+        let (top_i, fits) = self.stack_window(base, bytes, frame_sz);
+        let write = self.sink.append_block(f, "write_frame");
+        let fail = self.sink.append_block(f, "invalid_slot");
+        self.sink.build_cond_br(fits, write, fail);
+        self.sink.position_at_end(fail);
+        let null = self.sink.const_null(self.t.ptr_ty);
+        self.sink.build_ret(null);
+        self.sink.position_at_end(write);
         let tramp_ptr = self.sink.fn_ptr_val(self.ext.ctx_trampoline_fn);
 
         match self.spec.arch {
@@ -1990,7 +2062,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 // [8..56): r15, r14, r13, r12=entry_target, rbx, rbp
                 // [56..64): ret addr = flurry_ctx_trampoline
                 // [64..72): dummy ret addr = null (maintains rsp % 16 == 8 on entry_target)
-                let frame_sz = self.sink.const_int(self.t.i64_ty, 72, false);
                 let sp_i = self
                     .sink
                     .build_int_binop(IntegerOp::Subtract, top_i, frame_sz, "sp_i");
@@ -2029,7 +2100,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             ContinuationTargetArch::AArch64 => {
                 // AAPCS64 frame: 176 bytes (16-byte aligned):
                 // [0]: x19 = entry_target, [88]: x30 = flurry_ctx_trampoline, [160]: fpcr = 0.
-                let frame_sz = self.sink.const_int(self.t.i64_ty, 176, false);
                 let sp_i = self
                     .sink
                     .build_int_binop(IntegerOp::Subtract, top_i, frame_sz, "sp_i");
@@ -2155,15 +2225,17 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         // Fresh mmap + mprotect(PROT_NONE) guard page
         self.sink.position_at_end(alloc_bb);
-        let guard =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+        let guard = self.stack_guard_bytes();
         let flags = self
             .sink
             .build_load_aligned(self.t.i32_ty, self.g.mmap_anon_flags, 4, "flags");
         let total = self
             .sink
             .build_int_binop(IntegerOp::Add, size, guard, "total");
+        let fits = self.sink.build_icmp(LlvmCmpPred::Ugt, total, size, "mapping_fits");
+        let mmap_bb = self.sink.append_block(f, "map_stack");
+        self.sink.build_cond_br(fits, mmap_bb, oom_bb);
+        self.sink.position_at_end(mmap_bb);
         let prot_rw = self.sink.const_int(self.t.i32_ty, 3, false);
         let neg_one32 = self.sink.const_int(self.t.i32_ty, (-1i32) as u64, true);
         let raw = self.sink.build_call(
@@ -2312,9 +2384,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
 
         self.sink.position_at_end(unmap_bb);
-        let guard =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+        let guard = self.stack_guard_bytes();
         let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
         let neg_guard = self
             .sink
@@ -2653,8 +2723,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let check_owner_bb = self.sink.append_block(f, "check_owner");
         let step_parent_bb = self.sink.append_block(f, "step_parent");
         let save_bb = self.sink.append_block(f, "save");
-        let mark_c_bb = self.sink.append_block(f, "mark_c");
-        let store_bb = self.sink.append_block(f, "store_fields");
 
         let caller_ctx = self.sink.fn_param(f, 0);
         let handler_fn = self.sink.fn_param(f, 1);
@@ -2732,15 +2800,13 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let crossed = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, cur_c, start_c, "crossed");
-        self.sink.build_cond_br(crossed, mark_c_bb, store_bb);
-
-        self.sink.position_at_end(mark_c_bb);
+        // A resumed computation can leave C before suspending again. Only
+        // the current saved segment determines whether it may be abandoned.
         let cf_p = self.cont_field(cont, F_CROSSED_C, "cf_p");
         let one8 = self.sink.const_int(self.t.i8_ty, 1, false);
-        self.sink.build_store_aligned(one8, cf_p, 1);
-        self.sink.build_br(store_bb);
-
-        self.sink.position_at_end(store_bb);
+        let no_c = self.sink.const_int(self.t.i8_ty, 0, false);
+        let crossing = self.sink.build_select(crossed, one8, no_c, "saved_crossing");
+        self.sink.build_store_aligned(crossing, cf_p, 1);
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         let st_susp = self.sink.const_int(self.t.i32_ty, STATUS_SUSPENDED, false);
         self.sink.build_store_aligned(st_susp, status_p, 4);
@@ -2823,6 +2889,70 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     // ── 5. Free & Dispatch Loop (Zero TLS) ───────────────────────────────────
 
+    /// A null acquisition entry identifies the Flurry four-word vtable.
+    /// Plain C pools retain their existing three words and callback signatures.
+    fn branch_slot_pool(
+        &mut self,
+        f: LlvmFnId,
+        pool: LlvmValId,
+    ) -> (fcu_iir::LlvmBlockId, fcu_iir::LlvmBlockId) {
+        let raw = self.sink.append_block(f, "raw_pool");
+        let custom = self.sink.append_block(f, "inspect_pool");
+        let slot = self.sink.append_block(f, "slot_pool");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let has_pool = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, pool, null, "has_pool");
+        self.sink.build_cond_br(has_pool, custom, raw);
+        self.sink.position_at_end(custom);
+        let first = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, pool, 8, "first");
+        let extended = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, first, null, "extended");
+        self.sink.build_cond_br(extended, slot, raw);
+        (raw, slot)
+    }
+
+    fn pool_word(&mut self, pool: LlvmValId, word: u64) -> LlvmValId {
+        let idx = self.sink.const_int(self.t.i64_ty, word, false);
+        let p = self
+            .sink
+            .build_gep(self.t.ptr_ty, pool, &[idx], "pool_word");
+        self.sink
+            .build_load_aligned(self.t.ptr_ty, p, 8, "callback_word")
+    }
+
+    fn release_acquired_stack(
+        &mut self,
+        f: LlvmFnId,
+        root: LlvmValId,
+        cont: LlvmValId,
+        pool: LlvmValId,
+        base: LlvmValId,
+        bytes: LlvmValId,
+    ) {
+        let (raw, slot) = self.branch_slot_pool(f, pool);
+        let released = self.sink.append_block(f, "released");
+        self.sink.position_at_end(raw);
+        self.sink.build_call(
+            self.fns.stack_release_ctx,
+            &[root, pool, base, bytes],
+            self.t.void_ty,
+            "",
+        );
+        self.sink.build_br(released);
+        self.sink.position_at_end(slot);
+        let callback = self.pool_word(pool, 1);
+        let ctx = self.pool_word(pool, 2);
+        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
+        self.sink
+            .build_indirect_call(callback, &[ctx, base, bytes, receipt], self.t.void_ty, "");
+        self.sink.build_br(released);
+        self.sink.position_at_end(released);
+    }
+
     fn emit_cont_free(&mut self) {
         // flurry_cont_free(ptr %cont, ptr %root_ctx)
         let f = self.fns.cont_free;
@@ -2846,12 +2976,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let pool = self
             .sink
             .build_load_aligned(self.t.ptr_ty, pool_p, 8, "pool");
-        let _ = self.sink.build_call(
-            self.fns.stack_release_ctx,
-            &[root_ctx, pool, base, bytes],
-            self.t.void_ty,
-            "",
-        );
+        self.release_acquired_stack(f, root_ctx, cont, pool, base, bytes);
         let b_p = self.cont_field(cont, F_B_STORAGE, "b_p");
         let b_buf = self.sink.build_load_aligned(self.t.ptr_ty, b_p, 8, "b_buf");
         let null_p = self.sink.const_null(self.t.ptr_ty);
@@ -2873,11 +2998,90 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
     }
 
+    /// Execute a normal, context-free `fastcc void(ptr)` destructor synchronously
+    /// on S0. Only the active stack may hand off to its immediate caller. Each
+    /// intermediate dispatch loop forwards the same request one level outward.
+    fn emit_drop_on_root(&mut self) {
+        let f = self.fns.drop_on_root;
+        let entry = self.sink.append_block(f, "entry");
+        let check = self.sink.append_block(f, "check_active");
+        let direct = self.sink.append_block(f, "root_drop");
+        let handoff = self.sink.append_block(f, "handoff");
+        let ctx = self.sink.fn_param(f, 0);
+        let glue = self.sink.fn_param(f, 1);
+        let slot = self.sink.fn_param(f, 2);
+        self.sink.position_at_end(entry);
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let root = self
+            .sink
+            .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+        let has_ctx = self.sink.build_icmp(LlvmCmpPred::Ne, root, null, "has_ctx");
+        self.sink.build_cond_br(has_ctx, check, direct);
+
+        self.sink.position_at_end(check);
+        let active_p = self.ctx_field(root, C_ACTIVE_CONT, "active_p");
+        let active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, active_p, 8, "active");
+        let on_cont = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, active, null, "on_cont");
+        self.sink.build_cond_br(on_cont, handoff, direct);
+
+        self.sink.position_at_end(direct);
+        self.sink.build_indirect_call_with_cc(
+            glue,
+            CallConv::FlurryFast,
+            &[slot],
+            self.t.void_ty,
+            "",
+        );
+        self.sink.build_ret_void();
+
+        self.sink.position_at_end(handoff);
+        let glue_p = self.cont_field(active, F_SYNC_GLUE, "glue_p");
+        let slot_p = self.cont_field(active, F_SYNC_SLOT, "slot_p");
+        self.sink.build_store_aligned(glue, glue_p, 8);
+        self.sink.build_store_aligned(slot, slot_p, 8);
+        let status_p = self.cont_field(active, F_STATUS, "status_p");
+        let prev_status = self
+            .sink
+            .build_load_aligned(self.t.i32_ty, status_p, 4, "prev_status");
+        let request = self.sink.const_int(self.t.i32_ty, STATUS_SYNC_DROP, false);
+        self.sink.build_store_aligned(request, status_p, 4);
+        let parent_p = self.cont_field(active, F_PARENT, "parent_p");
+        let parent = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, parent_p, 8, "parent");
+        self.sink.build_store_aligned(parent, active_p, 8);
+        let sp_p = self.cont_field(active, F_SAVED_SP, "sp_p");
+        let csp_p = self.cont_field(active, F_CALLER_SP, "csp_p");
+        let caller_sp = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, csp_p, 8, "caller_sp");
+        self.sink.build_call(
+            self.ext.ctx_switch_fn,
+            &[sp_p, caller_sp, null],
+            self.t.ptr_ty,
+            "handoff_switch",
+        );
+
+        // The caller returned directly to this frame. No user continuation
+        // was consumed, and neither evidence nor the Drop chain was detached.
+        self.sink.build_store_aligned(active, active_p, 8);
+        self.sink.build_store_aligned(prev_status, status_p, 4);
+        self.sink.build_store_aligned(null, glue_p, 8);
+        self.sink.build_store_aligned(null, slot_p, 8);
+        self.sink.build_ret_void();
+    }
+
     fn emit_dispatch_loop(&mut self) {
         // flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %root_ctx) -> ptr
         let f = self.fns.dispatch_loop;
         let entry = self.sink.append_block(f, "entry");
         let loop_bb = self.sink.append_block(f, "loop_head");
+        let sync_drop_bb = self.sink.append_block(f, "sync_drop");
+        let check_suspended_bb = self.sink.append_block(f, "check_suspended");
         let dispatch_bb = self.sink.append_block(f, "dispatch");
         let resume_bb = self.sink.append_block(f, "resume_cont");
         let trap_bb = self.sink.append_block(f, "unexpected_ctrl");
@@ -2902,6 +3106,46 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let status = self
             .sink
             .build_load_aligned(self.t.i32_ty, status_p, 4, "status");
+        let request = self.sink.const_int(self.t.i32_ty, STATUS_SYNC_DROP, false);
+        let is_drop = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, status, request, "is_drop");
+        self.sink
+            .build_cond_br(is_drop, sync_drop_bb, check_suspended_bb);
+
+        self.sink.position_at_end(sync_drop_bb);
+        let glue_p = self.cont_field(cont, F_SYNC_GLUE, "glue_p");
+        let slot_p = self.cont_field(cont, F_SYNC_SLOT, "slot_p");
+        let glue = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, glue_p, 8, "glue");
+        let slot = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, slot_p, 8, "slot");
+        // A resumed outer continuation may have rebound the inner context
+        // to a different root since this dispatch loop was first entered.
+        let inner_ctx = self.cont_field(cont, F_INNER_CTX, "inner_ctx");
+        self.sink.build_call(
+            self.fns.drop_on_root,
+            &[inner_ctx, glue, slot],
+            self.t.void_ty,
+            "",
+        );
+        let csp_p = self.cont_field(cont, F_CALLER_SP, "drop_csp_p");
+        let sp_p = self.cont_field(cont, F_SAVED_SP, "drop_sp_p");
+        let sp = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, sp_p, 8, "drop_sp");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        self.sink.build_call(
+            self.ext.ctx_switch_fn,
+            &[csp_p, sp, null],
+            self.t.ptr_ty,
+            "drop_switch",
+        );
+        self.sink.build_br(loop_bb);
+
+        self.sink.position_at_end(check_suspended_bb);
         let st_susp = self.sink.const_int(self.t.i32_ty, STATUS_SUSPENDED, false);
         let is_susp = self
             .sink
@@ -3096,11 +3340,32 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_load_aligned(self.t.ptr_ty, pool_field_p, 8, "pool");
         let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
         self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
-        let base = self.sink.build_call(
+        let (raw, slot) = self.branch_slot_pool(f, pool);
+        let acquired = self.sink.append_block(f, "acquired");
+        self.sink.position_at_end(slot);
+        let callback = self.pool_word(pool, 3);
+        let ctx = self.pool_word(pool, 2);
+        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
+        let slot_base = self.sink.build_indirect_call(
+            callback,
+            &[ctx, requested_stack_bytes, actual_bytes_slot, receipt],
+            self.t.ptr_ty,
+            "slot_base",
+        );
+        self.sink.build_br(acquired);
+        self.sink.position_at_end(raw);
+        let raw_base = self.sink.build_call(
             self.fns.stack_acquire_ctx,
             &[root, pool, requested_stack_bytes, actual_bytes_slot],
             self.t.ptr_ty,
             "base",
+        );
+        self.sink.build_br(acquired);
+        self.sink.position_at_end(acquired);
+        let base = self.sink.build_phi(
+            self.t.ptr_ty,
+            &[(raw_base, raw), (slot_base, slot)],
+            "acquired_base",
         );
         let base_ok = self
             .sink
@@ -3116,6 +3381,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret(fail1);
 
         self.sink.position_at_end(check_b_bb);
+        // A successful custom acquisition transfers ownership even if the
+        // descriptor is invalid. Return that slot through the original pool.
+        let actual_bytes =
+            self.sink
+                .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "actual_bytes");
+        let (_, enough) = self.stack_window(base, actual_bytes, requested_stack_bytes);
+        let frame_bb = self.sink.append_block(f, "init_frame");
+        let result_bb = self.sink.append_block(f, "check_result");
+        self.sink.build_cond_br(enough, frame_bb, oom_free_stack_bb);
+        self.sink.position_at_end(frame_bb);
+        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
+        let init_sp = self.sink.build_call(
+            self.fns.init_frame,
+            &[base, actual_bytes, cont_entry_ptr],
+            self.t.ptr_ty,
+            "init_sp",
+        );
+
+        let initialized = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, init_sp, null_p, "initialized");
+        self.sink
+            .build_cond_br(initialized, result_bb, oom_free_stack_bb);
+        self.sink.position_at_end(result_bb);
         let b_nz = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz");
@@ -3133,12 +3422,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let oom_bytes = self
             .sink
             .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "oom_b");
-        let _ = self.sink.build_call(
-            self.fns.stack_release_ctx,
-            &[root, pool, base, oom_bytes],
-            self.t.void_ty,
-            "",
-        );
+        self.release_acquired_stack(f, root, cont, pool, base, oom_bytes);
         let _ = self
             .sink
             .build_call(self.ext.free_fn, &[cont], self.t.void_ty, "");
@@ -3153,17 +3437,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let b_storage = self
             .sink
             .build_load_aligned(self.t.ptr_ty, b_storage_slot, 8, "b_storage");
-        let actual_bytes =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "actual_bytes");
-        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
-        let init_sp = self.sink.build_call(
-            self.fns.init_frame,
-            &[base, actual_bytes, cont_entry_ptr],
-            self.t.ptr_ty,
-            "init_sp",
-        );
-
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         self.sink.build_store_aligned(init_sp, sp_p, 8);
         let base_p = self.cont_field(cont, F_STACK_BASE, "base_p");
@@ -3749,6 +4022,7 @@ mod tests {
             "flurry_cont_suspend",
             "flurry_cont_free",
             "flurry_cont_dispatch_loop",
+            "flurry_cont_drop_on_root",
             "flurry_cap_run_with_handlers_sized",
             "flurry_cap_run_with_handlers",
             "flurry_cap_run_bounded_with_handlers",

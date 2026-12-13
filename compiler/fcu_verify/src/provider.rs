@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use body_ir::{BodyFlags, BodyIr, BodyIrRef, ExprId, ExprView, IntrinsicBinding};
+use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     BodyIrHandle, ContractBoundary, ContractData, DeclFlags, DeclId, DeclKind, DeclMeta,
     DeclSigData, DiagId, Fcu, FnVerificationSummary, MemoryEffect, OpenInstanceId, PerThread,
@@ -13,9 +14,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
 
 use crate::codec::{
-    AffineParamDisposition, DepStrength, FootprintEntry, FootprintKind, FootprintRootKind,
-    ParamContractEntry, PointerParamAttrs, ReachSourceKind, ReachabilityEdge, SeparatedPair,
-    SummaryDraft, TextRegionEntry, convert_boundary, convert_safety,
+    AffineParamDisposition, FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry,
+    PointerParamAttrs, ReachabilityEdge, SeparatedPair, SummaryDraft, TextRegionEntry,
+    convert_boundary, convert_safety,
 };
 
 /// Default maximum Kleene iteration rounds for a local Tarjan SCC before conservative top fallback.
@@ -151,6 +152,15 @@ impl CalleeContractView {
             flags = flags.with(VerifyFlags::IS_UNSAFE);
         }
 
+        let guarantees = sig
+            .map(|s| fcu.pool.extra_slice(s.result_guarantees))
+            .unwrap_or_default();
+        let precise_accesses = SignatureGuarantee::decode(guarantees).any(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::Read(..) | SignatureGuarantee::Write(..)
+            )
+        });
         let mut footprint = Vec::new();
         let mut param_contracts = Vec::with_capacity(param_tys.len());
         let mut has_ptr_param = false;
@@ -197,7 +207,7 @@ impl CalleeContractView {
                 disposition,
                 ptr_attrs,
             });
-            if is_ptr {
+            if is_ptr && !precise_accesses {
                 footprint.push(FootprintEntry {
                     kind: FootprintKind::Read,
                     root_kind: FootprintRootKind::Param,
@@ -223,70 +233,20 @@ impl CalleeContractView {
         let mut separated_pairs = Vec::new();
         let mut sig_declares_system = false;
         let mut sig_declares_empty = false;
-        if let Some(s) = sig {
-            if !s.result_guarantees.is_empty() {
-                let words = fcu.pool.extra_slice(s.result_guarantees);
-                let mut wi = 0usize;
-                while wi < words.len() {
-                    match words[wi] {
-                        1 if wi + 2 < words.len() => {
-                            if let Some(pair) =
-                                SeparatedPair::canonical(words[wi + 1] as u16, words[wi + 2] as u16)
-                            {
-                                if !separated_pairs.contains(&pair) {
-                                    separated_pairs.push(pair);
-                                }
-                            }
-                            wi += 3;
-                        }
-                        2 => {
-                            sig_declares_system = true;
-                            wi += 1;
-                        }
-                        3 if wi + 1 < words.len() => {
-                            footprint.push(FootprintEntry {
-                                kind: FootprintKind::Kill,
-                                root_kind: FootprintRootKind::Param,
-                                slot: words[wi + 1],
-                                field_or_target: FootprintEntry::WHOLE_SLOT,
-                            });
-                            wi += 2;
-                        }
-                        4 if wi + 1 < words.len() => {
-                            reachability.push(ReachabilityEdge {
-                                source_kind: ReachSourceKind::Param,
-                                param_slot: words[wi + 1],
-                                field_index: ReachabilityEdge::WHOLE_SLOT,
-                                strength: DepStrength::Alive,
-                            });
-                            wi += 2;
-                        }
-                        5 => {
-                            sig_declares_empty = true;
-                            wi += 1;
-                        }
-                        6 if wi + 1 < words.len() => {
-                            footprint.push(FootprintEntry {
-                                kind: FootprintKind::Kill,
-                                root_kind: FootprintRootKind::Param,
-                                slot: words[wi + 1],
-                                field_or_target: crate::memory_effects::INTERIOR_SUBVIEW_FIELD,
-                            });
-                            wi += 2;
-                        }
-                        7 if wi + 1 < words.len() => {
-                            reachability.push(ReachabilityEdge {
-                                source_kind: ReachSourceKind::Param,
-                                param_slot: words[wi + 1],
-                                field_index: crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD,
-                                strength: DepStrength::Alive,
-                            });
-                            wi += 2;
-                        }
-                        _ => {
-                            wi += 1;
-                        }
+        for g in SignatureGuarantee::decode(guarantees) {
+            match g {
+                SignatureGuarantee::Separated(a, b) => {
+                    if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                        && !separated_pairs.contains(&pair)
+                    {
+                        separated_pairs.push(pair);
                     }
+                }
+                SignatureGuarantee::System => sig_declares_system = true,
+                SignatureGuarantee::Empty => sig_declares_empty = true,
+                _ => {
+                    footprint.extend(FootprintEntry::from_guarantee(g));
+                    reachability.extend(ReachabilityEdge::from_guarantee(g));
                 }
             }
         }
@@ -315,14 +275,15 @@ impl CalleeContractView {
             flags = flags.with(VerifyFlags::IS_PURE);
             footprint.clear();
             (PurityTier::P4, MemoryEffect::None)
-        } else if has_explicit_outcomes {
-            // Explicit outcomes declared on interface contract: read/write bounded to params
-            // unless outcomes explicitly list system/global (conservatively ArgMemReadWrite).
-            let mem = if has_ptr_param {
-                MemoryEffect::ArgMemReadWrite
-            } else {
-                MemoryEffect::None
-            };
+        } else if precise_accesses || has_explicit_outcomes {
+            let mem =
+                if precise_accesses && footprint.iter().all(|fp| fp.kind == FootprintKind::Read) {
+                    MemoryEffect::ArgMemRead
+                } else if precise_accesses || has_ptr_param {
+                    MemoryEffect::ArgMemReadWrite
+                } else {
+                    MemoryEffect::None
+                };
             (PurityTier::P2, mem)
         } else {
             // Unannotated non-pure public boundary: conservative mechanical upper bound
@@ -398,6 +359,16 @@ pub trait CalleeOracle {
 /// Implemented by downstream compilation drivers and tests; every method has a sensible
 /// default backed directly by `Fcu`'s lock-free slabs so callers only override what they need.
 pub trait VerifyBodyProvider: Sync {
+    /// Actual target layout of one stack slot. Standalone verification can
+    /// consume a published layout. Elaboration can also instantiate it.
+    fn stack_layout(
+        &self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Option<semantic_pool::TypeLayout> {
+        published_type_layout(pt.fcu, ty)
+    }
+
     /// Retrieve the `BodyIr` for `key` (returning `Ok(None)` for body-less declarations such as
     /// externs or trivial `DropGlue`).
     fn body_for(
@@ -1063,7 +1034,7 @@ fn type_contains_str_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
 /// Enforces `AGENTS.md` §5: error row (`ErrorResult`) and algebraic effect row (`Computation`)
 /// are extracted and kept strictly separate!
 pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
-    for _ in 0..8 {
+    loop {
         match fcu.pool.view(sig) {
             TermData::ComptimeFunction(_) | TermData::NormalFormFunction { .. } => return true,
             TermData::PureFunction(inner)
@@ -1072,7 +1043,6 @@ pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
             _ => return false,
         }
     }
-    false
 }
 
 pub fn inspect_fn_signature(
@@ -1081,7 +1051,7 @@ pub fn inspect_fn_signature(
 ) -> (Vec<TermId>, TermId, TermId, bool, bool) {
     let mut is_pure = false;
     let mut is_unsafe = false;
-    for _ in 0..8 {
+    loop {
         match fcu.pool.view(sig) {
             TermData::PureFunction(inner) => {
                 is_pure = true;
@@ -1122,7 +1092,7 @@ pub fn inspect_fn_signature(
 pub fn extract_result_rows(fcu: &Fcu, mut ty: TermId) -> (TermId, TermId) {
     let mut error_row = TermId::EMPTY_ROW;
     let mut effect_row = TermId::EMPTY_ROW;
-    for _ in 0..4 {
+    loop {
         match fcu.pool.view(ty) {
             TermData::Computation { effects, result } => {
                 if !effects.is_empty() && effect_row == TermId::EMPTY_ROW {
@@ -1148,78 +1118,90 @@ pub fn extract_result_rows(fcu: &Fcu, mut ty: TermId) -> (TermId, TermId) {
     (error_row, effect_row)
 }
 
-/// Estimate static stack size in bytes for `ty` (`None` if unknown/unsized nominal).
-pub fn estimate_type_size_bytes(fcu: &Fcu, ty: TermId) -> Option<u32> {
-    estimate_type_size_rec(fcu, ty, 0)
+/// Standalone verification can answer structural layouts without a source
+/// executor. A nested nominal with no concrete definition remains unknown.
+struct PublishedLayoutWorld<'a>(&'a Fcu);
+
+impl semantic_pool::LayoutWorld for PublishedLayoutWorld<'_> {
+    fn pool(&self) -> &semantic_pool::SemanticPool {
+        &self.0.pool
+    }
+
+    fn target(&self) -> Option<semantic_pool::TargetData> {
+        semantic_pool::TargetData::new(self.0.target_pointer_bits).ok()
+    }
+
+    fn normal_form_role(&mut self, _head: DeclId) -> Option<semantic_pool::NormalFormRole> {
+        None
+    }
+
+    fn nominal_kind(&mut self, _decl: DeclId) -> Option<semantic_pool::NominalKind> {
+        None
+    }
+
+    fn nominal_layout(
+        &mut self,
+        _ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<semantic_pool::NominalLayoutIds>, semantic_pool::LayoutError> {
+        Ok(None)
+    }
 }
 
-fn estimate_type_size_rec(fcu: &Fcu, ty: TermId, depth: u32) -> Option<u32> {
-    if depth > 24 {
-        return None;
-    }
-    let ptr_bytes = (fcu.target_pointer_bits / 8).max(4);
+fn published_type_layout(fcu: &Fcu, ty: TermId) -> Option<semantic_pool::TypeLayout> {
     match fcu.pool.view(ty) {
-        TermData::Primitive(p) => Some(match p {
-            Primitive::Unit | Primitive::Void | Primitive::Never => 0,
-            Primitive::Bool | Primitive::I8 | Primitive::U8 => 1,
-            Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16 => 2,
-            Primitive::Char | Primitive::I32 | Primitive::U32 | Primitive::F32 => 4,
-            Primitive::I64 | Primitive::U64 | Primitive::F64 => 8,
-            Primitive::I128 | Primitive::U128 => 16,
-            Primitive::Isize | Primitive::Usize => ptr_bytes,
-            Primitive::Str => ptr_bytes * 2, // fat slice (ptr, len)
-            Primitive::BitVec(w) => w.div_ceil(8).max(1),
-            _ => ptr_bytes,
-        }),
-        TermData::Pointer(_)
-        | TermData::Function { .. }
-        | TermData::PureFunction(_)
-        | TermData::UnsafeFunction(_)
-        | TermData::AbiFunction { .. }
-        | TermData::ComptimeFunction(_) => Some(ptr_bytes),
-        TermData::TraitObject { .. } => Some(ptr_bytes * 2),
-        TermData::Optional(inner) => {
-            let inner_sz = estimate_type_size_rec(fcu, inner, depth + 1)?;
-            Some(
-                inner_sz
-                    .saturating_add(1)
-                    .next_multiple_of(ptr_bytes.min(8).max(1)),
+        TermData::Primitive(Primitive::Unit) => {
+            Some(semantic_pool::TypeLayout { size: 0, align: 1 })
+        }
+        TermData::Nominal { decl, args } if args.is_empty() => {
+            let layout = fcu.decls.layouts.get(decl.0)?;
+            (layout.is_formed_nullary && layout.align_bytes.is_power_of_two()).then_some(
+                semantic_pool::TypeLayout {
+                    size: layout.size_bytes,
+                    align: layout.align_bytes,
+                },
             )
         }
-        TermData::Tuple(elems) => {
-            let mut total = 0u32;
-            for &e in &elems {
-                let sz = estimate_type_size_rec(fcu, e, depth + 1)?;
-                total = total.saturating_add(sz);
-            }
-            Some(total)
-        }
-        TermData::Record(fields) => {
-            let mut total = 0u32;
-            for &(_, fty) in &fields {
-                let sz = estimate_type_size_rec(fcu, fty, depth + 1)?;
-                total = total.saturating_add(sz);
-            }
-            Some(total)
-        }
-        TermData::Nominal { decl, .. } => {
-            if let Some(layout) = fcu.decls.layouts.get(decl.0) {
-                u32::try_from(layout.size_bytes).ok()
-            } else {
-                None
-            }
-        }
-        TermData::ErrorResult { errors, result } => {
-            let mut max_sz = estimate_type_size_rec(fcu, result, depth + 1)?;
-            for &e in &errors {
-                if let Some(es) = estimate_type_size_rec(fcu, e, depth + 1) {
-                    max_sz = max_sz.max(es);
-                }
-            }
-            Some(max_sz.saturating_add(4))
-        }
-        _ => None,
+        _ => semantic_pool::compute_layout(&mut PublishedLayoutWorld(fcu), ty, &mut 4096).ok(),
     }
+}
+
+/// Estimate a known layout, including aggregate padding. Never narrow a size
+/// that cannot be represented in a verification summary.
+pub fn estimate_type_size_bytes(fcu: &Fcu, ty: TermId) -> Option<u32> {
+    u32::try_from(published_type_layout(fcu, ty)?.size).ok()
+}
+
+/// Stack slots start on at least an eight-byte boundary. A stronger alignment
+/// than the stack ABI guarantees requires a dynamic realignment plan.
+pub(crate) fn stack_slot_bytes(
+    pt: &mut PerThread<'_>,
+    provider: &dyn VerifyBodyProvider,
+    types: impl IntoIterator<Item = TermId>,
+) -> Option<u32> {
+    let mut bytes = 0u32;
+    for ty in types {
+        let ty = match pt.fcu.pool.view(ty) {
+            TermData::Computation { result, .. } => result,
+            _ => ty,
+        };
+        if matches!(
+            pt.fcu.pool.view(ty),
+            TermData::Primitive(Primitive::Unit | Primitive::Void | Primitive::Never)
+        ) {
+            continue;
+        }
+        let layout = provider.stack_layout(pt, ty)?;
+        let align = u32::try_from(layout.align).ok()?;
+        if !align.is_power_of_two() || align > fcu::ContinuationStackLayout::ALIGNMENT {
+            return None;
+        }
+        bytes = bytes
+            .checked_next_multiple_of(align.max(8))?
+            .checked_add(u32::try_from(layout.size).ok()?)?
+            .checked_next_multiple_of(8)?;
+    }
+    Some(bytes)
 }
 
 /// Extract the direct callee `DeclId` from a call target expression, if statically known.
