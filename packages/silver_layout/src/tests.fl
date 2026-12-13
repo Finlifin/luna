@@ -1,19 +1,8 @@
-use geometry.{
-    Affine2D,
-    CornerRadii,
-    Dimension,
-    LogicalInsets,
-    Rect,
-    Size,
-    Vec2,
-    f32_abs,
-    snap_rect_to_device_pixels,
-    snap_to_device_pixel,
-};
-use scene.{LayoutScene, NodeDirtyFlags, NodeFlags, NodeId};
+use geometry.{Affine2D, CornerRadii, Dimension, LogicalInsets, Rect, Size, Vec2, f32_abs, snap_rect_to_device_pixels, snap_to_device_pixel}
+use scene.{LayoutScene, NodeDirtyFlags, NodeFlags, NodeId}
 use silver_i18n.Direction;
 use std.prelude.*;
-use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle, layout_style};
+use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle, layout_style}
 
 fn check(cond: bool) {
     if not cond {
@@ -36,20 +25,50 @@ test silver_layout_packed_flags_niche_and_literal_units {
     -- LiteralInto<.px/.pct> unit suffixes with zero C sentinels
     let w: Dimension = 320px;
     let half: Dimension = 50pct;
-    check_near(w.resolve(1000.0f32) match { v? => v, null => 0.0f32 }, 320.0f32, 0.001f32);
-    check_near(half.resolve(800.0f32) match { v? => v, null => 0.0f32 }, 400.0f32, 0.001f32);
-    check(Dimension.auto.resolve(800.0f32) match { _? => false, null => true });
+    check_near(
+        w.resolve(1000.0f32) match {
+            v? => v,
+            null => 0.0f32,
+        },
+        320.0f32,
+        0.001f32,
+    );
+    check_near(
+        half.resolve(800.0f32) match {
+            v? => v,
+            null => 0.0f32,
+        },
+        400.0f32,
+        0.001f32,
+    );
+    check(
+        Dimension.auto.resolve(800.0f32) match {
+            _? => false,
+            null => true,
+        },
+    );
 
     -- Affine2D composition & singular inverse rejection
     let m = Affine2D.translate(10.0f32, -4.0f32).then(Affine2D.scale(2.0f32, 3.0f32));
     let p = m.transform_point(Vec2.new(5.0f32, 6.0f32));
     check_near(p.x, 30.0f32, 0.001f32);
     check_near(p.y, 6.0f32, 0.001f32);
-    let inv = m.inverse() match { v? => v, null => { check(false); return; } };
+    let inv = m.inverse() match {
+        v? => v,
+        null => {
+            check(false);
+            return;
+        },
+    }
     let back = inv.transform_point(p);
     check_near(back.x, 5.0f32, 0.001f32);
     check_near(back.y, 6.0f32, 0.001f32);
-    check(Affine2D.scale(0.0f32, 1.0f32).inverse() match { _? => false, null => true });
+    check(
+        Affine2D.scale(0.0f32, 1.0f32).inverse() match {
+            _? => false,
+            null => true,
+        },
+    );
 
     -- HiDPI fractional pixel snapping (1.5x scale -> 1/1.5 = 0.6667px grid)
     let snapped = snap_to_device_pixel(10.3f32, 1.5f32);
@@ -60,9 +79,7 @@ test silver_layout_packed_flags_niche_and_literal_units {
 }
 
 test silver_layout_extended_variadic_single_field {
-    let s = layout_style {
-        gap: 8.0f32,
-    };
+    let s = layout_style { gap: 8.0f32 }
     check_near(s.gap, 8.0f32, 0.001f32);
 }
 
@@ -85,12 +102,39 @@ test silver_layout_direct_style_soa_flexbox {
     grow_style.flex_grow = 1.0f32;
     let grow_box = scene.add_node(grow_style);
 
-    scene.append_child(root, left_box)! { _ => { check(false); return; } };
-    scene.append_child(root, grow_box)! { _ => { check(false); return; } };
-    scene.compute_layout(root, 300.0f32, 100.0f32)! { _ => { check(false); return; } };
+    scene.append_child(root, left_box)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.append_child(root, grow_box)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.compute_layout(root, 300.0f32, 100.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
-    let r_left = scene.computed_rect(left_box) match { r? => r, null => { check(false); return; } };
-    let r_grow = scene.computed_rect(grow_box) match { r? => r, null => { check(false); return; } };
+    let r_left = scene.computed_rect(left_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let r_grow = scene.computed_rect(grow_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check_near(r_left.x, 10.0f32, 0.01f32);
     check_near(r_left.width, 80.0f32, 0.01f32);
     check_near(r_grow.x, 100.0f32, 0.01f32);
@@ -107,7 +151,7 @@ test silver_layout_extended_variadic_style_builder {
         padding: 12.0f32,
         gap: 8.0f32,
         flex_grow: 1.0f32,
-    };
+    }
     check(s.direction == FlexDirection.row);
     check(s.align_items == AlignItems.center);
     check(s.justify_content == JustifyContent.space_between);
@@ -119,28 +163,53 @@ test silver_layout_extended_variadic_style_builder {
 
 test silver_layout_soa_flexbox_and_rtl_mirroring {
     var scene = LayoutScene.new();
-    let root = scene.add_node(layout_style {
-        direction: FlexDirection.row,
-        padding: LogicalInsets.new(10.0f32, 8.0f32, 20.0f32, 8.0f32),
-        gap: 10.0f32,
-        width: 300px,
-        height: 100px,
-    });
-    let left_box = scene.add_node(layout_style {
-        width: 80px,
-        height: 40px,
-    });
-    let grow_box = scene.add_node(layout_style {
-        height: 40px,
-        flex_grow: 1.0f32,
-    });
-    scene.append_child(root, left_box)! { _ => { check(false); return; } };
-    scene.append_child(root, grow_box)! { _ => { check(false); return; } };
+    let root =
+        scene
+            .add_node(
+                layout_style {
+                    direction: FlexDirection.row,
+                    padding: LogicalInsets.new(10.0f32, 8.0f32, 20.0f32, 8.0f32),
+                    gap: 10.0f32,
+                    width: 300px,
+                    height: 100px,
+                },
+            );
+    let left_box = scene.add_node(layout_style { width: 80px, height: 40px });
+    let grow_box = scene.add_node(layout_style { height: 40px, flex_grow: 1.0f32 });
+    scene.append_child(root, left_box)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.append_child(root, grow_box)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
     -- LTR pass: inner width = 300 - (10 + 20) = 270; grow_box = 270 - 80 - 10 = 180
-    scene.compute_layout(root, 300.0f32, 100.0f32)! { _ => { check(false); return; } };
-    let r_left = scene.computed_rect(left_box) match { r? => r, null => { check(false); return; } };
-    let r_grow = scene.computed_rect(grow_box) match { r? => r, null => { check(false); return; } };
+    scene.compute_layout(root, 300.0f32, 100.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let r_left = scene.computed_rect(left_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let r_grow = scene.computed_rect(grow_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check_near(r_left.x, 10.0f32, 0.01f32);
     check_near(r_left.width, 80.0f32, 0.01f32);
     check_near(r_grow.x, 100.0f32, 0.01f32);
@@ -149,9 +218,26 @@ test silver_layout_soa_flexbox_and_rtl_mirroring {
     -- Switch to RTL: inline_start (10) moves to RIGHT, inline_end (20) moves to LEFT,
     -- and row child order reverses so `left_box` is anchored on the right!
     scene.set_direction(Direction.rtl);
-    scene.compute_layout(root, 300.0f32, 100.0f32)! { _ => { check(false); return; } };
-    let rtl_left = scene.computed_rect(left_box) match { r? => r, null => { check(false); return; } };
-    let rtl_grow = scene.computed_rect(grow_box) match { r? => r, null => { check(false); return; } };
+    scene.compute_layout(root, 300.0f32, 100.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let rtl_left = scene.computed_rect(left_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let rtl_grow = scene.computed_rect(grow_box) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check_near(rtl_grow.x, 20.0f32, 0.01f32);
     check_near(rtl_grow.width, 180.0f32, 0.01f32);
     check_near(rtl_left.x, 210.0f32, 0.01f32);
@@ -160,38 +246,72 @@ test silver_layout_soa_flexbox_and_rtl_mirroring {
 
 test silver_layout_grid_relayout_boundary_culling_and_hit_test {
     var scene = LayoutScene.new();
-    let root = scene.add_node(layout_style {
-        grid_cols: 2u16,
-        gap: 10.0f32,
-        width: 210px,
-        height: 200px,
-    });
-    let c0 = scene.add_node(layout_style {
-        height: 50px,
-        is_relayout_boundary: true,
-        width: 100px,
-    });
+    let root = scene.add_node(layout_style { grid_cols: 2u16, gap: 10.0f32, width: 210px, height: 200px });
+    let c0 = scene.add_node(layout_style { height: 50px, is_relayout_boundary: true, width: 100px });
     let c1 = scene.add_node(layout_style { height: 50px });
     let c2 = scene.add_node(layout_style { height: 60px, grid_col_span: 2u16 });
     let c0_inner = scene.add_node(layout_style { width: 20px, height: 20px });
 
-    scene.append_child(root, c0)! { _ => { check(false); return; } };
-    scene.append_child(root, c1)! { _ => { check(false); return; } };
-    scene.append_child(root, c2)! { _ => { check(false); return; } };
-    scene.append_child(c0, c0_inner)! { _ => { check(false); return; } };
+    scene.append_child(root, c0)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.append_child(root, c1)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.append_child(root, c2)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    scene.append_child(c0, c0_inner)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
     -- Cycle rejection check
     let cycle = scene.append_child(c0_inner, root) match {
         _! => false,
         error LayoutErr.CycleDetected => true,
         error _ => false,
-    };
+    }
     check(cycle);
 
-    scene.compute_layout(root, 210.0f32, 200.0f32)! { _ => { check(false); return; } };
-    let r0 = scene.computed_rect(c0) match { r? => r, null => { check(false); return; } };
-    let r1 = scene.computed_rect(c1) match { r? => r, null => { check(false); return; } };
-    let r2 = scene.computed_rect(c2) match { r? => r, null => { check(false); return; } };
+    scene.compute_layout(root, 210.0f32, 200.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let r0 = scene.computed_rect(c0) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let r1 = scene.computed_rect(c1) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let r2 = scene.computed_rect(c2) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check_near(r0.width, 100.0f32, 0.01f32);
     check_near(r1.x, 110.0f32, 0.01f32);
     check_near(r2.y, 60.0f32, 0.01f32);
@@ -200,20 +320,97 @@ test silver_layout_grid_relayout_boundary_culling_and_hit_test {
     -- RelayoutBoundary isolation: marking c0_inner dirty stops at tight-sized c0,
     -- leaving `root` completely clean!
     scene.mark_dirty(c0_inner);
-    let d_c0 = scene.dirty_flags(c0) match { d? => d, null => { check(false); return; } };
-    let d_root = scene.dirty_flags(root) match { d? => d, null => { check(false); return; } };
+    let d_c0 = scene.dirty_flags(c0) match {
+        d? => d,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let d_root = scene.dirty_flags(root) match {
+        d? => d,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check(d_c0.layout_dirty);
     check(not d_root.layout_dirty);
 
     -- Viewport occlusion culling: viewport y in [0..55] culls c2 (starts at y=60)
     let visible = scene.cull_viewport(root, Rect.new(0.0f32, 0.0f32, 210.0f32, 55.0f32));
     check(visible == 4usize);
-    let f_c2 = scene.flags(c2) match { f? => f, null => { check(false); return; } };
+    let f_c2 = scene.flags(c2) match {
+        f? => f,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check(f_c2.occluded);
 
     -- Hit-testing skips occluded c2 (falling through to root), finds c0_inner inside c0,
     -- and returns null outside root
-    check(scene.hit_test(root, Vec2.new(5.0f32, 5.0f32)) match { id? => id == c0_inner, null => false });
-    check(scene.hit_test(root, Vec2.new(50.0f32, 80.0f32)) match { id? => id == root, null => false });
-    check(scene.hit_test(root, Vec2.new(500.0f32, 500.0f32)) match { _? => false, null => true });
+    check(
+        scene.hit_test(root, Vec2.new(5.0f32, 5.0f32)) match {
+            id? => id == c0_inner,
+            null => false,
+        },
+    );
+    check(
+        scene.hit_test(root, Vec2.new(50.0f32, 80.0f32)) match {
+            id? => id == root,
+            null => false,
+        },
+    );
+    check(
+        scene.hit_test(root, Vec2.new(500.0f32, 500.0f32)) match {
+            _? => false,
+            null => true,
+        },
+    );
+}
+
+test silver_layout_property_shorthands_and_tree_reparenting {
+    let style = layout_style {
+        row_gap: 6.0f32,
+        gap: 8.0f32,
+        grid_col_span: 0u16,
+        grid_cols: 0u16,
+        margin: 9.0f32,
+        max_width: 20.0f32,
+        mode: LayoutMode.flex,
+    }
+    check(style.grid_col_span == 1 and style.grid_cols == 1 and style.mode == LayoutMode.grid);
+    check(style.row_gap == 6.0f32 and style.gap == 8.0f32);
+    check(style.margin.inline_start == 9.0f32 and style.max_width.unwrap_or(0.0f32) == 20.0f32);
+
+    var scene = LayoutScene.new();
+    let a = scene.add_node(LayoutStyle.row());
+    let b = scene.add_node(LayoutStyle.row());
+    let c = scene.add_node(style);
+    let d = scene.add_node(LayoutStyle.default());
+    scene.append_child(a, c)! {
+        _ => std.process.abort(),
+    }
+    scene.append_child(a, d)! {
+        _ => std.process.abort(),
+    }
+    scene.append_child(a, d)! {
+        _ => std.process.abort(),
+    }
+    check(scene.next_sibling(d) matches null);
+    scene.append_child(b, c)! {
+        _ => std.process.abort(),
+    }
+    check(scene.first_child(a).unwrap_or(a) == d);
+    check(scene.first_child(b).unwrap_or(b) == c);
+    check(scene.next_sibling(c) matches null);
+    check(scene.append_child(c, b) matches error .CycleDetected);
+    check(scene.first_child(b).unwrap_or(b) == c);
+    scene.append_child(b, d)! {
+        _ => std.process.abort(),
+    }
+    check(scene.first_child(a) matches null);
+    check(scene.next_sibling(c).unwrap_or(c) == d);
 }
