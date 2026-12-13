@@ -954,6 +954,12 @@ pub fn link_cgu_artifacts(
                 args.push(format!("-Wl,-soname,{fname}").into());
             }
         }
+        // Eager PLT/GOT binding on Linux ensures dynamic symbols resolve on the
+        // main OS thread stack at startup rather than triggering glibc's
+        // `_dl_runtime_resolve` (which needs ~4+ KiB for AVX-512 state + ELF
+        // lookup) inside tiny BoundedStackPool coroutine stacks.
+        #[cfg(target_os = "linux")]
+        args.push("-Wl,-z,now".into());
         if use_lld && thinlto_active {
             let lto_opt = match config.opt_level {
                 FcuOptLevel::O3 => 3,
