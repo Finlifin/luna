@@ -1,6 +1,5 @@
 use errors.SemVerErr;
 use scanner.{
-    byte_or_zero,
     compare_prerelease,
     compare_semver_parts,
     push_u64_decimal,
@@ -10,14 +9,13 @@ use scanner.{
     str_equals,
     validate_build_range,
     validate_prerelease_range,
-};
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-pub use scanner.{compare_prerelease, compare_semver_parts};
+pub use scanner.{compare_prerelease, compare_semver_parts}
 
 -- ── Zero-Copy VersionRef ─────────────────────────────────────────────────────
-
 pub struct VersionRef {
     major_val: u64,
     minor_val: u64,
@@ -29,118 +27,96 @@ pub struct VersionRef {
 derive Clone, Copy for VersionRef;
 
 impl AsCell for VersionRef {
-    spec fn as_cell(self) -> MemoryView {
-        union_view(self.pre_view, self.build_view)
+    spec fn as_cell(self) -> MemoryView = union_view(self.pre_view, self.build_view);
+}
+
+-- Tokens shared by strict version parsing and comparator expressions.
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum VersionByte {
+    prefix.{
+        lower = 0x76,
+        upper = 0x56,
+    },
+    wildcard.{
+        star = 0x2A,
+        lower_x = 0x78,
+        upper_x = 0x58,
+    },
+    dot = 0x2E,
+    dash = 0x2D,
+    plus = 0x2B,
+    less = 0x3C,
+    equal = 0x3D,
+    greater = 0x3E,
+    caret = 0x5E,
+    tilde = 0x7E,
+}
+
+impl VersionByte {
+    pure fn at(input: str, pos: u64) -> ?Self {
+        let byte? = input.byte(pos) else { return null; }
+        Self.try_from(byte)
     }
 }
 
-pure fn scan_until_byte(s: str, start: u64, len: u64, target: u8) -> u64 {
-    var i = start;
-    while i < len and byte_or_zero(s, i) != target {
-        i = i + 1;
+pure fn has_prefix(input: str) -> bool = VersionByte.at(input, 0) matches .prefix?;
+
+-- Both grammars borrow the validated identifiers directly from the input.
+pure fn parse_metadata(input: str, start: u64, trailing: SemVerErr) -> &input !SemVerErr Tuple<str, str> {
+    let len = input.byte_length();
+    var pos = start;
+    var pre: str = "";
+    if VersionByte.at(input, pos) matches .dash? {
+        pos += 1u64;
+        let lo = pos;
+        while pos < len {
+            break while VersionByte.at(input, pos) matches .plus?;
+            pos += 1u64;
+        }
+        validate_prerelease_range(input, lo, pos)!;
+        pre = slice_str_u64(input, lo, pos);
     }
-    i
+    return (pre, "") while pos == len;
+    return error trailing while not (VersionByte.at(input, pos) matches .plus?);
+    validate_build_range(input, pos + 1u64, len)!;
+    (pre, slice_str_u64(input, pos + 1u64, len))
 }
 
 impl VersionRef {
-    pub fn new(major: u64, minor: u64, patch: u64) -> Self {
-        VersionRef {
-            major_val: major,
-            minor_val: minor,
-            patch_val: patch,
-            pre_view: "",
-            build_view: "",
-        }
+    pub pure fn new(major: u64, minor: u64, patch: u64) -> Self {
+        VersionRef { major_val: major, minor_val: minor, patch_val: patch, pre_view: "", build_view: "" }
     }
 
-    pub pure fn parse(
-        input: str,
-        .allow_v_prefix: bool = false,
-    ) -> &input !SemVerErr Self {
+    pub pure fn parse(input: str, .allow_v_prefix: bool = false) -> &input !SemVerErr Self {
         let len = input.byte_length();
-        if len == 0 {
-            return error SemVerErr.EmptyInput;
-        }
-        var pos: u64 = 0;
-        if allow_v_prefix {
-            let b0 = byte_or_zero(input, 0);
-            if b0 == 118 or b0 == 86 {
-                pos = 1;
-            }
-        }
-        if pos >= len {
-            return error SemVerErr.EmptyInput;
-        }
+        let pos = if allow_v_prefix and has_prefix(input) { 1u64 } else { 0u64 }
+        return error SemVerErr.EmptyInput while pos >= len;
 
-        -- Single-pass Major.Minor.Patch scan without intermediate slices.
         let (major, p1) = scan_u64_strict(input, pos, len)!;
-        if p1 >= len {
-            return error SemVerErr.MissingMinor;
-        }
-        if byte_or_zero(input, p1) != 46 {
-            return error SemVerErr.InvalidNumber;
-        }
-
+        return error SemVerErr.MissingMinor while p1 >= len;
+        return error SemVerErr.InvalidNumber while not (VersionByte.at(input, p1) matches .dot?);
         let (minor, p2) = scan_u64_strict(input, p1 + 1, len)!;
-        if p2 >= len {
-            return error SemVerErr.MissingPatch;
-        }
-        if byte_or_zero(input, p2) != 46 {
-            return error SemVerErr.InvalidNumber;
-        }
-
+        return error SemVerErr.MissingPatch while p2 >= len;
+        return error SemVerErr.InvalidNumber while not (VersionByte.at(input, p2) matches .dot?);
         let (patch, p3) = scan_u64_strict(input, p2 + 1, len)!;
-        var cur = p3;
-        var pre: str = "";
-        var build: str = "";
+        let (pre, build) = parse_metadata(input, p3, SemVerErr.InvalidNumber)!;
 
-        if cur < len and byte_or_zero(input, cur) == 45 {
-            let pre_start = cur + 1;
-            let pre_end = scan_until_byte(input, pre_start, len, 43u8);
-            validate_prerelease_range(input, pre_start, pre_end)!;
-            pre = slice_str_u64(input, pre_start, pre_end);
-            cur = pre_end;
-        }
-        if cur < len {
-            if byte_or_zero(input, cur) != 43 {
-                return error SemVerErr.InvalidNumber;
-            }
-            validate_build_range(input, cur + 1, len)!;
-            build = slice_str_u64(input, cur + 1, len);
-        }
-
-        VersionRef {
-            major_val: major,
-            minor_val: minor,
-            patch_val: patch,
-            pre_view: pre,
-            build_view: build,
-        }
+        VersionRef { major_val: major, minor_val: minor, patch_val: patch, pre_view: pre, build_view: build }
     }
 
-    pub pure fn major(self) -> u64 {
-        self.major_val
-    }
+    pub pure fn major(self) -> u64 = self.major_val;
 
-    pub pure fn minor(self) -> u64 {
-        self.minor_val
-    }
+    pub pure fn minor(self) -> u64 = self.minor_val;
 
-    pub pure fn patch(self) -> u64 {
-        self.patch_val
-    }
+    pub pure fn patch(self) -> u64 = self.patch_val;
 
-    pub pure fn prerelease(self) -> &self str {
-        self.pre_view
-    }
+    pub pure fn prerelease(self) -> &self str = self.pre_view;
 
-    pub pure fn build(self) -> &self str {
-        self.build_view
-    }
+    pub pure fn build(self) -> &self str = self.build_view;
 
-    pub pure fn is_prerelease(self) -> bool {
-        self.pre_view.byte_length() > 0
-    }
+    pub pure fn is_prerelease(self) -> bool = self.pre_view.byte_length() > 0;
 
     pub pure fn exact_eq(self, other: Self) -> bool {
         self.major_val == other.major_val
@@ -165,22 +141,14 @@ impl VersionRef {
 }
 
 impl Eq for VersionRef {
-    fn eq(*self, other: *Self) -> bool {
-        self.*.cmp_version(other.*) match {
-            .equal => true,
-            _ => false,
-        }
-    }
+    fn eq(*self, other: *Self) -> bool = self.*.cmp_version(other.*) matches .equal;
 }
 
 impl Ord for VersionRef {
-    fn cmp(*self, other: *Self) -> Order {
-        self.*.cmp_version(other.*)
-    }
+    fn cmp(*self, other: *Self) -> Order = self.*.cmp_version(other.*);
 }
 
 -- ── Owned Allocator-Aware Version ────────────────────────────────────────────
-
 pub struct Version
 where
     .A: Type = DefaultAllocator,
@@ -200,12 +168,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn buffer(*self) -> MemoryView {
-        self.meta_buf.buffer()
-    }
+    pub spec fn buffer(*self) -> MemoryView = self.meta_buf.buffer();
 
     pub fn new(major: u64, minor: u64, patch: u64) -> Self {
-        Version<.A = A, .allocator = alloc> {
+        Version<
+            .A = A,
+            .allocator = alloc> {
             major_val: major,
             minor_val: minor,
             patch_val: patch,
@@ -218,7 +186,7 @@ where
         let pre = vref.prerelease();
         let build = vref.build();
         let pre_len = pre.len();
-        let total = pre_len + build.len();
+        let total = pre_len.checked_add(build.len()).ok_or(AllocErr.InvalidLayout)!;
         var buf = String<.A = A, .allocator = alloc>.with_capacity(total)!;
         if pre_len > 0 {
             buf.ref.push_str(pre)!;
@@ -226,51 +194,32 @@ where
         if build.len() > 0 {
             buf.ref.push_str(build)!;
         }
-        Version<.A = A, .allocator = alloc> {
-            major_val: vref.major(),
-            minor_val: vref.minor(),
-            patch_val: vref.patch(),
-            meta_buf: buf,
-            pre_len: pre_len,
-        }
+        Version<
+            .A = A,
+            .allocator = alloc> { major_val: vref.major(), minor_val: vref.minor(), patch_val: vref.patch(), meta_buf: buf, pre_len: pre_len }
     }
 
-    pub fn from_ref(vref: VersionRef) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(Self.from_ref_raw(vref))
-    }
+    pub fn from_ref(vref: VersionRef) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.from_ref_raw(vref));
 
-    pub fn parse(
-        input: str,
-        .allow_v_prefix: bool = false,
-    ) -> !DecideAllocErr(alloc) !SemVerErr Self {
+    pub fn parse(input: str, .allow_v_prefix: bool = false) -> !DecideAllocErr(alloc) !SemVerErr Self {
         let parsed = VersionRef.parse(input, .allow_v_prefix = allow_v_prefix)!;
         Self.from_ref(parsed)
     }
 
-    pub fn major(*self) -> u64 {
-        self.major_val.*
-    }
+    pub fn major(*self) -> u64 = self.major_val.*;
 
-    pub fn minor(*self) -> u64 {
-        self.minor_val.*
-    }
+    pub fn minor(*self) -> u64 = self.minor_val.*;
 
-    pub fn patch(*self) -> u64 {
-        self.patch_val.*
-    }
+    pub fn patch(*self) -> u64 = self.patch_val.*;
 
-    pub fn prerelease(*self) -> &self.meta_buf.buffer() str {
-        slice_str(self.meta_buf.as_str(), 0, self.pre_len.*)
-    }
+    pub fn prerelease(*self) -> &self.meta_buf.buffer() str = slice_str(self.meta_buf.as_str(), 0, self.pre_len.*);
 
     pub fn build(*self) -> &self.meta_buf.buffer() str {
         let full = self.meta_buf.as_str();
         slice_str_u64(full, self.pre_len.*.as(u64), full.byte_length())
     }
 
-    pub fn is_prerelease(*self) -> bool {
-        self.pre_len.* > 0
-    }
+    pub fn is_prerelease(*self) -> bool = self.pre_len.* > 0;
 
     pub fn to_ref(*self) -> &self.meta_buf.buffer() VersionRef {
         let full = self.meta_buf.as_str();
@@ -285,9 +234,7 @@ where
         }
     }
 
-    pub fn exact_eq(*self, other: *Self) -> bool {
-        self.to_ref().exact_eq(other.to_ref())
-    }
+    pub fn exact_eq(*self, other: *Self) -> bool = self.to_ref().exact_eq(other.to_ref());
 
     pub fn next_major(*self) -> Self {
         if self.minor_val.* == 0 and self.patch_val.* == 0 and self.is_prerelease() {
@@ -315,7 +262,9 @@ where
 
     pub fn try_clone(*self) -> !AllocErr Self {
         let buf = self.meta_buf.try_clone()!;
-        Version<.A = A, .allocator = alloc> {
+        Version<
+            .A = A,
+            .allocator = alloc> {
             major_val: self.major_val.*,
             minor_val: self.minor_val.*,
             patch_val: self.patch_val.*,
@@ -325,7 +274,8 @@ where
     }
 
     fn to_string_raw(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
-        var out = String<.A = A, .allocator = alloc>.with_capacity(24 + self.meta_buf.len())!;
+        let capacity = self.meta_buf.len().checked_add(24usize).ok_or(AllocErr.InvalidLayout)!;
+        var out = String<.A = A, .allocator = alloc>.with_capacity(capacity)!;
         push_u64_decimal(out.ref, self.major_val.*)!;
         out.ref.push_str(".")!;
         push_u64_decimal(out.ref, self.minor_val.*)!;
@@ -343,9 +293,7 @@ where
         out
     }
 
-    pub fn to_string(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.to_string_raw())
-    }
+    pub fn to_string(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.to_string_raw());
 }
 
 impl Eq for Version<.A = A, .allocator = alloc>
@@ -354,12 +302,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn eq(*self, other: *Self) -> bool {
-        self.to_ref().cmp_version(other.to_ref()) match {
-            .equal => true,
-            _ => false,
-        }
-    }
+    fn eq(*self, other: *Self) -> bool = self.to_ref().cmp_version(other.to_ref()) matches .equal;
 }
 
 impl Ord for Version<.A = A, .allocator = alloc>
@@ -368,7 +311,5 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn cmp(*self, other: *Self) -> Order {
-        self.to_ref().cmp_version(other.to_ref())
-    }
+    fn cmp(*self, other: *Self) -> Order = self.to_ref().cmp_version(other.to_ref());
 }
