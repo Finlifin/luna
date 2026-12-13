@@ -1,0 +1,72 @@
+use bytes.{Bytes, ObjectErr, Table}
+use file.{Format, ObjectFile}
+
+fn string_table(input: Bytes, section: Bytes) -> !ObjectErr Bytes {
+    return error ObjectErr.InvalidTable while section.read(4usize, 4usize)! != 3u64;
+    input.range(section.size(24usize, 8usize)!, section.size(32usize, 8usize)!)
+}
+
+fn read_elf(input: Bytes) -> !ObjectErr ObjectFile {
+    return error ObjectErr.Unsupported while input.read(4usize, 1usize)! != 2u64
+        or input.read(5usize, 1usize)! != 1u64
+        or input.read(16usize, 2usize)! != 1u64;
+    return error ObjectErr.Malformed while input.read(6usize, 1usize)! != 1u64 or input.read(20usize, 4usize)! != 1u64;
+    return error ObjectErr.InvalidTable while input.read(52usize, 2usize)! != 64u64 or input.read(58usize, 2usize)! != 64u64;
+    let sections = input.table(input.size(40usize, 8usize)!, input.size(60usize, 2usize)!, 64usize)!;
+    let names = string_table(input, sections.row(input.size(62usize, 2usize)!)!)!;
+    var symbols = input.table(0usize, 0usize, 24usize)!;
+    var strings = input.range(0usize, 0usize)!;
+    for index in 0usize..sections.count {
+        let row = sections.row(index)!;
+        continue while row.read(4usize, 4usize)! != 2u64;
+        let size = row.size(32usize, 8usize)!;
+        return error ObjectErr.InvalidTable while size % 24usize != 0usize or row.size(56usize, 8usize)! != 24usize;
+        symbols = input.table(row.size(24usize, 8usize)!, size / 24usize, 24usize)!;
+        strings = string_table(input, sections.row(row.size(40usize, 4usize)!)!)!;
+        break;
+    }
+    ObjectFile { input: input, format: .elf64, sections: sections, symbols: symbols, section_names: names, symbol_names: strings }
+}
+
+fn read_coff(input: Bytes) -> !ObjectErr ObjectFile {
+    return error ObjectErr.Unsupported while input.read(16usize, 2usize)! != 0u64;
+    let sections = input.table(20usize, input.size(2usize, 2usize)!, 40usize)!;
+    return error ObjectErr.InvalidTable while sections.count == 0usize;
+    let pos = input.size(8usize, 4usize)!;
+    let symbols = input.table(pos, input.size(12usize, 4usize)!, 18usize)!;
+    return error ObjectErr.InvalidTable while pos == 0usize and symbols.count > 0usize;
+    let start = pos + symbols.rows.data.len();
+    var strings = input.range(0usize, 0usize)!;
+    if pos != 0usize {
+        let len = input.size(start, 4usize)!;
+        return error ObjectErr.InvalidTable while len < 4usize;
+        strings = input.range(start, len)!;
+    }
+    ObjectFile { input: input, format: .coff, sections: sections, symbols: symbols, section_names: strings, symbol_names: strings }
+}
+
+fn read_mach(input: Bytes) -> !ObjectErr ObjectFile {
+    return error ObjectErr.Unsupported while input.read(12usize, 4usize)! != 1u64;
+    let commands = input.range(32usize, input.size(20usize, 4usize)!)!;
+    var offset = 0usize;
+    var sections = input.table(0usize, 0usize, 80usize)!;
+    var symbols = input.table(0usize, 0usize, 16usize)!;
+    var strings = input.range(0usize, 0usize)!;
+    for i in 0usize..(input.size(16usize, 4usize)!) {
+        let header = commands.range(offset, 8usize)!;
+        let size = header.size(4usize, 4usize)!;
+        return error ObjectErr.InvalidTable while size < 8usize or size % 8usize != 0usize;
+        let cmd = commands.range(offset, size)!;
+        let kind = header.read(0usize, 4usize)!;
+        if kind == 25u64 {
+            return error ObjectErr.Unsupported while sections.count > 0usize;
+            sections = cmd.table(72usize, cmd.size(64usize, 4usize)!, 80usize)!;
+        } else if kind == 2u64 {
+            symbols = input.table(cmd.size(8usize, 4usize)!, cmd.size(12usize, 4usize)!, 16usize)!;
+            strings = input.range(cmd.size(16usize, 4usize)!, cmd.size(20usize, 4usize)!)!;
+        }
+        offset += size;
+    }
+    return error ObjectErr.InvalidTable while offset != commands.data.len();
+    ObjectFile { input: input, format: .mach64, sections: sections, symbols: symbols, section_names: strings, symbol_names: strings }
+}
