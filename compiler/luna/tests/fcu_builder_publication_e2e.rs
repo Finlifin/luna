@@ -204,3 +204,62 @@ fn main() -> i32 { code }
     )
     .run();
 }
+
+#[test]
+fn frozen_and_runtime_layout_queries_match_nested_storage() {
+    Program::new(
+        r#"
+struct Trio { x: u64, y: u64, z: u64 }
+typealias Wide = BitVec<257>;
+struct Pair { a: Wide, b: Wide }
+struct Wrap where T { item: T }
+
+comptime fn Make() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Aligned);
+    draft.add_field(.item, u32);
+    draft.set_repr(meta.TypeRepr.custom_aligned(32usize));
+    draft.Build()
+}
+typealias Aligned = Make();
+
+pure comptime fn measure() -> i32 {
+    if Type.size_of(Trio) != 24usize or Type.size_of(Wrap<Trio>) != 24usize {
+        return 1i32;
+    }
+    if Type.stride_of(BitVec<257>) != 48usize or Type.size_of(Wide) != 48usize {
+        return 2i32;
+    }
+    if Type.bit_width_of(Wide) != 257usize or Type.field_offset_of(Pair, .b) != 48usize {
+        return 3i32;
+    }
+    if Type.align_of(Aligned) != 32usize or Type.size_of(Aligned) != 32usize {
+        return 4i32;
+    }
+    0i32
+}
+
+const frozen: i32 = measure();
+
+fn main() -> i32 {
+    if frozen != 0i32 {
+        return frozen;
+    }
+    var pair = Pair { a: 0, b: 0 }
+    let first = unsafe { builtin.mem.ptr_addr(pair.a.ref) }
+    let second = unsafe { builtin.mem.ptr_addr(pair.b.ref) }
+    let step = second - first;
+    if step != Type.stride_of(Wide) or step != Type.stride_of(BitVec<257>) {
+        return 5i32;
+    }
+    if step != Type.field_offset_of(Pair, .b) or Type.size_of(Pair) != 2usize * step {
+        return 6i32;
+    }
+    if Type.bit_width_of(BitVec<257>) != 257usize or Type.size_of(Trio) != 24usize {
+        return 7i32;
+    }
+    0i32
+}
+"#,
+    )
+    .run();
+}
