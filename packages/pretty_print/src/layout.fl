@@ -1,0 +1,261 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use unicode_kit.display_width;
+
+pub enum LayoutErr {
+    UnknownDoc,
+    WidthOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for LayoutErr;
+
+-- An index in a single append-only Docs arena.
+pub struct Doc {
+    index: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Doc;
+
+enum Op {
+    text,
+    line,
+    soft_line,
+    hard_line,
+    concat { left: Doc, right: Doc },
+    group { body: Doc },
+    nest { step: usize, body: Doc },
+    align { body: Doc },
+}
+
+derive Clone, Copy for Op;
+
+-- First broken line and flattened size. A hard break forbids flattening.
+struct Size {
+    first: usize,
+    breaks: bool,
+    flat: ?usize,
+}
+
+derive Clone, Copy for Size;
+
+impl Size {
+    fn concat(self, other: Self) -> !LayoutErr Self {
+        var first = self.first;
+        if not self.breaks {
+            first = first.checked_add(other.first).ok_or(LayoutErr.WidthOverflow)!;
+        }
+        var flat: ?usize = null;
+        if self.flat is a? do {
+            if other.flat is b? do {
+                flat = a.checked_add(b).ok_or(LayoutErr.WidthOverflow)!;
+            }
+        }
+        Size { first: first, breaks: self.breaks or other.breaks, flat: flat }
+    }
+}
+
+struct Node where A :- Allocator, quote alloc: lift *A {
+    op: Op,
+    text: String<.A = A, .allocator = alloc>,
+    size: !LayoutErr Size,
+}
+
+struct Command {
+    doc: Doc,
+    indent: usize,
+    flat: bool,
+}
+
+derive Clone, Copy for Command;
+
+pub struct Docs
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<Node<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self { nodes: Vec<Node<A, alloc>, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn size(*self, doc: Doc) -> !LayoutErr Size {
+        let node? = self.nodes.get_ref(doc.index) else { return error LayoutErr.UnknownDoc; }
+        node.size.*
+    }
+
+    fn measure(*self, op: Op, text: str) -> !LayoutErr Size {
+        op match {
+            .text => {
+                let w = display_width(text);
+                Size { first: w, breaks: false, flat: w }
+            },
+            .line => Size { first: 0usize, breaks: true, flat: 1usize },
+            .soft_line => Size { first: 0usize, breaks: true, flat: 0usize },
+            .hard_line => Size { first: 0usize, breaks: true, flat: null },
+            .concat { left, right } => self.size(left)!.concat(self.size(right)!),
+            .group { body } => self.size(body),
+            .nest { step: _, body } => self.size(body),
+            .align { body } => self.size(body),
+        }
+    }
+
+    fn add(*self, op: Op, .literal: str = "") -> !AllocErr Doc {
+        let doc = Doc { index: self.nodes.len() }
+        let size = self.measure(op, literal);
+        let owned = String<.A = A, .allocator = alloc>.from_str(literal)!;
+        self.nodes.try_push(Node<A, alloc> { op: op, text: owned, size: size })!;
+        doc
+    }
+
+    pub fn try_text(*self, text: str) -> !AllocErr Doc {
+        var it = text.split("\n");
+        var doc = self.add(.text, .literal = it.next().unwrap_or(""))!;
+        while it.next() is part? do {
+            let hard = self.add(.hard_line)!;
+            doc = self.add(.concat { left: doc, right: hard })!;
+            let tail = self.add(.text, .literal = part)!;
+            doc = self.add(.concat { left: doc, right: tail })!;
+        }
+        doc
+    }
+
+    pub fn text(*self, text: str) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.try_text(text));
+    pub fn line(*self) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.line));
+    pub fn soft_line(*self) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.soft_line));
+    pub fn hard_line(*self) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.hard_line));
+    pub fn concat(*self, left: Doc, right: Doc) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.concat { left: left, right: right }));
+    pub fn group(*self, body: Doc) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.group { body: body }));
+    pub fn nest(*self, step: usize, body: Doc) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.nest { step: step, body: body }));
+    pub fn align(*self, body: Doc) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.add(.align { body: body }));
+
+    pub fn try_quoted(*self, value: str) -> !AllocErr Doc {
+        var text = String<.A = A, .allocator = alloc>.new();
+        text.push_char('"')!;
+        var it = value.chars();
+        while it.next() is ch? do {
+            ch match {
+                '"' => text.push_str("\\\"")!,
+                '\\' => text.push_str("\\\\")!,
+                '\n' => text.push_str("\\n")!,
+                '\r' => text.push_str("\\r")!,
+                '\t' => text.push_str("\\t")!,
+                _ => text.push_char(ch)!,
+            }
+        }
+        text.push_char('"')!;
+        self.add(.text, .literal = text.as_str())
+    }
+
+    pub fn quoted(*self, value: str) -> !DecideAllocErr(alloc) Doc = deliver_alloc<alloc>(self.try_quoted(value));
+
+    pub fn join(*self, separator: Doc, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc {
+        let first? = items.get(0usize) else { return self.text(""); }
+        var doc = first;
+        for i in 1usize..items.len() {
+            doc = self.concat(doc, separator)!;
+            doc = self.concat(doc, items[i].*)!;
+        }
+        doc
+    }
+
+    pub fn sexpr(*self, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc {
+        let open = self.text("(")!;
+        let space = self.line()!;
+        let joined = self.join(space, items)!;
+        let body = self.align(joined)!;
+        let start = self.concat(open, body)!;
+        let close = self.text(")")!;
+        let all = self.concat(start, close)!;
+        self.group(all)
+    }
+
+    -- Include the pending suffix up to its first break in the group decision.
+    fn fits(*self, body: Doc, stack: *Vec<Command, .A = A, .allocator = alloc>, available: usize) -> bool {
+        let width? = self.nodes[body.index].size.*.unwrap().flat else { return false; }
+        return false while width > available;
+        var room = available - width;
+        var i = stack.len();
+        while i != 0usize {
+            i -= 1usize;
+            let cmd = stack[i].*;
+            let size = self.nodes[cmd.doc.index].size.*.unwrap();
+            let used = if cmd.flat { size.flat.unwrap() } else { size.first }
+            return false while used > room;
+            return true while not cmd.flat and size.breaks;
+            room -= used;
+        }
+        true
+    }
+
+    pub fn try_render(*self, doc: Doc, width: usize) -> ![AllocErr, LayoutErr] String<.A = A, .allocator = alloc> {
+        let size = self.size(doc)!;
+        var stack = Vec<Command, .A = A, .allocator = alloc>.new();
+        stack.try_push(Command { doc: doc, indent: 0usize, flat: false })!;
+        var out = String<.A = A, .allocator = alloc>.new();
+        var col = 0usize;
+        var pending = 0usize;
+        while stack.pop() is cmd? do {
+            let node = self.nodes[cmd.doc.index];
+            let flat = cmd.flat;
+            let indent = cmd.indent;
+            node.op.* match {
+                .text => {
+                    continue while node.text.is_empty();
+                    out.reserve(pending)!;
+                    for i in 0usize..pending {
+                        out.push_char(' ')!;
+                    }
+                    pending = 0usize;
+                    out.push_str(node.text.as_str())!;
+                    col = col.checked_add(node.size.*.unwrap().first).ok_or(LayoutErr.WidthOverflow)!;
+                },
+                .concat { left, right } => {
+                    stack.try_push(Command { doc: right, indent: indent, flat: flat })!;
+                    stack.try_push(Command { doc: left, indent: indent, flat: flat })!;
+                },
+                .nest { step, body } => {
+                    let next = indent.checked_add(step).ok_or(LayoutErr.WidthOverflow)!;
+                    stack.try_push(Command { doc: body, indent: next, flat: flat })!;
+                },
+                .align { body } => stack.try_push(Command { doc: body, indent: col, flat: flat })!,
+                .group { body } => {
+                    let fits = flat or (col <= width and self.fits(body, stack.ref, width - col));
+                    stack.try_push(Command { doc: body, indent: indent, flat: fits })!;
+                },
+                _ => {
+                    if flat {
+                        if node.op.* matches .line {
+                            out.reserve(pending)!;
+                            for i in 0usize..pending {
+                                out.push_char(' ')!;
+                            }
+                            pending = 0usize;
+                            out.push_char(' ')!;
+                            col += 1usize;
+                        }
+                    } else {
+                        out.push_char('\n')!;
+                        pending = indent;
+                        col = indent;
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    pub fn render(*self, doc: Doc, width: usize) -> !DecideAllocErr(alloc) !LayoutErr String<.A = A, .allocator = alloc> {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.try_render(doc, width)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_render(doc, width)
+        }
+    }
+}

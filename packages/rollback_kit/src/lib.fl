@@ -1,0 +1,4 @@
+pub use journal.{CheckpointErr, UndoLog}
+pub use table.{RollbackMap, ScopedTable}
+pub use vector.RollbackVec;
+use tests;

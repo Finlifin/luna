@@ -1,0 +1,32 @@
+use triple.{Architecture, TargetErr}
+
+pub use binary_kit.Endian;
+
+pub struct DataLayout {
+    byte_order: Endian,
+    pointer_size: usize,
+    pointer_align: usize,
+}
+
+derive Clone, Copy, Eq, Debug for DataLayout;
+
+impl DataLayout {
+    pub fn for_arch(arch: Architecture) -> Self {
+        let size = if arch matches .x86 or .wasm32 { 4usize } else { 8usize }
+        let order = if arch matches .powerpc64 { Endian.big } else { Endian.little }
+        DataLayout { byte_order: order, pointer_size: size, pointer_align: size }
+    }
+
+    pub fn endian(self) -> Endian = self.byte_order;
+    pub fn pointer_bytes(self) -> usize = self.pointer_size;
+    pub fn pointer_alignment(self) -> usize = self.pointer_align;
+
+    pub fn align_to(offset: usize, alignment: usize) -> !TargetErr usize {
+        return error TargetErr.Alignment while alignment == 0usize or not alignment.is_power_of_two();
+        let gap = (alignment - offset % alignment) % alignment;
+        let next? = offset.checked_add(gap) else { return error TargetErr.Overflow; }
+        next
+    }
+
+    pub fn pointer_offset(self, offset: usize) -> !TargetErr usize = Self.align_to(offset, self.pointer_align);
+}

@@ -1,0 +1,155 @@
+use layout.DataLayout;
+use std.prelude.*;
+
+pub enum TargetErr {
+    Malformed,
+    Architecture,
+    OperatingSystem,
+    Environment,
+    Incompatible,
+    Feature,
+    Alignment,
+    Overflow,
+}
+
+derive Clone, Copy, Eq, Debug for TargetErr;
+
+pub enum Architecture {
+    x86,
+    x86_64,
+    aarch64,
+    riscv64,
+    powerpc64,
+    powerpc64le,
+    wasm32,
+    wasm64,
+}
+
+derive Clone, Copy, Eq, Debug for Architecture;
+
+pub enum OperatingSystem {
+    linux,
+    windows,
+    macos,
+    freebsd,
+    wasi,
+    unknown,
+}
+
+derive Clone, Copy, Eq, Debug for OperatingSystem;
+
+pub enum Environment {
+    unspecified,
+    gnu,
+    musl,
+    msvc,
+}
+
+derive Clone, Copy, Eq, Debug for Environment;
+
+pub enum ObjectFormat {
+    elf,
+    coff,
+    mach_o,
+    wasm,
+}
+
+derive Clone, Copy, Eq, Debug for ObjectFormat;
+
+impl Architecture {
+    pub fn parse(name: str) -> !TargetErr Self {
+        name match {
+            "i386" or "i686" or "x86" => .x86,
+            "x86_64" or "amd64" => .x86_64,
+            "arm64" or "aarch64" => .aarch64,
+            "riscv64" or "riscv64gc" => .riscv64,
+            "powerpc64" => .powerpc64,
+            "powerpc64le" => .powerpc64le,
+            "wasm32" => .wasm32,
+            "wasm64" => .wasm64,
+            _ => error TargetErr.Architecture,
+        }
+    }
+}
+
+impl OperatingSystem {
+    pub fn parse(name: str) -> !TargetErr Self {
+        name match {
+            "linux" => .linux,
+            "windows" or "win32" => .windows,
+            "macos" or "darwin" or "macosx" => .macos,
+            "freebsd" => .freebsd,
+            "wasi" or "wasip1" or "wasip2" => .wasi,
+            "unknown" => .unknown,
+            _ => error TargetErr.OperatingSystem,
+        }
+    }
+}
+
+impl Environment {
+    pub fn parse(name: str) -> !TargetErr Self {
+        name match {
+            "gnu" => .gnu,
+            "msvc" => .msvc,
+            "musl" => .musl,
+            _ => error TargetErr.Environment,
+        }
+    }
+}
+
+pub struct Triple {
+    arch: Architecture,
+    os: OperatingSystem,
+    vendor: str,
+    environment: Environment,
+}
+
+derive Clone, Copy, Eq, Debug for Triple;
+
+impl AsCell for Triple {
+    spec fn as_cell(self) -> builtin.MemoryView = self.vendor;
+}
+
+impl Triple {
+    pub fn parse(text: str) -> &text !TargetErr Self {
+        let (cpu, rest)? = text.split_once("-") else { return error TargetErr.Malformed; }
+        let (vendor, platform)? = rest.split_once("-") else { return error TargetErr.Malformed; }
+        return error TargetErr.Malformed while cpu.is_empty() or vendor.is_empty() or platform.is_empty();
+        for b in vendor.bytes() {
+            return error TargetErr.Malformed while not (b matches 48u8..=57u8 or 65u8..=90u8 or 97u8..=122u8 or 95u8);
+        }
+        let arch = Architecture.parse(cpu)!;
+        let (os, env, manufacturer) = platform.split_once("-") match {
+            (name, abi)? => (OperatingSystem.parse(name)!, Environment.parse(abi)!, vendor),
+            null if platform matches "gnu" or "musl" or "msvc" => (OperatingSystem.parse(vendor)!, Environment.parse(platform)!, "unknown"),
+            null => (OperatingSystem.parse(platform)!, Environment.unspecified, vendor),
+        }
+        let wasm = arch matches .wasm32 or .wasm64;
+        return error TargetErr.Incompatible while wasm != (os matches .wasi or .unknown);
+        return error TargetErr.Incompatible while (os matches .macos or .windows) and not (arch matches .x86 or .x86_64 or .aarch64);
+        let compatible = env match {
+            .msvc => os matches .windows,
+            .gnu => os matches .linux or .windows,
+            .musl => os matches .linux,
+            .unspecified => true,
+        }
+        return error TargetErr.Incompatible while not compatible;
+        Triple { arch: arch, os: os, vendor: manufacturer, environment: env }
+    }
+
+    pub fn architecture(self) -> Architecture = self.arch;
+    pub fn operating_system(self) -> OperatingSystem = self.os;
+    pub fn vendor_name(self) -> &self str = self.vendor;
+    pub fn abi(self) -> Environment = self.environment;
+
+    pub fn format(self) -> ObjectFormat {
+        self.os match {
+            .windows => .coff,
+            .macos => .mach_o,
+            .wasi or .unknown => .wasm,
+            .linux or .freebsd => .elf,
+        }
+    }
+
+    pub fn layout(self) -> DataLayout = DataLayout.for_arch(self.arch);
+}

@@ -1,0 +1,151 @@
+use rollback_kit.{CheckpointErr, UndoLog}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum UnionErr {
+    UnknownElement,
+    Contradiction,
+}
+
+derive Clone, Copy, Eq, Debug for UnionErr;
+
+struct Node {
+    parent: usize,
+    size: usize,
+}
+
+struct Link {
+    root: usize,
+    child: usize,
+}
+
+derive Clone, Copy for Link;
+
+pub struct UnionFind
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<Node, .A = A, .allocator = allocator>,
+    groups: usize,
+}
+
+impl UnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        var nodes = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            nodes.try_push(Node { parent: i, size: 1usize })!;
+        }
+        Self { nodes: nodes, groups: n }
+    }
+
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n));
+    pub fn len(*self) -> usize = self.nodes.len();
+    pub fn components(*self) -> usize = self.groups.*;
+
+    fn root(*self, i: usize, compress: bool) -> !UnionErr usize {
+        return error UnionErr.UnknownElement while i >= self.len();
+        var cursor = i;
+        while self.nodes[cursor].parent.* != cursor {
+            let parent = self.nodes[cursor].parent.*;
+            if compress {
+                self.nodes[cursor].parent.* = self.nodes[parent].parent.*;
+            }
+            cursor = self.nodes[cursor].parent.*;
+        }
+        cursor
+    }
+
+    pub fn find(*self, i: usize) -> !UnionErr usize = self.root(i, true);
+
+    pub fn size(*self, i: usize) -> !UnionErr usize {
+        let r = self.find(i)!;
+        self.nodes[r].size.*
+    }
+
+    pub fn connected(*self, a: usize, b: usize) -> !UnionErr bool = self.find(a)! == self.find(b)!;
+
+    fn plan(*self, a: usize, b: usize, compress: bool) -> !UnionErr ?Link {
+        let x = self.root(a, compress)!;
+        let y = self.root(b, compress)!;
+        return null while x == y;
+        if self.nodes[x].size.* >= self.nodes[y].size.* { Link { root: x, child: y } } else { Link { root: y, child: x } }
+    }
+
+    fn link(*self, edge: Link) {
+        self.nodes[edge.child].parent.* = edge.root;
+        self.nodes[edge.root].size.* += self.nodes[edge.child].size.*;
+        self.groups.* -= 1usize;
+    }
+
+    pub fn merge(*self, a: usize, b: usize) -> !UnionErr bool {
+        let edge? = self.plan(a, b, true)! else { return false; }
+        self.link(edge);
+        true
+    }
+}
+
+pub struct RollbackUnionFind
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    sets: UnionFind<.A = A, .allocator = allocator>,
+    log: UndoLog<Link, .A = A, .allocator = allocator>,
+}
+
+impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        let sets = UnionFind<.A = A, .allocator = alloc>.try_new(n)!;
+        Self { sets: sets, log: UndoLog<Link, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n));
+    pub fn len(*self) -> usize = self.sets.len();
+    pub fn components(*self) -> usize = self.sets.components();
+    pub fn depth(*self) -> usize = self.log.depth();
+    pub fn try_checkpoint(*self) -> !AllocErr void = self.log.try_checkpoint();
+    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void = self.log.checkpoint();
+    pub fn commit(*self) -> !CheckpointErr void = self.log.commit();
+
+    -- Every merge changes just one parent, one size and the component count.
+    -- Keeping reads free of path compression preserves that invariant.
+    pub fn find(*self, i: usize) -> !UnionErr usize = self.sets.root(i, false);
+    pub fn connected(*self, a: usize, b: usize) -> !UnionErr bool = self.find(a)! == self.find(b)!;
+
+    pub fn size(*self, i: usize) -> !UnionErr usize {
+        let r = self.find(i)!;
+        self.sets.nodes[r].size.*
+    }
+
+    fn apply(*self, edge: Link) -> !AllocErr bool {
+        self.log.try_record(edge)!;
+        self.sets.link(edge);
+        true
+    }
+
+    pub fn try_merge(*self, a: usize, b: usize) -> ![AllocErr, UnionErr] bool {
+        let edge? = self.sets.plan(a, b, false)! else { return false; }
+        self.apply(edge)
+    }
+
+    pub fn merge(*self, a: usize, b: usize) -> !DecideAllocErr(alloc) !UnionErr bool {
+        let edge? = self.sets.plan(a, b, false)! else { return false; }
+        deliver_alloc<alloc>(self.apply(edge))
+    }
+
+    pub fn rollback(*self) -> !CheckpointErr void {
+        let sets = self.sets;
+        self
+            .log
+            .rollback(
+                |edge| {
+                    sets.nodes[edge.child].parent.* = edge.child;
+                    sets.nodes[edge.root].size.* -= sets.nodes[edge.child].size.*;
+                    sets.groups.* += 1usize;
+                },
+            )
+    }
+}
