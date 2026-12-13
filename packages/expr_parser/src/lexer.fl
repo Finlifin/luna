@@ -1,87 +1,49 @@
+use ast.{BinaryOp, UnaryOp, i64_to_f64}
+use cursor.{SourceCursor, Span}
+use pratt.{OP_ADD, OP_AND, OP_BANG, OP_DIV, OP_EQ, OP_GE, OP_GT, OP_LE, OP_LT, OP_MUL, OP_NE, OP_NOT, OP_OR, OP_POW, OP_QUESTION, OP_REM, OP_SUB}
 use std.prelude.*;
-use ast.{BinaryOp, UnaryOp, i64_to_f64};
-use cursor.{SourceCursor, Span};
-use pratt.{
-    OP_ADD,
-    OP_AND,
-    OP_BANG,
-    OP_DIV,
-    OP_EQ,
-    OP_GE,
-    OP_GT,
-    OP_LE,
-    OP_LT,
-    OP_MUL,
-    OP_NE,
-    OP_NOT,
-    OP_OR,
-    OP_POW,
-    OP_QUESTION,
-    OP_REM,
-    OP_SUB,
-};
 
 {-
-    Zero-copy raw-pointer & LUT expression lexer.
-    - 256-byte character-class LUT (`CHAR_CLASS`) for O(1) digit/ident/ws dispatch.
-    - Integer fast path avoids all FP math unless `.` or `e`/`E` is encountered.
-    - Static `POW10_F64` table + exponentiation-by-squaring for fast scientific floats.
+    Lex ASCII tokens from bounded UTF-8 byte positions. Keep integers on
+    the integer path until a decimal point or exponent appears.
 -}
+pure fn is_digit(b: u8) -> bool = b >= 48u8 and b <= 57u8;
 
-const CC_WS: u8 = 1u8;
-const CC_DIGIT: u8 = 2u8;
-const CC_IDENT_START: u8 = 4u8;
-
-static CHAR_CLASS: Array<u8, 256usize> = [
-    -- 0x00..0x0F (0x09='\t', 0x0A='\n', 0x0D='\r')
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
-    -- 0x10..0x1F
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    -- 0x20..0x2F (0x20=' ')
-    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    -- 0x30..0x3F ('0'..'9')
-    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    -- 0x40..0x4F ('A'..'O')
-    0u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
-    -- 0x50..0x5F ('P'..'Z', 0x5F='_')
-    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 4u8,
-    -- 0x60..0x6F ('a'..'o')
-    0u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
-    -- 0x70..0x7F ('p'..'z')
-    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    -- 0x80..0xFF
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-];
-
-static POW10_F64: Array<f64, 23usize> = [
-    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
-    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0,
-    10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
-    100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0,
-    100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
-];
-
-fn char_class(b: u8) -> u8 {
-    unsafe {
-        let base = builtin.mem.ptr_addr(CHAR_CLASS.as_ptr());
-        builtin.mem.raw_read(u8, base.wrapping_add(b.as(usize)))
-    }
+pure fn is_ident_start(b: u8) -> bool {
+    b == 95u8 or (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
 }
+
+static POW10_F64: Array<f64, 23usize> =
+    [
+        1.0,
+        10.0,
+        100.0,
+        1000.0,
+        10000.0,
+        100000.0,
+        1000000.0,
+        10000000.0,
+        100000000.0,
+        1000000000.0,
+        10000000000.0,
+        100000000000.0,
+        1000000000000.0,
+        10000000000000.0,
+        100000000000000.0,
+        1000000000000000.0,
+        10000000000000000.0,
+        100000000000000000.0,
+        1000000000000000000.0,
+        10000000000000000000.0,
+        100000000000000000000.0,
+        1000000000000000000000.0,
+        10000000000000000000000.0,
+    ];
 
 fn pow10_scale(exp: i32) -> f64 {
     if exp <= 22i32 {
         let idx = exp'bitvec.as(u32).as(usize);
-        return unsafe {
-            let base = builtin.mem.ptr_addr(POW10_F64.as_ptr());
-            builtin.mem.raw_read(f64, base.wrapping_add(idx.wrapping_shl(3u32)))
-        };
+        return POW10_F64[idx].*;
     }
     var acc: f64 = 1.0;
     var factor: f64 = 10.0;
@@ -126,11 +88,11 @@ pub struct Token {
 
 derive Copy, Clone for Token;
 
-fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usize> {
+fn scan_exponent(text: str, start: usize, len: usize) -> Tuple<i32, bool, usize> {
     var pos = start;
     var neg = false;
     if pos < len {
-        let sb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
+        let sb = text.byte(pos.as(u64)).unwrap();
         if sb == 45u8 {
             neg = true;
             pos = pos.wrapping_add(1usize);
@@ -141,7 +103,7 @@ fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usiz
     var exp_val: i32 = 0i32;
     var saw = false;
     while pos < len {
-        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        let d = text.byte(pos.as(u64)).unwrap().wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -157,7 +119,7 @@ fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usiz
 
 fn parse_number_token(cur: *SourceCursor) -> Token {
     let cp = cur.checkpoint();
-    let base = cur.raw_base();
+    let text = cur.*.source();
     let len = cur.raw_len();
     let start = cur.offset();
     var pos = start;
@@ -166,7 +128,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
     var int_acc: i64 = 0i64;
     var int_digits: usize = 0usize;
     while pos < len {
-        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        let d = text.byte(pos.as(u64)).unwrap().wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -175,15 +137,12 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         pos = pos.wrapping_add(1usize);
     }
 
-    let next_b = if pos < len {
-        unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }
-    } else {
-        0u8
-    };
+    let next_b = if pos < len { text.byte(pos.as(u64)).unwrap() } else { 0u8 }
+
     -- Pure integer fast exit
     if next_b != 46u8 and next_b != 101u8 and next_b != 69u8 {
         cur.advance_no_newline(pos.wrapping_sub(start));
-        return Token { kind: TokenKind.int_tok(int_acc), span: cur.span_from(cp) };
+        return Token { kind: TokenKind.int_tok(int_acc), span: cur.span_from(cp) }
     }
 
     -- Float path: materialize integer prefix as f64
@@ -193,12 +152,12 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         var acc: f64 = 0.0;
         var k = start;
         while k < pos {
-            let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(k)) }.wrapping_sub(48u8);
+            let d = text.byte(k.as(u64)).unwrap().wrapping_sub(48u8);
             acc = acc * 10.0 + d.as(u32).as(f64);
             k = k.wrapping_add(1usize);
         }
         acc
-    };
+    }
 
     var invalid = false;
     var frac_exp: i32 = 0i32;
@@ -207,7 +166,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         pos = pos.wrapping_add(1usize);
         var frac_digits: usize = 0usize;
         while pos < len {
-            let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
+            let d = text.byte(pos.as(u64)).unwrap().wrapping_sub(48u8);
             if d > 9u8 {
                 break;
             }
@@ -219,12 +178,13 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         if frac_digits == 0usize and int_digits == 0usize {
             invalid = true;
         }
+
         -- Reject extra '.' like 1.2.3
-        if pos < len and unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) } == 46u8 {
+        if pos < len and text.byte(pos.as(u64)).unwrap() == 46u8 {
             invalid = true;
             while pos < len {
-                let cb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
-                if cb != 46u8 and (char_class(cb) != CC_DIGIT) {
+                let cb = text.byte(pos.as(u64)).unwrap();
+                if cb != 46u8 and (not is_digit(cb)) {
                     break;
                 }
                 pos = pos.wrapping_add(1usize);
@@ -234,9 +194,9 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
 
     var total_exp = frac_exp;
     if pos < len {
-        let eb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
+        let eb = text.byte(pos.as(u64)).unwrap();
         if eb == 101u8 or eb == 69u8 {
-            let (exp_val, saw_exp, next_pos) = scan_exponent(base, pos.wrapping_add(1usize), len);
+            let (exp_val, saw_exp, next_pos) = scan_exponent(text, pos.wrapping_add(1usize), len);
             pos = next_pos;
             if not saw_exp {
                 invalid = true;
@@ -249,7 +209,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
     cur.advance_no_newline(pos.wrapping_sub(start));
     let sp = cur.span_from(cp);
     if invalid {
-        return Token { kind: TokenKind.invalid_num, span: sp };
+        return Token { kind: TokenKind.invalid_num, span: sp }
     }
     if total_exp > 0i32 {
         float_acc = float_acc * pow10_scale(total_exp);
@@ -260,63 +220,112 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
 }
 
 fn classify_ident_keyword(text: str) -> TokenKind {
-    if text == "true" { return TokenKind.bool_tok(true); }
-    if text == "false" { return TokenKind.bool_tok(false); }
-    if text == "and" { return TokenKind.op_tok(OP_AND); }
-    if text == "or" { return TokenKind.op_tok(OP_OR); }
-    if text == "not" { return TokenKind.op_tok(OP_NOT); }
+    if text == "true" {
+        return TokenKind.bool_tok(true);
+    }
+    if text == "false" {
+        return TokenKind.bool_tok(false);
+    }
+    if text == "and" {
+        return TokenKind.op_tok(OP_AND);
+    }
+    if text == "or" {
+        return TokenKind.op_tok(OP_OR);
+    }
+    if text == "not" {
+        return TokenKind.op_tok(OP_NOT);
+    }
     TokenKind.ident_tok
 }
 
 fn match_two_char_op(b0: u8, b1: u8) -> ?u32 {
-    if b0 == 42u8 and b1 == 42u8 { return OP_POW; }
-    if b0 == 61u8 and b1 == 61u8 { return OP_EQ; }
-    if b0 == 33u8 and b1 == 61u8 { return OP_NE; }
-    if b0 == 60u8 and b1 == 61u8 { return OP_LE; }
-    if b0 == 62u8 and b1 == 61u8 { return OP_GE; }
-    if b0 == 38u8 and b1 == 38u8 { return OP_AND; }
-    if b0 == 124u8 and b1 == 124u8 { return OP_OR; }
+    if b0 == 42u8 and b1 == 42u8 {
+        return OP_POW;
+    }
+    if b0 == 61u8 and b1 == 61u8 {
+        return OP_EQ;
+    }
+    if b0 == 33u8 and b1 == 61u8 {
+        return OP_NE;
+    }
+    if b0 == 60u8 and b1 == 61u8 {
+        return OP_LE;
+    }
+    if b0 == 62u8 and b1 == 61u8 {
+        return OP_GE;
+    }
+    if b0 == 38u8 and b1 == 38u8 {
+        return OP_AND;
+    }
+    if b0 == 124u8 and b1 == 124u8 {
+        return OP_OR;
+    }
     null
 }
 
 fn match_single_char_token(b: u8) -> TokenKind {
-    if b == 43u8 { return TokenKind.op_tok(OP_ADD); }
-    if b == 45u8 { return TokenKind.op_tok(OP_SUB); }
-    if b == 42u8 { return TokenKind.op_tok(OP_MUL); }
-    if b == 47u8 { return TokenKind.op_tok(OP_DIV); }
-    if b == 37u8 { return TokenKind.op_tok(OP_REM); }
-    if b == 60u8 { return TokenKind.op_tok(OP_LT); }
-    if b == 62u8 { return TokenKind.op_tok(OP_GT); }
-    if b == 33u8 { return TokenKind.op_tok(OP_BANG); }
-    if b == 63u8 { return TokenKind.op_tok(OP_QUESTION); }
-    if b == 40u8 { return TokenKind.lparen; }
-    if b == 41u8 { return TokenKind.rparen; }
-    if b == 44u8 { return TokenKind.comma; }
-    if b == 58u8 { return TokenKind.colon; }
+    if b == 43u8 {
+        return TokenKind.op_tok(OP_ADD);
+    }
+    if b == 45u8 {
+        return TokenKind.op_tok(OP_SUB);
+    }
+    if b == 42u8 {
+        return TokenKind.op_tok(OP_MUL);
+    }
+    if b == 47u8 {
+        return TokenKind.op_tok(OP_DIV);
+    }
+    if b == 37u8 {
+        return TokenKind.op_tok(OP_REM);
+    }
+    if b == 60u8 {
+        return TokenKind.op_tok(OP_LT);
+    }
+    if b == 62u8 {
+        return TokenKind.op_tok(OP_GT);
+    }
+    if b == 33u8 {
+        return TokenKind.op_tok(OP_BANG);
+    }
+    if b == 63u8 {
+        return TokenKind.op_tok(OP_QUESTION);
+    }
+    if b == 40u8 {
+        return TokenKind.lparen;
+    }
+    if b == 41u8 {
+        return TokenKind.rparen;
+    }
+    if b == 44u8 {
+        return TokenKind.comma;
+    }
+    if b == 58u8 {
+        return TokenKind.colon;
+    }
     TokenKind.unknown
 }
 
 pub fn next_token(cur: *SourceCursor) -> Token {
     cur.skip_whitespace();
     let cp = cur.checkpoint();
-    let base = cur.raw_base();
+    let text = cur.*.source();
     let len = cur.raw_len();
     let start = cur.offset();
     if start >= len {
-        return Token { kind: TokenKind.eof, span: cur.span_from(cp) };
+        return Token { kind: TokenKind.eof, span: cur.span_from(cp) }
     }
 
-    let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(start)) };
-    let cls = char_class(b);
-    if cls == CC_DIGIT {
+    let b = text.byte(start.as(u64)).unwrap();
+    if is_digit(b) {
         return parse_number_token(cur);
     }
 
-    if cls == CC_IDENT_START {
+    if is_ident_start(b) {
         var pos = start.wrapping_add(1usize);
         while pos < len {
-            let cb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
-            if char_class(cb) < CC_DIGIT {
+            let cb = text.byte(pos.as(u64)).unwrap();
+            if not is_ident_start(cb) and not is_digit(cb) {
                 break;
             }
             pos = pos.wrapping_add(1usize);
@@ -324,15 +333,15 @@ pub fn next_token(cur: *SourceCursor) -> Token {
         cur.advance_no_newline(pos.wrapping_sub(start));
         let sp = cur.span_from(cp);
         let text = sp.slice_of(cur.*.source());
-        return Token { kind: classify_ident_keyword(text), span: sp };
+        return Token { kind: classify_ident_keyword(text), span: sp }
     }
 
     if start.wrapping_add(1usize) < len {
-        let b1 = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(start.wrapping_add(1usize))) };
+        let b1 = text.byte(start.wrapping_add(1usize).as(u64)).unwrap();
         match_two_char_op(b, b1) match {
             tag? => {
                 cur.advance_no_newline(2usize);
-                return Token { kind: TokenKind.op_tok(tag), span: cur.span_from(cp) };
+                return Token { kind: TokenKind.op_tok(tag), span: cur.span_from(cp) }
             },
             null => {},
         }
@@ -343,26 +352,60 @@ pub fn next_token(cur: *SourceCursor) -> Token {
 }
 
 pub pure fn tag_to_binary_op(tag: u32) -> ?BinaryOp {
-    if tag == OP_ADD { return BinaryOp.add; }
-    if tag == OP_SUB { return BinaryOp.sub; }
-    if tag == OP_MUL { return BinaryOp.mul; }
-    if tag == OP_DIV { return BinaryOp.div; }
-    if tag == OP_REM { return BinaryOp.rem; }
-    if tag == OP_POW { return BinaryOp.pow; }
-    if tag == OP_EQ { return BinaryOp.eq_op; }
-    if tag == OP_NE { return BinaryOp.ne_op; }
-    if tag == OP_LT { return BinaryOp.lt_op; }
-    if tag == OP_LE { return BinaryOp.le_op; }
-    if tag == OP_GT { return BinaryOp.gt_op; }
-    if tag == OP_GE { return BinaryOp.ge_op; }
-    if tag == OP_AND { return BinaryOp.and_op; }
-    if tag == OP_OR { return BinaryOp.or_op; }
+    if tag == OP_ADD {
+        return BinaryOp.add;
+    }
+    if tag == OP_SUB {
+        return BinaryOp.sub;
+    }
+    if tag == OP_MUL {
+        return BinaryOp.mul;
+    }
+    if tag == OP_DIV {
+        return BinaryOp.div;
+    }
+    if tag == OP_REM {
+        return BinaryOp.rem;
+    }
+    if tag == OP_POW {
+        return BinaryOp.pow;
+    }
+    if tag == OP_EQ {
+        return BinaryOp.eq_op;
+    }
+    if tag == OP_NE {
+        return BinaryOp.ne_op;
+    }
+    if tag == OP_LT {
+        return BinaryOp.lt_op;
+    }
+    if tag == OP_LE {
+        return BinaryOp.le_op;
+    }
+    if tag == OP_GT {
+        return BinaryOp.gt_op;
+    }
+    if tag == OP_GE {
+        return BinaryOp.ge_op;
+    }
+    if tag == OP_AND {
+        return BinaryOp.and_op;
+    }
+    if tag == OP_OR {
+        return BinaryOp.or_op;
+    }
     null
 }
 
 pub pure fn tag_to_prefix_op(tag: u32) -> ?UnaryOp {
-    if tag == OP_SUB { return UnaryOp.neg; }
-    if tag == OP_ADD { return UnaryOp.pos; }
-    if tag == OP_NOT or tag == OP_BANG { return UnaryOp.not_op; }
+    if tag == OP_SUB {
+        return UnaryOp.neg;
+    }
+    if tag == OP_ADD {
+        return UnaryOp.pos;
+    }
+    if tag == OP_NOT or tag == OP_BANG {
+        return UnaryOp.not_op;
+    }
     null
 }
