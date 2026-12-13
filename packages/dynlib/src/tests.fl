@@ -1,0 +1,45 @@
+use loader.{Library, LoaderErr}
+
+typealias AbsFn =
+    ^attrs.abi(.c)
+    fn(i32) -> i32;
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test trusted_system_export {
+    inline if build.target.is_linux() {
+        -- glibc provides int abs(int). Keep the handle alive across the call.
+        let lib = unsafe { Library.open("libc.so.6") }! {
+            _ => fail(),
+        }
+        expect(lib.contains("abs") matches true!);
+        let binding = unsafe { lib.require("abs", AbsFn) }! {
+            _ => fail(),
+        }
+        expect(binding.library().contains("abs") matches true!);
+        let abs_fn = unsafe { binding.get() }
+        expect(abs_fn(-53i32) == 53i32);
+
+        -- A missing weak export has no function value to dereference.
+        let missing = unsafe { lib.optional("flurry_missing_export_623f", AbsFn) }! {
+            _ => fail(),
+        }
+        expect(missing matches null);
+        expect(unsafe { lib.require("flurry_missing_export_623f", AbsFn) } matches error LoaderErr.MissingSymbol);
+        expect(lib.contains("a\0bs") matches error LoaderErr.InvalidName);
+    }
+}
+
+test invalid_paths {
+    -- Invalid paths fail before any constructor can run.
+    expect(unsafe { Library.open("") } matches error LoaderErr.InvalidPath);
+    expect(unsafe { Library.open("test\0lib") } matches error LoaderErr.InvalidPath);
+    inline if build.target.is_linux() {
+        expect(unsafe { Library.open("/dev/null") } matches error LoaderErr.OpenFailed);
+    }
+}

@@ -1,0 +1,11 @@
+use dynlib.{Binding, Library, LoaderErr}
+
+typealias AbsFn =
+    ^attrs.abi(.c)
+    fn(i32) -> i32;
+
+pub fn dangling() -> !LoaderErr Binding<AbsFn> {
+    -- Trusted system function with its C ABI, but an insufficient handle lifetime.
+    let local = unsafe { Library.open("libc.so.6") }!;
+    unsafe { local.require("abs", AbsFn) }
+}
