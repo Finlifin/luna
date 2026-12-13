@@ -1,59 +1,36 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
-use luts.{
-    hex_dec_lut_addr,
-    hex_lower_pair_lut_addr,
-    hex_upper_pair_lut_addr,
-    rfc3986_unreserved_lut_addr,
-    str_raw_addr,
-}
+use luts.{hex_dec_lut_addr, hex_lower_pair_lut_addr, hex_upper_pair_lut_addr, rfc3986_unreserved_lut_addr, str_raw_addr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use wire.deliver_decode;
 
 {-
     RFC 3986 Percent / URL encoding and strict `%XX` decoding using a static
     256-byte unreserved classification LUT, 512-byte hex pair LUT, and bulk
     raw-pointer clean-run copying.
 -}
-
-pub pure comptime fn is_rfc3986_unreserved_ct(b: u8) -> bool {
-    (b >= 65u8 and b <= 90u8)
-        or (b >= 97u8 and b <= 122u8)
-        or (b >= 48u8 and b <= 57u8)
-        or b == 45u8
-        or b == 46u8
-        or b == 95u8
-        or b == 126u8
-}
-
-pub pure fn is_rfc3986_unreserved(b: u8) -> bool {
-    (b >= 65u8 and b <= 90u8)
-        or (b >= 97u8 and b <= 122u8)
-        or (b >= 48u8 and b <= 57u8)
-        or b == 45u8
-        or b == 46u8
-        or b == 95u8
-        or b == 126u8
-}
+pub use luts.{is_rfc3986_unreserved, is_rfc3986_unreserved_ct}
 
 pub fn encode_percent_into(
     input: Slice<u8>,
     out: *W,
     .uppercase: bool = true,
     .space_as_plus: bool = false,
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    write_percent(input, out, uppercase, space_as_plus)
+}
+
+fn write_percent(input: Slice<u8>, out: *W, uppercase: bool, space_as_plus: bool) -> !W.Err void where W :- ByteWriter {
     let len = input.len();
     return while len == 0usize;
 
     let unres_lut = rfc3986_unreserved_lut_addr();
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
+    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
     var cur = input.ref.as_addr();
     let end = cur.wrapping_add(len);
     var esc = Array<u8, 3>.from_repeat(37u8);
-    let esc_addr = unsafe { builtin.mem.ptr_addr(esc.as_mut_ptr()) };
+    let esc_addr = unsafe { builtin.mem.ptr_addr(esc.as_mut_ptr()) }
 
     unsafe {
         while cur < end {
@@ -79,7 +56,7 @@ where
             if space_as_plus and b == 32u8 {
                 out.write_byte(43u8)!;
             } else {
-                let pair = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)),);
+                let pair = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)));
                 builtin.mem.raw_write_unaligned(esc_addr.wrapping_add(1usize), pair);
                 out.write_raw_bytes(esc_addr, 3usize)!;
             }
@@ -87,14 +64,7 @@ where
     }
 }
 
-pub fn decode_percent_into(
-    input: str,
-    out: *W,
-    .plus_as_space: bool = false,
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+pub fn decode_percent_into(input: str, out: *W, .plus_as_space: bool = false) -> ![CodecErr, W.Err] void where W :- ByteWriter {
     let len = input.len();
     return while len == 0usize;
 
@@ -141,30 +111,14 @@ where
     }
 }
 
-fn encode_percent_alloc(
-    input: Slice<u8>,
-    uppercase: bool,
-    space_as_plus: bool,
-) -> !AllocErr String<.A = A, .allocator = allocator>
+fn encode_percent_alloc(input: Slice<u8>, uppercase: bool, space_as_plus: bool) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len())!;
-    encode_percent_into(
-        input,
-        buf.ref,
-        .uppercase = uppercase,
-        .space_as_plus = space_as_plus,
-    )! {
-        CodecErr.MalformedInput => do {},
-        CodecErr.UnmappableCharacter => do {},
-        CodecErr.InvalidPadding => do {},
-        CodecErr.OutputTooSmall => do {},
-        CodecErr.UnsupportedCharset => do {},
-        CodecErr.AllocFailed => do {},
-    };
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(input.len())!;
+    write_percent(input, buf.ref, uppercase, space_as_plus)!;
     unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
@@ -178,42 +132,27 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_alloc<allocator>(
-        encode_percent_alloc<.A = A, .allocator = allocator>(input, uppercase, space_as_plus),
-    )
+    deliver_alloc<allocator>(encode_percent_alloc<.A = A, .allocator = allocator>(input, uppercase, space_as_plus))
 }
 
-fn decode_percent_alloc(
-    input: str,
-    plus_as_space: bool,
-) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+fn decode_percent_alloc(input: str, plus_as_space: bool) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(input.len())!;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(input.len())!;
     decode_percent_into(input, buf.ref, .plus_as_space = plus_as_space)!;
     buf
 }
 
-pub fn decode_percent(
-    input: str,
-    .plus_as_space: bool = false,
-) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
+pub fn decode_percent(input: str, .plus_as_space: bool = false) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        decode_percent_alloc<.A = A, .allocator = allocator>(input, plus_as_space)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        decode_percent_alloc<.A = A, .allocator = allocator>(input, plus_as_space)
-    }
+    deliver_decode<allocator>(decode_percent_alloc<.A = A, .allocator = allocator>(input, plus_as_space))
 }
 
 pub struct PercentCodec {
@@ -225,32 +164,16 @@ derive Clone, Copy, Eq, Debug for PercentCodec;
 
 impl PercentCodec {
     pub pure fn new(.uppercase: bool = true, .space_as_plus: bool = false) -> Self {
-        PercentCodec {
-            uppercase: uppercase,
-            space_as_plus: space_as_plus,
-        }
+        PercentCodec { uppercase: uppercase, space_as_plus: space_as_plus }
     }
 }
 
 impl WireEncode<.percent> for PercentCodec {
-    fn encode_wire(
-        *self,
-        input: Slice<u8>,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
-        encode_percent_into(
-            input,
-            out,
-            .uppercase = self.uppercase.*,
-            .space_as_plus = self.space_as_plus.*,
-        )
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+        encode_percent_into(input, out, .uppercase = self.uppercase.*, .space_as_plus = self.space_as_plus.*)
     }
 
-    fn decode_wire(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_percent_into(input, out, .plus_as_space = self.space_as_plus.*)
     }
 }

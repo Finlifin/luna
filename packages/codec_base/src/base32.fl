@@ -1,21 +1,15 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, PaddingMode, WireEncode}
-use luts.{
-    b32_crockford_dec_lut_addr,
-    b32_crockford_enc_lut_addr,
-    b32_rfc_dec_lut_addr,
-    b32_rfc_enc_lut_addr,
-    str_raw_addr,
-}
+use luts.{b32_crockford_dec_lut_addr, b32_crockford_enc_lut_addr, b32_rfc_dec_lut_addr, b32_rfc_enc_lut_addr, str_raw_addr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use wire.{deliver_decode, encoded_len, should_emit_pad}
 
 {-
     RFC 4648 Base32 and Douglas Crockford Base32 encodings using static
     32-byte encode LUTs, 256-byte decode LUTs (with Crockford aliases baked in),
     and raw-pointer 5->8 / 8->5 bulk loops.
 -}
-
 pub enum Base32Alphabet {
     rfc4648,
     crockford,
@@ -28,24 +22,25 @@ pub struct Base32Config {
     padding: PaddingMode,
     strict_trailing_bits: bool,
     allow_hyphens: bool,
+
     pub const RFC4648: Base32Config = Base32Config {
         alphabet: Base32Alphabet.rfc4648,
         padding: PaddingMode.required,
         strict_trailing_bits: true,
         allow_hyphens: false,
-    };
+    }
     pub const RFC4648_NO_PAD: Base32Config = Base32Config {
         alphabet: Base32Alphabet.rfc4648,
         padding: PaddingMode.forbidden,
         strict_trailing_bits: true,
         allow_hyphens: false,
-    };
+    }
     pub const CROCKFORD: Base32Config = Base32Config {
         alphabet: Base32Alphabet.crockford,
         padding: PaddingMode.forbidden,
         strict_trailing_bits: true,
         allow_hyphens: true,
-    };
+    }
 }
 
 derive Clone, Copy, Eq, Debug for Base32Config;
@@ -57,12 +52,7 @@ impl Base32Config {
         .strict_trailing_bits: bool = true,
         .allow_hyphens: bool = false,
     ) -> Self {
-        Base32Config {
-            alphabet: alphabet,
-            padding: padding,
-            strict_trailing_bits: strict_trailing_bits,
-            allow_hyphens: allow_hyphens,
-        }
+        Base32Config { alphabet: alphabet, padding: padding, strict_trailing_bits: strict_trailing_bits, allow_hyphens: allow_hyphens }
     }
 }
 
@@ -78,30 +68,6 @@ fn b32_dec_lut(alphabet: Base32Alphabet) -> usize {
         .rfc4648 => b32_rfc_dec_lut_addr(),
         .crockford => b32_crockford_dec_lut_addr(),
     }
-}
-
-pure fn should_emit_pad(padding: PaddingMode) -> bool {
-    padding match {
-        .forbidden => false,
-        _ => true,
-    }
-}
-
-pure fn encoded_base32_len(len: usize, emit_pad: bool) -> usize {
-    let full = len / 5;
-    let rem = len % 5;
-    return full.wrapping_mul(8usize) while rem == 0usize;
-    return full.wrapping_add(1usize).wrapping_mul(8usize) while emit_pad;
-    let tail_chars: usize = if rem == 1usize {
-        2usize
-    } else if rem == 2usize {
-        4usize
-    } else if rem == 3usize {
-        5usize
-    } else {
-        7usize
-    };
-    full.wrapping_mul(8usize).wrapping_add(tail_chars)
 }
 
 unsafe fn encode_b32_block5(src: usize, dst: usize, enc_lut: usize) {
@@ -130,13 +96,7 @@ unsafe fn encode_b32_block5(src: usize, dst: usize, enc_lut: usize) {
     builtin.mem.raw_write(dst.wrapping_add(7usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q7)));
 }
 
-unsafe fn encode_base32_raw(
-    src_base: usize,
-    len: usize,
-    dst_base: usize,
-    enc_lut: usize,
-    emit_pad: bool,
-) -> usize {
+unsafe fn encode_base32_raw(src_base: usize, len: usize, dst_base: usize, enc_lut: usize, emit_pad: bool) -> usize {
     var src = src_base;
     let end = src_base.wrapping_add(len);
     var dst = dst_base;
@@ -166,7 +126,7 @@ unsafe fn encode_base32_raw(
         5usize
     } else {
         7usize
-    };
+    }
     if emit_pad {
         builtin.mem.set_bytes(tout_addr.wrapping_add(chars), 61u8, 8usize - chars);
         builtin.mem.copy_bytes_nonoverlapping(dst, tout_addr, 8usize);
@@ -178,20 +138,11 @@ unsafe fn encode_base32_raw(
     dst.wrapping_sub(dst_base)
 }
 
-unsafe fn write_b32_block5(
-    q0: u8, q1: u8, q2: u8, q3: u8, q4: u8, q5: u8, q6: u8, q7: u8,
-    dst: usize,
-) {
+unsafe fn write_b32_block5(q0: u8, q1: u8, q2: u8, q3: u8, q4: u8, q5: u8, q6: u8, q7: u8, dst: usize) {
     let b0 = builtin.math.bit_or(q0.wrapping_shl(3u32), q1.wrapping_shr(2u32));
-    let b1 = builtin.math.bit_or(
-        builtin.math.bit_or(q1.wrapping_shl(6u32), q2.wrapping_shl(1u32)),
-        q3.wrapping_shr(4u32),
-    );
+    let b1 = builtin.math.bit_or(builtin.math.bit_or(q1.wrapping_shl(6u32), q2.wrapping_shl(1u32)), q3.wrapping_shr(4u32));
     let b2 = builtin.math.bit_or(q3.wrapping_shl(4u32), q4.wrapping_shr(1u32));
-    let b3 = builtin.math.bit_or(
-        builtin.math.bit_or(q4.wrapping_shl(7u32), q5.wrapping_shl(2u32)),
-        q6.wrapping_shr(3u32),
-    );
+    let b3 = builtin.math.bit_or(builtin.math.bit_or(q4.wrapping_shl(7u32), q5.wrapping_shl(2u32)), q6.wrapping_shr(3u32));
     let b4 = builtin.math.bit_or(q6.wrapping_shl(5u32), q7);
     builtin.mem.raw_write(dst, b0);
     builtin.mem.raw_write(dst.wrapping_add(1usize), b1);
@@ -200,12 +151,7 @@ unsafe fn write_b32_block5(
     builtin.mem.raw_write(dst.wrapping_add(4usize), b4);
 }
 
-unsafe fn decode_b32_tail(
-    chunk: *Array<u8, 8>,
-    chunk_len: usize,
-    strict_trailing_bits: bool,
-    out_buf: usize,
-) -> !CodecErr usize {
+unsafe fn decode_b32_tail(chunk: *Array<u8, 8>, chunk_len: usize, strict_trailing_bits: bool, out_buf: usize) -> !CodecErr usize {
     let q0 = chunk[0].*;
     let q1 = chunk[1].*;
     if chunk_len == 2usize {
@@ -241,14 +187,7 @@ unsafe fn decode_b32_tail(
     4usize
 }
 
-pub fn encode_base32_into(
-    input: Slice<u8>,
-    out: *W,
-    .config: Base32Config = Base32Config.new(),
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+pub fn encode_base32_into(input: Slice<u8>, out: *W, .config: Base32Config = Base32Config.new()) -> ![CodecErr, W.Err] void where W :- ByteWriter {
     let len = input.len();
     return while len == 0usize;
 
@@ -256,7 +195,7 @@ where
     let emit_pad = should_emit_pad(config.padding);
     let src_base = input.ref.as_addr();
     var scratch = Array<u8, 256>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
 
     -- 160-byte input -> 256-byte output chunks (exact multiples of 5)
     var pos: usize = 0usize;
@@ -273,14 +212,7 @@ where
     }
 }
 
-pub fn decode_base32_into(
-    input: str,
-    out: *W,
-    .config: Base32Config = Base32Config.new(),
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+pub fn decode_base32_into(input: str, out: *W, .config: Base32Config = Base32Config.new()) -> ![CodecErr, W.Err] void where W :- ByteWriter {
     let total = input.len();
     return while total == 0usize;
 
@@ -295,7 +227,7 @@ where
     var total_symbols: usize = 0usize;
 
     var out_buf = Array<u8, 160>.from_repeat(0u8);
-    let out_addr = unsafe { builtin.mem.ptr_addr(out_buf.as_mut_ptr()) };
+    let out_addr = unsafe { builtin.mem.ptr_addr(out_buf.as_mut_ptr()) }
     var out_pos: usize = 0usize;
 
     unsafe {
@@ -310,10 +242,13 @@ where
             let q6 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(6usize)).as(usize)));
             let q7 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(7usize)).as(usize)));
 
-            let any_special = builtin.math.bit_or(
-                builtin.math.bit_or(builtin.math.bit_or(q0, q1), builtin.math.bit_or(q2, q3)),
-                builtin.math.bit_or(builtin.math.bit_or(q4, q5), builtin.math.bit_or(q6, q7)),
-            );
+            let any_special =
+                builtin
+                    .math
+                    .bit_or(
+                        builtin.math.bit_or(builtin.math.bit_or(q0, q1), builtin.math.bit_or(q2, q3)),
+                        builtin.math.bit_or(builtin.math.bit_or(q4, q5), builtin.math.bit_or(q6, q7)),
+                    );
             if any_special >= 32u8 {
                 break;
             }
@@ -352,8 +287,14 @@ where
 
             if chunk_len == 8usize {
                 write_b32_block5(
-                    chunk[0].*, chunk[1].*, chunk[2].*, chunk[3].*,
-                    chunk[4].*, chunk[5].*, chunk[6].*, chunk[7].*,
+                    chunk[0].*,
+                    chunk[1].*,
+                    chunk[2].*,
+                    chunk[3].*,
+                    chunk[4].*,
+                    chunk[5].*,
+                    chunk[6].*,
+                    chunk[7].*,
                     out_addr.wrapping_add(out_pos),
                 );
                 out_pos = out_pos.wrapping_add(5usize);
@@ -373,9 +314,18 @@ where
 
     let sym_rem = builtin.math.bit_and(total_symbols, 7usize);
     config.padding match {
-        .required => if sym_rem != 0usize { return error CodecErr.InvalidPadding; },
-        .forbidden => if pad_seen > 0usize { return error CodecErr.InvalidPadding; },
-        .optional => if pad_seen > 0usize and sym_rem != 0usize { return error CodecErr.InvalidPadding; },
+        .required =>
+            if sym_rem != 0usize {
+                return error CodecErr.InvalidPadding;
+            },
+        .forbidden =>
+            if pad_seen > 0usize {
+                return error CodecErr.InvalidPadding;
+            },
+        .optional =>
+            if pad_seen > 0usize and sym_rem != 0usize {
+                return error CodecErr.InvalidPadding;
+            },
     }
     if chunk_len == 0usize {
         if pad_seen > 0usize {
@@ -398,10 +348,7 @@ where
     }
 }
 
-fn encode_base32_alloc(
-    input: Slice<u8>,
-    config: Base32Config,
-) -> !AllocErr String<.A = A, .allocator = allocator>
+fn encode_base32_alloc(input: Slice<u8>, config: Base32Config) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -409,8 +356,8 @@ where
 {
     let len = input.len();
     let emit_pad = should_emit_pad(config.padding);
-    let out_len = encoded_base32_len(len, emit_pad);
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    let out_len = encoded_len(len, 5usize, 8usize, emit_pad).ok_or(AllocErr.InvalidLayout)!;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
     if len > 0usize {
         let enc_lut = b32_enc_lut(config.alphabet);
         unsafe {
@@ -433,17 +380,14 @@ where
     deliver_alloc<allocator>(encode_base32_alloc<.A = A, .allocator = allocator>(input, config))
 }
 
-fn decode_base32_alloc(
-    input: str,
-    config: Base32Config,
-) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+fn decode_base32_alloc(input: str, config: Base32Config) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let cap = input.len().wrapping_mul(5usize).wrapping_shr(3u32).wrapping_add(5usize);
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(cap)!;
+    let cap = input.len() / 8usize * 5usize + input.len() % 8usize * 5usize / 8usize;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(cap)!;
     decode_base32_into(input, buf.ref, .config = config)!;
     buf
 }
@@ -457,14 +401,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        decode_base32_alloc<.A = A, .allocator = allocator>(input, config)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        decode_base32_alloc<.A = A, .allocator = allocator>(input, config)
-    }
+    deliver_decode<allocator>(decode_base32_alloc<.A = A, .allocator = allocator>(input, config))
 }
 
 pub struct Base32StdCodec {
@@ -475,26 +412,16 @@ derive Clone, Copy, Eq, Debug for Base32StdCodec;
 
 impl Base32StdCodec {
     pub pure fn new(.padding: PaddingMode = PaddingMode.required) -> Self {
-        Base32StdCodec {
-            config: Base32Config.new(.alphabet = Base32Alphabet.rfc4648, .padding = padding),
-        }
+        Base32StdCodec { config: Base32Config.new(.alphabet = Base32Alphabet.rfc4648, .padding = padding) }
     }
 }
 
 impl WireEncode<.base32_std> for Base32StdCodec {
-    fn encode_wire(
-        *self,
-        input: Slice<u8>,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base32_into(input, out, .config = self.config.*)
     }
 
-    fn decode_wire(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base32_into(input, out, .config = self.config.*)
     }
 }
@@ -508,29 +435,17 @@ derive Clone, Copy, Eq, Debug for Base32CrockfordCodec;
 impl Base32CrockfordCodec {
     pub pure fn new(.allow_hyphens: bool = true) -> Self {
         Base32CrockfordCodec {
-            config: Base32Config.new(
-                .alphabet = Base32Alphabet.crockford,
-                .padding = PaddingMode.forbidden,
-                .allow_hyphens = allow_hyphens,
-            ),
+            config: Base32Config.new(.alphabet = Base32Alphabet.crockford, .padding = PaddingMode.forbidden, .allow_hyphens = allow_hyphens),
         }
     }
 }
 
 impl WireEncode<.base32_crockford> for Base32CrockfordCodec {
-    fn encode_wire(
-        *self,
-        input: Slice<u8>,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base32_into(input, out, .config = self.config.*)
     }
 
-    fn decode_wire(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base32_into(input, out, .config = self.config.*)
     }
 }
