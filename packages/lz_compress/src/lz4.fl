@@ -1,52 +1,43 @@
 {-
     High-Throughput LZ4 Block Format Compressor & Decompressor (Yann Collet spec):
     - 4096-slot multiplicative hash table (`(u32_le * 2654435761) >> 20`) with
-      raw unaligned `u32` loads and direct pointer table access
+      raw unaligned `u32` loads and bounded slot access
     - 8-byte SWAR XOR + `trailing_zeros` match extension
     - Wild 8-byte `u64` unaligned copy & SWAR RLE splat loops on decompression
     - Strict bounds verification rejecting zero offsets, out-of-range lookbacks,
       truncated blocks, and output buffer overflow attacks
     - Tier 2 `compression.{Compress, Decompress, BoundedCompress}<'.lz4>` bindings
 -}
-use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
 use raw_ops.{
     copy_slice_checked,
+    deliver_compression,
+    hash_slot,
+    new_match_table,
     raw_copy_fast,
     raw_copy_match_wild,
     raw_match_len_swar,
     raw_read_u16_le,
     raw_read_u32_le,
-    slice_addr_u8,
-    vec_append_raw_fast,
     vec_copy_match_fast,
-};
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-const LZ4_HASH_SLOTS: usize = 4096usize;
 const LZ4_MIN_MATCH: usize = 4usize;
 const LZ4_LAST_LITERALS: usize = 5usize;
 const LZ4_MF_LIMIT: usize = 12usize;
 const LZ4_MAX_DISTANCE: usize = 65535usize;
-const LZ4_NO_ENTRY: u32 = 4294967295u32;
-const LZ4_NO_ENTRY_PAIR: u64 = 18446744073709551615u64;
-
-pure fn lz4_hash4(seq: u32) -> usize {
-    seq.wrapping_mul(2654435761u32).wrapping_shr(20u32).as(usize)
-}
 
 pub pure fn lz4_compress_bound(input_len: usize) -> ?usize {
     let extra = input_len.wrapping_shr(7u32).checked_add(16usize) match {
         v? => v,
         null => return null,
-    };
+    }
     input_len.checked_add(extra)
 }
 
-fn emit_lz4_length_vec(
-    len: usize,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+fn emit_lz4_length_vec(len: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -54,24 +45,18 @@ where
 {
     var rem = len;
     while rem >= 255usize {
-        out.push(255u8)!;
+        out.try_push(255u8)!;
         rem = rem.wrapping_sub(255usize);
     }
-    out.push(rem.as(u64)'bitvec[0..8].as(u8))!
+    out.try_push(rem.as(u64)'bitvec[0..8].as(u8))!
 }
 
 -- Shared bounds-checked LZ4 extended-length reader (`255`-chained continuation bytes).
-fn read_lz4_ext_len(
-    in_addr: usize,
-    in_len: usize,
-    ip: *usize,
-    base_len: usize,
-    max_len: usize,
-) -> !CompressErr usize {
+fn read_lz4_ext_len(in_addr: usize, in_len: usize, ip: *usize, base_len: usize, max_len: usize) -> !CompressErr usize {
     var total = base_len;
     while true {
         return error CompressErr.UnexpectedEof while ip.* >= in_len;
-        let ext = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip.*)) };
+        let ext = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip.*)) }
         ip.* = ip.*.wrapping_add(1usize);
         total = total.checked_add(ext.as(usize)).ok_or(CompressErr.CorruptStream)!;
         return error CompressErr.BufferTooSmall while total > max_len;
@@ -80,65 +65,37 @@ fn read_lz4_ext_len(
     total
 }
 
-fn init_hash_table(
-    table: *Vec<u32, .A = A, .allocator = alloc>,
-) -> !AllocErr usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    table.ensure_spare(LZ4_HASH_SLOTS)!;
-    let base = table.spare_capacity_addr();
-    unsafe {
-        var i: usize = 0usize;
-        while i < LZ4_HASH_SLOTS {
-            builtin.mem.raw_write_unaligned(base.wrapping_add(i.wrapping_shl(2u32)),
-                LZ4_NO_ENTRY_PAIR,);
-            i = i.wrapping_add(2usize);
-        }
-        table.set_len(LZ4_HASH_SLOTS);
-    }
-    base
-}
-
-fn lz4_compress_block_alloc(
-    input: Slice<u8>,
-) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn lz4_compress_block_alloc(input: Slice<u8>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.saturating_add(16usize))!;
+    var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(len.saturating_add(16usize))!;
     return out while len == 0usize;
 
-    let in_addr = slice_addr_u8(input);
-    var table = Vec<u32, .A = A, .allocator = allocator>.with_capacity(LZ4_HASH_SLOTS)!;
-    let tbl_addr = init_hash_table(table.ref)!;
+    let in_addr = input.ref.as_addr();
 
     var anchor: usize = 0usize;
     if len >= LZ4_MF_LIMIT {
+        var table = new_match_table<.A = A, .allocator = allocator>()!;
         let mf_limit = len.wrapping_sub(LZ4_MF_LIMIT);
         let match_limit = len.wrapping_sub(LZ4_LAST_LITERALS);
 
         unsafe {
-            let h0 = lz4_hash4(raw_read_u32_le(in_addr, 0usize));
-            builtin.mem.raw_write(tbl_addr.wrapping_add(h0.wrapping_shl(2u32)), 0u32);
+            let h0 = hash_slot(raw_read_u32_le(in_addr, 0usize));
+            table[h0].* = 0u32;
         }
 
         var pos: usize = 1usize;
         while pos <= mf_limit {
-            let seq = unsafe { raw_read_u32_le(in_addr, pos) };
-            let h = lz4_hash4(seq);
-            let slot_addr = tbl_addr.wrapping_add(h.wrapping_shl(2u32));
-            let cand_u32 = unsafe { builtin.mem.raw_read(u32, slot_addr) };
-            unsafe {
-                builtin.mem.raw_write(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
-            }
+            let seq = unsafe { raw_read_u32_le(in_addr, pos) }
+            let h = hash_slot(seq);
+            let cand_u32 = table[h].*;
+            table[h].* = pos.as(u64)'bitvec[0..32].as(u32);
 
-            if cand_u32 == LZ4_NO_ENTRY {
+            if cand_u32 == u32.MAX {
                 pos = pos.wrapping_add(1usize);
                 continue;
             }
@@ -154,24 +111,24 @@ where
             }
 
             -- SWAR 8-byte match extension
-            let match_len = unsafe {
-                raw_match_len_swar(in_addr, cand, pos, match_limit, LZ4_MIN_MATCH)
-            };
+            let match_len = unsafe { raw_match_len_swar(in_addr, cand, pos, match_limit, LZ4_MIN_MATCH) }
 
             let lit_len = pos.wrapping_sub(anchor);
             let match_extra = match_len.wrapping_sub(LZ4_MIN_MATCH);
-            let tok_lit: u8 = if lit_len >= 15usize { 15u8 } else { lit_len.as(u64)'bitvec[0..4].as(u8) };
-            let tok_mat: u8 = if match_extra >= 15usize { 15u8 } else { match_extra.as(u64)'bitvec[0..4].as(u8) };
+            let tok_lit: u8 = if lit_len >= 15usize { 15u8 } else { lit_len.as(u64)'bitvec[0..4].as(u8) }
+            let tok_mat: u8 = if match_extra >= 15usize { 15u8 } else { match_extra.as(u64)'bitvec[0..4].as(u8) }
 
-            out.ref.push(tok_lit.wrapping_shl(4u32).wrapping_add(tok_mat))!;
+            out.ref.try_push(tok_lit.wrapping_shl(4u32).wrapping_add(tok_mat))!;
             if lit_len >= 15usize {
                 emit_lz4_length_vec(lit_len.wrapping_sub(15usize), out.ref)!;
             }
-            vec_append_raw_fast(out.ref, in_addr.wrapping_add(anchor), lit_len)!;
+            unsafe {
+                out.ref.extend_from_raw(in_addr.wrapping_add(anchor), lit_len)!;
+            }
 
             let offset = dist.as(u64);
-            out.ref.push(offset'bitvec[0..8].as(u8))!;
-            out.ref.push(offset'bitvec[8..16].as(u8))!;
+            out.ref.try_push(offset'bitvec[0..8].as(u8))!;
+            out.ref.try_push(offset'bitvec[8..16].as(u8))!;
             if match_extra >= 15usize {
                 emit_lz4_length_vec(match_extra.wrapping_sub(15usize), out.ref)!;
             }
@@ -181,9 +138,8 @@ where
             if pos >= 2usize and pos <= mf_limit {
                 let prev_p = pos.wrapping_sub(2usize);
                 unsafe {
-                    let prev_h = lz4_hash4(raw_read_u32_le(in_addr, prev_p));
-                    builtin.mem.raw_write(tbl_addr.wrapping_add(prev_h.wrapping_shl(2u32)),
-                        prev_p.as(u64)'bitvec[0..32].as(u32),);
+                    let prev_h = hash_slot(raw_read_u32_le(in_addr, prev_p));
+                    table[prev_h].* = prev_p.as(u64)'bitvec[0..32].as(u32);
                 }
             }
         }
@@ -191,34 +147,27 @@ where
 
     -- Final literal-only sequence
     let final_lits = len.wrapping_sub(anchor);
-    let tok_lit: u8 = if final_lits >= 15usize { 15u8 } else { final_lits.as(u64)'bitvec[0..4].as(u8) };
-    out.ref.push(tok_lit.wrapping_shl(4u32))!;
+    let tok_lit: u8 = if final_lits >= 15usize { 15u8 } else { final_lits.as(u64)'bitvec[0..4].as(u8) }
+    out.ref.try_push(tok_lit.wrapping_shl(4u32))!;
     if final_lits >= 15usize {
         emit_lz4_length_vec(final_lits.wrapping_sub(15usize), out.ref)!;
     }
-    vec_append_raw_fast(out.ref, in_addr.wrapping_add(anchor), final_lits)!;
+    unsafe {
+        out.ref.extend_from_raw(in_addr.wrapping_add(anchor), final_lits)!;
+    }
     out
 }
 
-pub fn lz4_compress_block(
-    input: Slice<u8>,
-) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+pub fn lz4_compress_block(input: Slice<u8>) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
-        lz4_compress_block_alloc<.A = A, .allocator = allocator>(input)! {
-            _ => std.process.abort(),
-        };
-    deliver_alloc<allocator>(res)
+    deliver_alloc<allocator>(lz4_compress_block_alloc<.A = A, .allocator = allocator>(input))
 }
 
-fn lz4_decompress_block_alloc(
-    input: Slice<u8>,
-    max_output_len: usize,
-) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn lz4_decompress_block_alloc(input: Slice<u8>, max_output_len: usize) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -228,11 +177,11 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     return out while in_len == 0usize;
 
-    let in_addr = slice_addr_u8(input);
+    let in_addr = input.ref.as_addr();
     var ip: usize = 0usize;
 
     while ip < in_len {
-        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
+        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) }
         ip = ip.wrapping_add(1usize);
 
         var lit_len = token'bitvec[4..8].as(u8).as(usize);
@@ -242,7 +191,9 @@ where
         return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < lit_len;
         return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < lit_len;
 
-        vec_append_raw_fast(out.ref, in_addr.wrapping_add(ip), lit_len)!;
+        unsafe {
+            out.ref.extend_from_raw(in_addr.wrapping_add(ip), lit_len)!;
+        }
         ip = ip.wrapping_add(lit_len);
         if ip >= in_len {
             break;
@@ -275,31 +226,21 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        return lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        };
-    } else {
-        return lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len);
-    }
+    deliver_compression<allocator>(lz4_decompress_block_alloc<.A = A, .allocator = allocator>(input, max_output_len))
 }
 
-pub fn lz4_decompress_into_slice(
-    input: Slice<u8>,
-    output: Slice<u8>,
-) -> !CompressErr Tuple<usize, usize> {
+pub fn lz4_decompress_into_slice(input: Slice<u8>, output: Slice<u8>) -> !CompressErr Tuple<usize, usize> {
     let in_len = input.len();
     let out_cap = output.len();
     return (0usize, 0usize) while in_len == 0usize;
 
-    let in_addr = slice_addr_u8(input);
-    let out_addr = slice_addr_u8(output);
+    let in_addr = input.ref.as_addr();
+    let out_addr = output.ref.as_addr();
     var ip: usize = 0usize;
     var op: usize = 0usize;
 
     while ip < in_len {
-        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
+        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) }
         ip = ip.wrapping_add(1usize);
 
         var lit_len = token'bitvec[4..8].as(u8).as(usize);
@@ -358,21 +299,13 @@ impl BoundedCompress<.lz4> for Lz4BlockCodec {
 }
 
 impl Compress<.lz4> for Lz4BlockCodec {
-    fn compress_chunk(
-        *self,
-        input: Slice<u8>,
-        output: Slice<u8>,
-        _flush: FlushMode,
-    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+    fn compress_chunk(*self, input: Slice<u8>, output: Slice<u8>, _flush: FlushMode) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let compressed = lz4_compress_block(input);
         let clen = copy_slice_checked(compressed.ref.as_slice(), output)!;
         (input.len(), clen, CompressStatus.finished)
     }
 
-    fn compress_to_vec(
-        *self,
-        input: Slice<u8>,
-    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
+    fn compress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -385,19 +318,14 @@ impl Compress<.lz4> for Lz4BlockCodec {
 }
 
 impl Decompress<.lz4> for Lz4BlockCodec {
-    fn decompress_chunk(
-        *self,
-        input: Slice<u8>,
-        output: Slice<u8>,
-    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
-        let (consumed, written) = lz4_decompress_into_slice(input, output)!;
+    fn decompress_chunk(*self, input: Slice<u8>, output: Slice<u8>) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+        let limit = self.max_output_len.*;
+        let dst = if output.len() > limit { output.slice(0usize, limit).unwrap() } else { output }
+        let (consumed, written) = lz4_decompress_into_slice(input, dst)!;
         (consumed, written, CompressStatus.finished)
     }
 
-    fn decompress_to_vec(
-        *self,
-        input: Slice<u8>,
-    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
+    fn decompress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

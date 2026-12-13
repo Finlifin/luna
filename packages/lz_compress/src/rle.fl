@@ -6,39 +6,37 @@
     - Control byte `128` (`-128`): no-op (skipped during decode)
     - Tier 2 `compression.{Compress, Decompress, BoundedCompress}<'.packbits>` bindings
 -}
-use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
-use raw_ops.{copy_slice_checked, slice_addr_u8, vec_append_raw_fast, vec_fill_byte_fast};
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
+use raw_ops.{copy_slice_checked, deliver_compression, vec_fill_byte_fast}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub pure fn packbits_compress_bound(input_len: usize) -> ?usize {
     let headers = input_len.wrapping_shr(7u32).checked_add(2usize) match {
         v? => v,
         null => return null,
-    };
+    }
     input_len.checked_add(headers)
 }
 
-fn packbits_compress_alloc(
-    input: Slice<u8>,
-) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn packbits_compress_alloc(input: Slice<u8>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.saturating_add(4usize))!;
+    var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(len.saturating_add(4usize))!;
     return out while len == 0usize;
 
-    let in_addr = slice_addr_u8(input);
+    let in_addr = input.ref.as_addr();
     var i: usize = 0usize;
 
     while i < len {
-        let b0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
+        let b0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) }
         var run_len: usize = 1usize;
         while i.wrapping_add(run_len) < len and run_len < 128usize {
-            let nb = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(run_len))) };
+            let nb = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(run_len))) }
             if nb != b0 {
                 break;
             }
@@ -46,8 +44,8 @@ where
         }
 
         if run_len >= 3usize {
-            out.ref.push(257usize.wrapping_sub(run_len).as(u64)'bitvec[0..8].as(u8))!;
-            out.ref.push(b0)!;
+            out.ref.try_push(257usize.wrapping_sub(run_len).as(u64)'bitvec[0..8].as(u8))!;
+            out.ref.try_push(b0)!;
             i = i.wrapping_add(run_len);
             continue;
         }
@@ -56,9 +54,9 @@ where
         var lit_len: usize = 0usize;
         while i < len and lit_len < 128usize {
             if len.wrapping_sub(i) >= 3usize {
-                let c0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
-                let c1 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(1usize))) };
-                let c2 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(2usize))) };
+                let c0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) }
+                let c1 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(1usize))) }
+                let c2 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(2usize))) }
                 if c0 == c1 and c1 == c2 {
                     break;
                 }
@@ -67,33 +65,26 @@ where
             lit_len = lit_len.wrapping_add(1usize);
         }
         if lit_len > 0usize {
-            out.ref.push(lit_len.wrapping_sub(1usize).as(u64)'bitvec[0..8].as(u8))!;
-            vec_append_raw_fast(out.ref, in_addr.wrapping_add(lit_start), lit_len)!;
+            out.ref.try_push(lit_len.wrapping_sub(1usize).as(u64)'bitvec[0..8].as(u8))!;
+            unsafe {
+                out.ref.extend_from_raw(in_addr.wrapping_add(lit_start), lit_len)!;
+            }
         }
     }
 
     out
 }
 
-pub fn packbits_compress(
-    input: Slice<u8>,
-) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+pub fn packbits_compress(input: Slice<u8>) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
-        packbits_compress_alloc<.A = A, .allocator = allocator>(input)! {
-            _ => std.process.abort(),
-        };
-    deliver_alloc<allocator>(res)
+    deliver_alloc<allocator>(packbits_compress_alloc<.A = A, .allocator = allocator>(input))
 }
 
-fn packbits_decompress_alloc(
-    input: Slice<u8>,
-    max_output_len: usize,
-) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn packbits_decompress_alloc(input: Slice<u8>, max_output_len: usize) -> ![CompressErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -103,11 +94,11 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     return out while len == 0usize;
 
-    let in_addr = slice_addr_u8(input);
+    let in_addr = input.ref.as_addr();
     var i: usize = 0usize;
 
     while i < len {
-        let ctrl = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
+        let ctrl = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) }
         i = i.wrapping_add(1usize);
         if ctrl == 128u8 {
             continue;
@@ -117,13 +108,15 @@ where
             let count = ctrl.as(usize).wrapping_add(1usize);
             return error CompressErr.UnexpectedEof while len.wrapping_sub(i) < count;
             return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < count;
-            vec_append_raw_fast(out.ref, in_addr.wrapping_add(i), count)!;
+            unsafe {
+                out.ref.extend_from_raw(in_addr.wrapping_add(i), count)!;
+            }
             i = i.wrapping_add(count);
             continue;
         }
 
         return error CompressErr.UnexpectedEof while i >= len;
-        let val = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
+        let val = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) }
         i = i.wrapping_add(1usize);
         let repeat = 257usize.wrapping_sub(ctrl.as(usize));
         return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < repeat;
@@ -142,14 +135,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        return packbits_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        };
-    } else {
-        return packbits_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len);
-    }
+    deliver_compression<allocator>(packbits_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len))
 }
 
 pub struct PackBitsCodec {
@@ -171,21 +157,13 @@ impl BoundedCompress<.packbits> for PackBitsCodec {
 }
 
 impl Compress<.packbits> for PackBitsCodec {
-    fn compress_chunk(
-        *self,
-        input: Slice<u8>,
-        output: Slice<u8>,
-        _flush: FlushMode,
-    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+    fn compress_chunk(*self, input: Slice<u8>, output: Slice<u8>, _flush: FlushMode) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let compressed = packbits_compress(input);
         let clen = copy_slice_checked(compressed.ref.as_slice(), output)!;
         (input.len(), clen, CompressStatus.finished)
     }
 
-    fn compress_to_vec(
-        *self,
-        input: Slice<u8>,
-    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
+    fn compress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -198,20 +176,15 @@ impl Compress<.packbits> for PackBitsCodec {
 }
 
 impl Decompress<.packbits> for PackBitsCodec {
-    fn decompress_chunk(
-        *self,
-        input: Slice<u8>,
-        output: Slice<u8>,
-    ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
-        let decoded = packbits_decompress(input, .max_output_len = output.len())!;
+    fn decompress_chunk(*self, input: Slice<u8>, output: Slice<u8>) -> !CompressErr Tuple<usize, usize, CompressStatus> {
+        let limit = self.max_output_len.*;
+        let cap = if output.len() > limit { limit } else { output.len() }
+        let decoded = packbits_decompress(input, .max_output_len = cap)!;
         let dlen = copy_slice_checked(decoded.ref.as_slice(), output)!;
         (input.len(), dlen, CompressStatus.finished)
     }
 
-    fn decompress_to_vec(
-        *self,
-        input: Slice<u8>,
-    ) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
+    fn decompress_to_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !CompressErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
