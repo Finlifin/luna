@@ -89,3 +89,67 @@ test nat_alloc {
     }
     assumes fba.live_allocations() == 0usize;
 }
+
+use numerics.{Field, Ring}
+
+test rational_minimum_and_signs {
+    let m = Rational.from_int(i128.MIN);
+    let odd = Rational.new(i128.MIN, 3i128)! {
+        _ => fail(),
+    }
+    assumes odd.num() == i128.MIN and odd.den() == 3i128;
+    let v = Rational.new(i128.MIN, 1i128)! {
+        _ => fail(),
+    }
+    assumes v == m;
+    let zero = Rational.from_int(0i128);
+    let x = m.try_sub(m)! {
+        _ => fail(),
+    }
+    let y = m.try_sub(zero)! {
+        _ => fail(),
+    }
+    let q = m.try_div(m)! {
+        _ => fail(),
+    }
+    assumes x == zero and y == m and q == Rational.from_int(1i128);
+    assumes m.ring_sub(m.ref) == zero;
+    let quotient = m.field_div(m.ref)! {
+        _ => fail(),
+    }
+    assumes quotient == q;
+    assumes zero.try_sub(m) matches error NumericErr.Overflow;
+    assumes m.try_neg() matches error NumericErr.Overflow;
+    assumes m.try_abs() matches error NumericErr.Overflow;
+    assumes Rational.new(i128.MIN, -1i128) matches error NumericErr.Overflow;
+    assumes Rational.new(1i128, i128.MIN) matches error NumericErr.Overflow;
+    assumes Rational.new(i128.MIN, 0i128) matches error NumericErr.DivisionByZero;
+    let tiny = Rational.new(2i128, i128.MIN)! {
+        _ => fail(),
+    }
+    assumes tiny.num() == -1i128 and tiny.den() == 85070591730234615865843651857942052864i128;
+}
+
+test rational_reduction_before_range_check {
+    let half = Rational.new(i128.MAX, 2i128)! {
+        _ => fail(),
+    }
+    let whole = half.try_add(half)! {
+        _ => fail(),
+    }
+    assumes whole == Rational.from_int(i128.MAX);
+    let reciprocal = Rational.new(2i128, i128.MAX)! {
+        _ => fail(),
+    }
+    let one = half.try_mul(reciprocal)! {
+        _ => fail(),
+    }
+    let quotient = half.try_div(half)! {
+        _ => fail(),
+    }
+    assumes one == Rational.from_int(1i128) and one == quotient;
+    assumes half.try_add(whole) matches error NumericErr.Overflow;
+    assumes whole.try_mul(whole) matches error NumericErr.Overflow;
+    assumes reciprocal.try_mul(reciprocal) matches error NumericErr.Overflow;
+    assumes half.try_div(Rational.from_int(0i128)) matches error NumericErr.DivisionByZero;
+}
