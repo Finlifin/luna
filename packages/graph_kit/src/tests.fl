@@ -193,10 +193,20 @@ test analysis_allocator {
             _ => std.process.abort(),
         }
         check(order.first().contains(a));
+        let _ = g.add_edge(b, b, 2u32)! {
+            _ => std.process.abort(),
+        }
+        let cyclic = g.csr()! {
+            _ => std.process.abort(),
+        }
+        check(cyclic.topological() matches error GraphErr.CycleDetected);
+        check(cyclic.coloring() matches error GraphErr.CycleDetected);
+        check(cfg.arc_count() == 1usize);
         let guard = Vec<u8, .A = FixedBufferAllocator, .allocator = arena.ref>.with_capacity(arena.remaining())! {
             _ => std.process.abort(),
         }
         check(cfg.coloring() matches error AllocErr.OutOfMemory);
+        check(cfg.topological() matches error AllocErr.OutOfMemory);
         check(guard.is_empty());
         check(cfg.neighbor(a, 0usize).contains(b));
     }

@@ -180,8 +180,7 @@ impl:walks Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     pub fn topological(*self) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
         inline if is_default_allocator(alloc) {
             self.try_topological()! {
-                AllocErr.OutOfMemory or AllocErr.InvalidLayout => std.process.abort(),
-                _ as e => return error e,
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
             self.try_topological()
@@ -214,8 +213,7 @@ impl:walks Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     pub fn coloring(*self) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
         inline if is_default_allocator(alloc) {
             self.try_coloring()! {
-                AllocErr.OutOfMemory or AllocErr.InvalidLayout => std.process.abort(),
-                _ as e => return error e,
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
             self.try_coloring()
