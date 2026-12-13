@@ -2,33 +2,53 @@ use arena_kit.TypedArena;
 use diagnostic.{Code, Config, Kind, Label, Location, Report}
 use index_vec.{Idx, IndexVec}
 use intern_kit.StringInterner;
-use source_map.{SourceMap, SourceSpan}
+use source_map.{GlobalSpan, SourceMap, SourceSpan}
 use std.prelude.*;
 
 struct Binding {}
 
 struct SymbolTag {}
 
+test file_relative_spans_in_index_vec {
+    var files = SourceMap<>.new();
+    let a = files.add("first.fl", "0123");
+    let b = files.add("second.fl", "abcd");
+    asserts a != b;
+    var spans = IndexVec<Binding, SourceSpan<files.ref, b>>.new();
+    let key = spans.push(SourceSpan<files.ref, b> { start: 1u34, len: 2u30 });
+    let span? = spans.get(key) else { std.process.abort() }
+    asserts span.text().unwrap_or("") == "bc";
+    asserts files.get_file(span).unwrap_or("") == "bc";
+}
+
 test diagnose_shadow {
     var files = SourceMap<>.new();
     let a = files.add("甲.fl", "let 名 = 1;");
     let b = files.add("乙.fl", "let 名 = 2;");
-    var ranges = IndexVec<Binding, SourceSpan>.new();
-    let first = ranges.push(SourceSpan { file: a, start: 4usize, end: 7usize });
-    let second = ranges.push(SourceSpan { file: b, start: 4usize, end: 7usize });
+    var ranges = IndexVec<Binding, GlobalSpan<files.ref>>.new();
+    let span_a = SourceSpan<files.ref, a> { start: 4u34, len: 3u30 }
+    let span_b = SourceSpan<files.ref, b> { start: 4u34, len: 3u30 }
+    let sp_a? = span_a.global() else { std.process.abort() }
+    let sp_b? = span_b.global() else { std.process.abort() }
+    asserts Type.size_of(SourceSpan<files.ref, a>) == 8usize;
+    asserts Type.size_of(GlobalSpan<files.ref>) == 8usize;
+    let first = ranges.push(sp_a);
+    let second = ranges.push(sp_b);
     var names = StringInterner<.Tag = SymbolTag>.new();
     var symbols = TypedArena<Idx<SymbolTag>>.new();
-    let previous = symbols.insert(names.intern(files.get(ranges.get(first).unwrap()).unwrap()));
-    let current = symbols.insert(names.intern(files.get(ranges.get(second).unwrap()).unwrap()));
-    assumes symbols.get(previous).unwrap() == symbols.get(current).unwrap();
+    let r1? = ranges.get(first) else { std.process.abort() }
+    let r2? = ranges.get(second) else { std.process.abort() }
+    let s1? = files.get(r1) else { std.process.abort() }
+    let s2? = files.get(r2) else { std.process.abort() }
+    let previous = symbols.insert(names.intern(s1));
+    let current = symbols.insert(names.intern(s2));
+    asserts symbols.get(previous).unwrap() == symbols.get(current).unwrap();
     let frozen = names.freeze();
     let name = frozen.resolve(symbols.get(previous).unwrap()).unwrap();
-    assumes name == "名";
-    let labels =
-        [
-            Label.from_span(ranges.get(second).unwrap(), .message = "新定义", .color = .red),
-            Label.from_span(ranges.get(first).unwrap(), .message = "旧定义", .color = .cyan),
-        ];
+    asserts name == "名";
+    let l1? = Label.from_span(files.ref, r2, .message = "新定义", .color = .red) else { std.process.abort() }
+    let l2? = Label.from_span(files.ref, r1, .message = "旧定义", .color = .cyan) else { std.process.abort() }
+    let labels = [l1, l2];
     let notes = ["改名或合并"];
     let report = Report {
         kind: Kind.custom("检查", .yellow),
@@ -40,11 +60,11 @@ test diagnose_shadow {
         config: Config.new(.color = .never, .index_type = .byte),
     }
     let printed = report.render(files.ref);
-    assumes printed.contains("[SHADOW] 检查: 名");
-    assumes printed.contains("乙.fl:1:5") and printed.contains("甲.fl:1:5");
-    assumes printed.contains("旧定义") and printed.contains("新定义");
-    assumes printed.contains("改名或合并");
-    assumes not printed.contains("\x{1b}[");
+    asserts printed.contains("[SHADOW] 检查: 名");
+    asserts printed.contains("乙.fl:1:5") and printed.contains("甲.fl:1:5");
+    asserts printed.contains("旧定义") and printed.contains("新定义");
+    asserts printed.contains("改名或合并");
+    asserts not printed.contains("\x{1b}[");
     let bright = Report {
         kind: Kind.custom("检查", .yellow),
         message: name,
@@ -52,5 +72,5 @@ test diagnose_shadow {
         config: Config.new(.color = .always, .index_type = .byte),
     }
     let styled = bright.render(files.ref);
-    assumes styled.contains("\x{1b}[31m") and styled.contains("\x{1b}[36m");
+    asserts styled.contains("\x{1b}[31m") and styled.contains("\x{1b}[36m");
 }

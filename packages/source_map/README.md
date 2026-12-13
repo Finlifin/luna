@@ -2,26 +2,53 @@
 
 A source map owns the UTF-8 name and text of every snapshot. Adding a revision
 under the same name returns a new four-byte `FileId`. Existing spans still read
-the original bytes. IDs are local to a map. Keep a span and its map together.
+the original bytes. IDs are local to a map. Keep the map alive while using its spans.
 
 ```flurry
 use source_map.{SourceMap, SourceSpan}
+use std.prelude.*;
 
 test inspect_source {
     var sources = SourceMap<>.new();
     let file = sources.add("sample.fl", "let 水 = 3;\n");
-    let span = SourceSpan { file: file, start: 4usize, end: 7usize }
-    assumes sources.get(span).unwrap_or("") == "水";
-    assumes sources.byte_to_char(file, 7usize).contains(5usize);
-    assumes sources.display_column(file, 7usize).contains(6usize);
+    let local = SourceSpan<sources.ref, file> { start: 4u34, len: 3u30 }
+    asserts local.text().unwrap_or("") == "水";
+    let span? = local.global() else { std.process.abort() }
+    asserts sources.get(span).unwrap_or("") == "水";
+    asserts sources.byte_to_char(file, 7usize).contains(5usize);
+    asserts sources.display_column(file, 7usize).contains(6usize);
 }
 ```
 
+## Byte spans
+
+Both span types occupy eight bytes. The packed fields are a 34-bit byte
+offset (`start`) and a 30-bit byte count (`len`). The runtime environment
+supplies the quoted identities. To migrate a former `{ file, start, end }`
+span, check `start <= end` and use `len = end - start`.
+
+- `SourceSpan<sources.ref, file>` uses offsets relative to one snapshot.
+  Use `SourceSpan<sources.ref, file>.from_raw(start, len)` for checked
+  packing of `usize` inputs. Read with `local.text()` or
+  `sources.get_file(local)`.
+- `GlobalSpan<sources.ref>` uses offsets in the map's address space.
+  Use `local.global()` to collect spans across files, or construct one with
+  `sources.span<sources.ref>(file, start, end)` using a file-relative range.
+  `sources.resolve_span(span)` returns the file ID and half-open byte range.
+  `sources.get(span)` reads the text.
+
+A snapshot holds at most 2³⁰ − 1 bytes. The 2³⁴ positions in a map include
+one reserved EOF position per snapshot, including empty files. Adding a
+snapshot can never change the file of an earlier zero-length span at EOF.
+Publication beyond these limits returns `AllocErr.InvalidLayout` via
+`try_add` or `try_load`.
+
 ## Coordinates
 
-All indices start at zero. A `SourceSpan` covers a half-open byte interval.
-`get` checks both UTF-8 boundaries, ordering and bounds. Invalid IDs, indices
-and conversions return `null`. Returned text borrows the map.
+All indices start at zero. Raw packing checks field widths. Resolving a
+range checks the file bounds, and reading text also checks both UTF-8
+boundaries. Invalid IDs, indices and conversions return `null`. Returned text
+borrows the map.
 
 | Method | Coordinates |
 |---|---|

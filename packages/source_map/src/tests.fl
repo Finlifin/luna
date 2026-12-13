@@ -1,4 +1,4 @@
-use sources.{FileId, Position, SourceMap, SourceSpan}
+use sources.{FileId, GlobalSpan, Position, SourceMap, SourceSpan}
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use width.scalar_width;
@@ -55,17 +55,68 @@ test source_line_separators {
 test source_span_boundaries {
     var map = SourceMap<>.new();
     let file = map.add("example", "a\t水e\x{301}😀");
-    assumes map.get(SourceSpan { file: file, start: 2usize, end: 5usize }).unwrap_or("") == "水";
-    assumes map.get(SourceSpan { file: file, start: 4usize, end: 5usize }) == null;
-    assumes map.get(SourceSpan { file: file, start: 5usize, end: 2usize }) == null;
-    assumes map.get(SourceSpan { file: file, start: 5usize, end: usize.MAX }) == null;
-    assumes map.display_column(file, 12usize).contains(9usize);
-    assumes map.display_column(file, 12usize, .tab_width = 8usize).contains(13usize);
-    assumes map.display_column(file, 12usize, .tab_width = 0usize) == null;
-    assumes map.display_column(file, 12usize, .tab_width = usize.MAX) == null;
-    assumes map.name(FileId { raw: 42u32 }) == null;
-    assumes map.line_text(file, usize.MAX) == null;
-    assumes map.char_to_byte(file, usize.MAX) == null;
+    asserts Type.size_of(GlobalSpan<map.ref>) == 8usize;
+    asserts Type.size_of(SourceSpan<map.ref, file>) == 8usize;
+    let valid_fs? = SourceSpan<map.ref, file>.from_raw(2usize, 3usize) else { fail() }
+    asserts map.get_file(valid_fs).unwrap_or("") == "水";
+    asserts valid_fs.text().unwrap_or("") == "水";
+    let converted? = valid_fs.global() else { fail() }
+    asserts map.get(converted).unwrap_or("") == "水";
+    let valid_sp? = map.span<map.ref>(file, 2usize, 5usize) else { fail() }
+    asserts map.get(valid_sp).unwrap_or("") == "水";
+    let bad_boundary? = map.span<map.ref>(file, 4usize, 5usize) else { fail() }
+    asserts map.get(bad_boundary) == null;
+    asserts map.span<map.ref>(file, 5usize, 2usize) == null;
+    asserts map.span<map.ref>(file, 5usize, usize.MAX) == null;
+    asserts map.display_column(file, 12usize).contains(9usize);
+    asserts map.display_column(file, 12usize, .tab_width = 8usize).contains(13usize);
+    asserts map.display_column(file, 12usize, .tab_width = 0usize) == null;
+    asserts map.display_column(file, 12usize, .tab_width = usize.MAX) == null;
+    asserts map.name(FileId { raw: 42u32 }) == null;
+    asserts map.line_text(file, usize.MAX) == null;
+    asserts map.char_to_byte(file, usize.MAX) == null;
+}
+
+test source_span_snapshot_identity {
+    var map = SourceMap<>.new();
+    let a = map.add("v", "old");
+    let eof = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
+    let old_end? = eof.global() else { fail() }
+    asserts map.get(old_end).unwrap_or("?") == "";
+
+    let empty = map.add("empty", "");
+    let blank? = map.span<map.ref>(empty, 0usize, 0usize) else { fail() }
+    let b = map.add("v", "new");
+    let local = SourceSpan<map.ref, b> { start: 1u34, len: 2u30 }
+    asserts local.start_offset() == 1u64 and local.end_offset() == 3u64;
+    asserts local.text().unwrap_or("") == "ew";
+    asserts map.get_file(local).unwrap_or("") == "ew";
+    let global? = local.global() else { fail() }
+    asserts map.get(global).unwrap_or("") == "ew";
+
+    let first? = map.resolve_span(old_end) else { fail() }
+    let (first_id, start, end) = first;
+    asserts first_id == a and start == 3usize and end == 3usize;
+    let middle? = map.resolve_span(blank) else { fail() }
+    let (empty_id, left, right) = middle;
+    asserts empty_id == empty and left == 0usize and right == 0usize;
+    asserts map.resolve_coords(old_end.global_start(), 1u64) == null;
+    asserts map.resolve_coords(blank.global_start(), 1u64) == null;
+}
+
+test source_span_raw_limits {
+    var map = SourceMap<>.new();
+    let file = map.add("x", "abc");
+    let high = SourceSpan<map.ref, file> { start: 17_179_869_183u34, len: 1_073_741_823u30 }
+    asserts high.start_offset() == 17_179_869_183u64;
+    asserts high.len_bytes() == 1_073_741_823usize;
+    asserts high.text() == null and high.global() == null;
+    asserts map.get_file(high) == null;
+    asserts SourceSpan<map.ref, file>.from_raw(0usize, 1_073_741_824usize) == null;
+    asserts GlobalSpan<map.ref>.from_raw_parts(17_179_869_184u64, 0u64) == null;
+    asserts GlobalSpan<map.ref>.from_raw_parts(17_179_869_183u64, 2u64) == null;
+    asserts GlobalSpan<map.ref>.from_raw_parts(0u64, 1_073_741_824u64) == null;
+    asserts map.resolve_coords(u64.MAX, u64.MAX) == null;
 }
 
 fn sample(name: str) -> ?str {
@@ -144,6 +195,8 @@ test source_many_snapshots_and_custom_allocator {
         assumes map.latest("v").contains(next);
     }
     assumes map.text(first).unwrap_or("") == "original";
+    let original = SourceSpan<map.ref, first> { start: 1u34, len: 3u30 }
+    asserts original.text().unwrap_or("") == "rig";
 }
 
 test source_custom_allocator_releases_name_index {

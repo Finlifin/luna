@@ -57,8 +57,11 @@ snippet. Empty file names display as `<unknown>`.
 
 Use zero-based half-open offsets. The default unit is a Unicode scalar. With
 `Config.new(.index_type = .byte)`, pass UTF-8 byte offsets or use
-`Label.from_span` on a `SourceSpan`. `Label.inclusive` converts an inclusive
-range and returns `null` on reversal or overflow. A zero-width span marks an
+`Label.from_span(map.ref, span, .message = "here")` with a
+`GlobalSpan<map.ref>`. Convert a file-relative `SourceSpan<map.ref, file>`
+with `local.global()` first. Both conversions return `null` for ranges
+outside the snapshot. `Label.inclusive` converts an inclusive range and
+returns `null` on reversal or overflow. A zero-width span marks an
 insertion point, including at EOF. To reject malformed input before rendering,
 use `label.is_valid(map.ref, units)`. Rendering skips invalid file IDs, reversed
 and out-of-range offsets, and byte offsets inside a scalar. This allows the

@@ -1,3 +1,4 @@
+use builtin.fmt.{ByteWriter, Debug}
 use std.collections.HashMap;
 use std.hash.rapid_hash_str;
 use std.io.IoErr;
@@ -5,6 +6,9 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_
 use std.prelude.*;
 use std.string.Utf8Err;
 use width.scalar_width;
+
+const MAX_VIRTUAL_ADDR: u64 = 17_179_869_184u64; -- 1 << 34 (16 GiB)
+const MAX_SPAN_LEN: u64 = 1_073_741_823u64;      -- (1 << 30) - 1 (< 1 GiB)
 
 pub enum LineBreaks {
     diagnostic,
@@ -32,13 +36,105 @@ impl OptionCase for FileId {
     unsafe fn option_case_null() -> Self = FileId { raw: u32.MAX }
 }
 
-pub struct SourceSpan {
-    file: FileId,
-    start: usize,
-    end: usize,
+-- Absolute byte offsets let one collection hold spans from several snapshots.
+^attrs.packed.bit
+pub struct GlobalSpan where quote map: *SourceMap {
+    start: u34,
+    len: u30,
 }
 
-derive Clone, Copy, Eq, Debug for SourceSpan;
+impl Clone for GlobalSpan<map> where quote map: *SourceMap {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for GlobalSpan<map> where quote map: *SourceMap {}
+
+impl Eq for GlobalSpan<map> where quote map: *SourceMap {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+impl Debug for GlobalSpan<map> where quote map: *SourceMap {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("GlobalSpan(")!;
+        self.*.global_start().write_debug(output)!;
+        output.write_str("..")!;
+        self.*.global_end().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+impl GlobalSpan<map> where quote map: *SourceMap {
+    pub pure fn from_raw_parts(global_start: u64, byte_len: u64) -> ?Self {
+        return null while global_start >= MAX_VIRTUAL_ADDR or byte_len > MAX_SPAN_LEN;
+        return null while global_start + byte_len > MAX_VIRTUAL_ADDR;
+        GlobalSpan<map> { start: global_start.as(u34), len: byte_len.as(u30) }
+    }
+
+    pub pure fn from_range(range: Tuple<u64, u64>) -> ?Self {
+        let (global_start, byte_len) = range;
+        Self.from_raw_parts(global_start, byte_len)
+    }
+
+    pub pure fn global_start(self) -> u64 = self.start.as(u64);
+    pub pure fn len_bytes(self) -> usize = self.len.as(usize);
+    pub pure fn global_end(self) -> u64 = self.global_start() + self.len_bytes().as(u64);
+}
+
+-- File-relative byte offsets. The map and file travel in the runtime environment.
+^attrs.packed.bit
+pub struct SourceSpan where quote map: *SourceMap, quote file: FileId {
+    start: u34,
+    len: u30,
+}
+
+impl Clone for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {}
+
+impl Eq for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u64) == other.*'bitvec.as(u64);
+}
+
+impl Debug for SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SourceSpan(")!;
+        self.*.start_offset().write_debug(output)!;
+        output.write_str("..")!;
+        self.*.end_offset().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+impl SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
+    pub pure fn from_raw(start: usize, len: usize) -> ?Self {
+        let s = start.as(u64);
+        let l = len.as(u64);
+        return null while s >= MAX_VIRTUAL_ADDR or l > MAX_SPAN_LEN or len > usize.MAX - start;
+        SourceSpan<map, file> { start: s.as(u34), len: l.as(u30) }
+    }
+
+    pub pure fn start_offset(self) -> u64 = self.start.as(u64);
+    pub pure fn len_bytes(self) -> usize = self.len.as(usize);
+    pub pure fn end_offset(self) -> u64 = self.start_offset() + self.len.as(u64);
+
+    -- A raw u34 offset may exceed usize on a 32-bit target.
+    pure fn byte_range(self) -> ?Tuple<usize, usize> {
+        return null while self.end_offset() > MAX_SPAN_LEN;
+        (self.start_offset().as(usize), self.end_offset().as(usize))
+    }
+
+    pub fn text(self) -> &map.buffer() ?str {
+        let (start, end) = self.byte_range()?;
+        map.slice_bytes(file, start, end)
+    }
+
+    pub fn global(self) -> ?GlobalSpan<map> {
+        let (start, end) = self.byte_range()?;
+        GlobalSpan<map>.from_range(map.global_range_for(file, start, end)?)
+    }
+}
 
 -- Half-open byte and Unicode scalar offsets, including the line terminator.
 pub struct Line {
@@ -69,6 +165,7 @@ where
     lines: Vec<Line, .A = A, .allocator = alloc>,
     chars: usize,
     display: usize,
+    global_start: u64,
     previous: ?FileId,
 }
 
@@ -78,7 +175,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn build(name: str, policy: LineBreaks, text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
+    fn build(name: str, policy: LineBreaks, global_start: u64, text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
         var lines = Vec<Line, .A = A, .allocator = alloc>.new();
         let input = text.as_str();
         var byte = 0usize;
@@ -101,14 +198,13 @@ where
         if byte_start < byte or lines.is_empty() or policy == .editor {
             lines.try_push(Line { byte_start: byte_start, byte_end: byte, char_start: char_start, char_end: scalar })!;
         }
-        Snapshot<
-            A,
-            alloc> {
+        Snapshot<A, alloc> {
             name: String<.A = A, .allocator = alloc>.from_str(name)!,
             text: text,
             lines: lines,
             chars: scalar,
             display: 0usize,
+            global_start: global_start,
             previous: null,
         }
     }
@@ -140,6 +236,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     policy: LineBreaks,
+    next_global: u64,
     names: HashMap<u64, FileId, .A = A, .allocator = allocator>,
     files: Vec<Snapshot<A, allocator>, .A = A, .allocator = allocator>,
 }
@@ -164,6 +261,7 @@ where
     pub fn new(.line_breaks: LineBreaks = .diagnostic) -> Self {
         SourceMap<.A = A, .allocator = alloc> {
             policy: line_breaks,
+            next_global: 0u64,
             names: HashMap<u64, FileId, .A = A, .allocator = alloc>.new(),
             files: Vec<Snapshot<A, alloc>, .A = A, .allocator = alloc>.new(),
         }
@@ -175,15 +273,24 @@ where
     fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> !AllocErr FileId {
         let index = self.files.len();
         return error AllocErr.InvalidLayout while index >= u32.MAX.as(usize);
+        let text_len = text.len().as(u64);
+        return error AllocErr.InvalidLayout while text_len > MAX_SPAN_LEN;
+        let global_start = self.next_global.*;
+        -- Reserve the EOF position so an empty span there still belongs to
+        -- this snapshot after the next file is added.
+        let units = text_len + 1u64;
+        return error AllocErr.InvalidLayout while global_start + units > MAX_VIRTUAL_ADDR;
         let id = FileId { raw: index.as(u32) }
         let key = rapid_hash_str(name);
-        var snapshot = Snapshot<A, alloc>.build(name, self.policy.*, text)!;
+        var snapshot = Snapshot<A, alloc>.build(name, self.policy.*, global_start, text)!;
         snapshot.previous = self.names.get(key);
         self.files.try_push(snapshot)!;
+        self.next_global.* = global_start + units;
 
         -- If the name table cannot grow, remove and drop the unpublished snapshot.
         let previous = self.names.insert(key, id)! {
             _ as err => {
+                self.next_global.* = global_start;
                 let abandoned = self.files.pop();
                 return error err;
             },
@@ -248,11 +355,82 @@ where
         file.text.as_str()
     }
 
-    pub fn get(*self, span: SourceSpan) -> &self.buffer() ?str {
-        let input? = self.text(span.file) else { return null; }
-        return null while span.start > span.end;
-        return null while span.end > input.len() or not input.is_char_boundary(span.start.as(u64)) or not input.is_char_boundary(span.end.as(u64));
-        input.slice(span.start.as(u64), span.end.as(u64))
+    pub fn slice_bytes(*self, id: FileId, start: usize, end: usize) -> &self.buffer() ?str {
+        let input? = self.text(id) else { return null; }
+        return null while start > end;
+        return null while end > input.len() or not input.is_char_boundary(start.as(u64)) or not input.is_char_boundary(end.as(u64));
+        input.slice(start.as(u64), end.as(u64))
+    }
+
+    pub fn global_range_for(*self, id: FileId, start: usize, end: usize) -> ?Tuple<u64, u64> {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        return null while start > end or end > file.text.len();
+        let len = (end - start).as(u64);
+        let gstart = file.global_start.* + start.as(u64);
+        return null while len > MAX_SPAN_LEN or gstart >= MAX_VIRTUAL_ADDR or gstart + len > MAX_VIRTUAL_ADDR;
+        (gstart, len)
+    }
+
+    pub fn resolve_coords(*self, gstart: u64, glen: u64) -> ?Tuple<FileId, usize, usize> {
+        return null while self.files.is_empty() or gstart >= MAX_VIRTUAL_ADDR or glen > MAX_SPAN_LEN;
+        var low = 0usize;
+        var high = self.files.len();
+        while low + 1usize < high {
+            let mid = low + (high - low) / 2usize;
+            let f? = self.files.get_ref(mid) else { return null; }
+            if f.global_start.* <= gstart {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let file? = self.files.get_ref(low) else { return null; }
+        let base = file.global_start.*;
+        return null while gstart < base;
+        let local_start = gstart - base;
+        let local_end = local_start + glen;
+        return null while local_end > file.text.len().as(u64);
+        (FileId { raw: low.as(u32) }, local_start.as(usize), local_end.as(usize))
+    }
+
+    pub fn resolve_str(*self, gstart: u64, glen: u64) -> &self.buffer() ?str {
+        let (file, start, end) = self.resolve_coords(gstart, glen)?;
+        self.slice_bytes(file, start, end)
+    }
+
+    pub fn span(*self, id: FileId, start: usize, end: usize) -> ?GlobalSpan<span_map>
+    where
+        quote span_map: *SourceMap,
+        requires Id<span_map> == Id<self>,
+    {
+        let (gstart, len) = self.global_range_for(id, start, end)?;
+        GlobalSpan<span_map>.from_raw_parts(gstart, len)
+    }
+
+    pub fn get_file(*self, span: SourceSpan<span_map, file>) -> &self.buffer() ?str
+    where
+        quote span_map: *SourceMap,
+        quote file: FileId,
+        requires Id<span_map> == Id<self>,
+    {
+        let (start, end) = span.byte_range()?;
+        self.slice_bytes(file, start, end)
+    }
+
+    pub fn resolve_span(*self, span: GlobalSpan<span_map>) -> ?Tuple<FileId, usize, usize>
+    where
+        quote span_map: *SourceMap,
+        requires Id<span_map> == Id<self>,
+    {
+        self.resolve_coords(span.global_start(), span.len_bytes().as(u64))
+    }
+
+    pub fn get(*self, span: GlobalSpan<span_map>) -> &self.buffer() ?str
+    where
+        quote span_map: *SourceMap,
+        requires Id<span_map> == Id<self>,
+    {
+        self.resolve_str(span.global_start(), span.len_bytes().as(u64))
     }
 
     pub fn display_offset(*self, id: FileId) -> ?usize {
@@ -284,7 +462,7 @@ where
 
     pub fn line_text(*self, id: FileId, index: usize) -> &self.buffer() ?str {
         let row? = self.line(id, index) else { return null; }
-        self.get(SourceSpan { file: id, start: row.byte_start, end: row.byte_end })
+        self.slice_bytes(id, row.byte_start, row.byte_end)
     }
 
     pub fn line_index(*self, id: FileId, scalar: usize) -> ?usize {
@@ -303,7 +481,7 @@ where
         if row.byte_end - row.byte_start == row.char_end - row.char_start {
             return row.char_start + (byte - row.byte_start);
         }
-        let prefix? = self.get(SourceSpan { file: id, start: row.byte_start, end: byte }) else { return null; }
+        let prefix? = self.slice_bytes(id, row.byte_start, byte) else { return null; }
         var count = row.char_start;
         for ch in prefix.chars() {
             count += 1usize;
@@ -371,7 +549,7 @@ where
         return null while tab_width == 0usize;
         let index? = self.byte_line_index(id, byte) else { return null; }
         let row? = self.line(id, index) else { return null; }
-        let prefix? = self.get(SourceSpan { file: id, start: row.byte_start, end: byte }) else { return null; }
+        let prefix? = self.slice_bytes(id, row.byte_start, byte) else { return null; }
         var column = 0usize;
         for ch in prefix.chars() {
             let width = if ch == '\t' { tab_width - column % tab_width } else { scalar_width(ch) }

@@ -1,5 +1,5 @@
-use source_map.{FileId, SourceMap, SourceSpan}
-use std.mem.Allocator;
+use source_map.{FileId, GlobalSpan, SourceMap}
+use std.mem.{Allocator, Id}
 use std.prelude.*;
 use style.{Color, ColorMode}
 
@@ -102,15 +102,24 @@ pub struct Label {
 derive Clone, Copy, Eq, Debug for Label;
 
 impl Label {
-    -- SourceSpan always indexes bytes. Select IndexType.byte when rendering it.
+    -- GlobalSpan always indexes bytes. Select IndexType.byte when rendering it.
     pub fn from_span(
-        span: SourceSpan,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        span: GlobalSpan<span_map>,
         .message: ?str = null,
         .color: Color = Color.plain,
         .order: i32 = 0i32,
         .priority: i32 = 0i32,
-    ) -> &message Self {
-        Label { file: span.file, start: span.start, end: span.end, message: message, color: color, order: order, priority: priority }
+    ) -> &message ?Self
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        quote span_map: *SourceMap,
+        requires Id<span_map> == Id<sources>,
+    {
+        let (file, start, end) = sources.resolve_span(span)?;
+        Label { file: file, start: start, end: end, message: message, color: color, order: order, priority: priority }
     }
 
     pub fn inclusive(
@@ -135,7 +144,7 @@ impl Label {
     {
         return false while self.start > self.end;
         if units == .byte {
-            sources.get(SourceSpan { file: self.file, start: self.start, end: self.end }).is_some()
+            sources.slice_bytes(self.file, self.start, self.end).is_some()
         } else {
             let limit? = sources.char_count(self.file) else { return false; }
             self.end <= limit

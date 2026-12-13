@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Display}
 use model.{Code, Config, Kind, Label, Location, Report}
-use source_map.{FileId, SourceMap}
+use source_map.{FileId, GlobalSpan, SourceMap, SourceSpan}
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use style.{Color, ColorGenerator, ColorMode, Paint, Stream}
@@ -217,6 +217,19 @@ test fixed_allocator {
     expect(fba.live_allocations() == 0usize);
 }
 
+test label_from_snapshot_span {
+    var map = SourceMap<>.new();
+    let a = map.add("sample", "abc");
+    let point = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
+    let eof? = point.global() else { fail() }
+    let b = map.add("sample", "new");
+    let label? = Label.from_span(map.ref, eof) else { fail() }
+    expect(label.file == a and label.file != b);
+    expect(label.start == 3usize and label.end == 3usize);
+    let overrun = GlobalSpan<map.ref> { start: 2u34, len: 2u30 }
+    expect(Label.from_span(map.ref, overrun) == null);
+}
+
 test spans_and_recovery {
     var map = SourceMap<>.new();
     let file = map.add("file", "水");
@@ -226,7 +239,8 @@ test spans_and_recovery {
     expect(Label.inclusive(file, 0usize, usize.MAX).is_none());
     let valid? = Label.inclusive(file, 0usize, 2usize, .message = "ok") else { fail() }
     expect(valid.is_valid(map.ref, .byte));
-    let other = Label.from_span(source_map.SourceSpan { file: file, start: 0usize, end: 3usize }, .message = "ok");
+    let sp? = map.span<map.ref>(file, 0usize, 3usize) else { fail() }
+    let other? = Label.from_span(map.ref, sp, .message = "ok") else { fail() }
     expect(valid == other);
     let labels =
         [
