@@ -1,0 +1,643 @@
+//! Structural term digests shared by declaration elaboration and native lowering.
+//! A digest supplies deterministic order. Equality remains the identity of the
+//! complete interned term in the current semantic pool.
+
+use crate::{DeclId, Fcu, GlobalRuntimeId, GlobalRuntimeOrigin, RuntimeEnvId, SymId, TermId};
+use flurry_hash::Sha256;
+use semantic_pool::TermData;
+use smallvec::SmallVec;
+
+/// Feed a `DeclId`-renumbering-invariant identifier for `decl` into `hasher`.
+pub fn hash_decl_canonical(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256) {
+    if let Some(path) = fcu.cold_meta.decl_path(decl) {
+        hasher.update_u8(1);
+        hasher.update_str(&path);
+    } else if let Some(m) = fcu.decls.meta(decl) {
+        hasher.update_u8(2);
+        hasher.update(&m.stable_hash.0);
+    } else {
+        hasher.update_u8(0);
+        hasher.update_u32(decl.0);
+    }
+}
+
+enum Part {
+    Term(TermId),
+    Decl(DeclId),
+    GlobalLabel(Box<str>),
+    Symbol(SymId),
+    Byte(u8),
+    Word(u32),
+    Wide(u64),
+    BeginMember,
+    EndMember,
+    EndRow(usize),
+}
+
+type Work = SmallVec<[Part; 16]>;
+
+/// Walk the structural encoding with an explicit work list. No depth marker
+/// substitutes for the identity of a descendant. Nested unordered rows sort
+/// complete member digests without recursing on the native stack.
+pub fn hash_term_canonical(fcu: &Fcu, term: TermId, hasher: &mut Sha256) {
+    let mut work = Work::new();
+    work.push(Part::Term(term));
+    hash_parts(fcu, work, hasher);
+}
+
+fn hash_parts(fcu: &Fcu, mut work: Work, hasher: &mut Sha256) {
+    work.reverse();
+    let mut outer: Vec<Sha256> = Vec::new();
+    let mut members: SmallVec<[[u8; 32]; 4]> = SmallVec::new();
+    while let Some(part) = work.pop() {
+        match part {
+            Part::Term(term) => {
+                let start = work.len();
+                expand_term(fcu, term, &mut work);
+                work[start..].reverse();
+            }
+            Part::Decl(d) => hash_decl_canonical(fcu, d, hasher),
+            Part::GlobalLabel(label) => hasher.update_str(&label),
+            Part::Symbol(s) => hasher.update_str(fcu.pool.sym_str(s)),
+            Part::Byte(n) => hasher.update_u8(n),
+            Part::Word(n) => hasher.update_u32(n),
+            Part::Wide(n) => hasher.update_u64(n),
+            Part::BeginMember => outer.push(std::mem::replace(hasher, Sha256::new())),
+            Part::EndMember => {
+                let parent = outer.pop().expect("paired row member");
+                members.push(std::mem::replace(hasher, parent).finalize());
+            }
+            Part::EndRow(n) => {
+                let start = members.len() - n;
+                members[start..].sort_unstable();
+                for digest in members.drain(start..) {
+                    hasher.update(&digest);
+                }
+            }
+        }
+    }
+}
+
+fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
+    let pool = &fcu.pool;
+    match pool.view(term) {
+        TermData::Nominal { decl, args } => {
+            work.push(Part::Byte(10));
+            work.push(Part::Decl(decl));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::NormalForm { head, args, sort } => {
+            work.push(Part::Byte(11));
+            work.push(Part::Decl(head));
+            work.push(Part::Byte(sort as u8));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::Tuple(items) => {
+            work.push(Part::Byte(12));
+            work.push(Part::Word(items.len() as u32));
+            for it in items {
+                work.push(Part::Term(it));
+            }
+        }
+        TermData::Pointer(inner) => {
+            work.push(Part::Byte(13));
+            work.push(Part::Term(inner));
+        }
+        TermData::Optional(inner) => {
+            work.push(Part::Byte(14));
+            work.push(Part::Term(inner));
+        }
+        TermData::Lift(inner) => {
+            work.push(Part::Byte(15));
+            work.push(Part::Term(inner));
+        }
+        TermData::ErrorResult { errors, result } => {
+            work.push(Part::Byte(16));
+            let n = errors.len();
+            work.push(Part::Word(n as u32));
+            for e in errors {
+                work.extend([Part::BeginMember, Part::Term(e), Part::EndMember]);
+            }
+            work.push(Part::EndRow(n));
+            work.push(Part::Term(result));
+        }
+        TermData::Computation { effects, result } => {
+            work.push(Part::Byte(17));
+            work.push(Part::Word(effects.len() as u32));
+            for e in effects {
+                work.push(Part::Decl(e.decl));
+                work.push(Part::Word(e.args.len() as u32));
+                for a in e.args {
+                    work.push(Part::Term(a));
+                }
+            }
+            work.push(Part::Term(result));
+        }
+        TermData::Rigid { decl, sort } => {
+            work.push(Part::Byte(18));
+            work.push(Part::Decl(decl));
+            work.push(Part::Byte(sort as u8));
+        }
+        TermData::ValFunction { decl, args } => {
+            work.push(Part::Byte(19));
+            work.push(Part::Decl(decl));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::ValSymbol(s) => {
+            work.push(Part::Byte(20));
+            work.push(Part::Symbol(s));
+        }
+        TermData::ValString(s) => {
+            work.push(Part::Byte(21));
+            work.push(Part::Symbol(s));
+        }
+        TermData::ValTuple(items) => {
+            work.push(Part::Byte(22));
+            work.push(Part::Word(items.len() as u32));
+            for it in items {
+                work.push(Part::Term(it));
+            }
+        }
+        TermData::ValNominal {
+            ty,
+            variant,
+            fields,
+        } => {
+            work.push(Part::Byte(23));
+            work.push(Part::Term(ty));
+            work.push(Part::Word(variant.unwrap_or(u32::MAX)));
+            work.push(Part::Word(fields.len() as u32));
+            for f in fields {
+                work.push(Part::Term(f));
+            }
+        }
+        TermData::ValOptional { ty, value } => {
+            work.push(Part::Byte(25));
+            work.push(Part::Term(ty));
+            if let Some(v) = value {
+                work.push(Part::Byte(1));
+                work.push(Part::Term(v));
+            } else {
+                work.push(Part::Byte(0));
+            }
+        }
+        TermData::TraitObject { interface, args } => {
+            work.push(Part::Byte(26));
+            work.push(Part::Decl(interface));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            work.push(Part::Byte(27));
+            work.push(Part::Word(environment.len() as u32));
+            for e in environment {
+                work.push(Part::Term(e));
+            }
+            work.push(Part::Term(signature));
+        }
+        TermData::Function { params, result, .. } => {
+            work.push(Part::Byte(28));
+            work.push(Part::Word(params.len() as u32));
+            for p in params {
+                work.push(Part::Byte(p.sort as u8));
+                work.push(Part::Term(p.ty));
+            }
+            work.push(Part::Term(result));
+        }
+        TermData::UnsafeFunction(inner) => {
+            work.push(Part::Byte(54));
+            work.push(Part::Term(inner));
+        }
+        TermData::RefinedTrait {
+            base,
+            interface,
+            args,
+        } => {
+            work.push(Part::Byte(56));
+            work.push(Part::Term(base));
+            work.push(Part::Decl(interface));
+            work.push(Part::Word(args.len() as u32));
+            work.extend(args.into_iter().map(Part::Term));
+        }
+        TermData::PureFunction(inner) => {
+            work.push(Part::Byte(29));
+            work.push(Part::Term(inner));
+        }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            work.push(Part::Byte(55));
+            work.push(Part::Byte(abi as u8));
+            work.push(Part::Byte(u8::from(variadic)));
+            work.push(Part::Term(inner));
+        }
+        TermData::ComptimeCall {
+            decl,
+            ty,
+            type_args,
+            args,
+        } => {
+            work.push(Part::Byte(30));
+            work.push(Part::Decl(decl));
+            work.push(Part::Term(ty));
+            work.push(Part::Word(type_args.len() as u32));
+            for a in type_args {
+                work.push(Part::Term(a));
+            }
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::RuntimeGlobal(gid) => {
+            work.push(Part::Byte(31));
+            hash_global_runtime_canonical(fcu, gid, work);
+        }
+        TermData::ValListConcat { ty, parts } => {
+            work.push(Part::Byte(32));
+            work.push(Part::Term(ty));
+            work.push(Part::Word(parts.len() as u32));
+            for p in parts {
+                work.push(Part::Term(p));
+            }
+        }
+        TermData::Record(fields) => {
+            work.push(Part::Byte(33));
+            work.push(Part::Word(fields.len() as u32));
+            for (s, t) in fields {
+                work.push(Part::Symbol(s));
+                work.push(Part::Term(t));
+            }
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            work.push(Part::Byte(34));
+            work.push(Part::Term(errors));
+            work.push(Part::Term(result));
+        }
+        TermData::ContextualClosure { context, signature } => {
+            work.push(Part::Byte(35));
+            work.push(Part::Term(context));
+            work.push(Part::Term(signature));
+        }
+        TermData::ClosureContextValue(items) => {
+            work.push(Part::Byte(36));
+            work.push(Part::Word(items.len() as u32));
+            for it in items {
+                work.push(Part::Term(it));
+            }
+        }
+        TermData::FieldType { subject, field } => {
+            work.push(Part::Byte(37));
+            work.push(Part::Term(subject));
+            work.push(Part::Term(field));
+        }
+        TermData::VariantFieldType {
+            subject,
+            variant,
+            field,
+        } => {
+            work.push(Part::Byte(38));
+            work.push(Part::Term(subject));
+            work.push(Part::Term(variant));
+            work.push(Part::Term(field));
+        }
+        TermData::TupleAppend { tuple, element } => {
+            work.push(Part::Byte(39));
+            work.push(Part::Term(tuple));
+            work.push(Part::Term(element));
+        }
+        TermData::AssociatedType {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            work.push(Part::Byte(40));
+            work.push(Part::Decl(interface));
+            work.push(Part::Decl(member));
+            work.push(Part::Term(subject));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::AssociatedValue {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            work.push(Part::Byte(41));
+            work.push(Part::Decl(interface));
+            work.push(Part::Decl(member));
+            work.push(Part::Term(subject));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::AssociatedTypeCall {
+            interface,
+            member,
+            subject,
+            args,
+            call_args,
+        } => {
+            work.push(Part::Byte(42));
+            work.push(Part::Decl(interface));
+            work.push(Part::Decl(member));
+            work.push(Part::Term(subject));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+            work.push(Part::Word(call_args.len() as u32));
+            for a in call_args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::ComptimeFunction(inner) => {
+            work.push(Part::Byte(43));
+            work.push(Part::Term(inner));
+        }
+        TermData::ValRecord(fields) => {
+            work.push(Part::Byte(44));
+            work.push(Part::Word(fields.len() as u32));
+            for (s, t) in fields {
+                work.push(Part::Symbol(s));
+                work.push(Part::Term(t));
+            }
+        }
+        TermData::ValError { ty, label, value } => {
+            work.push(Part::Byte(45));
+            work.push(Part::Term(ty));
+            if let Some(l) = label {
+                work.push(Part::Byte(1));
+                work.push(Part::Term(l));
+            } else {
+                work.push(Part::Byte(0));
+            }
+            work.push(Part::Term(value));
+        }
+        TermData::ValMethod {
+            interface,
+            member,
+            subject,
+            interface_args,
+            method_args,
+        } => {
+            work.push(Part::Byte(46));
+            work.push(Part::Decl(interface));
+            work.push(Part::Decl(member));
+            work.push(Part::Term(subject));
+            work.push(Part::Word(interface_args.len() as u32));
+            for a in interface_args {
+                work.push(Part::Term(a));
+            }
+            work.push(Part::Word(method_args.len() as u32));
+            for a in method_args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::ValClosureSnapshot { factory, args } => {
+            work.push(Part::Byte(47));
+            work.push(Part::Decl(factory));
+            work.push(Part::Word(args.len() as u32));
+            for a in args {
+                work.push(Part::Term(a));
+            }
+        }
+        TermData::NormalFormFunction {
+            inner,
+            collector_index,
+        } => {
+            work.push(Part::Byte(48));
+            work.push(Part::Term(inner));
+            work.push(Part::Word(collector_index.unwrap_or(u32::MAX)));
+        }
+        TermData::CodeExpr { context, result } => {
+            work.push(Part::Byte(49));
+            work.push(Part::Word(context.len() as u32));
+            for (s, t) in context {
+                work.push(Part::Symbol(s));
+                work.push(Part::Term(t));
+            }
+            work.push(Part::Term(result));
+        }
+        TermData::CodePattern { subject, context } => {
+            work.push(Part::Byte(50));
+            work.push(Part::Term(subject));
+            work.push(Part::Word(context.len() as u32));
+            for (s, t) in context {
+                work.push(Part::Symbol(s));
+                work.push(Part::Term(t));
+            }
+        }
+        TermData::RuntimeField { base, field_index } => {
+            work.push(Part::Byte(51));
+            work.push(Part::Term(base));
+            work.push(Part::Word(field_index));
+        }
+        TermData::TypeCore { holes, body } => {
+            work.push(Part::Byte(52));
+            work.push(Part::Word(holes.len() as u32));
+            for h in holes {
+                work.push(Part::Byte(h.sort as u8));
+                work.push(Part::Term(h.ty));
+            }
+            work.push(Part::Term(body));
+        }
+        TermData::ValClosure {
+            ty,
+            body_sexpr,
+            captures,
+        } => {
+            work.push(Part::Byte(53));
+            work.push(Part::Term(ty));
+            work.push(Part::Symbol(body_sexpr));
+            work.push(Part::Word(captures.len() as u32));
+            for c in captures {
+                work.push(Part::Term(c));
+            }
+        }
+        _ => {
+            work.push(Part::Byte(1));
+            work.push(Part::Wide(pool.stable_hash(term)));
+        }
+    }
+}
+
+/// Feed a `GlobalRuntimeId`-numbering-invariant identifier into `hasher`.
+fn hash_global_runtime_canonical(fcu: &Fcu, gid: GlobalRuntimeId, work: &mut Work) {
+    if let Some(origin) = fcu.runtime_origins.origin(gid) {
+        match origin {
+            GlobalRuntimeOrigin::DefaultAllocator => {
+                work.push(Part::Byte(1));
+                return;
+            }
+            GlobalRuntimeOrigin::StaticAddr(d) => {
+                work.push(Part::Byte(2));
+                work.push(Part::Decl(d));
+                return;
+            }
+            GlobalRuntimeOrigin::ConstAddr { decl, ty } => {
+                work.push(Part::Byte(3));
+                work.push(Part::Decl(decl));
+                work.push(Part::Term(ty));
+                return;
+            }
+        }
+    }
+    if let Some(desc) = fcu.pool.global_runtime_info(gid) {
+        if desc.label == "std.mem.DefaultAllocator.default" {
+            work.push(Part::Byte(1));
+        } else {
+            work.push(Part::Byte(4));
+            work.push(Part::GlobalLabel(desc.label.into_boxed_str()));
+            work.push(Part::Decl(desc.owner));
+            work.push(Part::Word(desc.field_path.len() as u32));
+            for &f in &desc.field_path {
+                work.push(Part::Word(f));
+            }
+        }
+    } else {
+        work.push(Part::Byte(5));
+        work.push(Part::Word(gid.0));
+    }
+}
+
+/// Canonical 64-bit structural digest of `term`, invariant to `DeclId`/`SymId`/lane numbering.
+pub fn hash_term_canonical_u64(fcu: &Fcu, term: TermId) -> u64 {
+    let mut h = Sha256::new();
+    hash_term_canonical(fcu, term, &mut h);
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Deterministic non-zero 128-bit canonical type identity encoded as two `u64` words `(lo, hi)`.
+/// Used as the 8-byte-aligned `[2 x i64]` tag for open/erased error rows (`(0, 0)` is reserved for `Ok`).
+pub fn hash_term_canonical_u64x2(fcu: &Fcu, term: TermId) -> (u64, u64) {
+    let mut h = Sha256::new();
+    hash_term_canonical(fcu, term, &mut h);
+    let d = h.finalize();
+    let mut lo = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+    let hi = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+    if lo == 0 && hi == 0 {
+        lo = 1;
+    }
+    (lo, hi)
+}
+
+/// Feed a `DeclId`-invariant structural encoding of `env` into `hasher`.
+pub fn hash_runtime_env_canonical(fcu: &Fcu, env: RuntimeEnvId, hasher: &mut Sha256) {
+    if env.is_empty() {
+        hasher.update_u8(0);
+        return;
+    }
+    hasher.update_u8(1);
+    let atoms = fcu.pool.env_atoms(env);
+    hasher.update_u32(atoms.len() as u32);
+    for atom in atoms {
+        match atom.as_entry() {
+            semantic_pool::RuntimeAtomKind::Local { owner, slot } => {
+                hasher.update_u8(1);
+                hash_decl_canonical(fcu, DeclId(owner), hasher);
+                hasher.update_u32(slot);
+            }
+            semantic_pool::RuntimeAtomKind::Global(gid) => {
+                hasher.update_u8(2);
+                let mut work = Work::new();
+                hash_global_runtime_canonical(fcu, gid, &mut work);
+                hash_parts(fcu, work, hasher);
+            }
+            semantic_pool::RuntimeAtomKind::Rigid(d) => {
+                hasher.update_u8(3);
+                hash_decl_canonical(fcu, d, hasher);
+            }
+            _ => {
+                hasher.update_u8(4);
+                hasher.update_u32(atom.kind);
+                hasher.update_u32(atom.payload_a);
+                hasher.update_u32(atom.payload_b);
+            }
+        }
+    }
+}
+
+/// Preserve the established first-word ordering while consulting the rest
+/// of the digest on a tie. Consumers must compare terms for membership.
+pub fn error_order_key(fcu: &Fcu, term: TermId) -> [u64; 4] {
+    let mut h = Sha256::new();
+    hash_term_canonical(fcu, term, &mut h);
+    let bytes = h.finalize();
+    std::array::from_fn(|i| u64::from_le_bytes(bytes[i * 8..][..8].try_into().unwrap()))
+}
+
+// Structural hashing must not silently replace a deep descendant with a
+// sentinel or conflate distinct function wrappers.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ThreadId;
+    use semantic_pool::TermKey;
+
+    #[test]
+    fn nested_error_member_identity_survives_qualifiers_and_deep_types() {
+        let fcu = Fcu::new(1);
+        let intern = |key| fcu.pool.intern_term(ThreadId::MAIN, &key);
+        let signature = intern(TermKey::Function {
+            params: &[],
+            result: TermId::U8,
+        });
+        let pure = intern(TermKey::PureFunction(signature));
+        let unsafe_fn = intern(TermKey::UnsafeFunction(signature));
+        assert_ne!(
+            error_order_key(&fcu, pure),
+            error_order_key(&fcu, unsafe_fn)
+        );
+        let mut a = TermId::U8;
+        let mut b = TermId::U32;
+        for _ in 0..4096 {
+            a = intern(TermKey::Pointer(a));
+            b = intern(TermKey::Pointer(b));
+        }
+        assert_ne!(
+            hash_term_canonical_u64x2(&fcu, a),
+            hash_term_canonical_u64x2(&fcu, b)
+        );
+
+        let row = |errors: &[TermId]| {
+            fcu.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::ErrorResult {
+                    errors,
+                    result: TermId::U8,
+                },
+            )
+        };
+        assert_eq!(
+            error_order_key(&fcu, row(&[pure, unsafe_fn])),
+            error_order_key(&fcu, row(&[unsafe_fn, pure]))
+        );
+        assert_ne!(
+            error_order_key(&fcu, row(&[a, pure])),
+            error_order_key(&fcu, row(&[b, pure]))
+        );
+    }
+}

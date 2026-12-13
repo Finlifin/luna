@@ -4,6 +4,8 @@
 //! Never uses `RandomState`; produces identical digests across processes, thread counts,
 //! and runs.
 
+pub mod term;
+
 use flurry_hash::Sha256;
 
 const SECRET0: u64 = 0xa076_1d64_78bd_642f;

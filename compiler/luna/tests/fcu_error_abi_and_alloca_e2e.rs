@@ -270,3 +270,136 @@ fn main_returning_compact_error_result_sets_exit_code() {
     let err_out = Command::new(&err_bin).output().expect("run err main");
     assert_eq!(err_out.status.code(), Some(1));
 }
+
+#[test]
+fn generic_error_handlers_use_the_complete_instance_after_widening() {
+    let dir = temp_case_dir("generic_labels");
+    let src = dir.join("main.fl");
+    let source = r#"enum RouteErr
+where T: Type
+{
+    Rejected,
+}
+enum OtherErr { Empty }
+typealias Checked = pure fn(u8) -> u8;
+typealias Unchecked = unsafe fn(u8) -> u8;
+
+fn make(flag: bool) -> ![RouteErr<Checked>, RouteErr<Unchecked>] i32 {
+    if flag { return error RouteErr<Checked>.Rejected; }
+    error RouteErr<Unchecked>.Rejected
+}
+
+fn widen(flag: bool) -> ![RouteErr<Unchecked>, OtherErr, RouteErr<Checked>] i32 {
+    make(flag)
+}
+
+fn classify(flag: bool) -> i32 {
+    widen(flag)! {
+        RouteErr<Unchecked>.Rejected => 2i32,
+        RouteErr<Checked>.Rejected => 1i32,
+        OtherErr.Empty => 3i32,
+    }
+}
+
+fn main() -> i32 {
+    classify(true) * 10i32 + classify(false)
+}
+"#;
+    let payload = r#"enum RouteErr
+where T: Type
+{
+    Rejected(T),
+}
+typealias Big = u32;
+typealias Byte = u8;
+
+fn make(flag: bool) -> ![RouteErr<Byte>, RouteErr<Big>] i32 {
+    if flag { return error RouteErr<Byte>.Rejected(1u8); }
+    error RouteErr<Big>.Rejected(2u32)
+}
+fn classify(flag: bool) -> i32 {
+    make(flag)! {
+        RouteErr<Big>.Rejected(x) => x.as(i32),
+        RouteErr<Byte>.Rejected(x) => x.as(i32),
+    }
+}
+
+fn main() -> i32 {
+    classify(true) * 10i32 + classify(false)
+}
+"#;
+    let deep = source
+        .replace("pure fn(u8) -> u8", &format!("{}u8", "*".repeat(32)))
+        .replace("unsafe fn(u8) -> u8", &format!("{}u32", "*".repeat(32)));
+    let second = source.replace(
+        "RouteErr<Checked>.Rejected => 1i32,\n        OtherErr.Empty => 3i32,",
+        "_ => 1i32,",
+    );
+    for program in [source, &deep, &second, payload] {
+        fs::write(&src, program).unwrap();
+        for opt_level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+            let bin = dir.join("generic");
+            build_path_fcu(
+                &src,
+                &sysroot_dir(),
+                shared_cache_dir(),
+                &bin,
+                FcuBuildOptions {
+                    opt_level,
+                    lto_mode: LtoMode::None,
+                    jobs: 2,
+                    verify_modules: true,
+                    ..FcuBuildOptions::default()
+                },
+            )
+            .unwrap();
+            let out = Command::new(&bin).output().unwrap();
+            assert_eq!(out.status.code(), Some(12), "{opt_level:?}: {program}");
+        }
+    }
+}
+
+#[test]
+fn error_coverage_rejects_missing_foreign_and_ambiguous_instances() {
+    let dir = temp_case_dir("generic_labels_rejected");
+    let src = dir.join("main.fl");
+    let source = r#"enum RouteErr
+where T: Type
+{
+    Rejected,
+}
+
+fn make(flag: bool) -> ![RouteErr<u8>, RouteErr<u32>] i32 {
+    if flag { return error RouteErr<u8>.Rejected; }
+    error RouteErr<u32>.Rejected
+}
+
+fn classify(flag: bool) -> i32 {
+    make(flag)! {
+        RouteErr.Rejected => 1i32,
+        _ => 2i32,
+    }
+}
+fn main() -> i32 {
+    classify(true) * 10i32 + classify(false)
+}
+"#;
+    let duplicate = source
+        .replace("RouteErr.Rejected", "RouteErr<u8>.Rejected")
+        .replace("_ =>", "RouteErr<u8>.Rejected =>");
+    let foreign = source.replace("RouteErr.Rejected", "RouteErr<u64>.Rejected");
+    for (program, code, expected) in [
+        (source, "E2243", "ambiguous"),
+        (&foreign, "E2243", "RouteErr<u64>"),
+        (&duplicate, "E2244", "RouteErr<u32>.Rejected"),
+    ] {
+        fs::write(&src, program).unwrap();
+        let report =
+            luna::fcu_driver::check_path_fcu(&src, &sysroot_dir(), shared_cache_dir(), 2).unwrap();
+        let message = report.diagnostics.join("\n");
+        assert!(
+            message.contains(code) && message.contains(expected),
+            "{message}"
+        );
+    }
+}
