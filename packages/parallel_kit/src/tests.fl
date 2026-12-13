@@ -51,6 +51,11 @@ test close_and_empty {
     check(pool.run(TaskGroup<Add>.new()).unwrap().completed() == 0usize);
     pool.close().unwrap();
     check(pool.run(TaskGroup<Add>.new()) matches error PoolErr.Closed);
+    let counter = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let output = counter.ref;
+    check(pool.parallel_for(1usize, 5usize, |i| Add { target: replicate(output), value: i }) matches error PoolErr.Closed);
+    check(counter.as_ptr().load(AtomicOrdering.acquire) == 0usize);
+    check(counter.strong_count() == 1usize);
     pool.close().unwrap();
 }
 
@@ -226,6 +231,7 @@ test tracked_pool {
         }
         check(stats.completed() == 16usize);
         check(arena.live() > 0usize);
+        check(pool.parallel_for(6usize, 2usize, |i| Add { target: replicate(output), value: i }) matches error PoolErr.InvalidRange);
         check(pool.parallel_for(0usize, 1024usize, |i| Add { target: replicate(output), value: i }) matches error AllocErr.OutOfMemory);
         check(target.strong_count() == 1usize);
     }

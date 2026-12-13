@@ -63,8 +63,7 @@ where
     pub fn new(workers: usize) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
         inline if is_default_allocator(alloc) {
             Self.try_new(workers)! {
-                AllocErr.OutOfMemory or AllocErr.InvalidLayout => std.process.abort(),
-                _ as e => return error e,
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
             Self.try_new(workers)
@@ -92,8 +91,7 @@ where
     ) -> !DecideAllocErr(alloc) !PoolErr GroupStats where c: Type.vars.Closure {
         inline if is_default_allocator(alloc) {
             self.try_parallel_for(start, end, make)! {
-                AllocErr.OutOfMemory or AllocErr.InvalidLayout => std.process.abort(),
-                _ as e => return error e,
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
             self.try_parallel_for(start, end, make)
