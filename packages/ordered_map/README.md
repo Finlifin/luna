@@ -10,4 +10,4 @@ let previous = names.insert(42usize, 3usize);
 let first = names.key_at(0usize);
 ```
 
-在仓库根目录运行 `./target/boot-luna test packages/ordered_map --sysroot library`。
+在仓库根目录运行 `luna test packages/ordered_map --sysroot library`。
