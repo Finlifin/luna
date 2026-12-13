@@ -2,8 +2,9 @@
     Window input event model, `^attrs.packed.bit KeyModifiers`, and high-rate
     pointer `InputResampler` aligned to display VSync presentation timestamps.
 -}
-use silver_layout.{Vec2, f32_clamp};
-use std.collections.Vec;
+use silver_layout.Vec2;
+use std.collections.VecDeque;
+use std.mem.{AllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub enum PointerButton {
@@ -47,14 +48,7 @@ derive Clone, Copy, Eq for KeyModifiers;
 
 impl KeyModifiers {
     pub pure fn none() -> Self {
-        KeyModifiers {
-            shift: false,
-            ctrl: false,
-            alt: false,
-            super_key: false,
-            caps_lock: false,
-            num_lock: false,
-        }
+        KeyModifiers { shift: false, ctrl: false, alt: false, super_key: false, caps_lock: false, num_lock: false }
     }
 }
 
@@ -72,23 +66,23 @@ derive Clone, Copy, Debug for PointerSample;
     without micro-stutter.
 -}
 pub struct InputResampler {
-    samples: Vec<PointerSample>,
-    max_samples: usize,
+    samples: VecDeque<PointerSample>,
 }
 
 impl InputResampler {
     pub fn new() -> Self {
-        InputResampler {
-            samples: Vec<PointerSample>.new(),
-            max_samples: 32usize,
-        }
+        InputResampler { samples: VecDeque<PointerSample>.new() }
     }
 
     pub fn push_sample(*self, sample: PointerSample) {
-        if self.samples.len() >= self.max_samples.* {
-            let _ = self.samples.remove(0usize);
+        deliver_alloc<DefaultAllocator.default>(self.try_push_sample(sample))
+    }
+
+    pub fn try_push_sample(*self, sample: PointerSample) -> !AllocErr void {
+        if self.samples.len() == 32 {
+            let _ = self.samples.pop_front();
         }
-        self.samples.push(sample);
+        self.samples.push_back(sample)
     }
 
     pub fn clear(*self) {
@@ -100,37 +94,28 @@ impl InputResampler {
     }
 
     pub fn resample_at(*self, target_ns: u64) -> ?Vec2 {
-        let n = self.samples.len();
-        if n == 0usize {
-            return null;
-        }
-        if n == 1usize {
-            return self.samples[0usize].*.pos;
-        }
-        let first = self.samples[0usize].*;
-        if target_ns <= first.timestamp_ns {
-            return first.pos;
-        }
-        let last = self.samples[n - 1usize].*;
-        if target_ns >= last.timestamp_ns {
-            return last.pos;
-        }
-        for i in 1usize..n {
-            let a = self.samples[i - 1usize].*;
-            let b = self.samples[i].*;
-            if target_ns >= a.timestamp_ns and target_ns <= b.timestamp_ns {
-                let span = b.timestamp_ns - a.timestamp_ns;
-                if span == 0u64 {
-                    return b.pos;
-                }
-                let t = f32_clamp((target_ns - a.timestamp_ns).as(f32) / span.as(f32), 0.0f32, 1.0f32);
-                return Vec2.new(
-                    a.pos.x + (b.pos.x - a.pos.x) * t,
-                    a.pos.y + (b.pos.y - a.pos.y) * t,
-                );
+        let first? = self.samples.front() else { return null; }
+        return first.pos while target_ns <= first.timestamp_ns;
+        let last? = self.samples.back() else { return null; }
+        return last.pos while target_ns >= last.timestamp_ns;
+
+        -- Samples arrive in time order. Find the adjacent pair around VSync.
+        var lo = 0usize;
+        var hi = self.samples.len() - 1;
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            let sample? = self.samples.get(mid) else { return null; }
+            if target_ns < sample.timestamp_ns {
+                hi = mid;
+            } else {
+                lo = mid;
             }
         }
-        last.pos
+        let a? = self.samples.get(lo) else { return null; }
+        let b? = self.samples.get(hi) else { return null; }
+        let dt = b.timestamp_ns - a.timestamp_ns;
+        let t = (target_ns - a.timestamp_ns).as(f32) / dt.as(f32);
+        Vec2.new(a.pos.x + (b.pos.x - a.pos.x) * t, a.pos.y + (b.pos.y - a.pos.y) * t)
     }
 }
 
