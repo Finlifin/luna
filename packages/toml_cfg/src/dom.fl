@@ -3,23 +3,29 @@
     storage, zero-temp-allocation span-key table operations, typed dotted-path
     queries, and deep table merging.
 -}
-use builtin.fmt.ByteWriter;
 use config.ConfigErr;
 use errors.TomlErr;
 use parser;
-use scan_simd.{bytes_equal_raw, find_byte_from, str_raw_addr}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use types.{
-    TomlArrayData,
-    TomlArrayItem,
-    TomlNode,
-    TomlNodeId,
-    TomlSpan,
-    TomlTableData,
-    TomlTableEntry,
-    parse_path_index_raw,
-    slice_eq_span_u8,
+use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, TomlView}
+
+const MAX_MERGE_DEPTH: usize = 64usize;
+
+fn span_text(slab: str, span: TomlSpan) -> &slab ?str {
+    let end? = span.start().checked_add(span.len()) else { return null; }
+    slab.slice(span.start().as(u64), end.as(u64))
+}
+
+fn path_index(segment: str) -> ?usize {
+    return null while segment.is_empty();
+    var index = 0usize;
+    for byte in segment.bytes() {
+        return null while byte < 0x30u8 or byte > 0x39u8;
+        let tens? = index.checked_mul(10usize) else { return null; }
+        index = tens.checked_add((byte - 0x30u8).as(usize))?;
+    }
+    index
 }
 
 pub struct TomlDoc
@@ -44,15 +50,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn buffer(*self) -> MemoryView { self.string_slab.buffer() }
-    pub fn slab_str(*self) -> &self.string_slab.buffer() str { self.string_slab.as_str() }
+    pub spec fn buffer(*self) -> MemoryView = self.string_slab.buffer();
+    pub fn slab_str(*self) -> &self.string_slab.buffer() str = self.string_slab.as_str();
 
-    pub fn nodes_slice(*self) -> &self.nodes.buffer() Slice<TomlNode> { self.nodes.as_slice() }
-    pub fn raw_bytes_slice(*self) -> &self.raw_bytes.buffer() Slice<u8> { self.raw_bytes.as_slice() }
-    pub fn tables_slice(*self) -> &self.tables.buffer() Slice<TomlTableData> { self.tables.as_slice() }
-    pub fn table_entries_slice(*self) -> &self.table_entries.buffer() Slice<TomlTableEntry> { self.table_entries.as_slice() }
-    pub fn arrays_slice(*self) -> &self.arrays.buffer() Slice<TomlArrayData> { self.arrays.as_slice() }
-    pub fn array_items_slice(*self) -> &self.array_items.buffer() Slice<TomlArrayItem> { self.array_items.as_slice() }
+    pub fn nodes_slice(*self) -> &self.nodes.buffer() Slice<TomlNode> = self.nodes.as_slice();
+    pub fn raw_bytes_slice(*self) -> &self.raw_bytes.buffer() Slice<u8> = self.raw_bytes.as_slice();
+    pub fn tables_slice(*self) -> &self.tables.buffer() Slice<TomlTableData> = self.tables.as_slice();
+    pub fn table_entries_slice(*self) -> &self.table_entries.buffer() Slice<TomlTableEntry> = self.table_entries.as_slice();
+    pub fn arrays_slice(*self) -> &self.arrays.buffer() Slice<TomlArrayData> = self.arrays.as_slice();
+    pub fn array_items_slice(*self) -> &self.array_items.buffer() Slice<TomlArrayItem> = self.array_items.as_slice();
+
+    pub fn new(.input_len: usize = 0usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.new_with_hint(input_len))
+    }
 
     pub fn new_empty() -> !AllocErr Self {
         var doc = TomlDoc<.A = A, .allocator = alloc> {
@@ -64,7 +74,7 @@ where
             arrays: Vec<TomlArrayData, .A = A, .allocator = alloc>.new(),
             array_items: Vec<TomlArrayItem, .A = A, .allocator = alloc>.new(),
             root: TomlNodeId.new(0usize),
-        };
+        }
         let root_id = doc.ref.alloc_table(false, true)!;
         doc.ref.root.* = root_id;
         doc
@@ -79,545 +89,318 @@ where
         doc
     }
 
-    pub fn root_id(*self) -> TomlNodeId { self.root.* }
-    pub fn node(*self, id: TomlNodeId) -> ?TomlNode { self.nodes.get(id.index()) }
+    pub fn root_id(*self) -> TomlNodeId = self.root.*;
+    pub fn node(*self, id: TomlNodeId) -> ?TomlNode = self.nodes.get(id.index());
 
     pub fn push_node(*self, node: TomlNode) -> !AllocErr TomlNodeId {
         let id = TomlNodeId.new(self.nodes.len());
-        self.nodes.push(node)!;
+        self.nodes.try_push(node)!;
         id
     }
 
-    -- Bulk-copies `text` into both `string_slab` and `raw_bytes` via `memcpy`.
+    {-
+        Reserve byte capacity first. If the string allocation fails, neither
+        length changes. Keeping a separate byte view protects UTF-8 validity.
+    -}
     pub fn push_string_slice(*self, text: str) -> !AllocErr TomlSpan {
         let start = self.string_slab.len();
-        let tlen = text.len();
-        if tlen > 0usize {
-            self.string_slab.push_str(text)!;
-            unsafe { self.raw_bytes.write_raw_bytes(str_raw_addr(text), tlen)!; }
-        }
-        TomlSpan.new(start, tlen)
+        let len = text.len();
+        self.raw_bytes.try_reserve(len)!;
+        self.string_slab.push_str(text)!;
+        self.raw_bytes.extend_from_str(text)!;
+        TomlSpan.new(start, len)
     }
 
-    -- Bulk-copies already-validated UTF-8 bytes directly into both slabs.
     pub fn push_utf8_bytes(*self, bytes: Slice<u8>) -> ![AllocErr, TomlErr] TomlSpan {
-        let start = self.string_slab.len();
-        let blen = bytes.len();
-        if blen == 0usize {
-            return TomlSpan.new(start, 0usize);
-        }
-        var tmp = bytes;
-        let text = builtin.text.from_utf8(tmp.ref)! {
+        let text = builtin.text.from_utf8(bytes.ref)! {
             _ => return error TomlErr.InvalidUtf8,
-        };
-        self.string_slab.push_str(text)!;
-        self.raw_bytes.extend_from_slice(bytes)!;
-        TomlSpan.new(start, blen)
+        }
+        self.push_string_slice(text)
     }
 
     pub fn alloc_table(*self, is_inline: bool, defined_explicitly: bool) -> !AllocErr TomlNodeId {
         let tid = self.tables.len();
-        self.tables.push(TomlTableData.new(null, null, 0usize, is_inline, defined_explicitly))!;
+        self.nodes.try_reserve(1usize)!;
+        self.tables.try_push(TomlTableData.new(null, null, 0usize, is_inline, defined_explicitly))!;
         self.push_node(TomlNode.table_val(tid))
     }
 
     pub fn alloc_array(*self, is_array_of_tables: bool) -> !AllocErr TomlNodeId {
         let aid = self.arrays.len();
-        self.arrays.push(TomlArrayData.new(null, null, 0usize, is_array_of_tables))!;
+        self.nodes.try_reserve(1usize)!;
+        self.arrays.try_push(TomlArrayData.new(null, null, 0usize, is_array_of_tables))!;
         self.push_node(TomlNode.array_val(aid))
     }
 
-    pub fn table_data_at(*self, tid: usize) -> ?TomlTableData { self.tables.get(tid) }
-    pub fn set_table_data(*self, tid: usize, data: TomlTableData) { let _ = self.tables.set(tid, data); }
-    pub fn array_data_at(*self, aid: usize) -> ?TomlArrayData { self.arrays.get(aid) }
+    pub fn table_data_at(*self, tid: usize) -> ?TomlTableData = self.tables.get(tid);
 
-    fn table_id_of(*self, table_node: TomlNodeId) -> ?usize {
-        let n = self.node(table_node) match { v? => v, null => return null };
-        n match { .table_val(t) => t, _ => null }
+    pub fn set_table_data(*self, tid: usize, data: TomlTableData) {
+        self.tables[tid].* = data;
     }
 
-    fn array_id_of(*self, array_node: TomlNodeId) -> ?usize {
-        let n = self.node(array_node) match { v? => v, null => return null };
-        n match { .array_val(a) => a, _ => null }
-    }
+    pub fn array_data_at(*self, aid: usize) -> ?TomlArrayData = self.arrays.get(aid);
 
-    fn span_eq_span(*self, a: TomlSpan, b: TomlSpan) -> bool {
-        if a.len() != b.len() {
-            return false;
+    fn table_id_of(*self, id: TomlNodeId) -> ?usize {
+        self.node(id) match {
+            .table_val(t)? => t,
+            _ => null,
         }
-        let raw_sl = self.raw_bytes.as_slice();
-        let base = raw_sl.ref.as_addr();
-        unsafe { bytes_equal_raw(base.wrapping_add(a.start()), base.wrapping_add(b.start()), a.len()) }
     }
 
-    fn span_eq_str(*self, span: TomlSpan, key: str) -> bool {
-        if span.len() != key.len() {
-            return false;
+    fn array_id_of(*self, id: TomlNodeId) -> ?usize {
+        self.node(id) match {
+            .array_val(a)? => a,
+            _ => null,
         }
-        let raw_sl = self.raw_bytes.as_slice();
-        let base = raw_sl.ref.as_addr();
-        unsafe { bytes_equal_raw(base.wrapping_add(span.start()), str_raw_addr(key), span.len()) }
     }
 
-    fn find_table_entry_by_span(*self, tid: usize, key: TomlSpan) -> ?usize {
-        let tdata = self.tables.get(tid) match { t? => t, null => return null };
-        var cur = tdata.head();
+    fn find_entry(*self, tid: usize, key: str) -> ?usize {
+        let slab = self.slab_str();
+        let table = self.tables.get(tid)?;
+        var cur = table.head();
         while cur is idx? do {
-            let entry = self.table_entries.get(idx) match { e? => e, null => break };
-            if self.span_eq_span(entry.key(), key) {
-                return idx;
+            let entry = self.table_entries.get(idx)?;
+            if entry.key().len() == key.len() {
+                return idx while span_text(slab, entry.key())? == key;
             }
             cur = entry.next();
         }
         null
     }
 
-    fn find_table_entry_by_str(*self, tid: usize, key: str) -> ?usize {
-        let tdata = self.tables.get(tid) match { t? => t, null => return null };
-        var cur = tdata.head();
-        while cur is idx? do {
-            let entry = self.table_entries.get(idx) match { e? => e, null => break };
-            if self.span_eq_str(entry.key(), key) {
-                return idx;
-            }
-            cur = entry.next();
-        }
-        null
-    }
-
-    -- Zero-allocation lookup using a `TomlSpan` already stored in `self.string_slab`.
     pub fn table_get_span(*self, table_node: TomlNodeId, key: TomlSpan) -> ?TomlNodeId {
-        let tid = self.table_id_of(table_node) match { t? => t, null => return null };
-        let eidx = self.find_table_entry_by_span(tid, key) match { i? => i, null => return null };
-        self.table_entries.get(eidx) match { e? => e.value(), null => null }
+        self.table_get(table_node, span_text(self.slab_str(), key)?)
     }
 
     pub fn table_get(*self, table_node: TomlNodeId, key: str) -> ?TomlNodeId {
-        let tid = self.table_id_of(table_node) match { t? => t, null => return null };
-        let eidx = self.find_table_entry_by_str(tid, key) match { i? => i, null => return null };
-        self.table_entries.get(eidx) match { e? => e.value(), null => null }
+        let tid = self.table_id_of(table_node)?;
+        let idx = self.find_entry(tid, key)?;
+        self.table_entries.get(idx)?.value()
     }
 
     pub fn table_len(*self, table_node: TomlNodeId) -> ?usize {
-        let tid = self.table_id_of(table_node) match { t? => t, null => return null };
-        self.tables.get(tid) match { t? => t.count(), null => null }
+        self.tables.get(self.table_id_of(table_node)?)?.count()
     }
 
-    fn link_table_entry(*self, tid: usize, key_span: TomlSpan, value: TomlNodeId) -> ![AllocErr, TomlErr] void {
-        let new_idx = self.table_entries.len();
-        self.table_entries.push(TomlTableEntry.new(key_span, value, null))!;
-        let tdata = self.tables.get(tid) match { t? => t, null => return error TomlErr.TypeConflict };
-        tdata.tail() match {
-            tail_idx? => {
-                let tail_e = self.table_entries.get(tail_idx) match {
-                    e? => e,
-                    null => return error TomlErr.TypeConflict,
-                };
-                let _ = self.table_entries.set(tail_idx, TomlTableEntry.new(tail_e.key(), tail_e.value(), new_idx));
-                let _ = self.tables.set(tid, TomlTableData.new(
-                    tdata.head(),
-                    new_idx,
-                    tdata.count().wrapping_add(1usize),
-                    tdata.is_inline(),
-                    tdata.defined_explicitly(),
-                ));
-            },
-            null => {
-                let _ = self.tables.set(tid, TomlTableData.new(
-                    new_idx,
-                    new_idx,
-                    1usize,
-                    tdata.is_inline(),
-                    tdata.defined_explicitly(),
-                ));
-            },
+    fn replace_entry(*self, idx: usize, value: TomlNodeId, allow_replace: bool) -> !TomlErr void {
+        return error TomlErr.DuplicateKey while not allow_replace;
+        let old = self.table_entries.get(idx).ok_or(TomlErr.TypeConflict)!;
+        self.table_entries[idx].* = TomlTableEntry.new(old.key(), value, old.next());
+    }
+
+    fn link_table_entry(*self, tid: usize, key: TomlSpan, value: TomlNodeId) -> ![AllocErr, TomlErr] void {
+        let table = self.tables.get(tid).ok_or(TomlErr.TypeConflict)!;
+        let idx = self.table_entries.len();
+        let count = table.count().checked_add(1usize).ok_or(TomlErr.TypeConflict)!;
+        if table.tail() is tail? do {
+            return error TomlErr.TypeConflict while tail >= idx;
         }
+        self.table_entries.try_push(TomlTableEntry.new(key, value, null))!;
+        if table.tail() is tail? do {
+            self.table_entries[tail].next.* = idx;
+        }
+        self.tables[tid].* = TomlTableData.new(table.head().unwrap_or(idx), idx, count, table.is_inline(), table.defined_explicitly());
     }
 
-    -- Zero-allocation table insert when `key_span` is already interned in `self`.
-    pub fn table_insert_span(
-        *self,
-        table_node: TomlNodeId,
-        key_span: TomlSpan,
-        value: TomlNodeId,
-        allow_replace: bool,
-    ) -> ![AllocErr, TomlErr] void {
-        let tid = self.table_id_of(table_node) match {
-            t? => t,
-            null => return error TomlErr.TypeConflict,
-        };
-        self.find_table_entry_by_span(tid, key_span) match {
-            existing_idx? => {
-                if not allow_replace {
-                    return error TomlErr.DuplicateKey;
-                }
-                let old = self.table_entries.get(existing_idx) match {
-                    e? => e,
-                    null => return error TomlErr.TypeConflict,
-                };
-                let _ = self.table_entries.set(existing_idx, TomlTableEntry.new(old.key(), value, old.next()));
-                return;
-            },
-            null => {},
+    pub fn table_insert_span(*self, table_node: TomlNodeId, key_span: TomlSpan, value: TomlNodeId, allow_replace: bool) -> ![AllocErr, TomlErr] void {
+        let tid = self.table_id_of(table_node).ok_or(TomlErr.TypeConflict)!;
+        let key = span_text(self.slab_str(), key_span).ok_or(TomlErr.InvalidKey)!;
+        if self.find_entry(tid, key) is idx? do {
+            return self.replace_entry(idx, value, allow_replace);
         }
         self.link_table_entry(tid, key_span, value)
     }
 
-    pub fn table_insert_or_replace(
-        *self,
-        table_node: TomlNodeId,
-        key: str,
-        value: TomlNodeId,
-        allow_replace: bool,
-    ) -> ![AllocErr, TomlErr] void {
-        let tid = self.table_id_of(table_node) match {
-            t? => t,
-            null => return error TomlErr.TypeConflict,
-        };
-        self.find_table_entry_by_str(tid, key) match {
-            existing_idx? => {
-                if not allow_replace {
-                    return error TomlErr.DuplicateKey;
-                }
-                let old = self.table_entries.get(existing_idx) match {
-                    e? => e,
-                    null => return error TomlErr.TypeConflict,
-                };
-                let _ = self.table_entries.set(existing_idx, TomlTableEntry.new(old.key(), value, old.next()));
-                return;
-            },
-            null => {},
+    pub fn table_insert_or_replace(*self, table_node: TomlNodeId, key: str, value: TomlNodeId, allow_replace: bool) -> ![AllocErr, TomlErr] void {
+        let tid = self.table_id_of(table_node).ok_or(TomlErr.TypeConflict)!;
+        if self.find_entry(tid, key) is idx? do {
+            return self.replace_entry(idx, value, allow_replace);
         }
+        self.table_entries.try_reserve(1usize)!;
         let key_span = self.push_string_slice(key)!;
         self.link_table_entry(tid, key_span, value)
     }
 
     pub fn array_push(*self, array_node: TomlNodeId, value: TomlNodeId) -> ![AllocErr, TomlErr] void {
-        let aid = self.array_id_of(array_node) match {
-            a? => a,
-            null => return error TomlErr.TypeConflict,
-        };
-        let item_idx = self.array_items.len();
-        self.array_items.push(TomlArrayItem.new(value, null))!;
-        let adata = self.arrays.get(aid) match { a? => a, null => return error TomlErr.TypeConflict };
-        adata.tail() match {
-            tail_idx? => {
-                let tail_item = self.array_items.get(tail_idx) match {
-                    it? => it,
-                    null => return error TomlErr.TypeConflict,
-                };
-                let _ = self.array_items.set(tail_idx, TomlArrayItem.new(tail_item.value(), item_idx));
-                let _ = self.arrays.set(aid, TomlArrayData.new(
-                    adata.head(),
-                    item_idx,
-                    adata.count().wrapping_add(1usize),
-                    adata.is_array_of_tables(),
-                ));
-            },
-            null => {
-                let _ = self.arrays.set(aid, TomlArrayData.new(
-                    item_idx,
-                    item_idx,
-                    1usize,
-                    adata.is_array_of_tables(),
-                ));
-            },
+        let aid = self.array_id_of(array_node).ok_or(TomlErr.TypeConflict)!;
+        let array = self.arrays.get(aid).ok_or(TomlErr.TypeConflict)!;
+        let idx = self.array_items.len();
+        self.array_items.try_push(TomlArrayItem.new(value, null))!;
+        if array.tail() is tail? do {
+            self.array_items[tail].next.* = idx;
         }
+        self.arrays[aid].* = TomlArrayData.new(array.head().unwrap_or(idx), idx, array.count() + 1usize, array.is_array_of_tables());
     }
 
     pub fn array_len(*self, array_node: TomlNodeId) -> ?usize {
-        let aid = self.array_id_of(array_node) match { a? => a, null => return null };
-        self.arrays.get(aid) match { a? => a.count(), null => null }
+        self.arrays.get(self.array_id_of(array_node)?)?.count()
     }
 
     pub fn array_get(*self, array_node: TomlNodeId, index: usize) -> ?TomlNodeId {
-        let aid = self.array_id_of(array_node) match { a? => a, null => return null };
-        let adata = self.arrays.get(aid) match { a? => a, null => return null };
-        if index >= adata.count() {
-            return null;
+        let array = self.arrays.get(self.array_id_of(array_node)?)?;
+        return null while index >= array.count();
+        var idx = array.head()?;
+        for i in 0usize..index {
+            idx = self.array_items.get(idx)?.next()?;
         }
-        var cur = adata.head();
-        var pos: usize = 0usize;
-        while cur is idx? do {
-            let item = self.array_items.get(idx) match { it? => it, null => return null };
-            if pos == index {
-                return item.value();
-            }
-            pos = pos.wrapping_add(1usize);
-            cur = item.next();
-        }
-        null
+        self.array_items.get(idx)?.value()
     }
 
     pub fn array_last(*self, array_node: TomlNodeId) -> ?TomlNodeId {
-        let aid = self.array_id_of(array_node) match { a? => a, null => return null };
-        let adata = self.arrays.get(aid) match { a? => a, null => return null };
-        let tail_idx = adata.tail() match { idx? => idx, null => return null };
-        self.array_items.get(tail_idx) match { it? => it.value(), null => null }
+        let array = self.arrays.get(self.array_id_of(array_node)?)?;
+        self.array_items.get(array.tail()?)?.value()
     }
 
     pub fn table_get_bytes(*self, table_node: TomlNodeId, key: Slice<u8>) -> ?TomlNodeId {
-        let tid = self.table_id_of(table_node) match { t? => t, null => return null };
-        let tdata = self.tables.get(tid) match { t? => t, null => return null };
-        let raw_slab = self.raw_bytes.as_slice();
-        var cur = tdata.head();
-        while cur is idx? do {
-            let entry = self.table_entries.get(idx) match { e? => e, null => break };
-            if slice_eq_span_u8(raw_slab, entry.key(), key) {
-                return entry.value();
-            }
-            cur = entry.next();
+        let text = builtin.text.from_utf8(key.ref)! {
+            _ => return null,
         }
-        null
+        self.table_get(table_node, text)
     }
 
     pub fn resolve_path_bytes(*self, path: Slice<u8>) -> ?TomlNodeId {
-        let total = path.len();
-        if total == 0usize {
-            return self.root.*;
+        let text = builtin.text.from_utf8(path.ref)! {
+            _ => return null,
         }
-        let pbase = path.as_addr();
-        var current = self.root.*;
-        var pos: usize = 0usize;
-        while pos <= total {
-            let end = unsafe { find_byte_from(pbase, pos, total, 46u8) };
-            let n = self.node(current) match { v? => v, null => return null };
-            let next_node = n match {
-                .table_val(_) => {
-                    let seg = path.slice(pos, end) match { s? => s, null => return null };
-                    self.table_get_bytes(current, seg)
-                },
-                .array_val(_) => {
-                    let idx = unsafe { parse_path_index_raw(pbase, pos, end) } match { i? => i, null => return null };
-                    self.array_get(current, idx)
-                },
-                _ => return null,
-            };
-            current = next_node match { id? => id, null => return null };
-            if end >= total {
-                break;
-            }
-            pos = end.wrapping_add(1usize);
-        }
-        current
+        self.resolve_path(text)
     }
 
     pub fn resolve_path(*self, path: str) -> ?TomlNodeId {
-        let total = path.len();
-        if total == 0usize {
-            return self.root.*;
-        }
-        let pbase = str_raw_addr(path);
         var current = self.root.*;
-        var pos: usize = 0usize;
-        while pos <= total {
-            let end = unsafe { find_byte_from(pbase, pos, total, 46u8) };
-            let n = self.node(current) match { v? => v, null => return null };
-            let next_node = n match {
-                .table_val(_) => {
-                    let seg = path.slice(pos.as(u64), end.as(u64)) match { s? => s, null => return null };
-                    self.table_get(current, seg)
-                },
-                .array_val(_) => {
-                    let idx = unsafe { parse_path_index_raw(pbase, pos, end) } match { i? => i, null => return null };
-                    self.array_get(current, idx)
-                },
+        return current while path.is_empty();
+        for segment in path.split(".") {
+            current = self.node(current)? match {
+                .table_val(_) => self.table_get(current, segment)?,
+                .array_val(_) => self.array_get(current, path_index(segment)?)?,
                 _ => return null,
-            };
-            current = next_node match { id? => id, null => return null };
-            if end >= total {
-                break;
             }
-            pos = end.wrapping_add(1usize);
         }
         current
     }
 
     pub fn get_str(*self, path: str) -> &self.string_slab.buffer() ?str {
-        let slab = self.string_slab.as_str();
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        let span = n match { .string_val(sp) => sp, _ => return null };
-        slab.slice(span.start().as(u64), span.start().wrapping_add(span.len()).as(u64))
+        self.node_as_str(self.resolve_path(path)?)
     }
 
     pub fn node_as_str(*self, id: TomlNodeId) -> &self.string_slab.buffer() ?str {
-        let slab = self.string_slab.as_str();
-        let n = self.node(id) match { v? => v, null => return null };
-        let span = n match { .string_val(sp) => sp, _ => return null };
-        slab.slice(span.start().as(u64), span.start().wrapping_add(span.len()).as(u64))
+        let .string_val(span)? = self.node(id) else { return null; }
+        span_text(self.slab_str(), span)
     }
 
     pub fn get_i64(*self, path: str) -> ?i64 {
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        n match { .int_val(v) => v, _ => null }
+        self.node(self.resolve_path(path)?)? match {
+            .int_val(v) => v,
+            _ => null,
+        }
     }
 
     pub fn get_f64(*self, path: str) -> ?f64 {
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        n match {
+        self.node(self.resolve_path(path)?)? match {
             .float_val(v) => v,
-            .int_val(i) => {
-                let bits = i'bitvec.as(u64);
-                let hi = bits'bitvec[32..64].as(i32);
-                let lo = bits'bitvec[0..32].as(u32);
-                hi.as(f64) * 4294967296.0 + lo.as(f64)
-            },
+            .int_val(i) => i.as(f64),
             _ => null,
         }
     }
 
     pub fn get_bool(*self, path: str) -> ?bool {
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        n match { .bool_val(v) => v, _ => null }
+        self.node(self.resolve_path(path)?)? match {
+            .bool_val(v) => v,
+            _ => null,
+        }
     }
 
     pub fn get_table(*self, path: str) -> ?TomlNodeId {
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        n match { .table_val(_) => id, _ => null }
+        let id = self.resolve_path(path)?;
+        self.node(id)? match {
+            .table_val(_) => id,
+            _ => null,
+        }
     }
 
     pub fn get_array(*self, path: str) -> ?TomlNodeId {
-        let id = self.resolve_path(path) match { v? => v, null => return null };
-        let n = self.node(id) match { v? => v, null => return null };
-        n match { .array_val(_) => id, _ => null }
+        let id = self.resolve_path(path)?;
+        self.node(id)? match {
+            .array_val(_) => id,
+            _ => null,
+        }
     }
 
     pub fn require_str(*self, path: str) -> &self.string_slab.buffer() !ConfigErr str {
-        let slab = self.string_slab.as_str();
-        let id = self.resolve_path(path) match {
-            v? => v,
-            null => return error ConfigErr.KeyNotFound,
-        };
-        let n = self.node(id) match { v? => v, null => return error ConfigErr.KeyNotFound };
-        let span = n match { .string_val(sp) => sp, _ => return error ConfigErr.TypeMismatch };
-        slab.slice(span.start().as(u64), span.start().wrapping_add(span.len()).as(u64)) match {
-            s? => s,
-            null => error ConfigErr.KeyNotFound,
-        }
+        let id = self.resolve_path(path).ok_or(ConfigErr.KeyNotFound)!;
+        let node = self.node(id).ok_or(ConfigErr.KeyNotFound)!;
+        let .string_val(span) = node else { return error ConfigErr.TypeMismatch; }
+        span_text(self.slab_str(), span).ok_or(ConfigErr.KeyNotFound)
     }
 
-    fn clone_node_from(
-        *self,
-        src_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>,
-        src_id: TomlNodeId,
-        depth: usize,
-    ) -> ![AllocErr, TomlErr] TomlNodeId
-    where
-        SrcA: Type,
-        requires SrcA :- Allocator,
-        quote src_alloc: lift *SrcA,
-    {
-        if depth > 64usize {
-            return error TomlErr.DepthLimitExceeded;
-        }
-        let n = src_doc.node(src_id) match { v? => v, null => return error TomlErr.SyntaxError };
-        n match {
-            .bool_val(b) => self.push_node(TomlNode.bool_val(b)),
-            .int_val(i) => self.push_node(TomlNode.int_val(i)),
-            .float_val(f) => self.push_node(TomlNode.float_val(f)),
-            .string_val(sp) => {
-                let text = src_doc.string_slab.as_str().slice(
-                    sp.start().as(u64),
-                    sp.start().wrapping_add(sp.len()).as(u64),
-                ) match { s? => s, null => "" };
-                let dst_span = self.push_string_slice(text)!;
-                self.push_node(TomlNode.string_val(dst_span))
+    fn clone_node_from(*self, src: TomlView, slab: str, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId {
+        return error TomlErr.DepthLimitExceeded while depth > MAX_MERGE_DEPTH;
+        let node = src.node(id).ok_or(TomlErr.SyntaxError)!;
+        node match {
+            .string_val(span) => {
+                let text = span_text(slab, span).ok_or(TomlErr.InvalidString)!;
+                let copy = self.push_string_slice(text)!;
+                self.push_node(TomlNode.string_val(copy))
             },
             .array_val(aid) => {
-                let adata = src_doc.arrays.get(aid) match {
-                    a? => a,
-                    null => return error TomlErr.SyntaxError,
-                };
-                let dst_arr = self.alloc_array(adata.is_array_of_tables())!;
-                var cur = adata.head();
+                let array = src.arrays.get(aid).ok_or(TomlErr.SyntaxError)!;
+                let dst = self.alloc_array(array.is_array_of_tables())!;
+                var cur = array.head();
                 while cur is idx? do {
-                    let item = src_doc.array_items.get(idx) match { it? => it, null => break };
-                    let cloned = self.clone_node_from(src_doc, item.value(), depth.wrapping_add(1usize))!;
-                    self.array_push(dst_arr, cloned)!;
+                    let item = src.array_items.get(idx).ok_or(TomlErr.SyntaxError)!;
+                    let child = self.clone_node_from(src, slab, item.value(), depth + 1usize)!;
+                    self.array_push(dst, child)!;
                     cur = item.next();
                 }
-                dst_arr
+                dst
             },
             .table_val(tid) => {
-                let tdata = src_doc.tables.get(tid) match {
-                    t? => t,
-                    null => return error TomlErr.SyntaxError,
-                };
-                let dst_tbl = self.alloc_table(tdata.is_inline(), tdata.defined_explicitly())!;
-                var cur = tdata.head();
-                while cur is idx? do {
-                    let entry = src_doc.table_entries.get(idx) match { e? => e, null => break };
-                    let ks = entry.key().start().as(u64);
-                    let ke = entry.key().start().wrapping_add(entry.key().len()).as(u64);
-                    let kstr = src_doc.string_slab.as_str().slice(ks, ke) match { s? => s, null => "" };
-                    let cloned = self.clone_node_from(src_doc, entry.value(), depth.wrapping_add(1usize))!;
-                    self.table_insert_or_replace(dst_tbl, kstr, cloned, true)!;
-                    cur = entry.next();
-                }
-                dst_tbl
+                let table = src.tables.get(tid).ok_or(TomlErr.SyntaxError)!;
+                let dst = self.alloc_table(table.is_inline(), table.defined_explicitly())!;
+                self.merge_tables_from(dst, src, slab, id, depth)!;
+                dst
             },
+            .bool_val(_) or .int_val(_) or .float_val(_) => self.push_node(node),
         }
     }
 
-    fn merge_tables_from(
-        *self,
-        dst_table: TomlNodeId,
-        src_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>,
-        src_table: TomlNodeId,
-        depth: usize,
-    ) -> ![AllocErr, TomlErr] void
-    where
-        SrcA: Type,
-        requires SrcA :- Allocator,
-        quote src_alloc: lift *SrcA,
-    {
-        if depth > 64usize {
-            return error TomlErr.DepthLimitExceeded;
-        }
-        let src_tid = src_doc.table_id_of(src_table) match {
-            t? => t,
-            null => return error TomlErr.TypeConflict,
-        };
-        let tdata = src_doc.tables.get(src_tid) match { t? => t, null => return };
-        var cur = tdata.head();
+    fn merge_tables_from(*self, dst: TomlNodeId, src: TomlView, slab: str, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] void {
+        return error TomlErr.DepthLimitExceeded while depth > MAX_MERGE_DEPTH;
+        let .table_val(tid)? = src.node(id) else { return error TomlErr.TypeConflict; }
+        let table = src.tables.get(tid).ok_or(TomlErr.SyntaxError)!;
+        var cur = table.head();
         while cur is idx? do {
-            let entry = src_doc.table_entries.get(idx) match { e? => e, null => break };
-            let kstr = src_doc.string_slab.as_str().slice(
-                entry.key().start().as(u64),
-                entry.key().start().wrapping_add(entry.key().len()).as(u64),
-            ) match { s? => s, null => "" };
-            let src_is_tbl = src_doc.table_id_of(entry.value()) match { _? => true, null => false };
-            let dst_child = self.table_get(dst_table, kstr);
-            let can_merge = src_is_tbl and (dst_child match {
-                id? => self.table_id_of(id) match { _? => true, null => false },
-                null => false,
-            });
-            if can_merge {
-                let target_id = dst_child match { id? => id, null => dst_table };
-                self.merge_tables_from(target_id, src_doc, entry.value(), depth.wrapping_add(1usize))!;
-            } else {
-                let cloned = self.clone_node_from(src_doc, entry.value(), depth.wrapping_add(1usize))!;
-                self.table_insert_or_replace(dst_table, kstr, cloned, true)!;
-            }
+            let entry = src.table_entries.get(idx).ok_or(TomlErr.SyntaxError)!;
             cur = entry.next();
+            let key = span_text(slab, entry.key()).ok_or(TomlErr.InvalidKey)!;
+            if self.table_get(dst, key) is child? do {
+                if self.table_id_of(child).is_some() and (src.node(entry.value()) matches .table_val(_)?) {
+                    self.merge_tables_from(child, src, slab, entry.value(), depth + 1usize)!;
+                    continue;
+                }
+            }
+            let cloned = self.clone_node_from(src, slab, entry.value(), depth + 1usize)!;
+            self.table_insert_or_replace(dst, key, cloned, true)!;
         }
     }
 
-    pub fn merge_from(
-        *self,
-        override_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>,
-    ) -> ![AllocErr, TomlErr] void
+    pub fn merge_from(*self, override_doc: *TomlDoc<.A = SrcA, .allocator = src_alloc>) -> ![AllocErr, TomlErr] void
     where
         SrcA: Type,
         requires SrcA :- Allocator,
         quote src_alloc: lift *SrcA,
     {
-        self.merge_tables_from(self.root.*, override_doc, override_doc.root_id(), 0usize)
+        let source =
+            TomlView
+                .from_slices(
+                    override_doc.nodes_slice(),
+                    override_doc.raw_bytes_slice(),
+                    override_doc.tables_slice(),
+                    override_doc.table_entries_slice(),
+                    override_doc.arrays_slice(),
+                    override_doc.array_items_slice(),
+                    override_doc.root_id(),
+                );
+        self.merge_tables_from(self.root.*, source, override_doc.slab_str(), override_doc.root_id(), 0usize)
     }
 }
 

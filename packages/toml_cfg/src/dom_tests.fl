@@ -1,0 +1,69 @@
+use dom.TomlDoc;
+use errors.TomlErr;
+use parser.parse_toml;
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use types.TomlSpan;
+
+test dom_invalid_span_and_path_boundaries {
+    let doc = parse_toml("values = [2, 3]\nkey = -11\n").unwrap();
+    let root = doc.ref.root_id();
+    let invalid = TomlSpan.new(usize.MAX, 3usize);
+    assumes doc.ref.table_get_span(root, invalid).is_none();
+    assumes doc.ref.table_insert_span(root, invalid, root, false) matches error TomlErr.InvalidKey;
+    assumes doc.ref.table_len(root) matches 2usize?;
+    assumes doc.ref.resolve_path("values.18446744073709551616").is_none();
+    assumes doc.ref.resolve_path("values.-1").is_none();
+    assumes doc.ref.resolve_path("values.").is_none();
+    assumes doc.ref.get_f64("key").unwrap() == -11.0f64;
+    let invalid_utf8 = Array<u8, 1>.from_repeat(0xFFu8);
+    assumes doc.ref.resolve_path_bytes(invalid_utf8.ref.as_slice()).is_none();
+    assumes doc.ref.push_utf8_bytes(invalid_utf8.ref.as_slice()) matches error TomlErr.InvalidUtf8;
+    assumes doc.ref.slab_str().len() == doc.ref.raw_bytes_slice().len();
+}
+
+test dom_merge_between_allocator_identities {
+    var arena = ArenaAllocator.new();
+    let doc = TomlDoc<.A = ArenaAllocator, .allocator = arena.ref>.new().unwrap();
+    do {
+        let layer = parse_toml("[net]\nname = 'luna'\nports = [80, 443]\n").unwrap();
+        doc.ref.merge_from(layer.ref)! {
+            _ => std.process.abort(),
+        }
+    }
+    assumes doc.ref.get_str("net.name").unwrap() == "luna";
+    assumes doc.ref.get_i64("net.ports.1") matches 443i64?;
+    let second = parse_toml("[net]\nname = 'new'\n").unwrap();
+    doc.ref.merge_from(second.ref)! {
+        _ => std.process.abort(),
+    }
+    assumes doc.ref.get_str("net.name").unwrap() == "new";
+    assumes doc.ref.get_i64("net.ports.0") matches 80i64?;
+}
+
+test dom_failed_append_preserves_slab_offsets {
+    let layout = Layout.new(2048u64, 8u64).unwrap();
+    var backing = Array<u64, 256>.from_repeat(0u64);
+
+    -- Aligned backing storage outlives both the allocator and its document.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    let doc = TomlDoc<.A = FixedBufferAllocator, .allocator = fba.ref>.new().unwrap();
+    var exhausted = false;
+    for i in 0usize..256usize {
+        let before = doc.ref.slab_str().len();
+        doc.ref.push_string_slice("0123456789") match {
+            span! => {
+                assumes span.start() == before;
+            },
+            error e => {
+                assumes e matches .OutOfMemory;
+                assumes doc.ref.slab_str().len() == before;
+                assumes doc.ref.raw_bytes_slice().len() == before;
+                exhausted = true;
+                break;
+            },
+        }
+    }
+    assumes exhausted;
+}
