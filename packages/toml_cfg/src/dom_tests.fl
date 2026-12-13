@@ -1,3 +1,4 @@
+use config.{ConfigErr, ConfigLoad}
 use dom.TomlDoc;
 use errors.TomlErr;
 use parser.parse_toml;
@@ -66,4 +67,21 @@ test dom_failed_append_preserves_slab_offsets {
         }
     }
     assumes exhausted;
+}
+
+test dom_config_load_preserves_storage_and_error_categories {
+    var arena = ArenaAllocator.new();
+    let bytes = Vec<u8>.new();
+    bytes.ref.extend_from_str("label = 'α'").unwrap();
+    let doc = TomlDoc<.A = ArenaAllocator, .allocator = arena.ref>.from_bytes(bytes.ref.as_slice())! {
+        _ => std.process.abort(),
+    }
+    assumes arena.ref.total_allocated() > 0usize;
+    assumes doc.ref.get_str("label").unwrap() == "α";
+    assumes doc.ref.table_get_span(doc.ref.root_id(), TomlSpan.new(5usize, 1usize)).is_none();
+    let invalid = Array<u8, 1>.from_repeat(0xFFu8);
+    assumes TomlDoc.from_bytes(invalid.ref.as_slice()) matches error TomlErr.InvalidUtf8;
+    assumes TomlDoc.as(ConfigLoad<.toml>).load_config(invalid.ref.as_slice()) matches error ConfigErr.ParseFailed;
+    bytes.ref.extend_from_str("\nlabel = 2").unwrap();
+    assumes TomlDoc.as(ConfigLoad<.toml>).load_config(bytes.ref.as_slice()) matches error ConfigErr.ParseFailed;
 }

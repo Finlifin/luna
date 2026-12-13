@@ -3,7 +3,7 @@
     storage, zero-temp-allocation span-key table operations, typed dotted-path
     queries, and deep table merging.
 -}
-use config.ConfigErr;
+use config.{ConfigErr, ConfigLoad}
 use errors.TomlErr;
 use parser;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -14,6 +14,7 @@ const MAX_MERGE_DEPTH: usize = 64usize;
 
 fn span_text(slab: str, span: TomlSpan) -> &slab ?str {
     let end? = span.start().checked_add(span.len()) else { return null; }
+    return null while not slab.is_char_boundary(span.start().as(u64)) or not slab.is_char_boundary(end.as(u64));
     slab.slice(span.start().as(u64), end.as(u64))
 }
 
@@ -62,6 +63,13 @@ where
 
     pub fn new(.input_len: usize = 0usize) -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.new_with_hint(input_len))
+    }
+
+    pub fn from_bytes(bytes: Slice<u8>) -> !DecideAllocErr(alloc) !TomlErr Self {
+        let text = builtin.text.from_utf8(bytes.ref)! {
+            _ => return error TomlErr.InvalidUtf8,
+        }
+        parser.parse_toml<.A = A, .allocator = alloc>(text)
     }
 
     pub fn new_empty() -> !AllocErr Self {
@@ -404,4 +412,15 @@ where
     }
 }
 
-impl use parser.toml_config_load;
+impl ConfigLoad<.toml> for TomlDoc {
+    fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        Self.from_bytes(bytes)! {
+            e => error e.to_config_err(),
+        }
+    }
+}
