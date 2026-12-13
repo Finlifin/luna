@@ -1,7 +1,8 @@
 use ast.{Env, ExprNode}
-use diagnostics.ParseErr;
-use parser.parse_expr;
+use diagnostics.{ParseErr, emit_diagnostic}
+use parser.{parse_expr, parse_expr_with_table, parse_recovering_with_table_raw}
 use pratt.{Assoc, OP_SUB, PrattTable}
+use std.mem.{ArenaAllocator, DefaultAllocator}
 use std.prelude.*;
 
 test expression_short_circuit_folding_and_nested_args {
@@ -53,4 +54,36 @@ test expression_long_left_spine {
     assumes value.as_int() matches 4097i64?;
     assumes tree.ref.fold_constants() == 4096;
     assumes tree.ref.node(tree.ref.root()) matches .int_lit(4097, _)?;
+}
+
+test borrowed_operator_table_has_independent_storage {
+    let arena = ArenaAllocator.new();
+    let table = PrattTable<.A = ArenaAllocator, .allocator = arena.ref>.default_expr_table().unwrap();
+    let tree = parse_expr_with_table("2 + 3 * 4", table.ref).unwrap();
+    assumes tree.ref.node_count() == 5usize;
+    assumes arena.ref.total_allocated() > 0usize;
+    assumes parse_expr_with_table("1 + (2 * 3", table.ref) matches error .UnclosedParen;
+}
+
+test recovering_parser_preserves_diagnostic_order {
+    let table = PrattTable.default_expr_table();
+    var count = 0usize;
+    var first: ?ParseErr = null;
+    let parsed = parse_recovering_with_table_raw<
+        DefaultAllocator,
+        DefaultAllocator.default,
+        DefaultAllocator,
+        DefaultAllocator.default>("1 + ) 2", table.ref)# {
+        emit_diagnostic(diag) => {
+            if count == 0usize {
+                first = diag.code();
+            }
+            count += 1usize;
+        },
+    }
+    let tree = parsed.unwrap();
+    assumes tree.ref.node_count() > 0usize;
+    assumes count >= 2usize;
+    assumes first.unwrap() == ParseErr.ExpectedExpression;
+    assumes parse_expr("1 + ) 2") matches error .ExpectedExpression;
 }

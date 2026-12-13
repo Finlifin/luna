@@ -1,16 +1,15 @@
+use ast.{ExprNode, ExprTree, IdentSpan, UnaryOp}
+use cursor.{SourceCursor, Span}
+use diagnostics.{Diagnostic, ParseErr, emit_diagnostic}
+use lexer.{Token, TokenKind, next_token, tag_to_binary_op, tag_to_prefix_op}
+use pratt.{OP_BANG, OP_QUESTION, PrattTable, RuleView}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
-use ast.{ExprNode, ExprTree, IdentSpan, UnaryOp};
-use cursor.{SourceCursor, Span};
-use diagnostics.{Diagnostic, ParseErr, emit_diagnostic};
-use lexer.{Token, TokenKind, next_token, tag_to_binary_op, tag_to_prefix_op};
-use pratt.{OP_BANG, OP_QUESTION, PrattTable};
 
 {-
     Flat Pratt expression parser with algebraic-effect `#emit_diagnostic`
     error recovery and runtime-dependent allocator support.
 -}
-
 struct PrattDriver
 where
     .A: Type = DefaultAllocator,
@@ -47,7 +46,7 @@ where
     }
 
     fn record_diag(*self, code: ParseErr, sp: Span) -> !AllocErr void {
-        self.diags.push(Diagnostic.err(code, sp))!
+        self.diags.try_push(Diagnostic.err(code, sp))
     }
 
     fn peek(*self) -> Token {
@@ -62,7 +61,7 @@ where
 
     fn add_node(*self, node: ExprNode) -> !AllocErr usize {
         let id = self.nodes.len();
-        self.nodes.push(node)!;
+        self.nodes.try_push(node)!;
         id
     }
 
@@ -82,11 +81,11 @@ where
             let ispan = self.ident_spans.get(i) match {
                 v? => v,
                 null => break,
-            };
+            }
             let existing = full.slice(ispan.start.as(u64), ispan.end.as(u64)) match {
                 s? => s,
                 null => "",
-            };
+            }
             if existing == name {
                 return i;
             }
@@ -95,35 +94,25 @@ where
         let start = self.ident_buf.len();
         self.ident_buf.push_str(name)!;
         let end = self.ident_buf.len();
-        self.ident_spans.push(IdentSpan { start: start, end: end })!;
+        self.ident_spans.try_push(IdentSpan { start: start, end: end })!;
         cnt
     }
 
-    fn parse_call(
-        *self,
-        ident_id: usize,
-        ident_sp: Span,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_call(*self, ident_id: usize, ident_sp: Span, table: RuleView) -> !AllocErr usize {
         let _ = self.advance(); -- consume '('
         var call_args = Vec<usize, .A = A, .allocator = alloc>.new();
         let is_empty = self.peek().kind match {
             .rparen => true,
             _ => false,
-        };
+        }
         if not is_empty {
             while true {
                 let arg_id = self.parse_bp(0u16, table)!;
-                call_args.ref.push(arg_id)!;
+                call_args.ref.try_push(arg_id)!;
                 let has_comma = self.peek().kind match {
                     .comma => true,
                     _ => false,
-                };
+                }
                 if not has_comma {
                     break;
                 }
@@ -134,7 +123,7 @@ where
         let closed = close_tok.kind match {
             .rparen => true,
             _ => false,
-        };
+        }
         if closed {
             let _ = self.advance();
         } else {
@@ -144,65 +133,43 @@ where
         let arg_cnt = call_args.ref.len();
         var ai: usize = 0usize;
         while ai < arg_cnt {
-            let aid = call_args.ref.get(ai) match { v? => v, null => break };
-            self.args.push(aid)!;
+            let aid = call_args.ref.get(ai) match {
+                v? => v,
+                null => break,
+            }
+            self.args.try_push(aid)!;
             ai = ai.wrapping_add(1usize);
         }
         self.add_node(ExprNode.call(ident_id, arg_start, arg_cnt, ident_sp.merge(close_tok.span)))
     }
 
-    fn parse_ident_or_call(
-        *self,
-        tok: Token,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_ident_or_call(*self, tok: Token, table: RuleView) -> !AllocErr usize {
         let _ = self.advance();
         let ident_id = self.intern_ident(tok.span)!;
         let is_call = self.peek().kind match {
             .lparen => true,
             _ => false,
-        };
+        }
         if is_call {
             return self.parse_call(ident_id, tok.span, table);
         }
         self.add_node(ExprNode.var_ref(ident_id, tok.span))
     }
 
-    fn parse_grouped(
-        *self,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_grouped(*self, table: RuleView) -> !AllocErr usize {
         let _ = self.advance();
         let inner = self.parse_bp(0u16, table)!;
         let close_tok = self.peek();
         close_tok.kind match {
-            .rparen => { let _ = self.advance(); },
+            .rparen => {
+                let _ = self.advance();
+            },
             _ => self.record_diag(ParseErr.UnclosedParen, close_tok.span)!,
         }
         inner
     }
 
-    fn parse_prefix(
-        *self,
-        tok: Token,
-        tag: u32,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_prefix(*self, tok: Token, tag: u32, table: RuleView) -> !AllocErr usize {
         let r_bp = table.prefix_bp(tag) match {
             bp? => bp,
             null => {
@@ -210,7 +177,7 @@ where
                 self.record_diag(ParseErr.ExpectedExpression, tok.span)!;
                 return self.add_node(ExprNode.error_node(tok.span));
             },
-        };
+        }
         let _ = self.advance();
         let rhs = self.parse_bp(r_bp, table)!;
         let rhs_sp = self.node_span(rhs, tok.span);
@@ -220,19 +187,11 @@ where
                 self.record_diag(ParseErr.UnknownOperator, tok.span)!;
                 return self.add_node(ExprNode.error_node(tok.span));
             },
-        };
+        }
         self.add_node(ExprNode.unary(uop, rhs, tok.span.merge(rhs_sp)))
     }
 
-    fn parse_nud(
-        *self,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_nud(*self, table: RuleView) -> !AllocErr usize {
         let tok = self.peek();
         tok.kind match {
             .int_tok(v) => {
@@ -271,25 +230,14 @@ where
         }
     }
 
-    fn parse_ternary(
-        *self,
-        lhs: usize,
-        op_sp: Span,
-        r_bp: u16,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_ternary(*self, lhs: usize, op_sp: Span, r_bp: u16, table: RuleView) -> !AllocErr usize {
         let then_expr = self.parse_bp(0u16, table)!;
         let colon_tok = self.peek();
         let lhs_sp = self.node_span(lhs, op_sp);
         let saw_colon = colon_tok.kind match {
             .colon => true,
             _ => false,
-        };
+        }
         if not saw_colon {
             self.record_diag(ParseErr.ExpectedColon, colon_tok.span)!;
             let err_else = self.add_node(ExprNode.error_node(colon_tok.span))!;
@@ -312,16 +260,7 @@ where
         self.add_node(ExprNode.error_node(merged))
     }
 
-    fn parse_bp(
-        *self,
-        min_bp: u16,
-        table: *PrattTable<.A = B, .allocator = b>,
-    ) -> !AllocErr usize
-    where
-        B: Type,
-        requires B :- Allocator,
-        quote b: lift *B,
-    {
+    fn parse_bp(*self, min_bp: u16, table: RuleView) -> !AllocErr usize {
         var lhs = self.parse_nud(table)!;
 
         while true {
@@ -329,13 +268,19 @@ where
             let op_tag = op_tok.kind match {
                 .op_tok(t) => t,
                 _ => break,
-            };
+            }
 
             -- 1. Postfix operator check
             let post_bp = table.postfix_bp(op_tag);
-            let has_post = post_bp match { _? => true, null => false };
+            let has_post = post_bp match {
+                _? => true,
+                null => false,
+            }
             if has_post {
-                let l_bp = post_bp match { v? => v, null => 0u16 };
+                let l_bp = post_bp match {
+                    v? => v,
+                    null => 0u16,
+                }
                 if l_bp < min_bp {
                     break;
                 }
@@ -347,7 +292,7 @@ where
             let (l_bp, r_bp) = table.infix_bp(op_tag) match {
                 pair? => pair,
                 null => break,
-            };
+            }
             if l_bp < min_bp {
                 break;
             }
@@ -366,64 +311,40 @@ where
                     self.record_diag(ParseErr.UnknownOperator, op_tok.span)!;
                     self.add_node(ExprNode.error_node(merged))!
                 },
-            };
+            }
         }
 
         lhs
     }
 }
 
-fn emit_all_diagnostics(
-    diags: Vec<Diagnostic, .A = A, .allocator = alloc>,
-) -> #emit_diagnostic void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let len = diags.ref.len();
-    var i: usize = 0usize;
-    while i < len {
-        let d = diags.ref.get(i) match {
-            v? => v,
-            null => break,
-        };
-        emit_diagnostic(d)#;
-        i = i.wrapping_add(1usize);
-    }
-}
-
 fn parse_to_parts_raw(
     source: str,
-    table: *PrattTable<.A = B, .allocator = b>,
+    table: RuleView,
 ) -> !AllocErr Tuple<ExprTree<.A = A, .allocator = alloc>, Vec<Diagnostic, .A = A, .allocator = alloc>>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
 {
     var drv = PrattDriver<.A = A, .allocator = alloc>.new(source);
     let root = drv.ref.parse_bp(0u16, table)!;
     while true {
         let trailing = drv.ref.peek();
-        let is_eof = trailing.kind match { .eof => true, _ => false };
-        if is_eof {
-            break;
-        }
+        break while trailing.kind matches .eof;
         let _ = drv.ref.advance();
         drv.ref.record_diag(ParseErr.UnexpectedToken, trailing.span)!;
     }
-    let tree = ExprTree<.A = A, .allocator = alloc> {
-        nodes: drv.nodes,
-        args: drv.args,
-        ident_buf: drv.ident_buf,
-        ident_spans: drv.ident_spans,
-        root_id: root,
-    };
+    let tree = ExprTree<
+        .A = A,
+        .allocator = alloc> { nodes: drv.nodes, args: drv.args, ident_buf: drv.ident_buf, ident_spans: drv.ident_spans, root_id: root };
     (tree, drv.diags)
+}
+
+fn emit_all_diagnostics(diags: Slice<Diagnostic>) -> #emit_diagnostic void {
+    for i in 0usize..diags.len() {
+        emit_diagnostic(diags[i].*)#;
+    }
 }
 
 pub fn parse_recovering_with_table_raw(
@@ -438,8 +359,8 @@ where
     requires B :- Allocator,
     quote b: lift *B,
 {
-    let (tree, diags) = parse_to_parts_raw<A, alloc, B, b>(source, table)!;
-    emit_all_diagnostics<A, alloc>(diags);
+    let (tree, diags) = parse_to_parts_raw<A, alloc>(source, table.view())!;
+    emit_all_diagnostics(diags.ref.as_slice())#;
     tree
 }
 
@@ -455,65 +376,21 @@ where
     requires B :- Allocator,
     quote b: lift *B,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        parse_recovering_with_table_raw<A, allocator, B, b>(source, table)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        parse_recovering_with_table_raw<A, allocator, B, b>(source, table)
-    }
+    let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
+    emit_all_diagnostics(diags.ref.as_slice())#;
+    tree
 }
 
-pub fn parse_expr_recovering(
-    source: str,
-) -> #emit_diagnostic !DecideAllocErr(allocator) ExprTree<.A = A, .allocator = allocator>
+pub fn parse_expr_recovering(source: str) -> #emit_diagnostic !DecideAllocErr(allocator) ExprTree<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        };
-        parse_recovering_with_table_raw<A, allocator, A, allocator>(source, table.ref)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()!;
-        parse_recovering_with_table_raw<A, allocator, A, allocator>(source, table.ref)
-    }
-}
-
-fn parse_expr_with_table_raw(
-    source: str,
-    table: *PrattTable<.A = B, .allocator = b>,
-) -> ![AllocErr, ParseErr] ExprTree<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-    B: Type,
-    requires B :- Allocator,
-    quote b: lift *B,
-{
-    var first_err: ?ParseErr = null;
-    let res = parse_recovering_with_table_raw<A, alloc, B, b>(source, table)# {
-        emit_diagnostic(diag) => {
-            first_err match {
-                null => { first_err = diag.code(); },
-                _? => {},
-            }
-        },
-    };
-    let tree = res!;
-    first_err match {
-        code? => error code,
-        null => tree,
-    }
+    let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table()!;
+    let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
+    emit_all_diagnostics(diags.ref.as_slice())#;
+    tree
 }
 
 pub fn parse_expr_with_table(
@@ -528,35 +405,23 @@ where
     requires B :- Allocator,
     quote b: lift *B,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        parse_expr_with_table_raw<A, allocator, B, b>(source, table)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        parse_expr_with_table_raw<A, allocator, B, b>(source, table)
+    let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
+    if diags.ref.get(0usize) is first? do {
+        return error first.code();
     }
+    tree
 }
 
-pub fn parse_expr(
-    source: str,
-) -> !DecideAllocErr(allocator) !ParseErr ExprTree<.A = A, .allocator = allocator>
+pub fn parse_expr(source: str) -> !DecideAllocErr(allocator) !ParseErr ExprTree<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        };
-        parse_expr_with_table_raw<A, allocator, A, allocator>(source, table.ref)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()!;
-        parse_expr_with_table_raw<A, allocator, A, allocator>(source, table.ref)
+    let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table()!;
+    let (tree, diags) = deliver_alloc<allocator>(parse_to_parts_raw<A, allocator>(source, table.view()))!;
+    if diags.ref.get(0usize) is first? do {
+        return error first.code();
     }
+    tree
 }

@@ -80,16 +80,12 @@ where
 
     pub fn len(*self) -> usize = self.rules.len();
 
-    fn find(*self, tag: u32, fixity: OpFixity) -> ?usize {
-        for i in 0usize..self.rules.len() {
-            let r = self.rules[i].*;
-            return i while r.tag == tag and r.fixity == fixity;
-        }
-        null
+    fn view(*self) -> &self.rules.buffer() RuleView {
+        RuleView { rules: self.rules.as_slice() }
     }
 
     fn upsert_raw(*self, rule: OpRule) -> !AllocErr void {
-        let i? = self.find(rule.tag, rule.fixity) else { return self.rules.try_push(rule); }
+        let i? = self.view().find(rule.tag, rule.fixity) else { return self.rules.try_push(rule); }
         self.rules[i].* = rule;
     }
 
@@ -105,25 +101,11 @@ where
         deliver_alloc<alloc>(self.upsert_raw(OpRule { tag: tag, fixity: OpFixity.postfix, precedence: precedence, associativity: Assoc.left }))
     }
 
-    pub fn prefix_bp(*self, tag: u32) -> ?u16 {
-        let i? = self.find(tag, OpFixity.prefix) else { return null; }
-        self.rules[i].*.precedence * 2 + 1
-    }
+    pub fn prefix_bp(*self, tag: u32) -> ?u16 = self.view().prefix_bp(tag);
 
-    pub fn infix_bp(*self, tag: u32) -> ?Tuple<u16, u16> {
-        let i? = self.find(tag, OpFixity.infix) else { return null; }
-        let rule = self.rules[i].*;
-        let base = rule.precedence * 2;
-        rule.associativity match {
-            .left => (base, base + 1),
-            .right => (base + 1, base),
-        }
-    }
+    pub fn infix_bp(*self, tag: u32) -> ?Tuple<u16, u16> = self.view().infix_bp(tag);
 
-    pub fn postfix_bp(*self, tag: u32) -> ?u16 {
-        let i? = self.find(tag, OpFixity.postfix) else { return null; }
-        self.rules[i].*.precedence * 2
-    }
+    pub fn postfix_bp(*self, tag: u32) -> ?u16 = self.view().postfix_bp(tag);
 
     pub fn default_expr_table_raw() -> !AllocErr Self {
         -- The built-in table contains unique (tag, fixity) pairs.
@@ -156,5 +138,43 @@ where
 
     pub fn default_expr_table() -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.default_expr_table_raw())
+    }
+}
+
+-- Parsing only reads operator metadata. The table and result tree may
+-- have different allocator identities.
+struct RuleView {
+    rules: Slice<OpRule>,
+}
+
+derive Copy, Clone for RuleView;
+
+impl RuleView {
+    fn find(self, tag: u32, fixity: OpFixity) -> ?usize {
+        for i in 0usize..self.rules.len() {
+            let r = self.rules[i].*;
+            return i while r.tag == tag and r.fixity == fixity;
+        }
+        null
+    }
+
+    fn prefix_bp(self, tag: u32) -> ?u16 {
+        let i? = self.find(tag, OpFixity.prefix) else { return null; }
+        self.rules[i].*.precedence * 2 + 1
+    }
+
+    fn infix_bp(self, tag: u32) -> ?Tuple<u16, u16> {
+        let i? = self.find(tag, OpFixity.infix) else { return null; }
+        let rule = self.rules[i].*;
+        let base = rule.precedence * 2;
+        rule.associativity match {
+            .left => (base, base + 1),
+            .right => (base + 1, base),
+        }
+    }
+
+    fn postfix_bp(self, tag: u32) -> ?u16 {
+        let i? = self.find(tag, OpFixity.postfix) else { return null; }
+        self.rules[i].*.precedence * 2
     }
 }
