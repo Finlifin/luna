@@ -2759,16 +2759,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     /// Canonicalize variadic collector arguments of any `NormalFormFunction` (e.g.
-    /// `F<.Es = list>` vs `F<A, B, C>`) so both forms intern to the exact same `TermId`.
+    /// `F<.Es = list>` vs `F<A, B, C>`) to the single canonical one-slot-per-formal-parameter
+    /// representation where `args[collector_index]` is a flat `ValListConcat { ty, parts }`,
+    /// so direct comptime expressions, `typealias`es, and `const` lists intern to the exact
+    /// same `TermId`.
     pub(crate) fn canonicalize_variadic_nf_args(
         &mut self,
         head: DeclId,
         args: &[TermId],
     ) -> SmallVec<[TermId; 8]> {
         let mut collector_idx: Option<usize> = None;
-        let mut is_nf_fn = false;
+        let mut collector_domain: TermId = TermId::ANY_TYPE;
+        let mut formal_param_count: Option<usize> = None;
         if let Ok(sig) = self.host.ensure_decl_sig(head) {
             let mut cur = sig.sig;
+            let mut fn_inner: Option<TermId> = None;
             loop {
                 match self.pool().view(cur) {
                     TermData::PureFunction(i)
@@ -2776,50 +2781,127 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     | TermData::ComptimeFunction(i)
                     | TermData::AbiFunction { inner: i, .. } => cur = i,
                     TermData::NormalFormFunction {
-                        collector_index, ..
+                        inner,
+                        collector_index,
                     } => {
-                        is_nf_fn = true;
                         collector_idx = collector_index.map(|c| c as usize);
+                        fn_inner = Some(inner);
                         break;
                     }
                     _ => break,
                 }
             }
-        }
-        let target_idx = collector_idx.or_else(|| {
-            if is_nf_fn
-                && args.len() == 1
-                && matches!(
-                    self.pool().view(args[0]),
-                    TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
-                )
-            {
-                Some(0)
-            } else {
-                None
+            if let Some(ci) = collector_idx {
+                if let Some(fi) = fn_inner {
+                    if let TermData::Function { params, .. } = self.pool().view(fi) {
+                        if !params.is_empty() {
+                            formal_param_count = Some(params.len());
+                            if let Some(p) = params.get(ci) {
+                                collector_domain = p.ty;
+                            }
+                        }
+                    }
+                }
+                if collector_domain == TermId::ANY_TYPE || formal_param_count.is_none() {
+                    let tp_words = self.pool().extra_slice(sig.type_params);
+                    let tp_count = tp_words.len() / 4;
+                    if tp_count > 0 {
+                        formal_param_count.get_or_insert(tp_count);
+                        if ci < tp_count && collector_domain == TermId::ANY_TYPE {
+                            collector_domain = TermId(tp_words[ci * 4 + 1]);
+                        }
+                    }
+                }
             }
-        });
-        let Some(ci) = target_idx else {
+        }
+        let Some(ci) = collector_idx else {
             return SmallVec::from_slice(args);
         };
-        if ci >= args.len()
-            || !matches!(
-                self.pool().view(args[ci]),
-                TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
-            )
-        {
-            return SmallVec::from_slice(args);
-        }
-        let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len() + 4);
-        out.extend_from_slice(&args[..ci]);
-        let mut flat = Vec::new();
-        if crate::reflection::flatten_list_term(self.pool(), args[ci], &mut flat).is_ok() {
-            out.extend(flat);
+        let tid = self.host.tid();
+        let prefix_len = ci.min(args.len());
+        let subst_dom = if collector_domain != TermId::ANY_TYPE && prefix_len > 0 {
+            semantic_pool::subst_term(self.pool(), tid, collector_domain, 0, &args[..prefix_len])
         } else {
-            out.push(args[ci]);
-        }
-        if ci + 1 < args.len() {
-            out.extend_from_slice(&args[ci + 1..]);
+            collector_domain
+        };
+        let param_count = formal_param_count.unwrap_or(ci + 1);
+        let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(param_count);
+        out.extend_from_slice(&args[..prefix_len]);
+
+        let canonicalize_list_slot =
+            |pool: &semantic_pool::SemanticPool, slot_val: TermId, dom: TermId| -> TermId {
+                match pool.view(slot_val) {
+                    TermData::Bound { .. }
+                    | TermData::Rigid { .. }
+                    | TermData::Hole { .. }
+                    | TermData::ComptimeCall { .. }
+                    | TermData::AssociatedType { .. }
+                    | TermData::FieldType { .. } => slot_val,
+                    TermData::ValListConcat { ty, .. } => {
+                        let effective_ty = if dom != TermId::ANY_TYPE { dom } else { ty };
+                        let mut flat = Vec::new();
+                        if crate::reflection::flatten_list_term(pool, slot_val, &mut flat).is_ok() {
+                            pool.intern_term(
+                                tid,
+                                &TermKey::ValListConcat {
+                                    ty: effective_ty,
+                                    parts: &flat,
+                                },
+                            )
+                        } else {
+                            slot_val
+                        }
+                    }
+                    TermData::ValNominal {
+                        ty,
+                        variant: None,
+                        fields,
+                    } => {
+                        let effective_ty = if dom != TermId::ANY_TYPE { dom } else { ty };
+                        let flat: SmallVec<[TermId; 8]> = fields.into_iter().collect();
+                        pool.intern_term(
+                            tid,
+                            &TermKey::ValListConcat {
+                                ty: effective_ty,
+                                parts: &flat,
+                            },
+                        )
+                    }
+                    _ => pool.intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: dom,
+                            parts: &[slot_val],
+                        },
+                    ),
+                }
+            };
+
+        if args.len() == param_count && ci < args.len() {
+            out.push(canonicalize_list_slot(self.pool(), args[ci], subst_dom));
+            if ci + 1 < args.len() {
+                out.extend_from_slice(&args[ci + 1..]);
+            }
+        } else if ci <= args.len() && ci + 1 == param_count {
+            let tail = &args[ci..];
+            let packed = if tail.len() == 1
+                && matches!(
+                    self.pool().view(tail[0]),
+                    TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+                ) {
+                canonicalize_list_slot(self.pool(), tail[0], subst_dom)
+            } else {
+                self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: subst_dom,
+                        parts: tail,
+                    },
+                )
+            };
+            out.push(packed);
+        } else {
+            return SmallVec::from_slice(args);
         }
         out
     }
@@ -4929,30 +5011,50 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     } => {
                         let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
                         if targs_vec.len() == 1 {
-                            if let TermData::ValNominal {
-                                ty,
-                                variant,
-                                fields,
-                            } = self.pool().view(targs_vec[0])
-                            {
-                                let mut next: SmallVec<[TermId; 8]> = fields.into_iter().collect();
-                                next.push(elem);
-                                let next_list = self.pool().intern_term(
-                                    tid,
-                                    &TermKey::ValNominal {
-                                        ty,
-                                        variant,
-                                        fields: &next,
-                                    },
-                                );
-                                return Ok(self.pool().intern_term(
-                                    tid,
-                                    &TermKey::NormalForm {
-                                        head,
-                                        sort,
-                                        args: &[next_list],
-                                    },
-                                ));
+                            match self.pool().view(targs_vec[0]) {
+                                TermData::ValListConcat { ty, parts } => {
+                                    let mut next: SmallVec<[TermId; 8]> =
+                                        parts.into_iter().collect();
+                                    next.push(elem);
+                                    let next_list = self.pool().intern_term(
+                                        tid,
+                                        &TermKey::ValListConcat { ty, parts: &next },
+                                    );
+                                    return Ok(self.pool().intern_term(
+                                        tid,
+                                        &TermKey::NormalForm {
+                                            head,
+                                            sort,
+                                            args: &[next_list],
+                                        },
+                                    ));
+                                }
+                                TermData::ValNominal {
+                                    ty,
+                                    variant,
+                                    fields,
+                                } => {
+                                    let mut next: SmallVec<[TermId; 8]> =
+                                        fields.into_iter().collect();
+                                    next.push(elem);
+                                    let next_list = self.pool().intern_term(
+                                        tid,
+                                        &TermKey::ValNominal {
+                                            ty,
+                                            variant,
+                                            fields: &next,
+                                        },
+                                    );
+                                    return Ok(self.pool().intern_term(
+                                        tid,
+                                        &TermKey::NormalForm {
+                                            head,
+                                            sort,
+                                            args: &[next_list],
+                                        },
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                         Ok(self.pool().intern_term(

@@ -896,6 +896,46 @@ fn unify_frozen(
             )
         }
 
+        (
+            TermData::ValListConcat {
+                ty: ty1,
+                parts: parts1,
+            },
+            TermData::ValListConcat {
+                ty: ty2,
+                parts: parts2,
+            },
+        ) if parts1.len() == parts2.len() => {
+            let ty_ok = if *ty1 != TermId::ANY_TYPE && *ty2 != TermId::ANY_TYPE && ty1 != ty2 {
+                unify_frozen(
+                    pool,
+                    tid,
+                    TypeRef::new(*ty1, tr1.env),
+                    TypeRef::new(*ty2, tr2.env),
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )
+            } else {
+                Ok(())
+            };
+            ty_ok.and_then(|()| {
+                unify_frozen_slices(
+                    pool,
+                    tid,
+                    parts1,
+                    tr1.env,
+                    parts2,
+                    tr2.env,
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )
+            })
+        }
+
         (TermData::Record(f1), TermData::Record(f2))
             if f1.len() == f2.len()
                 && f1.iter().zip(f2.iter()).all(|((n1, _), (n2, _))| n1 == n2) =>
@@ -1589,6 +1629,51 @@ fn unify_template_vs_frozen<'bump>(
             Ok(())
         }
 
+        (
+            TermData::ValListConcat {
+                ty: t_ty,
+                parts: t_parts,
+            },
+            TermData::ValListConcat {
+                ty: a_ty,
+                parts: a_parts,
+            },
+        ) if t_parts.len() == a_parts.len() => {
+            if *t_ty != TermId::ANY_TYPE && *a_ty != TermId::ANY_TYPE && t_ty != a_ty {
+                unify_template_vs_frozen(
+                    arena,
+                    pool,
+                    tid,
+                    *t_ty,
+                    tmpl_env,
+                    args,
+                    TypeRef::new(*a_ty, actual.env),
+                    nesting,
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )?;
+            }
+            for (&tp, &ap) in t_parts.iter().zip(a_parts.iter()) {
+                unify_template_vs_frozen(
+                    arena,
+                    pool,
+                    tid,
+                    tp,
+                    tmpl_env,
+                    args,
+                    TypeRef::new(ap, actual.env),
+                    nesting,
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )?;
+            }
+            Ok(())
+        }
+
         (TermData::Record(t_fields), TermData::Record(a_fields))
             if t_fields.len() == a_fields.len()
                 && t_fields
@@ -2177,6 +2262,49 @@ fn unify_template_vs_template<'bump>(
         }
 
         (TermData::Tuple(s1), TermData::Tuple(s2)) if s1.len() == s2.len() => {
+            for (&x, &y) in s1.iter().zip(s2.iter()) {
+                unify_template_vs_template(
+                    arena,
+                    pool,
+                    tid,
+                    x,
+                    e1,
+                    a1,
+                    y,
+                    e2,
+                    a2,
+                    nesting,
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )?;
+            }
+            Ok(())
+        }
+
+        (
+            TermData::ValListConcat { ty: ty1, parts: s1 },
+            TermData::ValListConcat { ty: ty2, parts: s2 },
+        ) if s1.len() == s2.len() => {
+            if *ty1 != TermId::ANY_TYPE && *ty2 != TermId::ANY_TYPE && ty1 != ty2 {
+                unify_template_vs_template(
+                    arena,
+                    pool,
+                    tid,
+                    *ty1,
+                    e1,
+                    a1,
+                    *ty2,
+                    e2,
+                    a2,
+                    nesting,
+                    depth + 1,
+                    ptc,
+                    opts,
+                    budget,
+                )?;
+            }
             for (&x, &y) in s1.iter().zip(s2.iter()) {
                 unify_template_vs_template(
                     arena,

@@ -1,0 +1,492 @@
+//! End-to-end regression tests for:
+//! - Issue 0017 (NF1 `typealias` transparency, NF2 generic error dispatch identity at O0/O2,
+//!   NF3 named/positional variadic normal-form argument validation and canonical collection
+//!   across `Pack`, `TaggedPack`, and `Tuple`).
+//! - Issue 0018 Q1 & Q2 (`Type.*` layout query argument domain checking at `check` stage,
+//!   rejecting ordinary values and value-tuples of types with E2202 while preserving `v'type`,
+//!   `Type.of(v)`, grouping `(u8)`, and legal `Type` variables).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_nf_identity_layout_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+        cache
+    })
+}
+
+fn temp_case_dir(name: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "luna_fcu_nf_case_{}_{}_{}",
+        std::process::id(),
+        n,
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create case dir");
+    dir
+}
+
+fn check_source(name: &str, src: &str) -> (usize, String) {
+    let dir = temp_case_dir(name);
+    let src_path = dir.join("main.fl");
+    fs::write(&src_path, src).expect("write source");
+    let report = check_path_fcu(&src_path, &sysroot_dir(), shared_cache_dir(), 2)
+        .expect("check_path_fcu should not panic");
+    (report.error_count, report.diagnostics.join("\n"))
+}
+
+fn assert_check_rejects(name: &str, src: &str, expected_substrings: &[&str]) {
+    let (err_count, diags) = check_source(name, src);
+    assert!(
+        err_count > 0,
+        "case `{name}` was expected to be rejected at check stage, but succeeded!\nsource:\n{src}"
+    );
+    for forbidden in ["TermId(", "DeclId(", "Primitive(", "Rigid {"] {
+        assert!(
+            !diags.contains(forbidden),
+            "case `{name}` diagnostic leaked internal representation `{forbidden}`:\n{diags}"
+        );
+    }
+    for sub in expected_substrings {
+        assert!(
+            diags.contains(sub),
+            "case `{name}` diagnostics missing `{sub}`:\n{diags}"
+        );
+    }
+}
+
+fn build_and_run_opt(name: &str, src: &str, opt: OptimizationLevel) -> i32 {
+    let tag = match opt {
+        OptimizationLevel::O0 => "o0",
+        OptimizationLevel::O2 => "o2",
+        _ => "ox",
+    };
+    let dir = temp_case_dir(&format!("{name}_{tag}"));
+    let src_path = dir.join("main.fl");
+    let out_bin = dir.join("app");
+    fs::write(&src_path, src).expect("write source");
+    let opts = FcuBuildOptions {
+        opt_level: opt,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        ..FcuBuildOptions::default()
+    };
+    let _report = build_path_fcu(
+        &src_path,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &out_bin,
+        opts,
+    )
+    .unwrap_or_else(|e| panic!("case `{name}` ({tag}) failed to build: {e}\nsource:\n{src}"));
+    let status = Command::new(&out_bin)
+        .status()
+        .expect("execute built binary");
+    status.code().unwrap_or(-1)
+}
+
+fn assert_runs_same_at_o0_and_o2(name: &str, src: &str, expected_exit: i32) {
+    let o0 = build_and_run_opt(name, src, OptimizationLevel::O0);
+    assert_eq!(
+        o0, expected_exit,
+        "case `{name}` O0 exit mismatch (expected {expected_exit}, got {o0})"
+    );
+    let o2 = build_and_run_opt(name, src, OptimizationLevel::O2);
+    assert_eq!(
+        o2, expected_exit,
+        "case `{name}` O2 exit mismatch (expected {expected_exit}, got {o2})"
+    );
+}
+
+// ── Issue 0017 · NF1: typealias transparency & list value canonicalization ───
+
+#[test]
+fn nf1_typealias_transparency_for_pack_tuple_and_tagged_pack() {
+    let src = r#"
+pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }
+pure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }
+pure comptime fn same(x: Type, y: Type) -> bool = x == y;
+
+const items: meta.List<Type> = [u8, u64];
+const reversed: meta.List<Type> = [u64, u8];
+const empty_list: meta.List<Type> = [];
+
+typealias P_Lit = Pack<.Es = [u8, u64]>;
+typealias P_Rev = Pack<.Es = [u64, u8]>;
+typealias P_Short = Pack<.Es = [u8]>;
+typealias P_Pos = Pack<u8, u64>;
+typealias P_Items = Pack<.Es = items>;
+typealias P_EmptyPos = Pack<>;
+typealias P_EmptyLit = Pack<.Es = []>;
+typealias P_EmptyConst = Pack<.Es = empty_list>;
+
+typealias T_Lit = Tuple<.Es = [u8, u64]>;
+typealias T_Rev = Tuple<.Es = [u64, u8]>;
+typealias T_Pos = Tuple<u8, u64>;
+typealias T_Items = Tuple<.Es = items>;
+typealias T_EmptyPos = Tuple<>;
+typealias T_EmptyLit = Tuple<.Es = []>;
+
+typealias TP_Pos = TaggedPack<u8, 9u8, u8, u64>;
+typealias TP_Lit = TaggedPack<u8, 9u8, .Es = [u8, u64]>;
+typealias TP_Items = TaggedPack<u8, 9u8, .Es = items>;
+typealias TP_NamedFirst = TaggedPack<.Es = [u8, u64], u8, 9u8>;
+typealias TP_Rev = TaggedPack<u8, 9u8, .Es = reversed>;
+typealias TP_DiffVal = TaggedPack<u8, 10u8, .Es = [u8, u64]>;
+
+const ok_pack_neq_direct = not same(Pack<.Es = [u8, u64]>, Pack<.Es = [u64, u8]>);
+const ok_pack_neq_alias = not same(P_Lit, P_Rev);
+const ok_pack_len_alias = not same(P_Lit, P_Short);
+const ok_pack_eq_lit_items_direct = same(Pack<.Es = [u8, u64]>, Pack<.Es = items>);
+const ok_pack_eq_lit_items_alias = same(P_Lit, P_Items);
+const ok_pack_eq_pos_lit_direct = same(Pack<u8, u64>, Pack<.Es = [u8, u64]>);
+const ok_pack_eq_pos_lit_alias = same(P_Pos, P_Lit);
+const ok_pack_eq_pos_items = same(P_Pos, P_Items);
+const ok_pack_eq_direct_vs_alias = same(Pack<u8, u64>, P_Lit) and same(Pack<.Es = items>, P_Pos);
+const ok_pack_empty = same(P_EmptyPos, P_EmptyLit) and same(P_EmptyLit, P_EmptyConst) and same(Pack<>, P_EmptyPos);
+const ok_pack_no_unfold = not same(P_Lit, i32);
+
+const ok_tuple_neq = not same(T_Lit, T_Rev) and not same(Tuple<.Es = [u8, u64]>, Tuple<.Es = [u64, u8]>);
+const ok_tuple_eq = same(T_Pos, T_Lit) and same(T_Lit, T_Items) and same(Tuple<u8, u64>, T_Items) and same(T_EmptyPos, T_EmptyLit);
+
+const ok_tagged_eq = same(TP_Pos, TP_Lit) and same(TP_Lit, TP_Items) and same(TP_Items, TP_NamedFirst) and same(TaggedPack<u8, 9u8, u8, u64>, TP_Lit);
+const ok_tagged_neq = not same(TP_Lit, TP_Rev) and not same(TP_Lit, TP_DiffVal);
+
+fn main() -> i32 {
+    if ok_pack_neq_direct
+        and ok_pack_neq_alias
+        and ok_pack_len_alias
+        and ok_pack_eq_lit_items_direct
+        and ok_pack_eq_lit_items_alias
+        and ok_pack_eq_pos_lit_direct
+        and ok_pack_eq_pos_lit_alias
+        and ok_pack_eq_pos_items
+        and ok_pack_eq_direct_vs_alias
+        and ok_pack_empty
+        and ok_pack_no_unfold
+        and ok_tuple_neq
+        and ok_tuple_eq
+        and ok_tagged_eq
+        and ok_tagged_neq
+    {
+        1i32
+    } else {
+        0i32
+    }
+}
+"#;
+    assert_runs_same_at_o0_and_o2("nf1_transparency", src, 1);
+}
+
+// ── Issue 0017 · NF2: generic error dispatch identity (O0 & O2) ──────────────
+
+fn make_nf2_case(head: &str, left_args: &str, right_args: &str) -> String {
+    format!(
+        r#"
+pure comptime fn Pack<...Es: meta.List<Type>> -> Type {{ i32 }}
+pure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type {{ T }}
+const items: meta.List<Type> = [u8, u64];
+const reversed: meta.List<Type> = [u64, u8];
+typealias Left = {head}<{left_args}>;
+typealias Right = {head}<{right_args}>;
+enum LabelErr
+where T: Type
+{{
+    Hit,
+}}
+fn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {{
+    if b {{ return error LabelErr<Left>.Hit; }}
+    error LabelErr<Right>.Hit
+}}
+fn tag(b: bool) -> i32 {{
+    make(b)! {{
+        LabelErr<Right>.Hit => 2i32,
+        _ => 1i32,
+    }}
+}}
+fn main() -> i32 {{ tag(true) * 10i32 + tag(false) }}
+"#
+    )
+}
+
+#[test]
+fn nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack() {
+    let cases: &[(&str, &str, &str, &str, i32)] = &[
+        // All 7 table rows for Pack
+        (
+            "pack_rev_lit",
+            "Pack",
+            ".Es = [u8, u64]",
+            ".Es = [u64, u8]",
+            12,
+        ),
+        ("pack_len_lit", "Pack", ".Es = [u8, u64]", ".Es = [u8]", 12),
+        ("pack_pos_vs_lit", "Pack", "u8, u64", ".Es = [u8, u64]", 22),
+        ("pack_pos_vs_items", "Pack", "u8, u64", ".Es = items", 22),
+        (
+            "pack_lit_vs_items",
+            "Pack",
+            ".Es = [u8, u64]",
+            ".Es = items",
+            22,
+        ),
+        ("pack_pos_rev", "Pack", "u8, u64", "u64, u8", 12),
+        (
+            "pack_items_vs_rev",
+            "Pack",
+            ".Es = items",
+            ".Es = reversed",
+            12,
+        ),
+        // Mirror key rows for Tuple
+        (
+            "tuple_rev_lit",
+            "Tuple",
+            ".Es = [u8, u64]",
+            ".Es = [u64, u8]",
+            12,
+        ),
+        (
+            "tuple_pos_vs_lit",
+            "Tuple",
+            "u8, u64",
+            ".Es = [u8, u64]",
+            22,
+        ),
+        (
+            "tuple_lit_vs_items",
+            "Tuple",
+            ".Es = [u8, u64]",
+            ".Es = items",
+            22,
+        ),
+        // Prefixed user TaggedPack
+        (
+            "tagged_pos_vs_lit",
+            "TaggedPack",
+            "u8, 9u8, u8, u64",
+            "u8, 9u8, .Es = [u8, u64]",
+            22,
+        ),
+        (
+            "tagged_lit_vs_rev",
+            "TaggedPack",
+            "u8, 9u8, .Es = [u8, u64]",
+            "u8, 9u8, .Es = [u64, u8]",
+            12,
+        ),
+    ];
+
+    for &(label, head, left, right, expected) in cases {
+        let src = make_nf2_case(head, left, right);
+        assert_runs_same_at_o0_and_o2(&format!("nf2_{label}"), &src, expected);
+    }
+}
+
+// ── Issue 0017 · NF3: named/positional validation & direct positional collect ─
+
+#[test]
+fn nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr() {
+    let invalid_args: &[(&str, &str)] = &[
+        ("unknown_name", ".Other = [u8, u64]"),
+        ("duplicate_named", ".Es = [u8], .Es = [u64]"),
+        ("mix_pos_then_named", "u8, .Es = [u64]"),
+        ("mix_named_then_pos", ".Es = [u64], u8"),
+        ("non_type_list_elem", ".Es = [3i32]"),
+        ("non_list_full_pack", ".Es = u8"),
+        ("non_type_positional", "3i32"),
+    ];
+
+    for head in ["Pack", "Tuple"] {
+        for &(tag, bad_args) in invalid_args {
+            let alias_src = format!(
+                r#"
+pure comptime fn Pack<...Es: meta.List<Type>> -> Type {{ i32 }}
+typealias A = {head}<{bad_args}>;
+pure comptime fn same(x: Type, y: Type) -> bool = x == y;
+const eq = same(A, A);
+fn main() -> i32 {{ if eq {{ 1i32 }} else {{ 0i32 }} }}
+"#
+            );
+            assert_check_rejects(&format!("nf3_alias_{head}_{tag}"), &alias_src, &[]);
+
+            let direct_src = format!(
+                r#"
+pure comptime fn Pack<...Es: meta.List<Type>> -> Type {{ i32 }}
+pure comptime fn same(x: Type, y: Type) -> bool = x == y;
+const eq = same({head}<{bad_args}>, {head}<.Es = [u8, u64]>);
+fn main() -> i32 {{ if eq {{ 1i32 }} else {{ 0i32 }} }}
+"#
+            );
+            assert_check_rejects(&format!("nf3_direct_{head}_{tag}"), &direct_src, &[]);
+        }
+    }
+}
+
+#[test]
+fn nf3_accepts_direct_positional_variadic_collection_for_user_heads() {
+    let src = r#"
+pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }
+pure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }
+pure comptime fn same(x: Type, y: Type) -> bool = x == y;
+
+const eq_pack = same(Pack<u8, u64>, Pack<u8, u64>);
+const eq_pack_named = same(Pack<u8, u64>, Pack<.Es = [u8, u64]>);
+const eq_tagged = same(TaggedPack<u8, 9u8, bool, u32>, TaggedPack<u8, 9u8, .Es = [bool, u32]>);
+
+fn main() -> i32 {
+    if eq_pack and eq_pack_named and eq_tagged { 1i32 } else { 0i32 }
+}
+"#;
+    assert_runs_same_at_o0_and_o2("nf3_direct_positional", src, 1);
+}
+
+// ── Issue 0018 · Q1 & Q2: Type.* layout query argument domain checks ─────────
+
+#[test]
+fn q1_and_q2_reject_non_type_values_and_type_value_tuples_at_check_stage() {
+    let bad_cases: &[(&str, &str)] = &[
+        // Q1: ordinary literals and locals
+        (
+            "lit_i32_size",
+            "fn main() -> i32 { Type.size_of(9i32).as(i32) }",
+        ),
+        (
+            "lit_i32_align",
+            "fn main() -> i32 { Type.align_of(9i32).as(i32) }",
+        ),
+        (
+            "lit_i32_stride",
+            "fn main() -> i32 { Type.stride_of(9i32).as(i32) }",
+        ),
+        (
+            "lit_i32_bit_width",
+            "fn main() -> i32 { Type.bit_width_of(9i32).as(i32) }",
+        ),
+        (
+            "lit_bool_size",
+            "fn main() -> i32 { Type.size_of(true).as(i32) }",
+        ),
+        (
+            "lit_str_size",
+            r#"fn main() -> i32 { Type.size_of("abc").as(i32) }"#,
+        ),
+        (
+            "local_val_size",
+            "fn main() -> i32 { let v = 9i32; Type.size_of(v).as(i32) }",
+        ),
+        (
+            "local_val_align",
+            "fn main() -> i32 { let v = 9i32; Type.align_of(v).as(i32) }",
+        ),
+        (
+            "local_val_stride",
+            "fn main() -> i32 { let v = 9i32; Type.stride_of(v).as(i32) }",
+        ),
+        (
+            "local_val_bit_width",
+            "fn main() -> i32 { let v = 9i32; Type.bit_width_of(v).as(i32) }",
+        ),
+        (
+            "const_lit_i32_size",
+            "const n = Type.size_of(9i32);\nfn main() -> i32 { n.as(i32) }",
+        ),
+        // Q2: tuple values of types and empty unit value
+        (
+            "tuple_of_types",
+            "fn main() -> i32 { Type.size_of((u8, u64)).as(i32) }",
+        ),
+        (
+            "single_tuple_of_type",
+            "fn main() -> i32 { Type.size_of((u8,)).as(i32) }",
+        ),
+        (
+            "unit_value",
+            "fn main() -> i32 { Type.size_of(()).as(i32) }",
+        ),
+        (
+            "tuple_of_values",
+            "fn main() -> i32 { Type.size_of((1u8, 2u64)).as(i32) }",
+        ),
+        // field_offset_of domain check on subject
+        (
+            "field_offset_val_subject",
+            "fn main() -> i32 { Type.field_offset_of(9i32, .a).as(i32) }",
+        ),
+    ];
+
+    for &(name, src) in bad_cases {
+        assert_check_rejects(&format!("q12_{name}"), src, &["E2202", "expected `Type`"]);
+    }
+
+    assert_check_rejects(
+        "q12_field_offset_non_sym_field",
+        "struct P { a: u8 }\nfn main() -> i32 { Type.field_offset_of(P, 1i32).as(i32) }",
+        &["E2202", "expected `Symbol`"],
+    );
+}
+
+#[test]
+fn q1_and_q2_preserve_valid_type_queries_grouping_type_of_and_type_params() {
+    let src = r#"
+pure comptime fn measure(t: Type) -> usize = Type.size_of(t);
+
+const c_group = Type.size_of((u8));
+const c_via_fn = measure((u8));
+const c_i32 = Type.size_of(i32);
+
+fn main() -> i32 {
+    let v = 9i32;
+    let s_v_type = Type.size_of(v'type);
+    let a_v_type = Type.align_of(v'type);
+    let st_v_type = Type.stride_of(v'type);
+    let bw_v_type = Type.bit_width_of(v'type);
+    let s_group = Type.size_of((u8));
+    let s_type_of = Type.size_of(Type.of(v));
+    if c_group == 1usize
+        and c_via_fn == 1usize
+        and c_i32 == 4usize
+        and s_v_type == 4usize
+        and a_v_type == 4usize
+        and st_v_type == 4usize
+        and bw_v_type == 32usize
+        and s_group == 1usize
+        and s_type_of == 4usize
+    {
+        1i32
+    } else {
+        0i32
+    }
+}
+"#;
+    assert_runs_same_at_o0_and_o2("q12_valid_controls", src, 1);
+}

@@ -757,10 +757,27 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                match fcu.pool.view(args[0]) {
+                    TermData::ValTuple(elems) => {
+                        return elems
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        return parts
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        return fields
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                    }
+                    _ => {}
                 }
             }
             !args.is_empty() && args.iter().all(|&e| default_is_copy_rec(fcu, e, depth + 1))
@@ -859,10 +876,27 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                match fcu.pool.view(args[0]) {
+                    TermData::ValTuple(elems) => {
+                        return elems
+                            .iter()
+                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        return parts
+                            .iter()
+                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        return fields
+                            .iter()
+                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                    }
+                    _ => {}
                 }
             }
             args.iter()
@@ -994,6 +1028,16 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                 }
                 "Tuple" => args.iter().any(|&a| match fcu.pool.view(a) {
                     TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                        .iter()
+                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+                    TermData::ValListConcat { parts, .. } => parts
+                        .iter()
+                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => fields
                         .iter()
                         .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
                     _ => default_needs_drop_rec(fcu, a, depth + 1),

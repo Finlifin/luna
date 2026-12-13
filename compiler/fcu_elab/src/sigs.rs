@@ -390,12 +390,14 @@ pub fn elaborate_decl_sig(
         OwnedItemKind::Const { ty, init } => {
             let declared_ty = eval_type_expr(exec, pt, &file, *ty, &scope)?;
             // Builtin concentrated binding check (e.g. `const Tuple = .Tuple'builtin`):
-            // preserves generic NormalFormFunction signature with ZERO special-casing!
+            // preserves generic NormalFormFunction signature AND its formal parameter metadata
+            // (`name`, `domain`, `default_val`, `sort`) with ZERO special-casing!
+            let nf_tparams = extract_nf_const_param_decls(exec, pt, &file, *ty, &scope)?;
             let _ = init;
             (
                 DeclSigData {
                     sig: declared_ty,
-                    type_params: ExtraSlice::EMPTY,
+                    type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &nf_tparams),
                     normal_params: ExtraSlice::EMPTY,
                     param_domains: ExtraSlice::EMPTY,
                     capabilities: ExtraSlice::EMPTY,
@@ -742,7 +744,15 @@ fn elaborate_fn_sig_data(
     let mut param_specs: SmallVec<[ParamSpec; 8]> = SmallVec::with_capacity(fn_sig.params.len());
     let mut param_domains: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fn_sig.params.len());
     let mut default_param_indices: SmallVec<[u32; 4]> = SmallVec::new();
-    let mut collector_index: Option<u32> = None;
+    let mut collector_index: Option<u32> = if fn_sig.modifiers.is_normal_form_head {
+        fn_sig
+            .clause_params
+            .iter()
+            .position(|cp| matches!(cp.kind, OwnedClauseParamKind::Variadic(_)))
+            .map(|idx| (parent_tparams.len() + idx) as u32)
+    } else {
+        None
+    };
 
     let (is_effect_decl, eff_mods) = match &item.kind {
         OwnedItemKind::Effect(_, m) => (true, *m),
@@ -983,6 +993,15 @@ fn elaborate_fn_sig_data(
                 "async effect cannot return `Linear` type `{rt_str}`: `AsyncHandle<T>` implements `Drop` and requires an affine (`Once`) result type"
             ),
         ));
+    }
+
+    if fn_sig.modifiers.is_normal_form_head && param_specs.is_empty() && !type_params.is_empty() {
+        for pd in &type_params {
+            param_specs.push(ParamSpec {
+                ty: pd.domain,
+                sort: pd.sort,
+            });
+        }
     }
 
     let base_fn = pt.fcu.pool.intern_term(
@@ -1549,7 +1568,13 @@ fn replace_rigid_term(
             if !changed {
                 term
             } else {
-                pool.intern_term(tid, &TermKey::Nominal { decl, args: &new_args })
+                pool.intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl,
+                        args: &new_args,
+                    },
+                )
             }
         }
         TermData::NormalForm { head, args, sort } => {
@@ -1604,7 +1629,8 @@ pub fn eval_trait_application(
     if is_trait && let Ok(tr_hdr) = pt.ensure_trait_header(trait_decl, exec).copied() {
         let tr_params = fcu_tyres::decode_param_decls(&pt.fcu.pool, tr_hdr.type_params);
         if !tr_params.is_empty() {
-            let mut slots: SmallVec<[Option<TermId>; 4]> = smallvec::smallvec![None; tr_params.len()];
+            let mut slots: SmallVec<[Option<TermId>; 4]> =
+                smallvec::smallvec![None; tr_params.len()];
             let mut pos_idx = 0usize;
             for a in &raw_args {
                 match a {
@@ -1916,11 +1942,43 @@ pub fn eval_type_expr(
             is_nf,
             params,
         } => {
-            let fn_scope = scope.shifted_by(pool, tid, 1);
+            let mut fn_scope = scope.shifted_by(pool, tid, 1);
             let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
-            for p in params {
-                let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+            let mut collector_idx = None;
+            for (i, p) in params.iter().enumerate() {
+                if matches!(p.kind, OwnedTyParamKind::Variadic(..)) {
+                    collector_idx = Some(i as u32);
+                }
+                let (ty, mut sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+                if (*is_nf || *is_comptime)
+                    && !p.is_quote()
+                    && !matches!(pool.view(ty), TermData::Lift(_))
+                    && sort == Sort::Runtime
+                {
+                    sort = if ty == TermId::TYPE {
+                        Sort::Type
+                    } else {
+                        Sort::ComptimeValue
+                    };
+                }
                 specs.push(ParamSpec { ty, sort });
+                let dep_name = match &p.kind {
+                    OwnedTyParamKind::PositionalDependencyCatched(n, _)
+                    | OwnedTyParamKind::Optional(n, _, _)
+                    | OwnedTyParamKind::Variadic(n, _) => Some(n.as_str()),
+                    _ => None,
+                };
+                if let Some(n) = dep_name {
+                    let bterm = pool.intern_term(
+                        tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: i as u32,
+                            sort,
+                        },
+                    );
+                    fn_scope.params.push((n.to_string(), None, bterm, ty, sort));
+                }
             }
             let mut t = pool.intern_term(
                 tid,
@@ -1934,7 +1992,7 @@ pub fn eval_type_expr(
                     tid,
                     &TermKey::NormalFormFunction {
                         inner: t,
-                        collector_index: None,
+                        collector_index: collector_idx,
                     },
                 );
             } else if *is_comptime {
@@ -1963,7 +2021,18 @@ pub fn eval_type_expr(
                     if matches!(p.kind, OwnedTyParamKind::Variadic(..)) {
                         collector_idx = Some(i as u32);
                     }
-                    let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+                    let (ty, mut sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+                    if (*is_nf || *is_comptime)
+                        && !p.is_quote()
+                        && !matches!(pool.view(ty), TermData::Lift(_))
+                        && sort == Sort::Runtime
+                    {
+                        sort = if ty == TermId::TYPE {
+                            Sort::Type
+                        } else {
+                            Sort::ComptimeValue
+                        };
+                    }
                     specs.push(ParamSpec { ty, sort });
                     // Bind dependent parameter name (`comptime T: Type, values: List<T>`) into
                     // `fn_scope` at `depth = 0` so later param types and return type resolve `T`!
@@ -2227,6 +2296,19 @@ pub fn eval_type_expr(
                 Ok(pool.intern_term(tid, &TermKey::ValTuple(&ts)))
             }
         }
+        OwnedExprKind::List(items) => {
+            let mut vals = SmallVec::<[TermId; 8]>::with_capacity(items.len());
+            for &it in items {
+                vals.push(eval_type_expr(exec, pt, file, it, scope)?);
+            }
+            Ok(pool.intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: TermId::ANY_TYPE,
+                    parts: &vals,
+                },
+            ))
+        }
         OwnedExprKind::ResolvedClauseParam(name, did) => {
             if let Some(t) = scope.lookup_clause_param(name, Some(*did)) {
                 return Ok(t);
@@ -2273,19 +2355,29 @@ pub fn eval_type_expr(
                     return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
                 }
             }
-            let mut pos_args = SmallVec::<[TermId; 8]>::new();
-            let mut named_args = SmallVec::<[(semantic_pool::SymId, TermId); 4]>::new();
+            let mut raw_args = SmallVec::<[RawTypeArg; 8]>::new();
+            let mut has_explicit_app = false;
             for seg in segments {
+                if !seg.args.is_empty() {
+                    has_explicit_app = true;
+                }
                 for a in &seg.args {
                     match a {
-                        OwnedArg::Positional(ae) => {
-                            pos_args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+                        OwnedArg::Positional(ae)
+                        | OwnedArg::Implicit(ae)
+                        | OwnedArg::PostLambda(ae) => {
+                            let val = eval_type_expr(exec, pt, file, *ae, scope)?;
+                            raw_args.push(RawTypeArg::Positional(val, file.expr(*ae).span));
                         }
                         OwnedArg::Named(name, ae) => {
                             let sym = pool.intern_sym(tid, name);
-                            named_args.push((sym, eval_type_expr(exec, pt, file, *ae, scope)?));
+                            let val = eval_type_expr(exec, pt, file, *ae, scope)?;
+                            raw_args.push(RawTypeArg::Named(sym, val, file.expr(*ae).span));
                         }
-                        _ => {}
+                        OwnedArg::Expand(ae) => {
+                            let val = eval_type_expr(exec, pt, file, *ae, scope)?;
+                            raw_args.push(RawTypeArg::Expand(val, file.expr(*ae).span));
+                        }
                     }
                 }
             }
@@ -2293,20 +2385,22 @@ pub fn eval_type_expr(
                 .and_then(|(p, i)| file.resolve_def(p, i))
                 .or_else(|| resolve_path_in_fcu(pt, file, segments));
             if let Some(d) = decl {
-                return resolve_decl_as_type_with_named_in_scope(
+                return resolve_decl_as_type_with_raw_args(
                     exec,
                     pt,
                     d,
-                    &pos_args,
-                    &named_args,
+                    &raw_args,
+                    has_explicit_app,
                     scope.self_ty,
+                    file.file_id,
+                    expr.span,
                 );
             }
             Ok(TermId::ANY_TYPE)
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+            let mut raw_args = SmallVec::<[RawTypeArg; 8]>::with_capacity(args.len());
             let mut pos_args = SmallVec::<[TermId; 8]>::with_capacity(args.len());
-            let mut named_args = SmallVec::<[(semantic_pool::SymId, TermId); 4]>::new();
             // When calling a parameterized comptime fn like `SoaTuple<f32, f32, u64>()` or
             // `StructOfTuple<f32, f32, u64>()`, the AST is `Application(NFApplication(head, nf_args), call_args)`.
             // Evaluate the `<...>` clause args FIRST so they are not dropped!
@@ -2316,13 +2410,20 @@ pub fn eval_type_expr(
                         match a {
                             OwnedArg::Named(name, e) => {
                                 let sym = pool.intern_sym(tid, name);
-                                named_args.push((sym, eval_type_expr(exec, pt, file, *e, scope)?));
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                raw_args.push(RawTypeArg::Named(sym, val, file.expr(*e).span));
+                            }
+                            OwnedArg::Expand(e) => {
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                pos_args.push(val);
+                                raw_args.push(RawTypeArg::Expand(val, file.expr(*e).span));
                             }
                             OwnedArg::Positional(e)
                             | OwnedArg::Implicit(e)
-                            | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => {
-                                pos_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
+                                let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                                pos_args.push(val);
+                                raw_args.push(RawTypeArg::Positional(val, file.expr(*e).span));
                             }
                         }
                     }
@@ -2334,13 +2435,18 @@ pub fn eval_type_expr(
                 match a {
                     OwnedArg::Named(name, e) => {
                         let sym = pool.intern_sym(tid, name);
-                        named_args.push((sym, eval_type_expr(exec, pt, file, *e, scope)?));
+                        let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                        raw_args.push(RawTypeArg::Named(sym, val, file.expr(*e).span));
                     }
-                    OwnedArg::Positional(e)
-                    | OwnedArg::Implicit(e)
-                    | OwnedArg::Expand(e)
-                    | OwnedArg::PostLambda(e) => {
-                        pos_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
+                    OwnedArg::Expand(e) => {
+                        let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                        pos_args.push(val);
+                        raw_args.push(RawTypeArg::Expand(val, file.expr(*e).span));
+                    }
+                    OwnedArg::Positional(e) | OwnedArg::Implicit(e) | OwnedArg::PostLambda(e) => {
+                        let val = eval_type_expr(exec, pt, file, *e, scope)?;
+                        pos_args.push(val);
+                        raw_args.push(RawTypeArg::Positional(val, file.expr(*e).span));
                     }
                 }
             }
@@ -2369,13 +2475,15 @@ pub fn eval_type_expr(
                 }
             }
             if let Some(decl) = resolve_expr_to_decl(pt, file, effective_head) {
-                return resolve_decl_as_type_with_named_in_scope(
+                return resolve_decl_as_type_with_raw_args(
                     exec,
                     pt,
                     decl,
-                    &pos_args,
-                    &named_args,
+                    &raw_args,
+                    true,
                     scope.self_ty,
+                    file.file_id,
+                    expr.span,
                 );
             }
             // Associated `comptime fn` method calls on a type in type/clause position
@@ -2394,9 +2502,9 @@ pub fn eval_type_expr(
                         && !term_contains_symbolic(&pt.fcu.pool, a, 0)
                 });
                 if base_concrete && args_concrete {
-                    if let Some(val) = eval_inherent_comptime_method_call(
-                        exec, pt, base_ty, method_sym, &pos_args,
-                    ) {
+                    if let Some(val) =
+                        eval_inherent_comptime_method_call(exec, pt, base_ty, method_sym, &pos_args)
+                    {
                         return Ok(val);
                     }
                 }
@@ -2416,8 +2524,11 @@ pub fn eval_type_expr(
                 // Residual parameterized inherent `comptime fn` call (e.g. `Tup.ElementType(index)`).
                 let mut head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, base_ty);
                 if head_key.kind == fcu::TypeHeadKind::Any {
-                    if let Some(&(_, known_head)) =
-                        scope.known_type_heads.iter().rev().find(|(t, _)| *t == base_ty)
+                    if let Some(&(_, known_head)) = scope
+                        .known_type_heads
+                        .iter()
+                        .rev()
+                        .find(|(t, _)| *t == base_ty)
                     {
                         head_key = known_head;
                     }
@@ -2846,15 +2957,6 @@ pub(crate) fn validate_term_matches_domain(
     if arg == TermId::ANY_TYPE
         || domain == TermId::ANY_TYPE
         || matches!(
-            pt.fcu.pool.view(arg),
-            TermData::Bound { .. }
-                | TermData::Rigid { .. }
-                | TermData::Hole { .. }
-                | TermData::ComptimeCall { .. }
-                | TermData::AssociatedType { .. }
-                | TermData::FieldType { .. }
-        )
-        || matches!(
             pt.fcu.pool.view(domain),
             TermData::Bound { .. }
                 | TermData::Rigid { .. }
@@ -2866,8 +2968,96 @@ pub(crate) fn validate_term_matches_domain(
     {
         return Ok(());
     }
+    match pt.fcu.pool.view(arg) {
+        TermData::Hole { .. }
+        | TermData::ComptimeCall { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. } => return Ok(()),
+        TermData::Bound { sort, .. } | TermData::Rigid { sort, .. } => {
+            if domain == TermId::TYPE || sort != Sort::Type {
+                return Ok(());
+            }
+            let exp = crate::type_display::format_term(pt.fcu, domain);
+            let got = crate::type_display::format_term(pt.fcu, arg);
+            let diag = pt.fcu.diags.emit(
+                unit,
+                file,
+                span,
+                Severity::Error,
+                Some(2202),
+                format!("type mismatch in comptime argument: expected `{exp}`, found `{got}`"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        _ => {}
+    }
     if domain == TermId::TYPE {
         return validate_is_type_term(pt, file, span, unit, arg);
+    }
+    if let Some(elem_dom) = extract_list_elem_domain(pt, domain) {
+        match pt.fcu.pool.view(arg) {
+            TermData::ValListConcat { ty, .. } => {
+                if ty != TermId::ANY_TYPE && ty != domain {
+                    let exp = crate::type_display::format_term(pt.fcu, domain);
+                    let got = crate::type_display::format_term(pt.fcu, ty);
+                    let diag = pt.fcu.diags.emit(
+                        unit,
+                        file,
+                        span,
+                        Severity::Error,
+                        Some(2202),
+                        format!(
+                            "type mismatch in comptime argument: expected `{exp}`, found `{got}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                let mut flat = SmallVec::<[TermId; 8]>::new();
+                flatten_list_like_term(&pt.fcu.pool, arg, &mut flat, 0);
+                for item in flat {
+                    validate_term_matches_domain(pt, file, span, unit, item, elem_dom)?;
+                }
+                return Ok(());
+            }
+            TermData::ValNominal {
+                ty,
+                variant: None,
+                fields,
+            } => {
+                if ty != TermId::ANY_TYPE && ty != domain {
+                    let exp = crate::type_display::format_term(pt.fcu, domain);
+                    let got = crate::type_display::format_term(pt.fcu, ty);
+                    let diag = pt.fcu.diags.emit(
+                        unit,
+                        file,
+                        span,
+                        Severity::Error,
+                        Some(2202),
+                        format!(
+                            "type mismatch in comptime argument: expected `{exp}`, found `{got}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                for item in fields {
+                    validate_term_matches_domain(pt, file, span, unit, item, elem_dom)?;
+                }
+                return Ok(());
+            }
+            _ => {
+                let exp = crate::type_display::format_term(pt.fcu, domain);
+                let got = crate::type_display::format_term(pt.fcu, arg);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file,
+                    span,
+                    Severity::Error,
+                    Some(2202),
+                    format!("type mismatch in comptime argument: expected `{exp}`, found `{got}`"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
     }
     let mismatch = match pt.fcu.pool.view(domain) {
         TermData::Primitive(Primitive::Bool) => {
@@ -2923,6 +3113,594 @@ pub(crate) fn validate_term_matches_domain(
         return Err(ElabError::Failed(diag));
     }
     Ok(())
+}
+
+/// Extract formal `ParamDecl` metadata from a `const` declaration whose type is a
+/// `pure comptime fn<...> -> ...` (`NormalFormFunction`), so builtin `const` NF heads
+/// (like `Tuple`, `List`, `Array`) share the exact same `DeclSigData::type_params`
+/// representation as user `pure comptime fn Name<...> -> Type` declarations.
+fn extract_nf_const_param_decls(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    ty_expr: OwnedExprId,
+    scope: &TypeEvalScope,
+) -> ElabResult<SmallVec<[ParamDecl; 4]>> {
+    if ty_expr.is_none() {
+        return Ok(SmallVec::new());
+    }
+    let nf_params = match &file.expr(ty_expr).kind {
+        OwnedExprKind::TyFnArrow(lhs, _) => match &file.expr(*lhs).kind {
+            OwnedExprKind::TyFn {
+                is_nf: true,
+                params,
+                ..
+            } => Some(params.as_slice()),
+            _ => None,
+        },
+        OwnedExprKind::TyFn {
+            is_nf: true,
+            params,
+            ..
+        } => Some(params.as_slice()),
+        _ => None,
+    };
+    let Some(params) = nf_params else {
+        return Ok(SmallVec::new());
+    };
+    let mut fn_scope = scope.shifted_by(&pt.fcu.pool, pt.tid, 1);
+    let mut out = SmallVec::<[ParamDecl; 4]>::with_capacity(params.len());
+    for (i, p) in params.iter().enumerate() {
+        let (dom, mut sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
+        if !p.is_quote()
+            && !matches!(pt.fcu.pool.view(dom), TermData::Lift(_))
+            && sort == Sort::Runtime
+        {
+            sort = if dom == TermId::TYPE {
+                Sort::Type
+            } else {
+                Sort::ComptimeValue
+            };
+        }
+        let (name_str, default_val) = match &p.kind {
+            OwnedTyParamKind::PositionalDependencyCatched(n, _) => {
+                (Some(n.as_str()), TermId::ANY_TYPE)
+            }
+            OwnedTyParamKind::Variadic(n, _) => (Some(n.as_str()), TermId::ANY_TYPE),
+            OwnedTyParamKind::Optional(n, _, def_e) => {
+                let dv = eval_type_expr(exec, pt, file, *def_e, &fn_scope)?;
+                (Some(n.as_str()), dv)
+            }
+            _ => (None, TermId::ANY_TYPE),
+        };
+        let name = match name_str {
+            Some(n) if !n.is_empty() => OptSymId::some(pt.fcu.pool.intern_sym(pt.tid, n)),
+            _ => OptSymId::NONE,
+        };
+        out.push(ParamDecl {
+            sort,
+            domain: dom,
+            default_val,
+            name,
+        });
+        if let Some(n) = name_str {
+            let bterm = pt.fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::Bound {
+                    depth: 0,
+                    index: i as u32,
+                    sort,
+                },
+            );
+            fn_scope
+                .params
+                .push((n.to_string(), None, bterm, dom, sort));
+        }
+    }
+    Ok(out)
+}
+
+/// Ordered argument to a type-level application preserving positional, named, and spread kinds
+/// alongside per-argument source spans for diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RawTypeArg {
+    Positional(TermId, SourceSpan),
+    Named(semantic_pool::SymId, TermId, SourceSpan),
+    Expand(TermId, SourceSpan),
+}
+
+/// Uniform formal parameter signature for any normal-form head (both user `DeclKind::NormalFormHead`
+/// and builtin/user `DeclKind::Const` with a `NormalFormFunction` type).
+#[derive(Clone, Debug)]
+pub(crate) struct NfHeadSig {
+    pub(crate) params: SmallVec<[ParamDecl; 4]>,
+    pub(crate) collector_index: Option<usize>,
+}
+
+/// Extract the formal parameter list and optional variadic collector index of any normal-form head.
+pub(crate) fn extract_nf_head_sig(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+) -> Option<NfHeadSig> {
+    let sig_unit = AnalUnit::decl_sig(decl);
+    let sig_in_progress = pt.active_unit == sig_unit
+        || pt.fcu.units.lookup(sig_unit).is_some_and(|idx| {
+            matches!(
+                pt.fcu.units.slot(idx).load_decoded(),
+                fcu::DecodedState::InProgress { owner_tid, .. } if owner_tid == pt.tid
+            )
+        });
+    if sig_in_progress {
+        return None;
+    }
+    let sig_data = pt.ensure_decl_sig(decl, exec).ok()?;
+    let pool = &pt.fcu.pool;
+    let mut cur = sig_data.sig;
+    let mut nf_inner: Option<TermId> = None;
+    let mut collector_index: Option<usize> = None;
+    for _ in 0..4 {
+        match pool.view(cur) {
+            TermData::PureFunction(i)
+            | TermData::UnsafeFunction(i)
+            | TermData::ComptimeFunction(i)
+            | TermData::AbiFunction { inner: i, .. } => cur = i,
+            TermData::NormalFormFunction {
+                inner,
+                collector_index: ci,
+            } => {
+                nf_inner = Some(inner);
+                collector_index = ci.map(|c| c as usize);
+                break;
+            }
+            _ => break,
+        }
+    }
+    let is_nf_decl = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| m.kind == DeclKind::NormalFormHead);
+    if nf_inner.is_none() && !is_nf_decl {
+        return None;
+    }
+    let mut params = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
+    if params.is_empty()
+        && let Some(inner) = nf_inner
+        && let TermData::Function {
+            params: fn_params, ..
+        } = pool.view(inner)
+    {
+        for p in fn_params {
+            params.push(ParamDecl {
+                sort: p.sort,
+                domain: p.ty,
+                default_val: TermId::ANY_TYPE,
+                name: OptSymId::NONE,
+            });
+        }
+    }
+    Some(NfHeadSig {
+        params,
+        collector_index,
+    })
+}
+
+/// Extract the element domain `E` when `domain` is a comptime `List<E>` type (`NormalFormRole::List`).
+pub(crate) fn extract_list_elem_domain(pt: &PerThread<'_>, domain: TermId) -> Option<TermId> {
+    let pool = &pt.fcu.pool;
+    match pool.view(domain) {
+        TermData::NormalForm { head, args, .. } => {
+            let is_list = pt.fcu.decls.meta(head).is_some_and(|m| {
+                pool.sym_str(m.name) == "List"
+                    && pt
+                        .fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&m.pkg)
+            });
+            if is_list && args.len() == 1 {
+                args.into_iter().next()
+            } else {
+                None
+            }
+        }
+        TermData::Nominal { decl, args } => {
+            let is_list = pt.fcu.decls.meta(decl).is_some_and(|m| {
+                pool.sym_str(m.name) == "List"
+                    && pt
+                        .fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&m.pkg)
+            });
+            if is_list && args.len() == 1 {
+                args.into_iter().next()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Bind, validate, and canonicalize type-level arguments to any normal-form head according to its
+/// declared signature (`params` + optional `collector_index`). Produces one canonical slot per
+/// formal parameter, with variadic collector values normalized to flat `ValListConcat { ty, parts }`.
+pub(crate) fn bind_and_canonicalize_nf_args(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    raw_args: &[RawTypeArg],
+    file: fcu::FileId,
+    app_span: SourceSpan,
+) -> ElabResult<TermId> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
+    let head_name = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .map(|m| pool.sym_str(m.name).to_string())
+        .unwrap_or_else(|| format!("decl#{}", decl.0));
+    let Some(nf_sig) = extract_nf_head_sig(exec, pt, decl) else {
+        let flat: SmallVec<[TermId; 8]> = raw_args
+            .iter()
+            .map(|a| match *a {
+                RawTypeArg::Positional(t, _)
+                | RawTypeArg::Named(_, t, _)
+                | RawTypeArg::Expand(t, _) => t,
+            })
+            .collect();
+        return Ok(pool.intern_term(
+            tid,
+            &TermKey::NormalForm {
+                head: decl,
+                sort: Sort::Type,
+                args: &flat,
+            },
+        ));
+    };
+
+    let tparams = &nf_sig.params;
+    let collector_idx = nf_sig.collector_index;
+    let mut slots: SmallVec<[Option<(TermId, SourceSpan)>; 8]> =
+        smallvec::smallvec![None; tparams.len()];
+    let mut collector_direct: Option<(TermId, SourceSpan)> = None;
+    let mut collector_items: SmallVec<[(TermId, SourceSpan); 8]> = SmallVec::new();
+    let mut collector_collecting = false;
+    let mut pos_cursor = 0usize;
+
+    let next_fixed_slot = |cursor: &mut usize,
+                           slots: &[Option<(TermId, SourceSpan)>],
+                           tparams: &[ParamDecl],
+                           collector_idx: Option<usize>|
+     -> Option<usize> {
+        while *cursor < tparams.len() {
+            let i = *cursor;
+            *cursor += 1;
+            if Some(i) == collector_idx {
+                continue;
+            }
+            if tparams[i].default_val != TermId::ANY_TYPE {
+                continue;
+            }
+            if slots[i].is_none() {
+                return Some(i);
+            }
+        }
+        None
+    };
+
+    for &arg in raw_args {
+        match arg {
+            RawTypeArg::Named(sym, val, arg_span) => {
+                let arg_name = pool.sym_str(sym).to_string();
+                let Some(idx) = tparams.iter().position(|pd| pd.name == OptSymId::some(sym)) else {
+                    let diag = pt.fcu.diags.emit(
+                        pt.active_unit,
+                        file,
+                        arg_span,
+                        Severity::Error,
+                        Some(2266),
+                        format!(
+                            "unknown named parameter `.{arg_name}` in normal-form application `{head_name}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                };
+                if Some(idx) == collector_idx {
+                    if collector_direct.is_some() {
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2266),
+                            format!(
+                                "duplicate argument for parameter `.{arg_name}` in normal-form application `{head_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    if collector_collecting {
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2266),
+                            format!(
+                                "cannot mix positional variadic arguments with explicit named argument `.{arg_name}` in `{head_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    collector_direct = Some((val, arg_span));
+                } else {
+                    if slots[idx].is_some() {
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2266),
+                            format!(
+                                "duplicate argument for parameter `.{arg_name}` in normal-form application `{head_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    slots[idx] = Some((val, arg_span));
+                }
+            }
+            RawTypeArg::Positional(val, arg_span) => {
+                if let Some(slot_idx) =
+                    next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
+                {
+                    slots[slot_idx] = Some((val, arg_span));
+                } else if let Some(ci) = collector_idx {
+                    if collector_direct.is_some() {
+                        let cname = tparams[ci]
+                            .name
+                            .get()
+                            .map(|s| pool.sym_str(s).to_string())
+                            .unwrap_or_else(|| format!("#{ci}"));
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2266),
+                            format!(
+                                "cannot pass positional variadic arguments when `.{cname}` is already supplied by name in `{head_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    collector_collecting = true;
+                    collector_items.push((val, arg_span));
+                } else {
+                    let fixed_count = tparams
+                        .iter()
+                        .filter(|pd| pd.default_val == TermId::ANY_TYPE)
+                        .count();
+                    let diag = pt.fcu.diags.emit(
+                        pt.active_unit,
+                        file,
+                        arg_span,
+                        Severity::Error,
+                        Some(2267),
+                        format!(
+                            "too many positional arguments in normal-form application `{head_name}`: expected {fixed_count}"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+            RawTypeArg::Expand(val, arg_span) => {
+                // Check whether any fixed positional prefix slots remain unfilled.
+                let mut probe = pos_cursor;
+                let has_unfilled_fixed =
+                    next_fixed_slot(&mut probe, &slots, tparams, collector_idx).is_some();
+                if has_unfilled_fixed {
+                    if let TermData::ValTuple(elems) = pool.view(val) {
+                        for elem in elems {
+                            if let Some(slot_idx) =
+                                next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
+                            {
+                                slots[slot_idx] = Some((elem, arg_span));
+                            } else {
+                                let diag = pt.fcu.diags.emit(
+                                    pt.active_unit,
+                                    file,
+                                    arg_span,
+                                    Severity::Error,
+                                    Some(2267),
+                                    format!(
+                                        "tuple spread exceeds fixed prefix parameters of `{head_name}`"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        }
+                    } else if matches!(
+                        pool.view(val),
+                        TermData::Tuple(es) if es.is_empty()
+                    ) || val == TermId::VOID
+                    {
+                        // Empty tuple spread contributes 0 prefix items.
+                    } else {
+                        let got = crate::type_display::format_term(pt.fcu, val);
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2202),
+                            format!(
+                                "fixed prefix spread in `{head_name}` requires a tuple value, found `{got}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                } else if let Some(ci) = collector_idx {
+                    if collector_direct.is_some() {
+                        let cname = tparams[ci]
+                            .name
+                            .get()
+                            .map(|s| pool.sym_str(s).to_string())
+                            .unwrap_or_else(|| format!("#{ci}"));
+                        let diag = pt.fcu.diags.emit(
+                            pt.active_unit,
+                            file,
+                            arg_span,
+                            Severity::Error,
+                            Some(2266),
+                            format!(
+                                "cannot mix spread variadic arguments with explicit named argument `.{cname}` in `{head_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    collector_collecting = true;
+                    match pool.view(val) {
+                        TermData::ValListConcat { .. }
+                        | TermData::ValNominal { variant: None, .. } => {
+                            let mut flat = SmallVec::<[TermId; 8]>::new();
+                            flatten_list_like_term(pool, val, &mut flat, 0);
+                            for item in flat {
+                                collector_items.push((item, arg_span));
+                            }
+                        }
+                        TermData::Bound { sort, .. } | TermData::Rigid { sort, .. }
+                            if sort != Sort::Type =>
+                        {
+                            if collector_items.is_empty() {
+                                collector_direct = Some((val, arg_span));
+                                collector_collecting = false;
+                            } else {
+                                collector_items.push((val, arg_span));
+                            }
+                        }
+                        _ => {
+                            let got = crate::type_display::format_term(pt.fcu, val);
+                            let diag = pt.fcu.diags.emit(
+                                pt.active_unit,
+                                file,
+                                arg_span,
+                                Severity::Error,
+                                Some(2202),
+                                format!(
+                                    "variadic spread in `{head_name}` requires a list value, found `{got}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                } else {
+                    let diag = pt.fcu.diags.emit(
+                        pt.active_unit,
+                        file,
+                        arg_span,
+                        Severity::Error,
+                        Some(2267),
+                        format!(
+                            "unexpected spread argument in normal-form application `{head_name}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+        }
+    }
+
+    let mut final_args = SmallVec::<[TermId; 8]>::with_capacity(tparams.len());
+    for (i, pd) in tparams.iter().enumerate() {
+        let dom = if final_args.is_empty() {
+            pd.domain
+        } else {
+            semantic_pool::subst_term(pool, tid, pd.domain, 0, &final_args)
+        };
+        if Some(i) == collector_idx {
+            let elem_dom = extract_list_elem_domain(pt, dom);
+            if let Some((direct_val, arg_span)) = collector_direct {
+                validate_term_matches_domain(pt, file, arg_span, pt.active_unit, direct_val, dom)?;
+                let canon_val = match pool.view(direct_val) {
+                    TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. } => {
+                        let mut flat = SmallVec::<[TermId; 8]>::new();
+                        flatten_list_like_term(pool, direct_val, &mut flat, 0);
+                        pool.intern_term(
+                            tid,
+                            &TermKey::ValListConcat {
+                                ty: dom,
+                                parts: &flat,
+                            },
+                        )
+                    }
+                    _ => direct_val,
+                };
+                final_args.push(canon_val);
+            } else {
+                let mut flat = SmallVec::<[TermId; 8]>::with_capacity(collector_items.len());
+                for &(item, item_span) in &collector_items {
+                    if let Some(ed) = elem_dom {
+                        validate_term_matches_domain(
+                            pt,
+                            file,
+                            item_span,
+                            pt.active_unit,
+                            item,
+                            ed,
+                        )?;
+                    }
+                    flat.push(item);
+                }
+                let packed = pool.intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: dom,
+                        parts: &flat,
+                    },
+                );
+                final_args.push(packed);
+            }
+        } else if let Some((val, arg_span)) = slots[i] {
+            if pd.sort != Sort::Runtime {
+                validate_term_matches_domain(pt, file, arg_span, pt.active_unit, val, dom)?;
+            }
+            final_args.push(val);
+        } else if pd.default_val != TermId::ANY_TYPE {
+            let def_term = semantic_pool::subst_term(pool, tid, pd.default_val, 0, &final_args);
+            final_args.push(def_term);
+        } else {
+            let pname = pd
+                .name
+                .get()
+                .map(|s| pool.sym_str(s).to_string())
+                .unwrap_or_else(|| format!("#{i}"));
+            let diag = pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                app_span,
+                Severity::Error,
+                Some(2267),
+                format!(
+                    "missing required argument for parameter `{pname}` in normal-form application `{head_name}`"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+
+    Ok(pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: decl,
+            sort: Sort::Type,
+            args: &final_args,
+        },
+    ))
 }
 
 /// Resolve a declaration `decl` applied to type/value `args` into its semantic `TermId`:
@@ -3067,9 +3845,57 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     named_args: &[(semantic_pool::SymId, TermId)],
     self_ty: Option<TermId>,
 ) -> ElabResult<TermId> {
-    let mut flat_args: SmallVec<[TermId; 8]> = SmallVec::from_slice(pos_args);
-    for &(_, v) in named_args {
-        flat_args.push(v);
+    let active_file = pt
+        .fcu
+        .decls
+        .meta(DeclId(pt.active_unit.id))
+        .map_or(fcu::FileId(0), |m| m.file);
+    let mut raw_args =
+        SmallVec::<[RawTypeArg; 8]>::with_capacity(pos_args.len() + named_args.len());
+    for &v in pos_args {
+        raw_args.push(RawTypeArg::Positional(v, SourceSpan::DUMMY));
+    }
+    for &(sym, v) in named_args {
+        raw_args.push(RawTypeArg::Named(sym, v, SourceSpan::DUMMY));
+    }
+    let has_explicit_app = !raw_args.is_empty();
+    resolve_decl_as_type_with_raw_args(
+        exec,
+        pt,
+        decl,
+        &raw_args,
+        has_explicit_app,
+        self_ty,
+        active_file,
+        SourceSpan::DUMMY,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_decl_as_type_with_raw_args(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    raw_args: &[RawTypeArg],
+    has_explicit_app: bool,
+    self_ty: Option<TermId>,
+    file: fcu::FileId,
+    app_span: SourceSpan,
+) -> ElabResult<TermId> {
+    let mut pos_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
+    let mut named_args: SmallVec<[(semantic_pool::SymId, TermId); 4]> = SmallVec::new();
+    let mut flat_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
+    for &a in raw_args {
+        match a {
+            RawTypeArg::Positional(v, _) | RawTypeArg::Expand(v, _) => {
+                pos_args.push(v);
+                flat_args.push(v);
+            }
+            RawTypeArg::Named(sym, v, _) => {
+                named_args.push((sym, v));
+                flat_args.push(v);
+            }
+        }
     }
     let args: &[TermId] = &flat_args;
     let pool = &pt.fcu.pool;
@@ -3138,14 +3964,17 @@ pub fn resolve_decl_as_type_with_named_in_scope(
         }
         DeclKind::NormalFormHead => {
             // Normal-form head NEVER unfolds (`AGENTS.md` §5: `Identity<T> != T`)!
-            Ok(pool.intern_term(
-                tid,
-                &TermKey::NormalForm {
-                    head: decl,
-                    sort: Sort::Type,
-                    args,
-                },
-            ))
+            if !has_explicit_app && raw_args.is_empty() {
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::NormalForm {
+                        head: decl,
+                        sort: Sort::Type,
+                        args: &[],
+                    },
+                ));
+            }
+            bind_and_canonicalize_nf_args(exec, pt, decl, raw_args, file, app_span)
         }
         DeclKind::Struct
         | DeclKind::Enum
@@ -3173,7 +4002,7 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                             }
                         }
                         let mut unmatched: SmallVec<[TermId; 4]> = SmallVec::new();
-                        for &(sym, v) in named_args {
+                        for &(sym, v) in &named_args {
                             if let Some(idx) =
                                 tparams.iter().position(|pd| pd.name.get() == Some(sym))
                             {
@@ -3276,7 +4105,7 @@ pub fn resolve_decl_as_type_with_named_in_scope(
         DeclKind::Const => {
             // A `const` holding a normal-form / pure comptime type-level callable
             // (e.g. `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`,
-            // `Array`, `Id`, or any user normal-form type constructor) preserves its unexpanded
+            // `Array`, `List`, or any user normal-form type constructor) preserves its unexpanded
             // `NormalForm` head when applied to type arguments (`AGENTS.md` §5), including 0-arg `Tuple<>`!
             if let Ok(sig) = pt.ensure_decl_sig(decl, exec) {
                 let mut inner_sig = sig.sig;
@@ -3293,7 +4122,20 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                     matches!(pool.view(inner_sig), TermData::NormalFormFunction { .. });
                 let is_callable =
                     is_nf_head || matches!(pool.view(inner_sig), TermData::Function { .. });
-                if is_nf_head || (!args.is_empty() && is_callable) {
+                if is_nf_head {
+                    if !has_explicit_app && raw_args.is_empty() {
+                        return Ok(pool.intern_term(
+                            tid,
+                            &TermKey::NormalForm {
+                                head: decl,
+                                sort: Sort::Type,
+                                args: &[],
+                            },
+                        ));
+                    }
+                    return bind_and_canonicalize_nf_args(exec, pt, decl, raw_args, file, app_span);
+                }
+                if !args.is_empty() && is_callable {
                     return Ok(pool.intern_term(
                         tid,
                         &TermKey::NormalForm {
@@ -3896,13 +4738,9 @@ pub(crate) fn normalize_error_result_rec(
                 && meta.kind == DeclKind::Method
                 && meta.flags.contains(DeclFlags::IS_COMPTIME)
             {
-                if let Some(val) = eval_inherent_comptime_method_call(
-                    exec,
-                    pt,
-                    ta_vec[0],
-                    meta.name,
-                    &args_vec,
-                ) {
+                if let Some(val) =
+                    eval_inherent_comptime_method_call(exec, pt, ta_vec[0], meta.name, &args_vec)
+                {
                     return normalize_error_result_rec(exec, pt, val, depth + 1);
                 }
             }
@@ -4206,8 +5044,7 @@ pub(crate) fn normalize_assoc_field_type(
     if !term_contains_any_marker(&pt.fcu.pool, subj_inner, 0)
         && !term_contains_symbolic(&pt.fcu.pool, subj_inner, 0)
     {
-        if let Some(val) =
-            eval_inherent_comptime_method_call(exec, pt, subj_inner, field_sym, &[])
+        if let Some(val) = eval_inherent_comptime_method_call(exec, pt, subj_inner, field_sym, &[])
         {
             return normalize_error_result_rec(exec, pt, val, 0);
         }
@@ -4318,7 +5155,9 @@ pub(crate) fn match_impl_subject_with_variadic(
                         args: c_iter,
                         ..
                     } if ch == ph => Some(c_iter.into_iter().collect()),
-                    TermData::Tuple(elems) if lookup_builtin_tuple_decl(pt.fcu, pt.tid) == Some(ph) => {
+                    TermData::Tuple(elems)
+                        if lookup_builtin_tuple_decl(pt.fcu, pt.tid) == Some(ph) =>
+                    {
                         Some(elems.into_iter().collect())
                     }
                     _ => None,
@@ -4329,13 +5168,19 @@ pub(crate) fn match_impl_subject_with_variadic(
                             pt.fcu.pool.view(cargs[0]),
                             TermData::ValListConcat { .. } | TermData::ValNominal { .. }
                         ) || pt.fcu.pool.sort(cargs[0]) != Sort::Type);
+                    let list_ty = extract_nf_head_sig(exec, pt, ph)
+                        .and_then(|s| {
+                            s.collector_index
+                                .and_then(|ci| s.params.get(ci).map(|p| p.domain))
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
                     let list_term = if already_list {
                         cargs[0]
                     } else {
                         pt.fcu.pool.intern_term(
                             pt.tid,
                             &TermKey::ValListConcat {
-                                ty: TermId::ANY_TYPE,
+                                ty: list_ty,
                                 parts: &cargs,
                             },
                         )
@@ -4511,6 +5356,17 @@ pub(crate) fn match_impl_subject_pattern_sigs(
         }
         TermData::Tuple(ps) => {
             let TermData::Tuple(cs) = pool.view(concrete) else {
+                return false;
+            };
+            if ps.len() != cs.len() {
+                return false;
+            }
+            ps.into_iter()
+                .zip(cs.into_iter())
+                .all(|(p, c)| match_impl_subject_pattern_sigs(pool, p, c, bindings))
+        }
+        TermData::ValListConcat { parts: ps, .. } => {
+            let TermData::ValListConcat { parts: cs, .. } = pool.view(concrete) else {
                 return false;
             };
             if ps.len() != cs.len() {
@@ -7083,8 +7939,21 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
+                match fcu.pool.view(args[0]) {
+                    TermData::ValTuple(elems) => {
+                        return elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        return parts.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        return fields.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
+                    }
+                    _ => {}
                 }
             }
             args.iter().any(|&e| is_type_linear(fcu, e, depth + 1))

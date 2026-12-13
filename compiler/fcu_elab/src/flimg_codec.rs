@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// v27 adds sized integers and binds runtime arguments in requires clauses.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496d; // "FCU_FLIm"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496e; // "FCU_FLIn"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

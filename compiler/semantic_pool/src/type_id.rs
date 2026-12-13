@@ -753,6 +753,17 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                     d.digest32(&fd);
                 }
             }
+            TermData::ValListConcat { ty, parts } => {
+                d.tag(b"list-val");
+                // `ty` here is typically comptime-only (e.g. `meta.List<Type>`), so hash structurally
+                // alongside each element's canonical digest.
+                d.u64(self.world.pool().stable_hash(ty));
+                d.usize(parts.len());
+                for p in parts {
+                    let pd = self.arg_digest(p, depth + 1)?;
+                    d.digest32(&pd);
+                }
+            }
             TermData::Hole { .. } | TermData::Bound { .. } | TermData::Rigid { .. } => {
                 return Err(TypeIdError::OpenGeneric(term));
             }

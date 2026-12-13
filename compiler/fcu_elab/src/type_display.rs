@@ -390,7 +390,19 @@ fn write_term(
         TermData::NormalForm { head, args, .. } => {
             let head_name = short_decl_name(fcu, head);
             if head_name == "Tuple" && args.len() == 1 {
-                if let TermData::ValTuple(elems) | TermData::Tuple(elems) = pool.view(args[0]) {
+                let unpacked: Option<smallvec::SmallVec<[TermId; 8]>> = match pool.view(args[0]) {
+                    TermData::ValTuple(elems) | TermData::Tuple(elems) => {
+                        Some(elems.into_iter().collect())
+                    }
+                    TermData::ValListConcat { parts, .. } => Some(parts.into_iter().collect()),
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => Some(fields.into_iter().collect()),
+                    _ => None,
+                };
+                if let Some(elems) = unpacked {
                     out.push('(');
                     for (i, e) in elems.into_iter().enumerate() {
                         if i > 0 {
