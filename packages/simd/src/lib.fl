@@ -2,7 +2,7 @@
     `lang.flurry.packages.simd` — Compatibility re-export of `std.simd`.
 
     The canonical SIMD implementation now lives directly in `std.simd`
-    (`library/std/simd_impl/`) so every Flurry program and standard library
+    (`library/std/simd/`) so every Flurry program and standard library
     module can use `Simd<T, N>`, `Mask<N>`, `NativeSimd<T>`, `NativeMask<T>`,
     `std.simd.bytes`, `std.simd.swar`, and `std.simd.x86` without an extra
     package dependency.
@@ -89,4 +89,4 @@ pub use std.simd.{
     validate_utf8_slice,
     write_escaped_copy_fast,
     x86,
-};
+}

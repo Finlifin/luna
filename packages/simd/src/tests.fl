@@ -8,11 +8,9 @@
 -}
 use builtin.math;
 use builtin.mem as raw_mem;
-use std.prelude.*;
-use std.simd;
-use std.simd.bytes;
-use std.simd.x86;
-use std.simd.{
+use simd.bytes;
+use simd.x86;
+use simd.{
     Mask,
     NativeMask,
     NativeSimd,
@@ -34,7 +32,8 @@ use std.simd.{
     u8x16,
     u8x32,
     u8x64,
-};
+}
+use std.prelude.*;
 
 fn check(cond: bool) {
     assumes cond;
@@ -85,8 +84,8 @@ test simd_vec_u8_and_i8_lanes {
         i = i + 1usize;
     }
 
-    let addr = unsafe { raw_mem.ptr_addr(src.ref) };
-    let v = unsafe { u8x64.load_unaligned(addr) };
+    let addr = unsafe { raw_mem.ptr_addr(src.ref) }
+    let v = unsafe { u8x64.load_unaligned(addr) }
     let c32 = u8x64.splat(32u8);
 
     -- Lanes 0..7 have values 0, 4, ..., 28 (< 32); lane 8 has 32.
@@ -126,20 +125,14 @@ test simd_vec_u8_and_i8_lanes {
 
     -- store_unaligned round-trip
     var dst = Array<u8, 64>.from_repeat(0u8);
-    let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) };
-    unsafe { added.store_unaligned(dst_addr) };
+    let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) }
+    unsafe { added.store_unaligned(dst_addr) }
     check(dst[0usize].* == 1u8);
     check(dst[63usize].* == 253u8);
 
     -- shuffle_bytes (u8x16, u8x32, u8x64)
-    let tbl16 = u8x16.from_array([
-        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
-        18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8,
-    ]);
-    let idx16 = u8x16.from_array([
-        15u8, 0u8, 0x80u8, 3u8, 1u8, 2u8, 4u8, 5u8,
-        6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0xFFu8,
-    ]);
+    let tbl16 = u8x16.from_array([10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8]);
+    let idx16 = u8x16.from_array([15u8, 0u8, 0x80u8, 3u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0xFFu8]);
     let shuf = tbl16.shuffle_bytes(idx16);
     check(shuf.lane(0usize) matches 25u8?);
     check(shuf.lane(1usize) matches 10u8?);
@@ -214,17 +207,16 @@ test simd_bytes_find_and_escape {
     check(width == 64usize or width == 32usize or width == 16usize or width == 1usize);
 
     var buf = Array<u8, 160>.from_repeat(97u8); -- 'a'
-    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(buf.ref) }
 
-    -- Clean buffer: find_json_escape returns len across all cascade sizes
-    check(unsafe { bytes.find_json_escape(addr, 0usize) } == 0usize);
-    check(unsafe { bytes.find_json_escape(addr, 7usize) } == 7usize);
-    check(unsafe { bytes.find_json_escape(addr, 16usize) } == 16usize);
-    check(unsafe { bytes.find_json_escape(addr, 31usize) } == 31usize);
-    check(unsafe { bytes.find_json_escape(addr, 32usize) } == 32usize);
-    check(unsafe { bytes.find_json_escape(addr, 63usize) } == 63usize);
-    check(unsafe { bytes.find_json_escape(addr, 64usize) } == 64usize);
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 160usize);
+    -- Exercise every tail, including the full input and the empty view.
+    for len in 0usize..161usize {
+        let prefix = buf.ref.as_slice().ref.slice(0usize, len).unwrap();
+        check(bytes.find_json_escape_slice(prefix).is_none());
+
+        -- addr refers to the live 160-byte array and len never exceeds it.
+        check(unsafe { bytes.find_json_escape(addr, len) } == len);
+    }
 
     -- High bytes (UTF-8 >= 0x80) and 0x20 (' ') are clean (must NOT trigger escape)
     buf[10usize].* = 0x20u8;
@@ -242,6 +234,7 @@ test simd_bytes_find_and_escape {
 
     buf[65usize].* = 0x5Cu8; -- '\\'
     check(unsafe { bytes.find_json_escape(addr, 160usize) } == 65usize);
+
     -- Unaligned start (+3)
     check(unsafe { bytes.find_json_escape(addr + 3usize, 157usize) } == 62usize);
 
@@ -254,9 +247,9 @@ test simd_bytes_find_and_escape {
     var src2 = Array<u8, 140>.from_repeat(120u8); -- 'x'
     src2[95usize].* = 0x22u8;
     var dst2 = Array<u8, 200>.from_repeat(0u8);
-    let src2_addr = unsafe { raw_mem.ptr_addr(src2.ref) };
-    let dst2_addr = unsafe { raw_mem.ptr_addr(dst2.ref) };
-    let copied = unsafe { bytes.copy_json_clean_prefix(dst2_addr, src2_addr, 140usize) };
+    let src2_addr = unsafe { raw_mem.ptr_addr(src2.ref) }
+    let dst2_addr = unsafe { raw_mem.ptr_addr(dst2.ref) }
+    let copied = unsafe { bytes.copy_json_clean_prefix(dst2_addr, src2_addr, 140usize) }
     check(copied == 95usize);
     check(dst2[0usize].* == 120u8);
     check(dst2[94usize].* == 120u8);
@@ -273,9 +266,10 @@ test simd_bytes_find_and_escape {
     raw_s[7usize].* = 1u8;   -- \u0001
     raw_s[8usize].* = 101u8; -- e
     var esc_out = Array<u8, 64>.from_repeat(0u8);
-    let raw_s_addr = unsafe { raw_mem.ptr_addr(raw_s.ref) };
-    let esc_addr = unsafe { raw_mem.ptr_addr(esc_out.ref) };
-    let written = unsafe { bytes.write_escaped_copy_fast(esc_addr, raw_s_addr, 9usize) };
+    let raw_s_addr = unsafe { raw_mem.ptr_addr(raw_s.ref) }
+    let esc_addr = unsafe { raw_mem.ptr_addr(esc_out.ref) }
+    let written = unsafe { bytes.write_escaped_copy_fast(esc_addr, raw_s_addr, 9usize) }
+
     -- a b \" c \\ d \n \u0001 e = 1+1+2+1+2+1+2+6+1 = 17 bytes
     check(written == 17usize);
     check(esc_out[2usize].* == 92u8 and esc_out[3usize].* == 34u8);
@@ -293,43 +287,43 @@ test simd_bytes_ws_prefix_xor_and_classify {
     ws_buf[20usize].* = 0x0Au8;
     ws_buf[70usize].* = 0x0Du8;
     ws_buf[90usize].* = 0x7Bu8; -- '{'
-    let ws_addr = unsafe { raw_mem.ptr_addr(ws_buf.ref) };
+    let ws_addr = unsafe { raw_mem.ptr_addr(ws_buf.ref) }
     check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 90usize);
     check(unsafe { bytes.skip_json_ws(ws_addr, 90usize, 128usize) } == 90usize);
     check(unsafe { bytes.skip_json_ws(ws_addr, 89usize, 128usize) } == 90usize);
     check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 80usize) } == 80usize);
+
     -- Form-feed (0x0C) is NOT RFC 8259 whitespace
     ws_buf[1usize].* = 0x0Cu8;
     check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 1usize);
 
     -- prefix_xor
     check(unsafe { bytes.prefix_xor(0u64) } == 0u64);
+
     -- Quotes at bits 1 and 5 -> bits 1,2,3,4 set (0b0001_1110 = 0x1E)
     check(unsafe { bytes.prefix_xor(0x22u64) } == 0x1Eu64);
+
     -- Single quote at bit 0 -> all 64 bits set
     check(unsafe { bytes.prefix_xor(1u64) } == 0xFFFF_FFFF_FFFF_FFFFu64);
+
     -- Single quote at bit 63 -> only bit 63 set
     check(unsafe { bytes.prefix_xor(0x8000_0000_0000_0000u64) } == 0x8000_0000_0000_0000u64);
 
     -- Exhaustive classify_json_64 test across ALL 256 byte values 0x00..0xFF!
     var all_bytes = Array<u8, 256>.from_repeat(0u8);
-    var b: usize = 0usize;
-    while b < 256usize {
+    for b in 0usize..256usize {
         all_bytes[b].* = b'bitvec[0..8].as(u8);
-        b = b + 1usize;
     }
-    let all_addr = unsafe { raw_mem.ptr_addr(all_bytes.ref) };
+    for chunk in 0usize..4usize {
+        let base = chunk * 64usize;
 
-    var chunk_idx: usize = 0usize;
-    while chunk_idx < 4usize {
-        let base = chunk_idx * 64usize;
-        let (ws_m, st_m, q_m, bs_m) = unsafe { bytes.classify_json_64(all_addr + base) };
+        -- Each address starts one complete 64-byte block in the array.
+        let (ws_m, st_m, q_m, bs_m) = unsafe { bytes.classify_json_64(raw_mem.ptr_addr(all_bytes[base])) }
         var exp_ws: u64 = 0u64;
         var exp_st: u64 = 0u64;
         var exp_q: u64 = 0u64;
         var exp_bs: u64 = 0u64;
-        var j: usize = 0usize;
-        while j < 64usize {
+        for j in 0usize..64usize {
             let v = all_bytes[base + j].*;
             let bit = 1u64.wrapping_shl(j'bitvec[0..32].as(u32));
             if v == 0x20u8 or v == 0x09u8 or v == 0x0Au8 or v == 0x0Du8 {
@@ -344,20 +338,18 @@ test simd_bytes_ws_prefix_xor_and_classify {
             if v == 0x5Cu8 {
                 exp_bs = math.bit_or(exp_bs, bit);
             }
-            j = j + 1usize;
         }
         check(ws_m == exp_ws);
         check(st_m == exp_st);
         check(q_m == exp_q);
         check(bs_m == exp_bs);
-        chunk_idx = chunk_idx + 1usize;
     }
 }
 
 test simd_validate_utf8_and_escape_masks {
     -- Valid ASCII across >128B (exercises AVX-512 128B unrolled path)
     var ascii_buf = Array<u8, 200>.from_repeat(65u8);
-    let ascii_addr = unsafe { raw_mem.ptr_addr(ascii_buf.ref) };
+    let ascii_addr = unsafe { raw_mem.ptr_addr(ascii_buf.ref) }
     check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
 
     -- Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences embedded in ASCII
@@ -391,16 +383,13 @@ test simd_validate_utf8_and_escape_masks {
     esc_buf[3usize].* = 0x22u8;  -- '"'
     esc_buf[19usize].* = 0x5Cu8; -- '\\'
     esc_buf[50usize].* = 0x0Au8; -- '\n' (< 0x20)
-    let esc_addr = unsafe { raw_mem.ptr_addr(esc_buf.ref) };
-    let m16 = unsafe { bytes.find_json_escape_mask_16(esc_addr) };
+    let esc_addr = unsafe { raw_mem.ptr_addr(esc_buf.ref) }
+    let m16 = unsafe { bytes.find_json_escape_mask_16(esc_addr) }
     check(m16 == (1u32.wrapping_shl(3u32)));
-    let m32 = unsafe { bytes.find_json_escape_mask_32(esc_addr) };
+    let m32 = unsafe { bytes.find_json_escape_mask_32(esc_addr) }
     check(m32 == math.bit_or(1u32.wrapping_shl(3u32), 1u32.wrapping_shl(19u32)));
-    let m64 = unsafe { bytes.find_json_escape_mask_64(esc_addr) };
-    let exp64 = math.bit_or(
-        math.bit_or(1u64.wrapping_shl(3u32), 1u64.wrapping_shl(19u32)),
-        1u64.wrapping_shl(50u32),
-    );
+    let m64 = unsafe { bytes.find_json_escape_mask_64(esc_addr) }
+    let exp64 = math.bit_or(math.bit_or(1u64.wrapping_shl(3u32), 1u64.wrapping_shl(19u32)), 1u64.wrapping_shl(50u32));
     check(m64 == exp64);
 }
 
@@ -411,78 +400,97 @@ test simd_count_json_structure_cross_boundary {
     let prefix: str = "[{\"a\":\"";
     var k: u64 = 0u64;
     while k < prefix.byte_length() {
-        let b = prefix.byte(k) match { v? => v, null => 0u8 };
-        buf.ref.push(b)! { _ => check(false) };
+        let b = prefix.byte(k) match {
+            v? => v,
+            null => 0u8,
+        }
+        buf.ref.push(b)! {
+            _ => check(false),
+        }
         k = k.wrapping_add(1u64);
     }
+
     -- Fill up to byte 63 so `\` sits right at index 63 and `"` sits at index 64!
     while buf.ref.len() < 63usize {
-        buf.ref.push(97u8)! { _ => check(false) };
+        buf.ref.push(97u8)! {
+            _ => check(false),
+        };
     }
+
     -- Byte 63 = '\', byte 64 = '"', byte 65 = ':', byte 66 = ',', byte 67 = '"' (real closing quote!)
     let suffix: str = "\\\":,\",\"b\":[1,2,3]}]";
     k = 0u64;
     while k < suffix.byte_length() {
-        let b = suffix.byte(k) match { v? => v, null => 0u8 };
-        buf.ref.push(b)! { _ => check(false) };
+        let b = suffix.byte(k) match {
+            v? => v,
+            null => 0u8,
+        }
+        buf.ref.push(b)! {
+            _ => check(false),
+        }
         k = k.wrapping_add(1u64);
     }
-    let (nodes, entries, items, str_b) = unsafe {
-        bytes.count_json_structure(buf.ref.as_addr(), buf.ref.len())
-    };
+    let (nodes, entries, items, str_b) = unsafe { bytes.count_json_structure(buf.ref.as_addr(), buf.ref.len()) }
+
     -- Exactly 2 object entries ("a" and "b"); colon & comma inside string must be ignored!
     check(entries == 2usize);
+
     -- Array items: 1 (outer array) + 3 (inner [1,2,3]) = 4; upper bound >= 4 and tight (<= 5)
     check(items >= 4usize and items <= 5usize);
+
     -- Nodes: 1 (root) + 2 entries + 4 items = 7
     check(nodes >= 7usize and nodes <= 8usize);
+
     -- String bytes: "a"(1) + (56 'a' + 4 chars `\":,` = 60) + "b"(1) = 62
     check(str_b == 62usize);
 }
 
 test simd_copy_bytes_short_64_exact_bounds {
     var src = Array<u8, 128>.from_repeat(0u8);
-    var i: usize = 0usize;
-    while i < 128usize {
-        src[i].* = (i.wrapping_mul(37usize).wrapping_add(13usize))'bitvec[0..8].as(u8);
-        i = i + 1usize;
+    for i in 0usize..128usize {
+        src[i].* = (i * 37usize + 13usize)'bitvec[0..8].as(u8);
     }
-    let src_addr = unsafe { raw_mem.ptr_addr(src.ref) };
+    for len in 0usize..129usize {
+        var dst = Array<u8, 130>.from_repeat(0xAAu8);
 
-    let lens: Array<usize, 19> = [
-        0usize, 1usize, 2usize, 3usize, 4usize, 7usize, 8usize, 9usize, 15usize,
-        16usize, 17usize, 31usize, 32usize, 33usize, 42usize, 63usize, 64usize,
-        65usize, 100usize,
-    ];
-    var li: usize = 0usize;
-    while li < 19usize {
-        let len = lens[li].*;
-        var dst = Array<u8, 128>.from_repeat(0xAAu8);
-        let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) };
-        unsafe { bytes.copy_bytes_short_64(dst_addr, src_addr, len) };
-        var j: usize = 0usize;
-        while j < len {
-            check(dst[j].* == src[j].*);
-            j = j + 1usize;
+        -- Disjoint, initialized arrays leave a guard byte on either side.
+        unsafe {
+            bytes.copy_bytes_short_64(raw_mem.ptr_addr(dst[1usize]), raw_mem.ptr_addr(src.as_ptr()), len);
         }
-        while j < 128usize {
+        check(dst[0usize].* == 0xAAu8);
+        for j in 0usize..len {
+            check(dst[j + 1usize].* == src[j].*);
+        }
+        for j in (len + 1usize)..130usize {
             check(dst[j].* == 0xAAu8);
-            j = j + 1usize;
         }
-        li = li + 1usize;
+    }
+}
+
+test simd_slice_search_preserves_subslice_boundaries {
+    var input = Array<u8, 132>.from_repeat(97u8);
+    input[0usize].* = 34u8;
+    for i in 1usize..131usize {
+        input[i].* = 34u8;
+        let before = input.ref.as_slice().ref.slice(1usize, i).unwrap();
+        check(bytes.find_byte_slice(before, 34u8).is_none());
+        check(bytes.find_json_escape_slice(before).is_none());
+        let including = input.ref.as_slice().ref.slice(1usize, i + 1usize).unwrap();
+        check(bytes.find_byte_slice(including, 34u8).unwrap() == i - 1usize);
+        check(bytes.find_json_escape_slice(including).unwrap() == i - 1usize);
+        input[i].* = 97u8;
     }
 }
 
 fn scan_int_array_str(s: str, out_delim: *u64, out_minus: *u64) -> u64 {
     var buf = Array<u8, 64>.from_repeat(65u8);
-    let n = s.byte_length().as(usize);
-    var i: usize = 0usize;
-    while i < n and i < 64usize {
-        buf[i].* = s.byte(i.as(u64)) match { v? => v, null => 0u8 };
-        i = i + 1usize;
+    for i in 0usize..64usize {
+        let b? = s.byte(i.as(u64)) else { break; }
+        buf[i].* = b;
     }
-    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
-    unsafe { bytes.scan_int_array_64(addr, out_delim, out_minus) }
+
+    -- The scanner always reads one fully initialized 64-byte block.
+    unsafe { bytes.scan_int_array_64(raw_mem.ptr_addr(buf.as_ptr()), out_delim, out_minus) }
 }
 
 test simd_scan_int_array_64_validation {
@@ -545,7 +553,7 @@ test simd_scan_int_array_64_validation {
 test simd_validate_utf8_256_unrolled {
     -- Pure ASCII > 256B exercises the 4x64B (256B) unrolled AVX-512 loop
     var buf = Array<u8, 320>.from_repeat(65u8);
-    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(buf.ref) }
     check(unsafe { bytes.validate_utf8(addr, 320usize) });
 
     -- Valid 2-byte UTF-8 straddling the 256B boundary (offsets 255..256)
@@ -583,7 +591,6 @@ test simd_validate_utf8_256_unrolled {
 -- ============================================================================
 -- BitVec & BitVecUtil Deriver Tests (primitives + user packed bit struct)
 -- ============================================================================
-
 ^attrs.packed.bit
 struct TestPacketHeader {
     version: BitVec<4>,
@@ -676,11 +683,7 @@ test bitvec_util_primitives_and_packed_derive {
     check(BitVec<8>.low_mask(3usize).to_uint() == 0b0000_0111u8);
 
     -- Derived BitVecUtil on a user `^attrs.packed.bit` struct!
-    let hdr = TestPacketHeader {
-        version: 4,
-        flags: 0xA,
-        length: 0x5C,
-    };
+    let hdr = TestPacketHeader { version: 4, flags: 0xA, length: 0x5C }
     check(hdr.bits<0..4>() == 4u8);
     check(hdr.bits<4..8>() == 0xAu8);
     check(hdr.bits<8..16>() == 0x5Cu8);
@@ -740,23 +743,19 @@ test std_simd_operators_space_apply_and_ergonomics {
     check(mask_lane_sum == 3usize);
 
     -- Hardware LUT Swizzle via SpaceApply `table[indices]`
-    let hex_lut = u8x16.from_array([
-        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
-        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
-    ]);
-    let nibbles = u8x16.from_array([
-        0u8, 10u8, 15u8, 5u8, 12u8, 9u8, 1u8, 14u8,
-        2u8, 11u8, 3u8, 13u8, 4u8, 6u8, 7u8, 8u8,
-    ]);
+    let hex_lut = u8x16.from_array([48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]);
+    let nibbles = u8x16.from_array([0u8, 10u8, 15u8, 5u8, 12u8, 9u8, 1u8, 14u8, 2u8, 11u8, 3u8, 13u8, 4u8, 6u8, 7u8, 8u8]);
     let hex_chars = hex_lut[nibbles];
     check(hex_chars[0].* == 48u8 and hex_chars[1].* == 65u8 and hex_chars[2].* == 70u8 and hex_chars[4].* == 67u8);
 
     -- Predicated pointer I/O + slice I/O
     var buf: Array<u32, 6> = [100u32, 200u32, 300u32, 0u32, 0u32, 0u32];
-    let loaded = unsafe { u32x4.load_masked(buf.as_ptr(), Mask<4>.first_n(3usize), u32x4.splat(99u32)) };
+    let loaded = unsafe { u32x4.load_masked(buf.as_ptr(), Mask<4>.first_n(3usize), u32x4.splat(99u32)) }
     check(loaded[0].* == 100u32 and loaded[2].* == 300u32 and loaded[3].* == 99u32);
     let doubled = loaded + loaded;
-    unsafe { doubled.store_masked(buf.as_mut_ptr(), Mask<4>.first_n(2usize)); }
+    unsafe {
+        doubled.store_masked(buf.as_mut_ptr(), Mask<4>.first_n(2usize));
+    }
     check(buf[0].* == 200u32 and buf[1].* == 400u32 and buf[2].* == 300u32);
 
     -- Compress / expand / reverse / rotate / interleave / cast / reductions / fma / dot
@@ -781,10 +780,7 @@ test std_simd_operators_space_apply_and_ergonomics {
     check(cast_f32[0].* == 10.0f32 and cast_f32[3].* == 40.0f32);
 
     -- Classification helpers, NativeSimd, and safe bytes slice helpers
-    let chars = u8x16.from_array([
-        48u8, 57u8, 65u8, 90u8, 97u8, 122u8, 34u8, 92u8,
-        10u8, 32u8, 44u8, 58u8, 123u8, 125u8, 200u8, 0u8,
-    ]);
+    let chars = u8x16.from_array([48u8, 57u8, 65u8, 90u8, 97u8, 122u8, 34u8, 92u8, 10u8, 32u8, 44u8, 58u8, 123u8, 125u8, 200u8, 0u8]);
     let digits = chars.in_range(48u8, 57u8);
     check(digits.count_ones() == 2usize and digits[0] and digits[1]);
     let esc = chars.is_any_of3(34u8, 92u8, 10u8);
@@ -794,10 +790,8 @@ test std_simd_operators_space_apply_and_ergonomics {
     let nat = NativeSimd<u8>.splat(42u8);
     check(nat[0].* == 42u8);
 
-    var sample_arr: Array<u8, 20> = [
-        104u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 119u8, 111u8, 114u8,
-        108u8, 100u8, 33u8, 32u8, 104u8, 101u8, 108u8, 108u8, 111u8, 33u8,
-    ];
+    var sample_arr: Array<u8, 20> =
+        [104u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 119u8, 111u8, 114u8, 108u8, 100u8, 33u8, 32u8, 104u8, 101u8, 108u8, 108u8, 111u8, 33u8];
     let sample = sample_arr.as_slice();
     check(bytes.count_byte_slice(sample, 108u8) == 5usize);
     check(bytes.all_ascii_slice(sample));
