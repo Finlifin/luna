@@ -1,0 +1,131 @@
+use pages.Pages;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+struct Pair where K, V {
+    key: K,
+    value: V,
+}
+
+derive Clone, Copy for Pair<K, V>
+where
+    K :- Copy,
+    V :- Copy;
+
+struct Cursor {
+    page: usize,
+    offset: usize,
+    found: bool,
+}
+
+pub struct PersistentMap
+where
+    K,
+    V,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    data: Pages<Pair<K, V>, A, allocator>,
+}
+
+impl PersistentMap<K, V, .A = A, .allocator = alloc>
+where
+    K :- Copy + Ord,
+    V :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub pure fn new() -> Self = Self { data: Pages<Pair<K, V>, A, alloc>.new() }
+    pub fn len(*self) -> usize = self.data.count.*;
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+    pub fn page_count(*self) -> usize = self.data.len();
+
+    fn locate(*self, key: K) -> Cursor {
+        return Cursor { page: 0usize, offset: 0usize, found: false } while self.is_empty();
+        var low = 0usize;
+        var high = self.data.len() - 1usize;
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            if self.data.page(mid).last().unwrap().key < key {
+                low = mid + 1usize;
+            } else {
+                high = mid;
+            }
+        }
+        let page = self.data.page(low);
+        for j in 0usize..page.len() {
+            let candidate = page.get(j).unwrap().key;
+            if candidate >= key {
+                return Cursor { page: low, offset: j, found: candidate == key }
+            }
+        }
+        Cursor { page: low, offset: page.len(), found: false }
+    }
+
+    pub fn get(*self, key: K) -> ?V {
+        let pos = self.locate(key);
+        return null while not pos.found;
+        self.data.page(pos.page).get(pos.offset).unwrap().value
+    }
+
+    pub fn shares_key(*self, other: *Self, key: K) -> bool {
+        let a = self.locate(key);
+        let b = other.locate(key);
+        a.found and b.found and self.data.shares(a.page, other.data, b.page)
+    }
+
+    pub fn try_insert(*self, key: K, value: V) -> !AllocErr Self {
+        let pos = self.locate(key);
+        let data = self.data.edit(pos.page, pos.offset, Pair<K, V> { key: key, value: value }, pos.found)!;
+        Self { data: data }
+    }
+
+    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(self.try_insert(key, value));
+
+    pub fn try_remove(*self, key: K) -> !AllocErr ?Self {
+        let pos = self.locate(key);
+        return null while not pos.found;
+        let data = self.data.remove(pos.page, pos.offset)!;
+        Self { data: data }
+    }
+
+    pub fn remove(*self, key: K) -> !DecideAllocErr(alloc) ?Self = deliver_alloc<alloc>(self.try_remove(key));
+}
+
+pub struct PersistentSet
+where
+    K,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    map: PersistentMap<K, bool, .A = A, .allocator = allocator>,
+}
+
+impl PersistentSet<K, .A = A, .allocator = alloc>
+where
+    K :- Copy + Ord,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub pure fn new() -> Self = Self { map: PersistentMap<K, bool, .A = A, .allocator = alloc>.new() }
+    pub fn len(*self) -> usize = self.map.len();
+    pub fn is_empty(*self) -> bool = self.map.is_empty();
+    pub fn contains(*self, key: K) -> bool = self.map.get(key).is_some();
+    pub fn shares_key(*self, other: *Self, key: K) -> bool = self.map.shares_key(other.map, key);
+
+    pub fn try_insert(*self, key: K) -> !AllocErr Self {
+        let map = self.map.try_insert(key, true)!;
+        Self { map: map }
+    }
+
+    pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(self.try_insert(key));
+
+    pub fn try_remove(*self, key: K) -> !AllocErr ?Self {
+        let map? = self.map.try_remove(key)! else { return null; }
+        Self { map: map }
+    }
+
+    pub fn remove(*self, key: K) -> !DecideAllocErr(alloc) ?Self = deliver_alloc<alloc>(self.try_remove(key));
+}

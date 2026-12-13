@@ -1,0 +1,3 @@
+pub use sorted.{PersistentMap, PersistentSet}
+pub use vector.PersistentVector;
+use tests;
