@@ -1,0 +1,190 @@
+use std.prelude.*;
+
+pub enum CodeErr {
+    Register,
+    Syntax,
+    Opcode,
+    Operand,
+    Truncated,
+    Capacity,
+    Range,
+    InvalidFixup,
+}
+
+derive Clone, Copy, Eq, Debug for CodeErr;
+
+pub enum Register {
+    rax,
+    rcx,
+    rdx,
+    rbx,
+    rsp,
+    rbp,
+    rsi,
+    rdi,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    r15,
+}
+
+derive Clone, Copy, Eq, Debug for Register;
+
+impl Register {
+    pub fn parse(text: str) -> !CodeErr Self {
+        text match {
+            "rax" => .rax,
+            "rcx" => .rcx,
+            "rdx" => .rdx,
+            "rbx" => .rbx,
+            "rsp" => .rsp,
+            "rbp" => .rbp,
+            "rsi" => .rsi,
+            "rdi" => .rdi,
+            "r8" => .r8,
+            "r9" => .r9,
+            "r10" => .r10,
+            "r11" => .r11,
+            "r12" => .r12,
+            "r13" => .r13,
+            "r14" => .r14,
+            "r15" => .r15,
+            _ => error CodeErr.Register,
+        }
+    }
+
+    fn number(self) -> u8 {
+        self match {
+            .rax => 0u8,
+            .rcx => 1u8,
+            .rdx => 2u8,
+            .rbx => 3u8,
+            .rsp => 4u8,
+            .rbp => 5u8,
+            .rsi => 6u8,
+            .rdi => 7u8,
+            .r8 => 8u8,
+            .r9 => 9u8,
+            .r10 => 10u8,
+            .r11 => 11u8,
+            .r12 => 12u8,
+            .r13 => 13u8,
+            .r14 => 14u8,
+            .r15 => 15u8,
+        }
+    }
+
+    fn decode(n: u8) -> !CodeErr Self {
+        n match {
+            0u8 => .rax,
+            1u8 => .rcx,
+            2u8 => .rdx,
+            3u8 => .rbx,
+            4u8 => .rsp,
+            5u8 => .rbp,
+            6u8 => .rsi,
+            7u8 => .rdi,
+            8u8 => .r8,
+            9u8 => .r9,
+            10u8 => .r10,
+            11u8 => .r11,
+            12u8 => .r12,
+            13u8 => .r13,
+            14u8 => .r14,
+            15u8 => .r15,
+            _ => error CodeErr.Register,
+        }
+    }
+}
+
+pub enum Operation {
+    mov,
+    add,
+    sub,
+    xor,
+    cmp,
+    imul,
+}
+
+derive Clone, Copy, Eq, Debug for Operation;
+
+impl Operation {
+    pub fn parse(text: str) -> !CodeErr Self {
+        text match {
+            "mov" => .mov,
+            "add" => .add,
+            "sub" => .sub,
+            "xor" => .xor,
+            "cmp" => .cmp,
+            "imul" => .imul,
+            _ => error CodeErr.Opcode,
+        }
+    }
+
+    fn opcode(self) -> u8 {
+        self match {
+            .mov => 0x89u8,
+            .add => 0x01u8,
+            .sub => 0x29u8,
+            .xor => 0x31u8,
+            .cmp => 0x39u8,
+            .imul => 0xafu8,
+        }
+    }
+}
+
+pub enum Branch {
+    jump,
+    call,
+}
+
+derive Clone, Copy, Eq, Debug for Branch;
+
+impl Branch {
+    fn opcode(self) -> u8 {
+        self match {
+            .jump => 0xe9u8,
+            .call => 0xe8u8,
+        }
+    }
+}
+
+pub enum Instruction {
+    binary { op: Operation, dst: Register, src: Register },
+    branch { kind: Branch, displacement: i32 },
+    ret,
+}
+
+derive Clone, Copy, Eq, Debug for Instruction;
+
+impl Instruction {
+    pub fn size(self) -> usize {
+        self match {
+            .ret => 1usize,
+            .branch { kind: _, displacement: _ } => 5usize,
+            .binary { op, dst: _, src: _ } => if op matches .imul { 4usize } else { 3usize },
+        }
+    }
+
+    -- Lowercase Intel syntax. Branch displacements are signed decimal bytes.
+    pub fn parse(source: str) -> !CodeErr Self {
+        let line = source.trim_ascii();
+        return Instruction.ret while line == "ret";
+        let (mnemonic, args)? = line.split_once(" ") else { return error CodeErr.Syntax; }
+        if mnemonic matches "call" or "jmp" {
+            let value = std.text.parse_i128_radix(args.trim_ascii(), 10u32)! {
+                _ => return error CodeErr.Operand,
+            }
+            return error CodeErr.Range while value < i32.MIN.as(i128) or value > i32.MAX.as(i128);
+            let kind = if mnemonic == "jmp" { Branch.jump } else { Branch.call }
+            return Instruction.branch { kind: kind, displacement: value.as(i32) }
+        }
+        let op = Operation.parse(mnemonic)!;
+        let (left, right)? = args.split_once(",") else { return error CodeErr.Syntax; }
+        Instruction.binary { op: op, dst: Register.parse(left.trim_ascii())!, src: Register.parse(right.trim_ascii())! }
+    }
+}
