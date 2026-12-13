@@ -24,7 +24,7 @@ where
     Y: Type,
     B: Type,
 {
-    pub unsafe fn from_raw(inner: builtin.Continuation) -> Self {
+    pub unsafe fn from_raw(inner: builtin.Continuation) -> &inner Self {
         TypedContinuation<Y, B> {
             inner: inner,
             yield_marker: make_type_marker<Y>(),
@@ -32,7 +32,7 @@ where
         }
     }
 
-    pub fn into_raw(self) -> builtin.Continuation {
+    pub fn into_raw(self) -> &self builtin.Continuation {
         self.inner
     }
 

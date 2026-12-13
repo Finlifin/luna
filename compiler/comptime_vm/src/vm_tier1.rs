@@ -1163,6 +1163,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
             bc_op::ASSIGN_PLACE => {
+                self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let root = LocalIdx(bc.wide_descs[d]);
                 let flen = bc.wide_descs[d + 1] as usize;
@@ -1252,6 +1253,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 )?;
             }
             bc_op::BIT_ASSIGN => {
+                self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let root = LocalIdx(bc.wide_descs[d]);
                 let start = bc.wide_descs[d + 1];
@@ -1277,6 +1279,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 self.sync_frame_to_bc_slots(bc, local_slots);
             }
             bc_op::BIT_UPDATE => {
+                self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let expr = ExprId(bc.wide_descs[d]);
                 let rhs = self.freeze_to_term(regs[src1], FreezeMode::MaterializeClosed)?;
@@ -1502,6 +1505,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
             // ── Calls (Full with ComptimeReference*), Intrinsics, Dyn ───────
             bc_op::CALL_FULL => {
+                self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let callee_slot = bc.wide_descs[d] as usize;
                 let arg_slots_base = bc.wide_descs[d + 1] as usize;
@@ -1578,6 +1582,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     } else {
                         let op_id = binding.map_or(variant, |b| b.operation_id);
                         if is_slot_mut {
+                            self.sync_bc_slots_to_frame(bc, local_slots);
                             regs[dst] = self.exec_slot_mut_intrinsic_bc(
                                 body,
                                 op_id,

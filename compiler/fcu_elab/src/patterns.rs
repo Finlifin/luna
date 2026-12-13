@@ -2167,6 +2167,99 @@ pub fn compile_match_plan_opts(
     elab.body.push_match_plan(plan)
 }
 
+/// Compile a function-level `case` pattern-dispatch body through `pattern_automata`:
+/// - Enforces pairwise disjointness across arms (declaration/file scan order does NOT establish
+///   pattern priority per `docs/functions/pattern-functions.md#L34`).
+/// - Enforces full exhaustiveness across single- and multi-parameter pattern combinations (`E2301`).
+pub fn compile_case_fn_match_plan(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pa_arms: Vec<PaMatchArm>,
+    arm_spans: &[SourceSpan],
+    fn_span: SourceSpan,
+) -> MatchPlanIdx {
+    let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
+    let mut reported_overlap = vec![false; pa_arms.len()];
+    if !elab.undo.in_speculative_probe() {
+        for i in 0..pa_arms.len() {
+            for j in (i + 1)..pa_arms.len() {
+                if matches!(
+                    pattern_automata::patterns_overlap(
+                        &type_desc,
+                        &pa_arms[i].pattern,
+                        &pa_arms[j].pattern,
+                        CompileBudget::default(),
+                    ),
+                    Ok(true)
+                ) {
+                    reported_overlap[j] = true;
+                    let sp = arm_spans.get(j).copied().unwrap_or(fn_span);
+                    elab.emit_error(
+                        sp,
+                        Some(2303),
+                        format!(
+                            "overlapping `case` arms in pattern function: arm #{} overlaps with arm #{} (declaration order does not establish pattern priority)",
+                            j + 1,
+                            i + 1
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
+        return MatchPlanIdx::NONE;
+    };
+
+    if !output.is_exhaustive && !elab.undo.in_speculative_probe() {
+        let missing_summary = output
+            .missing_witnesses
+            .first()
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "_".to_string());
+        elab.emit_error(
+            fn_span,
+            Some(2301),
+            format!("non-exhaustive pattern function: missing pattern `{missing_summary}`"),
+        );
+    }
+
+    if !elab.undo.in_speculative_probe() {
+        for &unreach in &output.unreachable_arms {
+            if reported_overlap.get(unreach).copied().unwrap_or(false) {
+                continue;
+            }
+            let sp = arm_spans.get(unreach).copied().unwrap_or(fn_span);
+            elab.emit_error(
+                sp,
+                Some(2303),
+                format!(
+                    "overlapping or unreachable `case` arm #{} in pattern function",
+                    unreach + 1
+                ),
+            );
+        }
+    }
+
+    let mut flags = MatchPlanFlags::empty();
+    if output.is_exhaustive {
+        flags |= MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT;
+    }
+
+    let pool = elab.pool();
+    let tid = elab.tid();
+    let plan = CompactMatchPlan::from_decision_dag(
+        scrutinee_ty,
+        flags,
+        &output.dag,
+        &output.unreachable_arms,
+        |s| pool.intern_sym(tid, s),
+    );
+    elab.body.push_match_plan(plan)
+}
+
 fn term_to_type_desc(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,

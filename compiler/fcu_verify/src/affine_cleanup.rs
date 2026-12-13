@@ -166,6 +166,10 @@ struct ScopeFrame {
 struct FlowState {
     locals: Vec<LocalTrack>,
     scopes: Vec<ScopeFrame>,
+    /// Affine/linear consumption state of active non-`Copy` `DirectPassing` effect slots
+    /// (Issue 0034). Each entry tracks whether the installed slot is still `Live` or has been
+    /// consumed (`Moved` / `MaybeMoved`).
+    dp_slots: SmallVec<[(fcu::DeclId, InitState); 2]>,
     diverged: bool,
 }
 
@@ -176,7 +180,37 @@ impl FlowState {
             scopes: vec![ScopeFrame {
                 locals: SmallVec::new(),
             }],
+            dp_slots: SmallVec::new(),
             diverged: false,
+        }
+    }
+
+    fn dp_slot_state(&self, op: fcu::DeclId) -> Option<&InitState> {
+        self.dp_slots.iter().find(|(d, _)| *d == op).map(|(_, s)| s)
+    }
+
+    fn set_dp_slot(&mut self, op: fcu::DeclId, st: InitState) -> Option<InitState> {
+        if let Some((_, cur)) = self.dp_slots.iter_mut().find(|(d, _)| *d == op) {
+            return Some(std::mem::replace(cur, st));
+        }
+        self.dp_slots.push((op, st));
+        None
+    }
+
+    fn restore_dp_slot(&mut self, op: fcu::DeclId, prev: Option<InitState>) {
+        match prev {
+            Some(old) => {
+                if let Some((_, cur)) = self.dp_slots.iter_mut().find(|(d, _)| *d == op) {
+                    *cur = old;
+                } else {
+                    self.dp_slots.push((op, old));
+                }
+            }
+            None => {
+                if let Some(pos) = self.dp_slots.iter().position(|(d, _)| *d == op) {
+                    self.dp_slots.swap_remove(pos);
+                }
+            }
         }
     }
 
@@ -249,6 +283,8 @@ struct LoopFrame {
     label: LocalIdx,
     /// Snapshot of local states at loop entry (used to detect outer-local moves across iterations).
     entry_locals: Vec<LocalTrack>,
+    /// Snapshot of active `DirectPassing` slot states at loop entry (Issue 0034).
+    entry_dp_slots: SmallVec<[(fcu::DeclId, InitState); 2]>,
     /// Depth of `scopes` at loop entry.
     entry_scope_depth: usize,
     /// States observed on `Break(label)`.
@@ -281,6 +317,15 @@ struct AffineChecker<'a, 'fcu> {
     /// Outer enclosing scopes are unwound and dropped by the `EffectHandle` site after
     /// the handled computation unwinds, so handler-arm `return` must only drop arm-local scopes.
     effect_handler_min_scope_depth: Vec<usize>,
+    /// Active capturing handler arm frames: `(min_scope_depth, pre_arm_locals, already_reported_outer_moves)`.
+    /// Used at `ExprView::EffectResume` to emit tail-resume arm-scope cleanup sites (Issue 0043A)
+    /// and enforce multi-shot outer local move checks (Issue 0048).
+    capturing_handler_frames: Vec<(usize, Vec<LocalTrack>, SmallVec<[LocalIdx; 4]>)>,
+    /// Active `Linear` `DirectPassing` ops installed by enclosing `EffectHandle`s or declared on
+    /// this function's own effect row (`(op_decl, site_expr, is_fn_entry)`), checked at exit/return (Issue 0034).
+    active_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId, bool); 2]>,
+    /// Nesting depth of `ExprView::UnsafeScope` (Issue 0040 Defect A).
+    unsafe_depth: u32,
     last_expr_is_oneshot_closure: bool,
     last_expr_is_linear_closure: bool,
     has_drop_across_unwind_point: bool,
@@ -985,7 +1030,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         _ => false,
                     }
                 });
-                if field_was_live && place.field_count() == 1 {
+                if field_was_live && place.field_count() >= 1 {
                     let field_ty = self.body.ty(value).core;
                     if is_linear_with_proven_rigids(
                         self.pt.fcu,
@@ -1035,8 +1080,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             "borrow occurs here",
                         );
                     }
-                    if let (Some(fidx), InitState::PartialMoved { moved_fields, .. }) =
-                        (first_field, &mut track.state)
+                    if place.field_count() == 1
+                        && let (Some(fidx), InitState::PartialMoved { moved_fields, .. }) =
+                            (first_field, &mut track.state)
                     {
                         moved_fields.retain(|m| *m != fidx);
                         if moved_fields.is_empty() {
@@ -1123,9 +1169,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for arm in arms {
                     let mut arm_state = base_state.clone();
                     arm_state.push_scope();
+                    let mut discharge_linear_scrut: Option<LocalIdx> = None;
                     if let Some(scrut_local) = direct_affine_local {
                         if pattern_consumes_scrutinee(self.body, arm.pattern) {
                             self.use_local_value(&mut arm_state, scrut_local, value);
+                        } else if self
+                            .local_is_linear
+                            .get(scrut_local.index())
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            let scrut_ty = self.body.locals[scrut_local.index()].ty.core;
+                            if self.pattern_discharges_linear_scrutinee(arm.pattern, scrut_ty) {
+                                discharge_linear_scrut = Some(scrut_local);
+                            }
                         }
                     } else if value.is_some() && value.index() < self.body.node_count() {
                         let scrut_ty = self.body.ty(value).core;
@@ -1146,6 +1203,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     if arm.guard.is_some() {
                         self.check_expr(&mut arm_state, arm.guard);
+                    }
+                    if let Some(scrut_local) = discharge_linear_scrut
+                        && let Some(track) = arm_state.locals.get_mut(scrut_local.index())
+                        && matches!(track.state, InitState::Live)
+                    {
+                        track.state = InitState::Moved { move_expr: value };
                     }
                     let arm_borrow = self.check_expr(&mut arm_state, arm.body);
                     self.exit_top_scope(&mut arm_state, arm.body);
@@ -1172,10 +1235,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             // ── Loop + Break + Continue (Loop Move Rule E7406) ──────────────
             ExprView::Loop { identity, body } => {
                 let entry_locals = state.locals.clone();
+                let entry_dp_slots = state.dp_slots.clone();
                 let entry_scope_depth = state.scopes.len();
                 self.loop_stack.push(LoopFrame {
                     label: identity,
                     entry_locals: entry_locals.clone(),
+                    entry_dp_slots,
                     entry_scope_depth,
                     break_states: Vec::new(),
                     continue_states: Vec::new(),
@@ -1190,10 +1255,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
                 // Check back-edge: normal fallthrough AND every `Continue(identity)`.
                 if !loop_state.diverged {
-                    self.verify_loop_back_edge(&frame.entry_locals, &loop_state.locals, expr);
+                    self.verify_loop_back_edge(
+                        &frame.entry_locals,
+                        &loop_state.locals,
+                        &frame.entry_dp_slots,
+                        &loop_state.dp_slots,
+                        expr,
+                    );
                 }
                 for cont in &frame.continue_states {
-                    self.verify_loop_back_edge(&frame.entry_locals, &cont.locals, expr);
+                    self.verify_loop_back_edge(
+                        &frame.entry_locals,
+                        &cont.locals,
+                        &frame.entry_dp_slots,
+                        &cont.dp_slots,
+                        expr,
+                    );
                 }
 
                 // Post-loop state is the join of all `Break(identity)` paths.
@@ -1287,7 +1364,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 None
             }
 
-            ExprView::UnsafeScope(inner) => self.check_expr(state, inner),
+            ExprView::UnsafeScope(inner) => {
+                self.unsafe_depth += 1;
+                let res = self.check_expr(state, inner);
+                self.unsafe_depth -= 1;
+                res
+            }
 
             // ── Runtime Pointers & Borrows ──────────────────────────────────
             ExprView::AddressOf(target) => {
@@ -1399,6 +1481,41 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 if let Some((local, _)) = self.resolve_root_local(pointer) {
                     self.record_param_use(local, AffineParamDisposition::BorrowMut);
+                }
+                // Issue 0040 Defect A: overwriting a live `*Linear` pointee in safe code destroys
+                // the previous linear value without consuming it (`E7409`).
+                if self.unsafe_depth == 0 {
+                    let val_ty = if value.is_some() && value.index() < self.body.node_count() {
+                        self.body.ty(value).core
+                    } else {
+                        TermId::VOID
+                    };
+                    let pointee_ty =
+                        if pointer.is_some() && pointer.index() < self.body.node_count() {
+                            match self.pt.fcu.pool.view(self.body.ty(pointer).core) {
+                                semantic_pool::TermData::Pointer(inner) => inner,
+                                _ => TermId::VOID,
+                            }
+                        } else {
+                            TermId::VOID
+                        };
+                    if is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        val_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) || is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        pointee_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "cannot overwrite live `Linear` value through pointer dereference in safe code; consume or swap the previous value explicitly",
+                        );
+                    }
                 }
                 None
             }
@@ -1654,6 +1771,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                 }
+                if let Some(ref contract) = callee_contract
+                    && contract.effect_row != TermId::EMPTY_ROW
+                {
+                    self.consume_callee_direct_passing_ops(state, contract.effect_row, expr);
+                }
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
                         || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
@@ -1763,6 +1885,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
+                if let Some(ref contract) = callee_contract
+                    && contract.effect_row != TermId::EMPTY_ROW
+                {
+                    self.consume_callee_direct_passing_ops(state, contract.effect_row, expr);
+                }
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
                         || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
@@ -1852,7 +1979,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::EffectResume(inner) => {
                 let res = self.check_expr(state, inner);
-                if let Some(&k_local) = self.active_handler_continuations.last() {
+                let active_k = self.active_handler_continuations.last().copied();
+                if let Some(k_local) = active_k {
                     if let Some(track) = state.locals.get(k_local.index()) {
                         if matches!(
                             track.state,
@@ -1870,6 +1998,99 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                     self.use_local_value(state, k_local, expr);
                 }
+                // Issue 0043 Defect A & Issue 0048: tail `resume` in a capturing handler arm
+                // must verify no outer non-Copy local was moved without reinitialization (since
+                // resuming can re-enter the handler!) AND emit arm-scope cleanup sites (plus
+                // `Linear` consumption checks) for arm-local variables before switching stacks.
+                if let Some((min_depth, pre_arm_locals, already_reported)) =
+                    self.capturing_handler_frames.last().cloned()
+                {
+                    let newly_reported = self.verify_handler_arm_moves(
+                        &pre_arm_locals,
+                        &state.locals,
+                        &already_reported,
+                        expr,
+                    );
+                    if let Some(frame) = self.capturing_handler_frames.last_mut() {
+                        frame.2.extend(newly_reported);
+                    }
+                    let start = min_depth.min(state.scopes.len());
+                    let arm_scopes: Vec<ScopeFrame> = state.scopes[start..].to_vec();
+                    for frame in arm_scopes.iter().rev() {
+                        for &local in frame.locals.iter().rev() {
+                            if Some(local) == active_k {
+                                continue;
+                            }
+                            state.release_borrow_held_by(local);
+                            let idx = local.index();
+                            if idx >= state.locals.len() {
+                                continue;
+                            }
+                            let ty = self.body.locals[idx].ty.core;
+                            let is_lin =
+                                self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
+                            if is_lin {
+                                let st_clone = state.locals[idx].state.clone();
+                                self.check_linear_local_consumed(
+                                    local,
+                                    ty,
+                                    &st_clone,
+                                    expr,
+                                    "before resuming continuation",
+                                );
+                            }
+                            if self.body.locals[idx]
+                                .flags
+                                .contains(LocalFlags::STACK_POOL_GUARD)
+                            {
+                                if matches!(state.locals[idx].state, InitState::Live) {
+                                    self.emit_cleanup_site(
+                                        expr,
+                                        CleanupAction::RestoreStackPool,
+                                        local,
+                                        ty,
+                                    );
+                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
+                                }
+                                continue;
+                            }
+                            if !self.local_needs_drop[idx] {
+                                continue;
+                            }
+                            match state.locals[idx].state.clone() {
+                                InitState::Live => {
+                                    self.emit_cleanup_site(
+                                        expr,
+                                        CleanupAction::ScopeExitDrop,
+                                        local,
+                                        ty,
+                                    );
+                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
+                                }
+                                InitState::MaybeMoved { .. } => {
+                                    self.emit_cleanup_site(
+                                        expr,
+                                        CleanupAction::DropConditional,
+                                        local,
+                                        ty,
+                                    );
+                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
+                                }
+                                InitState::PartialMoved { moved_fields, .. } => {
+                                    self.check_partial_move_user_drop(
+                                        local,
+                                        ty,
+                                        &moved_fields,
+                                        expr,
+                                    );
+                                    self.emit_partial_field_drops(expr, local, ty, &moved_fields);
+                                    state.locals[idx].state = InitState::Moved { move_expr: expr };
+                                }
+                                InitState::Moved { .. } | InitState::Uninitialized => {}
+                            }
+                        }
+                    }
+                }
                 res
             }
 
@@ -1881,16 +2102,41 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::EffectRun { computation, .. } => self.check_expr(state, computation),
 
-            ExprView::EffectRequest { arguments, .. } => {
+            ExprView::EffectRequest {
+                operation,
+                abi,
+                arguments,
+                ..
+            } => {
                 for arg in arguments.iter() {
                     if let Some(bt) = self.check_expr(state, arg) {
                         state.release_borrow_target(bt);
                     }
                 }
-                // Effect request may suspend or abort to handler: ensure live locals have drop roots
-                // and mark them as live across an unwind/suspend point for OSDCU.
-                self.mark_live_drops_across_unwind(state);
-                self.record_exit_cleanup_roots(state, expr);
+                if abi == body_ir::EffectAbi::DirectPassing {
+                    // Issue 0040 Defect E: `direct_passing` reads a pre-installed value and cannot
+                    // suspend or abort, so live `Linear` / `Drop` locals remain valid across it.
+                    // Issue 0034 (DP34-A): if the delivered value is non-`Copy`, requesting it
+                    // consumes the installed slot (at most once).
+                    let res_ty = self.body.ty(expr).core;
+                    if res_ty != TermId::VOID
+                        && res_ty != TermId::UNIT
+                        && !is_copy_with_proven_rigids(
+                            self.pt,
+                            res_ty,
+                            self.provider,
+                            &self.proven_copy_rigids,
+                            0,
+                        )
+                    {
+                        self.consume_direct_passing_slot(state, operation.declaration, expr);
+                    }
+                } else {
+                    // Effect request may suspend or abort to handler: ensure live locals have drop roots
+                    // and mark them as live across an unwind/suspend point for OSDCU.
+                    self.mark_live_drops_across_unwind(state);
+                    self.record_exit_cleanup_roots(state, expr);
+                }
                 None
             }
 
@@ -1899,16 +2145,139 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                self.mark_live_drops_across_unwind(state);
-                self.check_expr(state, computation);
-                let base_state = state.clone();
+                // Phase 1 (Issues 0034 & 0048): `DirectPassing` handlers evaluate ONCE at
+                // installation time BEFORE `computation`, mutating `state` (so moves of outer
+                // non-Copy locals propagate) and installing affine/linear/drop tracking slots.
+                let mut installed_dp_slots: SmallVec<
+                    [(fcu::DeclId, Option<InitState>, bool, ExprId); 2],
+                > = SmallVec::new();
+                let mut has_non_dp = false;
                 for h in handlers.iter() {
+                    if h.abi != body_ir::EffectAbi::DirectPassing {
+                        has_non_dp = true;
+                        continue;
+                    }
+                    let mut install_site = expr;
+                    let mut arm_ret_ty = TermId::VOID;
+                    for arm in h.arms() {
+                        install_site = arm.body;
+                        if arm.body.is_some() && arm.body.index() < self.body.node_count() {
+                            arm_ret_ty = self.body.ty(arm.body).core;
+                        }
+                        state.push_scope();
+                        self.bind_pattern(state, arm.pattern, expr);
+                        if arm.guard.is_some() {
+                            self.check_expr(state, arm.guard);
+                        }
+                        if let Some(bt) = self.check_expr(state, arm.body) {
+                            state.release_borrow_target(bt);
+                        }
+                        self.exit_top_scope(state, arm.body);
+                    }
+                    let op_args_slice: SmallVec<[TermId; 8]> =
+                        self.pt.fcu.pool.term_slice(h.operation.arguments);
+                    let ret_ty = self
+                        .direct_passing_op_return_ty(h.operation.declaration, &op_args_slice)
+                        .unwrap_or(arm_ret_ty);
+                    let is_lin = is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        ret_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    );
+                    let is_cp = !is_lin
+                        && is_copy_with_proven_rigids(
+                            self.pt,
+                            ret_ty,
+                            self.provider,
+                            &self.proven_copy_rigids,
+                            0,
+                        );
+                    if !is_cp && ret_ty != TermId::VOID && ret_ty != TermId::UNIT {
+                        if !is_lin && self.provider.needs_drop_type(self.pt, ret_ty) {
+                            self.has_implicit_drop = true;
+                            self.record_drop_root(ret_ty);
+                        }
+                        let prev = state.set_dp_slot(h.operation.declaration, InitState::Live);
+                        installed_dp_slots.push((
+                            h.operation.declaration,
+                            prev,
+                            is_lin,
+                            install_site,
+                        ));
+                        if is_lin {
+                            self.active_linear_dp_ops.push((
+                                h.operation.declaration,
+                                install_site,
+                                false,
+                            ));
+                        }
+                    }
+                }
+
+                // Phase 2: evaluate handled computation.
+                if has_non_dp {
+                    self.mark_live_drops_across_unwind(state);
+                }
+                let pre_comp_state = state.clone();
+                self.check_expr(state, computation);
+
+                // Phase 3 (Issue 0034 DP34-C): verify installed `Linear` `DirectPassing` slots
+                // were consumed on every non-diverging path, and restore shadowed slots.
+                for (op_decl, prev, is_lin, install_site) in installed_dp_slots.into_iter().rev() {
+                    if is_lin {
+                        if let Some(pos) = self
+                            .active_linear_dp_ops
+                            .iter()
+                            .rposition(|&(d, _, is_fn)| d == op_decl && !is_fn)
+                        {
+                            self.active_linear_dp_ops.remove(pos);
+                        }
+                        if !state.diverged
+                            && !matches!(
+                                state.dp_slot_state(op_decl),
+                                Some(InitState::Moved { .. })
+                            )
+                        {
+                            let op_name = self.decl_short_name(op_decl);
+                            self.emit_error(
+                                install_site,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                format!(
+                                    "`Linear` direct_passing effect `{op_name}` must be consumed exactly once before handler exit"
+                                ),
+                            );
+                        }
+                    }
+                    state.restore_dp_slot(op_decl, prev);
+                }
+
+                // Phase 4 (Issue 0048 & 0043A): check repeatable handlers (`Direct`, `Capturing`,
+                // `Async`). Every arm may execute 0, 1, or N times, so moving an outer non-Copy
+                // local without reinitializing it is rejected with `E7406`.
+                let base_state = if state.diverged {
+                    pre_comp_state
+                } else {
+                    state.clone()
+                };
+                for h in handlers.iter() {
+                    if h.abi == body_ir::EffectAbi::DirectPassing {
+                        continue;
+                    }
                     for arm in h.arms() {
                         let mut arm_state = base_state.clone();
+                        arm_state.diverged = false;
+                        let pre_arm_locals = arm_state.locals.clone();
+                        let arm_min_depth = arm_state.scopes.len();
                         let pushed_min_depth = h.abi != body_ir::EffectAbi::Capturing;
                         if pushed_min_depth {
-                            self.effect_handler_min_scope_depth
-                                .push(arm_state.scopes.len());
+                            self.effect_handler_min_scope_depth.push(arm_min_depth);
+                        } else {
+                            self.capturing_handler_frames.push((
+                                arm_min_depth,
+                                pre_arm_locals.clone(),
+                                SmallVec::new(),
+                            ));
                         }
                         arm_state.push_scope();
                         let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
@@ -1943,8 +2312,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if k_local_opt.is_some() {
                             self.active_handler_continuations.pop();
                         }
-                        if pushed_min_depth {
+                        let already_reported = if pushed_min_depth {
                             self.effect_handler_min_scope_depth.pop();
+                            SmallVec::new()
+                        } else {
+                            self.capturing_handler_frames
+                                .pop()
+                                .map(|(_, _, rep)| rep)
+                                .unwrap_or_default()
+                        };
+                        if !arm_state.diverged {
+                            self.verify_handler_arm_moves(
+                                &pre_arm_locals,
+                                &arm_state.locals,
+                                &already_reported,
+                                arm.body,
+                            );
                         }
                         self.exit_top_scope(&mut arm_state, arm.body);
                     }
@@ -2461,43 +2844,394 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         _ => SmallVec::new(),
                     };
                     let words = fcu.pool.extra_slice(hdr.variants);
-                    let mut pos = 0usize;
-                    let mut v_idx = 0u32;
-                    while pos + 2 <= words.len() {
-                        let fcount = words[pos + 1] as usize;
-                        let fstart = pos + 2;
-                        if fstart + fcount > words.len() {
-                            break;
-                        }
-                        if v_idx == index {
-                            for (p, &raw_ft) in
-                                fields.iter().zip(words[fstart..fstart + fcount].iter())
-                            {
-                                let ft = if arg_vec.is_empty() {
-                                    TermId(raw_ft)
-                                } else {
-                                    semantic_pool::subst_term(
-                                        &fcu.pool,
-                                        self.pt.tid,
-                                        TermId(raw_ft),
-                                        0,
-                                        &arg_vec,
-                                    )
-                                };
-                                if self.pattern_drops_linear_payload(p, ft) {
-                                    return true;
-                                }
+                    if !words.is_empty() {
+                        let count = words[0] as usize;
+                        let mut cursor = 1usize;
+                        for v_idx in 0..count {
+                            if cursor + 3 > words.len() {
+                                break;
                             }
-                            break;
+                            let fcount = words[cursor + 2] as usize;
+                            cursor += 3;
+                            if cursor + fcount * 2 > words.len() {
+                                break;
+                            }
+                            if v_idx as u32 == index {
+                                for (fi, p) in fields.iter().enumerate() {
+                                    if fi >= fcount {
+                                        break;
+                                    }
+                                    let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                                    let ft = if arg_vec.is_empty() {
+                                        raw_ft
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            &fcu.pool,
+                                            self.pt.tid,
+                                            raw_ft,
+                                            0,
+                                            &arg_vec,
+                                        )
+                                    };
+                                    if self.pattern_drops_linear_payload(p, ft) {
+                                        return true;
+                                    }
+                                }
+                                break;
+                            }
+                            cursor += fcount * 2;
                         }
-                        pos = fstart + fcount;
-                        v_idx += 1;
                     }
                 }
                 false
             }
             _ => false,
         }
+    }
+
+    /// Issue 0047: returns `true` iff matching `pat` against a `Linear` scrutinee of type
+    /// `scrut_ty` proves that NO unconsumed `Linear` payload remains inside the matched value
+    /// (e.g. `null` on `?Tok`, `error .E` on `!MyErr Tok`, `.none` on `enum Maybe { some(Tok), none }`),
+    /// while returning `false` for wildcards (`_`, `_?`, `error _`) or group patterns (`.network`)
+    /// that could match a variant carrying an unconsumed `Linear` payload.
+    fn pattern_discharges_linear_scrutinee(&self, pat: PatId, scrut_ty: TermId) -> bool {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        match self.body.pat_view(pat) {
+            PatView::Binding { .. } => true,
+            PatView::Wild => {
+                !is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0)
+            }
+            PatView::OptionalAbsent => {
+                matches!(
+                    fcu.pool.view(scrut_ty),
+                    semantic_pool::TermData::Optional(_)
+                )
+            }
+            PatView::OptionalPresent(inner) => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Optional(inner_ty) => {
+                    self.pattern_discharges_linear_scrutinee(inner, inner_ty)
+                }
+                _ => false,
+            },
+            PatView::ErrorResult { label, inner } => {
+                if let Some(err_ty) = label.get() {
+                    if err_ty == TermId::ANY_TYPE {
+                        match fcu.pool.view(scrut_ty) {
+                            semantic_pool::TermData::ErrorResult { errors, .. } => errors
+                                .iter()
+                                .all(|&e| self.pattern_discharges_linear_scrutinee(inner, e)),
+                            _ => false,
+                        }
+                    } else if !is_linear_with_proven_rigids(
+                        fcu,
+                        err_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) {
+                        true
+                    } else {
+                        self.pattern_discharges_linear_scrutinee(inner, err_ty)
+                    }
+                } else {
+                    match fcu.pool.view(scrut_ty) {
+                        semantic_pool::TermData::ErrorResult { result, .. }
+                        | semantic_pool::TermData::DeferredErrorResult { result, .. } => {
+                            self.pattern_discharges_linear_scrutinee(inner, result)
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            PatView::VariantUnit { declaration, index } => {
+                let Some(hdr) = fcu.decls.nominals.get(declaration.0) else {
+                    return false;
+                };
+                let arg_vec: SmallVec<[TermId; 4]> = match fcu.pool.view(scrut_ty) {
+                    semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                    _ => SmallVec::new(),
+                };
+                let words = fcu.pool.extra_slice(hdr.variants);
+                if words.is_empty() {
+                    return false;
+                }
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                for v_idx in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let fcount = words[cursor + 2] as usize;
+                    cursor += 3;
+                    if cursor + fcount * 2 > words.len() {
+                        break;
+                    }
+                    if v_idx as u32 == index {
+                        // A unit variant (0 fields) or variant with only non-linear fields
+                        // leaves no unconsumed Linear payload.
+                        for fi in 0..fcount {
+                            let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                            let ft = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(
+                                    &fcu.pool,
+                                    self.pt.tid,
+                                    raw_ft,
+                                    0,
+                                    &arg_vec,
+                                )
+                            };
+                            if is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0)
+                            {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    cursor += fcount * 2;
+                }
+                false
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                let Some(hdr) = fcu.decls.nominals.get(declaration.0) else {
+                    return false;
+                };
+                let arg_vec: SmallVec<[TermId; 4]> = match fcu.pool.view(scrut_ty) {
+                    semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                    _ => SmallVec::new(),
+                };
+                let words = fcu.pool.extra_slice(hdr.variants);
+                if words.is_empty() {
+                    return false;
+                }
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                for v_idx in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let fcount = words[cursor + 2] as usize;
+                    cursor += 3;
+                    if cursor + fcount * 2 > words.len() {
+                        break;
+                    }
+                    if v_idx as u32 == index {
+                        if fcount == 0 {
+                            return true;
+                        }
+                        let pat_fields: SmallVec<[PatId; 4]> = fields.iter().collect();
+                        for fi in 0..fcount {
+                            let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                            let ft = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(
+                                    &fcu.pool,
+                                    self.pt.tid,
+                                    raw_ft,
+                                    0,
+                                    &arg_vec,
+                                )
+                            };
+                            if let Some(&fp) = pat_fields.get(fi) {
+                                if !self.pattern_discharges_linear_scrutinee(fp, ft) {
+                                    return false;
+                                }
+                            } else if is_linear_with_proven_rigids(
+                                fcu,
+                                ft,
+                                &self.proven_linear_rigids,
+                                0,
+                            ) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    cursor += fcount * 2;
+                }
+                false
+            }
+            PatView::Tuple(elems) => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Tuple(tys) => {
+                    let pats: SmallVec<[PatId; 4]> = elems.iter().collect();
+                    tys.iter().enumerate().all(|(i, &t)| {
+                        pats.get(i).map_or(
+                            !is_linear_with_proven_rigids(fcu, t, &self.proven_linear_rigids, 0),
+                            |&p| self.pattern_discharges_linear_scrutinee(p, t),
+                        )
+                    })
+                }
+                _ => false,
+            },
+            PatView::Record { fields, .. } => {
+                let (ftys, _) = self.extract_aggregate_field_tys(scrut_ty);
+                let pats: SmallVec<[PatId; 4]> = fields.iter().collect();
+                !ftys.is_empty()
+                    && ftys.iter().enumerate().all(|(i, &(_, ft))| {
+                        pats.get(i).map_or(
+                            !is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0),
+                            |&p| self.pattern_discharges_linear_scrutinee(p, ft),
+                        )
+                    })
+            }
+            PatView::Or(alts) => {
+                let mut any = false;
+                for a in alts.iter() {
+                    any = true;
+                    if !self.pattern_discharges_linear_scrutinee(a, scrut_ty) {
+                        return false;
+                    }
+                }
+                any
+            }
+            PatView::Guard { pattern: inner, .. } | PatView::Remap { pattern: inner, .. } => {
+                self.pattern_discharges_linear_scrutinee(inner, scrut_ty)
+            }
+            _ => !is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0),
+        }
+    }
+
+    fn decl_short_name(&self, decl: fcu::DeclId) -> String {
+        self.pt
+            .fcu
+            .decls
+            .meta(decl)
+            .map(|m| self.pt.fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("decl#{}", decl.0))
+    }
+
+    fn direct_passing_op_return_ty(
+        &mut self,
+        op_decl: fcu::DeclId,
+        op_args: &[TermId],
+    ) -> Option<TermId> {
+        let meta = self.pt.fcu.decls.meta(op_decl)?;
+        if meta.kind != fcu::DeclKind::EffectOp
+            || !meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING)
+        {
+            return None;
+        }
+        let sig = self.provider.resolve_decl_sig(self.pt, op_decl)?;
+        let raw_ret = extract_effect_op_ret_ty(self.pt.fcu, sig.sig)?;
+        let ret = if op_args.is_empty() {
+            raw_ret
+        } else {
+            semantic_pool::subst_term(&self.pt.fcu.pool, self.pt.tid, raw_ret, 0, op_args)
+        };
+        Some(ret)
+    }
+
+    fn consume_direct_passing_slot(
+        &mut self,
+        state: &mut FlowState,
+        op_decl: fcu::DeclId,
+        expr: ExprId,
+    ) {
+        if let Some(cur) = state.dp_slot_state(op_decl).cloned() {
+            match cur {
+                InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                    let op_name = self.decl_short_name(op_decl);
+                    self.emit_move_error(
+                        expr,
+                        move_expr,
+                        diag_code::DOUBLE_MOVE,
+                        format!(
+                            "cannot request non-Copy direct_passing effect `{op_name}` more than once"
+                        ),
+                        "effect slot previously consumed here",
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        state.set_dp_slot(op_decl, InitState::Moved { move_expr: expr });
+    }
+
+    fn consume_callee_direct_passing_ops(
+        &mut self,
+        state: &mut FlowState,
+        effect_row: TermId,
+        expr: ExprId,
+    ) {
+        let ops: SmallVec<[(fcu::DeclId, SmallVec<[TermId; 2]>); 4]> =
+            match self.pt.fcu.pool.view(effect_row) {
+                semantic_pool::TermData::Computation { effects, .. } => effects
+                    .iter()
+                    .map(|op| (op.decl, op.args.iter().copied().collect()))
+                    .collect(),
+                _ => return,
+            };
+        for (op_decl, op_args) in ops {
+            if let Some(ret_ty) = self.direct_passing_op_return_ty(op_decl, &op_args)
+                && ret_ty != TermId::VOID
+                && ret_ty != TermId::UNIT
+                && !is_copy_with_proven_rigids(
+                    self.pt,
+                    ret_ty,
+                    self.provider,
+                    &self.proven_copy_rigids,
+                    0,
+                )
+            {
+                self.consume_direct_passing_slot(state, op_decl, expr);
+            }
+        }
+    }
+
+    fn verify_handler_arm_moves(
+        &mut self,
+        pre_arm_locals: &[LocalTrack],
+        post_arm_locals: &[LocalTrack],
+        already_reported: &[LocalIdx],
+        arm_expr: ExprId,
+    ) -> SmallVec<[LocalIdx; 4]> {
+        let mut newly_reported = SmallVec::new();
+        for (i, (before, after)) in pre_arm_locals
+            .iter()
+            .zip(post_arm_locals.iter())
+            .enumerate()
+        {
+            if self.local_is_copy[i] {
+                continue;
+            }
+            let local = LocalIdx(i as u32);
+            if already_reported.contains(&local) {
+                continue;
+            }
+            if matches!(before.state, InitState::Live) {
+                match &after.state {
+                    InitState::Moved { move_expr }
+                    | InitState::MaybeMoved { move_expr }
+                    | InitState::PartialMoved {
+                        first_move: move_expr,
+                        ..
+                    } => {
+                        let name = self.local_label(local);
+                        self.emit_move_error(
+                            *move_expr,
+                            arm_expr,
+                            diag_code::LOOP_MOVE_VIOLATION,
+                            format!(
+                                "affine local {name} moved inside repeatable effect handler arm without reinitialization"
+                            ),
+                            "inside this effect handler arm",
+                        );
+                        newly_reported.push(local);
+                    }
+                    InitState::Live | InitState::Uninitialized => {}
+                }
+            }
+        }
+        newly_reported
     }
 
     fn use_local_field(
@@ -2854,12 +3588,50 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 .callable_invocations
                 .max(other.locals[i].callable_invocations);
         }
+        // Join active `DirectPassing` slot consumption states across branches (Issue 0034).
+        for (op_decl, a_st) in acc.dp_slots.iter_mut() {
+            if let Some(b_st) = other.dp_slot_state(*op_decl) {
+                *a_st = match (a_st.clone(), b_st.clone()) {
+                    (InitState::Live, InitState::Live) => InitState::Live,
+                    (InitState::Moved { move_expr }, InitState::Moved { .. }) => {
+                        InitState::Moved { move_expr }
+                    }
+                    (InitState::Moved { move_expr }, _)
+                    | (_, InitState::Moved { move_expr })
+                    | (InitState::MaybeMoved { move_expr }, _)
+                    | (_, InitState::MaybeMoved { move_expr }) => {
+                        InitState::MaybeMoved { move_expr }
+                    }
+                    _ => InitState::MaybeMoved {
+                        move_expr: join_expr,
+                    },
+                };
+            }
+        }
+        for (op_decl, b_st) in &other.dp_slots {
+            if acc.dp_slot_state(*op_decl).is_none() {
+                let joined = match b_st {
+                    InitState::Live => InitState::Live,
+                    InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                        InitState::MaybeMoved {
+                            move_expr: *move_expr,
+                        }
+                    }
+                    _ => InitState::MaybeMoved {
+                        move_expr: join_expr,
+                    },
+                };
+                acc.dp_slots.push((*op_decl, joined));
+            }
+        }
     }
 
     fn verify_loop_back_edge(
         &mut self,
         entry_locals: &[LocalTrack],
         back_locals: &[LocalTrack],
+        entry_dp_slots: &[(fcu::DeclId, InitState)],
+        back_dp_slots: &[(fcu::DeclId, InitState)],
         loop_expr: ExprId,
     ) {
         for (i, (entry, back)) in entry_locals.iter().zip(back_locals.iter()).enumerate() {
@@ -2886,6 +3658,27 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     InitState::Live | InitState::Uninitialized => {}
+                }
+            }
+        }
+        for (op_decl, entry_st) in entry_dp_slots {
+            if matches!(entry_st, InitState::Live)
+                && let Some((_, back_st)) = back_dp_slots.iter().find(|(d, _)| d == op_decl)
+            {
+                match back_st {
+                    InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                        let op_name = self.decl_short_name(*op_decl);
+                        self.emit_move_error(
+                            *move_expr,
+                            loop_expr,
+                            diag_code::LOOP_MOVE_VIOLATION,
+                            format!(
+                                "non-Copy direct_passing effect `{op_name}` consumed inside loop; slot cannot be requested across multiple iterations"
+                            ),
+                            "inside this loop",
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3067,6 +3860,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         // Even inside a direct effect handler arm (where outer `Drop` cleanup is handled by the
         // outer frame), returning from the enclosing function abandons any live outer `Linear`
         // locals, so we MUST still enforce `E7409` on `scopes[..start]`.
+        let active_lin_dp = self.active_linear_dp_ops.clone();
+        for (op_decl, _site, _is_fn) in active_lin_dp {
+            if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
+                let op_name = self.decl_short_name(op_decl);
+                self.emit_error(
+                    return_expr,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before returning)"
+                    ),
+                );
+            }
+        }
         for frame in scopes[..start].iter().rev() {
             for &local in frame.locals.iter().rev() {
                 let idx = local.index();
@@ -3183,6 +3989,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId) {
+        let active_lin_dp = self.active_linear_dp_ops.clone();
+        for (op_decl, _site, _is_fn) in active_lin_dp {
+            if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
+                let op_name = self.decl_short_name(op_decl);
+                self.emit_error(
+                    exit_expr,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before early error/optional propagation)"
+                    ),
+                );
+            }
+        }
         for frame in state.scopes.iter().rev() {
             for &local in frame.locals.iter().rev() {
                 let idx = local.index();
@@ -3455,6 +4274,50 @@ pub fn verify_affine_and_cleanup(
     }
 
     let mut state = FlowState::new(local_count);
+    // Issue 0034: seed active non-Copy `DirectPassing` slots from this function's declared
+    // effect row so multiple requests inside the function (`take_two`) emit `E7401` and
+    // unconsumed `Linear` `DirectPassing` effects (`unused`) emit `E7409`.
+    let mut active_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId, bool); 2]> = SmallVec::new();
+    let fn_effect_row = provider
+        .resolve_decl_sig(pt, body.header.decl)
+        .map(|sig| crate::provider::inspect_fn_signature(pt.fcu, sig.sig).2)
+        .unwrap_or(TermId::EMPTY_ROW);
+    if fn_effect_row != TermId::EMPTY_ROW {
+        let dp_ops: SmallVec<[(fcu::DeclId, SmallVec<[TermId; 2]>); 4]> =
+            match pt.fcu.pool.view(fn_effect_row) {
+                semantic_pool::TermData::Computation { effects, .. } => effects
+                    .iter()
+                    .map(|op| (op.decl, op.args.iter().copied().collect()))
+                    .collect(),
+                _ => SmallVec::new(),
+            };
+        for (op_decl, op_args) in dp_ops {
+            if let Some(meta) = pt.fcu.decls.meta(op_decl)
+                && meta.kind == fcu::DeclKind::EffectOp
+                && meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING)
+                && let Some(op_sig) = provider.resolve_decl_sig(pt, op_decl)
+                && let Some(raw_ret) = extract_effect_op_ret_ty(pt.fcu, op_sig.sig)
+            {
+                let ret_ty = if op_args.is_empty() {
+                    raw_ret
+                } else {
+                    semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ret, 0, &op_args)
+                };
+                if ret_ty != TermId::VOID && ret_ty != TermId::UNIT {
+                    let is_lin =
+                        is_linear_with_proven_rigids(pt.fcu, ret_ty, &proven_linear_rigids, 0);
+                    let is_cp = !is_lin
+                        && is_copy_with_proven_rigids(pt, ret_ty, provider, &proven_copy_rigids, 0);
+                    if !is_cp {
+                        state.set_dp_slot(op_decl, InitState::Live);
+                        if is_lin {
+                            active_linear_dp_ops.push((op_decl, body.root, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Parameters, runtime env params, and enclosing deriver/environment config params start Live
     // in the outermost function scope.
     let init_params = (param_count + body.header.env_param_count as usize).min(local_count);
@@ -3490,6 +4353,9 @@ pub fn verify_affine_and_cleanup(
         loop_stack: Vec::new(),
         active_handler_continuations: Vec::new(),
         effect_handler_min_scope_depth: Vec::new(),
+        capturing_handler_frames: Vec::new(),
+        active_linear_dp_ops,
+        unsafe_depth: 0,
         last_expr_is_oneshot_closure: false,
         last_expr_is_linear_closure: false,
         has_drop_across_unwind_point: false,
@@ -3501,6 +4367,19 @@ pub fn verify_affine_and_cleanup(
         checker.check_expr(&mut state, body.root);
     }
     if !state.diverged {
+        let entry_lin_dp = checker.active_linear_dp_ops.clone();
+        for (op_decl, site, _) in entry_lin_dp {
+            if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
+                let op_name = checker.decl_short_name(op_decl);
+                checker.emit_error(
+                    site,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before leaving function)"
+                    ),
+                );
+            }
+        }
         checker.exit_top_scope(&mut state, body.root);
     }
 
@@ -3639,6 +4518,28 @@ pub fn verify_affine_and_cleanup(
     }
 
     out
+}
+
+fn extract_effect_op_ret_ty(fcu: &fcu::Fcu, mut sig: TermId) -> Option<TermId> {
+    for _ in 0..6 {
+        match fcu.pool.view(sig) {
+            semantic_pool::TermData::Function { result, .. } => {
+                let ret = match fcu.pool.view(result) {
+                    semantic_pool::TermData::Computation { result: inner, .. } => inner,
+                    _ => result,
+                };
+                return Some(ret);
+            }
+            semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::AbiFunction { inner, .. }
+            | semantic_pool::TermData::NormalFormFunction { inner, .. }
+            | semantic_pool::TermData::TypeCore { body: inner, .. } => sig = inner,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn pattern_all_bindings_copy(checker: &AffineChecker<'_, '_>, pat: PatId) -> bool {

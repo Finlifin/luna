@@ -235,8 +235,22 @@ pub fn elaborate_nominal_header(
             let base_is_symbol = base_ty_opt.is_some_and(|t| {
                 matches!(pt.fcu.pool.view(t), TermData::Primitive(Primitive::Symbol))
             });
-            let base_int_info: Option<(u32, i128, i128)> =
-                base_ty_opt.and_then(|t| match pt.fcu.pool.view(t) {
+            if base_is_symbol && explicit_width.is_some() {
+                let diag = pt.fcu.diags.emit(
+                    AnalUnit::nominal_header(decl),
+                    file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(2105),
+                    format!(
+                        "Symbol-backed enum `{}` cannot also specify `^attrs.layout.width(...)`",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let base_int_info: Option<(u32, i128, i128)> = base_ty_opt
+                .and_then(|t| match pt.fcu.pool.view(t) {
                     TermData::Primitive(Primitive::Bool) => Some((1, 0, 1)),
                     TermData::Primitive(Primitive::U8) => Some((8, 0, u8::MAX as i128)),
                     TermData::Primitive(Primitive::I8) => {
@@ -271,6 +285,19 @@ pub fn elaborate_nominal_header(
                         Some((w, 0, max))
                     }
                     _ => None,
+                })
+                .or_else(|| {
+                    (!base_is_symbol)
+                        .then_some(explicit_width)
+                        .flatten()
+                        .map(|w| {
+                            let max = if w >= 127 {
+                                i128::MAX
+                            } else {
+                                (1i128 << w) - 1
+                            };
+                            (w, 0, max)
+                        })
                 });
             let enum_bit_width: Option<u32> =
                 explicit_width.or_else(|| base_int_info.map(|(w, _, _)| w));
@@ -306,12 +333,29 @@ pub fn elaborate_nominal_header(
                             _ => *cexpr,
                         };
                         if base_is_symbol {
-                            if let crate::hir_repr::OwnedExprKind::Lit(
-                                crate::hir_repr::OwnedLit::Symbol(sym_str),
-                            ) = &file.expr(eff).kind
-                            {
+                            let sym_opt: Option<String> = match &file.expr(eff).kind {
+                                crate::hir_repr::OwnedExprKind::Lit(
+                                    crate::hir_repr::OwnedLit::Symbol(sym_str),
+                                ) => Some(sym_str.clone()),
+                                _ => eval_type_expr(exec, pt, &file, eff, &scope)
+                                    .ok()
+                                    .or_else(|| {
+                                        (eff != *cexpr)
+                                            .then(|| {
+                                                eval_type_expr(exec, pt, &file, *cexpr, &scope).ok()
+                                            })
+                                            .flatten()
+                                    })
+                                    .and_then(|val_term| match pt.fcu.pool.view(val_term) {
+                                        TermData::ValSymbol(sym) => {
+                                            Some(pt.fcu.pool.sym_str(sym).to_string())
+                                        }
+                                        _ => None,
+                                    }),
+                            };
+                            if let Some(sym_str) = sym_opt {
                                 if let Some((_, prev_v)) =
-                                    seen_symbols.iter().find(|(s, _)| s == sym_str)
+                                    seen_symbols.iter().find(|(s, _)| s == &sym_str)
                                 {
                                     let diag = pt.fcu.diags.emit(
                                         AnalUnit::nominal_header(decl),
@@ -326,7 +370,7 @@ pub fn elaborate_nominal_header(
                                     );
                                     return Err(ElabError::Failed(diag));
                                 }
-                                seen_symbols.push((sym_str.clone(), v.name.clone()));
+                                seen_symbols.push((sym_str, v.name.clone()));
                             }
                         } else {
                             let parsed_val: Option<i128> = match &file.expr(eff).kind {
@@ -355,7 +399,19 @@ pub fn elaborate_nominal_header(
                                     }
                                 }
                                 _ => None,
-                            };
+                            }
+                            .or_else(|| {
+                                let val_term = eval_type_expr(exec, pt, &file, eff, &scope)
+                                    .ok()
+                                    .or_else(|| {
+                                        (eff != *cexpr)
+                                            .then(|| {
+                                                eval_type_expr(exec, pt, &file, *cexpr, &scope).ok()
+                                            })
+                                            .flatten()
+                                    })?;
+                                term_to_enum_encoding_i128(&pt.fcu.pool, val_term)
+                            });
                             if let Some(val) = parsed_val {
                                 if let Some((bw, lo, hi)) = base_int_info {
                                     if val < lo || val > hi {
@@ -402,6 +458,44 @@ pub fn elaborate_nominal_header(
                         let mut pe_fields = Vec::new();
                         let mut fixed_mask: u128 = 0;
                         let mut fixed_value: u128 = 0;
+                        if base_is_symbol
+                            && let crate::hir_repr::OwnedPatternKind::Const(pexpr)
+                            | crate::hir_repr::OwnedPatternKind::Comptime(pexpr) =
+                                &file.pat(*pat_id).kind
+                        {
+                            let sym_opt: Option<String> = match &file.expr(*pexpr).kind {
+                                crate::hir_repr::OwnedExprKind::Lit(
+                                    crate::hir_repr::OwnedLit::Symbol(sym_str),
+                                ) => Some(sym_str.clone()),
+                                _ => eval_type_expr(exec, pt, &file, *pexpr, &scope)
+                                    .ok()
+                                    .and_then(|val_term| match pt.fcu.pool.view(val_term) {
+                                        TermData::ValSymbol(sym) => {
+                                            Some(pt.fcu.pool.sym_str(sym).to_string())
+                                        }
+                                        _ => None,
+                                    }),
+                            };
+                            if let Some(sym_str) = sym_opt {
+                                if let Some((_, prev_v)) =
+                                    seen_symbols.iter().find(|(s, _)| s == &sym_str)
+                                {
+                                    let diag = pt.fcu.diags.emit(
+                                        AnalUnit::nominal_header(decl),
+                                        file_id,
+                                        v.span,
+                                        Severity::Error,
+                                        Some(2105),
+                                        format!(
+                                            "duplicate Symbol encoding `.{sym_str}` on variant `{}` (already used by `{prev_v}`)",
+                                            v.name
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                                seen_symbols.push((sym_str, v.name.clone()));
+                            }
+                        }
                         if let crate::hir_repr::OwnedPatternKind::BitVec { radix, segments } =
                             &file.pat(*pat_id).kind
                         {
@@ -1217,6 +1311,51 @@ impl Drop for AttrEvalGuard {
                 }
             });
         }
+    }
+}
+
+fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) -> Option<i128> {
+    match pool.view(term) {
+        TermData::ValBool(b) => Some(i128::from(b)),
+        TermData::ValInt(big) => {
+            let mut end = big.limbs.len();
+            while end > 0 && big.limbs[end - 1] == 0 {
+                end -= 1;
+            }
+            if end == 0 {
+                return Some(0);
+            }
+            if end > 4 {
+                return None;
+            }
+            let mut mag = 0u128;
+            for (idx, &limb) in big.limbs[..end].iter().enumerate() {
+                mag |= (limb as u128) << (idx * 32);
+            }
+            if !big.negative {
+                i128::try_from(mag).ok()
+            } else if mag == (i128::MIN as u128) {
+                Some(i128::MIN)
+            } else {
+                i128::try_from(mag).ok().map(|x| -x)
+            }
+        }
+        TermData::ValBitVec(bv) => {
+            if bv.width > 127 {
+                return None;
+            }
+            let mut val = 0u128;
+            for (idx, &w) in bv.words.iter().take(4).enumerate() {
+                val |= (w as u128) << (idx * 32);
+            }
+            let mask = if bv.width >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << bv.width) - 1
+            };
+            i128::try_from(val & mask).ok()
+        }
+        _ => None,
     }
 }
 

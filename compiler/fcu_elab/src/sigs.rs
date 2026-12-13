@@ -980,7 +980,18 @@ fn elaborate_fn_sig_data(
                 | DeclFlags::STDCALL_ABI,
         )
     }) {
-        check_foreign_result(pt.fcu, sig_unit, item_file, item.span, result_ty)?;
+        check_foreign_fn_signature(
+            exec,
+            pt,
+            sig_unit,
+            item_file,
+            item.span,
+            &type_params,
+            &fn_sig.clause_params,
+            &param_specs,
+            &fn_sig.params,
+            result_ty,
+        )?;
     }
     if is_effect_decl && eff_mods.is_async && is_type_linear(pt.fcu, result_ty, 0) {
         let rt_str = crate::type_display::format_term(pt.fcu, result_ty);
@@ -2215,27 +2226,62 @@ pub fn eval_type_expr(
                     _ => eval_type_expr(exec, pt, file, target, scope)?,
                 };
                 let mut base = inner_ty;
+                let mut fn_parts: Option<(SmallVec<[ParamSpec; 8]>, TermId)> = None;
                 loop {
-                    match pool.view(base) {
+                    match pt.fcu.pool.view(base) {
                         TermData::PureFunction(inner)
                         | TermData::UnsafeFunction(inner)
                         | TermData::ComptimeFunction(inner)
                         | TermData::AbiFunction { inner, .. }
                         | TermData::NormalFormFunction { inner, .. } => base = inner,
-                        TermData::Function { result, .. } => {
-                            check_foreign_result(
-                                pt.fcu,
-                                pt.active_unit,
-                                file.file_id,
-                                expr.span,
-                                result,
-                            )?;
+                        TermData::Function { params, result, .. } => {
+                            fn_parts = Some((params.iter().copied().collect(), result));
                             break;
                         }
                         _ => break,
                     }
                 }
-                return Ok(pool.intern_term(
+                if let Some((param_list, result)) = fn_parts {
+                    let stripped = check_foreign_result(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        expr.span,
+                        result,
+                    )?;
+                    for p in &param_list {
+                        if p.sort != Sort::Runtime {
+                            return Err(sig_error(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                expr.span,
+                                "C ABI function pointer cannot take comptime parameters",
+                            ));
+                        }
+                        check_foreign_abi_type(
+                            exec,
+                            pt,
+                            pt.active_unit,
+                            file.file_id,
+                            expr.span,
+                            p.ty,
+                            false,
+                            0,
+                        )?;
+                    }
+                    check_foreign_abi_type(
+                        exec,
+                        pt,
+                        pt.active_unit,
+                        file.file_id,
+                        expr.span,
+                        stripped,
+                        true,
+                        0,
+                    )?;
+                }
+                return Ok(pt.fcu.pool.intern_term(
                     tid,
                     &TermKey::AbiFunction {
                         abi,
@@ -8139,14 +8185,15 @@ pub(crate) fn extract_type_abi_attr(
 
 /// Foreign entry points and function pointers have no Flurry evidence slots.
 /// Check before ABI erasure. Do not descend into a function-valued result or
-/// turn a user error row into an algebraic effect.
+/// turn a user error row into an algebraic effect. Returns the result type with
+/// empty outer `Computation` layers stripped.
 fn check_foreign_result(
     fcu: &Fcu,
     unit: AnalUnit,
     file: fcu::FileId,
     span: fcu::SourceSpan,
     mut ty: TermId,
-) -> ElabResult<()> {
+) -> ElabResult<TermId> {
     while let TermData::Computation { effects, result } = fcu.pool.view(ty) {
         if !effects.is_empty() {
             return Err(sig_error(
@@ -8159,7 +8206,342 @@ fn check_foreign_result(
         }
         ty = result;
     }
+    Ok(ty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_foreign_fn_signature(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    unit: AnalUnit,
+    file: fcu::FileId,
+    fn_span: fcu::SourceSpan,
+    type_params: &[ParamDecl],
+    clause_params: &[crate::hir_repr::OwnedClauseParam],
+    param_specs: &[ParamSpec],
+    hir_params: &[crate::hir_repr::OwnedFnParam],
+    result_ty: TermId,
+) -> ElabResult<()> {
+    // 1. C ABI forbids implicit runtime-dependent `quote` environment parameters
+    //    (`docs/algebraic-effect-and-delimited-continuation/effect-abi.md#L202`).
+    for cp in clause_params {
+        if cp.is_quote {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file,
+                cp.span,
+                "C ABI function cannot declare implicit `quote` runtime environment parameters",
+            ));
+        }
+    }
+    for pd in type_params {
+        if pd.sort == Sort::Runtime {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file,
+                fn_span,
+                "C ABI function cannot declare implicit `quote` runtime environment parameters",
+            ));
+        }
+    }
+
+    // 2. Empty effect row on the result type.
+    let stripped_res = check_foreign_result(pt.fcu, unit, file, fn_span, result_ty)?;
+
+    // 3. Validate every fixed parameter type and return type for C ABI compatibility.
+    for (idx, ps) in param_specs.iter().enumerate() {
+        let pspan = hir_params.get(idx).map_or(fn_span, |p| p.span);
+        if ps.sort != Sort::Runtime {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file,
+                pspan,
+                "C ABI function cannot take comptime parameters",
+            ));
+        }
+        check_foreign_abi_type(exec, pt, unit, file, pspan, ps.ty, false, 0)?;
+    }
+    check_foreign_abi_type(exec, pt, unit, file, fn_span, stripped_res, true, 0)?;
     Ok(())
+}
+
+fn is_foreign_abi_fn_type(pool: &semantic_pool::SemanticPool, mut ty: TermId) -> bool {
+    for _ in 0..4 {
+        match pool.view(ty) {
+            TermData::AbiFunction { .. } => return true,
+            TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => ty = inner,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_ffi_nullable_pointer_inner(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    inner: TermId,
+) -> bool {
+    if matches!(pt.fcu.pool.view(inner), TermData::Pointer(_))
+        || is_foreign_abi_fn_type(&pt.fcu.pool, inner)
+    {
+        return true;
+    }
+    let nom_info: Option<(DeclId, SmallVec<[TermId; 4]>)> = match pt.fcu.pool.view(inner) {
+        TermData::Nominal { decl, args } => Some((decl, args.into_iter().collect())),
+        _ => None,
+    };
+    if let Some((decl, args)) = nom_info {
+        if !pt.fcu.has_option_case_impl(inner) {
+            return false;
+        }
+        if let Ok(nh) = pt.ensure_nominal_header(decl, exec).copied()
+            && nh.packed_mode != semantic_pool::PackedMode::Bit as u8
+            && matches!(
+                nh.kind,
+                DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+            )
+        {
+            let raw_fty_opt = {
+                let fw = pt.fcu.pool.extra_slice(nh.fields);
+                (fw.len() == 2).then(|| TermId(fw[1]))
+            };
+            if let Some(raw_fty) = raw_fty_opt {
+                let fty = if args.is_empty() {
+                    raw_fty
+                } else {
+                    semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_fty, 0, &args)
+                };
+                return matches!(
+                    pt.fcu.pool.view(fty),
+                    TermData::Pointer(_) | TermData::Primitive(Primitive::Usize)
+                ) || is_foreign_abi_fn_type(&pt.fcu.pool, fty);
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_foreign_abi_type(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    unit: AnalUnit,
+    file: fcu::FileId,
+    span: fcu::SourceSpan,
+    ty: TermId,
+    is_return: bool,
+    depth: u32,
+) -> ElabResult<()> {
+    let reject = |fcu: &Fcu, detail: &str| {
+        let ty_str = crate::type_display::format_term(fcu, ty);
+        let pos = if is_return { "return" } else { "parameter" };
+        Err(sig_error(
+            fcu,
+            unit,
+            file,
+            span,
+            format!("non-C-ABI {pos} type `{ty_str}`: {detail}"),
+        ))
+    };
+
+    if depth > 8 {
+        return reject(pt.fcu, "type nesting exceeds C ABI inspection depth");
+    }
+
+    let view_kind = {
+        match pt.fcu.pool.view(ty) {
+            TermData::Nominal { decl, args } => {
+                let args_owned: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                Some(Ok((decl, args_owned)))
+            }
+            TermData::Optional(inner) => Some(Err(inner)),
+            _ => None,
+        }
+    };
+    if let Some(special) = view_kind {
+        return match special {
+            Err(inner) => {
+                if is_ffi_nullable_pointer_inner(exec, pt, inner) {
+                    Ok(())
+                } else {
+                    reject(
+                        pt.fcu,
+                        "Flurry optional type `?T` is only C ABI compatible for nullable pointer niche types",
+                    )
+                }
+            }
+            Ok((decl, args)) => {
+                let Ok(nh) = pt.ensure_nominal_header(decl, exec).copied() else {
+                    return reject(
+                        pt.fcu,
+                        "nominal type header unavailable for C ABI validation",
+                    );
+                };
+                if nh.is_comptime_only {
+                    return reject(pt.fcu, "comptime-only type cannot cross a C ABI boundary");
+                }
+                if nh.packed_mode == semantic_pool::PackedMode::Bit as u8 {
+                    return reject(
+                        pt.fcu,
+                        "`^attrs.packed.bit` type has no C ABI representation",
+                    );
+                }
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let (field_count, raw_fty_opt) = {
+                            let fw = pt.fcu.pool.extra_slice(nh.fields);
+                            (fw.len() / 2, (fw.len() == 2).then(|| TermId(fw[1])))
+                        };
+                        if field_count == 0 {
+                            reject(
+                                pt.fcu,
+                                "zero-sized struct cannot be passed or returned by value across C ABI",
+                            )
+                        } else if let Some(raw_fty) = raw_fty_opt {
+                            let fty = if args.is_empty() {
+                                raw_fty
+                            } else {
+                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_fty, 0, &args)
+                            };
+                            check_foreign_abi_type(
+                                exec,
+                                pt,
+                                unit,
+                                file,
+                                span,
+                                fty,
+                                false,
+                                depth + 1,
+                            )
+                        } else {
+                            reject(
+                                pt.fcu,
+                                "multi-field aggregate by-value C ABI classification is not yet supported; pass via pointer",
+                            )
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => reject(
+                        pt.fcu,
+                        "Flurry `enum` representation is not guaranteed C ABI compatible",
+                    ),
+                    _ => reject(pt.fcu, "nominal type is not C ABI compatible"),
+                }
+            }
+        };
+    }
+
+    let comp_info: Option<(bool, TermId)> = match pt.fcu.pool.view(ty) {
+        TermData::Computation { effects, result } => Some((!effects.is_empty(), result)),
+        _ => None,
+    };
+    if let Some((has_effects, result)) = comp_info {
+        if has_effects {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file,
+                span,
+                "C ABI requires an empty effect row; install handlers inside a Flurry wrapper",
+            ));
+        }
+        return check_foreign_abi_type(exec, pt, unit, file, span, result, is_return, depth + 1);
+    }
+
+    match pt.fcu.pool.view(ty) {
+        TermData::Primitive(p) => match p {
+            Primitive::Void | Primitive::Unit | Primitive::Never => {
+                if is_return {
+                    Ok(())
+                } else {
+                    reject(
+                        pt.fcu,
+                        "`void` / `NoReturn` is only valid in C ABI return position",
+                    )
+                }
+            }
+            Primitive::Bool
+            | Primitive::I8
+            | Primitive::I16
+            | Primitive::I32
+            | Primitive::I64
+            | Primitive::I128
+            | Primitive::Isize
+            | Primitive::U8
+            | Primitive::U16
+            | Primitive::U32
+            | Primitive::U64
+            | Primitive::U128
+            | Primitive::Usize
+            | Primitive::F32
+            | Primitive::F64 => Ok(()),
+            Primitive::SizedInt {
+                width: 8 | 16 | 32 | 64 | 128,
+                ..
+            } => Ok(()),
+            Primitive::SizedInt { width, .. } => reject(
+                pt.fcu,
+                &format!("non-C integer bitwidth ({width} bits) has no C ABI"),
+            ),
+            Primitive::BitVec(_) => reject(
+                pt.fcu,
+                "Flurry `BitVec` has no guaranteed C ABI representation",
+            ),
+            Primitive::Str => reject(
+                pt.fcu,
+                "Flurry `str` is a fat slice and not a C ABI type; use `*u8` / `c.ConstPtr<u8>`",
+            ),
+            _ => reject(pt.fcu, "primitive type is not C ABI compatible"),
+        },
+        TermData::Pointer(_) => Ok(()),
+        TermData::AbiFunction { .. } => Ok(()),
+        TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {
+            if is_foreign_abi_fn_type(&pt.fcu.pool, ty) {
+                Ok(())
+            } else {
+                reject(
+                    pt.fcu,
+                    "C ABI requires an explicit `^attrs.abi(...) fn(...)` function pointer type",
+                )
+            }
+        }
+        TermData::Function { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => reject(
+            pt.fcu,
+            "C ABI requires an explicit `^attrs.abi(...) fn(...)` function pointer type",
+        ),
+        TermData::Closure { .. } | TermData::ContextualClosure { .. } => {
+            reject(pt.fcu, "Flurry closure types have no C ABI representation")
+        }
+        TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. } => reject(
+            pt.fcu,
+            "Flurry error-result type `!E T` has no C ABI representation",
+        ),
+        TermData::Tuple(_) | TermData::Record(_) | TermData::NormalForm { .. } => reject(
+            pt.fcu,
+            "Flurry tuple/record/normal-form aggregate is not C ABI compatible",
+        ),
+        TermData::TraitObject { .. } => reject(
+            pt.fcu,
+            "Flurry `dyn` trait object has no C ABI representation",
+        ),
+        TermData::Hole { .. } | TermData::Lift(_) => reject(
+            pt.fcu,
+            "runtime-dependent type cannot cross a C ABI boundary",
+        ),
+        TermData::DomainMarker(_) => reject(
+            pt.fcu,
+            "`Any` is only allowed in a trailing C variadic `...args: Any` parameter",
+        ),
+        TermData::Bound { .. } | TermData::Rigid { .. } => reject(
+            pt.fcu,
+            "generic type parameter cannot be passed or returned by value across C ABI; pass via pointer",
+        ),
+        _ => reject(pt.fcu, "type is not C ABI compatible"),
+    }
 }
 
 /// Emit an elaboration error for an invalid signature item and return `Err(ElabError::Failed)`.

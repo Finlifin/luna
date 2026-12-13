@@ -3034,6 +3034,8 @@ fn synthesize_drop_glue_unit(
                 let arg_vec: Vec<TermId> = args.into_iter().collect();
                 match hdr.kind {
                     DeclKind::Struct | DeclKind::SyntheticStruct => {
+                        let is_packed_byte =
+                            hdr.packed_mode == semantic_pool::PackedMode::Byte as u8;
                         let words = fcu.pool.extra_slice(hdr.fields);
                         for (fi, chunk) in words.chunks_exact(2).enumerate().rev() {
                             let raw_ft = TermId(chunk[1]);
@@ -3063,8 +3065,48 @@ fn synthesize_drop_glue_unit(
                                     field_ptr_tr,
                                     SourceRange::DUMMY,
                                 );
+                                let drop_ptr = if is_packed_byte {
+                                    // Copy each unaligned `Drop` field via `align 1` load into a
+                                    // properly aligned stack temporary before invoking its drop
+                                    // glue (`issues/0044`, Defect 2).
+                                    let field_tr = TypeRef::new(ft, field_ptr_env);
+                                    let fval = unit.push_inst(
+                                        IirOp::ReadPtr,
+                                        fptr.0 as u64,
+                                        field_tr,
+                                        SourceRange::DUMMY,
+                                    );
+                                    let tmp_local = LocalIdx(unit.locals.len() as u32);
+                                    unit.locals.push(IirLocalMeta {
+                                        ty: field_tr,
+                                        name: fcu::OptSymId::NONE,
+                                        flags: body_ir::LocalFlags::empty(),
+                                        scope_depth: 0,
+                                    });
+                                    let init_tmp = unit.push_inst(
+                                        IirOp::Let,
+                                        body_ir::pack2(tmp_local.0, fval.0),
+                                        void_tr,
+                                        SourceRange::DUMMY,
+                                    );
+                                    stmts.push(init_tmp);
+                                    let tmp_ref = unit.push_inst(
+                                        IirOp::Local,
+                                        tmp_local.0 as u64,
+                                        field_tr,
+                                        SourceRange::DUMMY,
+                                    );
+                                    unit.push_inst(
+                                        IirOp::AddressOf,
+                                        tmp_ref.0 as u64,
+                                        field_ptr_tr,
+                                        SourceRange::DUMMY,
+                                    )
+                                } else {
+                                    fptr
+                                };
                                 let drop_inst =
-                                    push_drop_ptr(&mut unit, &mut extra_drops, fptr, ft);
+                                    push_drop_ptr(&mut unit, &mut extra_drops, drop_ptr, ft);
                                 stmts.push(drop_inst);
                             }
                         }
@@ -3679,6 +3721,23 @@ fn synthesize_drop_glue_unit(
                 _ => {}
             }
         }
+        TermData::Primitive(semantic_pool::Primitive::Continuation) => {
+            // Unconsumed `Continuation` drop glue: atomically load and zero `*self`, then invoke
+            // `flurry_cont_abort` via the internal `cont_drop_abort` intrinsic while keeping the
+            // standard `void(ptr)` drop-glue ABI (`issues/0043`, Defect B).
+            let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+            let op_sym = fcu.pool.intern_sym(pt.tid, "cont_drop_abort");
+            let intr_extra = unit.extra.len() as u32;
+            unit.extra
+                .extend_from_slice(&[0x494E_5452, op_sym.0, TermId::VOID.0, 1, base_ptr.0]);
+            let abort_inst = unit.push_inst(
+                IirOp::Intrinsic,
+                body_ir::pack_flags24(0, 0, intr_extra),
+                void_tr,
+                SourceRange::DUMMY,
+            );
+            stmts.push(abort_inst);
+        }
         _ => {}
     }
 
@@ -3708,6 +3767,7 @@ fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
+        TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
         TermData::Nominal { decl, args } => {
             if let Some(drop_tr) = fcu.protocols.drop_trait {
                 if !fcu

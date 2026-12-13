@@ -1450,6 +1450,7 @@ fn needs_drop_at(
         | TermData::NormalFormFunction { .. }
         | TermData::Lift(_) => Err(LayoutError::ComptimeOnly(ty)),
 
+        TermData::Primitive(Primitive::Continuation) => Ok(true),
         TermData::Primitive(_)
         | TermData::Pointer(_)
         | TermData::Function { .. }

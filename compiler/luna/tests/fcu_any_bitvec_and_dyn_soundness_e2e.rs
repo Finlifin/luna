@@ -1,0 +1,635 @@
+//! End-to-end regression tests for:
+//! - Issue 0039 Defect A (gradual `Any` specialization: `fn pass_any(x: Any) -> Any { x }`
+//!   specializes to the concrete argument type and never acts as a safe `transmute<A, B>`,
+//!   while preserving legal gradual polymorphism at O0/O2).
+//! - Issue 0039 Defect B (`'bitvec` operand domain check: rejects ordinary structs, `Drop`
+//!   structs/newtypes, `Linear` structs/newtypes, pointers, and non-pattern enums instead of
+//!   silently falling back to `BitVec<64>`).
+//! - Issue 0028 (`dyn Trait` soundness: rejects heterogeneous `Self` arguments D28-A1/A2,
+//!   rejects erasing non-empty `quote` runtime environments to bare `dyn Trait` D28-B while
+//!   supporting `%c dyn Trait`, rejects generic/comptime methods on `dyn Trait` D28-C, and
+//!   emits clean `DynCall` for `Self`-returning `d.dup().code()` D28-D).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_any_bitvec_dyn_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+        cache
+    })
+}
+
+fn temp_case_dir(name: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "luna_fcu_r3_case_{}_{}_{}",
+        std::process::id(),
+        n,
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create case dir");
+    dir
+}
+
+fn check_source(name: &str, src: &str) -> (usize, String) {
+    let dir = temp_case_dir(name);
+    let src_path = dir.join("main.fl");
+    fs::write(&src_path, src).expect("write source");
+    let report = check_path_fcu(&src_path, &sysroot_dir(), shared_cache_dir(), 2)
+        .expect("check_path_fcu should not panic");
+    (report.error_count, report.diagnostics.join("\n"))
+}
+
+fn assert_check_rejects(name: &str, src: &str, expected_substrings: &[&str]) {
+    let (err_count, diags) = check_source(name, src);
+    assert!(
+        err_count > 0,
+        "case `{name}` was expected to be rejected at check stage, but succeeded!\nsource:\n{src}"
+    );
+    for forbidden in ["TermId(", "DeclId(", "Primitive(", "Rigid {"] {
+        assert!(
+            !diags.contains(forbidden),
+            "case `{name}` diagnostic leaked internal representation `{forbidden}`:\n{diags}"
+        );
+    }
+    for sub in expected_substrings {
+        assert!(
+            diags.contains(sub),
+            "case `{name}` diagnostics missing `{sub}`:\n{diags}"
+        );
+    }
+}
+
+fn assert_check_ok(name: &str, src: &str) {
+    let (err_count, diags) = check_source(name, src);
+    assert_eq!(
+        err_count, 0,
+        "case `{name}` expected clean check, got {err_count} error(s):\n{diags}\nsource:\n{src}"
+    );
+}
+
+fn build_and_run_opt(name: &str, src: &str, opt: OptimizationLevel) -> i32 {
+    let tag = match opt {
+        OptimizationLevel::O0 => "o0",
+        OptimizationLevel::O2 => "o2",
+        _ => "ox",
+    };
+    let dir = temp_case_dir(&format!("{name}_{tag}"));
+    let src_path = dir.join("main.fl");
+    let bin_path = dir.join("app_bin");
+    fs::write(&src_path, src).expect("write source");
+    let opts = FcuBuildOptions {
+        opt_level: opt,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        ..FcuBuildOptions::default()
+    };
+    let _report = build_path_fcu(
+        &src_path,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &bin_path,
+        opts,
+    )
+    .unwrap_or_else(|e| panic!("case `{name}` ({tag}) failed to build: {e}"));
+    let out = Command::new(&bin_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run `{name}` ({tag}): {e}"));
+    out.status.code().unwrap_or(-1)
+}
+
+#[test]
+fn issue_0039_any_gradual_transmute_rejected() {
+    // f3_1b: Safe pointer forgery via `Any`.
+    assert_check_rejects(
+        "i39_any_forge_ptr",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let p: *i32 = pass_any(0x1000usize);
+    p.*
+}
+"#,
+        &["E2202"],
+    );
+
+    // f3_1c: Safe unrelated struct transmutation via `Any`.
+    assert_check_rejects(
+        "i39_any_struct_transmute",
+        r#"
+struct A { x: i64 }
+struct B { p: *i32 }
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let b: B = pass_any(A { x: 0x1000i64 });
+    b.p.*
+}
+"#,
+        &["E2202"],
+    );
+
+    // f3_1a: `i32` silently truncated to `bool`.
+    assert_check_rejects(
+        "i39_any_i32_to_bool",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let b: bool = pass_any(42i32);
+    b.as(i32)
+}
+"#,
+        &["E2202"],
+    );
+
+    // p10: `u8` silently widened to `i64` (reading 7 bytes of uninitialized stack).
+    assert_check_rejects(
+        "i39_any_u8_to_i64",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let big: i64 = pass_any(1u8);
+    big.as(i32)
+}
+"#,
+        &["E2202"],
+    );
+
+    // p11: `Drop` struct transmuted to `i128` (skipping Drop).
+    assert_check_rejects(
+        "i39_any_drop_to_i128",
+        r#"
+struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* + self.id.*; }
+}
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    var log = 0i32;
+    let fake: i128 = pass_any(Trace { id: 7i32, log: log.ref });
+    let _ = fake;
+    log
+}
+"#,
+        &["E2202"],
+    );
+
+    // p7: Generic `fn transmute_any<A, B>(x: A) -> B { pass_any(x) }`.
+    assert_check_rejects(
+        "i39_any_generic_transmute_direct",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+fn transmute_any(x: A) -> B where A, B {
+    pass_any(x)
+}
+
+pub fn main() -> i32 { 0i32 }
+"#,
+        &["E2202"],
+    );
+
+    assert_check_rejects(
+        "i39_any_generic_transmute_via_let",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+fn transmute_any(x: A) -> B where A, B {
+    let out: B = pass_any(x);
+    out
+}
+
+pub fn main() -> i32 { 0i32 }
+"#,
+        &["E2202"],
+    );
+
+    // Unannotated intermediate local + chained `pass_any` must preserve concrete `usize`.
+    assert_check_rejects(
+        "i39_any_chained_unannotated",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let tmp = pass_any(pass_any(0x1000usize));
+    let p: *i32 = tmp;
+    p.*
+}
+"#,
+        &["E2202"],
+    );
+
+    // Heterogeneous explicit `return` branches inside `-> Any` function.
+    assert_check_rejects(
+        "i39_any_heterogeneous_returns",
+        r#"
+fn pick(flag: bool, x: Any) -> Any {
+    if flag {
+        return x;
+    }
+    return true;
+}
+
+pub fn main() -> i32 {
+    let v: i32 = pick(true, 10i32);
+    v
+}
+"#,
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0039_any_gradual_positive_native() {
+    let src = r#"
+struct Pair { a: i32, b: i32 }
+
+fn pass_through(value: Any) -> Any {
+    value
+}
+
+fn pass_explicit_ret(value: Any) -> Any {
+    return value;
+}
+
+pub fn main() -> i32 {
+    let integer: u32 = 7u32;
+    let flag: bool = true;
+    let forwarded_integer: u32 = pass_through(integer);
+    let forwarded_flag: bool = pass_through(flag);
+    if forwarded_integer != 7u32 { return 1i32; }
+    if not forwarded_flag { return 2i32; }
+
+    let chained = pass_through(pass_explicit_ret(Pair { a: 10i32, b: 32i32 }));
+    if chained.a + chained.b != 42i32 { return 3i32; }
+
+    0i32
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("issue_0039_any_pos", src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_opt("issue_0039_any_pos", src, OptimizationLevel::O2),
+        0
+    );
+}
+
+#[test]
+fn issue_0039_bitvec_illegal_types_rejected() {
+    // p9: 16-byte `Drop` struct must be rejected (no silent `BitVec<64>` stack overflow).
+    assert_check_rejects(
+        "i39_bitvec_drop_struct",
+        r#"
+struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* + self.id.*; }
+}
+
+pub fn main() -> i32 {
+    var log = 0i32;
+    let t = Trace { id: 7i32, log: log.ref };
+    let bv = t'bitvec;
+    let _ = bv;
+    log
+}
+"#,
+        &["E2269"],
+    );
+
+    // p4: `Linear` struct must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_linear_struct",
+        r#"
+struct Tok { id: i32 }
+impl Linear for Tok {}
+
+pub fn main() -> i32 {
+    let tok = Tok { id: 7i32 };
+    let bv = tok'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // `Linear` newtype over `u8` must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_linear_newtype",
+        r#"
+newtype LinearByte = u8;
+impl Linear for LinearByte {}
+
+pub fn main() -> i32 {
+    let b = 5u8.as(LinearByte);
+    let bv = b'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // `Drop` newtype over `u8` must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_drop_newtype",
+        r#"
+newtype DropByte = u8;
+impl Drop for DropByte {
+    fn drop(*self) {}
+}
+
+pub fn main() -> i32 {
+    let b = 5u8.as(DropByte);
+    let bv = b'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // p5: Raw pointer `*i32` must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_pointer",
+        r#"
+pub fn main() -> i32 {
+    var x = 1i32;
+    let p = x.ref;
+    let bv = p'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // Ordinary non-packed struct must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_plain_struct",
+        r#"
+struct Plain { a: i32, b: i32 }
+
+pub fn main() -> i32 {
+    let s = Plain { a: 1i32, b: 2i32 };
+    let bv = s'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // Regular (non-pattern) enum must be rejected.
+    assert_check_rejects(
+        "i39_bitvec_regular_enum",
+        r#"
+enum Color { red, green, blue }
+
+pub fn main() -> i32 {
+    let bv = Color.red'bitvec;
+    let _ = bv;
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+}
+
+#[test]
+fn issue_0039_bitvec_valid_pod_native() {
+    let src = r#"
+newtype Flags = u8;
+
+^attrs.packed.bit
+struct Bits8 {
+    lo: BitVec<4>,
+    hi: BitVec<4>,
+}
+
+pub fn main() -> i32 {
+    let a: BitVec<8> = 0xA5u8'bitvec;
+    if a.as(u8) != 0xA5u8 { return 1i32; }
+
+    let f = 0x3Cu8.as(Flags);
+    if f'bitvec.as(u8) != 0x3Cu8 { return 2i32; }
+
+    let ch = 'A';
+    if ch'bitvec.as(u32) != 65u32 { return 3i32; }
+
+    let b = Bits8 { lo: 0x5u8'bitvec[0..4], hi: 0xAu8'bitvec[0..4] };
+    if b'bitvec.as(u8) != 0xA5u8 { return 4i32; }
+
+    0i32
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("issue_0039_bitvec_pos", src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_opt("issue_0039_bitvec_pos", src, OptimizationLevel::O2),
+        0
+    );
+}
+
+#[test]
+fn issue_0028_dyn_trait_soundness_rejected() {
+    // D28-A1: Heterogeneous `*Self` parameter mix `db.same(da.ref)` must be rejected at check.
+    assert_check_rejects(
+        "d28_a1_heterogeneous_ptr_self",
+        r#"
+trait Same {
+    fn same(*self, other: *Self) -> i32;
+}
+struct A { x: i32 }
+struct B { p: *i32, q: i64 }
+impl Same for A {
+    fn same(*self, other: *Self) -> i32 { self.x.* + other.x.* }
+}
+impl Same for B {
+    fn same(*self, other: *Self) -> i32 { self.p.*.* + other.p.*.* }
+}
+
+pub fn main() -> i32 {
+    let a = A { x: 1i32 };
+    let v = 2i32;
+    let b = B { p: v.ref, q: 3i64 };
+    let da: dyn Same = a.ref.dyn(Same);
+    let db: dyn Same = b.ref.dyn(Same);
+    db.same(da.ref)
+}
+"#,
+        &["E2268"],
+    );
+
+    // D28-A2: Heterogeneous by-value `Self` parameter mix `db.same(da)` must be rejected at check.
+    assert_check_rejects(
+        "d28_a2_heterogeneous_val_self",
+        r#"
+trait SameVal {
+    fn same(*self, other: Self) -> i32;
+}
+struct A { x: i32 }
+struct B { p: *i32, q: i64 }
+impl SameVal for A {
+    fn same(*self, other: Self) -> i32 { self.x.* + other.x }
+}
+impl SameVal for B {
+    fn same(*self, other: Self) -> i32 { self.p.*.* + other.p.* }
+}
+
+pub fn main() -> i32 {
+    let a = A { x: 1i32 };
+    let v = 2i32;
+    let b = B { p: v.ref, q: 3i64 };
+    let da: dyn SameVal = a.ref.dyn(SameVal);
+    let db: dyn SameVal = b.ref.dyn(SameVal);
+    db.same(da)
+}
+"#,
+        &["E2268"],
+    );
+
+    // D28-B: `Sensor<c.ref>.ref.dyn(Reading)` carries non-empty `quote` environment and must NOT
+    // silently erase to bare `dyn Reading`.
+    assert_check_rejects(
+        "d28_b_erase_quote_env_to_bare_dyn",
+        r#"
+trait Reading { fn read(*self) -> i32; }
+struct Cal { offset: i32 }
+struct Sensor where quote cal: lift *Cal { value: i32 }
+impl Reading for Sensor<cal> where quote cal: lift *Cal {
+    fn read(*self) -> i32 { self.value.* + cal.offset.* }
+}
+fn show(r: dyn Reading) -> i32 { r.read() }
+
+pub fn main() -> i32 {
+    let c = Cal { offset: 8i32 };
+    let s = Sensor<c.ref> { value: 10i32 };
+    show(s.ref.dyn(Reading))
+}
+"#,
+        &["E2260"],
+    );
+
+    // D28-C: Generic method (`where T`) cannot be called via `dyn Gen`.
+    assert_check_rejects(
+        "d28_c_generic_method_on_dyn",
+        r#"
+trait Gen { fn id(*self, x: T) -> T where T; }
+struct S {}
+impl Gen for S { fn id(*self, x: T) -> T where T { x } }
+
+pub fn main() -> i32 {
+    let s = S {};
+    let d: dyn Gen = s.ref.dyn(Gen);
+    d.id(42i32)
+}
+"#,
+        &["E2268"],
+    );
+
+    // Comptime-parameterized method cannot be called via `dyn Trait`.
+    assert_check_rejects(
+        "d28_c_comptime_param_method_on_dyn",
+        r#"
+trait Scale { fn scale(*self, comptime k: i32) -> i32; }
+struct S { v: i32 }
+impl Scale for S { fn scale(*self, comptime k: i32) -> i32 { self.v.* * k } }
+
+pub fn main() -> i32 {
+    let s = S { v: 3i32 };
+    let d: dyn Scale = s.ref.dyn(Scale);
+    d.scale(4i32)
+}
+"#,
+        &["E2268"],
+    );
+}
+
+#[test]
+fn issue_0028_dyn_trait_valid_frontend_check() {
+    // Bare `dyn Reading` + contextual `%c dyn Reading` (both empty-env and non-empty `quote` env)
+    // + D28-D `Self`-returning `d.dup().code()` all pass frontend elaboration & verification cleanly.
+    assert_check_ok(
+        "d28_pos_bare_contextual_and_dup",
+        r#"
+trait Reading { fn read(*self) -> i32; }
+struct Gauge { value: i32 }
+impl Reading for Gauge { fn read(*self) -> i32 { self.value.* } }
+
+struct Cal { offset: i32 }
+struct Sensor where quote cal: lift *Cal { value: i32 }
+impl Reading for Sensor<cal> where quote cal: lift *Cal {
+    fn read(*self) -> i32 { self.value.* + cal.offset.* }
+}
+
+fn show_bare(r: dyn Reading) -> i32 { r.read() }
+fn relay_reading(reading: %c dyn Reading) -> %c dyn Reading where c: Type.vars.Closure {
+    reading
+}
+fn read_contextual(reading: %c dyn Reading) -> i32 where c: Type.vars.Closure {
+    reading.read()
+}
+
+trait Dup {
+    fn dup(*self) -> Self;
+    fn code(*self) -> i32;
+}
+struct Item { n: i32 }
+impl Dup for Item {
+    fn dup(*self) -> Self { Item { n: self.n.* } }
+    fn code(*self) -> i32 { self.n.* }
+}
+
+pub fn main() -> i32 {
+    let g = Gauge { value: 27i32 };
+    let a = show_bare(g.ref.dyn(Reading));
+    let b = read_contextual(relay_reading(g.ref.dyn(Reading)));
+
+    let c = Cal { offset: 8i32 };
+    let s = Sensor<c.ref> { value: 10i32 };
+    let d = read_contextual(relay_reading(s.ref.dyn(Reading)));
+
+    let item = Item { n: 10i32 };
+    let dup_dyn: dyn Dup = item.ref.dyn(Dup);
+    let e = dup_dyn.dup().code();
+
+    a + b + d + e
+}
+"#,
+    );
+}

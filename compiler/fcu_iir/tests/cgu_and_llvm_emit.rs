@@ -1726,3 +1726,279 @@ fn issue_0037_and_0031_fn_attrs_and_trap_guards() {
         "pure non-trapping terminating function must retain willreturn"
     );
 }
+
+#[test]
+fn packed_byte_ptr_field_emits_align1_and_cont_drop_abort_keeps_void_ptr_abi() {
+    use body_ir::{LocalFlags, LocalMeta};
+    use fcu::{DeclAttrBits, ExtraSlice, NominalHeaderData, SafetyLevel};
+    use semantic_pool::{Primitive, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let sp = SourceRange::DUMMY;
+
+    // 1. `^attrs.packed.byte` struct `{ pad: u8, v: i64 }`: ReadPtr/WritePtr through `PtrField`
+    //    must emit `align 1` load/store (`LoadAligned { align: 1 }` / `StoreAligned { align: 1 }`).
+    let packed_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Struct,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "PackedPair"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let pad_sym = fcu.pool.intern_sym(tid, "pad");
+    let v_sym = fcu.pool.intern_sym(tid, "v");
+    let fields_slice = fcu
+        .pool
+        .alloc_extra(tid, &[pad_sym.0, TermId::U8.0, v_sym.0, TermId::I64.0]);
+    fcu.decls.nominals.publish(
+        packed_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: semantic_pool::PackedMode::Byte as u8,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: fields_slice,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let packed_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: packed_decl,
+            args: &[],
+        },
+    );
+    let packed_ptr_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(packed_ty));
+    let i64_ptr_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::I64));
+
+    let rd_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "read_write_packed_v"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let rd_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[semantic_pool::ParamSpec {
+                ty: packed_ptr_ty,
+                sort: semantic_pool::Sort::Runtime,
+            }],
+            result: TermId::I64,
+        },
+    );
+    fcu.decls.sigs.publish(
+        rd_decl.0,
+        DeclSigData {
+            sig: rd_sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+
+    let mut b_rd = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        rd_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    b_rd.header.param_count = 1;
+    let p_loc = b_rd.push_local(LocalMeta::new(
+        TypeRef::from_closed(packed_ptr_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM,
+        0,
+    ));
+    let p0 = b_rd.emit_local(p_loc, TypeRef::from_closed(packed_ptr_ty), sp);
+    let pf0 = b_rd.emit_ptr_field(
+        p0,
+        OptDeclId::some(packed_decl),
+        1,
+        TypeRef::from_closed(i64_ptr_ty),
+        sp,
+    );
+    let loaded = b_rd.emit_read_ptr(pf0, TypeRef::from_closed(TermId::I64), sp);
+    let p1 = b_rd.emit_local(p_loc, TypeRef::from_closed(packed_ptr_ty), sp);
+    let pf1 = b_rd.emit_ptr_field(
+        p1,
+        OptDeclId::some(packed_decl),
+        1,
+        TypeRef::from_closed(i64_ptr_ty),
+        sp,
+    );
+    let wr = b_rd.emit_write_ptr(pf1, loaded, TypeRef::from_closed(TermId::VOID), sp);
+    let root_rd = b_rd.emit_block(&[wr], loaded, TypeRef::from_closed(TermId::I64), sp);
+    let mut pt = fcu.per_thread(tid);
+    let u_rd = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(rd_decl),
+        b_rd.finish(root_rd).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower packed read/write");
+    let mut sink_rd = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_rd)
+        .emit_unit(&u_rd, "x86_64-unknown-linux-gnu")
+        .expect("emit packed read/write");
+    let rec_rd = sink_rd
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_rd.symbol)
+        .expect("packed fn recorded");
+    let rd_ops: Vec<&RecordedOp> = rec_rd
+        .blocks
+        .iter()
+        .flat_map(|(_, _, ops)| ops.iter())
+        .collect();
+    assert!(
+        rd_ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::LoadAligned { align: 1, .. })),
+        "ReadPtr on PackedMode::Byte PtrField must emit align 1 load; ops={rd_ops:?}"
+    );
+    assert!(
+        rd_ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::StoreAligned { align: 1, .. })),
+        "WritePtr on PackedMode::Byte PtrField must emit align 1 store; ops={rd_ops:?}"
+    );
+
+    // 2. `cont_drop_abort` intrinsic inside a `Continuation` drop glue unit:
+    //    must NOT set `uses_capturing_continuations()`, must preserve `void(ptr)` ABI,
+    //    and must call `flurry_cont_abort(cont_p, exec_ctx)`.
+    let cont_ty = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::Continuation));
+    let cont_ptr_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(cont_ty));
+    let drop_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "cont_drop_glue_test"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let drop_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[semantic_pool::ParamSpec {
+                ty: cont_ptr_ty,
+                sort: semantic_pool::Sort::Runtime,
+            }],
+            result: TermId::VOID,
+        },
+    );
+    fcu.decls.sigs.publish(
+        drop_decl.0,
+        DeclSigData {
+            sig: drop_sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+
+    let mut b_drop = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        drop_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    b_drop.header.param_count = 1;
+    let k_slot = b_drop.push_local(LocalMeta::new(
+        TypeRef::from_closed(cont_ptr_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM,
+        0,
+    ));
+    let kp = b_drop.emit_local(k_slot, TypeRef::from_closed(cont_ptr_ty), sp);
+    let op_sym = fcu.pool.intern_sym(tid, "cont_drop_abort");
+    let abort_call = b_drop.emit_intrinsic(
+        DeclId(0x494E_5452),
+        op_sym.0,
+        None,
+        &[kp],
+        TypeRef::from_closed(TermId::VOID),
+        sp,
+    );
+    let u_drop = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(drop_decl),
+        b_drop.finish(abort_call).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower cont drop glue");
+    assert!(
+        !u_drop.uses_capturing_continuations(&fcu),
+        "cont_drop_abort must NOT set uses_capturing_continuations (preserves void(ptr) drop ABI)"
+    );
+    let mut sink_drop = RecordingLlvmSink::new().with_direct_effect_dispatch(true);
+    IirToLlvmEmitter::new(&fcu, &mut sink_drop)
+        .emit_unit(&u_drop, "x86_64-unknown-linux-gnu")
+        .expect("emit cont drop glue");
+    let rec_drop = sink_drop
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_drop.symbol)
+        .expect("cont drop fn recorded");
+    assert_eq!(
+        rec_drop.param_tys.len(),
+        1,
+        "Continuation drop glue must keep exact 1-param void(ptr) ABI"
+    );
+    assert!(
+        !rec_drop.fn_attrs.contains(&LlvmFnAttr::WillReturn),
+        "cont_drop_abort invokes arbitrary suspended-stack destructors so must omit willreturn"
+    );
+    let abort_ext = sink_drop
+        .functions
+        .iter()
+        .find(|f| f.symbol == "flurry_cont_abort")
+        .expect("flurry_cont_abort must be declared");
+    assert!(
+        rec_drop
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::Call { callee, arg_count: 2 } if *callee == abort_ext.id)),
+        "Continuation drop glue must call flurry_cont_abort(cont_p, exec_ctx)"
+    );
+}

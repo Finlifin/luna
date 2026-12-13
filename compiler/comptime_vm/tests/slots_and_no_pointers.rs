@@ -802,3 +802,459 @@ fn comptime_reference_rebind_and_list_pop_len_set_in_place() {
         assert_eq!(got, expected, "mismatch in {tier:?}");
     }
 }
+
+#[test]
+fn immutable_let_binding_rejects_mutating_comptime_ref_but_allows_reads_and_var_tier1_sync() {
+    let fcu = Fcu::new(1);
+    let counter_decl = alloc_decl(&fcu, "Counter", DeclKind::Struct, DeclFlags::empty());
+    let inc_method = alloc_decl(
+        &fcu,
+        "Counter.inc",
+        DeclKind::Method,
+        DeclFlags::IS_COMPTIME,
+    );
+    let get_method = alloc_decl(
+        &fcu,
+        "Counter.get",
+        DeclKind::Method,
+        DeclFlags::IS_COMPTIME,
+    );
+    let counter_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: counter_decl,
+            args: &[],
+        },
+    );
+
+    // `comptime fn inc(self) -> i64 { self.n = self.n + 1; self.n }`
+    let mut ib = BodyIrBuilder::new(
+        body_ir::AnalUnitId(100),
+        inc_method,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    ib.header.param_count = 1;
+    let self_inc = ib.push_local(LocalMeta::new(
+        TypeRef::from_closed(counter_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM | LocalFlags::COMPTIME_REF,
+        0,
+    ));
+    let s0 = ib.emit_local(self_inc, TypeRef::from_closed(counter_ty), SPAN);
+    let cur_n = ib.emit_field(
+        s0,
+        OptDeclId::some(counter_decl),
+        0,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let one = ib.emit_lit_i64(1, TypeRef::from_closed(TermId::I64), SPAN);
+    let plus1 = ib.emit_int_binary(
+        IntegerOp::Add,
+        cur_n,
+        one,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let wr = ib.emit_assign(
+        self_inc,
+        &[PlaceField {
+            owner: FieldOwner::Nominal(counter_decl),
+            index: 0,
+        }],
+        plus1,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+    let s1 = ib.emit_local(self_inc, TypeRef::from_closed(counter_ty), SPAN);
+    let out_n = ib.emit_field(
+        s1,
+        OptDeclId::some(counter_decl),
+        0,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let inc_root = ib.emit_block(&[wr], out_n, TypeRef::from_closed(TermId::I64), SPAN);
+    let inc_handle = fcu.body_store.insert(Arc::new(ib.finish(inc_root)));
+    fcu.decls.bodies.set(inc_method.0, inc_handle);
+
+    // `comptime fn get(self) -> i64 { self.n }`
+    let mut gb = BodyIrBuilder::new(
+        body_ir::AnalUnitId(101),
+        get_method,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    gb.header.param_count = 1;
+    let self_get = gb.push_local(LocalMeta::new(
+        TypeRef::from_closed(counter_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM | LocalFlags::COMPTIME_REF,
+        0,
+    ));
+    let gs0 = gb.emit_local(self_get, TypeRef::from_closed(counter_ty), SPAN);
+    let g_n = gb.emit_field(
+        gs0,
+        OptDeclId::some(counter_decl),
+        0,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let get_handle = fcu.body_store.insert(Arc::new(gb.finish(g_n)));
+    fcu.decls.bodies.set(get_method.0, get_handle);
+
+    let inc_fn_term = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValFunction {
+            decl: inc_method,
+            args: &[],
+        },
+    );
+    let get_fn_term = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValFunction {
+            decl: get_method,
+            args: &[],
+        },
+    );
+
+    // Driver A (immutable `let c`): read-only `c.get()` succeeds (returns 10).
+    let driver_read_let = {
+        let drv = alloc_decl(
+            &fcu,
+            "drv_read_let",
+            DeclKind::Function,
+            DeclFlags::IS_COMPTIME,
+        );
+        let mut db = BodyIrBuilder::new(
+            body_ir::AnalUnitId(102),
+            drv,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let c_loc = db.push_local(LocalMeta::new(
+            TypeRef::from_closed(counter_ty),
+            OptSymId::NONE,
+            LocalFlags::empty(), // immutable `let`
+            0,
+        ));
+        let v10 = db.emit_lit_i64(10, TypeRef::from_closed(TermId::I64), SPAN);
+        let rec = db.emit_record(counter_decl, &[v10], TypeRef::from_closed(counter_ty), SPAN);
+        let init_c = db.emit_let(c_loc, rec, TypeRef::from_closed(TermId::UNIT), SPAN);
+        let callee = db.emit_comptime_value(
+            TypeRef::from_closed(get_fn_term),
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            SPAN,
+        );
+        let c_ref = db.emit_local(c_loc, TypeRef::from_closed(counter_ty), SPAN);
+        let call_get = db.emit_call(
+            callee,
+            &[CallArgument {
+                parameter: 0,
+                passing: ArgumentPassing::ComptimeReference,
+                is_default: false,
+                value: c_ref,
+            }],
+            &[],
+            &[],
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        let root = db.emit_block(&[init_c], call_get, TypeRef::from_closed(TermId::I64), SPAN);
+        Arc::new(db.finish(root))
+    };
+
+    // Driver B (immutable `let c`): field mutation `c.inc()` succeeds and writes back per
+    // `docs/comptime/index.md` & `docs/resource-management/bindings.md`, while whole-slot
+    // rebind (`self = Counter { n: 99 }`) MUST fail with `NoRebindAllowed` and mutating a
+    // frozen `ComptimeValue` (`const C`) MUST fail with `ImmutableSlotWrite`.
+    let reset_method = alloc_decl(
+        &fcu,
+        "Counter.reset",
+        DeclKind::Method,
+        DeclFlags::IS_COMPTIME,
+    );
+    let mut rb = BodyIrBuilder::new(
+        body_ir::AnalUnitId(105),
+        reset_method,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    rb.header.param_count = 1;
+    let self_rst = rb.push_local(LocalMeta::new(
+        TypeRef::from_closed(counter_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM | LocalFlags::COMPTIME_REF,
+        0,
+    ));
+    let v99 = rb.emit_lit_i64(99, TypeRef::from_closed(TermId::I64), SPAN);
+    let rec99 = rb.emit_record(counter_decl, &[v99], TypeRef::from_closed(counter_ty), SPAN);
+    let rebind_self = rb.emit_assign(
+        self_rst,
+        &[],
+        rec99,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+    let s_rst = rb.emit_local(self_rst, TypeRef::from_closed(counter_ty), SPAN);
+    let out_rst = rb.emit_field(
+        s_rst,
+        OptDeclId::some(counter_decl),
+        0,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let rst_root = rb.emit_block(
+        &[rebind_self],
+        out_rst,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let rst_handle = fcu.body_store.insert(Arc::new(rb.finish(rst_root)));
+    fcu.decls.bodies.set(reset_method.0, rst_handle);
+    let reset_fn_term = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValFunction {
+            decl: reset_method,
+            args: &[],
+        },
+    );
+
+    let driver_rebind_let = {
+        let drv = alloc_decl(
+            &fcu,
+            "drv_rebind_let",
+            DeclKind::Function,
+            DeclFlags::IS_COMPTIME,
+        );
+        let mut db = BodyIrBuilder::new(
+            body_ir::AnalUnitId(103),
+            drv,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let c_loc = db.push_local(LocalMeta::new(
+            TypeRef::from_closed(counter_ty),
+            OptSymId::NONE,
+            LocalFlags::empty(), // immutable `let`: field mutation ok, whole rebind forbidden
+            0,
+        ));
+        let v10 = db.emit_lit_i64(10, TypeRef::from_closed(TermId::I64), SPAN);
+        let rec = db.emit_record(counter_decl, &[v10], TypeRef::from_closed(counter_ty), SPAN);
+        let init_c = db.emit_let(c_loc, rec, TypeRef::from_closed(TermId::UNIT), SPAN);
+        let callee = db.emit_comptime_value(
+            TypeRef::from_closed(reset_fn_term),
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            SPAN,
+        );
+        let c_ref = db.emit_local(c_loc, TypeRef::from_closed(counter_ty), SPAN);
+        let call_rst = db.emit_call(
+            callee,
+            &[CallArgument {
+                parameter: 0,
+                passing: ArgumentPassing::ComptimeReference,
+                is_default: false,
+                value: c_ref,
+            }],
+            &[],
+            &[],
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        let root = db.emit_block(&[init_c], call_rst, TypeRef::from_closed(TermId::I64), SPAN);
+        Arc::new(db.finish(root))
+    };
+
+    let const_counter_term = {
+        let c10 = fcu
+            .pool
+            .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(10));
+        fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::ValNominal {
+                ty: counter_ty,
+                variant: None,
+                fields: &[c10],
+            },
+        )
+    };
+    let driver_mut_const = {
+        let drv = alloc_decl(
+            &fcu,
+            "drv_mut_const",
+            DeclKind::Function,
+            DeclFlags::IS_COMPTIME,
+        );
+        let mut db = BodyIrBuilder::new(
+            body_ir::AnalUnitId(106),
+            drv,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let callee = db.emit_comptime_value(
+            TypeRef::from_closed(inc_fn_term),
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            SPAN,
+        );
+        let c_val = db.emit_comptime_value(
+            TypeRef::from_closed(const_counter_term),
+            TypeRef::from_closed(counter_ty),
+            SPAN,
+        );
+        let call_inc = db.emit_call(
+            callee,
+            &[CallArgument {
+                parameter: 0,
+                passing: ArgumentPassing::ComptimeReference,
+                is_default: false,
+                value: c_val,
+            }],
+            &[],
+            &[],
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        Arc::new(db.finish(call_inc))
+    };
+
+    // Driver C (mutable `var c`): overwrite `c` then call `c.inc()` twice in Tier-0 & Tier-1.
+    let driver_mut_var = {
+        let drv = alloc_decl(
+            &fcu,
+            "drv_mut_var",
+            DeclKind::Function,
+            DeclFlags::IS_COMPTIME,
+        );
+        let mut db = BodyIrBuilder::new(
+            body_ir::AnalUnitId(104),
+            drv,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let c_loc = db.push_local(LocalMeta::new(
+            TypeRef::from_closed(counter_ty),
+            OptSymId::NONE,
+            LocalFlags::MUTABLE,
+            0,
+        ));
+        let v1 = db.emit_lit_i64(1, TypeRef::from_closed(TermId::I64), SPAN);
+        let rec1 = db.emit_record(counter_decl, &[v1], TypeRef::from_closed(counter_ty), SPAN);
+        let init_c = db.emit_let(c_loc, rec1, TypeRef::from_closed(TermId::UNIT), SPAN);
+        let v20 = db.emit_lit_i64(20, TypeRef::from_closed(TermId::I64), SPAN);
+        let rec20 = db.emit_record(counter_decl, &[v20], TypeRef::from_closed(counter_ty), SPAN);
+        let reassign = db.emit_assign(c_loc, &[], rec20, TypeRef::from_closed(TermId::UNIT), SPAN);
+
+        let callee1 = db.emit_comptime_value(
+            TypeRef::from_closed(inc_fn_term),
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            SPAN,
+        );
+        let c_ref1 = db.emit_local(c_loc, TypeRef::from_closed(counter_ty), SPAN);
+        let call1 = db.emit_call(
+            callee1,
+            &[CallArgument {
+                parameter: 0,
+                passing: ArgumentPassing::ComptimeReference,
+                is_default: false,
+                value: c_ref1,
+            }],
+            &[],
+            &[],
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        let callee2 = db.emit_comptime_value(
+            TypeRef::from_closed(inc_fn_term),
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            SPAN,
+        );
+        let c_ref2 = db.emit_local(c_loc, TypeRef::from_closed(counter_ty), SPAN);
+        let call2 = db.emit_call(
+            callee2,
+            &[CallArgument {
+                parameter: 0,
+                passing: ArgumentPassing::ComptimeReference,
+                is_default: false,
+                value: c_ref2,
+            }],
+            &[],
+            &[],
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        let c_end = db.emit_local(c_loc, TypeRef::from_closed(counter_ty), SPAN);
+        let final_n = db.emit_field(
+            c_end,
+            OptDeclId::some(counter_decl),
+            0,
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        let root = db.emit_block(
+            &[init_c, reassign, call1, call2],
+            final_n,
+            TypeRef::from_closed(TermId::I64),
+            SPAN,
+        );
+        Arc::new(db.finish(root))
+    };
+
+    let t10 = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(10));
+    let t22 = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(22));
+
+    for tier in [ExecutionTier::Tier0Only, ExecutionTier::Tier1Only] {
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut host = FcuComptimeHost::new(&mut pt, &StoredBodyExec);
+        let mut staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+        let mut diags = Vec::new();
+        let mut vm = ComptimeVm::new(
+            &mut host,
+            AnalUnit::NONE,
+            VmBudget::default(),
+            &mut staged,
+            &mut diags,
+        )
+        .with_tier(tier);
+
+        let r_read = vm
+            .eval_body(&driver_read_let, &[])
+            .expect("read-only method on immutable let must succeed");
+        assert_eq!(r_read, t10, "read-only mismatch in {tier:?}");
+
+        let r_rebind = vm.eval_body(&driver_rebind_let, &[]);
+        assert!(
+            matches!(r_rebind, Err(VmError::NoRebindAllowed(_))),
+            "whole-slot rebind on `let` must fail with NoRebindAllowed in {tier:?}, got {r_rebind:?}"
+        );
+
+        let r_const = vm.eval_body(&driver_mut_const, &[]);
+        assert!(
+            matches!(r_const, Err(VmError::ImmutableSlotWrite(_))),
+            "mutating a frozen `const` ComptimeValue must fail with ImmutableSlotWrite in {tier:?}, got {r_const:?}"
+        );
+
+        let r_var = vm
+            .eval_body(&driver_mut_var, &[])
+            .expect("mutating method on mutable var must write back");
+        assert_eq!(r_var, t22, "var writeback mismatch in {tier:?}");
+    }
+}

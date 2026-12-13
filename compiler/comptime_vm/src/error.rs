@@ -218,6 +218,8 @@ pub enum VmError {
     UninitLocal(LocalIdx),
     /// Attempted to rebind a `ComptimeReferenceNoRebind` slot reference as a whole.
     NoRebindAllowed(LocalIdx),
+    /// Attempted to mutate an immutable (`let`/`const`) binding through a comptime value-reference.
+    ImmutableSlotWrite(LocalIdx),
     /// Attempted to mutably alias a `SlotCell` already locked by an active write.
     AliasedMutableBorrow,
     /// Nested value-reference projection path exceeded maximum depth (128).
@@ -354,6 +356,9 @@ impl fmt::Display for VmError {
             Self::UninitLocal(local) => write!(f, "(vm-error uninit-local (local {local}))"),
             Self::NoRebindAllowed(local) => {
                 write!(f, "(vm-error no-rebind-allowed (local {local}))")
+            }
+            Self::ImmutableSlotWrite(local) => {
+                write!(f, "(vm-error immutable-slot-write (local {local}))")
             }
             Self::AliasedMutableBorrow => f.write_str("(vm-error aliased-mutable-borrow)"),
             Self::ReferenceDepthExceeded => f.write_str("(vm-error reference-depth-exceeded)"),

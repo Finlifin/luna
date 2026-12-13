@@ -1915,7 +1915,9 @@ impl FcuElabExecutor {
 
         let mut match_arms = Vec::with_capacity(case_arms.len());
         let mut pa_arms = Vec::with_capacity(case_arms.len());
+        let mut arm_spans = Vec::with_capacity(case_arms.len());
         for (arm_idx, (arm_sig, arm_body, arm_span)) in case_arms.into_iter().enumerate() {
+            arm_spans.push(arm_span);
             let arm_range = UnitElab::to_range(arm_span);
             elab.locals.push_scope();
             let (arm_pat, pa_pat) = if param_locals.len() == 1 {
@@ -1990,22 +1992,17 @@ impl FcuElabExecutor {
                 guard: body_ir::ExprId::NONE,
                 body: body_e,
             });
+            let pa_bindings = pa_pat.validate_binders().unwrap_or_default();
             pa_arms.push(pattern_automata::MatchArm {
                 arm_index: arm_idx,
                 pattern: pa_pat,
                 has_guard: false,
-                bindings: std::collections::BTreeSet::new(),
+                bindings: pa_bindings,
             });
         }
 
-        let match_plan = crate::patterns::compile_match_plan_opts(
-            self,
-            &mut elab,
-            scrut_ty,
-            pa_arms,
-            &[],
-            item.span,
-            false,
+        let match_plan = crate::patterns::compile_case_fn_match_plan(
+            self, &mut elab, scrut_ty, pa_arms, &arm_spans, item.span,
         );
         let root_expr = elab
             .body

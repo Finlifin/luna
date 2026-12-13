@@ -874,13 +874,22 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
     /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
     effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
+    /// Stack of full `ViewDep` sets captured/borrowed by active `EffectHandle` computations,
+    /// propagated onto `catch k: builtin.Continuation` (Issue 0043 Defect C).
+    effect_comp_dep_sets: Vec<DepSet>,
+    /// Stack of active `async` `EffectHandle` structured concurrency scopes:
+    /// `(handled_async_ops, pinned_request_arg_deps)`. Unawaited `async effect` requests pin
+    /// their argument dependencies until the enclosing handler scope drains (Issue 0049 Defect A).
+    active_async_scopes: Vec<(FxHashSet<DeclId>, Vec<(ExprId, ViewDep)>)>,
     /// Stack of active `EffectHandle` arm return-reachability contexts
-    /// `(op_decl, [(param_node, param_slot)], declared_reach_slots)` for `E7304` checking
-    /// on both arm return values and `EffectResume(val)` (Issue 0022 E22-B).
+    /// `(op_decl, [(param_node, param_slot)], declared_reach_slots, arm_pre_node_count)` for
+    /// `E7304` and arm-local stack escape (`E7306`) checking on arm return values and
+    /// `EffectResume(val)` (Issue 0022 E22-B, Issue 0049 Defect B).
     active_handler_arms: Vec<(
         DeclId,
         SmallVec<[(ResourceNodeId, u32); 4]>,
         SmallVec<[u32; 4]>,
+        u32,
     )>,
     /// Nesting depth of `unsafe { ... }` blocks.
     unsafe_depth: u32,
@@ -1051,13 +1060,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         edges
     }
 
+    fn record_comp_deps(&mut self, deps: &[ViewDep]) {
+        if self.effect_comp_dep_sets.is_empty() || deps.is_empty() {
+            return;
+        }
+        for set in &mut self.effect_comp_dep_sets {
+            union_deps(set, deps);
+        }
+    }
+
     fn check_handler_return_deps(
         &mut self,
         state: &TwoGraphState,
         ret_deps: &[ViewDep],
         ret_expr: ExprId,
     ) {
-        let Some((op_decl, param_nodes, declared_slots)) = self.active_handler_arms.last().cloned()
+        let Some((op_decl, param_nodes, declared_slots, arm_pre_node_count)) =
+            self.active_handler_arms.last().cloned()
         else {
             return;
         };
@@ -1071,38 +1090,71 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         for dep in ret_deps {
-            if let Some(&(_, slot)) = param_nodes.iter().find(|&&(nid, _)| nid == dep.node)
-                && !declared_slots.contains(&slot)
-            {
-                if !self.try_mark_reported(
-                    diag_code::UNDECLARED_RETURN_REACHABILITY,
-                    ret_expr,
-                    dep.node.0,
-                ) {
-                    continue;
+            if let Some(&(_, slot)) = param_nodes.iter().find(|&&(nid, _)| nid == dep.node) {
+                if !declared_slots.contains(&slot) {
+                    if !self.try_mark_reported(
+                        diag_code::UNDECLARED_RETURN_REACHABILITY,
+                        ret_expr,
+                        dep.node.0,
+                    ) {
+                        continue;
+                    }
+                    let op_name = self.decl_short_name(op_decl);
+                    let target_desc = state
+                        .nodes
+                        .get(dep.node.0 as usize)
+                        .map(|n| self.describe_resource(n.origin))
+                        .unwrap_or_else(|| format!("parameter #{slot}"));
+                    let mut notes = Vec::new();
+                    self.push_help(
+                        &mut notes,
+                        format!(
+                            "help: declare return reachability (`-> &param ...`) on `effect {op_name}`, or return an owned value instead of a view derived from {target_desc}"
+                        ),
+                    );
+                    self.emit_error_with_notes(
+                        ret_expr,
+                        None,
+                        diag_code::UNDECLARED_RETURN_REACHABILITY,
+                        format!(
+                            "effect handler for `{op_name}` returns view depending on request {target_desc} without declaring `&...` reachability on the effect signature"
+                        ),
+                        notes,
+                    );
                 }
-                let op_name = self.decl_short_name(op_decl);
-                let target_desc = state
-                    .nodes
-                    .get(dep.node.0 as usize)
-                    .map(|n| self.describe_resource(n.origin))
-                    .unwrap_or_else(|| format!("parameter #{slot}"));
-                let mut notes = Vec::new();
-                self.push_help(
-                    &mut notes,
-                    format!(
-                        "help: declare return reachability (`-> &param ...`) on `effect {op_name}`, or return an owned value instead of a view derived from {target_desc}"
-                    ),
-                );
-                self.emit_error_with_notes(
-                    ret_expr,
-                    None,
-                    diag_code::UNDECLARED_RETURN_REACHABILITY,
-                    format!(
-                        "effect handler for `{op_name}` returns view depending on request {target_desc} without declaring `&...` reachability on the effect signature"
-                    ),
-                    notes,
-                );
+            } else {
+                // Issue 0049 Defect B / arm-local stack escape: returning or resuming a pointer
+                // to storage allocated inside the handler arm itself escapes a dead stack frame.
+                let is_arm_local = dep.node.0 >= arm_pre_node_count
+                    || state
+                        .nodes
+                        .get(dep.node.0 as usize)
+                        .is_some_and(|n| matches!(n.alive, AliveState::Dead { .. }));
+                if is_arm_local
+                    && state.nodes.get(dep.node.0 as usize).is_some_and(|n| {
+                        matches!(
+                            n.origin,
+                            ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                        )
+                    })
+                    && self.try_mark_reported(diag_code::LOCAL_ADDRESS_ESCAPE, ret_expr, dep.node.0)
+                {
+                    let op_name = self.decl_short_name(op_decl);
+                    let target_desc = state
+                        .nodes
+                        .get(dep.node.0 as usize)
+                        .map(|n| self.describe_resource(n.origin))
+                        .unwrap_or_else(|| "handler-local storage".to_string());
+                    self.emit_error_with_notes(
+                        ret_expr,
+                        None,
+                        diag_code::LOCAL_ADDRESS_ESCAPE,
+                        format!(
+                            "cannot return pointer or view to {target_desc} declared inside `{op_name}` handler arm: arm stack frame does not outlive the handler"
+                        ),
+                        Vec::new(),
+                    );
+                }
             }
         }
     }
@@ -1118,7 +1170,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         for &local in frame.iter().rev() {
             let idx = local.index();
-            if self.scheduled_drops.contains(&(exit_expr, local))
+            let is_cont = self
+                .body
+                .locals
+                .get(idx)
+                .is_some_and(|m| type_contains_continuation(self.pt.fcu, m.ty.core, 0));
+            if (self.scheduled_drops.contains(&(exit_expr, local)) || is_cont)
                 && let Some(meta) = self.body.locals.get(idx)
             {
                 let ty = meta.ty.core;
@@ -1130,7 +1187,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .pool
                         .env_flags(env_id)
                         .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL);
-                if has_local_env || self.type_drop_derefs_stored_pointer(ty, 0) {
+                if is_cont || has_local_env || self.type_drop_derefs_stored_pointer(ty, 0) {
                     let own_node = state.local_nodes.get(idx).copied();
                     if let Some(deps) = state.local_deps.get(idx).cloned() {
                         for dep in &deps {
@@ -2416,11 +2473,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             // ── Locals ──────────────────────────────────────────────────────
-            ExprView::Local(local) => state
-                .local_deps
-                .get(local.index())
-                .cloned()
-                .unwrap_or_default(),
+            ExprView::Local(local) => {
+                let deps = state
+                    .local_deps
+                    .get(local.index())
+                    .cloned()
+                    .unwrap_or_default();
+                if !deps.is_empty() {
+                    self.record_comp_deps(&deps);
+                }
+                deps
+            }
 
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
@@ -2515,6 +2578,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .map_or(TermId::VOID, |m| m.ty.core);
                             if type_may_own_drop_resource(self.pt.fcu, loc_ty, 0) {
                                 state.bump_interior_generation(nid, expr);
+                            }
+                        }
+                    }
+                    // Issue 0043 Defect C: overwriting a live `Continuation` (e.g. `saved = null`)
+                    // abandons the old continuation and runs its suspended-frame cleanup, so its
+                    // captured reachability dependencies must still be valid at the overwrite point.
+                    let loc_ty = self
+                        .body
+                        .locals
+                        .get(root.index())
+                        .map_or(TermId::VOID, |m| m.ty.core);
+                    if type_contains_continuation(self.pt.fcu, loc_ty, 0)
+                        && let Some(old_deps) = state.local_deps.get(root.index()).cloned()
+                    {
+                        let own_node = state.local_nodes.get(root.index()).copied();
+                        for dep in &old_deps {
+                            if Some(dep.node) != own_node {
+                                self.check_dep_valid(state, dep, expr);
                             }
                         }
                     }
@@ -2731,6 +2812,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         state.local_slot_layout_deps.get(local.index()).cloned()
                         && !slot_layout.is_empty()
                     {
+                        self.record_comp_deps(&slot_layout);
                         return slot_layout;
                     }
                     let nid = state.local_nodes[local.index()];
@@ -2749,6 +2831,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                         },
                     );
+                    self.record_comp_deps(&out);
                     out
                 } else {
                     let inner_deps = self.eval_expr(state, target);
@@ -3701,6 +3784,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     union_deps(&mut arg_deps, &d);
                     per_arg_deps.push(d);
                 }
+                if !arg_deps.is_empty() {
+                    self.record_comp_deps(&arg_deps);
+                }
                 if !self
                     .output
                     .observed_effects
@@ -3801,6 +3887,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
                 if abi == EffectAbi::Async {
+                    // Issue 0049 Defect A: an `async effect` task keeps running until its
+                    // enclosing `EffectHandle` structured scope drains, even if the returned
+                    // `AsyncHandle` is dropped early (`let _ = read_box(b.ref)#;`).
+                    // Pin all `arg_deps` onto the innermost matching enclosing async scope;
+                    // if no enclosing `EffectHandle` handles this async op (unhandled async
+                    // effect escaping to caller), reject function-local / temporary pointers!
+                    if let Some((_, pinned)) = self
+                        .active_async_scopes
+                        .iter_mut()
+                        .rev()
+                        .find(|(ops, _)| ops.contains(&operation.declaration))
+                    {
+                        for dep in &arg_deps {
+                            pinned.push((expr, dep.clone()));
+                        }
+                    } else {
+                        let op_name = self.decl_short_name(operation.declaration);
+                        for dep in &arg_deps {
+                            if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                                && matches!(
+                                    node.origin,
+                                    ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                                )
+                                && self.try_mark_reported(
+                                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                                    expr,
+                                    dep.node.0,
+                                )
+                            {
+                                let target_desc = self.describe_resource(node.origin);
+                                self.emit_error_with_notes(
+                                    expr,
+                                    None,
+                                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                                    format!(
+                                        "cannot pass pointer or view to {target_desc} into unhandled async effect `{op_name}`: spawned task may outlive the current function frame"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
                     arg_deps
                 } else {
                     let res_ty = self.body.ty(expr).core;
@@ -3844,14 +3972,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 //    escaping them into outer locals (`E7306`, Issue 0022 E22-A) or returning
                 //    views derived from them without `&p` on the effect signature (`E7304`, E22-B).
                 let pre_state = state.clone();
+                let arm_pre_node_count = pre_state.nodes.len() as u32;
                 let mut saved_kills: SmallVec<
                     [(DeclId, Option<SmallVec<[(ResourceNodeId, bool); 4]>>); 4],
                 > = SmallVec::new();
                 let mut all_arm_kills: SmallVec<[(ResourceNodeId, bool, ExprId); 4]> =
                     SmallVec::new();
+                let mut async_ops: FxHashSet<DeclId> = FxHashSet::default();
+                let mut has_capturing = false;
                 for h in handlers.iter() {
                     if matches!(h.abi, EffectAbi::Capturing | EffectAbi::Async) {
                         self.output.has_non_direct_effect = true;
+                    }
+                    if h.abi == EffectAbi::Async {
+                        async_ops.insert(h.operation.declaration);
+                    }
+                    if h.abi == EffectAbi::Capturing {
+                        has_capturing = true;
                     }
                     let op_decl = h.operation.declaration;
                     let declared_reach_slots: SmallVec<[u32; 4]> = self
@@ -3881,8 +4018,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .locals
                                 .get(ploc.index())
                                 .map_or(TermId::VOID, |m| m.ty.core);
-                            if type_can_hold_pointer_or_view(self.pt.fcu, pty, 0)
-                                || type_may_contain_closure(self.pt.fcu, pty, 0)
+                            // Issue 0043 Defect C: `catch k: builtin.Continuation` may escape
+                            // iff all reachability dependencies captured by `computation` outlive
+                            // the escape target (checked in the post-computation pass below), so
+                            // do NOT treat `k` as an unconditionally non-escaping arm parameter.
+                            let is_cont_param = h.abi == EffectAbi::Capturing
+                                && (pty == TermId::CONTINUATION
+                                    || matches!(
+                                        self.pt.fcu.pool.view(pty),
+                                        semantic_pool::TermData::Primitive(
+                                            semantic_pool::Primitive::Continuation
+                                        )
+                                    ));
+                            if !is_cont_param
+                                && (type_can_hold_pointer_or_view(self.pt.fcu, pty, 0)
+                                    || type_may_contain_closure(self.pt.fcu, pty, 0))
                             {
                                 if let Some(&nid) = arm_state.local_nodes.get(ploc.index())
                                     && let Some(node) = arm_state.nodes.get(nid.0 as usize)
@@ -3911,38 +4061,92 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             op_decl,
                             arm_param_nodes.clone(),
                             declared_reach_slots.clone(),
+                            arm_pre_node_count,
                         ));
                         if arm.guard.is_some() {
                             self.eval_expr(&mut arm_state, arm.guard);
                         }
                         let arm_ret_deps = self.eval_expr(&mut arm_state, arm.body);
                         // For Direct / DirectPassing handlers, `arm.body` returns directly to
-                        // the `EffectRequest` site and must satisfy the effect's `&p` contract.
-                        // For Capturing handlers, `arm.body` returns from the whole `EffectHandle`
-                        // block and must never escape handler parameters out of `EffectHandle`!
+                        // the `EffectRequest` site and must satisfy the effect's `&p` contract
+                        // and never return arm-local stack addresses.
+                        // For Capturing / Async handlers, `arm.body` must never escape handler
+                        // parameters or arm-local stack addresses (Issue 0049 Defect B!).
                         if matches!(h.abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
                             if !arm_state.diverged {
                                 self.check_handler_return_deps(&arm_state, &arm_ret_deps, arm.body);
                             }
                         } else if !arm_state.diverged {
                             let op_name = self.decl_short_name(op_decl);
-                            for dep in &arm_ret_deps {
-                                if arm_param_nodes.iter().any(|&(nid, _)| nid == dep.node)
-                                    && self.try_mark_reported(
-                                        diag_code::LOCAL_ADDRESS_ESCAPE,
-                                        arm.body,
-                                        dep.node.0,
-                                    )
-                                {
-                                    self.emit_error_with_notes(
-                                        arm.body,
-                                        None,
-                                        diag_code::LOCAL_ADDRESS_ESCAPE,
-                                        format!(
-                                            "cannot return view derived from `{op_name}` handler parameter out of capturing handler: request payload does not outlive the handled computation"
-                                        ),
-                                        Vec::new(),
-                                    );
+                            let arm_ret_ty = if arm.body.is_some()
+                                && arm.body.index() < self.body.tys.cores.len()
+                            {
+                                self.body.tys.cores[arm.body.index()]
+                            } else {
+                                TermId::VOID
+                            };
+                            if type_may_carry_view(self.pt.fcu, arm_ret_ty)
+                                || type_may_contain_closure(self.pt.fcu, arm_ret_ty, 0)
+                            {
+                                for dep in &arm_ret_deps {
+                                    if arm_param_nodes.iter().any(|&(nid, _)| nid == dep.node) {
+                                        if self.try_mark_reported(
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            arm.body,
+                                            dep.node.0,
+                                        ) {
+                                            self.emit_error_with_notes(
+                                                arm.body,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot return view derived from `{op_name}` handler parameter out of handler: request payload does not outlive the handled computation"
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    } else {
+                                        let is_arm_local = dep.node.0 >= arm_pre_node_count
+                                            || arm_state
+                                                .nodes
+                                                .get(dep.node.0 as usize)
+                                                .is_some_and(|n| {
+                                                    matches!(n.alive, AliveState::Dead { .. })
+                                                });
+                                        if is_arm_local
+                                            && arm_state.nodes.get(dep.node.0 as usize).is_some_and(
+                                                |n| {
+                                                    matches!(
+                                                        n.origin,
+                                                        ResourceOrigin::Local(_)
+                                                            | ResourceOrigin::Temporary(_)
+                                                    )
+                                                },
+                                            )
+                                            && self.try_mark_reported(
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                arm.body,
+                                                dep.node.0,
+                                            )
+                                        {
+                                            let target_desc = arm_state
+                                                .nodes
+                                                .get(dep.node.0 as usize)
+                                                .map(|n| self.describe_resource(n.origin))
+                                                .unwrap_or_else(|| {
+                                                    "handler-local storage".to_string()
+                                                });
+                                            self.emit_error_with_notes(
+                                                arm.body,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot return pointer or view to {target_desc} declared inside `{op_name}` handler arm: child-task/arm stack frame does not outlive the handler"
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4039,9 +4243,104 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     saved_kills.push((h.operation.declaration, prev));
                 }
 
+                let pushed_async_scope = !async_ops.is_empty();
+                if pushed_async_scope {
+                    self.active_async_scopes.push((async_ops, Vec::new()));
+                }
+                let pre_comp_node_count = state.nodes.len() as u32;
                 self.effect_comp_borrowed.push(FxHashSet::default());
-                let res = self.eval_expr(state, computation);
+                self.effect_comp_dep_sets.push(DepSet::new());
+                let mut res = self.eval_expr(state, computation);
                 let comp_borrowed = self.effect_comp_borrowed.pop().unwrap_or_default();
+                let raw_comp_deps = self.effect_comp_dep_sets.pop().unwrap_or_default();
+                if pushed_async_scope && let Some((_, pinned_deps)) = self.active_async_scopes.pop()
+                {
+                    // Issue 0049 Defect A: every unawaited `async effect` task drains here at
+                    // structured-scope exit; validate that all pinned argument views are still
+                    // alive and layout-valid when the scope drains (`E7302` / `E7303`).
+                    for (req_expr, dep) in pinned_deps {
+                        self.check_dep_valid(state, &dep, req_expr);
+                    }
+                }
+
+                // Issue 0043 Defect C: propagate external reachability dependencies captured by
+                // `computation` onto `catch k: builtin.Continuation` in `Capturing` handler arms,
+                // and fold resulting dependencies into outer variables (`saved = k`) and the
+                // `EffectHandle` return value (`res`) so escaped continuations cannot outlive
+                // dead stack locals (`p5_2`, `p5_3`, `f5_2b`).
+                if has_capturing {
+                    let mut comp_deps = DepSet::new();
+                    for dep in &raw_comp_deps {
+                        if dep.node.0 < pre_comp_node_count {
+                            insert_dep(&mut comp_deps, dep.clone());
+                        }
+                    }
+                    let param_and_env = ((self.body.header.param_count as usize)
+                        + (self.body.header.env_param_count as usize))
+                        .min(self.body.locals.len());
+                    for h in handlers.iter() {
+                        if h.abi != EffectAbi::Capturing {
+                            continue;
+                        }
+                        for arm in h.arms() {
+                            let mut arm_state = state.clone();
+                            arm_state.diverged = false;
+                            arm_state.push_scope();
+                            let mut arm_param_bindings: SmallVec<[(LocalIdx, u32); 4]> =
+                                SmallVec::new();
+                            self.collect_handler_arm_param_bindings(
+                                arm.pattern,
+                                &mut arm_param_bindings,
+                            );
+                            let mut arm_inner_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+                            for &(ploc, _) in &arm_param_bindings {
+                                arm_state.declare_local(ploc, arm.body);
+                                arm_inner_locals.push(ploc);
+                                let pty = self
+                                    .body
+                                    .locals
+                                    .get(ploc.index())
+                                    .map_or(TermId::VOID, |m| m.ty.core);
+                                let is_cont_param = pty == TermId::CONTINUATION
+                                    || matches!(
+                                        self.pt.fcu.pool.view(pty),
+                                        semantic_pool::TermData::Primitive(
+                                            semantic_pool::Primitive::Continuation
+                                        )
+                                    );
+                                if is_cont_param
+                                    && let Some(slot_deps) =
+                                        arm_state.local_deps.get_mut(ploc.index())
+                                {
+                                    *slot_deps = comp_deps.clone();
+                                }
+                            }
+                            if arm.guard.is_some() {
+                                self.eval_expr(&mut arm_state, arm.guard);
+                            }
+                            let arm_ret_deps = self.eval_expr(&mut arm_state, arm.body);
+                            if !arm_state.diverged {
+                                union_deps(&mut res, &arm_ret_deps);
+                            }
+                            for (loc_idx, after_deps) in arm_state.local_deps.iter().enumerate() {
+                                let outer_loc = LocalIdx::new(loc_idx as u32);
+                                if arm_inner_locals.contains(&outer_loc) || after_deps.is_empty() {
+                                    continue;
+                                }
+                                let is_outer = loc_idx < param_and_env
+                                    || pre_state.scopes.iter().any(|f| f.contains(&outer_loc));
+                                if is_outer && let Some(dst) = state.local_deps.get_mut(loc_idx) {
+                                    for dep in after_deps {
+                                        if dep.node.0 < pre_comp_node_count {
+                                            insert_dep(dst, dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
+                        }
+                    }
+                }
 
                 // Check for reentrant conflict: handler kills/reallocates a resource borrowed by `computation`.
                 for &(nid, is_whole, kill_expr) in &all_arm_kills {
@@ -4218,7 +4517,62 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     }
                 }
-                self.eval_expr(&mut closure_state, body);
+                let closure_pre_node_count = closure_state.nodes.len() as u32;
+                let clos_ret_deps = self.eval_expr(&mut closure_state, body);
+                // Issue 0049 Defect B (and general closure soundness): reject returning a pointer
+                // or view to a local variable declared inside the closure / async task thunk,
+                // since its stack frame is destroyed upon returning.
+                if !closure_state.diverged
+                    && body.is_some()
+                    && body.index() < self.body.tys.cores.len()
+                {
+                    let body_ret_ty = self.body.tys.cores[body.index()];
+                    if type_may_carry_view(self.pt.fcu, body_ret_ty)
+                        || type_may_contain_closure(self.pt.fcu, body_ret_ty, 0)
+                    {
+                        for dep in &clos_ret_deps {
+                            if closure_param_nodes.contains(&dep.node) {
+                                continue;
+                            }
+                            let is_clos_local = dep.node.0 >= closure_pre_node_count
+                                || closure_state
+                                    .nodes
+                                    .get(dep.node.0 as usize)
+                                    .is_some_and(|n| matches!(n.alive, AliveState::Dead { .. }));
+                            if is_clos_local
+                                && closure_state
+                                    .nodes
+                                    .get(dep.node.0 as usize)
+                                    .is_some_and(|n| {
+                                        matches!(
+                                            n.origin,
+                                            ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                                        )
+                                    })
+                                && self.try_mark_reported(
+                                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                                    body,
+                                    dep.node.0,
+                                )
+                            {
+                                let target_desc = closure_state
+                                    .nodes
+                                    .get(dep.node.0 as usize)
+                                    .map(|n| self.describe_resource(n.origin))
+                                    .unwrap_or_else(|| "closure-local storage".to_string());
+                                self.emit_error_with_notes(
+                                    body,
+                                    None,
+                                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                                    format!(
+                                        "cannot return pointer or view to {target_desc} declared inside closure or async task: stack frame does not outlive the invocation"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
                 // Reject storing any closure parameter or closure-local address into captured
                 // outer storage (`|p: *Boxed| { st.* = p; }`, `opt.inspect(|p| { sp.* = p; })`;
                 // Issue 0022 E22-C): closure parameters do not outlive the captured environment!
@@ -4480,6 +4834,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
+        if !self.effect_comp_dep_sets.is_empty() {
+            for deps in arg_deps {
+                self.record_comp_deps(deps);
+            }
+            for deps in env_deps {
+                self.record_comp_deps(deps);
+            }
+        }
         let Some(callee_decl) = extract_direct_callee_decl(self.body, callee_expr) else {
             // Indirect / closure function-value call: inspect static function type!
             // A value typed `pure fn(...) -> ...` is statically guaranteed pure (no `system()`,
@@ -4491,6 +4853,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         set.insert(dep.node);
                     }
                 }
+            }
+            if !callee_deps.is_empty() {
+                self.record_comp_deps(&callee_deps);
             }
             // Validate all captured views held by the closure / indirect callee (`Alive` & `LayoutStable`).
             for dep in &callee_deps {
@@ -7098,6 +7463,8 @@ pub fn verify_memory_effects(
         reported_diags: FxHashSet::default(),
         active_handler_kills: FxHashMap::default(),
         effect_comp_borrowed: Vec::new(),
+        effect_comp_dep_sets: Vec::new(),
+        active_async_scopes: Vec::new(),
         active_handler_arms: Vec::new(),
         unsafe_depth: 0,
     };
@@ -7370,8 +7737,7 @@ fn type_may_carry_view_inner(
             | Primitive::Bf16
             | Primitive::F32
             | Primitive::F64
-            | Primitive::BitVec(_)
-            | Primitive::Continuation,
+            | Primitive::BitVec(_),
         )
         | TermData::Function { .. }
         | TermData::PureFunction(_)
@@ -7406,7 +7772,9 @@ fn type_may_carry_view_inner(
             .iter()
             .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited)),
         TermData::Pointer(_)
-        | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
+        | TermData::Primitive(
+            Primitive::Str | Primitive::MemoryView | Primitive::Object | Primitive::Continuation,
+        )
         | TermData::TraitObject { .. } => true,
         // Concrete closures carry a view iff any captured environment type can carry a view.
         // Polymorphic closure context variables (`%c fn() -> T` in `OnceWithIter<T, c>`,
@@ -8184,6 +8552,121 @@ fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool
     type_can_hold_pointer_or_view_inner(fcu, ty, depth, &mut visited)
 }
 
+/// Returns `true` iff `ty` is or structurally contains `builtin.Continuation` (Issue 0043C).
+fn type_contains_continuation(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_contains_continuation_inner(fcu, ty, depth, &mut visited)
+}
+
+fn type_contains_continuation_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 16 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let res = match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            type_contains_continuation_inner(fcu, inner, depth + 1, visited)
+        }
+        TermData::ErrorResult { errors, result } => {
+            type_contains_continuation_inner(fcu, result, depth + 1, visited)
+                || errors
+                    .iter()
+                    .any(|&e| type_contains_continuation_inner(fcu, e, depth + 1, visited))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_contains_continuation_inner(fcu, result, depth + 1, visited)
+                || match fcu.pool.view(errors) {
+                    TermData::ValUnit => false,
+                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                        .iter()
+                        .any(|&e| type_contains_continuation_inner(fcu, e, depth + 1, visited)),
+                    TermData::ValListConcat { parts, .. } => parts
+                        .iter()
+                        .any(|&p| type_contains_continuation_inner(fcu, p, depth + 1, visited)),
+                    _ => type_contains_continuation_inner(fcu, errors, depth + 1, visited),
+                }
+        }
+        TermData::Tuple(elems)
+        | TermData::ValTuple(elems)
+        | TermData::ClosureContextValue(elems) => elems
+            .iter()
+            .any(|&e| type_contains_continuation_inner(fcu, e, depth + 1, visited)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| type_contains_continuation_inner(fcu, p, depth + 1, visited)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_contains_continuation_inner(fcu, fty, depth + 1, visited)),
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| type_contains_continuation_inner(fcu, e, depth + 1, visited)),
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_contains_continuation_inner(fcu, a, depth + 1, visited)),
+        TermData::Nominal { decl, args } => {
+            let mut found = args
+                .iter()
+                .any(|&a| type_contains_continuation_inner(fcu, a, depth + 1, visited));
+            if !found && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        if type_contains_continuation_inner(
+                            fcu,
+                            TermId(pair[1]),
+                            depth + 1,
+                            visited,
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len()
+                                && type_contains_continuation_inner(
+                                    fcu,
+                                    TermId(words[i + 1]),
+                                    depth + 1,
+                                    visited,
+                                )
+                            {
+                                found = true;
+                                break 'variants;
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => false,
+    };
+    visited.pop();
+    res
+}
+
 fn type_can_hold_pointer_or_view_inner(
     fcu: &fcu::Fcu,
     ty: TermId,
@@ -8200,7 +8683,9 @@ fn type_can_hold_pointer_or_view_inner(
     visited.push(ty);
     let res = match fcu.pool.view(ty) {
         TermData::Pointer(_)
-        | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
+        | TermData::Primitive(
+            Primitive::Str | Primitive::MemoryView | Primitive::Object | Primitive::Continuation,
+        )
         | TermData::TraitObject { .. } => true,
         TermData::Optional(inner)
         | TermData::Lift(inner)

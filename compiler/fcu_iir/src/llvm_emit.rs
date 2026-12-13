@@ -1587,6 +1587,9 @@ fn term_bit_packed_width(fcu: &Fcu, term: TermId, depth: u32) -> Option<u32> {
                 DeclKind::Struct | DeclKind::SyntheticStruct if hdr.packed_mode == 2 => {
                     bit_packed_struct_fields(fcu, decl, &arg_vec, depth + 1).map(|(tb, _)| tb)
                 }
+                DeclKind::Enum | DeclKind::SyntheticEnum => {
+                    fcu.pattern_enums.read().get(&decl).map(|pe| pe.bit_width)
+                }
                 _ => None,
             }
         }
@@ -2906,7 +2909,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
                     if matches!(
                         op_short,
-                        "abort" | "panic" | "resume_raw" | "abort_raw" | "trap"
+                        "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort" | "trap"
                     ) {
                         return true;
                     }
@@ -4732,6 +4735,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .build_call(abort_fn, &[cont_p, exec_ctx], void_ty, "");
                     return Ok(self.sink.const_null(inst_ty));
                 }
+                if op_short == "cont_drop_abort" && inputs.len() == 1 {
+                    let slot_p = self.emit_inst(ctx, inputs[0])?;
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                    let cont_p = self.sink.build_load(ptr_ty, slot_p, "cont_drop_val");
+                    let null_p = self.sink.const_null(ptr_ty);
+                    self.sink.build_store(null_p, slot_p);
+                    let exec_ctx = ctx.exec_ctx.unwrap_or(null_p);
+                    let abort_fn =
+                        self.declare_runtime_fn("flurry_cont_abort", &[ptr_ty, ptr_ty], void_ty);
+                    let _ = self
+                        .sink
+                        .build_call(abort_fn, &[cont_p, exec_ctx], void_ty, "");
+                    return Ok(self.sink.const_null(inst_ty));
+                }
                 if family == DeclId(0x4249_4C54)
                     && canon_name == "stack_pool_enter"
                     && inputs.len() == 3
@@ -5932,7 +5950,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             },
             IirInstView::ReadPtr(e) => {
                 let ptr = self.emit_inst(ctx, e)?;
-                Ok(self.sink.build_load(inst_ty, ptr, "ptr_load"))
+                if self.is_packed_byte_ptr(ctx.unit, e) {
+                    Ok(self.sink.build_load_aligned(inst_ty, ptr, 1, "packed_load"))
+                } else {
+                    Ok(self.sink.build_load(inst_ty, ptr, "ptr_load"))
+                }
             }
             IirInstView::WritePtr { pointer, value } => {
                 let ptr = self.emit_inst(ctx, pointer)?;
@@ -5961,7 +5983,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
-                self.sink.build_store(val, ptr);
+                if self.is_packed_byte_ptr(ctx.unit, pointer) {
+                    self.sink.build_store_aligned(val, ptr, 1);
+                } else {
+                    self.sink.build_store(val, ptr);
+                }
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::PtrField { pointer, index, .. }
@@ -6094,6 +6120,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         } else {
                             self.sink.const_null(ptr_ty)
                         };
+                        if crate::lower::term_needs_drop_iir(self.fcu, inst_ty_term, 0) {
+                            // Issue 0034 (DP34-B): clear the live flag in `{ inst_ty, i8 }` so
+                            // handler exit does not drop the moved-out value a second time.
+                            let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                            let dp_cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                                fields: vec![inst_ty, i8_ty],
+                                packed: false,
+                            });
+                            let flag_ptr =
+                                self.sink
+                                    .build_struct_gep(dp_cell_ty, val_ptr, 1, "dp_live_ptr");
+                            let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                            self.sink.build_store(zero_i8, flag_ptr);
+                        }
                         Ok(self.sink.build_load(inst_ty, val_ptr, "dp_val"))
                     }
                     EffectAbi::Capturing => {
@@ -6310,6 +6350,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.active_evidence.iter().map(|(&k, &v)| (k, v)).collect();
                 outer_ev_snapshot.sort_by_key(|((d, h), _)| (d.0, *h));
 
+                let mut dp_drop_slots: Vec<(LlvmValId, LlvmTypeId, TermId)> = Vec::new();
                 for (hi, hd) in handlers.iter().enumerate() {
                     let ev_key = crate::unit::evidence_key(self.fcu, hd.op_decl, hd.op_args);
                     match hd.abi {
@@ -6319,15 +6360,50 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             let (_, ret_term) = self.extract_effect_sig_terms(hd.signature.core);
                             let val_slot = if !self.is_void_term(ret_term) {
                                 let dp_ty = self.lower_type(ret_term);
-                                let slot = self.sink.build_alloca(dp_ty, "dp_installed_val");
-                                if let Some(arm0) = hd.arms.first() {
-                                    let installed = self.emit_inst(ctx, arm0.body)?;
-                                    self.sink.build_store(installed, slot);
+                                if crate::lower::term_needs_drop_iir(self.fcu, ret_term, 0) {
+                                    // Issue 0034 (DP34-B): allocate `{ dp_ty, i8 }` with value at
+                                    // offset 0 and `live = 1` at field 1; unconsumed slots run
+                                    // `DropGlue(ret_term)` on handler exit.
+                                    let dp_cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                                        fields: vec![dp_ty, i8_ty],
+                                        packed: false,
+                                    });
+                                    let cell_slot =
+                                        self.sink.build_alloca(dp_cell_ty, "dp_installed_cell");
+                                    let val_ptr = self.sink.build_struct_gep(
+                                        dp_cell_ty,
+                                        cell_slot,
+                                        0,
+                                        "dp_val_ptr",
+                                    );
+                                    if let Some(arm0) = hd.arms.first() {
+                                        let installed = self.emit_inst(ctx, arm0.body)?;
+                                        self.sink.build_store(installed, val_ptr);
+                                    } else {
+                                        let z = self.sink.const_null(dp_ty);
+                                        self.sink.build_store(z, val_ptr);
+                                    }
+                                    let flag_ptr = self.sink.build_struct_gep(
+                                        dp_cell_ty,
+                                        cell_slot,
+                                        1,
+                                        "dp_live_ptr",
+                                    );
+                                    let one_i8 = self.sink.const_int(i8_ty, 1, false);
+                                    self.sink.build_store(one_i8, flag_ptr);
+                                    dp_drop_slots.push((cell_slot, dp_cell_ty, ret_term));
+                                    cell_slot
                                 } else {
-                                    let z = self.sink.const_null(dp_ty);
-                                    self.sink.build_store(z, slot);
+                                    let slot = self.sink.build_alloca(dp_ty, "dp_installed_val");
+                                    if let Some(arm0) = hd.arms.first() {
+                                        let installed = self.emit_inst(ctx, arm0.body)?;
+                                        self.sink.build_store(installed, slot);
+                                    } else {
+                                        let z = self.sink.const_null(dp_ty);
+                                        self.sink.build_store(z, slot);
+                                    }
+                                    slot
                                 }
-                                slot
                             } else {
                                 if let Some(arm0) = hd.arms.first() {
                                     let _ = self.emit_inst(ctx, arm0.body)?;
@@ -6608,6 +6684,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 self.emit_ev_pop(exec_ctx, ev_entry);
                             }
                         }
+                        self.emit_dp_drop_slots(ctx, &dp_drop_slots);
                         if let Some(fslot) = early_ret_flag_slot {
                             let flag = self.sink.build_load(i8_ty, fslot, "eff_er_flag_chk");
                             let zero_i8 = self.sink.const_int(i8_ty, 0, false);
@@ -6792,6 +6869,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.emit_ev_pop(exec_ctx, ev_entry);
                     }
                 }
+                self.emit_dp_drop_slots(ctx, &dp_drop_slots);
 
                 let null_ptr = self.sink.const_null(ptr_ty);
                 let ctrl_ok = self
@@ -6831,12 +6909,35 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             IirInstView::EffectResume(val) => {
+                // Collect any locals already dropped by a verifier-attached `CleanupScope`
+                // directly wrapping `val` so we never double-drop when flushing enclosing scopes.
+                let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                    smallvec::SmallVec::new();
+                if let Some(IirInstView::CleanupScope { drops, .. }) = ctx.unit.inst_view(val) {
+                    for d in drops {
+                        if let Some(IirInstView::DropCall { local, .. }) = ctx.unit.inst_view(d) {
+                            if !already_dropped.contains(&local) {
+                                already_dropped.push(local);
+                            }
+                        }
+                    }
+                }
                 if let Some(cr) = ctx.capturing_resume {
                     let yv = self.emit_inst(ctx, val)?;
                     if !ctx.terminated {
                         if !self.is_void_term(cr.y_term) {
                             self.sink.build_store(yv, cr.y_out_ptr);
                         }
+                        // Execute enclosing handler-arm cleanup scopes in reverse LIFO order
+                        // BEFORE transferring control back to the suspended body (skipping
+                        // `cr.k_local` which `resume` is consuming and any already-dropped local).
+                        self.emit_active_cleanup_scopes_lifo(
+                            ctx,
+                            cr.k_local,
+                            &mut already_dropped,
+                        )?;
+                    }
+                    if !ctx.terminated {
                         let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                         let one_i8 = self.sink.const_int(i8_ty, 1, false);
@@ -6852,6 +6953,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 if let Some(dr) = ctx.direct_resume {
                     let yv = self.emit_inst(ctx, val)?;
+                    if !ctx.terminated {
+                        self.emit_active_cleanup_scopes_lifo(ctx, None, &mut already_dropped)?;
+                    }
                     if !ctx.terminated {
                         if let Some((ev_entry, old_dis)) = dr.restore_ev {
                             let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
@@ -8877,6 +8981,59 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let _ = self.sink.build_call(set_fn, &[exec_ctx, v], void_ty, "");
     }
 
+    fn emit_dp_drop_slots(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        dp_drop_slots: &[(LlvmValId, LlvmTypeId, TermId)],
+    ) {
+        if dp_drop_slots.is_empty() {
+            return;
+        }
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+        for &(cell_slot, cell_ty, ret_term) in dp_drop_slots.iter().rev() {
+            let flag_ptr = self
+                .sink
+                .build_struct_gep(cell_ty, cell_slot, 1, "dp_live_chk_ptr");
+            let flag = self.sink.build_load(i8_ty, flag_ptr, "dp_live_chk");
+            let is_live = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "dp_is_live");
+            let drop_lbl = self.fresh_label("dp_drop");
+            let done_lbl = self.fresh_label("dp_drop_done");
+            let drop_bb = self.sink.append_block(ctx.func, &drop_lbl);
+            let done_bb = self.sink.append_block(ctx.func, &done_lbl);
+            self.sink.build_cond_br(is_live, drop_bb, done_bb);
+
+            self.sink.position_at_end(drop_bb);
+            ctx.current_bb = drop_bb;
+            self.sink.build_store(zero_i8, flag_ptr);
+            let root =
+                crate::mono::DropGlueRoot::new(ret_term, crate::mono::RuntimeEnvShapeId::EMPTY);
+            let sym = crate::mono::mangle_drop_glue_symbol(self.fcu, &root);
+            let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+                f
+            } else {
+                let f =
+                    self.sink
+                        .declare_external_fn(&sym, CallConv::FlurryFast, &[ptr_ty], void_ty);
+                self.fn_cache.insert(sym, f);
+                f
+            };
+            let val_ptr = self
+                .sink
+                .build_struct_gep(cell_ty, cell_slot, 0, "dp_drop_val_ptr");
+            self.sink
+                .build_call(fid, &[val_ptr], void_ty, "dp_drop_call");
+            self.sink.build_br(done_bb);
+
+            self.sink.position_at_end(done_bb);
+            ctx.current_bb = done_bb;
+        }
+    }
+
     fn extract_effect_sig_terms(&self, sig_term: TermId) -> (Vec<TermId>, TermId) {
         let mut cur = sig_term;
         for _ in 0..4 {
@@ -8913,6 +9070,80 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             .declare_external_fn(symbol, CallConv::C, param_tys, ret_ty);
         self.fn_cache.insert(symbol.to_string(), fid);
         fid
+    }
+
+    /// Returns `true` if `ptr_inst` projects a field pointer inside a `^attrs.packed.byte`
+    /// struct (directly or through nested `PtrField` / `PtrAnonField` projections), so loads
+    /// and stores through it must use `align 1`.
+    fn is_packed_byte_ptr(&self, unit: &IirUnit, mut ptr_inst: IirId) -> bool {
+        for _ in 0..16 {
+            match unit.inst_view(ptr_inst) {
+                Some(IirInstView::PtrField { pointer, decl, .. }) => {
+                    if let Some(d) = decl.get()
+                        && self
+                            .fcu
+                            .decls
+                            .nominals
+                            .get(d.0)
+                            .is_some_and(|h| h.packed_mode == semantic_pool::PackedMode::Byte as u8)
+                    {
+                        return true;
+                    }
+                    let pt = unit.tys[pointer.index()].core;
+                    let inner = match self.fcu.pool.view(pt) {
+                        TermData::Pointer(t) => t,
+                        _ => pt,
+                    };
+                    if let TermData::Nominal { decl: d, .. } = self.fcu.pool.view(inner)
+                        && self
+                            .fcu
+                            .decls
+                            .nominals
+                            .get(d.0)
+                            .is_some_and(|h| h.packed_mode == semantic_pool::PackedMode::Byte as u8)
+                    {
+                        return true;
+                    }
+                    ptr_inst = pointer;
+                }
+                Some(IirInstView::PtrAnonField { pointer, .. }) => {
+                    ptr_inst = pointer;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Execute active `CleanupScope` drops in reverse LIFO order (innermost scope first),
+    /// skipping `skip_local` (e.g. a continuation local being consumed by `resume`) and
+    /// deduplicating by `LocalIdx`.
+    fn emit_active_cleanup_scopes_lifo(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        skip_local: Option<LocalIdx>,
+        already_dropped: &mut smallvec::SmallVec<[LocalIdx; 8]>,
+    ) -> Result<(), EmitError> {
+        let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
+        for scope_drops in saved_scopes.iter().rev() {
+            for &drop_inst in scope_drops {
+                if ctx.terminated {
+                    break;
+                }
+                if let Some(IirInstView::DropCall { local, .. }) = ctx.unit.inst_view(drop_inst) {
+                    if skip_local == Some(local) || already_dropped.contains(&local) {
+                        continue;
+                    }
+                    already_dropped.push(local);
+                }
+                let _ = self.emit_inst(ctx, drop_inst)?;
+            }
+            if ctx.terminated {
+                break;
+            }
+        }
+        ctx.active_cleanup_scopes = saved_scopes;
+        Ok(())
     }
 
     fn emit_abort_unwind(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
@@ -9249,7 +9480,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } => {
                     let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
-                    if matches!(op_short, "abort" | "panic" | "resume_raw" | "abort_raw") {
+                    if matches!(
+                        op_short,
+                        "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort"
+                    ) {
                         return true;
                     }
                     stack.extend(inputs);
@@ -10694,6 +10928,16 @@ pub enum RecordedOp {
         val: LlvmValId,
         ptr: LlvmValId,
     },
+    LoadAligned {
+        ty: LlvmTypeId,
+        ptr: LlvmValId,
+        align: u32,
+    },
+    StoreAligned {
+        val: LlvmValId,
+        ptr: LlvmValId,
+        align: u32,
+    },
     StructGep {
         field_idx: u32,
     },
@@ -10960,6 +11204,21 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 
     fn build_store(&mut self, val: LlvmValId, ptr: LlvmValId) {
         self.push_op(RecordedOp::Store { val, ptr });
+    }
+
+    fn build_load_aligned(
+        &mut self,
+        ty: LlvmTypeId,
+        ptr: LlvmValId,
+        align: u32,
+        _name: &str,
+    ) -> LlvmValId {
+        self.push_op(RecordedOp::LoadAligned { ty, ptr, align });
+        self.fresh_val()
+    }
+
+    fn build_store_aligned(&mut self, val: LlvmValId, ptr: LlvmValId, align: u32) {
+        self.push_op(RecordedOp::StoreAligned { val, ptr, align });
     }
 
     fn build_struct_gep(

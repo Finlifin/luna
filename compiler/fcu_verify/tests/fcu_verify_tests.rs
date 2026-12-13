@@ -2386,3 +2386,238 @@ fn issue_0022_connect_and_closure_escape_unit() {
         Some(diag_code::OUTCOME_FOOTPRINT_EXCEEDED)
     );
 }
+
+#[test]
+fn issue_0040d_nested_assign_place_linear_and_drop() {
+    let mut fcu = Fcu::new(1);
+    let mut provider = FcuVerifyProvider::new();
+
+    // Register a `Linear` trait and `impl Linear for Tok`.
+    let lin_sym = fcu.pool.intern_sym(ThreadId::MAIN, "Linear");
+    let lin_trait = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Trait,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: lin_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.protocols.linear_trait = Some(lin_trait);
+
+    let (tok_decl, tok_ty) = alloc_nominal_struct_with_fields(&fcu, "Tok", &[("id", TermId::I32)]);
+    let lin_impl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "impl_linear_tok",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    fcu.impl_index.publish_bucket(
+        lin_trait,
+        fcu::TypeHeadKey::nominal(tok_decl),
+        vec![lin_impl],
+    );
+
+    let (inner_lin_decl, inner_lin_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "InnerLin", &[("tok", tok_ty)]);
+    let (outer_lin_decl, outer_lin_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "OuterLin", &[("inner", inner_lin_ty)]);
+
+    // 1. Overwriting nested `o.inner.tok = new_tok` on a live `Linear` field -> E7409.
+    let bad_nested_lin = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "bad_nested_linear_overwrite",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(bad_nested_lin, ContractBoundary::Private);
+    let p_o = b.push_param(tr(outer_lin_ty), OptSymId::NONE, true);
+    let p_t = b.push_param(tr(tok_ty), OptSymId::NONE, false);
+    let t_e = b.emit_local(p_t, tr(tok_ty), SPAN);
+    let assign_nested = b.emit_assign(
+        p_o,
+        &[
+            body_ir::PlaceField {
+                owner: body_ir::FieldOwner::Nominal(outer_lin_decl),
+                index: 0,
+            },
+            body_ir::PlaceField {
+                owner: body_ir::FieldOwner::Nominal(inner_lin_decl),
+                index: 0,
+            },
+        ],
+        t_e,
+        tr(TermId::UNIT),
+        SPAN,
+    );
+    let o_ret = b.emit_local(p_o, tr(outer_lin_ty), SPAN);
+    let root = b.emit_block(&[assign_nested], o_ret, tr(outer_lin_ty), SPAN);
+    attach_body(&fcu, bad_nested_lin, b.finish(root));
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_nested_lin), &provider)
+        .expect_err("overwriting live nested Linear field o.inner.tok must fail with E7409");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::LINEAR_NOT_CONSUMED)
+    );
+
+    // 2. Overwriting nested `o.inner.t = new_trace` on a live `Drop` field emits `DropPartialField`.
+    let (_, trace_ty) = alloc_nominal_struct_with_fields(&fcu, "Trace", &[("id", TermId::I32)]);
+    provider.mark_affine_drop(trace_ty);
+    let (inner_d_decl, inner_d_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "InnerDrop", &[("t", trace_ty)]);
+    provider.mark_affine_drop(inner_d_ty);
+    let (outer_d_decl, outer_d_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "OuterDrop", &[("inner", inner_d_ty)]);
+    provider.mark_affine_drop(outer_d_ty);
+
+    let ok_nested_drop = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "ok_nested_drop_overwrite",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(ok_nested_drop, ContractBoundary::Private);
+    let p_od = b.push_param(tr(outer_d_ty), OptSymId::NONE, true);
+    let p_td = b.push_param(tr(trace_ty), OptSymId::NONE, false);
+    let td_e = b.emit_local(p_td, tr(trace_ty), SPAN);
+    let assign_d = b.emit_assign(
+        p_od,
+        &[
+            body_ir::PlaceField {
+                owner: body_ir::FieldOwner::Nominal(outer_d_decl),
+                index: 0,
+            },
+            body_ir::PlaceField {
+                owner: body_ir::FieldOwner::Nominal(inner_d_decl),
+                index: 0,
+            },
+        ],
+        td_e,
+        tr(TermId::UNIT),
+        SPAN,
+    );
+    let ret_unit = b.emit_unit(tr(TermId::UNIT), SPAN);
+    let root = b.emit_block(&[assign_d], ret_unit, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, ok_nested_drop, b.finish(root));
+
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(ok_nested_drop), &provider)
+        .expect("nested Drop overwrite must verify cleanly");
+    let sum = fcu.summaries.get(sid).unwrap();
+    let plan = decode_cleanup_plan(fcu.summaries.extra_slice(sum.cleanup_sites));
+    assert!(
+        plan.sites.iter().any(|s| s.expr_id == assign_d.0
+            && s.action == CleanupAction::DropPartialField
+            && s.local == p_od
+            && s.drop_ty == trace_ty),
+        "expected DropPartialField cleanup site on nested AssignPlace for Trace, got: {:?}",
+        plan.sites
+    );
+}
+
+#[test]
+fn issue_0043a_capturing_tail_resume_emits_arm_cleanup_site() {
+    let fcu = Fcu::new(1);
+    let mut provider = FcuVerifyProvider::new();
+    let (trace_decl, trace_ty) =
+        alloc_nominal_struct_with_fields(&fcu, "ArmTrace", &[("id", TermId::I32)]);
+    provider.mark_affine_drop(trace_ty);
+
+    let ask_sym = fcu.pool.intern_sym(ThreadId::MAIN, "ask");
+    let ask_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::EffectOp,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: ask_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let fn_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "capturing_tail_resume_cleanup",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(fn_decl, ContractBoundary::Private);
+    let p_init = b.push_param(tr(trace_ty), OptSymId::NONE, false);
+    let l_k = b.push_local(LocalMeta::new(
+        tr(TermId::CONTINUATION),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let l_arm = b.push_local(LocalMeta::new(
+        tr(trace_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        2,
+    ));
+    let comp_lit = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let p_k = b.pat_binding(l_k, body_ir::PatId::NONE, SPAN);
+    let init_e = b.emit_local(p_init, tr(trace_ty), SPAN);
+    // Keep p_init consumed outside by constructing an arm-local inside arm via param copy/lit:
+    // use a dedicated `let l_arm = <record>` so outer `p_init` is not moved in repeatable arm!
+    let _ = init_e;
+    let id_lit = b.emit_lit_i64(1, tr(TermId::I32), SPAN);
+    let arm_val = b.emit_record(trace_decl, &[id_lit], tr(trace_ty), SPAN);
+    let let_arm = b.emit_let(l_arm, arm_val, tr(TermId::UNIT), SPAN);
+    let ten = b.emit_lit_i64(10, tr(TermId::I32), SPAN);
+    let resume_e = b.emit_effect_resume(ten, tr(TermId::I32), SPAN);
+    let arm_body = b.emit_block(&[let_arm], resume_e, tr(TermId::I32), SPAN);
+    let handle_e = b.emit_effect_handle(
+        comp_lit,
+        &[body_ir::EffectHandlerInput {
+            operation: body_ir::EffectOp {
+                declaration: ask_decl,
+                arguments: ExtraSlice::EMPTY,
+            },
+            abi: body_ir::EffectAbi::Capturing,
+            is_inline: false,
+            fallback: None,
+            signature: tr(TermId::VOID),
+            arms: &[MatchArmRef {
+                pattern: p_k,
+                guard: ExprId::NONE,
+                body: arm_body,
+            }],
+        }],
+        &[],
+        tr(TermId::I32),
+        SPAN,
+    );
+    attach_body(&fcu, fn_decl, b.finish(handle_e));
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(fn_decl), &provider)
+        .expect("capturing tail resume with arm-local Drop must verify cleanly");
+    let sum = fcu.summaries.get(sid).unwrap();
+    let plan = decode_cleanup_plan(fcu.summaries.extra_slice(sum.cleanup_sites));
+    let arm_drops: Vec<_> = plan
+        .sites
+        .iter()
+        .filter(|s| s.local == l_arm && s.action == CleanupAction::ScopeExitDrop)
+        .collect();
+    assert_eq!(
+        arm_drops.len(),
+        1,
+        "expected exactly one ScopeExitDrop for arm_local on EffectResume (no leak, no double-drop), got: {:?}",
+        plan.sites
+    );
+    assert_eq!(
+        arm_drops[0].expr_id, resume_e.0,
+        "arm_local drop must be scheduled on EffectResume expr e{}, got e{}",
+        resume_e.0, arm_drops[0].expr_id
+    );
+}

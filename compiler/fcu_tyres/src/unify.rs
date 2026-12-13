@@ -620,7 +620,12 @@ fn unify_frozen(
     // vs `Hole(0) @ [a]` refer to the identical runtime object `a`!).
     // Otherwise NEVER assume equal; ask PTC or fail with RuntimeIdentityMismatch!
     if tr1.core == tr2.core && tr1.env != tr2.env {
-        if !has_any_hole(pool, tr1.core) {
+        if !has_any_hole(pool, tr1.core)
+            && !matches!(
+                pool.view(tr1.core),
+                TermData::TraitObject { .. } | TermData::ContextualClosure { .. }
+            )
+        {
             return Ok(());
         }
         let mut referenced_holes = SmallVec::<[u16; 4]>::new();

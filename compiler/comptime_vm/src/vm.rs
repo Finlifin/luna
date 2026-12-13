@@ -1114,8 +1114,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             let frame = self.frames.last().expect("active frame");
             (frame.locals[local.index()], frame.frame_depth)
         };
+        let local_meta = body.locals.get(local.index());
+        let is_mutable = local_meta.is_some_and(|m| m.flags.contains(body_ir::LocalFlags::MUTABLE));
         match binding {
-            LocalBinding::Cell(cell_id) => Ok(self.slots.make_root_ref(cell_id, rebind)),
+            LocalBinding::Cell(cell_id) => {
+                Ok(self.slots.make_root_ref(cell_id, rebind && is_mutable))
+            }
             LocalBinding::Val(v) => {
                 if let Some(existing) = v.as_slot_ref() {
                     let meta = self.slots.ref_meta(existing)?;
@@ -1131,16 +1135,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if let Some(decl) = v.as_abstract_param() {
                     return Err(VmError::AbstractParameterNotClosed(decl));
                 }
-                let ty = body
-                    .locals
-                    .get(local.index())
-                    .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                let cell = self
-                    .slots
-                    .alloc_cell_val(v, ty, frame_depth, self.budget.max_slots)?;
+                let ty = local_meta.map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
+                // Per `docs/comptime/index.md` & `docs/resource-management/bindings.md`,
+                // `let` bindings allow in-place field mutation (`writable = true`) while
+                // forbidding whole-binding rebind (`rebind = is_mutable`).
+                let cell = self.slots.alloc_cell_val_with_mutability(
+                    v,
+                    ty,
+                    frame_depth,
+                    self.budget.max_slots,
+                    true,
+                )?;
                 self.frames.last_mut().expect("active frame").locals[local.index()] =
                     LocalBinding::Cell(cell);
-                Ok(self.slots.make_root_ref(cell, rebind))
+                Ok(self.slots.make_root_ref(cell, rebind && is_mutable))
             }
         }
     }
@@ -3585,6 +3593,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         self.budget.max_slots,
                     )?;
                     return Ok(self.slots.make_root_ref(cell, rebind));
+                }
+                ExprView::ComptimeValue(_) => {
+                    // Frozen constant (`const` or folded immutable binding): allocate a
+                    // read-only cell so read-only methods succeed and mutating methods fail!
+                    let val = match self.eval_expr_tier0(body, expr)? {
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
+                        _ => return Err(VmError::InvalidControlFlow("control flow in ref arg")),
+                    };
+                    let frame_depth = self.frames.last().expect("active frame").frame_depth;
+                    let cell = self.slots.alloc_cell_val_with_mutability(
+                        val,
+                        body.ty(expr),
+                        frame_depth,
+                        self.budget.max_slots,
+                        false,
+                    )?;
+                    return Ok(self.slots.make_root_ref(cell, false));
                 }
                 _ => {
                     // Temporary rvalue passed by comptime reference: allocate an ephemeral cell

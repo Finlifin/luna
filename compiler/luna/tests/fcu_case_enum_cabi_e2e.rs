@@ -1,0 +1,519 @@
+//! End-to-end regression suite for:
+//! - Issue 0041: `case` pattern-functions enforce exhaustiveness (`E2301`) and pairwise
+//!   disjointness / overlap rejection (`E2303`) independent of declaration order.
+//! - Issue 0046: `^attrs.layout.discrete_tag` evaluates comptime encodings for overlap/duplicate
+//!   checking (`E2105`) and registers `^attrs.layout.width(W)` fixed-bit enums in `pattern_enums`
+//!   for use in `^attrs.packed.bit`.
+//! - Issue 0042 (frontend): `^attrs.abi(.c)` rejects non-C-ABI types (`!E T`, non-pointer-niche
+//!   `?T`, `str`, `packed.bit`, closures, plain Flurry `fn`, enums, tuples, ZSTs, multi-field
+//!   aggregates) and implicit `quote` runtime environments while accepting valid C ABI signatures.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_case_enum_cabi_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+        cache
+    })
+}
+
+fn temp_case_dir(name: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "luna_fcu_case_enum_cabi_case_{}_{}_{}",
+        std::process::id(),
+        n,
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create case dir");
+    dir
+}
+
+fn check_source(label: &str, src: &str) -> luna::fcu_driver::FcuCheckReport {
+    let dir = temp_case_dir(label);
+    let path = dir.join("case.fl");
+    fs::write(&path, src).expect("write flurry case");
+    check_path_fcu(&path, &sysroot_dir(), shared_cache_dir(), 2).expect("run check_path_fcu")
+}
+
+fn build_and_run_exit_code(label: &str, src: &str, opt_level: OptimizationLevel) -> i32 {
+    let dir = temp_case_dir(label);
+    let path = dir.join("case.fl");
+    let bin = dir.join("case_bin");
+    fs::write(&path, src).expect("write flurry case");
+    let opts = FcuBuildOptions {
+        opt_level,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        verify_modules: true,
+        ..FcuBuildOptions::default()
+    };
+    build_path_fcu(&path, &sysroot_dir(), shared_cache_dir(), &bin, opts)
+        .unwrap_or_else(|e| panic!("build failed for {label} ({opt_level:?}): {e}"));
+    let out = Command::new(&bin)
+        .output()
+        .unwrap_or_else(|e| panic!("run failed for {label}: {e}"));
+    out.status.code().unwrap_or(-1)
+}
+
+// ── Issue 0041: `case` pattern-functions exhaustiveness & overlap ─────────────
+
+#[test]
+fn issue_0041_case_pattern_fn_exhaustiveness_and_overlap() {
+    // 1. Non-exhaustive single-param enum `case` fn (missing `.blue`).
+    let non_exh_enum = r#"
+enum Color { red, green, blue }
+
+fn code(c: Color) -> i32;
+fn code(case .red) -> i32 { 1i32 }
+fn code(case .green) -> i32 { 2i32 }
+
+fn main() -> i32 { code(Color.red) }
+"#;
+    let rep = check_source("0041_non_exh_enum", non_exh_enum);
+    assert!(rep.error_count > 0, "missing `.blue` must fail check");
+    assert!(
+        rep.diagnostics.join("\n").contains("2301"),
+        "expected E2301 non-exhaustive diagnostic, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Non-exhaustive 2D `case` fn (missing `(case first?, case second?)`).
+    let non_exh_2d = r#"
+fn smaller(a: ?i32, b: ?i32) -> i32;
+fn smaller(case null, case null) -> i32 { 10i32 }
+fn smaller(case x?, case null) -> i32 { x }
+fn smaller(case null, case y?) -> i32 { y }
+
+fn main() -> i32 { smaller(7i32, null) }
+"#;
+    let rep2 = check_source("0041_non_exh_2d", non_exh_2d);
+    assert!(rep2.error_count > 0, "missing `(x?, y?)` must fail check");
+    assert!(
+        rep2.diagnostics.join("\n").contains("2301"),
+        "expected E2301 non-exhaustive diagnostic, got:\n{}",
+        rep2.diagnostics.join("\n")
+    );
+
+    // 3a. Overlapping `case _` before `case v?` -> rejected with E2303.
+    let overlap_wild_first = r#"
+fn pick(x: ?i32) -> i32;
+fn pick(case _) -> i32 { 99i32 }
+fn pick(case v?) -> i32 { v }
+
+fn main() -> i32 { pick(7i32) }
+"#;
+    let rep3a = check_source("0041_overlap_wild_first", overlap_wild_first);
+    assert!(
+        rep3a.error_count > 0,
+        "overlapping `case _` + `case v?` must fail check"
+    );
+    assert!(
+        rep3a.diagnostics.join("\n").contains("2303"),
+        "expected E2303 overlap diagnostic, got:\n{}",
+        rep3a.diagnostics.join("\n")
+    );
+
+    // 3b. Reverse order (`case v?` before `case _`) ALSO overlaps -> rejected with E2303!
+    let overlap_wild_second = r#"
+fn pick(x: ?i32) -> i32;
+fn pick(case v?) -> i32 { v }
+fn pick(case _) -> i32 { 99i32 }
+
+fn main() -> i32 { pick(7i32) }
+"#;
+    let rep3b = check_source("0041_overlap_wild_second", overlap_wild_second);
+    assert!(
+        rep3b.error_count > 0,
+        "overlapping `case v?` + `case _` must also fail check (order-independent)"
+    );
+    assert!(
+        rep3b.diagnostics.join("\n").contains("2303"),
+        "expected E2303 overlap diagnostic, got:\n{}",
+        rep3b.diagnostics.join("\n")
+    );
+
+    // 3c. Partial 2D overlap `(case x?, case _)` with `(case _, case y?)` -> rejected E2303.
+    let overlap_2d = r#"
+fn combine(a: ?i32, b: ?i32) -> i32;
+fn combine(case null, case null) -> i32 { 0i32 }
+fn combine(case x?, case _) -> i32 { x }
+fn combine(case _, case y?) -> i32 { y }
+
+fn main() -> i32 { combine(1i32, 2i32) }
+"#;
+    let rep3c = check_source("0041_overlap_2d", overlap_2d);
+    assert!(rep3c.error_count > 0, "partial 2D overlap must fail check");
+    assert!(
+        rep3c.diagnostics.join("\n").contains("2303"),
+        "expected E2303 overlap diagnostic, got:\n{}",
+        rep3c.diagnostics.join("\n")
+    );
+
+    // 4. Positive control: disjoint exhaustive single- and multi-param `case` fns at O0 and O2.
+    let positive_src = r#"
+enum Color { red, green, blue }
+
+fn code(c: Color) -> i32;
+fn code(case .red) -> i32 { 1i32 }
+fn code(case .green) -> i32 { 2i32 }
+fn code(case .blue) -> i32 { 4i32 }
+
+fn smaller_present(first: ?i32, second: ?i32) -> i32;
+fn smaller_present(case null, case null) -> i32 { 0i32 }
+fn smaller_present(case first?, case null) -> i32 { first }
+fn smaller_present(case null, case second?) -> i32 { second }
+fn smaller_present(case first?, case second?) -> i32 {
+    if first < second { first } else { second }
+}
+
+fn main() -> i32 {
+    code(Color.red)
+        + code(Color.green)
+        + code(Color.blue)
+        + smaller_present(null, null)
+        + smaller_present(10i32, null)
+        + smaller_present(null, 20i32)
+        + smaller_present(7i32, 9i32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("0041_positive", positive_src, opt);
+        assert_eq!(exit, 44, "0041 positive control at {opt:?}");
+    }
+}
+
+// ── Issue 0046: `discrete_tag` comptime encodings & width-only `packed.bit` ──
+
+#[test]
+fn issue_0046_enum_comptime_encoding_overlap_and_width_only_packed_bit() {
+    // A1: Comptime integer encoding overlapping a bitvec pattern variant -> E2105.
+    let p7_2 = r#"
+comptime fn bad_code() -> u8 { 0xA5u8 }
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum Packet {
+    empty = bad_code(),
+    data: 0xA (payload: BitVec<4>),
+}
+
+fn main() -> i32 { 0i32 }
+"#;
+    let r = check_source("0046_p7_2_comptime_int_overlap", p7_2);
+    assert!(r.error_count > 0, "p7_2 comptime int overlap must fail");
+    assert!(
+        r.diagnostics.join("\n").contains("2105"),
+        "expected E2105 on p7_2, got:\n{}",
+        r.diagnostics.join("\n")
+    );
+
+    // A2: Comptime Symbol encoding duplicate -> E2105.
+    let p7_3 = r#"
+comptime fn ready_code() -> Symbol { .wire_ready }
+
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
+enum Msg {
+    ready = ready_code(),
+    dup = .wire_ready,
+}
+
+fn main() -> i32 { 0i32 }
+"#;
+    let r = check_source("0046_p7_3_comptime_sym_dup", p7_3);
+    assert!(r.error_count > 0, "p7_3 comptime Symbol dup must fail");
+    assert!(
+        r.diagnostics.join("\n").contains("2105"),
+        "expected E2105 on p7_3, got:\n{}",
+        r.diagnostics.join("\n")
+    );
+
+    // A3: Comptime Symbol encoding colliding with pattern Symbol variant -> E2105.
+    let p7_3b = r#"
+comptime fn ready_code() -> Symbol { .wire_ready }
+
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
+enum Msg {
+    ready = ready_code(),
+    waiting: .wire_ready,
+}
+
+fn main() -> i32 { 0i32 }
+"#;
+    let r = check_source("0046_p7_3b_sym_pattern_dup", p7_3b);
+    assert!(
+        r.error_count > 0,
+        "comptime Symbol vs pattern Symbol dup must fail"
+    );
+    assert!(
+        r.diagnostics.join("\n").contains("2105"),
+        "expected E2105 on p7_3b, got:\n{}",
+        r.diagnostics.join("\n")
+    );
+
+    // A4: Comptime integer encoding out of range for `width(2)` -> E2105.
+    let out_of_range = r#"
+comptime fn too_big() -> u8 { 4u8 }
+
+^attrs.layout.width(2)
+^attrs.layout.discrete_tag
+enum Tag {
+    a = 0,
+    b = too_big(),
+}
+
+fn main() -> i32 { 0i32 }
+"#;
+    let r = check_source("0046_width2_out_of_range", out_of_range);
+    assert!(
+        r.error_count > 0,
+        "out-of-range comptime encoding for width(2) must fail"
+    );
+    assert!(
+        r.diagnostics.join("\n").contains("2105"),
+        "expected E2105 on width(2) out-of-range, got:\n{}",
+        r.diagnostics.join("\n")
+    );
+
+    // B: `^attrs.layout.width(2) ^attrs.layout.discrete_tag` enum inside `^attrs.packed.bit`!
+    let p7_5_pos = r#"
+^attrs.layout.width(2)
+^attrs.layout.discrete_tag
+enum Tag {
+    a = 0,
+    b = 2,
+}
+
+^attrs.packed.bit
+struct HasTag {
+    t: Tag,
+    pad: BitVec<6>,
+}
+
+comptime fn ok_code() -> u8 { 0x00u8 }
+
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum Packet {
+    empty = ok_code(),
+    data: 0xA (payload: BitVec<4>),
+}
+
+fn main() -> i32 {
+    if Type.size_of(HasTag) != 1usize {
+        return 1i32;
+    }
+    let h = HasTag { t: Tag.b, pad: 0b000101 };
+    let is_b = h.t match {
+        .b => 40i32,
+        .a => 10i32,
+    };
+    let p = Packet.empty;
+    let pk = p match {
+        .empty => 2i32,
+        .data { payload } => payload.as(u8).as(i32),
+    };
+    is_b + pk
+}
+"#;
+    let rep_pos = check_source("0046_p7_5_positive", p7_5_pos);
+    assert_eq!(
+        rep_pos.error_count,
+        0,
+        "p7_5 width-only discrete_tag enum in packed.bit must pass, got:\n{}",
+        rep_pos.diagnostics.join("\n")
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("0046_p7_5_run", p7_5_pos, opt);
+        assert_eq!(exit, 42, "0046 positive control at {opt:?}");
+    }
+}
+
+// ── Issue 0042: `^attrs.abi(.c)` frontend FFI signature validation ───────────
+
+#[test]
+fn issue_0042_c_abi_rejects_non_ffi_types_and_quote_env() {
+    let invalid_cases: &[(&str, &str)] = &[
+        (
+            "0042_err_result",
+            r#"
+enum MyErr { Fail }
+^attrs.abi(.c)
+pub fn c_err(x: i32) -> !MyErr i32 {
+    if x == 0i32 { error MyErr.Fail } else { x }
+}
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_opt_i32",
+            r#"
+^attrs.abi(.c)
+pub fn c_opt(x: ?i32) -> ?i32 { x }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_str",
+            r#"
+^attrs.abi(.c)
+pub fn c_str(s: str) -> &s str { s }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_packed_bit",
+            r#"
+^attrs.packed.bit
+struct Bits { a: bool, b: u3 }
+^attrs.abi(.c)
+pub fn c_bits(x: Bits) -> Bits { x }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_closure",
+            r#"
+^attrs.abi(.c)
+pub fn c_closure(f: %c fn() -> i32) -> i32 where c: Type.vars.Closure { f() }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_plain_flurry_fn",
+            r#"
+^attrs.abi(.c)
+pub fn c_fn(f: fn(i32) -> i32) -> i32 { f(1i32) }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_quote_env",
+            r#"
+struct Env { v: i32 }
+^attrs.abi(.c)
+pub fn with_env(x: i32) -> i32 where quote env: lift *Env {
+    x + env.v.*
+}
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_zst_struct",
+            r#"
+struct Empty {}
+^attrs.abi(.c)
+pub fn take_empty(e: Empty) -> Empty { e }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_multi_field_aggregate",
+            r#"
+struct Big { a: i64, b: i64, c: i64 }
+^attrs.abi(.c)
+pub fn take_big(b: Big) -> Big { b }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_flurry_enum",
+            r#"
+enum Color { red, green }
+^attrs.abi(.c)
+pub fn take_color(c: Color) -> i32 { 0i32 }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+        (
+            "0042_fn_ptr_type_opt_i32",
+            r#"
+pub fn take_cb(cb: ^attrs.abi(.c) fn(?i32) -> i32) -> i32 { 0i32 }
+fn main() -> i32 { 0i32 }
+"#,
+        ),
+    ];
+
+    for (label, src) in invalid_cases {
+        let rep = check_source(label, src);
+        assert!(
+            rep.error_count > 0,
+            "Issue 0042 case `{label}` must be rejected, but passed with 0 errors"
+        );
+    }
+
+    // Positive control: C primitives, raw pointers (including `*Big`), `void`, C fn ptr,
+    // `c.ConstPtr<u8>` and nullable `?c.ConstPtr<u8>` must all pass and run cleanly.
+    let valid_src = r#"
+use std.ffi.c;
+
+struct Big { a: i64, b: i64, c: i64 }
+
+^attrs.abi(.c)
+pub fn add_scalars(a: i32, b: i32) -> i32 { a + b }
+
+^attrs.abi(.c)
+pub fn read_big_ptr(p: *Big) -> i64 { p.a.* + p.b.* + p.c.* }
+
+^attrs.abi(.c)
+pub fn call_cb(cb: ^attrs.abi(.c) fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {
+    cb(x, y)
+}
+
+^attrs.abi(.c)
+pub fn passthrough_cptr(p: ?c.ConstPtr<u8>) -> ?c.ConstPtr<u8> { p }
+
+^attrs.abi(.c)
+pub fn noop_void(_x: i32) -> void {}
+
+fn main() -> i32 {
+    let b = Big { a: 10i64, b: 12i64, c: 20i64 };
+    noop_void(1i32);
+    let _p = passthrough_cptr(null);
+    let s1 = call_cb(add_scalars, 1i32, 2i32);
+    let s2 = read_big_ptr(b.ref).as(i32);
+    s2 + s1 - 3i32
+}
+"#;
+    let rep_ok = check_source("0042_valid_c_abi", valid_src);
+    assert_eq!(
+        rep_ok.error_count,
+        0,
+        "valid C ABI signatures must pass, got:\n{}",
+        rep_ok.diagnostics.join("\n")
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let exit = build_and_run_exit_code("0042_valid_c_abi_run", valid_src, opt);
+        assert_eq!(exit, 42, "0042 valid C ABI at {opt:?}");
+    }
+}

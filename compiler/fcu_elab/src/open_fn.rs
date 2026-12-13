@@ -231,6 +231,7 @@ pub fn elaborate_open_instance(
     let type_param_decls = decode_param_decls(&pt.fcu.pool, sig_data.type_params);
 
     let decl_inputs = pt.fcu.pool.term_slice(key.decl_inputs);
+    let ordinary_input_words = pt.fcu.pool.extra_slice(key.ordinary_inputs);
     let hole_domains = pt.fcu.pool.term_slice(key.hole_domains);
 
     let inf_bump = semantic_pool::BumpArena::new();
@@ -332,6 +333,12 @@ pub fn elaborate_open_instance(
             } else {
                 subst_term(elab.pool(), elab.tid(), pty, 1, &decl_inputs)
             };
+            if pty_subst == TermId::ANY_TYPE
+                && let Some(&raw_ord) = ordinary_input_words.get(i)
+                && raw_ord != fcu::OptTermId::NONE.0
+            {
+                pty_subst = TermId(raw_ord);
+            }
             if has_dep_rigid {
                 pty_subst = subst_term(elab.pool(), elab.tid(), pty_subst, 0, &dep_param_rigids);
             }

@@ -133,6 +133,9 @@ pub fn format_vm_error(fcu: &Fcu, err: &comptime_vm::VmError) -> String {
         VmError::NoRebindAllowed(_) => {
             "cannot rebind immutable comptime receiver reference as a whole".to_string()
         }
+        VmError::ImmutableSlotWrite(_) => {
+            "cannot mutate immutable comptime binding through `self` value-reference".to_string()
+        }
         VmError::AliasedMutableBorrow => "aliased mutable access to comptime value".to_string(),
         VmError::ReferenceDepthExceeded => {
             "comptime value-reference nesting depth exceeded".to_string()

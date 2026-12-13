@@ -86,7 +86,8 @@ pub struct SlotRefMeta {
     /// `false` for `ArgumentPassing::ComptimeReferenceNoRebind` (forbids whole-slot rebind,
     /// permits field/element mutation).
     pub rebind: bool,
-    pub _pad: u8,
+    /// `false` when rooted at an immutable (`let`/`const`) binding (permits reads, rejects writes).
+    pub writable: bool,
 }
 
 /// Compatibility initial-state wrapper for [`ComptimeSlots::alloc_cell`].
@@ -116,6 +117,8 @@ pub struct SlotCell {
     pub frame_depth: u16,
     /// Anti-reentrancy borrow lock (replaces `Mutex::try_lock` with an O(1) boolean).
     pub locked: bool,
+    /// Whether this cell backs a mutable (`var`) binding (`false` for immutable `let`/`const`).
+    pub writable: bool,
 }
 
 /// Policy controlling how [`ComptimeSlots::freeze_to_term`] handles `IMM_SLOT_REF`
@@ -197,6 +200,19 @@ impl ComptimeSlots {
         frame_depth: u16,
         max_slots: usize,
     ) -> VmResult<SlotCellId> {
+        self.alloc_cell_val_with_mutability(initial, ty, frame_depth, max_slots, true)
+    }
+
+    /// Allocate a new local cell with explicit `writable` mutability (`true` for `var`,
+    /// `false` for immutable `let`/`const`).
+    pub fn alloc_cell_val_with_mutability(
+        &mut self,
+        initial: ComptimeVal,
+        ty: TypeRef,
+        frame_depth: u16,
+        max_slots: usize,
+        writable: bool,
+    ) -> VmResult<SlotCellId> {
         if self.cells.len() >= max_slots {
             return Err(VmError::SlotLimitExceeded { limit: max_slots });
         }
@@ -206,6 +222,7 @@ impl ComptimeSlots {
             ty,
             frame_depth,
             locked: false,
+            writable,
         });
         Ok(id)
     }
@@ -223,13 +240,14 @@ impl ComptimeSlots {
 
     /// Create a root [`SlotRefId`] pointing directly to `cell` with empty projection path.
     pub fn make_root_ref(&mut self, cell: SlotCellId, rebind: bool) -> SlotRefId {
+        let writable = self.cells.get(cell.index()).is_none_or(|c| c.writable);
         let id = SlotRefId(self.refs.len() as u32);
         self.refs.push(SlotRefMeta {
             cell: cell.0,
             path_start: self.path_segs.len() as u32,
             path_len: 0,
-            rebind,
-            _pad: 0,
+            rebind: rebind && writable,
+            writable,
         });
         id
     }
@@ -257,12 +275,17 @@ impl ComptimeSlots {
         self.path_segs.extend_from_slice(extra_segs);
 
         let id = SlotRefId(self.refs.len() as u32);
+        let eff_rebind = if extra_segs.is_empty() {
+            rebind && meta.rebind && meta.writable
+        } else {
+            rebind && meta.writable
+        };
         self.refs.push(SlotRefMeta {
             cell: meta.cell,
             path_start,
             path_len: new_len as u16,
-            rebind,
-            _pad: 0,
+            rebind: eff_rebind,
+            writable: meta.writable,
         });
         Ok(id)
     }
@@ -277,6 +300,7 @@ impl ComptimeSlots {
         if path.len() > MAX_REF_PATH_DEPTH {
             return Err(VmError::ReferenceDepthExceeded);
         }
+        let writable = self.cells.get(cell.index()).is_none_or(|c| c.writable);
         let path_start = self.path_segs.len() as u32;
         self.path_segs.extend_from_slice(path);
         let id = SlotRefId(self.refs.len() as u32);
@@ -284,8 +308,8 @@ impl ComptimeSlots {
             cell: cell.0,
             path_start,
             path_len: path.len() as u16,
-            rebind,
-            _pad: 0,
+            rebind: rebind && writable,
+            writable,
         });
         Ok(id)
     }
@@ -338,6 +362,9 @@ impl ComptimeSlots {
             .cells
             .get_mut(cell_id.index())
             .ok_or(VmError::EscapedValueReference)?;
+        if !cell.writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
+        }
         if cell.locked {
             return Err(VmError::AliasedMutableBorrow);
         }
@@ -393,6 +420,9 @@ impl ComptimeSlots {
         local_hint: LocalIdx,
     ) -> VmResult<()> {
         let meta = self.ref_meta(ref_id)?;
+        if !meta.writable {
+            return Err(VmError::ImmutableSlotWrite(local_hint));
+        }
         let total_len = (meta.path_len as usize) + extra_path.len();
         if total_len > MAX_REF_PATH_DEPTH {
             return Err(VmError::ReferenceDepthExceeded);
@@ -427,6 +457,9 @@ impl ComptimeSlots {
         let cell_idx = cell_id.index();
         if cell_idx >= self.cells.len() {
             return Err(VmError::EscapedValueReference);
+        }
+        if !self.cells[cell_idx].writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
         }
         if self.cells[cell_idx].locked {
             return Err(VmError::AliasedMutableBorrow);
@@ -477,9 +510,15 @@ impl ComptimeSlots {
         elem: ComptimeVal,
     ) -> VmResult<()> {
         let meta = self.ref_meta(ref_id)?;
+        if !meta.writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
+        }
         let cell_idx = meta.cell as usize;
         if cell_idx >= self.cells.len() {
             return Err(VmError::EscapedValueReference);
+        }
+        if !self.cells[cell_idx].writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
         }
         if self.cells[cell_idx].locked {
             return Err(VmError::AliasedMutableBorrow);
@@ -512,9 +551,15 @@ impl ComptimeSlots {
         ref_id: SlotRefId,
     ) -> VmResult<Option<ComptimeVal>> {
         let meta = self.ref_meta(ref_id)?;
+        if !meta.writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
+        }
         let cell_idx = meta.cell as usize;
         if cell_idx >= self.cells.len() {
             return Err(VmError::EscapedValueReference);
+        }
+        if !self.cells[cell_idx].writable {
+            return Err(VmError::ImmutableSlotWrite(LocalIdx::NONE));
         }
         if self.cells[cell_idx].locked {
             return Err(VmError::AliasedMutableBorrow);

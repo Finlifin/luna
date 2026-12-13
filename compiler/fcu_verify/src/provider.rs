@@ -946,6 +946,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
+        TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
         TermData::Primitive(_) | TermData::Pointer(_) => false,
         TermData::Optional(inner) => default_needs_drop_rec(fcu, inner, depth + 1),
         TermData::Tuple(elems) => elems
