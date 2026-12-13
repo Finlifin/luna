@@ -37,6 +37,14 @@ api! {
     file:c"LLVMDIBuilderCreateFile"(Di,Str,usize,Str,usize)->Md,
     cu:c"LLVMDIBuilderCreateCompileUnit"(Di,u32,Md,Str,usize,i32,Str,usize,u32,Str,usize,u32,u32,i32,i32,Str,usize,Str,usize)->Md,
     scalar:c"LLVMDIBuilderCreateBasicType"(Di,Str,usize,u64,u32,u32)->Md,
+    pointer:c"LLVMDIBuilderCreatePointerType"(Di,Md,u64,u32,u32,Str,usize)->Md,
+    member:c"LLVMDIBuilderCreateMemberType"(Di,Md,Str,usize,Md,u32,u64,u32,u64,u32,Md)->Md,
+    structure:c"LLVMDIBuilderCreateStructType"(Di,Md,Str,usize,Md,u32,u64,u32,u32,Md,*mut Md,u32,u32,Md,Str,usize)->Md,
+    data_layout:c"LLVMGetModuleDataLayout"(LLVMModuleRef)->LLVMTargetDataRef,
+    abi_size:c"LLVMABISizeOfType"(LLVMTargetDataRef,LLVMTypeRef)->u64,
+    abi_align:c"LLVMABIAlignmentOfType"(LLVMTargetDataRef,LLVMTypeRef)->u32,
+    offset:c"LLVMOffsetOfElement"(LLVMTargetDataRef,LLVMTypeRef,u32)->u64,
+    result:c"LLVMGetReturnType"(LLVMTypeRef)->LLVMTypeRef,
     signature:c"LLVMDIBuilderCreateSubroutineType"(Di,Md,*mut Md,u32,u32)->Md,
     function:c"LLVMDIBuilderCreateFunction"(Di,Md,Str,usize,Str,usize,Md,u32,Md,i32,i32,u32,u32,i32)->Md,
     attach:c"LLVMSetSubprogram"(LLVMValueRef,Md)->(),
@@ -52,6 +60,8 @@ api! {
 
 pub(super) struct Session {
     api: Api,
+    layout: LLVMTargetDataRef,
+    types: std::cell::RefCell<HashMap<(TermId, LLVMTypeRef), Md>>,
     engine: &'static LlvmBuilderEngine,
     di: Di,
     ctx: LLVMContextRef,
@@ -101,6 +111,9 @@ impl Session {
             di
         };
         Ok(Self {
+            // Borrowed from this module, disposed together with it.
+            layout: unsafe { (api.data_layout)(m.module) },
+            types: Default::default(),
             api,
             di,
             engine: m.engine,
@@ -137,7 +150,7 @@ impl Session {
         }
     }
 
-    fn ty(&self, fcu: &Fcu, term: TermId) -> Md {
+    fn scalar(&self, fcu: &Fcu, term: TermId) -> Md {
         let TermData::Primitive(p) = fcu.pool.view(term) else {
             return null_mut();
         };
@@ -145,7 +158,8 @@ impl Session {
         // an opaque value or expose an ABI carrier as a source-level variable.
         let (bits, encoding) = match p {
             Primitive::Bool => (8, 2),
-            Primitive::F16 => (16, 4),
+            Primitive::F16 | Primitive::Bf16 => (16, 4),
+            Primitive::Char => (32, 16),
             Primitive::F32 => (32, 4),
             Primitive::F64 => (64, 4),
             Primitive::Usize => (fcu.target_pointer_bits as u64, 7),
@@ -157,6 +171,103 @@ impl Session {
         };
         let name = p.sexpr_name();
         unsafe { (self.api.scalar)(self.di, name.as_ptr().cast(), name.len(), bits, encoding, 0) }
+    }
+
+    fn ty(&self, fcu: &Fcu, term: TermId, raw: LLVMTypeRef) -> Md {
+        if raw.is_null() {
+            return null_mut();
+        }
+        if let Some(md) = self.types.borrow().get(&(term, raw)) {
+            return *md;
+        }
+        let ty = self.describe(fcu, term, raw).unwrap_or(null_mut());
+        self.types.borrow_mut().insert((term, raw), ty);
+        ty
+    }
+
+    fn describe(&self, fcu: &Fcu, term: TermId, raw: LLVMTypeRef) -> Option<Md> {
+        let sym = &self.engine.sym;
+        let a = &self.api;
+        let kind = unsafe { (sym.get_type_kind)(raw) };
+        if let TermData::Pointer(inner) = fcu.pool.view(term) {
+            if kind != LLVM_POINTER_TYPE_KIND {
+                return None;
+            }
+            // LLVM pointers are opaque. Recover only the actual source scalar
+            // pointee when known. Other pointers retain an unspecified pointee.
+            return Some(unsafe {
+                (a.pointer)(
+                    self.di,
+                    self.scalar(fcu, inner),
+                    (a.abi_size)(self.layout, raw) * 8,
+                    (a.abi_align)(self.layout, raw) * 8,
+                    0,
+                    c"".as_ptr(),
+                    0,
+                )
+            });
+        }
+        if kind != LLVM_STRUCT_TYPE_KIND {
+            return Some(self.scalar(fcu, term));
+        }
+        let agg = crate::debug_info::aggregate(fcu, term)?;
+        let count = unsafe { (sym.count_struct_element_types)(raw) } as usize;
+        // Explicit alignment can add a trailing zero-length alignment field.
+        if agg.fields.len() != count && !(agg.alignment > 1 && agg.fields.len() + 1 == count) {
+            return None;
+        }
+        let mut members = Vec::with_capacity(agg.fields.len());
+        for (i, (name, field)) in agg.fields.iter().enumerate() {
+            // Offsets and strides must come from this module's DataLayout.
+            // The raw type is the actual emitted value, not a reconstructed ABI.
+            let child = unsafe { (sym.struct_get_type_at_index)(raw, i as u32) };
+            let md = self.ty(fcu, *field, child);
+            if md.is_null() {
+                return None;
+            }
+            unsafe {
+                let bits = (a.abi_size)(self.layout, child) * 8;
+                let align = if agg.packed {
+                    8
+                } else {
+                    (a.abi_align)(self.layout, child) * 8
+                };
+                let offset = (a.offset)(self.layout, raw, i as u32) * 8;
+                members.push((a.member)(
+                    self.di,
+                    null_mut(),
+                    name.as_ptr().cast(),
+                    name.len(),
+                    null_mut(),
+                    0,
+                    bits,
+                    align,
+                    offset,
+                    0,
+                    md,
+                ));
+            }
+        }
+        Some(unsafe {
+            (a.structure)(
+                self.di,
+                null_mut(),
+                agg.name.as_ptr().cast(),
+                agg.name.len(),
+                null_mut(),
+                0,
+                (a.abi_size)(self.layout, raw) * 8,
+                (a.abi_align)(self.layout, raw) * 8,
+                0,
+                null_mut(),
+                members.as_mut_ptr(),
+                members.len() as u32,
+                0,
+                null_mut(),
+                c"".as_ptr(),
+                0,
+            )
+        })
     }
 
     pub(super) fn function(
@@ -200,8 +311,14 @@ impl Session {
             });
         let mut tys = Vec::new();
         if self.full && lifted.is_none() {
-            tys.push(self.ty(fcu, u.return_ty.core));
-            tys.extend(u.params.iter().map(|p| self.ty(fcu, p.ty.core)));
+            let sym = &self.engine.sym;
+            let ret = unsafe { (api.result)((sym.global_get_value_type)(value)) };
+            tys.push(self.ty(fcu, u.return_ty.core, ret));
+            let count = unsafe { (sym.count_params)(value) } as usize;
+            for (i, p) in u.params.iter().take(count).enumerate() {
+                let raw = unsafe { (sym.type_of)((sym.get_param)(value, i as u32)) };
+                tys.push(self.ty(fcu, p.ty.core, raw));
+            }
         }
         unsafe {
             if first {
@@ -307,7 +424,11 @@ impl Session {
             return;
         };
         let name = fcu.pool.sym_str(sym);
-        let ty = self.ty(fcu, local.ty.core);
+        if value.is_null() {
+            return;
+        }
+        let raw = unsafe { (self.engine.sym.type_of)(value) };
+        let ty = self.ty(fcu, local.ty.core, raw);
         if name.is_empty() || ty.is_null() {
             return;
         }

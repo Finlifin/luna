@@ -93,7 +93,26 @@ fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
     ));
     fs::create_dir(&root).unwrap();
     let src = root.join("demo.fl");
-    let code = "fn bump(x: u32) -> u32 {\n    let y = x +% 1u32;\n    y\n}\npub fn main() -> u32 { bump(41u32) }\n";
+    let code = r#"fn bump(x: u32) -> u32 {
+    let y = x +% 1u32;
+    y
+}
+
+struct Pair {
+    left: u8,
+    right: u32,
+}
+
+fn sum(p: Pair, extra: *u32) -> u32 {
+    p.right +% extra.*
+}
+
+pub fn main() -> u32 {
+    let extra = 1u32;
+    let p = Pair { left: 7u8, right: 41u32 }
+    bump(sum(p, extra.ref))
+}
+"#;
     fs::write(&src, code).unwrap();
     let dump = |flags: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_luna"))
@@ -141,10 +160,17 @@ fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
         "DILexicalBlock(",
         "#dbg_declare(",
         "#dbg_value(",
+        r#"DICompositeType(tag: DW_TAG_structure_type, name: "demo.Pair", size: 64"#,
+        "DIDerivedType(tag: DW_TAG_pointer_type",
         "!DILocation(line: 2, column: 13,",
     ] {
         assert!(full.contains(marker), "missing {marker}: {full}");
     }
+    assert!(
+        full.lines()
+            .any(|l| l.contains(r#"DW_TAG_member, name: "right""#) && l.contains("offset: 32")),
+        "{full}"
+    );
     fs::write(&src, format!("fn unrelated() {{}}\n{code}")).unwrap();
     let lines = dump(&["--debug-info", "lines"]);
     assert_eq!(name(&lines), sym);
@@ -152,31 +178,42 @@ fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
     assert!(lines.contains("!DILocation(line: 3, column: 13,"));
     assert!(!lines.contains("DILocalVariable"));
     let exe = root.join("sample");
-    let out = Command::new(env!("CARGO_BIN_EXE_luna"))
-        .arg("build")
-        .arg(&src)
-        .arg("-o")
-        .arg(&exe)
-        .args(["-g", "--debug-output", "separate", "--remap-path-prefix"])
-        .arg(format!("{}=/src", root.display()))
-        .arg("--sysroot")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library"))
-        .arg("--cache-dir")
-        .arg(root.join("cache"))
-        .args(["-j", "4"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("build")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .args(["-g", "--debug-output", "separate", "--remap-path-prefix"])
+            .arg(format!("{}=/src", root.display()))
+            .arg("--sysroot")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library"))
+            .arg("--cache-dir")
+            .arg(root.join("cache"))
+            .args(["-j", "4"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    build();
     assert!(Command::new(&exe).status().unwrap().success());
     let image = fs::read(&exe).unwrap();
     assert!(image.windows(14).any(|w| w == b".gnu_debuglink"));
     assert!(!image.windows(11).any(|w| w == b".debug_info"));
     let debug = root.join("sample.debug");
+    let before = fs::read(&debug).unwrap();
+    assert!(before.windows(6).any(|w| w == b"right\0"));
+    // Same-length edit, unchanged storage, instruction stream and locations.
+    let changed = fs::read_to_string(&src).unwrap().replace("right", "other");
+    fs::write(&src, changed).unwrap();
+    build();
     let mut info = fs::read(&debug).unwrap();
+    assert!(info.windows(6).any(|w| w == b"other\0"));
+    assert!(!info.windows(6).any(|w| w == b"right\0"));
     assert!(info.windows(11).any(|w| w == b".debug_info"));
     let query = |flag: &str, needle: &str| {
         Command::new(env!("CARGO_BIN_EXE_luna"))
