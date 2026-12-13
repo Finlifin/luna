@@ -1,9 +1,10 @@
 use builtin.fmt.Debug;
 use collections.vec.Vec;
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, is_default_allocator}
 use mem.layout.Layout;
 use meta.{compilation, runtime};
+use std.os.linux;
 use sync.thread.panic;
 use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync.marker.{Send, Sync}
@@ -271,6 +272,8 @@ where
     total_count: usize,
 }
 
+const DEFAULT_BOUNDED_SLAB_BYTES: usize = 16777216; -- 16 MiB contiguous slab
+
 impl BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
@@ -294,6 +297,15 @@ where
         pool
     }
 
+    pub fn new_default_slab() -> !StackPoolErr Self {
+        if slot_bytes < 128 or (slot_bytes % 16) != 0 {
+            return error StackPoolErr.InvalidSlotAlignment;
+        }
+        let raw_slots = DEFAULT_BOUNDED_SLAB_BYTES / slot_bytes;
+        let slots = if raw_slots < 16usize { 16usize } else { raw_slots };
+        Self.new(slots)
+    }
+
     fn grow_one_slab(*self) -> !StackPoolErr void {
         let slots = self.slab_slots.*;
         let (layout, data_offset) = slab_layout(slot_bytes, slots) match {
@@ -305,6 +317,17 @@ where
             error err => return error map_alloc_err(err),
         }
         let slab_addr = block.address();
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            if layout.byte_size() >= 2097152u64 {
+                let total_usize = layout.byte_size_usize() match {
+                    s? => s,
+                    null => 0usize,
+                };
+                if total_usize >= 2097152usize {
+                    let _ = unsafe { linux.madvise(slab_addr, total_usize, linux.MADV_HUGEPAGE) };
+                }
+            }
+        }
         let hdr = SlabHeader {
             prev_slab: self.slab_head.*,
             total_bytes: layout.byte_size(),
@@ -466,10 +489,10 @@ const DEFAULT_GUARD_BYTES: usize = 4096;
     General-purpose pooled stack allocator supporting arbitrary recursion and
     dynamic closures.
 
-    HOOK(@llvm-effects): When OS virtual memory reservation + guard page
-    (`mmap`/`mprotect`) platform intrinsics land, replace allocator-backed stack
-    buffers with reserved-and-guarded virtual memory regions while preserving the
-    identical `StackPool` and allocator contract.
+    On Linux x86-64 with `DefaultAllocator.default`, each stack slot is
+    allocated via `mmap` with an `mprotect(PROT_NONE)` low-end guard page and
+    returns physical pages via `madvise(MADV_DONTNEED)` on release. Custom
+    allocators and other targets use the parameterized `Allocator` path.
 -}
 pub struct GuardedStackPool
 where
@@ -494,6 +517,38 @@ fn slot_block_layout(bytes: usize) -> ?Layout {
         null => return null,
     }
     Layout.new(size_u64, 16)
+}
+
+fn free_guarded_slot(guard_bytes: usize, slot: StackSlot)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
+        if slot.stack_base < guard_bytes {
+            return;
+        }
+        let map_base = slot.stack_base - guard_bytes;
+        let total = builtin.mem.checked_add_usize(slot.slot_bytes, guard_bytes) match {
+            t? => t,
+            null => return,
+        };
+        let _ = unsafe { linux.munmap(map_base, total) };
+    } else {
+        let _ = guard_bytes;
+        let layout = slot_block_layout(slot.slot_bytes);
+        layout match {
+            l? => {
+                unsafe {
+                    alloc
+                        .as(Allocator)
+                        .deallocate(RawBlock.from_raw_parts(slot.stack_base, l));
+                }
+            },
+            null => {},
+        }
+    }
 }
 
 impl GuardedStackPool<.A = A, .allocator = alloc>
@@ -540,7 +595,16 @@ where
         } else {
             self.default_stack_bytes.*
         }
-        let aligned = builtin.mem.align_up_usize(needed, 16) match {
+        let guard_bytes = self.guard_bytes.*;
+        let align_unit: usize = inline if is_default_allocator(alloc)
+            and build.target.is_linux()
+            and build.target.is_arch(.x86_64)
+        {
+            DEFAULT_GUARD_BYTES
+        } else {
+            16usize
+        };
+        let aligned = builtin.mem.align_up_usize(needed, align_unit) match {
             b? => b,
             null => return error StackPoolErr.InvalidSlotAlignment,
         }
@@ -549,51 +613,95 @@ where
             slot? => {
                 if slot.slot_bytes >= aligned {
                     self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1) match {
-            v? => v,
-            null => self.active_count.*,
-        };
+                        v? => v,
+                        null => self.active_count.*,
+                    };
                     return slot;
                 }
-                let old_layout = slot_block_layout(slot.slot_bytes) match {
-                    l? => l,
-                    null => return error StackPoolErr.InvalidSlotAlignment,
-                }
-                unsafe {
-                    alloc
-                        .as(Allocator)
-                        .deallocate(RawBlock.from_raw_parts(slot.stack_base, old_layout));
-                }
+                free_guarded_slot<A, alloc>(guard_bytes, slot);
             },
             null => {},
         }
-        let layout = slot_block_layout(aligned) match {
-            l? => l,
-            null => return error StackPoolErr.InvalidSlotAlignment,
-        }
-        let block = alloc.as(Allocator).allocate(layout) match {
-            b! => b,
-            error err => return error map_alloc_err(err),
-        }
-        let base = block.address();
-        let top = builtin.mem.checked_add_usize(base, aligned) match {
-            t? => t,
-            null => {
-                unsafe {
-                    alloc.as(Allocator).deallocate(block);
-                }
-                return error StackPoolErr.InvalidSlotAlignment;
-            },
-        }
-        self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1) match {
-            v? => v,
-            null => self.active_count.*,
-        };
-        StackSlot {
-            stack_base: base,
-            stack_top: top,
-            slot_bytes: aligned,
-            pool_id: self.pool_uid.*,
-            token: base,
+        inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let total = builtin.mem.checked_add_usize(aligned, guard_bytes) match {
+                t? => t,
+                null => return error StackPoolErr.InvalidSlotAlignment,
+            };
+            let mapped = unsafe {
+                linux.mmap(
+                    0usize,
+                    total,
+                    linux.PROT_READ + linux.PROT_WRITE,
+                    linux.MAP_PRIVATE + linux.MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if linux.is_syscall_err(mapped) {
+                return error StackPoolErr.OutOfMemory;
+            }
+            let map_base = mapped'bitvec.as(u64).as(usize);
+            let mp = unsafe { linux.mprotect(map_base, guard_bytes, linux.PROT_NONE) };
+            if linux.is_syscall_err(mp) {
+                let _ = unsafe { linux.munmap(map_base, total) };
+                return error StackPoolErr.GuardPageSetupFailed(IoErr.Os(0 - mp));
+            }
+            let stack_base = builtin.mem.checked_add_usize(map_base, guard_bytes) match {
+                b? => b,
+                null => {
+                    let _ = unsafe { linux.munmap(map_base, total) };
+                    return error StackPoolErr.InvalidSlotAlignment;
+                },
+            };
+            let stack_top = builtin.mem.checked_add_usize(stack_base, aligned) match {
+                t? => t,
+                null => {
+                    let _ = unsafe { linux.munmap(map_base, total) };
+                    return error StackPoolErr.InvalidSlotAlignment;
+                },
+            };
+            self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1) match {
+                v? => v,
+                null => self.active_count.*,
+            };
+            return StackSlot {
+                stack_base: stack_base,
+                stack_top: stack_top,
+                slot_bytes: aligned,
+                pool_id: self.pool_uid.*,
+                token: map_base,
+            };
+        } else {
+            let layout = slot_block_layout(aligned) match {
+                l? => l,
+                null => return error StackPoolErr.InvalidSlotAlignment,
+            };
+            let block = alloc.as(Allocator).allocate(layout) match {
+                b! => b,
+                error err => return error map_alloc_err(err),
+            };
+            let base = block.address();
+            let top = builtin.mem.checked_add_usize(base, aligned) match {
+                t? => t,
+                null => {
+                    unsafe {
+                        alloc.as(Allocator).deallocate(block);
+                    }
+                    return error StackPoolErr.InvalidSlotAlignment;
+                },
+            };
+            let cur_active = self.active_count.*;
+            self.active_count.* = builtin.mem.checked_add_usize(cur_active, 1usize) match {
+                v? => v,
+                null => cur_active,
+            };
+            StackSlot {
+                stack_base: base,
+                stack_top: top,
+                slot_bytes: aligned,
+                pool_id: self.pool_uid.*,
+                token: base,
+            }
         }
     }
 
@@ -605,19 +713,21 @@ where
         if active > 0 {
             self.active_count.* = active - 1;
         }
-        let layout = slot_block_layout(slot.slot_bytes);
-        let addr = slot.stack_base;
+        let guard_bytes = self.guard_bytes.*;
+        inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let _ = linux.madvise(slot.stack_base, slot.slot_bytes, linux.MADV_DONTNEED);
+        }
+        let backup = StackSlot {
+            stack_base: slot.stack_base,
+            stack_top: slot.stack_top,
+            slot_bytes: slot.slot_bytes,
+            pool_id: slot.pool_id,
+            token: slot.token,
+        };
         self.free_slots.push(slot) match {
             _! => {},
             error _ => {
-                layout match {
-                    l? => {
-                        alloc
-                            .as(Allocator)
-                            .deallocate(RawBlock.from_raw_parts(addr, l));
-                    },
-                    null => {},
-                }
+                free_guarded_slot<A, alloc>(guard_bytes, backup);
             },
         }
     }
@@ -641,20 +751,11 @@ where
         if self.active_count.* != 0 {
             panic("GuardedStackPool dropped with active unreturned StackSlots");
         }
+        let guard_bytes = self.guard_bytes.*;
         while true {
             self.free_slots.pop() match {
                 slot? => {
-                    let layout = slot_block_layout(slot.slot_bytes);
-                    layout match {
-                        l? => {
-                            unsafe {
-                                alloc
-                                    .as(Allocator)
-                                    .deallocate(RawBlock.from_raw_parts(slot.stack_base, l));
-                            }
-                        },
-                        null => {},
-                    }
+                    free_guarded_slot<A, alloc>(guard_bytes, slot);
                 },
                 null => break,
             }

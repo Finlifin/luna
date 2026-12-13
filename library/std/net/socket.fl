@@ -151,6 +151,12 @@ impl TcpListener {
         self.raw_handle.*
     }
 
+    pub fn into_raw_fd(self) -> i64 {
+        let fd = self.raw_handle;
+        builtin.mem.forget(self);
+        fd
+    }
+
     pub fn bind(addr: SocketAddr) -> !NetErr Self {
         let domain = addr_domain(addr);
         let fd_i64 = check_net(linux.socket(domain, linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0))!;
@@ -161,6 +167,21 @@ impl TcpListener {
         let raw_len = encode_socket_addr(addr, raw.ref);
         let _ = check_net(unsafe { linux.bind(fd, raw.as_addr(), raw_len) })!;
         let _ = check_net(linux.listen(fd, 128))!;
+        listener
+    }
+
+    pub fn bind_reuseport(addr: SocketAddr, backlog: i32) -> !NetErr Self {
+        let domain = addr_domain(addr);
+        let fd_i64 = check_net(linux.socket(domain, linux.SOCK_STREAM + linux.SOCK_CLOEXEC, 0))!;
+        let fd = fd_i64'bitvec[0..32].as(i32);
+        var listener = TcpListener { raw_handle: fd_i64 };
+        set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, 1)!;
+        set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEPORT, 1)!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(addr, raw.ref);
+        let _ = check_net(unsafe { linux.bind(fd, raw.as_addr(), raw_len) })!;
+        let effective_backlog = if backlog > 0 { backlog } else { 4096 };
+        let _ = check_net(linux.listen(fd, effective_backlog))!;
         listener
     }
 
@@ -206,6 +227,31 @@ impl TcpListener {
         error net_enosys()
     }
 
+    pub fn accept_nonblocking(*self) -> !NetErr ?Tuple<TcpStream, SocketAddr> {
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128;
+        let peer_addr = unsafe { peer.as_addr() };
+        let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
+        while true {
+            peer_len = 128;
+            let rc = unsafe {
+                linux.accept4(fd, peer_addr, len_ptr, linux.SOCK_NONBLOCK + linux.SOCK_CLOEXEC)
+            };
+            if rc == linux.interrupted {
+                continue;
+            }
+            if rc == -11 {
+                return null;
+            }
+            let client_fd = check_net(rc)!;
+            var stream = TcpStream { raw_handle: client_fd };
+            let sa = decode_socket_addr(peer.ref, peer_len)!;
+            return (stream, sa);
+        }
+        null
+    }
+
     pub fn incoming(*self) -> &self Incoming {
         Incoming { listener: self }
     }
@@ -229,6 +275,11 @@ impl TcpListener {
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         set_fd_nonblocking(fd, nonblocking)
+    }
+
+    pub fn set_reuseport(*self, reuse: bool) -> !NetErr void {
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_REUSEPORT, if reuse { 1 } else { 0 })
     }
 
     pub fn take_error(*self) -> !NetErr ?NetErr {
@@ -260,6 +311,12 @@ impl TcpStream {
 
     pub fn as_raw_fd(*self) -> i64 {
         self.raw_handle.*
+    }
+
+    pub fn into_raw_fd(self) -> i64 {
+        let fd = self.raw_handle;
+        builtin.mem.forget(self);
+        fd
     }
 
     pub fn connect(addr: SocketAddr) -> !NetErr Self {
@@ -458,6 +515,11 @@ impl TcpStream {
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
         set_fd_nonblocking(fd, nonblocking)
+    }
+
+    pub fn set_keepalive(*self, keepalive: bool) -> !NetErr void {
+        let fd = net_fd_to_i32(self.raw_handle.*)!;
+        set_sockopt_i32(fd, linux.SOL_SOCKET, linux.SO_KEEPALIVE, if keepalive { 1 } else { 0 })
     }
 
     pub fn take_error(*self) -> !NetErr ?NetErr {

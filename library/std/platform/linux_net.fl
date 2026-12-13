@@ -32,6 +32,10 @@ pub const SOL_SOCKET: i32 = 1;
 pub const SO_REUSEADDR: i32 = 2;
 pub const SO_ERROR: i32 = 4;
 pub const SO_BROADCAST: i32 = 6;
+pub const SO_SNDBUF: i32 = 7;
+pub const SO_RCVBUF: i32 = 8;
+pub const SO_KEEPALIVE: i32 = 9;
+pub const SO_REUSEPORT: i32 = 15;
 pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
 
@@ -40,6 +44,7 @@ pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_IPV6: i32 = 41;
 pub const IP_TTL: i32 = 2;
 pub const TCP_NODELAY: i32 = 1;
+pub const TCP_FASTOPEN: i32 = 23;
 pub const IPV6_V6ONLY: i32 = 26;
 
 pub const MSG_PEEK: i32 = 2;

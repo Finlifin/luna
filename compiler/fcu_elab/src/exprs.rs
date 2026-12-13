@@ -1241,34 +1241,7 @@ fn elaborate_expr_guarded(
                 let e = elab.body.emit_write_ptr(ptr_e, rhs_e, void_ty, range);
                 return Ok((e, void_ty));
             }
-            let lhs_expected = match &file.expr(*lhs).kind {
-                OwnedExprKind::ResolvedLocal(_, lid) | OwnedExprKind::ResolvedFnParam(_, lid) => {
-                    elab.locals
-                        .lookup_hir(*lid)
-                        .map(|l| elab.current_local_ty(l))
-                }
-                OwnedExprKind::SelfValue => {
-                    let sym = elab.intern_sym("self");
-                    elab.locals
-                        .lookup_name(sym)
-                        .map(|l| elab.current_local_ty(l))
-                }
-                OwnedExprKind::UnresolvedIdent(name) => {
-                    let sym = elab.intern_sym(name);
-                    elab.locals
-                        .lookup_name(sym)
-                        .map(|l| elab.current_local_ty(l))
-                }
-                OwnedExprKind::Path { segments, .. }
-                    if segments.len() == 1 && segments[0].args.is_empty() =>
-                {
-                    let sym = elab.intern_sym(&segments[0].name);
-                    elab.locals
-                        .lookup_name(sym)
-                        .map(|l| elab.current_local_ty(l))
-                }
-                _ => None,
-            };
+            let lhs_expected = resolve_assign_lhs_expected(exec, elab, file, *lhs);
             let (raw_rhs_e, raw_rhs_ty) = elaborate_expr(exec, elab, file, *rhs, lhs_expected)?;
             let (rhs_e, rhs_ty) =
                 coerce_to_expected_wrapper(elab, raw_rhs_e, raw_rhs_ty, lhs_expected, range);
@@ -4417,7 +4390,10 @@ fn elaborate_if_expr(
             if cond_val {
                 let cp = elab.begin_attempt(AttemptMode::RetainCode);
                 apply_occurrence_refinement(exec, elab, file, cond_id, true);
+                let prev_inline_modal = elab.modal;
+                elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                 let res = elaborate_block(exec, elab, file, then_blk, expected);
+                elab.modal = prev_inline_modal;
                 match res {
                     Ok(v) => {
                         elab.rollback_attempt(cp, true);
@@ -4431,7 +4407,12 @@ fn elaborate_if_expr(
             } else if let Some(el_id) = else_opt {
                 let cp = elab.begin_attempt(AttemptMode::RetainCode);
                 apply_occurrence_refinement(exec, elab, file, cond_id, false);
+                let prev_inline_modal = elab.modal;
+                if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
+                    elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
+                }
                 let res = elaborate_expr(exec, elab, file, el_id, expected);
+                elab.modal = prev_inline_modal;
                 match res {
                     Ok(v) => {
                         elab.rollback_attempt(cp, true);
@@ -4472,7 +4453,10 @@ fn elaborate_if_expr(
     }
     let then_cp = elab.begin_attempt(AttemptMode::RetainCode);
     apply_occurrence_refinement(exec, elab, file, cond_id, true);
+    let prev_then_modal = elab.modal;
+    elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
     let then_res = elaborate_block(exec, elab, file, then_blk, expected);
+    elab.modal = prev_then_modal;
     elab.in_symbolic_inline_fallback = prev_sym_fb;
     let (then_e, then_ty) = match then_res {
         Ok(v) => {
@@ -4501,7 +4485,12 @@ fn elaborate_if_expr(
             }
             let else_cp = elab.begin_attempt(AttemptMode::RetainCode);
             apply_occurrence_refinement(exec, elab, file, cond_id, false);
+            let prev_else_modal = elab.modal;
+            if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
+                elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
+            }
             let else_res = elaborate_expr(exec, elab, file, el_id, expected.or(Some(then_ty)));
+            elab.modal = prev_else_modal;
             elab.in_symbolic_inline_fallback = prev_else_fb;
             match else_res {
                 Ok((ee, ety)) => {
@@ -4788,7 +4777,10 @@ fn elaborate_when_expr(
         for arm in arms {
             match arm.cond {
                 None => {
+                    let prev_arm_modal = elab.modal;
+                    elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                     let res = elaborate_expr(exec, elab, file, arm.body, expected);
+                    elab.modal = prev_arm_modal;
                     return match res {
                         Ok(v) => {
                             elab.rollback_attempt(outer_cp, true);
@@ -4810,7 +4802,10 @@ fn elaborate_when_expr(
                     match try_eval_comptime_bool(exec, elab, file, cond_id) {
                         Some(true) => {
                             apply_occurrence_refinement(exec, elab, file, cond_id, true);
+                            let prev_arm_modal = elab.modal;
+                            elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                             let res = elaborate_expr(exec, elab, file, arm.body, expected);
+                            elab.modal = prev_arm_modal;
                             return match res {
                                 Ok(v) => {
                                     elab.rollback_attempt(outer_cp, true);
@@ -4861,7 +4856,10 @@ fn elaborate_when_expr(
                     elab.in_symbolic_inline_fallback = true;
                 }
                 let arm_cp = elab.begin_attempt(AttemptMode::RetainCode);
+                let prev_arm_modal = elab.modal;
+                elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                 let body_res = elaborate_expr(exec, elab, file, arm.body, expected);
+                elab.modal = prev_arm_modal;
                 elab.in_symbolic_inline_fallback = prev_fb;
                 match body_res {
                     Ok((b_e, b_ty)) => {
@@ -4897,7 +4895,10 @@ fn elaborate_when_expr(
                 };
                 let arm_cp = elab.begin_attempt(AttemptMode::RetainCode);
                 apply_occurrence_refinement(exec, elab, file, cond_id, true);
+                let prev_arm_modal = elab.modal;
+                elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                 let body_res = elaborate_expr(exec, elab, file, arm.body, expected);
+                elab.modal = prev_arm_modal;
                 elab.in_symbolic_inline_fallback = prev_fb;
                 match body_res {
                     Ok((b_e, b_ty)) => {
@@ -16815,6 +16816,117 @@ fn elaborate_decl_ref(
             let e = elab.body.emit_function(decl, ty, range);
             Ok((e, ty))
         }
+    }
+}
+
+fn resolve_assign_lhs_expected(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    lhs_id: OwnedExprId,
+) -> Option<TypeRef> {
+    match &file.expr(lhs_id).kind {
+        OwnedExprKind::ResolvedLocal(_, lid) | OwnedExprKind::ResolvedFnParam(_, lid) => elab
+            .locals
+            .lookup_hir(*lid)
+            .map(|l| elab.current_local_ty(l)),
+        OwnedExprKind::SelfValue => {
+            let sym = elab.intern_sym("self");
+            elab.locals
+                .lookup_name(sym)
+                .map(|l| elab.current_local_ty(l))
+        }
+        OwnedExprKind::UnresolvedIdent(name) => {
+            let sym = elab.intern_sym(name);
+            if let Some(local) = elab.locals.lookup_name(sym) {
+                return Some(elab.current_local_ty(local));
+            }
+            if let Some(decl) = lookup_module_or_prelude_export(elab.pt, elab.module, elab.pkg, sym)
+                && elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.kind == DeclKind::Static)
+                && let Ok(st) = elab.pt.ensure_static_decl(decl, exec)
+            {
+                return Some(TypeRef::from_closed(st.ty));
+            }
+            None
+        }
+        OwnedExprKind::Path { segments, res }
+            if segments.len() == 1 && segments[0].args.is_empty() =>
+        {
+            let sym = elab.intern_sym(&segments[0].name);
+            if let Some(local) = elab.locals.lookup_name(sym) {
+                return Some(elab.current_local_ty(local));
+            }
+            let static_decl = res
+                .and_then(|(p, i)| file.resolve_def(p, i))
+                .or_else(|| lookup_module_or_prelude_export(elab.pt, elab.module, elab.pkg, sym));
+            if let Some(decl) = static_decl
+                && elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.kind == DeclKind::Static)
+                && let Ok(st) = elab.pt.ensure_static_decl(decl, exec)
+            {
+                return Some(TypeRef::from_closed(st.ty));
+            }
+            None
+        }
+        OwnedExprKind::ResolvedDef { def_id, .. } => {
+            let decl = file.resolve_def(def_id.0, def_id.1)?;
+            if elab
+                .pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::Static)
+            {
+                let st = *elab.pt.ensure_static_decl(decl, exec).ok()?;
+                return Some(TypeRef::from_closed(st.ty));
+            }
+            None
+        }
+        OwnedExprKind::Deref(inner) => {
+            let ptr_ty = resolve_assign_lhs_expected(exec, elab, file, *inner)?;
+            match elab.pool().view(ptr_ty.core) {
+                TermData::Pointer(inner_t) => Some(TypeRef::new(inner_t, ptr_ty.env)),
+                _ => None,
+            }
+        }
+        OwnedExprKind::Projection(base_id, field_name) => {
+            let base_ty = resolve_assign_lhs_expected(exec, elab, file, *base_id)?;
+            let inner_core = match elab.pool().view(base_ty.core) {
+                TermData::Pointer(inner) => inner,
+                _ => base_ty.core,
+            };
+            let field_sym = elab.intern_sym(field_name);
+            match elab.pool().view(inner_core) {
+                TermData::Nominal { decl, args } => {
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    let hdr = elab.pt.ensure_nominal_header(decl, exec).ok().copied()?;
+                    let fields = decode_nominal_fields(elab.pool(), hdr.fields);
+                    let fdesc = fields.iter().find(|f| f.name == field_sym)?;
+                    let field_core = if arg_vec.is_empty() {
+                        fdesc.ty
+                    } else {
+                        semantic_pool::subst_term(elab.pool(), elab.tid(), fdesc.ty, 0, &arg_vec)
+                    };
+                    Some(TypeRef::new(field_core, base_ty.env))
+                }
+                TermData::Tuple(elems) => {
+                    let idx: usize = field_name.parse().ok()?;
+                    let elem = elems.into_iter().nth(idx)?;
+                    Some(TypeRef::new(elem, base_ty.env))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

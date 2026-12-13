@@ -36,6 +36,7 @@ pub const SYS_FSTAT: u64 = 5;
 pub const SYS_POLL: u64 = 7;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MMAP: u64 = 9;
+pub const SYS_MPROTECT: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_READV: u64 = 19;
 pub const SYS_WRITEV: u64 = 20;
@@ -53,15 +54,24 @@ pub const SYS_CHDIR: u64 = 80;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_GETTID: u64 = 186;
 pub const SYS_FUTEX: u64 = 202;
+pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_EPOLL_CTL: u64 = 233;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_MKDIRAT: u64 = 258;
 pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_RENAMEAT: u64 = 264;
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_EVENTFD2: u64 = 290;
+pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_DUP3: u64 = 292;
+pub const SYS_IO_URING_SETUP: u64 = 425;
+pub const SYS_IO_URING_ENTER: u64 = 426;
+pub const SYS_IO_URING_REGISTER: u64 = 427;
+pub const SYS_CLONE3: u64 = 435;
 
 -- File open / descriptor flags (preserved existing names + new constants)
 pub const read_only: i32 = 0;
@@ -148,6 +158,24 @@ pub const FUTEX_PRIVATE_FLAG: i32 = 128;
 pub const FUTEX_WAIT_PRIVATE: i32 = 128;
 pub const FUTEX_WAKE_PRIVATE: i32 = 129;
 
+-- epoll constants
+pub const EPOLL_CLOEXEC: i32 = 524288;
+pub const EPOLL_CTL_ADD: i32 = 1;
+pub const EPOLL_CTL_DEL: i32 = 2;
+pub const EPOLL_CTL_MOD: i32 = 3;
+pub const EPOLLIN: u32 = 1;
+pub const EPOLLOUT: u32 = 4;
+pub const EPOLLERR: u32 = 8;
+pub const EPOLLHUP: u32 = 16;
+pub const EPOLLRDHUP: u32 = 8192;
+pub const EPOLLONESHOT: u32 = 1073741824;
+pub const EPOLLET: u32 = 2147483648;
+
+-- eventfd flags
+pub const EFD_SEMAPHORE: i32 = 1;
+pub const EFD_NONBLOCK: i32 = 2048;
+pub const EFD_CLOEXEC: i32 = 524288;
+
 -- Linux MAX_RW_COUNT (INT_MAX & PAGE_MASK = 0x7ffff000)
 const MAX_RW_COUNT: u64 = 2147479552;
 const PATH_MAX_BYTES: usize = 4096;
@@ -217,6 +245,39 @@ impl PollFd {
 
     pub pure fn revents(self) -> i16 {
         self.revents
+    }
+}
+
+{- Exact 12-byte packed Linux x86-64 `struct epoll_event` (`u32 events` @ 0, `u64 data` @ 4). -}
+pub struct EpollEvent {
+    raw: Array<u8, 12>,
+}
+
+derive Clone, Copy for EpollEvent;
+
+impl EpollEvent {
+    pub fn zeroed() -> Self {
+        EpollEvent { raw: unsafe { builtin.mem.zeroed(Array<u8, 12>) } }
+    }
+
+    pub fn new(events: u32, data: u64) -> Self {
+        var ev = EpollEvent.zeroed();
+        let base = unsafe { builtin.mem.ptr_addr(ev.raw.ref) };
+        unsafe {
+            builtin.mem.raw_write(base, events);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4usize), data);
+        }
+        ev
+    }
+
+    pub fn events(*self) -> u32 {
+        let base = unsafe { builtin.mem.ptr_addr(self.raw) };
+        unsafe { builtin.mem.raw_read(u32, base) }
+    }
+
+    pub fn data(*self) -> u64 {
+        let base = unsafe { builtin.mem.ptr_addr(self.raw) };
+        unsafe { builtin.mem.raw_read(u64, builtin.math.wrapping_add(base, 4usize)) }
     }
 }
 
@@ -318,6 +379,21 @@ pub unsafe fn mmap(
                 i32_arg(flags),
                 i32_arg(fd),
                 offset'bitvec.as(u64),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn mprotect(addr: usize, length: usize, prot: i32) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(
+                SYS_MPROTECT,
+                usize_arg(addr),
+                usize_arg(length),
+                i32_arg(prot),
             )
             .as(i64)
     } else {
@@ -943,6 +1019,148 @@ pub unsafe fn futex(
 pub fn sched_yield() -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         unsafe { X86.syscall0'intrinsic(SYS_SCHED_YIELD).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn sched_getaffinity(pid: i32, cpusetsize: usize, mask_addr: usize) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(
+                SYS_SCHED_GETAFFINITY,
+                i32_arg(pid),
+                usize_arg(cpusetsize),
+                usize_arg(mask_addr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn epoll_create1(flags: i32) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall1'intrinsic(SYS_EPOLL_CREATE1, i32_arg(flags)).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn epoll_ctl(epfd: i32, op: i32, fd: i32, event_addr: usize) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall4'intrinsic(
+                SYS_EPOLL_CTL,
+                i32_arg(epfd),
+                i32_arg(op),
+                i32_arg(fd),
+                usize_arg(event_addr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn epoll_pwait(
+    epfd: i32,
+    events_addr: usize,
+    maxevents: i32,
+    timeout_ms: i32,
+    sigmask_addr: usize,
+    sigsetsize: usize,
+) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_EPOLL_PWAIT,
+                i32_arg(epfd),
+                usize_arg(events_addr),
+                i32_arg(maxevents),
+                i32_arg(timeout_ms),
+                usize_arg(sigmask_addr),
+                usize_arg(sigsetsize),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn eventfd2(initval: u32, flags: i32) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        unsafe {
+            X86
+                .syscall2'intrinsic(SYS_EVENTFD2, u32_arg(initval), i32_arg(flags))
+                .as(i64)
+        }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn io_uring_setup(entries: u32, params_addr: usize) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall2'intrinsic(SYS_IO_URING_SETUP, u32_arg(entries), usize_arg(params_addr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn io_uring_enter(
+    fd: u32,
+    to_submit: u32,
+    min_complete: u32,
+    flags: u32,
+    arg_addr: usize,
+    argsz: usize,
+) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_IO_URING_ENTER,
+                u32_arg(fd),
+                u32_arg(to_submit),
+                u32_arg(min_complete),
+                u32_arg(flags),
+                usize_arg(arg_addr),
+                usize_arg(argsz),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn io_uring_register(
+    fd: u32,
+    opcode: u32,
+    arg_addr: usize,
+    nr_args: u32,
+) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall4'intrinsic(
+                SYS_IO_URING_REGISTER,
+                u32_arg(fd),
+                u32_arg(opcode),
+                usize_arg(arg_addr),
+                u32_arg(nr_args),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn clone3(args_addr: usize, size: usize) -> i64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86
+            .syscall2'intrinsic(SYS_CLONE3, usize_arg(args_addr), usize_arg(size))
+            .as(i64)
     } else {
         ENOSYS_ERR
     }

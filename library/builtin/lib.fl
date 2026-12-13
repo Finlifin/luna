@@ -33,19 +33,27 @@ pub mod text;
 
 pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect};
 pub use runtime_continuation.{
+    ASYNC_SELECT_PENDING,
     ASYNC_SLOT_CANCELLED,
     ASYNC_SLOT_COMPLETED,
     ASYNC_SLOT_PENDING,
     ASYNC_SLOT_TAKEN,
     ASYNC_WAITER_DONE,
+    ASYNC_WAITER_NONE,
+    ASYNC_WAITER_SELECT_BIT,
     AsyncHandle,
     AsyncRuntimeOps,
     AsyncScopeGuard,
     AsyncSlot,
     AsyncSlotHeader,
+    SelectGroup,
+    SelectWaitEntry,
+    WaitNode,
     async_slot_alloc,
+    async_slot_cancel,
     async_slot_complete,
     async_spawn_task,
+    wake_slot_waiter,
 };
 pub use capability_errors.HandleError;
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing};

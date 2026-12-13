@@ -1,6 +1,8 @@
-use atomics.{atomic_fetch_sub, atomic_load, atomic_store, atomic_swap};
+use atomics.{atomic_cmpxchg, atomic_fetch_sub, atomic_load, atomic_store, atomic_swap};
+use control.runtime_abort;
 use mem.maybe_uninit.MaybeUninit;
 use mem.raw as raw;
+use numeric.math_intrinsics.{bit_and, bit_or, bit_xor};
 use primitives.{Continuation, Type, bool, u64, u8, usize, void};
 use protocols.resources.Drop;
 use types.tuple.Tuple;
@@ -65,16 +67,174 @@ pub const ASYNC_SLOT_PENDING: usize = 0;
 pub const ASYNC_SLOT_COMPLETED: usize = 1;
 pub const ASYNC_SLOT_TAKEN: usize = 2;
 pub const ASYNC_SLOT_CANCELLED: usize = 3;
+pub const ASYNC_WAITER_NONE: usize = 0;
 pub const ASYNC_WAITER_DONE: usize = 1;
+pub const ASYNC_WAITER_SELECT_BIT: usize = 2;
+pub const ASYNC_SELECT_PENDING: usize = 0usize -% 1usize;
 
 const ORDER_ACQUIRE: u8 = 1u8;
 const ORDER_RELEASE: u8 = 2u8;
 const ORDER_ACQ_REL: u8 = 3u8;
 
 {-
+    32-byte stack-resident intrusive wait node for zero-heap-allocation parking
+    on `Channel`, `AsyncMutex`, `AsyncRwLock`, `Semaphore`, `Barrier`, timers,
+    and I/O reactors. Lives directly on the suspended task's stack frame.
+-}
+pub struct WaitNode {
+    next: usize,
+    prev: usize,
+    task_id: u64,
+    payload: usize,
+}
+
+impl WaitNode {
+    pub pure fn zeroed() -> Self {
+        WaitNode {
+            next: 0,
+            prev: 0,
+            task_id: 0u64,
+            payload: 0,
+        }
+    }
+
+    pub pure fn new(task_id: u64, payload: usize) -> Self {
+        WaitNode {
+            next: 0,
+            prev: 0,
+            task_id: task_id,
+            payload: payload,
+        }
+    }
+
+    pub fn next_addr(*self) -> usize {
+        self.next.*
+    }
+
+    pub fn prev_addr(*self) -> usize {
+        self.prev.*
+    }
+
+    pub fn set_next(*self, addr: usize) {
+        self.next.* = addr;
+    }
+
+    pub fn set_prev(*self, addr: usize) {
+        self.prev.* = addr;
+    }
+
+    pub fn task_id(*self) -> u64 {
+        self.task_id.*
+    }
+
+    pub fn set_task_id(*self, id: u64) {
+        self.task_id.* = id;
+    }
+
+    pub fn payload(*self) -> usize {
+        self.payload.*
+    }
+
+    pub fn set_payload(*self, val: usize) {
+        self.payload.* = val;
+    }
+}
+
+{-
+    Stack-resident multi-slot racing coordinator (`await_any` / `await_first` /
+    `with_timeout` / `race`). The first slot to complete atomically claims
+    `winner_idx` via `atomic_cmpxchg` and wakes the parked racing task.
+-}
+pub struct SelectGroup {
+    winner_idx: usize,
+    waiter: usize,
+    wake_fn: fn(usize, usize) -> void,
+    wake_ctx: usize,
+}
+
+impl SelectGroup {
+    pub fn new() -> Self {
+        SelectGroup {
+            winner_idx: ASYNC_SELECT_PENDING,
+            waiter: ASYNC_WAITER_NONE,
+            wake_fn: noop_wake,
+            wake_ctx: 0,
+        }
+    }
+
+    pub fn winner(*self) -> usize {
+        unsafe { atomic_load(self.winner_idx, ORDER_ACQUIRE) }
+    }
+
+    pub fn is_resolved(*self) -> bool {
+        self.winner() != ASYNC_SELECT_PENDING
+    }
+
+    pub fn waiter_ptr(*self) -> &self *usize {
+        self.waiter
+    }
+
+    pub fn set_waker(*self, wake_fn: fn(usize, usize) -> void, wake_ctx: usize) {
+        self.wake_fn.* = wake_fn;
+        self.wake_ctx.* = wake_ctx;
+    }
+
+    pub fn try_complete(group_addr: usize, slot_index: usize) -> bool {
+        if group_addr == 0 {
+            return false;
+        }
+        let grp = unsafe { raw.raw_ptr(SelectGroup, group_addr) };
+        var expected: usize = ASYNC_SELECT_PENDING;
+        let won = unsafe {
+            atomic_cmpxchg(
+                grp.winner_idx,
+                expected.ref,
+                slot_index,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        };
+        if not won {
+            return false;
+        }
+        let waiter = unsafe { atomic_swap(grp.waiter, ASYNC_WAITER_DONE, ORDER_ACQ_REL) };
+        if waiter != ASYNC_WAITER_NONE and waiter != ASYNC_WAITER_DONE {
+            let wake = grp.wake_fn.*;
+            let wake_ctx = grp.wake_ctx.*;
+            wake(wake_ctx, waiter);
+        }
+        true
+    }
+}
+
+{-
+    Per-slot registration record stored on the racer's stack and referenced by
+    `AsyncSlotHeader.waiter` with `ASYNC_WAITER_SELECT_BIT` set.
+-}
+pub struct SelectWaitEntry {
+    group_addr: usize,
+    slot_index: usize,
+}
+
+impl SelectWaitEntry {
+    pub pure fn new(group_addr: usize, slot_index: usize) -> Self {
+        SelectWaitEntry {
+            group_addr: group_addr,
+            slot_index: slot_index,
+        }
+    }
+
+    pub fn tagged_addr(*self) -> usize {
+        let addr = unsafe { raw.ptr_addr(self) };
+        bit_or(addr, ASYNC_WAITER_SELECT_BIT)
+    }
+}
+
+{-
     Type-erased offset-0 header shared by all `AsyncSlot<T>` completion cells.
-    Runtimes coordinate lock-free completion, waiter handoff, waking, and
-    deallocation exclusively through this header without knowing `T`.
+    Runtimes coordinate lock-free completion, waiter handoff (single waiter or
+    `SelectGroup`), waking, cancellation, and deallocation exclusively through
+    this header without knowing `T`.
 -}
 pub struct AsyncSlotHeader {
     state: usize,
@@ -85,6 +245,7 @@ pub struct AsyncSlotHeader {
     slot_align: usize,
     wake_fn: fn(usize, usize) -> void,
     wake_ctx: usize,
+    task_id: u64,
 }
 
 impl AsyncSlotHeader {
@@ -105,12 +266,48 @@ impl AsyncSlotHeader {
         self.wake_ctx.* = wake_ctx;
     }
 
+    pub fn task_id(*self) -> u64 {
+        unsafe { atomic_load(self.task_id, ORDER_ACQUIRE) }
+    }
+
+    pub fn set_task_id(*self, id: u64) {
+        unsafe { atomic_store(self.task_id, id, ORDER_RELEASE) }
+    }
+
     pub fn load_state(*self) -> usize {
         unsafe { atomic_load(self.state, ORDER_ACQUIRE) }
     }
 
     pub fn load_waiter(*self) -> usize {
         unsafe { atomic_load(self.waiter, ORDER_ACQUIRE) }
+    }
+
+    pub fn register_select_entry(*self, entry_addr: usize) -> bool {
+        let tagged = bit_or(entry_addr, ASYNC_WAITER_SELECT_BIT);
+        var expected: usize = ASYNC_WAITER_NONE;
+        unsafe {
+            atomic_cmpxchg(
+                self.waiter,
+                expected.ref,
+                tagged,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        }
+    }
+
+    pub fn unregister_select_entry(*self, entry_addr: usize) -> bool {
+        let tagged = bit_or(entry_addr, ASYNC_WAITER_SELECT_BIT);
+        var expected: usize = tagged;
+        unsafe {
+            atomic_cmpxchg(
+                self.waiter,
+                expected.ref,
+                ASYNC_WAITER_NONE,
+                ORDER_ACQ_REL,
+                ORDER_ACQUIRE,
+            )
+        }
     }
 }
 
@@ -186,13 +383,19 @@ impl Drop for AsyncScopeGuard {
 -}
 pub effect enum AsyncRuntimeOps {
     scope_enter() -> AsyncScopeGuard,
-    scope_spawn(scope_id: usize, entry_fn: fn(usize) -> #AsyncRuntimeOps void, ctx_addr: usize),
+    scope_spawn(scope_id: usize, entry_fn: fn(usize) -> #AsyncRuntimeOps void, ctx_addr: usize) -> u64,
     scope_drain(scope_id: usize),
+    scope_cancel(scope_id: usize),
     alloc_raw(size: usize, align: usize) -> Tuple<usize, fn(usize, usize, usize) -> void>,
     slot_init_wake(slot_addr: usize),
     park(slot_addr: usize, catch k: Continuation),
+    park_wait_node(node_addr: usize, catch k: Continuation),
+    select_park(group_addr: usize, catch k: Continuation),
     yield_now(catch k: Continuation),
     sleep_ns(nanos: u64, catch k: Continuation),
+    current_task_id() -> u64,
+    cancel_task(task_id: u64),
+    is_cancelled() -> bool,
 }
 
 fn free_async_slot_raw(slot_addr: usize) {
@@ -220,6 +423,7 @@ where
             slot_align: al,
             wake_fn: noop_wake,
             wake_ctx: 0,
+            task_id: 0u64,
         },
         result: unsafe { MaybeUninit<T>.uninit() },
     };
@@ -232,6 +436,21 @@ where
 
 fn noop_wake(_ctx: usize, _waiter: usize) {}
 
+pub fn wake_slot_waiter(hdr: *AsyncSlotHeader, waiter: usize) {
+    if waiter == ASYNC_WAITER_NONE or waiter == ASYNC_WAITER_DONE {
+        return;
+    }
+    if bit_and(waiter, ASYNC_WAITER_SELECT_BIT) != 0 {
+        let entry_addr = bit_xor(waiter, ASYNC_WAITER_SELECT_BIT);
+        let entry = unsafe { raw.raw_ptr(SelectWaitEntry, entry_addr) };
+        let _ = SelectGroup.try_complete(entry.group_addr.*, entry.slot_index.*);
+    } else {
+        let wake = hdr.wake_fn.*;
+        let wake_ctx = hdr.wake_ctx.*;
+        wake(wake_ctx, waiter);
+    }
+}
+
 pub fn async_slot_complete(slot_addr: usize, value: T)
 where
     T,
@@ -242,11 +461,7 @@ where
         atomic_store(slot.header.state, ASYNC_SLOT_COMPLETED, ORDER_RELEASE);
     }
     let waiter = unsafe { atomic_swap(slot.header.waiter, ASYNC_WAITER_DONE, ORDER_ACQ_REL) };
-    if waiter != 0 and waiter != ASYNC_WAITER_DONE {
-        let wake = slot.header.wake_fn.*;
-        let wake_ctx = slot.header.wake_ctx.*;
-        wake(wake_ctx, waiter);
-    }
+    wake_slot_waiter(slot.header, waiter);
     let prev_refs = unsafe { atomic_fetch_sub(slot.header.refs, 1usize, ORDER_ACQ_REL) };
     if prev_refs == 1 {
         let prev_state =
@@ -256,6 +471,22 @@ where
                 slot.result.assume_init_drop();
             }
         }
+        free_async_slot_raw(slot_addr);
+    }
+}
+
+pub fn async_slot_cancel(slot_addr: usize) {
+    if slot_addr == 0 {
+        return;
+    }
+    let hdr = unsafe { raw.raw_ptr(AsyncSlotHeader, slot_addr) };
+    unsafe {
+        atomic_store(hdr.state, ASYNC_SLOT_CANCELLED, ORDER_RELEASE);
+    }
+    let waiter = unsafe { atomic_swap(hdr.waiter, ASYNC_WAITER_DONE, ORDER_ACQ_REL) };
+    wake_slot_waiter(hdr, waiter);
+    let prev_refs = unsafe { atomic_fetch_sub(hdr.refs, 1usize, ORDER_ACQ_REL) };
+    if prev_refs == 1 {
         free_async_slot_raw(slot_addr);
     }
 }
@@ -281,6 +512,19 @@ where
         }
     }
 
+    pub fn slot_addr(*self) -> usize {
+        self.slot_addr.*
+    }
+
+    pub fn task_id(*self) -> u64 {
+        let addr = self.slot_addr.*;
+        if addr == 0 {
+            return 0u64;
+        }
+        let hdr = unsafe { raw.raw_ptr(AsyncSlotHeader, addr) };
+        hdr.task_id()
+    }
+
     pub fn is_ready(*self) -> bool {
         let addr = self.slot_addr.*;
         if addr == 0 {
@@ -290,22 +534,47 @@ where
         unsafe { atomic_load(hdr.state, ORDER_ACQUIRE) != ASYNC_SLOT_PENDING }
     }
 
-    pub fn await_value(self) -> #AsyncRuntimeOps T {
+    pub fn is_cancelled(*self) -> bool {
+        let addr = self.slot_addr.*;
+        if addr == 0 {
+            return false;
+        }
+        let hdr = unsafe { raw.raw_ptr(AsyncSlotHeader, addr) };
+        unsafe { atomic_load(hdr.state, ORDER_ACQUIRE) == ASYNC_SLOT_CANCELLED }
+    }
+
+    pub fn cancel(*self) -> #AsyncRuntimeOps void {
+        let tid = self.task_id();
+        if tid != 0u64 {
+            AsyncRuntimeOps.cancel_task(tid)#;
+        }
+    }
+
+    pub fn await_checked(self) -> #AsyncRuntimeOps ?T {
         let addr = self.slot_addr;
         raw.forget(self);
         let slot = unsafe { raw.raw_ptr(AsyncSlot<T>, addr) };
         while unsafe { atomic_load(slot.header.state, ORDER_ACQUIRE) } == ASYNC_SLOT_PENDING {
             AsyncRuntimeOps.park(addr)#;
         }
-        unsafe {
-            atomic_store(slot.header.state, ASYNC_SLOT_TAKEN, ORDER_RELEASE);
-        }
-        let val = unsafe { slot.result.assume_init_read() };
+        let state = unsafe { atomic_swap(slot.header.state, ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) };
+        let res: ?T = if state == ASYNC_SLOT_COMPLETED {
+            unsafe { slot.result.assume_init_read() }
+        } else {
+            null
+        };
         let prev_refs = unsafe { atomic_fetch_sub(slot.header.refs, 1usize, ORDER_ACQ_REL) };
         if prev_refs == 1 {
             free_async_slot_raw(addr);
         }
-        val
+        res
+    }
+
+    pub fn await_value(self) -> #AsyncRuntimeOps T {
+        self.await_checked()# match {
+            val? => val,
+            null => runtime_abort(),
+        }
     }
 }
 
@@ -330,6 +599,20 @@ where
                 }
             }
             free_async_slot_raw(addr);
+        }
+    }
+}
+
+struct AsyncSlotCancelGuard {
+    slot_addr: usize,
+}
+
+impl Drop for AsyncSlotCancelGuard {
+    fn drop(*self) {
+        let addr = self.slot_addr.*;
+        if addr != 0 {
+            self.slot_addr.* = 0;
+            async_slot_cancel(addr);
         }
     }
 }
@@ -360,8 +643,10 @@ where
     let box_align = boxed.box_align;
     let work = boxed.work;
     free_fn(box_addr, box_size, box_align);
+    var cancel_guard = AsyncSlotCancelGuard { slot_addr: slot_addr };
     let result = work();
     raw.forget(work);
+    cancel_guard.slot_addr = 0;
     async_slot_complete<Y>(slot_addr, result);
 }
 
@@ -387,12 +672,14 @@ where
     unsafe {
         raw.raw_write(box_addr, boxed);
     }
-    AsyncRuntimeOps.scope_spawn(
+    let tid = AsyncRuntimeOps.scope_spawn(
         scope_id,
         |addr: usize| -> #AsyncRuntimeOps void {
             run_async_task_box<Y, c>(addr)#;
         },
         box_addr,
     )#;
+    let hdr = unsafe { raw.raw_ptr(AsyncSlotHeader, slot_addr) };
+    hdr.set_task_id(tid);
     AsyncHandle<Y>.from_slot_addr(slot_addr)
 }

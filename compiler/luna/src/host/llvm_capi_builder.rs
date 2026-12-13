@@ -5892,19 +5892,55 @@ mod imp {
                         ("fetch_max", true) => 9,
                         _ => 10,
                     };
-                    let r =
-                        unsafe { (sym.build_atomic_rmw)(builder, rmw_op, vals[0], vals[1], 7, 0) };
+                    // LLVM `atomicrmw` requires byte-sized integer operands (min 8 bits);
+                    // widen `bool` (`i1`) to `i8` and truncate the old value back to `i1`.
+                    let val_ty = unsafe { (sym.type_of)(vals[1]) };
+                    let is_i1 = val_ty == i1_ty;
+                    let rmw_val = if is_i1 {
+                        let i8_t = unsafe { (sym.int_type_in_context)(ctx, 8) };
+                        unsafe { (sym.build_zext)(builder, vals[1], i8_t, c"at_zext".as_ptr()) }
+                    } else {
+                        vals[1]
+                    };
+                    let raw_r =
+                        unsafe { (sym.build_atomic_rmw)(builder, rmw_op, vals[0], rmw_val, 7, 0) };
+                    let r = if is_i1 {
+                        unsafe { (sym.build_trunc)(builder, raw_r, i1_ty, c_name.as_ptr()) }
+                    } else {
+                        raw_r
+                    };
                     return self.push_val(r);
                 }
                 "cmpxchg" | "cmpxchg_weak" if canonical_name.contains("Atomic.") => {
                     let exp_ty = unsafe { (sym.type_of)(vals[2]) };
-                    let exp_val =
-                        unsafe { (sym.build_load2)(builder, exp_ty, vals[1], c"cx_exp".as_ptr()) };
-                    let res_pair = unsafe {
-                        (sym.build_atomic_cmpxchg)(builder, vals[0], exp_val, vals[2], 7, 4, 0)
+                    let is_i1 = exp_ty == i1_ty;
+                    let (cx_exp, cx_des) = if is_i1 {
+                        let i8_t = unsafe { (sym.int_type_in_context)(ctx, 8) };
+                        let e1 = unsafe {
+                            (sym.build_load2)(builder, i1_ty, vals[1], c"cx_exp1".as_ptr())
+                        };
+                        let e8 =
+                            unsafe { (sym.build_zext)(builder, e1, i8_t, c"cx_exp8".as_ptr()) };
+                        let d8 = unsafe {
+                            (sym.build_zext)(builder, vals[2], i8_t, c"cx_des8".as_ptr())
+                        };
+                        (e8, d8)
+                    } else {
+                        let e = unsafe {
+                            (sym.build_load2)(builder, exp_ty, vals[1], c"cx_exp".as_ptr())
+                        };
+                        (e, vals[2])
                     };
-                    let old_v = unsafe {
+                    let res_pair = unsafe {
+                        (sym.build_atomic_cmpxchg)(builder, vals[0], cx_exp, cx_des, 7, 4, 0)
+                    };
+                    let old_raw = unsafe {
                         (sym.build_extract_value)(builder, res_pair, 0, c"cx_old".as_ptr())
+                    };
+                    let old_v = if is_i1 {
+                        unsafe { (sym.build_trunc)(builder, old_raw, i1_ty, c"cx_old1".as_ptr()) }
+                    } else {
+                        old_raw
                     };
                     let ok =
                         unsafe { (sym.build_extract_value)(builder, res_pair, 1, c_name.as_ptr()) };

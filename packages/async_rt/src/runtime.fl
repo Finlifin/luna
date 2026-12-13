@@ -11,6 +11,8 @@ use builtin.{
 use std.collections.{Vec, VecDeque};
 use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
 use std.prelude.*;
+use std.thread;
+use std.time.Duration;
 
 const ORDER_ACQUIRE: u8 = 1u8;
 const ORDER_ACQ_REL: u8 = 3u8;
@@ -241,6 +243,10 @@ fn fire_due_timers(state: *RuntimeState) -> bool {
         i += 1;
     }
     if min_deadline > state.now_ns.* {
+        let delta = min_deadline - state.now_ns.*;
+        if not state.virtual_clock.* {
+            thread.sleep(Duration.from_nanos(delta));
+        }
         state.now_ns.* = min_deadline;
     }
     let now = state.now_ns.*;
@@ -341,6 +347,7 @@ where
                 state.scopes[scope_id].active_children.* += 1;
             }
             state.tasks_spawned.* += 1u64;
+            let tid = state.tasks_spawned.*;
             push_job(
                 state,
                 SpawnedJob {
@@ -349,11 +356,15 @@ where
                     ctx_addr: ctx_addr,
                 },
             );
+            tid
         },
         AsyncRuntimeOps.scope_drain(scope_id) => {
             run_direct_ops(state, || -> #AsyncRuntimeOps void {
                 pump_until_scope_done(state, scope_id)#;
             });
+        },
+        AsyncRuntimeOps.scope_cancel(scope_id) => {
+            cancel_scope_on_state(rt_ctx, scope_id);
         },
         AsyncRuntimeOps.alloc_raw(size, align) => default_alloc_raw(size, align),
         AsyncRuntimeOps.slot_init_wake(slot_addr) => {
@@ -363,12 +374,21 @@ where
         AsyncRuntimeOps.park(slot_addr, k) => {
             handle_step_outcome(state, StepOutcome.parked(slot_addr, k));
         },
+        AsyncRuntimeOps.park_wait_node(_node_addr, k) => {
+            handle_step_outcome(state, StepOutcome.yielded(k));
+        },
+        AsyncRuntimeOps.select_park(_group_addr, k) => {
+            handle_step_outcome(state, StepOutcome.yielded(k));
+        },
         AsyncRuntimeOps.yield_now(k) => {
             handle_step_outcome(state, StepOutcome.yielded(k));
         },
         AsyncRuntimeOps.sleep_ns(nanos, k) => {
             handle_step_outcome(state, StepOutcome.slept(nanos, k));
         },
+        AsyncRuntimeOps.current_task_id() => 0u64,
+        AsyncRuntimeOps.cancel_task(_task_id) => {},
+        AsyncRuntimeOps.is_cancelled() => false,
     };
 }
 
