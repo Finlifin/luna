@@ -3194,67 +3194,61 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
 /// Returns `true` iff `ty` (directly or through by-value struct/enum/tuple/optional/error fields)
 /// carries a `builtin.Continuation`.
 pub fn type_carries_continuation(fcu: &Fcu, ty: TermId) -> bool {
-    fn inner(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
-        if depth > 6 {
-            return false;
+    use semantic_pool::TermData;
+    // Follow storage, never pointees or a nested function's signature. Interned
+    // nodes can be shared across variants, so process a concrete node once.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut pending = SmallVec::<[TermId; 8]>::from_slice(&[ty]);
+    while let Some(term) = pending.pop() {
+        if term == TermId::CONTINUATION {
+            return true;
         }
-        match fcu.pool.view(ty) {
-            semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
-            semantic_pool::TermData::Tuple(elems) => {
-                elems.into_iter().any(|e| inner(fcu, e, depth + 1))
+        if !seen.insert(term) {
+            continue;
+        }
+        match fcu.pool.view(term) {
+            TermData::Primitive(semantic_pool::Primitive::Continuation) => return true,
+            TermData::Optional(v) => pending.push(v),
+            TermData::Tuple(elems) => pending.extend(elems),
+            TermData::Record(fields) => pending.extend(fields.into_iter().map(|(_, t)| t)),
+            TermData::ErrorResult { errors, result } => {
+                pending.push(result);
+                pending.extend(errors);
             }
-            semantic_pool::TermData::Optional(v) => inner(fcu, v, depth + 1),
-            semantic_pool::TermData::ErrorResult { result, .. } => inner(fcu, result, depth + 1),
-            semantic_pool::TermData::Nominal { decl, args } => {
-                if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    let subst = |ft: TermId| -> TermId {
-                        if arg_vec.is_empty() {
-                            ft
-                        } else if let semantic_pool::TermData::Bound { index, .. } =
-                            fcu.pool.view(ft)
-                        {
-                            arg_vec.get(index as usize).copied().unwrap_or(ft)
-                        } else {
-                            ft
-                        }
-                    };
-                    let fwords = fcu.pool.extra_slice(hdr.fields);
-                    for pair in fwords.chunks_exact(2) {
-                        if inner(fcu, subst(TermId(pair[1])), depth + 1) {
-                            return true;
-                        }
+            TermData::Nominal { decl, args } => {
+                let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                    continue;
+                };
+                let subst = |ft: TermId| match fcu.pool.view(ft) {
+                    TermData::Bound { index, .. } => {
+                        args.get(index as usize).copied().unwrap_or(ft)
                     }
-                    let vwords = fcu.pool.extra_slice(hdr.variants);
-                    if let Some(&vcount) = vwords.first() {
-                        let mut pos = 1usize;
-                        for _ in 0..(vcount as usize) {
-                            if pos + 3 > vwords.len() {
-                                break;
-                            }
-                            let fcount = vwords[pos + 2] as usize;
-                            pos += 3;
-                            for fi in 0..fcount {
-                                if pos + fi * 2 + 1 < vwords.len()
-                                    && inner(
-                                        fcu,
-                                        subst(TermId(vwords[pos + fi * 2 + 1])),
-                                        depth + 1,
-                                    )
-                                {
-                                    return true;
-                                }
-                            }
-                            pos += fcount * 2;
+                    _ => ft,
+                };
+                for pair in fcu.pool.extra_slice(hdr.fields).chunks_exact(2) {
+                    pending.push(subst(TermId(pair[1])));
+                }
+                let variants = fcu.pool.extra_slice(hdr.variants);
+                if let Some((&count, mut words)) = variants.split_first() {
+                    for _ in 0..count {
+                        let Some(header) = words.get(..3) else {
+                            break;
+                        };
+                        let len = (header[2] as usize).saturating_mul(2);
+                        let Some((fields, rest)) = words[3..].split_at_checked(len) else {
+                            break;
+                        };
+                        for pair in fields.chunks_exact(2) {
+                            pending.push(subst(TermId(pair[1])));
                         }
+                        words = rest;
                     }
                 }
-                false
             }
-            _ => false,
+            _ => {}
         }
     }
-    inner(fcu, ty, 0)
+    false
 }
 
 /// Returns `true` iff `effect_row` contains any `Capturing` or `Async` effect operation.
