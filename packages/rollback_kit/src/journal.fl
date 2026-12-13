@@ -1,0 +1,68 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum CheckpointErr {
+    NoCheckpoint,
+}
+
+pub struct UndoLog
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    marks: Vec<usize, .A = A, .allocator = allocator>,
+    entries: Vec<T, .A = A, .allocator = allocator>,
+}
+
+impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+    pub pure fn new() -> Self {
+        Self { marks: Vec<usize, .A = A, .allocator = alloc>.new(), entries: Vec<T, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn depth(*self) -> usize = self.marks.len();
+    pub fn len(*self) -> usize = self.entries.len();
+    pub fn try_checkpoint(*self) -> !AllocErr void = self.marks.try_push(self.len());
+    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void = deliver_alloc<alloc>(self.try_checkpoint());
+
+    pub fn try_reserve_entry(*self) -> !AllocErr void {
+        if self.depth() > 0usize {
+            self.entries.try_reserve(1usize)!;
+        }
+    }
+
+    -- Outside a transaction changes are permanent. Discard the inverse action immediately.
+    pub fn try_record(*self, inverse: T) -> !AllocErr void {
+        if self.depth() > 0usize {
+            self.entries.try_push(inverse)!;
+        }
+    }
+
+    pub fn record(*self, inverse: T) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.try_record(inverse))
+    }
+
+    pub fn commit(*self) -> !CheckpointErr void {
+        let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
+        if self.depth() == 0usize {
+            self.entries.clear();
+        }
+    }
+
+    fn commit_with(*self, retire: %c fn(T)) -> !CheckpointErr void where c: Type.vars.Closure {
+        let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
+        if self.depth() == 0usize {
+            while self.entries.pop() is inverse? do {
+                retire(inverse);
+            }
+        }
+    }
+
+    pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void where c: Type.vars.Closure {
+        let start? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
+        while self.len() > start {
+            undo(self.entries.pop().unwrap());
+        }
+    }
+}

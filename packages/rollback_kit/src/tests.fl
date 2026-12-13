@@ -1,0 +1,157 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use journal.{CheckpointErr, UndoLog}
+use table.{RollbackMap, ScopedTable}
+use vector.RollbackVec;
+
+test reverse_and_nested {
+    var log = UndoLog<usize>.new();
+    var trace = 0usize;
+    let p = trace.ref;
+    log.record(9usize);
+    log.checkpoint();
+    log.record(1usize);
+    log.checkpoint();
+    log.record(2usize);
+    log.commit()! {
+        _ => std.process.abort(),
+    }
+    log
+        .rollback(
+            |v| {
+                p.* = p.* * 10usize + v;
+            },
+        )! {
+        _ => std.process.abort(),
+    }
+    check(trace == 21usize);
+    check(log.commit() matches error CheckpointErr.NoCheckpoint);
+}
+
+test restore_vector {
+    var v = RollbackVec<usize>.new();
+    v.push(1usize);
+    v.checkpoint();
+    check(v.set(0usize, 8usize).is_some());
+    check(v.set(1usize, 0usize).is_none());
+    v.checkpoint();
+    v.push(44usize);
+    v.rollback()! {
+        _ => std.process.abort(),
+    }
+    check(v.len() == 1usize and v.get(0usize).contains(8usize));
+    v.rollback()! {
+        _ => std.process.abort(),
+    }
+    check(v.get(0usize).contains(1usize));
+}
+
+test preserve_slot {
+    var m = RollbackMap<usize, usize>.new();
+    m.insert(1usize, 3usize);
+    m.checkpoint();
+    check(m.remove(1usize));
+    check(m.len() == 0usize and not m.contains(1usize));
+    m.checkpoint();
+    m.insert(1usize, 5usize);
+    m.insert(2usize, 7usize);
+    m.commit()! {
+        _ => std.process.abort(),
+    }
+    m.rollback()! {
+        _ => std.process.abort(),
+    }
+    check(m.len() == 1usize and m.get(1usize).contains(3usize));
+    check(not m.contains(2usize));
+    m.checkpoint();
+    check(m.remove(1usize));
+    m.commit()! {
+        _ => std.process.abort(),
+    }
+    check(not m.contains(1usize));
+}
+
+test shadow {
+    var env = ScopedTable<u32, u32>.new();
+    env.bind_name(5u32, 1u32);
+    env.enter();
+    env.bind_name(5u32, 2u32);
+    env.enter();
+    env.bind_name(5u32, 3u32);
+    env.leave()! {
+        _ => std.process.abort(),
+    }
+    check(env.lookup(5u32).contains(2u32));
+    env.leave()! {
+        _ => std.process.abort(),
+    }
+    check(env.lookup(5u32).contains(1u32));
+    check(env.leave() matches error CheckpointErr.NoCheckpoint);
+}
+
+test oom_atomic {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var v = RollbackVec<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        v.checkpoint()! {
+            _ => std.process.abort(),
+        }
+        while v.len() < 128usize {
+            v.push(4usize)! {
+                AllocErr.OutOfMemory => break,
+                _ => std.process.abort(),
+            }
+        }
+        check(v.len() < 128usize);
+        v.rollback()! {
+            _ => std.process.abort(),
+        }
+        check(v.len() == 0usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+struct Owned {
+    count: *usize,
+}
+
+impl Drop for Owned {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+
+test retire_edits {
+    var counter = 0usize;
+    do {
+        var m = RollbackMap<usize, Owned>.new();
+        m.insert(0usize, Owned { count: counter.ref });
+        m.checkpoint();
+        m.insert(0usize, Owned { count: counter.ref });
+        check(m.remove(0usize));
+        check(counter == 0usize);
+        m.rollback()! {
+            _ => std.process.abort(),
+        }
+        check(counter == 1usize);
+        m.checkpoint();
+        check(m.remove(0usize));
+        m.commit()! {
+            _ => std.process.abort(),
+        }
+        check(counter == 2usize);
+    }
+    check(counter == 2usize);
+}
