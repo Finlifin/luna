@@ -1,0 +1,116 @@
+use index_vec.Idx;
+use std.hash.{Hash, Hasher, RapidHasher}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use storage.Storage;
+
+fn value_hash(value: *T) -> u64 where T :- Hash {
+    var state = RapidHasher.new();
+    value.hash(state.ref);
+    state.finish()
+}
+
+pub struct Interner
+where
+    T :- Eq + Hash,
+    .Tag: Type = T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    table: FrozenInterner<T, .Tag = Tag, .A = A, .allocator = allocator>,
+}
+
+impl Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash,
+    Tag,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { table: FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc> { storage: Storage<Tag, T, A, alloc>.new() } }
+    }
+
+    pub fn len(*self) -> usize = self.table.len();
+    pub fn is_empty(*self) -> bool = self.table.is_empty();
+    pub fn lookup(*self, value: *T) -> ?Idx<Tag> = self.table.lookup(value);
+
+    pub fn try_intern(*self, value: T) -> !AllocErr Idx<Tag> {
+        let hash = value_hash(value.ref);
+        if self.table.find(hash, value.ref) is id? do {
+            return id;
+        }
+        self.table.storage.insert_new(hash, value)
+    }
+
+    pub fn intern(*self, value: T) -> !DecideAllocErr(alloc) Idx<Tag> {
+        deliver_alloc<alloc>(self.try_intern(value))
+    }
+
+    pub fn resolve(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        self.table.resolve(id)
+    }
+
+    pub fn resolve_cloned(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Clone,
+    {
+        self.table.resolve_cloned(id)
+    }
+
+    pub fn freeze(self) -> FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc> = self.table;
+}
+
+pub struct FrozenInterner
+where
+    T :- Eq + Hash,
+    .Tag: Type = T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    storage: Storage<Tag, T, A, allocator>,
+}
+
+impl FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash,
+    Tag,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn len(*self) -> usize = self.storage.len();
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+
+    fn find(*self, hash: u64, value: *T) -> ?Idx<Tag> {
+        var probe = self.storage.probe(hash);
+        while self.storage.next_candidate(probe.ref) is id? do {
+            return id while self.storage.value_ptr(id).unwrap().eq(value);
+        }
+        null
+    }
+
+    pub fn lookup(*self, value: *T) -> ?Idx<Tag> {
+        self.find(value_hash(value), value)
+    }
+
+    pub fn resolve(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        let value? = self.storage.value_ptr(id) else { return null; }
+        value.*
+    }
+
+    pub fn resolve_cloned(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Clone,
+    {
+        let value? = self.storage.value_ptr(id) else { return null; }
+        T.as(Clone).clone(value)
+    }
+}

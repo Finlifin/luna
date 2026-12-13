@@ -1,0 +1,304 @@
+use dag.{HashCons, HashConsErr}
+use index_vec.Idx;
+use shared.{ConcurrentInterner, ConcurrentStrings}
+use std.hash.{Hash, Hasher}
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use std.string.String;
+use std.sync.thread;
+use text.StringInterner;
+use values.Interner;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+test integers {
+    var names = Interner<u32>.new();
+    let a = names.intern(4u32);
+    let b = names.intern(5u32);
+    check(a.index() == 0usize);
+    check(b.index() == 1usize);
+    check(names.intern(4u32) == a);
+    let frozen = names.freeze();
+    check(frozen.resolve(a).contains(4u32));
+    check(frozen.resolve(b).contains(5u32));
+}
+
+test owned_utf8 {
+    var names = StringInterner.new();
+    let a = names.intern("李");
+    let b = names.intern("");
+    check(names.intern("李") == a);
+    let frozen = names.freeze();
+    check(frozen.resolve(a).contains("李"));
+    check(frozen.resolve(b).contains(""));
+}
+
+struct NameDomain {}
+
+struct SameHash {
+    value: usize,
+}
+
+derive Clone, Copy, Eq for SameHash;
+
+impl Hash for SameHash {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(0u8);
+    }
+}
+
+test collisions_survive_growth {
+    var values = Interner<SameHash, .Tag = NameDomain>.new();
+    for i in 0usize..128usize {
+        let id = values.intern(SameHash { value: i });
+        check(id.index() == i);
+    }
+    for i in 0usize..128usize {
+        let key = SameHash { value: 127usize - i }
+        let id = values.lookup(key.ref).unwrap();
+        check(id.index() == key.value);
+        check(values.intern(key) == id);
+        check(values.resolve(id).unwrap() == key);
+    }
+    let missing = SameHash { value: 200usize }
+    check(values.lookup(missing.ref).is_none());
+    check(values.len() == 128usize);
+    let frozen = values.freeze();
+    check(frozen.lookup(missing.ref).is_none());
+    check(frozen.resolve(Idx<NameDomain>.new(200usize).unwrap()).is_none());
+    check(frozen.resolve_cloned(Idx<NameDomain>.new(17usize).unwrap()).unwrap().value == 17usize);
+}
+
+test text_is_owned_and_compared_by_exact_bytes {
+    var pool = StringInterner<.Tag = NameDomain>.new();
+    let id = do {
+        let temporary = String.from_str("luna🌙")! {
+            _ => std.process.abort(),
+        }
+        pool.intern(temporary.as_str())
+    }
+    check(pool.resolve(id).contains("luna🌙"));
+    check(pool.lookup("luna🌙").contains(id));
+    check(pool.intern("luna🌙") == id);
+    check(pool.intern("luna") != id);
+    check(pool.intern("é") != pool.intern("é"));
+    check(pool.intern("A") != pool.intern("a"));
+    check(pool.len() == 6usize);
+    let frozen = pool.freeze();
+    check(frozen.lookup("not in this pool").is_none());
+    check(frozen.resolve(id).contains("luna🌙"));
+}
+
+test failed_growth_preserves_entries_and_next_id {
+    var backing = Array<u64, 64>.from_repeat(0u64);
+    let layout = Layout.new(512u64, 8u64).unwrap();
+
+    -- The local u64 array outlives the fixed allocator and the table.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var values = Interner<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        let first = values.intern(1usize)! {
+            _ => std.process.abort(),
+        }
+        var failed = false;
+        for i in 2usize..200usize {
+            values.intern(i) match {
+                id! => check(id.index() + 1usize == i),
+                error err => {
+                    check(err == AllocErr.OutOfMemory);
+                    check(values.lookup(i.ref).is_none());
+                    check(values.len() == i - 1usize);
+                    failed = true;
+                    break;
+                },
+            }
+        }
+        check(failed);
+        let count = values.len();
+        for i in 0usize..count {
+            let key = i + 1usize;
+            let again = values.intern(key)! {
+                _ => std.process.abort(),
+            }
+            check(again.index() == i);
+        }
+        check(values.len() == count);
+        check(values.resolve(first).contains(1usize));
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test canonical_acyclic_terms {
+    var dag = HashCons<u32, .Tag = NameDomain>.new();
+    let a = dag.leaf(1u32);
+    let b = dag.leaf(2u32);
+    let ab = [a, b];
+    let ba = [b, a];
+    let p = dag.intern(3u32, ab.as_slice())! {
+        _ => std.process.abort(),
+    }
+    let q = dag.intern(3u32, ba.as_slice())! {
+        _ => std.process.abort(),
+    }
+    check(p != q);
+    check(dag.leaf(1u32) == a);
+    check(dag.child(p, 0usize).contains(a));
+    check(dag.child(q, 1usize).contains(a));
+    check(dag.child(p, 2usize).is_none());
+    check(dag.arity(p).contains(2usize));
+    check(dag.label(q).contains(3u32));
+    let label = 3u32;
+    check(dag.lookup(label.ref, ba.as_slice()).contains(q));
+    let again = dag.intern(3u32, ab.as_slice())! {
+        _ => std.process.abort(),
+    }
+    check(again == p);
+    let forward = [Idx<NameDomain>.new(4usize).unwrap()];
+    check(dag.intern(4u32, forward.as_slice()).contains_err(HashConsErr.UnknownChild));
+    check(dag.len() == 4usize);
+}
+
+struct AffineKey {
+    value: u32,
+    dropped: *usize,
+}
+
+impl Hash for AffineKey {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.value.*);
+    }
+}
+
+impl Eq for AffineKey {
+    fn eq(*self, other: *Self) -> bool = self.value.* == other.value.*;
+}
+
+impl Drop for AffineKey {
+    fn drop(*self) {
+        self.dropped.*.* += 1usize;
+    }
+}
+
+test duplicates_and_frozen_entries_drop_once {
+    var drops = 0usize;
+    do {
+        var pool = Interner<AffineKey>.new();
+        let a = pool.intern(AffineKey { value: 1u32, dropped: drops.ref });
+        let b = pool.intern(AffineKey { value: 1u32, dropped: drops.ref });
+        check(a == b);
+        check(drops == 1usize);
+        let frozen = pool.freeze();
+        check(frozen.len() == 1usize);
+        check(drops == 1usize);
+    }
+    check(drops == 2usize);
+}
+
+test allocation_failure_drops_provisional_text {
+    var backing = Array<u64, 2>.from_repeat(0u64);
+    let layout = Layout.new(16u64, 8u64).unwrap();
+
+    -- A short string fits. The following probe table cannot fit.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var text = StringInterner<.A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        check(text.intern("abc") matches error AllocErr.OutOfMemory);
+        check(text.lookup("abc").is_none());
+        check(text.is_empty());
+        check(arena.live_allocations() == 0usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test synchronized_names {
+    var names = ConcurrentStrings.new();
+    let id = names.intern("token");
+    check(names.lookup("token").contains(id));
+    check(names.intern("token") == id);
+    check(names.len() == 1usize);
+    let owned = names.resolve_owned(id).unwrap();
+    let frozen = names.freeze();
+    check(frozen.resolve(id).contains("token"));
+    check(owned.equals_str("token"));
+}
+
+fn concurrent_writes(pool: *ConcurrentInterner<usize>) -> Idx<usize> {
+    let worker = thread
+        .spawn(
+            || -> Idx<usize> {
+                for i in 0usize..256usize {
+                    let _ = pool.intern(i);
+                }
+                pool.intern(23usize)
+            },
+        )! {
+        _ => std.process.abort(),
+    }
+    for i in 0usize..256usize {
+        let _ = pool.intern(255usize - i);
+    }
+    worker.join()! {
+        _ => std.process.abort(),
+    }
+}
+
+test shared_interning_has_one_id_per_value {
+    var values = ConcurrentInterner<usize>.new();
+    let other_id = concurrent_writes(values.ref);
+    check(values.len() == 256usize);
+    let id = values.intern(23usize);
+    check(other_id == id);
+    check(values.resolve(id).contains(23usize));
+    let frozen = values.freeze();
+    check(frozen.resolve(id).contains(23usize));
+}
+
+test dag_failure_does_not_publish_children {
+    var backing = Array<u64, 128>.from_repeat(0u64);
+    let layout = Layout.new(1024u64, 8u64).unwrap();
+
+    -- Stack storage lives beyond both the node table and edge lists.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var dag = HashCons<u32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        let first = dag.leaf(41u32)! {
+            _ => std.process.abort(),
+        }
+        let invalid = [Idx<u32>.new(1usize).unwrap()];
+        check(dag.intern(0u32, invalid.as_slice()) matches error HashConsErr.UnknownChild);
+        let repeated = Array<Idx<u32>, 512>.from_repeat(first);
+        check(dag.intern(100u32, repeated.as_slice()) matches error AllocErr.OutOfMemory);
+        check(dag.len() == 1usize);
+        check(dag.label(first).contains(41u32));
+        let pair = [first, first];
+        let next = dag.intern(2u32, pair.as_slice())! {
+            _ => std.process.abort(),
+        }
+        check(next.index() == 1usize);
+        check(dag.arity(next).contains(2usize));
+        check(dag.child(next, 1usize).contains(first));
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test frozen_name_lookup_from_worker {
+    var pool = StringInterner.new();
+    let name = pool.intern("query");
+    let frozen = pool.freeze();
+    let terms = frozen.ref;
+    let worker = thread.spawn(|| -> Idx<str> { terms.lookup("query").unwrap() })! {
+        _ => std.process.abort(),
+    }
+    let id = worker.join()! {
+        _ => std.process.abort(),
+    }
+    check(name == id);
+    check(frozen.resolve(id).contains("query"));
+}

@@ -1,0 +1,145 @@
+use index_vec.Idx;
+use std.hash.{Hash, Hasher, RapidHasher}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use storage.Storage;
+
+pub enum HashConsErr {
+    UnknownChild,
+}
+
+derive Clone, Copy, Eq, Debug for HashConsErr;
+
+struct Node
+where
+    T :- Eq,
+    Tag,
+    A :- Allocator,
+    quote allocator: lift *A,
+{
+    label: T,
+    edges: Vec<Idx<Tag>, .A = A, .allocator = allocator>,
+}
+
+impl Node<T, Tag, A, alloc>
+where
+    T :- Eq,
+    Tag,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn same(*self, label: *T, children: Slice<Idx<Tag>>) -> bool {
+        return false while self.edges.len() != children.len() or not self.label.eq(label);
+        for i in 0usize..children.len() {
+            return false while self.edges.get(i).unwrap() != children.get(i).unwrap();
+        }
+        true
+    }
+}
+
+-- Ordered acyclic terms. The label and ordered list of canonical children
+-- jointly determine identity. Every edge must point to an older node.
+pub struct HashCons
+where
+    T :- Eq + Hash,
+    .Tag: Type = T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Storage<Tag, Node<T, Tag, A, allocator>, A, allocator>,
+}
+
+impl HashCons<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash,
+    Tag,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self { nodes: Storage<Tag, Node<T, Tag, A, alloc>, A, alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.nodes.len();
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+
+    fn seed(label: *T, arity: usize) -> RapidHasher {
+        var state = RapidHasher.new();
+        label.hash(state.ref);
+        state.write_usize(arity);
+        state
+    }
+
+    fn digest(*self, label: *T, children: Slice<Idx<Tag>>) -> !HashConsErr u64 {
+        var state = Self.seed(label, children.len());
+        for i in 0usize..children.len() {
+            let index = children.get(i).unwrap().index();
+            return error HashConsErr.UnknownChild while index >= self.len();
+            state.write_usize(index);
+        }
+        state.finish()
+    }
+
+    fn find(*self, hash: u64, label: *T, children: Slice<Idx<Tag>>) -> ?Idx<Tag> {
+        var probe = self.nodes.probe(hash);
+        while self.nodes.next_candidate(probe.ref) is id? do {
+            return id while self.nodes.value_ptr(id).unwrap().same(label, children);
+        }
+        null
+    }
+
+    pub fn lookup(*self, label: *T, children: Slice<Idx<Tag>>) -> ?Idx<Tag> {
+        let hash = self.digest(label, children)! {
+            _ => return null,
+        }
+        self.find(hash, label, children)
+    }
+
+    fn insert_checked(*self, hash: u64, label: T, children: Slice<Idx<Tag>>) -> !AllocErr Idx<Tag> {
+        if self.find(hash, label.ref, children) is id? do {
+            return id;
+        }
+        var edges = Vec<Idx<Tag>, .A = A, .allocator = alloc>.new();
+        edges.extend_from_slice(children)!;
+        self.nodes.insert_new(hash, Node<T, Tag, A, alloc> { label: label, edges: edges })
+    }
+
+    pub fn try_intern(*self, label: T, children: Slice<Idx<Tag>>) -> ![AllocErr, HashConsErr] Idx<Tag> {
+        let hash = self.digest(label.ref, children)!;
+        self.insert_checked(hash, label, children)
+    }
+
+    pub fn intern(*self, label: T, children: Slice<Idx<Tag>>) -> !DecideAllocErr(alloc) !HashConsErr Idx<Tag> {
+        let hash = self.digest(label.ref, children)!;
+        deliver_alloc<alloc>(self.insert_checked(hash, label, children))
+    }
+
+    pub fn try_leaf(*self, label: T) -> !AllocErr Idx<Tag> {
+        let empty = Slice<Idx<Tag>>.empty();
+        let hash = Self.seed(label.ref, 0usize).finish();
+        self.insert_checked(hash, label, empty)
+    }
+
+    pub fn leaf(*self, label: T) -> !DecideAllocErr(alloc) Idx<Tag> {
+        deliver_alloc<alloc>(self.try_leaf(label))
+    }
+
+    pub fn label(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        let node? = self.nodes.value_ptr(id) else { return null; }
+        node.label.*
+    }
+
+    pub fn arity(*self, id: Idx<Tag>) -> ?usize {
+        let node? = self.nodes.value_ptr(id) else { return null; }
+        node.edges.len()
+    }
+
+    pub fn child(*self, id: Idx<Tag>, offset: usize) -> ?Idx<Tag> {
+        let node? = self.nodes.value_ptr(id) else { return null; }
+        node.edges.get(offset)
+    }
+}

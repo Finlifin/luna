@@ -1,0 +1,178 @@
+use index_vec.Idx;
+use std.hash.Hash;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.string.String;
+use std.sync.{Mutex, Send, Sync}
+use text.{FrozenStrings, StringInterner}
+use values.{FrozenInterner, Interner}
+
+-- Moving a table moves its values. Domain tags carry no runtime storage.
+-- A shared allocator is required even when the payload is protected by a mutex.
+impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+pub struct ConcurrentInterner
+where
+    T :- Eq + Hash + Send,
+    .Tag: Type = T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Send + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    table: Mutex<Interner<T, .Tag = Tag, .A = A, .allocator = allocator>>,
+}
+
+impl Send for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Sync for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        let inner = Interner<T, .Tag = Tag, .A = A, .allocator = alloc>.new();
+        Self { table: Mutex<Interner<T, .Tag = Tag, .A = A, .allocator = alloc>>.new(inner) }
+    }
+
+    pub fn len(*self) -> usize {
+        let guard = self.table.lock();
+        guard.as_ptr().len()
+    }
+
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+
+    pub fn try_intern(*self, value: T) -> !AllocErr Idx<Tag> {
+        let guard = self.table.lock();
+        guard.as_ptr().try_intern(value)
+    }
+
+    pub fn intern(*self, value: T) -> !DecideAllocErr(alloc) Idx<Tag> {
+        deliver_alloc<alloc>(self.try_intern(value))
+    }
+
+    pub fn lookup(*self, value: *T) -> ?Idx<Tag> {
+        let guard = self.table.lock();
+        guard.as_ptr().lookup(value)
+    }
+
+    pub fn resolve(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        let guard = self.table.lock();
+        guard.as_ptr().resolve(id)
+    }
+
+    pub fn resolve_cloned(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Clone,
+    {
+        let guard = self.table.lock();
+        guard.as_ptr().resolve_cloned(id)
+    }
+
+    pub fn freeze(self) -> FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc> {
+        self.table.into_inner().freeze()
+    }
+}
+
+pub struct ConcurrentStrings
+where
+    .Tag: Type = str,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Send + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    table: Mutex<StringInterner<.Tag = Tag, .A = A, .allocator = allocator>>,
+}
+
+impl Send for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Sync for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {
+    pub fn new() -> Self {
+        let inner = StringInterner<.Tag = Tag, .A = A, .allocator = alloc>.new();
+        Self { table: Mutex<StringInterner<.Tag = Tag, .A = A, .allocator = alloc>>.new(inner) }
+    }
+
+    pub fn len(*self) -> usize {
+        let guard = self.table.lock();
+        guard.as_ptr().len()
+    }
+
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+
+    pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag> {
+        let guard = self.table.lock();
+        guard.with_ref(|table| table.try_intern(text))
+    }
+
+    pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag> {
+        deliver_alloc<alloc>(self.try_intern(text))
+    }
+
+    pub fn lookup(*self, text: str) -> ?Idx<Tag> {
+        let guard = self.table.lock();
+        guard.as_ptr().lookup(text)
+    }
+
+    -- A borrowed view cannot outlive the lock. Return an independent string.
+    pub fn try_resolve_owned(*self, id: Idx<Tag>) -> !AllocErr ?String<.A = A, .allocator = alloc> {
+        let guard = self.table.lock();
+        let text? = guard.as_ptr().resolve(id) else { return null; }
+        String<.A = A, .allocator = alloc>.from_str(text)!
+    }
+
+    pub fn resolve_owned(*self, id: Idx<Tag>) -> !DecideAllocErr(alloc) ?String<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_resolve_owned(id))
+    }
+
+    pub fn freeze(self) -> FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> {
+        self.table.into_inner().freeze()
+    }
+}
+
+impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Sync,
+    Tag,
+    A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}

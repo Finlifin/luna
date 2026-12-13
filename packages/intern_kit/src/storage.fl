@@ -1,0 +1,100 @@
+use builtin.StepIterator;
+use index_vec.{Idx, IndexVec}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- Keep values dense. A slot only holds a compact typed ID. The cached hash
+-- filters probes before equality and allows rehashing without calling user code.
+struct Row where T {
+    hash: u64,
+    value: T,
+}
+
+struct Probe {
+    hash: u64,
+    slot: usize,
+}
+
+struct Storage where Tag, T, A :- Allocator, quote allocator: lift *A {
+    slots: Vec<?Idx<Tag>, .A = A, .allocator = allocator>,
+    rows: IndexVec<Tag, Row<T>, .A = A, .allocator = allocator>,
+}
+
+pure fn bucket(hash: u64, capacity: usize) -> usize {
+    (hash % capacity.as(u64)).as(usize)
+}
+
+pure fn advance(slot: usize, capacity: usize) -> usize {
+    if slot + 1usize == capacity { 0usize } else { slot + 1usize }
+}
+
+impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+    spec fn buffer(*self) -> MemoryView = self.rows.buffer();
+
+    fn new() -> Self {
+        Self { slots: Vec<?Idx<Tag>, .A = A, .allocator = alloc>.new(), rows: IndexVec<Tag, Row<T>, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn len(*self) -> usize = self.rows.len();
+
+    fn probe(*self, hash: u64) -> Probe {
+        let capacity = self.slots.len();
+        let first = if capacity == 0usize { 0usize } else { bucket(hash, capacity) }
+        Probe { hash: hash, slot: first }
+    }
+
+    fn next_candidate(*self, probe: *Probe) -> ?Idx<Tag> {
+        let capacity = self.slots.len();
+        return null while capacity == 0usize;
+        while self.slots.get_ref(probe.slot.*).unwrap().* is id? do {
+            probe.slot.* = advance(probe.slot.*, capacity);
+            return id while self.rows.get_ref(id).unwrap().hash.* == probe.hash.*;
+        }
+        null
+    }
+
+    fn vacant(*self, hash: u64) -> usize {
+        let capacity = self.slots.len();
+        var slot = bucket(hash, capacity);
+        while self.slots.get_ref(slot).unwrap().*.is_some() {
+            slot = advance(slot, capacity);
+        }
+        slot
+    }
+
+    fn grow(*self) -> !AllocErr void {
+        let old = self.slots.len();
+        let doubled? = old.checked_mul(2usize) else { return error AllocErr.InvalidLayout; }
+        let capacity = if old == 0usize { 8usize } else { doubled }
+        var blank = Vec<?Idx<Tag>, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
+        for i in 0usize..capacity {
+            blank.try_push(null)!;
+        }
+
+        -- All fallible work precedes the swap. At most three quarters of
+        -- the old slots were occupied, so every probe finds a vacant slot.
+        self.slots.* = blank;
+        var indices = self.rows.indices();
+        while indices.next() is id? do {
+            let hash = self.rows.get_ref(id).unwrap().hash.*;
+            let slot = self.vacant(hash);
+            self.slots.get_ref(slot).unwrap().* = id;
+        }
+    }
+
+    fn insert_new(*self, hash: u64, value: T) -> !AllocErr Idx<Tag> {
+        let capacity = self.slots.len();
+        if self.len() >= capacity - capacity / 4usize {
+            self.grow()!;
+        }
+        let slot = self.vacant(hash);
+        let id = self.rows.try_push(Row<T> { hash: hash, value: value })!;
+        self.slots.get_ref(slot).unwrap().* = id;
+        id
+    }
+
+    fn value_ptr(*self, id: Idx<Tag>) -> &self.buffer() ?*T {
+        let row? = self.rows.get_ref(id) else { return null; }
+        row.value
+    }
+}

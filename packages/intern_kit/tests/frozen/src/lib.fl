@@ -1,0 +1,8 @@
+use intern_kit.{Interner, StringInterner}
+
+test frozen_tables_have_no_insertion {
+    var names = StringInterner.new().freeze();
+    let _ = names.intern("unknown");
+    var values = Interner<u32>.new().freeze();
+    let _ = values.intern(7u32);
+}

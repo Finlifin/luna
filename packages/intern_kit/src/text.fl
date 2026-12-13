@@ -1,0 +1,102 @@
+use index_vec.Idx;
+use std.hash.rapid_hash_str;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.string.String;
+use storage.Storage;
+
+pub struct StringInterner
+where
+    .Tag: Type = str,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    table: FrozenStrings<.Tag = Tag, .A = A, .allocator = allocator>,
+}
+
+impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            table: FrozenStrings<
+                .Tag = Tag,
+                .A = A,
+                .allocator = alloc> { storage: Storage<Tag, String<.A = A, .allocator = alloc>, A, alloc>.new() },
+        }
+    }
+
+    pub fn len(*self) -> usize = self.table.len();
+    pub fn is_empty(*self) -> bool = self.table.is_empty();
+    pub fn lookup(*self, text: str) -> ?Idx<Tag> = self.table.lookup(text);
+    pub spec fn buffer(*self) -> MemoryView = self.table.buffer();
+
+    pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let hash = rapid_hash_str(text);
+        if self.table.find(hash, text) is id? do {
+            return id;
+        }
+        let owned = String<.A = A, .allocator = alloc>.from_str(text)!;
+        self.table.storage.insert_new(hash, owned)
+    }
+
+    pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_intern(text))
+    }
+
+    pub fn resolve(*self, id: Idx<Tag>) -> &self.buffer() ?str = self.table.resolve(id);
+
+    pub fn freeze(self) -> FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> = self.table;
+}
+
+pub struct FrozenStrings
+where
+    .Tag: Type = str,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    storage: Storage<Tag, String<.A = A, .allocator = allocator>, A, allocator>,
+}
+
+impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator, quote alloc: lift *A {
+    pub fn len(*self) -> usize = self.storage.len();
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+    pub spec fn buffer(*self) -> MemoryView = self.storage.buffer();
+
+    fn find(*self, hash: u64, text: str) -> ?Idx<Tag> {
+        var probe = self.storage.probe(hash);
+        while self.storage.next_candidate(probe.ref) is id? do {
+            return id while self.storage.value_ptr(id).unwrap().equals_str(text);
+        }
+        null
+    }
+
+    pub fn lookup(*self, text: str) -> ?Idx<Tag> {
+        self.find(rapid_hash_str(text), text)
+    }
+
+    pub fn resolve(*self, id: Idx<Tag>) -> &self.buffer() ?str {
+        let value? = self.storage.value_ptr(id) else { return null; }
+        value.as_str()
+    }
+}

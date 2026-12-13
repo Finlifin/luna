@@ -1,0 +1,19 @@
+use intern_kit.StringInterner;
+
+pub fn stale_name() -> u64 {
+    var names = StringInterner.new();
+    let id = names.intern("old");
+    let text = names.resolve(id).unwrap();
+    let _ = names.intern("new");
+    text.byte_length()
+}
+
+pub fn stale_name_try() -> u64 {
+    var names = StringInterner.new();
+    let id = names.intern("old");
+    let text = names.resolve(id).unwrap();
+    let _ = names.try_intern("new")! {
+        _ => return 0u64,
+    }
+    text.byte_length()
+}
