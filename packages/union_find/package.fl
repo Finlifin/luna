@@ -1,0 +1,12 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "union_find",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Disjoint sets, additive potential constraints and reversible union by size",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        rollback_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../rollback_kit" },
+    },
+}
