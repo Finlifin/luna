@@ -1,0 +1,4 @@
+pub use indices.{Idx, IndexRange}
+pub use primary.{IndexSlice, IndexVec}
+pub use secondary.SecondaryTable;
+use tests;

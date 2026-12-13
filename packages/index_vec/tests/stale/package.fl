@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.fixtures",
+    name: "stale",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: { index_vec: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../.." } },
+}

@@ -1,0 +1,202 @@
+use indices.{Idx, IndexRange}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+-- Subviews keep absolute IDs, including when sliced repeatedly.
+pub struct IndexSlice where Tag, T {
+    values: Slice<T>,
+    range: IndexRange<Tag>,
+}
+
+derive Copy, Clone for IndexSlice<Tag, T> where Tag, T;
+
+impl AsCell for IndexSlice<Tag, T> where Tag, T {
+    spec fn as_cell(self) -> MemoryView = self.values;
+}
+
+impl IndexSlice<Tag, T> where Tag, T {
+    pub fn from_slice(values: Slice<T>) -> &values ?Self {
+        let range? = IndexRange<Tag>.new(0usize, values.len()) else { return null; }
+        IndexSlice<Tag, T> { values: values, range: range }
+    }
+
+    pub fn as_slice(self) -> &self Slice<T> = self.values;
+    pub fn len(self) -> usize = self.range.len();
+    pub fn is_empty(self) -> bool = self.range.is_empty();
+    pub fn indices(self) -> IndexRange<Tag> = self.range;
+
+    pub fn get_ref(self, id: Idx<Tag>) -> &self ?*T {
+        let offset? = self.range.offset_of(id) else { return null; }
+        self.values.get_ref(offset)
+    }
+
+    pub fn get(self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        let offset? = self.range.offset_of(id) else { return null; }
+        self.values.get(offset)
+    }
+
+    pub fn slice(self, range: IndexRange<Tag>) -> &self ?Self {
+        let base = self.range.start();
+        return null while range.start() < base or range.end() > self.range.end();
+        let values? = self.values.slice(range.start() - base, range.end() - base) else { return null; }
+        IndexSlice<Tag, T> { values: values, range: range }
+    }
+}
+
+impl Index<Idx<Tag>> for IndexSlice<Tag, T> where Tag, T {
+    assoc Output: Type = T;
+
+    spec fn index_view(*self) -> MemoryView = self.values.*;
+    fn index(*self, id: Idx<Tag>) -> *T = self.*.get_ref(id).expect("index outside view");
+}
+
+impl IndexMut<Idx<Tag>> for IndexSlice<Tag, T> where Tag, T {
+    fn index_mut(*self, id: Idx<Tag>) -> *T = self.*.get_ref(id).expect("index outside view");
+}
+
+pub struct IndexVec
+where
+    Tag,
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    values: Vec<T, .A = A, .allocator = allocator>,
+}
+
+impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+    pub spec fn length(*self) -> usize = self.values.length();
+
+    pub spec fn cap(*self) -> usize {
+        let limit = u32.MAX.as(usize);
+        if Type.size_of(T) == 0usize or self.values.cap() > limit { limit } else { self.values.cap() }
+    }
+
+    pub spec fn at_view(*self, index: usize) -> MemoryView = self.values.at_view(index);
+    pub spec fn buffer(*self) -> MemoryView = self.values.buffer();
+
+    pub pure fn new() -> Self {
+        Self { values: Vec<T, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while capacity > u32.MAX.as(usize);
+        let values = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
+        Self { values: values }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(capacity))
+    }
+
+    pub fn len(*self) -> usize = self.values.len();
+
+    pub fn capacity(*self) -> usize {
+        let limit = u32.MAX.as(usize);
+        let capacity = self.values.capacity();
+        if capacity > limit { limit } else { capacity }
+    }
+
+    pub fn is_empty(*self) -> bool = self.values.is_empty();
+    pub fn next_id(*self) -> ?Idx<Tag> = Idx<Tag>.new(self.len());
+
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap additional <= self.cap() - self.length() => read(self),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        return error AllocErr.InvalidLayout while additional > u32.MAX.as(usize) - self.len();
+        self.values.try_reserve(additional)
+    }
+
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            case:within_cap additional <= self.cap() - self.length() => read(self),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        deliver_alloc<alloc>(self.try_reserve(additional))
+    }
+
+    pub fn try_push(*self, value: T) -> !AllocErr Idx<Tag>
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        let id? = self.next_id() else { return error AllocErr.InvalidLayout; }
+        self.values.try_push(value)!;
+        id
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) Idx<Tag>
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        deliver_alloc<alloc>(self.try_push(value))
+    }
+
+    pub fn get_ref(*self, id: Idx<Tag>) -> &self.buffer() ?*T = self.values.get_ref(id.index());
+
+    pub fn get(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        self.values.get(id.index())
+    }
+
+    pub fn replace(*self, id: Idx<Tag>, value: T) -> ?T = self.values.replace(id.index(), value);
+    pub fn indices(*self) -> IndexRange<Tag> = IndexRange<Tag>.new(0usize, self.len()).unwrap();
+
+    pub fn as_slice(*self) -> &self.buffer() IndexSlice<Tag, T> {
+        IndexSlice<Tag, T> { values: self.values.as_slice(), range: self.indices() }
+    }
+
+    pub fn slice(*self, range: IndexRange<Tag>) -> &self.buffer() ?IndexSlice<Tag, T> {
+        self.as_slice().slice(range)
+    }
+
+    pub fn into_vec(self) -> Vec<T, .A = A, .allocator = alloc> = self.values;
+}
+
+impl Index<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+    assoc Output: Type = T;
+
+    spec fn index_view(*self) -> MemoryView = self.buffer();
+    fn index(*self, id: Idx<Tag>) -> *T = self.get_ref(id).expect("index outside vector");
+}
+
+impl IndexMut<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+    fn index_mut(*self, id: Idx<Tag>) -> *T = self.get_ref(id).expect("index outside vector");
+}

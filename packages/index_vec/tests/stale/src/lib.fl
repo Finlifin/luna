@@ -1,0 +1,47 @@
+use index_vec.IndexVec;
+
+struct Node {}
+
+pub fn stale_after_push() -> u32 {
+    var rows = IndexVec<Node, u32>.with_capacity(1usize);
+    let id = rows.push(1u32);
+    let previous = rows.get_ref(id).unwrap();
+    let _ = rows.push(2u32);
+    previous.*
+}
+
+pub fn stale_after_reserve() -> u32 {
+    var rows = IndexVec<Node, u32>.with_capacity(1usize);
+    let id = rows.push(1u32);
+    let previous = rows.get_ref(id).unwrap();
+    rows.reserve(512usize);
+    previous.*
+}
+
+pub fn stale_after_try_push() -> u32 {
+    var rows = IndexVec<Node, u32>.with_capacity(1usize);
+    let id = rows.push(1u32);
+    let previous = rows.get_ref(id).unwrap();
+    let _ = rows.try_push(2u32)! {
+        _ => return 0u32,
+    }
+    previous.*
+}
+
+pub fn stale_after_try_reserve() -> u32 {
+    var rows = IndexVec<Node, u32>.with_capacity(1usize);
+    let id = rows.push(1u32);
+    let previous = rows.get_ref(id).unwrap();
+    rows.try_reserve(512usize)! {
+        _ => return 0u32,
+    }
+    previous.*
+}
+
+pub fn stale_slice() -> u32 {
+    var rows = IndexVec<Node, u32>.with_capacity(1usize);
+    let id = rows.push(1u32);
+    let borrowed = rows.as_slice();
+    rows.reserve(512usize);
+    borrowed.get(id).unwrap()
+}

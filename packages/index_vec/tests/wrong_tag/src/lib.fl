@@ -1,0 +1,14 @@
+use index_vec.IndexVec;
+
+struct Expr {}
+
+struct Pattern {}
+
+-- The first two positions are both zero. Their domains differ.
+test mixing_unrelated_tags {
+    var exprs = IndexVec<Expr, u32>.new();
+    var patterns = IndexVec<Pattern, u32>.new();
+    let expr = exprs.push(1u32);
+    let _ = patterns.push(2u32);
+    let _ = patterns.get(expr);
+}

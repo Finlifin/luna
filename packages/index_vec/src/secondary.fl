@@ -1,0 +1,71 @@
+use indices.Idx;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+-- A side table can lag the primary. Holes consume space, never IDs.
+pub struct SecondaryTable
+where
+    Tag,
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    slots: Vec<?T, .A = A, .allocator = allocator>,
+    occupied: usize,
+}
+
+impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
+    pub pure fn new() -> Self {
+        Self { slots: Vec<?T, .A = A, .allocator = alloc>.new(), occupied: 0usize }
+    }
+
+    pub fn len(*self) -> usize = self.occupied.*;
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+    pub fn slot_count(*self) -> usize = self.slots.len();
+
+    pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T {
+        let index = id.index();
+        if index >= self.slots.len() {
+            -- Complete all growth before publishing any holes.
+            self.slots.try_reserve(index + 1usize - self.slots.len())!;
+            while self.slots.len() < index {
+                self.slots.try_push(null)!;
+            }
+            self.slots.try_push(value)!;
+            self.occupied.* += 1usize;
+            return null;
+        }
+        let slot = self.slots.get_ref(index).unwrap();
+        slot.replace(value) match {
+            old? => old,
+            null => {
+                self.occupied.* += 1usize;
+                null
+            },
+        }
+    }
+
+    pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T {
+        deliver_alloc<alloc>(self.try_insert(id, value))
+    }
+
+    pub fn remove(*self, id: Idx<Tag>) -> ?T {
+        let slot? = self.slots.get_ref(id.index()) else { return null; }
+        let old? = slot.take() else { return null; }
+        self.occupied.* -= 1usize;
+        old
+    }
+
+    pub fn get(*self, id: Idx<Tag>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        self.slots.get(id.index()).flatten()
+    }
+
+    pub fn clear(*self) {
+        self.slots.clear();
+        self.occupied.* = 0usize;
+    }
+}

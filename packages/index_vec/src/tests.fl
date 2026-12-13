@@ -1,0 +1,195 @@
+use builtin.{DoubleEndedIterator, ExactSizeIterator, StepIterator, emit_item}
+use indices.{Idx, IndexRange}
+use primary.IndexVec;
+use secondary.SecondaryTable;
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use std.sync.thread;
+
+struct Nodes {}
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+test typed_rows {
+    var rows = IndexVec<Nodes, i32>.new();
+    let n = rows.push(10i32);
+    check(n.index() == 0usize);
+    check(rows.get(n).contains(10i32));
+    var table = SecondaryTable<Nodes, i32>.new();
+    check(table.insert(n, 100i32).is_none());
+    check(table.get(n).contains(100i32));
+    check(table.remove(n).contains(100i32));
+}
+
+test compact_index_domain {
+    check(Type.size_of(Idx<Nodes>) == 4usize);
+    check(Type.size_of(?Idx<Nodes>) == 4usize);
+    let bound = u32.MAX.as(usize);
+    check(Idx<Nodes>.new(bound).is_none());
+    let last = Idx<Nodes>.new(bound - 1usize).unwrap();
+    let tail = IndexRange<Nodes>.new(bound - 1usize, bound).unwrap();
+    check(tail.contains(last));
+    check(tail.at(0usize).contains(last));
+    check(tail.at(1usize).is_none());
+    check(tail.at(usize.MAX).is_none());
+    check(IndexRange<Nodes>.new(bound, bound).unwrap().is_empty());
+    check(IndexRange<Nodes>.new(2usize, 1usize).is_none());
+    var v = IndexVec<Nodes, usize>.new();
+    let first = v.push(44usize);
+    check(v.try_reserve(usize.MAX).contains_err(AllocErr.InvalidLayout));
+    check(v.get(first).contains(44usize));
+    check(v.get(last).is_none());
+}
+
+test views_preserve_absolute_indices {
+    var v = IndexVec<Nodes, usize>.with_capacity(8usize);
+    for i in 0usize..64usize {
+        let expected = v.next_id().unwrap();
+        check(v.push(i) == expected);
+    }
+    let range = IndexRange<Nodes>.new(10usize, 50usize).unwrap();
+    let view = v.slice(range).unwrap();
+    check(view.len() == 40usize);
+    let first = range.at(0usize).unwrap();
+    check(view.get(first).contains(10usize));
+    check(view.get(Idx<Nodes>.new(9usize).unwrap()).is_none());
+    check(view.get(Idx<Nodes>.new(50usize).unwrap()).is_none());
+    check(view.slice(IndexRange<Nodes>.new(9usize, 12usize).unwrap()).is_none());
+    check(view.slice(IndexRange<Nodes>.new(50usize, 50usize).unwrap()).unwrap().is_empty());
+    let nested = view.slice(IndexRange<Nodes>.new(25usize, 30usize).unwrap()).unwrap();
+    var sum = 0usize;
+    var ids = nested.indices();
+    while ids.next() is id? do {
+        sum += nested[id].*;
+    }
+    check(sum == 135usize);
+    view[first].* = 99usize;
+    check(v[first].* == 99usize);
+    v[first].* = 100usize;
+    check(v.replace(first, 110usize).contains(100usize));
+    check(v.into_vec().get(10usize).contains(110usize));
+}
+
+test secondary_holes_and_updates {
+    var table = SecondaryTable<Nodes, u32>.new();
+    let high = Idx<Nodes>.new(107usize).unwrap();
+    let low = Idx<Nodes>.new(2usize).unwrap();
+    check(table.insert(high, 3u32).is_none());
+    check(table.slot_count() == 108usize);
+    check(table.len() == 1usize);
+    check(table.get(low).is_none());
+    check(table.remove(low).is_none());
+    check(table.insert(low, 9u32).is_none());
+    check(table.insert(low, 6u32).contains(9u32));
+    check(table.len() == 2usize);
+    check(table.remove(low).contains(6u32));
+    check(table.remove(low).is_none());
+    check(table.len() == 1usize);
+    check(table.get(high).contains(3u32));
+    table.clear();
+    check(table.is_empty());
+    check(table.get(high).is_none());
+}
+
+struct Owned {
+    counter: *usize,
+}
+
+impl Drop for Owned {
+    fn drop(*self) {
+        self.counter.*.* += 1usize;
+    }
+}
+
+test affine_rows_drop_once {
+    var dropped = 0usize;
+    do {
+        var rows = IndexVec<Nodes, Owned>.new();
+        let n = rows.push(Owned { counter: dropped.ref });
+        var side = SecondaryTable<Nodes, Owned>.new();
+        let _ = side.insert(n, Owned { counter: dropped.ref });
+        let _ = side.insert(n, Owned { counter: dropped.ref });
+        check(dropped == 1usize);
+        let _ = side.remove(n);
+        check(dropped == 2usize);
+        let _ = side.insert(n, Owned { counter: dropped.ref });
+        check(rows.get_ref(n).is_some());
+    }
+    check(dropped == 4usize);
+}
+
+test recoverable_growth_failure {
+    let layout? = Layout.new(256, 8) else { std.process.abort(); }
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The stack array is aligned for u64 and outlives every allocation in this scope.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var rows = IndexVec<Nodes, u64, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        var side = SecondaryTable<Nodes, u64, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        let first = rows.push(8u64)! {
+            _ => std.process.abort(),
+        }
+        let _ = side.insert(first, 20u64)! {
+            _ => std.process.abort(),
+        }
+        check(rows.reserve(512usize) matches error AllocErr.OutOfMemory);
+        let future = Idx<Nodes>.new(512usize).unwrap();
+        check(side.insert(future, 1u64) matches error AllocErr.OutOfMemory);
+        check(side.get(first).contains(20u64));
+        check(side.slot_count() == 1usize);
+        check(rows.get(first).contains(8u64));
+        check(rows.next_id().unwrap().index() == 1usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test alternating_range_ends {
+    var range = IndexRange<Nodes>.new(40usize, 43usize).unwrap();
+    check(range.exact_len() == 3usize);
+    check(range.next_back().unwrap().index() == 42usize);
+    check(range.next().unwrap().index() == 40usize);
+    check(range.exact_len() == 1usize);
+    check(range.next_back().unwrap().index() == 41usize);
+    check(range.next_back().is_none());
+    check(range.next().is_none());
+    check(range.exact_len() == 0usize);
+}
+
+test projected_iteration {
+    let range = IndexRange<Nodes>.new(4usize, 9usize).unwrap();
+    var sum = 0usize;
+    let total = sum.ref;
+    range.iterate()# {
+        emit_item(id) => {
+            total.* += id.index();
+        },
+    }
+    check(sum == 30usize);
+}
+
+test worker_returns_typed_index {
+    let range = IndexRange<Nodes>.new(42usize, 66usize).unwrap();
+    let handle = thread.spawn(|| -> Idx<Nodes> { range.at(1usize).unwrap() })! {
+        _ => std.process.abort(),
+    }
+    let id = handle.join()! {
+        _ => std.process.abort(),
+    }
+    check(id == Idx<Nodes>.new(43usize).unwrap());
+}
+
+test zero_sized_rows_respect_typed_capacity {
+    var rows = IndexVec<Nodes, Nodes>.new();
+    check(rows.capacity() == u32.MAX.as(usize));
+    let first = rows.push(Nodes {});
+    let second = rows.push(Nodes {});
+    check(first != second);
+    check(rows.len() == 2usize);
+    check(rows.try_reserve(u32.MAX.as(usize)).contains_err(AllocErr.InvalidLayout));
+}

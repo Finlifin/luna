@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "index_vec",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Typed dense indices, append-only vectors, absolute range views and secondary tables",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

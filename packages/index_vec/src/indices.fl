@@ -1,0 +1,105 @@
+use builtin.{DoubleEndedIterator, ExactSizeIterator, FusedIterator, StepIterator, emit_item}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+-- A tag names an index domain. No value of the tag is stored.
+pub struct Idx where Tag {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Idx<Tag> where Tag;
+
+-- Sending an integer position does not transfer or borrow a table.
+impl Send for Idx<Tag> where Tag {}
+
+impl Sync for Idx<Tag> where Tag {}
+
+impl OptionCase for Idx<Tag> where Tag {
+    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = Idx<Tag> { raw: u32.MAX }
+}
+
+impl Idx<Tag> where Tag {
+    pub pure fn new(index: usize) -> ?Self {
+        return null while index >= u32.MAX.as(usize);
+        Idx<Tag> { raw: index.as(u32) }
+    }
+
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+-- Half-open. The end may sit one past the last representable ID.
+pub struct IndexRange where Tag {
+    lower: u32,
+    upper: u32,
+}
+
+derive Clone, Copy, Eq, Debug for IndexRange<Tag> where Tag;
+
+impl Send for IndexRange<Tag> where Tag {}
+
+impl Sync for IndexRange<Tag> where Tag {}
+
+impl IndexRange<Tag> where Tag {
+    pub pure fn new(start: usize, end: usize) -> ?Self {
+        return null while start > end or end > u32.MAX.as(usize);
+        IndexRange<Tag> { lower: start.as(u32), upper: end.as(u32) }
+    }
+
+    pub pure fn start(self) -> usize = self.lower.as(usize);
+    pub pure fn end(self) -> usize = self.upper.as(usize);
+    pub pure fn len(self) -> usize = self.end() - self.start();
+    pub pure fn is_empty(self) -> bool = self.lower == self.upper;
+
+    pub pure fn contains(self, id: Idx<Tag>) -> bool {
+        self.lower <= id.raw and id.raw < self.upper
+    }
+
+    pub pure fn at(self, offset: usize) -> ?Idx<Tag> {
+        return null while offset >= self.len();
+        Idx<Tag>.new(self.start() + offset)
+    }
+
+    pub pure fn offset_of(self, id: Idx<Tag>) -> ?usize {
+        return null while not self.contains(id);
+        id.index() - self.start()
+    }
+}
+
+impl Iterator for IndexRange<Tag> where Tag {
+    assoc Item: Type = Idx<Tag>;
+
+    inline fn iterate(self) -> #emit_item<Idx<Tag>> void {
+        for raw in self.lower..self.upper {
+            emit_item(Idx<Tag> { raw: raw })#;
+        }
+    }
+}
+
+impl StepIterator for IndexRange<Tag> where Tag {
+    fn next(*self) -> ?Idx<Tag> {
+        return null while self.*.is_empty();
+        let id = Idx<Tag> { raw: self.lower.* }
+        self.lower.* += 1u32;
+        id
+    }
+
+    fn size_hint(*self) -> Tuple<usize, ?usize> {
+        let remaining = self.*.len();
+        (remaining, remaining)
+    }
+}
+
+impl DoubleEndedIterator for IndexRange<Tag> where Tag {
+    fn next_back(*self) -> ?Idx<Tag> {
+        return null while self.*.is_empty();
+        self.upper.* -= 1u32;
+        Idx<Tag> { raw: self.upper.* }
+    }
+}
+
+impl ExactSizeIterator for IndexRange<Tag> where Tag {
+    fn exact_len(*self) -> usize = self.*.len();
+}
+
+impl FusedIterator for IndexRange<Tag> where Tag {}
