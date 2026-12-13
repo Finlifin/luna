@@ -14,13 +14,11 @@ pure fn bnot(a: u64) -> u64 {
 }
 
 -- ── Raw-Pointer & SIMD Byte Helpers ──────────────────────────────────────────
-
 pub fn str_raw_addr(text: str) -> usize {
-    if text.byte_length() == 0u64 {
-        return 0usize;
-    }
-    var local_s = text;
-    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
+    return 0usize while text.is_empty();
+
+    -- The caller keeps the text alive for the duration of the byte scan.
+    unsafe { builtin.mem.ptr_addr(text.ptr()) }
 }
 
 pub fn slice_u8_addr(s: Slice<u8>) -> usize {
@@ -36,9 +34,11 @@ pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
 
 pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
     var i: usize = 0;
-    while i + 8 <= len {
-        let wa = builtin.mem.raw_read(u64, a_addr.wrapping_add(i));
-        let wb = builtin.mem.raw_read(u64, b_addr.wrapping_add(i));
+
+    -- The start of a substring has no word alignment guarantee.
+    while len - i >= 8usize {
+        let wa = builtin.mem.raw_read_unaligned(u64, a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read_unaligned(u64, b_addr.wrapping_add(i));
         if wa != wb {
             return false;
         }
@@ -57,7 +57,7 @@ pub fn find_byte_from_simd(addr: usize, len: usize, start: usize, needle: u8) ->
     if start >= len {
         return len;
     }
-    let off = unsafe { simd.bytes.find_byte(addr.wrapping_add(start), len - start, needle) };
+    let off = unsafe { simd.bytes.find_byte(addr.wrapping_add(start), len - start, needle) }
     start + off
 }
 
@@ -70,7 +70,6 @@ pub fn has_slash_in_range(addr: usize, start: usize, end: usize) -> bool {
 }
 
 -- ── 256-bit ByteClass ────────────────────────────────────────────────────────
-
 pub struct ByteClass {
     w0: u64,
     w1: u64,
@@ -127,12 +126,7 @@ impl ByteClass {
     }
 
     pub pure fn invert(self) -> Self {
-        ByteClass {
-            w0: bnot(self.w0),
-            w1: bnot(self.w1),
-            w2: bnot(self.w2),
-            w3: bnot(self.w3),
-        }
+        ByteClass { w0: bnot(self.w0), w1: bnot(self.w1), w2: bnot(self.w2), w3: bnot(self.w3) }
     }
 
     pub pure fn contains(self, b: u8) -> bool {
@@ -147,7 +141,7 @@ impl ByteClass {
             self.w2
         } else {
             self.w3
-        };
+        }
         band(w, mask) != 0
     }
 }

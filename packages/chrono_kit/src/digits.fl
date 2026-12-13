@@ -1,34 +1,21 @@
-use std.prelude.*;
 use datetime.DateTimeErr;
+use std.prelude.*;
 
 {-
     Fast branchless fixed-width decimal parsing & 2-digit/4-digit LUT formatting
     primitives for RFC 3339 and ISO-8601 timestamps. Uses direct raw-pointer reads
     and unaligned 16-bit LUT stores with zero heap allocations.
 -}
+const DIGITS_200: str =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
-const DIGITS_200: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+static POW10_U32: Array<u32, 10usize> = [1u32, 10u32, 100u32, 1000u32, 10000u32, 100000u32, 1000000u32, 10000000u32, 100000000u32, 1000000000u32];
 
-static POW10_U32: Array<u32, 10usize> = [
-    1u32,
-    10u32,
-    100u32,
-    1000u32,
-    10000u32,
-    100000u32,
-    1000000u32,
-    10000000u32,
-    100000000u32,
-    1000000000u32,
-];
-
-{- Zero-cost raw data address extraction from a Flurry `str` (`{ ptr, i64 }`). -}
 pub fn str_raw_addr(text: str) -> usize {
-    if text.byte_length() == 0u64 {
-        return 0usize;
-    }
-    var local_s = text;
-    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
+    return 0usize while text.is_empty();
+
+    -- The caller keeps the text alive for the duration of the byte scan.
+    unsafe { builtin.mem.ptr_addr(text.ptr()) }
 }
 
 {-
@@ -57,7 +44,9 @@ pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32
     if d0 > 9u8 or d1 > 9u8 or d2 > 9u8 or d3 > 9u8 {
         return error DateTimeErr.ParseFailed;
     }
-    d0.as(u32).wrapping_mul(1000u32)
+    d0
+        .as(u32)
+        .wrapping_mul(1000u32)
         .wrapping_add(d1.as(u32).wrapping_mul(100u32))
         .wrapping_add(d2.as(u32).wrapping_mul(10u32))
         .wrapping_add(d3.as(u32))
@@ -68,11 +57,7 @@ pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32
     Returns `(nanoseconds, next_pos)` with zero divisions inside the loop.
     Safety: caller guarantees `start <= len` and `base` has `len` readable bytes.
 -}
-pub unsafe fn parse_frac_nanos_raw(
-    base: usize,
-    start: usize,
-    len: usize,
-) -> !DateTimeErr Tuple<u32, usize> {
+pub unsafe fn parse_frac_nanos_raw(base: usize, start: usize, len: usize) -> !DateTimeErr Tuple<u32, usize> {
     var pos = start;
     var acc: u32 = 0u32;
     var digits: usize = 0usize;
@@ -129,6 +114,7 @@ pub unsafe fn write_frac_nanos_raw(dst: usize, nanos: u32, digits: u8) -> usize 
         return 0usize;
     }
     builtin.mem.raw_write(dst, 46u8); -- '.'
+
     -- Render all 9 digits into `dst + 1..dst + 10` using 4-digit/2-digit LUT writes,
     -- then return `1 + digits` so the caller slices the exact prefix without per-digit divisions.
     let top1 = nanos / 100000000;

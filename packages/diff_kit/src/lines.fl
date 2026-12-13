@@ -1,14 +1,13 @@
-use std.mem.{AllocErr, Allocator};
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
 
 pub fn str_raw_addr(text: str) -> usize {
-    if text.byte_length() == 0u64 {
-        return 0usize;
-    }
-    var local_s = text;
-    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
+    return 0usize while text.is_empty();
+
+    -- The caller keeps the text alive for the duration of the byte scan.
+    unsafe { builtin.mem.ptr_addr(text.ptr()) }
 }
 
 pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
@@ -18,9 +17,11 @@ pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
 -- SWAR 8-byte word comparison + scalar tail.
 pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
     var i: usize = 0;
-    while i + 8 <= len {
-        let wa = builtin.mem.raw_read(u64, a_addr.wrapping_add(i));
-        let wb = builtin.mem.raw_read(u64, b_addr.wrapping_add(i));
+
+    -- The start of a substring has no word alignment guarantee.
+    while len - i >= 8usize {
+        let wa = builtin.mem.raw_read_unaligned(u64, a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read_unaligned(u64, b_addr.wrapping_add(i));
         if wa != wb {
             return false;
         }
@@ -80,11 +81,7 @@ impl LineSpan {
     }
 
     pub pure fn len(self) -> usize {
-        if self.end >= self.start {
-            self.end - self.start
-        } else {
-            0usize
-        }
+        if self.end >= self.start { self.end - self.start } else { 0usize }
     }
 
     pub pure fn as_str(self, text: str) -> &text str {
@@ -102,12 +99,7 @@ pub struct HashedLine {
 
 derive Copy, Clone, Eq for HashedLine;
 
-pub fn span_equals_bytes(
-    a_text: str,
-    a_span: LineSpan,
-    b_text: str,
-    b_span: LineSpan,
-) -> bool {
+pub fn span_equals_bytes(a_text: str, a_span: LineSpan, b_text: str, b_span: LineSpan) -> bool {
     let alen = a_span.end - a_span.start;
     if alen != b_span.end - b_span.start {
         return false;
@@ -115,21 +107,10 @@ pub fn span_equals_bytes(
     if alen == 0 {
         return true;
     }
-    unsafe {
-        bytes_eq_raw(
-            str_raw_addr(a_text).wrapping_add(a_span.start),
-            str_raw_addr(b_text).wrapping_add(b_span.start),
-            alen,
-        )
-    }
+    unsafe { bytes_eq_raw(str_raw_addr(a_text).wrapping_add(a_span.start), str_raw_addr(b_text).wrapping_add(b_span.start), alen) }
 }
 
-pub fn hashed_line_equals(
-    a_addr: usize,
-    a: HashedLine,
-    b_addr: usize,
-    b: HashedLine,
-) -> bool {
+pub fn hashed_line_equals(a_addr: usize, a: HashedLine, b_addr: usize, b: HashedLine) -> bool {
     if a.hash != b.hash {
         return false;
     }
@@ -140,18 +121,10 @@ pub fn hashed_line_equals(
     if alen == 0 {
         return true;
     }
-    unsafe {
-        bytes_eq_raw(
-            a_addr.wrapping_add(a.span.start),
-            b_addr.wrapping_add(b.span.start),
-            alen,
-        )
-    }
+    unsafe { bytes_eq_raw(a_addr.wrapping_add(a.span.start), b_addr.wrapping_add(b.span.start), alen) }
 }
 
-pub fn split_line_spans_raw(
-    text: str,
-) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
+pub fn split_line_spans_raw(text: str) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
 where
     A: Type,
     requires A :- Allocator,
@@ -179,9 +152,7 @@ where
     (spans, has_trailing_nl)
 }
 
-pub fn split_hashed_lines_raw(
-    text: str,
-) -> !AllocErr Tuple<Vec<HashedLine, .A = A, .allocator = alloc>, bool>
+pub fn split_hashed_lines_raw(text: str) -> !AllocErr Tuple<Vec<HashedLine, .A = A, .allocator = alloc>, bool>
 where
     A: Type,
     requires A :- Allocator,
@@ -197,12 +168,9 @@ where
     var h: u64 = 14695981039346656037u64;
     var i: usize = 0;
     while i < len {
-        let b = unsafe { read_byte_raw(addr, i) };
+        let b = unsafe { read_byte_raw(addr, i) }
         if b == 10 {
-            lines.ref.push(HashedLine {
-                span: LineSpan { start: line_start, end: i },
-                hash: h,
-            })!;
+            lines.ref.push(HashedLine { span: LineSpan { start: line_start, end: i }, hash: h })!;
             line_start = i + 1;
             h = 14695981039346656037u64;
         } else {
@@ -213,19 +181,13 @@ where
     }
     let has_trailing_nl = unsafe { read_byte_raw(addr, len - 1) } == 10;
     if not has_trailing_nl {
-        lines.ref.push(HashedLine {
-            span: LineSpan { start: line_start, end: len },
-            hash: h,
-        })!;
+        lines.ref.push(HashedLine { span: LineSpan { start: line_start, end: len }, hash: h })!;
     }
     (lines, has_trailing_nl)
 }
 
 -- Zero-heap-allocation decimal integer formatting using a fixed stack buffer.
-pub fn push_usize_decimal(
-    out: *String<.A = A, .allocator = alloc>,
-    value: usize,
-) -> !AllocErr void
+pub fn push_usize_decimal(out: *String<.A = A, .allocator = alloc>, value: usize) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -236,11 +198,13 @@ where
         return;
     }
     var buf = Array<u8, 24>.from_repeat(0u8);
-    let base = unsafe { buf.ref.as_mut_ptr() };
+    let base = unsafe { buf.ref.as_mut_ptr() }
     var cnt: usize = 0;
     var n = value;
     while n > 0 {
-        unsafe { builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        unsafe {
+            builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8));
+        }
         cnt = cnt + 1;
         n = n / 10;
     }
@@ -250,7 +214,7 @@ where
         let ch = DIGITS_10.slice(d, d + 1) match {
             s? => s,
             null => "0",
-        };
+        }
         out.push_str(ch)!;
     }
 }
