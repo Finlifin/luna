@@ -572,6 +572,8 @@ pub enum CleanupAction {
     DropPartialField = 4,
     /// Unconditional reverse-order drop at scope / block / function exit.
     ScopeExitDrop = 5,
+    /// Restore the prior stack pool before destroying the installed pool.
+    RestoreStackPool = 9,
 }
 
 impl CleanupAction {
@@ -584,6 +586,7 @@ impl CleanupAction {
             3 => Some(Self::ClearDropFlag),
             4 => Some(Self::DropPartialField),
             5 => Some(Self::ScopeExitDrop),
+            9 => Some(Self::RestoreStackPool),
             _ => None,
         }
     }
@@ -596,6 +599,7 @@ impl CleanupAction {
             Self::ClearDropFlag => "clear-drop-flag",
             Self::DropPartialField => "drop-partial-field",
             Self::ScopeExitDrop => "scope-exit-drop",
+            Self::RestoreStackPool => "restore-stack-pool",
         }
     }
 }

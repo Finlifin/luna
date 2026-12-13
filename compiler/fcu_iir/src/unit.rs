@@ -792,6 +792,8 @@ pub enum CleanupActionKind {
     DropTraitObject = 7,
     /// Variant-switched enum cleanup.
     SwitchVariant = 8,
+    /// Restore the prior stack pool before destroying the installed pool.
+    RestoreStackPool = 9,
 }
 
 impl CleanupActionKind {
@@ -804,6 +806,7 @@ impl CleanupActionKind {
             3 => Some(Self::ClearDropFlag),
             4 => Some(Self::DropPartialField),
             5 => Some(Self::ScopeExitDrop),
+            9 => Some(Self::RestoreStackPool),
             6 => Some(Self::Release),
             7 => Some(Self::DropTraitObject),
             8 => Some(Self::SwitchVariant),
@@ -820,6 +823,7 @@ impl CleanupActionKind {
             Self::ClearDropFlag => "clear-drop-flag",
             Self::DropPartialField => "drop-partial-field",
             Self::ScopeExitDrop => "scope-exit-drop",
+            Self::RestoreStackPool => "restore-stack-pool",
             Self::Release => "release",
             Self::DropTraitObject => "drop-trait-object",
             Self::SwitchVariant => "switch-variant",

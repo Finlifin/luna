@@ -2620,6 +2620,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     "before leaving scope",
                 );
             }
+            if self.body.locals[idx]
+                .flags
+                .contains(LocalFlags::STACK_POOL_GUARD)
+            {
+                if matches!(state.locals[idx].state, InitState::Live) {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::RestoreStackPool, local, ty);
+                }
+                continue;
+            }
             if !self.local_needs_drop[idx] {
                 continue;
             }
@@ -2802,6 +2811,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         return_expr,
                         "before returning",
                     );
+                }
+                if self.body.locals[idx]
+                    .flags
+                    .contains(LocalFlags::STACK_POOL_GUARD)
+                {
+                    if matches!(state.locals[idx].state, InitState::Live) {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::RestoreStackPool,
+                            local,
+                            ty,
+                        );
+                    }
+                    continue;
                 }
                 if !self.local_needs_drop[idx] {
                     continue;
