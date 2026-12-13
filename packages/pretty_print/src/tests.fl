@@ -1,0 +1,59 @@
+use layout.{Doc, Docs, LayoutErr}
+use std.prelude.*;
+
+fn expect(d: *Docs<>, doc: Doc, width: usize, text: str) {
+    let got = d.render(doc, width)! {
+        _ => std.process.abort(),
+    }
+    assumes got.equals_str(text);
+}
+
+test grouped_sexpr {
+    var d = Docs<>.new();
+    let a = d.text("水");
+    let b = d.text("x");
+    let pair = [a, b];
+    let expr = d.sexpr(pair.as_slice());
+    expect(d.ref, expr, 6usize, "(水 x)");
+    expect(d.ref, expr, 5usize, "(水\n x)");
+    let nested = [b, expr];
+    expect(d.ref, d.sexpr(nested.as_slice()), 8usize, "(x\n (水 x))");
+}
+
+test suffix_and_line_modes {
+    var d = Docs<>.new();
+    let a = d.text("a");
+    let b = d.text("b");
+    let soft = d.soft_line();
+    let hard = d.hard_line();
+    expect(d.ref, d.group(d.line()), 1usize, " ");
+    let part = d.group(d.concat(a, d.concat(soft, b)));
+    let doc = d.nest(2usize, d.concat(part, b));
+    expect(d.ref, doc, 3usize, "abb");
+    expect(d.ref, doc, 2usize, "a\n  bb");
+    expect(d.ref, d.group(d.concat(a, d.concat(hard, b))), 80usize, "a\nb");
+    expect(d.ref, d.nest(2usize, d.text("a\nb")), 0usize, "a\n  b");
+    assumes d.render(Doc { index: usize.MAX }, 10usize) matches error LayoutErr.UnknownDoc;
+}
+
+test quoted_atom_and_blank_lines {
+    var d = Docs<>.new();
+    expect(d.ref, d.quoted("a\n\""), 80usize, "\"a\\n\\\"\"");
+    expect(d.ref, d.nest(3usize, d.text("a\n\nb\n")), 1usize, "a\n\n   b\n");
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test document_oom {
+    var bytes = Array<u64, 4>.from_repeat(0u64);
+    let layout? = Layout.new(32u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var d = Docs<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        assumes d.text("owned") matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
