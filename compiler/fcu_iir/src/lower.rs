@@ -3813,6 +3813,25 @@ impl<'a> UnitLowerer<'a> {
                                 }
                             }
                         }
+                    } else if bname == "tuple_elem_ptr" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(base_e), Some(idx_e)) = (inp_it.next(), inp_it.next()) {
+                            let v = self.lower_expr(base_e)?;
+                            let elem_idx = self.extract_comptime_arg_term(idx_e).and_then(|t| {
+                                match self.fcu.pool.view(t) {
+                                    TermData::ValInt(bi) => bi.to_u64().map(|x| x as u32),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(fidx) = elem_idx {
+                                return Ok(self.unit.push_inst(
+                                    IirOp::PtrAnonField,
+                                    pack2(v.0, fidx),
+                                    ty,
+                                    span,
+                                ));
+                            }
+                        }
                     } else if bname == "tuple_append" {
                         let mut inp_it = inputs.iter();
                         if let (Some(tup_e), Some(elem_e)) = (inp_it.next(), inp_it.next()) {

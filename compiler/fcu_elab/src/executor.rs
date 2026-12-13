@@ -235,6 +235,68 @@ impl FcuElabExecutor {
             }
         }
     }
+
+    /// Evaluate an already-specialized `comptime fn` `BodyIr` on `ComptimeVm` and commit
+    /// any synthesized definitions into `Fcu`.
+    pub fn eval_comptime_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        body: &Arc<body_ir::BodyIr>,
+        args: &[VmVal],
+    ) -> ElabResult<TermId> {
+        let unit = pt.active_unit;
+        let meta = pt.fcu.decls.meta(decl).copied();
+        let pkg = meta.map_or(PackageId(0), |m| m.pkg);
+        let file = meta.map_or(FileId(0), |m| m.file);
+        let module = meta.map_or(ModuleId(0), |m| m.module);
+
+        let mut staged = StagedSynthDefs::new(unit, pkg, file, module);
+        let mut diags = Vec::new();
+        let res = {
+            let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                unit,
+                VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            );
+            vm.eval_body(body, args)
+        };
+        match res {
+            Ok(term) => {
+                let commit = staged.commit_to_fcu(pt.fcu, pt.tid);
+                let committed_term = if commit.staged_to_committed.is_empty() {
+                    term
+                } else {
+                    remap_staged_decls_in_term(
+                        &pt.fcu.pool,
+                        pt.tid,
+                        term,
+                        &commit.staged_to_committed,
+                    )
+                };
+                Ok(committed_term)
+            }
+            Err(vm_err) => {
+                let decl_name = crate::type_display::format_decl_name(pt.fcu, decl);
+                let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
+                let span = self
+                    .load_decl_hir(pt.fcu, decl)
+                    .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file,
+                    span,
+                    Severity::Error,
+                    Some(2502),
+                    format!("comptime call to `{decl_name}` failed: {err_msg}"),
+                );
+                Err(ElabError::Failed(diag))
+            }
+        }
+    }
 }
 
 impl UnitExecutor for FcuElabExecutor {
@@ -245,6 +307,10 @@ impl UnitExecutor for FcuElabExecutor {
         type_args: &[TermId],
     ) -> ElabResult<Option<Arc<body_ir::BodyIr>>> {
         self.elaborate_specialized_fn_body(pt, decl, type_args, false)
+    }
+
+    fn normalize_term(&self, pt: &mut PerThread<'_>, term: TermId) -> TermId {
+        crate::sigs::normalize_deferred_error_result(self, pt, term)
     }
 
     fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
@@ -1263,6 +1329,26 @@ impl FcuElabExecutor {
                     }
                     _ => {}
                 }
+            }
+        }
+        // Seed `elab.ptc` from HIR `requires` predicates on both the enclosing impl/trait/deriver
+        // and the function itself (e.g. `requires Type.predicates.is_tuple(Tup)` -> `HasKind(Tup, Tuple)`).
+        let parent_constraints: &[crate::hir_repr::OwnedClauseConstraint] = parent_item
+            .map(|pi| match &pi.kind {
+                OwnedItemKind::Impl(imp) => imp.clause_constraints.as_slice(),
+                OwnedItemKind::Trait(tr) => tr.clause_constraints.as_slice(),
+                OwnedItemKind::Deriver {
+                    clause_constraints, ..
+                } => clause_constraints.as_slice(),
+                _ => &[],
+            })
+            .unwrap_or(&[]);
+        for cc in parent_constraints
+            .iter()
+            .chain(fn_sig.clause_constraints.iter())
+        {
+            if let crate::hir_repr::OwnedClauseConstraintKind::Requires(req_expr) = cc.kind {
+                crate::exprs::apply_occurrence_refinement(self, &mut elab, &file, req_expr, true);
             }
         }
         // Seed enclosing trait / impl self capability into `elab.capabilities`.

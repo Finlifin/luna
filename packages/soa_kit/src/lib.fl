@@ -5,15 +5,15 @@
     1. `SoaVec<T, .A, quote .allocator>` (for `struct` types via `derive SoaRecord`):
        Stores every struct field in its own contiguous, aligned column array
        inside a single heap block, with named typed column slices (`col(.x)`).
-    2. `SoaTupleVec<Tup, ARITY, .A, quote .allocator>` & `StructOfTuple<...Ts>()`:
-       Dedicated Tuple SoA container storing each tuple slot in its own
-       contiguous column array with clean positional index-based column access
-       (`col<0>()`, `col<1>()`, ...).
+    2. `SoaTupleVec<Tup, .A, quote .allocator>` & `StructOfTuple<...Ts>()`:
+       Dedicated arbitrary-arity Tuple SoA container storing each tuple slot in
+       its own contiguous column array with positional `comptime index: usize`
+       column access (`col(0)`, `col_get(1, row)`, `col_set(1, row, val)`).
 -}
 pub use bench.{HotColdRow, LocalityBenchResult, benchmark_aos_vs_soa}
 pub use record.{SoaRecord, by_fields}
 pub use soa_struct.SoaVec;
 pub use soa_tuple.{SoaTuple, SoaTupleVec}
-pub use tuple_schema.{SoaTupleRecord, StructOfTuple, StructOfTupleSlices, TupleCol}
+pub use tuple_schema.{StructOfTuple, StructOfTupleSlices}
 
 use tests;

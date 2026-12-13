@@ -9680,7 +9680,10 @@ fn elaborate_call_expr(
             // where `requires T :- JsonDecode`): resolve associated methods on bounded traits!
             let mut rigid_self_override: Option<TermId> = None;
             if target_method.is_none()
-                && matches!(elab.pool().view(target_ty), TermData::Rigid { .. })
+                && matches!(
+                    elab.pool().view(target_ty),
+                    TermData::Rigid { .. } | TermData::Bound { .. } | TermData::Hole { .. }
+                )
             {
                 if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
                     let rigids: SmallVec<[TermId; 8]> =
@@ -9705,6 +9708,31 @@ fn elaborate_call_expr(
                                     break;
                                 }
                             }
+                        }
+                    }
+                }
+                if target_method.is_none() {
+                    let is_tuple_by_ptc = {
+                        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                        elab.ptc.entails(
+                            &mut world,
+                            &Formula::has_kind(target_ty, fcu_ptc::TypeKind::Tuple),
+                            PtcBudget::default(),
+                        ) == QueryOutcome::Valid
+                    };
+                    if is_tuple_by_ptc
+                        && let Some(tuple_decl) =
+                            crate::sigs::lookup_builtin_tuple_decl(elab.pt.fcu, elab.tid())
+                    {
+                        let tuple_head = fcu::TypeHeadKey::normal_form(tuple_decl);
+                        let tuple_candidates = crate::sigs::lookup_inherent_for_head(
+                            elab.pt.fcu,
+                            elab.tid(),
+                            tuple_head,
+                            method_sym,
+                        );
+                        if let Some(&m) = tuple_candidates.first() {
+                            target_method = Some(m);
                         }
                     }
                 }
@@ -9768,8 +9796,9 @@ fn elaborate_call_expr(
                     .copied()
                 {
                     let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-                    let matched_impl = crate::sigs::match_impl_subject_pattern_sigs(
-                        elab.pool(),
+                    let matched_impl = crate::sigs::match_impl_subject_with_variadic(
+                        exec,
+                        elab.pt,
                         impl_hdr.subject,
                         target_ty,
                         &mut matched,
@@ -10189,8 +10218,9 @@ fn elaborate_call_expr(
                 if let Ok(impl_hdr) = elab.pt.ensure_impl_header(parent_impl, exec).copied() {
                     let mut matched_subj: SmallVec<[TermId; 8]> = SmallVec::new();
                     if impl_hdr.subject == search_ty
-                        || crate::sigs::match_impl_subject_pattern_sigs(
-                            elab.pool(),
+                        || crate::sigs::match_impl_subject_with_variadic(
+                            exec,
+                            elab.pt,
                             impl_hdr.subject,
                             search_ty,
                             &mut matched_subj,
@@ -10344,17 +10374,15 @@ fn elaborate_call_expr(
                 // Derived methods (`derive fn` / `DeclKind::CodeGenerator`, e.g. `BitVecUtil.bits<0..32>()`)
                 // always reserve clause slot 0 for `Self`, followed by any explicit method clause args!
                 combined_clauses.push(search_ty);
-            } else if !explicit_clause_terms.is_empty()
-                && method_parent.is_some_and(|mp| {
-                    elab.pt
-                        .fcu
-                        .decls
-                        .meta(mp)
-                        .is_some_and(|m| m.kind == DeclKind::Impl)
-                })
-            {
+            } else if method_parent.is_some_and(|mp| {
+                elab.pt
+                    .fcu
+                    .decls
+                    .meta(mp)
+                    .is_some_and(|m| m.kind == DeclKind::Impl)
+            }) {
                 let mp = method_parent.unwrap();
-                if let Ok(imp_hdr) = elab.pt.ensure_impl_header(mp, exec) {
+                if let Ok(imp_hdr) = elab.pt.ensure_impl_header(mp, exec).copied() {
                     let impl_param_count =
                         decode_param_decls(elab.pool(), imp_hdr.type_params).len();
                     if impl_param_count > 0 {
@@ -10362,29 +10390,44 @@ fn elaborate_call_expr(
                             TermData::Pointer(inner) => inner,
                             _ => adapted_ty.core,
                         };
-                        let recv_args: SmallVec<[TermId; 8]> = match elab.pool().view(recv_inner) {
-                            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
-                                args.into_iter().collect()
-                            }
-                            _ => SmallVec::new(),
-                        };
-                        if recv_args.len() == impl_param_count {
-                            for &ra in &recv_args {
-                                if matches!(
-                                    elab.pool().view(ra),
-                                    TermData::Hole {
-                                        sort: Sort::Runtime,
-                                        ..
+                        let mut matched_impl: SmallVec<[TermId; 8]> = SmallVec::new();
+                        if crate::sigs::match_impl_subject_with_variadic(
+                            exec,
+                            elab.pt,
+                            imp_hdr.subject,
+                            recv_inner,
+                            &mut matched_impl,
+                        ) && matched_impl.len() == impl_param_count
+                        {
+                            let needs_prebind = !explicit_clause_terms.is_empty()
+                                || matches!(
+                                    elab.pool().view(recv_inner),
+                                    TermData::NormalForm { .. }
+                                )
+                                || matched_impl.iter().any(|&t| {
+                                    matches!(
+                                        elab.pool().view(t),
+                                        TermData::ValListConcat { .. }
+                                    )
+                                });
+                            if needs_prebind {
+                                for &ra in &matched_impl {
+                                    if matches!(
+                                        elab.pool().view(ra),
+                                        TermData::Hole {
+                                            sort: Sort::Runtime,
+                                            ..
+                                        }
+                                    ) {
+                                        // Leave runtime `Hole` unsolved here so `pre_args[0]` unification
+                                        // solves it WITH `adapted_ty.env` intact!
+                                        combined_clauses.push(TermId::ANY_TYPE);
+                                    } else {
+                                        combined_clauses.push(ra);
                                     }
-                                ) {
-                                    // Leave runtime `Hole` unsolved here so `pre_args[0]` unification
-                                    // solves it WITH `adapted_ty.env` intact!
-                                    combined_clauses.push(TermId::ANY_TYPE);
-                                } else {
-                                    combined_clauses.push(ra);
                                 }
                             }
-                        } else {
+                        } else if !explicit_clause_terms.is_empty() {
                             for _ in 0..impl_param_count {
                                 combined_clauses.push(TermId::ANY_TYPE);
                             }
@@ -14428,7 +14471,15 @@ pub(crate) fn finish_decl_call_full(
 
     if !in_comptime_ctx && callee_is_comptime_fn {
         if let Some(res) = try_eval_runtime_comptime_call(
-            exec, elab, decl, meta, &pre_args, final_ret, span, range,
+            exec,
+            elab,
+            decl,
+            meta,
+            &frozen_core_inputs,
+            &pre_args,
+            final_ret,
+            span,
+            range,
         )? {
             return Ok(res);
         }
@@ -15725,6 +15776,7 @@ fn try_eval_runtime_comptime_call(
     elab: &mut UnitElab<'_, '_, '_>,
     decl: DeclId,
     meta: Option<fcu::DeclMeta>,
+    frozen_core_inputs: &[TermId],
     pre_args: &[(ExprId, TypeRef)],
     final_ret: TypeRef,
     span: SourceSpan,
@@ -15744,6 +15796,22 @@ fn try_eval_runtime_comptime_call(
         }
         vm_args.push(comptime_vm::VmVal::term(t));
     }
+    let has_non_concrete_clause = frozen_core_inputs.iter().any(|&t| {
+        t == TermId::ANY_TYPE
+            || crate::sigs::term_contains_any_marker(elab.pool(), t, 0)
+            || crate::sigs::term_contains_symbolic(elab.pool(), t, 0)
+    });
+    if has_non_concrete_clause {
+        return Ok(None);
+    }
+    let specialized_body = if !frozen_core_inputs.is_empty() {
+        match exec.elaborate_specialized_fn_body(elab.pt, decl, frozen_core_inputs, false) {
+            Ok(Some(b)) => Some(b),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let start = elab.staged_synth.checkpoint();
     let mut vm_diags = Vec::new();
     let vm_res = {
@@ -15756,7 +15824,11 @@ fn try_eval_runtime_comptime_call(
             &mut elab.staged_synth,
             &mut vm_diags,
         );
-        vm.call_decl(decl, &vm_args)
+        if let Some(ref spec_body) = specialized_body {
+            vm.eval_body(spec_body, &vm_args)
+        } else {
+            vm.call_decl(decl, &vm_args)
+        }
     };
     match vm_res {
         Ok(val_term) => {
@@ -17593,6 +17665,8 @@ fn enforce_instantiated_capabilities(
                 trait_args,
             } => {
                 let inst_subj = subst(elab, subject);
+                let inst_subj =
+                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_subj);
                 if once_trait == Some(trait_id)
                     || clone_trait == Some(trait_id)
                     || copy_trait == Some(trait_id)
@@ -17646,8 +17720,13 @@ fn enforce_instantiated_capabilities(
                     }
                     continue;
                 }
-                let inst_args: SmallVec<[TermId; 4]> =
-                    trait_args.iter().map(|&a| subst(elab, a)).collect();
+                let inst_args: SmallVec<[TermId; 4]> = trait_args
+                    .iter()
+                    .map(|&a| {
+                        let sa = subst(elab, a);
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, sa)
+                    })
+                    .collect();
                 let args_closed = inst_args.iter().all(|&a| {
                     a != TermId::ANY_TYPE
                         && !crate::sigs::term_contains_any_marker(elab.pool(), a, 0)
@@ -17680,8 +17759,15 @@ fn enforce_instantiated_capabilities(
                 trait_args,
             } => {
                 let inst_subj = subst(elab, subject);
-                let inst_args: SmallVec<[TermId; 4]> =
-                    trait_args.iter().map(|&a| subst(elab, a)).collect();
+                let inst_subj =
+                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_subj);
+                let inst_args: SmallVec<[TermId; 4]> = trait_args
+                    .iter()
+                    .map(|&a| {
+                        let sa = subst(elab, a);
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, sa)
+                    })
+                    .collect();
                 let args_closed = inst_args.iter().all(|&a| {
                     a != TermId::ANY_TYPE
                         && !crate::sigs::term_contains_any_marker(elab.pool(), a, 0)
@@ -19648,6 +19734,14 @@ pub(crate) fn is_type_provably_non_copy(
                 .into_iter()
                 .any(|it| is_type_provably_non_copy(exec, elab, it))
         }
+        TermData::NormalForm { head, .. }
+            if crate::sigs::lookup_builtin_tuple_decl(elab.pt.fcu, elab.tid()) == Some(head) =>
+        {
+            let elems = crate::sigs::extract_subject_clause_args(elab.pool(), ty);
+            elems
+                .into_iter()
+                .any(|it| is_type_provably_non_copy(exec, elab, it))
+        }
         TermData::Nominal { .. }
             if is_closed_concrete_term(elab.pool(), ty)
                 && !term_contains_symbolic_binder(elab.pool(), ty, 0) =>
@@ -20521,16 +20615,24 @@ fn elaborate_inline_for_impl(
                 return Err(ElabError::Failed(diag));
             }
             let mut stmts = SmallVec::<[ExprId; 8]>::new();
-            let is_usize_range = sv >= 0
-                && (matches!(
-                    &file.expr(*s).kind,
-                    OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(lit))
-                        if lit.ends_with("usize")
-                ) || matches!(
-                    &file.expr(*e).kind,
-                    OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(lit))
-                        if lit.ends_with("usize")
-                ));
+            let expr_is_usize = |eid: OwnedExprId| -> bool {
+                match &file.expr(eid).kind {
+                    OwnedExprKind::LiteralConversion { suffix, .. } => suffix == "usize",
+                    OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(lit)) => {
+                        lit.ends_with("usize")
+                    }
+                    OwnedExprKind::ResolvedLocal(name, hir_id)
+                    | OwnedExprKind::ResolvedFnParam(name, hir_id) => {
+                        let sym = elab.intern_sym(name);
+                        elab.locals
+                            .lookup_hir(*hir_id)
+                            .or_else(|| elab.locals.lookup_name(sym))
+                            .is_some_and(|loc| elab.current_local_ty(loc).core == TermId::USIZE)
+                    }
+                    _ => false,
+                }
+            };
+            let is_usize_range = sv >= 0 && (expr_is_usize(*s) || expr_is_usize(*e));
             let idx_ty = TypeRef::from_closed(if is_usize_range {
                 TermId::USIZE
             } else {
@@ -21615,7 +21717,7 @@ fn assume_type_equality_refinement(
 
 /// Push occurrence-typing refinements derived from `cond_id` (`truth == true` for `then`,
 /// `truth == false` for `else`/negated prior arm) into `elab.ptc` and `elab.occurrence_facts`.
-fn apply_occurrence_refinement(
+pub(crate) fn apply_occurrence_refinement(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -23586,10 +23688,24 @@ fn find_loop_target(elab: &UnitElab<'_, '_, '_>, lbl: &str, tgt: Option<u32>) ->
 
 pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
     let mut scope = TypeEvalScope::new();
+    let tuple_decl = crate::sigs::lookup_builtin_tuple_decl(elab.pt.fcu, elab.tid());
+    let mut ptc_world = FcuPtcWorld::new(elab.pt.fcu);
     for &(sym, def_id, term, dom) in &elab.clause_scope {
         let name = elab.pool().sym_str(sym).to_string();
         let sort = elab.pool().sort(term);
         scope.params.push((name, def_id, term, dom, sort));
+        if sort == Sort::Type
+            && let Some(td) = tuple_decl
+            && elab.ptc.entails(
+                &mut ptc_world,
+                &Formula::has_kind(term, fcu_ptc::TypeKind::Tuple),
+                PtcBudget::default(),
+            ) == QueryOutcome::Valid
+        {
+            scope
+                .known_type_heads
+                .push((term, fcu::TypeHeadKey::normal_form(td)));
+        }
     }
     // Also expose `comptime` parameters and `const` locals (e.g. `comptime field: Symbol`,
     // `const F = meta.structs.FieldType(Self, sym)`) to type-level expressions!

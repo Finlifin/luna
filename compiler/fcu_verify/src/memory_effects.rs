@@ -2876,6 +2876,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "char_to_u32"
                             | "field_ptr"
                             | "field_value"
+                            | "tuple_elem_ptr"
                             | "tuple_append"
                             | "construct_struct"
                             | "construct_enum"
@@ -3763,6 +3764,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             });
             return DepSet::new();
         };
+
+        // A `pure comptime fn` folds to a constant at instantiation time and has
+        // zero runtime memory/IO side effects (e.g. `Tup.arity()` in a generic `pure fn`).
+        if let Some(meta) = self.pt.fcu.decls.meta(callee_decl)
+            && meta.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+            && meta.flags.contains(fcu::DeclFlags::IS_PURE)
+        {
+            self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P4);
+            return DepSet::new();
+        }
 
         // Check if calling `runtime_abort` (DefaultAllocator OOM path).
         if self.pt.fcu.protocols.runtime_abort_fn == Some(callee_decl) {

@@ -1,13 +1,6 @@
 use std.mem.Layout;
 use std.prelude.*;
 
--- All column offsets below are relative to a checked layout. Zero-sized
--- elements need no storage but must still be accessed at an aligned address.
-pub pure fn col_slot_addr(col_base: usize, index: usize) -> usize where T {
-    return Type.align_of(T) while Type.size_of(T) == 0usize;
-    col_base + index * builtin.mem.stride_of(T)
-}
-
 pub pure fn align_up_checked(value: usize, align: usize) -> ?usize {
     builtin.mem.align_up_usize(value, align)
 }
@@ -26,6 +19,11 @@ pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
     cur_cap.checked_mul(2usize).unwrap_or(required).max(required).max(8usize)
 }
 
+-- Zero-sized or empty columns need no allocation, only an aligned dangling pointer.
+fn dangling_ptr(comptime T: Type) -> *T {
+    unsafe { builtin.mem.raw_ptr(T, Type.align_of(T)) }
+}
+
 -- Compute offsets before allocation. Slots that occupy no bytes do not
 -- consume capacity, even in a mixed-size record.
 fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
@@ -42,66 +40,78 @@ fn step_offset(off: usize, cap: usize) -> usize where T {
     align_up_validated(off, Type.align_of(T)) + cap * builtin.mem.stride_of(T)
 }
 
-fn col_base_at(base_addr: usize, off: usize) -> usize where T {
-    return Type.align_of(T) while Type.size_of(T) == 0usize;
-    base_addr + align_up_validated(off, Type.align_of(T))
+fn col_base_ptr(base: ?*u8, off: usize) -> *T where T {
+    return dangling_ptr(T) while Type.size_of(T) == 0usize;
+    base match {
+        ptr? => {
+            -- The backing block was sized with validated aligned column offsets.
+            unsafe { ptr.padding_add(align_up_validated(off, Type.align_of(T))).cast_ptr(T) }
+        },
+        null => dangling_ptr(T),
+    }
 }
 
-fn col_slice_at(base_addr: usize, off: usize, len: usize) -> Slice<T> where T {
+fn col_slot_ptr(col_base: *T, index: usize) -> *T where T {
+    return dangling_ptr(T) while Type.size_of(T) == 0usize;
+
+    -- The column owner bounds-checks index before projecting the element slot.
+    unsafe { col_base.padding_add(index * builtin.mem.stride_of(T)) }
+}
+
+fn col_ptr_at(base: ?*u8, off: usize, index: usize) -> *T where T {
+    col_slot_ptr<T>(col_base_ptr<T>(base, off), index)
+}
+
+fn col_slice_at(base: ?*u8, off: usize, len: usize) -> Slice<T> where T {
+    let ptr = col_base_ptr<T>(base, off);
+
     -- The caller supplies the initialized prefix of an aligned column.
-    unsafe { Slice<T>.from_raw_parts(col_base_at<T>(base_addr, off), len) }
+    unsafe { Slice<T>.from_raw_parts(ptr.addr(), len) }
 }
 
-fn col_ptr_at(base_addr: usize, off: usize, index: usize) -> *T where T {
-    let addr = col_slot_addr<T>(col_base_at<T>(base_addr, off), index);
-
-    -- The column owner bounds-checks index before projecting the slot.
-    unsafe { builtin.mem.raw_ptr(T, addr) }
-}
-
-fn col_read_at(base_addr: usize, off: usize, index: usize) -> T where T {
+fn col_read_at(base: ?*u8, off: usize, index: usize) -> T where T {
     -- Reading an owned field transfers it once. Non-consuming reads require Copy.
-    unsafe { builtin.mem.read(col_ptr_at<T>(base_addr, off, index)) }
+    unsafe { builtin.mem.read(col_ptr_at<T>(base, off, index)) }
 }
 
-fn col_replace_at(base_addr: usize, off: usize, index: usize, value: T) where T {
-    let slot = col_ptr_at<T>(base_addr, off, index);
+fn col_replace_at(base: ?*u8, off: usize, index: usize, value: T) where T {
+    let slot = col_ptr_at<T>(base, off, index);
 
     -- The previous element is initialized. Publish its replacement before Drop.
     let old = unsafe { builtin.mem.replace(slot, value) }
     std.mem.drop(old);
 }
 
-fn copy_one_col(new_addr: usize, new_off: usize, old_addr: usize, old_off: usize, len: usize) where T {
+fn copy_one_col(new_base: *u8, new_off: usize, old_base: ?*u8, old_off: usize, len: usize) where T {
     return while Type.size_of(T) == 0usize or len == 0usize;
-    let src = col_base_at<T>(old_addr, old_off);
-    let dst = col_base_at<T>(new_addr, new_off);
+    let src = col_base_ptr<T>(old_base, old_off);
+    let dst = col_base_ptr<T>(new_base, new_off);
     let bytes = len * builtin.mem.stride_of(T);
 
     -- Both layouts were checked before growth. The allocator returned a
     -- disjoint block and the old buffer is freed without dropping moved rows.
     unsafe {
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
+        builtin.mem.copy_nonoverlapping(src.cast_ptr(u8), dst.cast_ptr(u8), bytes);
     }
 }
 
-fn write_one_col(base_addr: usize, off: usize, index: usize, val: T) where T {
+fn write_one_col(base: ?*u8, off: usize, index: usize, val: T) where T {
     -- A scatter or move owns an empty slot within the reserved column.
     unsafe {
-        builtin.mem.write(col_ptr_at<T>(base_addr, off, index), val);
+        builtin.mem.write(col_ptr_at<T>(base, off, index), val);
     }
 }
 
-fn move_one_col(base_addr: usize, off: usize, dst_idx: usize, src_idx: usize) where T {
+fn move_one_col(base: ?*u8, off: usize, dst_idx: usize, src_idx: usize) where T {
     return while Type.size_of(T) == 0usize or src_idx == dst_idx;
-    let moved = col_read_at<T>(base_addr, off, src_idx);
-    write_one_col(base_addr, off, dst_idx, moved);
+    let moved = col_read_at<T>(base, off, src_idx);
+    write_one_col(base, off, dst_idx, moved);
 }
 
-fn swap_one_col(base_addr: usize, off: usize, a: usize, b: usize) where T {
+fn swap_one_col(base: ?*u8, off: usize, a: usize, b: usize) where T {
     return while Type.size_of(T) == 0usize or a == b;
-    let first = col_ptr_at<T>(base_addr, off, a);
-    let second = col_ptr_at<T>(base_addr, off, b);
+    let first = col_ptr_at<T>(base, off, a);
+    let second = col_ptr_at<T>(base, off, b);
 
     -- Distinct indices name initialized, non-overlapping elements.
     unsafe {

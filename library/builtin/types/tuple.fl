@@ -1,6 +1,7 @@
-use bindings.{integer_to_usize, tuple_elem, tuple_len}
+use bindings.{integer_to_usize, tuple_elem, tuple_elem_ptr, tuple_len}
 use meta;
 use primitives.{Integer, Type, bool, usize, void}
+use protocols.resources.Copy;
 use protocols.traits.Default;
 
 {- Tuple retains its opaque head and accepts one ordinary comptime list input.
@@ -27,6 +28,33 @@ pub pure comptime fn tuple_slice_types(
 }
 
 impl Tuple<.Es = Es> where Es: meta.List<Type> {
+    pub pure comptime fn arity() -> usize {
+        integer_to_usize(Es.len())
+    }
+
+    pub pure comptime fn element_types() -> meta.List<Type> {
+        Es
+    }
+
+    pub pure comptime fn ElementType(index: usize) -> Type {
+        TupleElemType(Es, index)
+    }
+
+    pub fn elem_ptr(*self, comptime index: usize) -> &self *TupleElemType(Es, index)
+    where
+        requires index < integer_to_usize(Es.len()),
+    {
+        tuple_elem_ptr<Self, TupleElemType(Es, index)>(self, index)
+    }
+
+    pub fn get(*self, comptime index: usize) -> TupleElemType(Es, index)
+    where
+        requires index < integer_to_usize(Es.len()),
+        requires TupleElemType(Es, index) :- Copy,
+    {
+        self.elem_ptr(index).*
+    }
+
     pub pure fn len(*self) -> usize {
         const N: usize = integer_to_usize(Es.len());
         N

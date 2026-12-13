@@ -27,12 +27,12 @@ pub trait SoaRecord {
     fn soa_is_all_zst() -> bool;
     fn soa_block_layout(cap: usize) -> ?Layout;
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize;
-    fn soa_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize);
-    fn soa_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize);
-    fn soa_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self);
-    fn soa_gather_row(base_addr: usize, cap: usize, index: usize) -> Self;
-    fn soa_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize);
-    fn soa_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize);
+    fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize);
+    fn soa_drop_columns(base: ?*u8, cap: usize, start: usize, end: usize);
+    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self);
+    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> Self;
+    fn soa_move_row(base: ?*u8, cap: usize, dst_idx: usize, src_idx: usize);
+    fn soa_swap_rows(base: ?*u8, cap: usize, a: usize, b: usize);
 }
 
 ^attrs.derivation.default
@@ -80,28 +80,28 @@ where
         std.process.abort()
     }
 
-    fn soa_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+    fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize) {
         return while len == 0usize;
         const fields = meta.reflection.struct_field_types(Self);
         var old_off: usize = 0usize;
         var new_off: usize = 0usize;
         inline for i in 0..fields.len() {
             const F = fields[i];
-            copy_one_col<F>(new_addr, new_off, old_addr, old_off, len);
+            copy_one_col<F>(new_base, new_off, old_base, old_off, len);
             old_off = step_offset<F>(old_off, old_cap);
             new_off = step_offset<F>(new_off, new_cap);
         }
     }
 
-    fn soa_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
+    fn soa_drop_columns(base: ?*u8, cap: usize, start: usize, end: usize) {
         -- Reconstitute each owned row before disposal so custom Drop runs
         -- once and the language controls reverse field destruction.
         for index in start..end {
-            std.mem.drop(Self.soa_gather_row(base_addr, cap, index));
+            std.mem.drop(Self.soa_gather_row(base, cap, index));
         }
     }
 
-    fn soa_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
+    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self) {
         var wrapped = MaybeUninit<Self>.new(value);
 
         -- MaybeUninit suppresses aggregate destruction while each field moves out.
@@ -116,13 +116,13 @@ where
 
                 -- This field moves exactly once into its new column.
                 let value = unsafe { builtin.mem.read(fp) }
-                write_one_col(base_addr, off, index, value);
+                write_one_col(base, off, index, value);
                 off = step_offset<F>(off, cap);
             }
         }
     }
 
-    fn soa_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
+    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> Self {
         -- The destination starts uninitialized. Each reflected field
         -- receives exactly one value from the same row.
         var out = unsafe { MaybeUninit<Self>.uninit() }
@@ -134,7 +134,7 @@ where
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let fp = meta.structs.field_ptr(dst_ptr, sym);
-                let value = col_read_at<F>(base_addr, off, index);
+                let value = col_read_at<F>(base, off, index);
 
                 -- The field was not initialized before this write.
                 unsafe {
@@ -148,24 +148,24 @@ where
         unsafe { out.assume_init() }
     }
 
-    fn soa_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
+    fn soa_move_row(base: ?*u8, cap: usize, dst_idx: usize, src_idx: usize) {
         return while dst_idx == src_idx;
         const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
         inline for i in 0..fields.len() {
             const F = fields[i];
-            move_one_col<F>(base_addr, off, dst_idx, src_idx);
+            move_one_col<F>(base, off, dst_idx, src_idx);
             off = step_offset<F>(off, cap);
         }
     }
 
-    fn soa_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
+    fn soa_swap_rows(base: ?*u8, cap: usize, a: usize, b: usize) {
         return while a == b;
         const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
         inline for i in 0..fields.len() {
             const F = fields[i];
-            swap_one_col<F>(base_addr, off, a, b);
+            swap_one_col<F>(base, off, a, b);
             off = step_offset<F>(off, cap);
         }
     }

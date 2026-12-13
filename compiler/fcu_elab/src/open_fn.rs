@@ -360,7 +360,8 @@ pub fn elaborate_open_instance(
                     },
                 );
                 elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
-                elab.clause_scope.push((name_sym, None, dep_rigid, pty_subst));
+                elab.clause_scope
+                    .push((name_sym, None, dep_rigid, pty_subst));
                 dep_param_rigids.push(dep_rigid);
                 has_dep_rigid = true;
             } else {
@@ -467,6 +468,27 @@ pub fn elaborate_open_instance(
                 }
                 _ => {}
             }
+        }
+    }
+
+    // Seed `elab.ptc` from HIR `requires` predicates on both the enclosing impl/trait/deriver
+    // and the function itself (e.g. `requires Type.predicates.is_tuple(Tup)` -> `HasKind(Tup, Tuple)`).
+    let parent_constraints: &[crate::hir_repr::OwnedClauseConstraint] = parent_item
+        .map(|pi| match &pi.kind {
+            OwnedItemKind::Impl(imp) => imp.clause_constraints.as_slice(),
+            OwnedItemKind::Trait(tr) => tr.clause_constraints.as_slice(),
+            OwnedItemKind::Deriver {
+                clause_constraints, ..
+            } => clause_constraints.as_slice(),
+            _ => &[],
+        })
+        .unwrap_or(&[]);
+    for cc in parent_constraints
+        .iter()
+        .chain(fn_sig.clause_constraints.iter())
+    {
+        if let crate::hir_repr::OwnedClauseConstraintKind::Requires(req_expr) = cc.kind {
+            crate::exprs::apply_occurrence_refinement(exec, &mut elab, &file, req_expr, true);
         }
     }
 

@@ -40,6 +40,8 @@ pub struct TypeEvalScope {
     pub params: Vec<(String, Option<(u32, u32)>, TermId, TermId, Sort)>,
     /// Optional `Self` type in scope inside `trait` / `impl` / nominal blocks.
     pub self_ty: Option<TermId>,
+    /// Known `TypeHeadKey` refinements seeded from `requires` predicates (e.g. `is_tuple(Tup)`).
+    pub known_type_heads: SmallVec<[(TermId, fcu::TypeHeadKey); 4]>,
 }
 
 impl TypeEvalScope {
@@ -87,7 +89,16 @@ impl TypeEvalScope {
         let self_ty = self
             .self_ty
             .map(|st| semantic_pool::shift_bound(pool, tid, st, delta, 0));
-        Self { params, self_ty }
+        let known_type_heads = self
+            .known_type_heads
+            .iter()
+            .map(|&(t, head)| (semantic_pool::shift_bound(pool, tid, t, delta, 0), head))
+            .collect();
+        Self {
+            params,
+            self_ty,
+            known_type_heads,
+        }
     }
 }
 
@@ -599,7 +610,7 @@ pub fn elaborate_decl_sig(
             }
             for c in clause_constraints {
                 if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
-                    extract_type_clauses(exec, pt, &file, expr_id, &scope, &mut caps)?;
+                    extract_type_clauses(exec, pt, &file, expr_id, &mut scope, &mut caps)?;
                 }
             }
             let target_sig = if let Some((td, targs)) =
@@ -935,7 +946,7 @@ fn elaborate_fn_sig_data(
                     pt,
                     file,
                     expr_id,
-                    &constraint_scope,
+                    &mut constraint_scope,
                     &mut capabilities,
                 )?;
             }
@@ -1319,7 +1330,7 @@ fn extract_type_clauses(
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
-    scope: &TypeEvalScope,
+    scope: &mut TypeEvalScope,
     out: &mut SmallVec<[ClauseItem; 4]>,
 ) -> ElabResult<()> {
     if expr_id.is_none() {
@@ -1389,7 +1400,49 @@ fn extract_type_clauses(
             }
         }
         _ => {
+            // Record `Type.predicates.is_tuple(T)` refinements directly from HIR so subsequent
+            // signatures in this scope can resolve inherent `comptime fn` methods (e.g. `Tup.ElementType(i)`).
+            if let OwnedExprKind::Application(callee, args) = &file.expr(expr_id).kind
+                && args.len() == 1
+                && matches!(
+                    &file.expr(*callee).kind,
+                    OwnedExprKind::Projection(_, name) if name == "is_tuple"
+                )
+            {
+                let arg_expr = match args[0] {
+                    OwnedArg::Positional(e)
+                    | OwnedArg::Named(_, e)
+                    | OwnedArg::Implicit(e)
+                    | OwnedArg::Expand(e)
+                    | OwnedArg::PostLambda(e) => e,
+                };
+                if let Ok(subj_term) = eval_type_expr(exec, pt, file, arg_expr, scope)
+                    && subj_term != TermId::ANY_TYPE
+                    && let Some(tuple_decl) = lookup_builtin_tuple_decl(pt.fcu, pt.tid)
+                {
+                    scope
+                        .known_type_heads
+                        .push((subj_term, fcu::TypeHeadKey::normal_form(tuple_decl)));
+                }
+            }
             let pred = eval_type_expr(exec, pt, file, expr_id, scope)?;
+            if let TermData::ComptimeCall { decl, args, .. } = pt.fcu.pool.view(pred) {
+                let mut args_it = args.into_iter();
+                if let (Some(subj_term), None) = (args_it.next(), args_it.next()) {
+                    let is_tuple_pred = pt
+                        .fcu
+                        .decls
+                        .meta(decl)
+                        .is_some_and(|m| pt.fcu.pool.try_sym_str(m.name) == Some("is_tuple"));
+                    if is_tuple_pred {
+                        if let Some(tuple_decl) = lookup_builtin_tuple_decl(pt.fcu, pt.tid) {
+                            scope
+                                .known_type_heads
+                                .push((subj_term, fcu::TypeHeadKey::normal_form(tuple_decl)));
+                        }
+                    }
+                }
+            }
             if !term_contains_any_marker(&pt.fcu.pool, pred, 0)
                 && matches!(
                     pt.fcu.pool.view(pred),
@@ -2321,6 +2374,75 @@ pub fn eval_type_expr(
                     &named_args,
                     scope.self_ty,
                 );
+            }
+            // Associated `comptime fn` method calls on a type in type/clause position
+            // (e.g. `Tuple<f32, f32, u64>.arity()` or `Tup.arity()` inside `requires`).
+            if let OwnedExprKind::Projection(base_expr, method_name) =
+                &file.expr(effective_head).kind
+            {
+                let base_ty = eval_type_expr(exec, pt, file, *base_expr, scope)?;
+                let method_sym = pt.fcu.pool.intern_sym(pt.tid, method_name);
+                let base_concrete = base_ty != TermId::ANY_TYPE
+                    && !term_contains_any_marker(&pt.fcu.pool, base_ty, 0)
+                    && !term_contains_symbolic(&pt.fcu.pool, base_ty, 0);
+                let args_concrete = pos_args.iter().all(|&a| {
+                    a != TermId::ANY_TYPE
+                        && !term_contains_any_marker(&pt.fcu.pool, a, 0)
+                        && !term_contains_symbolic(&pt.fcu.pool, a, 0)
+                });
+                if base_concrete && args_concrete {
+                    if let Some(val) = eval_inherent_comptime_method_call(
+                        exec, pt, base_ty, method_sym, &pos_args,
+                    ) {
+                        return Ok(val);
+                    }
+                }
+                if pos_args.is_empty() {
+                    let sym_term = pt
+                        .fcu
+                        .pool
+                        .intern_term(pt.tid, &TermKey::ValSymbol(method_sym));
+                    return Ok(pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::FieldType {
+                            subject: base_ty,
+                            field: sym_term,
+                        },
+                    ));
+                }
+                // Residual parameterized inherent `comptime fn` call (e.g. `Tup.ElementType(index)`).
+                let mut head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, base_ty);
+                if head_key.kind == fcu::TypeHeadKind::Any {
+                    if let Some(&(_, known_head)) =
+                        scope.known_type_heads.iter().rev().find(|(t, _)| *t == base_ty)
+                    {
+                        head_key = known_head;
+                    }
+                }
+                if head_key.kind != fcu::TypeHeadKind::Any {
+                    let cands = lookup_inherent_for_head(pt.fcu, pt.tid, head_key, method_sym);
+                    if let Some(m_decl) = cands.into_iter().find(|&d| {
+                        pt.fcu.decls.meta(d).is_some_and(|m| {
+                            matches!(m.kind, DeclKind::Function | DeclKind::Method)
+                                && m.flags.contains(DeclFlags::IS_COMPTIME)
+                        })
+                    }) {
+                        let fn_ret_ty = pt
+                            .ensure_decl_sig(m_decl, exec)
+                            .ok()
+                            .map(|s| extract_fn_ret_ty(&pt.fcu.pool, s.sig))
+                            .unwrap_or(TermId::TYPE);
+                        return Ok(pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &TermKey::ComptimeCall {
+                                decl: m_decl,
+                                ty: fn_ret_ty,
+                                type_args: &[base_ty],
+                                args: &pos_args,
+                            },
+                        ));
+                    }
+                }
             }
             let head_term = eval_type_expr(exec, pt, file, effective_head, scope)?;
             Ok(head_term)
@@ -3344,6 +3466,16 @@ pub(crate) fn term_contains_any_marker(
             term_contains_any_marker(pool, errors, depth + 1)
                 || term_contains_any_marker(pool, result, depth + 1)
         }
+        TermData::ComptimeCall {
+            type_args, args, ..
+        } => {
+            type_args
+                .into_iter()
+                .any(|a| term_contains_any_marker(pool, a, depth + 1))
+                || args
+                    .into_iter()
+                    .any(|a| term_contains_any_marker(pool, a, depth + 1))
+        }
         _ => false,
     }
 }
@@ -3397,9 +3529,16 @@ pub(crate) fn term_contains_symbolic(
             term_contains_symbolic(pool, errors, depth + 1)
                 || term_contains_symbolic(pool, result, depth + 1)
         }
-        TermData::ComptimeCall { args, .. } => args
-            .into_iter()
-            .any(|a| term_contains_symbolic(pool, a, depth + 1)),
+        TermData::ComptimeCall {
+            type_args, args, ..
+        } => {
+            type_args
+                .into_iter()
+                .any(|a| term_contains_symbolic(pool, a, depth + 1))
+                || args
+                    .into_iter()
+                    .any(|a| term_contains_symbolic(pool, a, depth + 1))
+        }
         _ => false,
     }
 }
@@ -3705,16 +3844,63 @@ pub(crate) fn normalize_error_result_rec(
                 ty
             }
         }
-        TermData::ComptimeCall { decl, args, .. } => {
+        TermData::ComptimeCall {
+            decl,
+            ty: call_ret_ty,
+            type_args,
+            args,
+        } => {
+            let mut changed = false;
+            let mut ta_vec: SmallVec<[TermId; 4]> = SmallVec::with_capacity(type_args.len());
+            for a in type_args {
+                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                ta_vec.push(na);
+            }
             let mut args_vec: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
             for a in args {
-                args_vec.push(normalize_error_result_rec(exec, pt, a, depth + 1));
+                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                args_vec.push(na);
             }
-            if args_vec.iter().any(|&a| {
-                term_contains_any_marker(&pt.fcu.pool, a, 0)
+            let has_open = ta_vec.iter().chain(args_vec.iter()).any(|&a| {
+                a == TermId::ANY_TYPE
+                    || term_contains_any_marker(&pt.fcu.pool, a, 0)
                     || term_contains_symbolic(&pt.fcu.pool, a, 0)
-            }) {
+            });
+            if has_open {
+                if changed {
+                    return pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::ComptimeCall {
+                            decl,
+                            ty: call_ret_ty,
+                            type_args: &ta_vec,
+                            args: &args_vec,
+                        },
+                    );
+                }
                 return ty;
+            }
+            // Inherent `comptime fn` method call encoded with receiver in `type_args[0]`.
+            if ta_vec.len() == 1
+                && let Some(meta) = pt.fcu.decls.meta(decl).copied()
+                && meta.kind == DeclKind::Method
+                && meta.flags.contains(DeclFlags::IS_COMPTIME)
+            {
+                if let Some(val) = eval_inherent_comptime_method_call(
+                    exec,
+                    pt,
+                    ta_vec[0],
+                    meta.name,
+                    &args_vec,
+                ) {
+                    return normalize_error_result_rec(exec, pt, val, depth + 1);
+                }
             }
             resolve_decl_as_type(exec, pt, decl, &args_vec).unwrap_or(ty)
         }
@@ -3943,6 +4129,7 @@ pub(crate) fn normalize_assoc_field_type(
     let TermData::ValSymbol(field_sym) = pt.fcu.pool.view(field) else {
         return elem;
     };
+    let subject = normalize_error_result_rec(exec, pt, subject, 0);
     let subj_inner = match pt.fcu.pool.view(subject) {
         TermData::Pointer(inner) => inner,
         _ => subject,
@@ -4010,7 +4197,236 @@ pub(crate) fn normalize_assoc_field_type(
         }
         mod_idx += 1;
     }
+    // General fallback: resolve a 0-arg `IS_COMPTIME` inherent associated method on
+    // `subj_inner` (e.g., `Tuple<f32, f32, u64>.arity()` -> `3usize`).
+    if !term_contains_any_marker(&pt.fcu.pool, subj_inner, 0)
+        && !term_contains_symbolic(&pt.fcu.pool, subj_inner, 0)
+    {
+        if let Some(val) =
+            eval_inherent_comptime_method_call(exec, pt, subj_inner, field_sym, &[])
+        {
+            return normalize_error_result_rec(exec, pt, val, 0);
+        }
+    }
     elem
+}
+
+/// Lookup the `builtin.Tuple` declaration head (if loaded in the current `Fcu`).
+pub(crate) fn lookup_builtin_tuple_decl(fcu: &Fcu, tid: ThreadId) -> Option<DeclId> {
+    let builtin_sym = fcu.pool.intern_sym(tid, "builtin");
+    let tuple_sym = fcu.pool.intern_sym(tid, "Tuple");
+    let (builtin_pkg, root_mod) = fcu.packages.find_by_name(builtin_sym)?;
+    if let Some(d) = fcu.modules.lookup_export(root_mod, tuple_sym) {
+        return Some(d);
+    }
+    // During cold from-source compilation before `ModuleExports(builtin)` runs, `pub use`
+    // re-exports are not yet populated on `root_mod`; locate the `const Tuple` decl directly.
+    for raw in 0..fcu.decls.decl_count() {
+        let d = DeclId(raw);
+        if let Some(m) = fcu.decls.meta(d)
+            && m.pkg == builtin_pkg
+            && m.name == tuple_sym
+            && m.kind == DeclKind::Const
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Lookup inherent members for `(head_key, method_sym)` across both `NormalForm(Tuple)` (warm
+/// `.flimg` index) and `TypeHeadKind::Tuple` (syntactic cold-source index) so cold and warm
+/// compilation produce identical candidate sets.
+pub(crate) fn lookup_inherent_for_head(
+    fcu: &Fcu,
+    tid: ThreadId,
+    head_key: fcu::TypeHeadKey,
+    method_sym: semantic_pool::SymId,
+) -> Vec<DeclId> {
+    let mut cands = fcu.inherent_index.lookup(head_key, method_sym);
+    if let Some(tuple_decl) = lookup_builtin_tuple_decl(fcu, tid) {
+        let nf_head = fcu::TypeHeadKey::normal_form(tuple_decl);
+        let tup_head = fcu::TypeHeadKey::new(fcu::TypeHeadKind::Tuple, 0);
+        let alt_head = if head_key == nf_head {
+            Some(tup_head)
+        } else if head_key == tup_head {
+            Some(nf_head)
+        } else {
+            None
+        };
+        if let Some(alt) = alt_head {
+            for d in fcu.inherent_index.lookup(alt, method_sym) {
+                if !cands.contains(&d) {
+                    cands.push(d);
+                }
+            }
+        }
+    }
+    cands
+}
+
+/// Match an impl subject pattern `pat` against concrete type `concrete`, supporting both
+/// exact positional matching ([`match_impl_subject_pattern_sigs`]) and general variadic
+/// `NormalForm` packing (e.g. `impl Tuple<.Es = Es>` matched against positional
+/// `Tuple<f32, f32, u64>`, empty `Tuple<>`, or structural `(f32, f32, u64)`).
+pub(crate) fn match_impl_subject_with_variadic(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    pat: TermId,
+    concrete: TermId,
+    bindings: &mut SmallVec<[TermId; 8]>,
+) -> bool {
+    // Check variadic `NormalForm` patterns first (e.g. `impl Tuple<.Es = Es>` where `Es` is a
+    // variadic `meta.List<Type>` collector): even a 1-element positional application `Tuple<u64>`
+    // must pack `[u64]` into a 1-element list rather than binding `Es = u64`!
+    if let TermData::NormalForm {
+        head: ph,
+        args: pargs_iter,
+        ..
+    } = pt.fcu.pool.view(pat)
+    {
+        let pargs: SmallVec<[TermId; 4]> = pargs_iter.into_iter().collect();
+        if pargs.len() == 1
+            && let TermData::Bound {
+                depth: 0,
+                index: bidx,
+                ..
+            } = pt.fcu.pool.view(pargs[0])
+        {
+            let head_is_nf = pt.ensure_decl_sig(ph, exec).is_ok_and(|sig| {
+                let mut inner = sig.sig;
+                for _ in 0..4 {
+                    match pt.fcu.pool.view(inner) {
+                        TermData::PureFunction(i)
+                        | TermData::UnsafeFunction(i)
+                        | TermData::ComptimeFunction(i)
+                        | TermData::AbiFunction { inner: i, .. } => inner = i,
+                        TermData::NormalFormFunction { .. } => return true,
+                        _ => break,
+                    }
+                }
+                false
+            });
+            if head_is_nf {
+                let cargs_opt: Option<SmallVec<[TermId; 8]>> = match pt.fcu.pool.view(concrete) {
+                    TermData::NormalForm {
+                        head: ch,
+                        args: c_iter,
+                        ..
+                    } if ch == ph => Some(c_iter.into_iter().collect()),
+                    TermData::Tuple(elems) if lookup_builtin_tuple_decl(pt.fcu, pt.tid) == Some(ph) => {
+                        Some(elems.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                if let Some(cargs) = cargs_opt {
+                    let already_list = cargs.len() == 1
+                        && (matches!(
+                            pt.fcu.pool.view(cargs[0]),
+                            TermData::ValListConcat { .. } | TermData::ValNominal { .. }
+                        ) || pt.fcu.pool.sort(cargs[0]) != Sort::Type);
+                    let list_term = if already_list {
+                        cargs[0]
+                    } else {
+                        pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &TermKey::ValListConcat {
+                                ty: TermId::ANY_TYPE,
+                                parts: &cargs,
+                            },
+                        )
+                    };
+                    let idx = bidx as usize;
+                    if bindings.len() <= idx {
+                        bindings.resize(idx + 1, TermId::ANY_TYPE);
+                    }
+                    bindings[idx] = list_term;
+                    return true;
+                }
+            }
+        }
+    }
+    match_impl_subject_pattern_sigs(&pt.fcu.pool, pat, concrete, bindings)
+}
+
+/// Evaluate an inherent `IS_COMPTIME` associated method on concrete type `subject_ty`
+/// (e.g., `Tuple<f32, f32, u64>.arity()` -> `3usize`, or any user type's `comptime fn`).
+pub(crate) fn eval_inherent_comptime_method_call(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    subject_ty: TermId,
+    method_sym: semantic_pool::SymId,
+    extra_args: &[TermId],
+) -> Option<TermId> {
+    let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subject_ty);
+    if head_key.kind == fcu::TypeHeadKind::Any {
+        return None;
+    }
+    let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, head_key, method_sym);
+    for m_decl in candidates {
+        let Some(meta) = pt.fcu.decls.meta(m_decl).copied() else {
+            continue;
+        };
+        if !matches!(meta.kind, DeclKind::Function | DeclKind::Method)
+            || !meta.flags.contains(DeclFlags::IS_COMPTIME)
+        {
+            continue;
+        }
+        let Some(impl_decl) = meta.parent.get() else {
+            continue;
+        };
+        // Check arity match before evaluating in ComptimeVm so a 0-arg `FieldType` probe never
+        // invokes a parameterized `comptime fn` (e.g. `ElementType(index: usize)`) with 0 args.
+        if let Ok(m_sig) = pt.ensure_decl_sig(m_decl, exec).copied() {
+            let mut inner_sig = m_sig.sig;
+            for _ in 0..4 {
+                match pt.fcu.pool.view(inner_sig) {
+                    TermData::PureFunction(i)
+                    | TermData::UnsafeFunction(i)
+                    | TermData::ComptimeFunction(i)
+                    | TermData::AbiFunction { inner: i, .. }
+                    | TermData::NormalFormFunction { inner: i, .. } => inner_sig = i,
+                    _ => break,
+                }
+            }
+            if let TermData::Function { params, .. } = pt.fcu.pool.view(inner_sig) {
+                let param_count = params.len();
+                if param_count != extra_args.len() {
+                    continue;
+                }
+            }
+        }
+        let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec).copied() else {
+            continue;
+        };
+        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+        if !match_impl_subject_with_variadic(exec, pt, hdr.subject, subject_ty, &mut matched) {
+            continue;
+        }
+        if matched.iter().any(|&a| {
+            a == TermId::ANY_TYPE
+                || term_contains_any_marker(&pt.fcu.pool, a, 0)
+                || term_contains_symbolic(&pt.fcu.pool, a, 0)
+        }) {
+            continue;
+        }
+        let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = extra_args
+            .iter()
+            .map(|&t| comptime_vm::VmVal::term(t))
+            .collect();
+        if matched.is_empty() {
+            if let Ok(val) = exec.eval_comptime_call(pt, m_decl, &vm_args) {
+                return Some(val);
+            }
+        } else if let Ok(Some(spec_body)) =
+            exec.elaborate_specialized_fn_body(pt, m_decl, &matched, false)
+        {
+            if let Ok(val) = exec.eval_comptime_body(pt, m_decl, &spec_body, &vm_args) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn match_impl_subject_pattern_sigs(
@@ -4402,6 +4818,7 @@ pub fn elaborate_trait_header(
     let mut scope = TypeEvalScope {
         params: Vec::new(),
         self_ty: Some(self_param),
+        known_type_heads: SmallVec::new(),
     };
     let (tparams, mut super_caps) = elaborate_clauses(
         exec,

@@ -2187,10 +2187,15 @@ fn select_impl_for_mono(
     subject_ty: TermId,
     trait_args: &[TermId],
 ) -> Option<(DeclId, Vec<TermId>)> {
+    let norm_subject = fcu::UnitExecutor::normalize_term(exec, pt, subject_ty);
+    let norm_args: Vec<TermId> = trait_args
+        .iter()
+        .map(|&t| fcu::UnitExecutor::normalize_term(exec, pt, t))
+        .collect();
     let bump = semantic_pool::BumpArena::new();
     let mut inf = semantic_pool::InferenceArena::new(&bump);
-    let subj_inf = inf.frozen(TypeRef::from_closed(subject_ty));
-    let args_inf: Vec<semantic_pool::InferTermId> = trait_args
+    let subj_inf = inf.frozen(TypeRef::from_closed(norm_subject));
+    let args_inf: Vec<semantic_pool::InferTermId> = norm_args
         .iter()
         .map(|&t| inf.frozen(TypeRef::from_closed(t)))
         .collect();
@@ -2533,7 +2538,7 @@ fn lower_reachable_mono_units(
                                 .into_iter()
                                 .rev()
                                 .find(|d| d.id == did)
-                                .map(|d| format!(" ({})", d.message))
+                                .map(|d| format!(" ({} @ {:?})", d.message, d.span))
                                 .unwrap_or_default()
                         } else {
                             String::new()

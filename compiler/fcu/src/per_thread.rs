@@ -36,6 +36,12 @@ pub trait UnitExecutor: Sync {
     ) -> ElabResult<Option<std::sync::Arc<body_ir::BodyIr>>> {
         Ok(None)
     }
+
+    /// Normalize a semantic term (e.g. deferred `FieldType` projections, associated comptime
+    /// calls, or `DeferredErrorResult`) after clause substitution.
+    fn normalize_term(&self, _pt: &mut PerThread<'_>, term: crate::TermId) -> crate::TermId {
+        term
+    }
 }
 
 impl<F> UnitExecutor for F

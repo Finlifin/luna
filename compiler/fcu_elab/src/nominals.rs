@@ -48,6 +48,7 @@ pub fn elaborate_nominal_header(
     let mut scope = TypeEvalScope {
         params: Vec::new(),
         self_ty: Some(self_term),
+        known_type_heads: SmallVec::new(),
     };
     // If this nominal is nested inside a generic parent nominal or comptime function
     // (e.g. `struct Holder where T { newtype Wrapped = T; }` or
@@ -198,7 +199,8 @@ pub fn elaborate_nominal_header(
             let mut has_dst = false;
             if let Some(attrs) = file.item_attrs.get(&item_idx)
                 && !attrs.is_empty()
-                && let Ok(obj) = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)
+                && let Ok(obj) =
+                    eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)
                 && let TermData::ValRecord(entries) = pt.fcu.pool.view(obj)
             {
                 let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();

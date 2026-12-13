@@ -49,6 +49,13 @@ impl RawBlock {
         }
     }
 
+    pub unsafe fn from_ptr(ptr: *u8, layout: Layout) -> Self {
+        RawBlock {
+            raw_addr: ptr.addr(),
+            raw_layout: layout,
+        }
+    }
+
     pub pure fn address(self) -> usize {
         self.raw_addr
     }

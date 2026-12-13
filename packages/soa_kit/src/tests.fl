@@ -79,9 +79,7 @@ test soa_vec_struct_layout_and_columns {
     let p1 = soa.col_ptr(.x, 1usize).unwrap();
 
     -- Both pointers refer to live, adjacent elements in the same column.
-    let a0 = unsafe { builtin.mem.ptr_addr(p0) }
-    let a1 = unsafe { builtin.mem.ptr_addr(p1) }
-    expect(a1 - a0 == 4usize);
+    expect(unsafe { p1.byte_diff(p0) } == 4usize);
 
     -- In-place single-column mutation without touching sibling columns
     expect(soa.col_set(.x, 1usize, 42.0f32));
@@ -210,7 +208,7 @@ test soa_vec_arena_allocator_and_fixed_buffer_oom {
     let raw_layout = Layout.new(16u64, 8u64).unwrap();
 
     -- The aligned backing array outlives the fixed allocator and all rows.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, raw_layout);
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), raw_layout) }
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var fsoa = SoaVec<Particle, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = fsoa.push(Particle { x: 0.0f32, y: 0.0f32, z: 0.0f32, id: 1u64 });
@@ -231,7 +229,7 @@ test soa_tuple_vec_columns_and_struct_of_tuple {
     expect(Type.size_of(meta.structs.FieldType(Cols3, ._0)) == Type.size_of(Slice<i64>));
     expect(Type.size_of(meta.structs.FieldType(Cols3, ._1)) == Type.size_of(Slice<f64>));
 
-    -- Dedicated SoaTuple<f32, f32, u64>() / SoaTupleVec<Tuple<f32, f32, u64>, 3>
+    -- Dedicated SoaTuple<f32, f32, u64>() / SoaTupleVec<Tuple<f32, f32, u64>>
     typealias PosSoa = SoaTuple<f32, f32, u64>();
     expect(Type.size_of(PosSoa) == 24usize);
     expect(PosSoa.arity() == 3usize);
@@ -242,10 +240,10 @@ test soa_tuple_vec_columns_and_struct_of_tuple {
     tv.push((5.5f32, 6.5f32, 30u64));
     expect(tv.len() == 3usize);
 
-    -- Clean positional index-based column slices: col<0>(), col<1>(), col<2>()
-    let c0 = tv.col<0>();
-    let c1 = tv.col<1>();
-    let c2 = tv.col<2>();
+    -- Clean positional comptime-index column slices: col(0), col(1), col(2)
+    let c0 = tv.col(0usize);
+    let c1 = tv.col(1usize);
+    let c2 = tv.col(2usize);
     expect(c0.len() == 3usize);
     expect(c0.get(0usize) matches 1.5f32?);
     expect(c0.get(2usize) matches 5.5f32?);
@@ -254,21 +252,21 @@ test soa_tuple_vec_columns_and_struct_of_tuple {
     expect(c2.get(2usize) matches 30u64?);
 
     -- Verify true contiguous column stride (4 bytes for f32, 8 bytes for u64!)
-    let f0 = tv.col_ptr<0>(0usize).unwrap();
-    let f1 = tv.col_ptr<0>(1usize).unwrap();
+    let f0 = tv.col_ptr(0usize, 0usize).unwrap();
+    let f1 = tv.col_ptr(0usize, 1usize).unwrap();
 
     -- The column is live and no operation has resized it.
-    expect(unsafe { builtin.mem.ptr_addr(f1) } - unsafe { builtin.mem.ptr_addr(f0) } == 4usize);
+    expect(unsafe { f1.byte_diff(f0) } == 4usize);
 
-    let u0 = tv.col_ptr<2>(0usize).unwrap();
-    let u1 = tv.col_ptr<2>(1usize).unwrap();
+    let u0 = tv.col_ptr(2usize, 0usize).unwrap();
+    let u1 = tv.col_ptr(2usize, 1usize).unwrap();
 
     -- The column is live and no operation has resized it.
-    expect(unsafe { builtin.mem.ptr_addr(u1) } - unsafe { builtin.mem.ptr_addr(u0) } == 8usize);
+    expect(unsafe { u1.byte_diff(u0) } == 8usize);
 
     -- Single-column in-place update & gather
-    expect(tv.col_set<0>(1usize, 99.0f32));
-    expect(tv.col_get<0>(1usize) matches 99.0f32?);
+    expect(tv.col_set(0usize, 1usize, 99.0f32));
+    expect(tv.col_get(0usize, 1usize) matches 99.0f32?);
     let (rx, ry, rid) = tv.get(1usize).unwrap();
     expect(rx == 99.0f32 and ry == 4.5f32 and rid == 20u64);
 
@@ -320,7 +318,8 @@ test soa_tuple_vec_non_copy_drop_and_arena {
         -- Update String column only (column 1) without touching DropCounter column (column 2)
         expect(
             tv
-                .col_set<1>(
+                .col_set(
+                    1usize,
                     0usize,
                     String.from_str("ONE")! {
                         _ => fail(),
@@ -329,7 +328,7 @@ test soa_tuple_vec_non_copy_drop_and_arena {
         );
         expect(dropped == 0usize);
 
-        let ids = tv.col<0>();
+        let ids = tv.col(0usize);
         expect(ids.get(2usize) matches 3u64?);
 
         tv.truncate(1usize);
@@ -339,7 +338,7 @@ test soa_tuple_vec_non_copy_drop_and_arena {
 
     -- Runtime-dependent ArenaAllocator on SoaTupleVec
     var arena = ArenaAllocator.new();
-    var atv = SoaTupleVec<Tuple<i32, u64>, 2, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    var atv = SoaTupleVec<Tuple<i32, u64>, .A = ArenaAllocator, .allocator = arena.ref>.new();
     expect(arena.total_allocated() == 0usize);
     atv.push((-5i32, 500u64))! {
         _ => fail(),
@@ -348,8 +347,8 @@ test soa_tuple_vec_non_copy_drop_and_arena {
         _ => fail(),
     }
     expect(arena.total_allocated() > 0usize);
-    let col0 = atv.col<0>();
-    let col1 = atv.col<1>();
+    let col0 = atv.col(0usize);
+    let col1 = atv.col(1usize);
     expect(col0.get(0usize) matches -5i32?);
     expect(col1.get(1usize) matches 900u64?);
 }
@@ -372,36 +371,64 @@ test soa_cache_locality_benchmark {
 
 test soa_tuple_vec_arities_and_fixed_buffer_oom {
     -- Arity 1
+    -- Verify Tuple.arity(), ElementType(index), and Tuple.get(index) across arities
+    const A0: usize = Tuple<>.arity();
+    const A1: usize = Tuple<u64>.arity();
+    const A3: usize = Tuple<f32, f32, u64>.arity();
+    const A5: usize = Tuple<u8, u64, u16, f32, bool>.arity();
+    expect(A0 == 0usize and A1 == 1usize and A3 == 3usize and A5 == 5usize);
+    expect(Tuple<>.arity() == 0usize);
+    expect(Tuple<u64>.arity() == 1usize);
+    expect(Tuple<f32, f32, u64>.arity() == 3usize);
+    expect(Tuple<u8, u64, u16, f32, bool>.arity() == 5usize);
+    expect(Type.size_of(Tuple<u8, u64, u16, f32, bool>.ElementType(1usize)) == 8usize);
+    expect(Type.size_of(Tuple<u8, u64, u16, f32, bool>.ElementType(2usize)) == 2usize);
+    let sample_tup: Tuple<u8, u64, bool> = (7u8, 99u64, true);
+    expect(sample_tup.ref.get(0usize) == 7u8);
+    expect(sample_tup.ref.get(1usize) == 99u64);
+    expect(sample_tup.ref.get(2usize));
+
     typealias Soa1 = SoaTuple<u64>();
+    expect(Soa1.arity() == 1usize);
     var t1 = Soa1.new();
     t1.push((42u64,));
-    expect(t1.col_get<0>(0usize) matches 42u64?);
+    expect(t1.col_get(0usize, 0usize) matches 42u64?);
 
-    -- Arity 4 & 5 with mixed alignments (u8, u64, u16, f32, bool)
+    -- Arity 5 & 7 with mixed alignments (proving arbitrary arity without fixed-N impls)
     typealias Soa5 = SoaTuple<u8, u64, u16, f32, bool>();
     var t5 = Soa5.new();
     t5.push((7u8, 1000000u64, 512u16, 2.5f32, true));
     t5.push((9u8, 2000000u64, 1024u16, -1.5f32, false));
     expect(t5.len() == 2usize);
     expect(Soa5.arity() == 5usize);
-    expect(t5.col_get<0>(1usize) matches 9u8?);
-    expect(t5.col_get<1>(1usize) matches 2000000u64?);
-    expect(t5.col_get<2>(0usize) matches 512u16?);
-    expect(t5.col_get<3>(0usize) matches 2.5f32?);
-    expect(t5.col_get<4>(1usize) matches false?);
+    expect(t5.col_get(0usize, 1usize) matches 9u8?);
+    expect(t5.col_get(1usize, 1usize) matches 2000000u64?);
+    expect(t5.col_get(2usize, 0usize) matches 512u16?);
+    expect(t5.col_get(3usize, 0usize) matches 2.5f32?);
+    expect(t5.col_get(4usize, 1usize) matches false?);
 
     -- Verify column 1 (u64) is strictly 8-byte aligned even after u8 column 0!
-    let c1_addr = t5.col_addr<1>();
-    expect(builtin.math.bit_and(c1_addr, 7usize) == 0usize);
+    let c1_ptr = t5.col_base_ptr(1usize);
+    expect(builtin.math.bit_and(unsafe { c1_ptr.addr() }, 7usize) == 0usize);
+
+    -- Arity 7 works out of the box with zero per-arity boilerplate
+    typealias Soa7 = SoaTuple<u8, i16, u32, i64, f32, f64, bool>();
+    expect(Soa7.arity() == 7usize);
+    var t7 = Soa7.new();
+    t7.push((1u8, -2i16, 3u32, -4i64, 5.5f32, 6.25f64, true));
+    expect(t7.col_get(0usize, 0usize) matches 1u8?);
+    expect(t7.col_get(3usize, 0usize) matches -4i64?);
+    expect(t7.col_get(5usize, 0usize) matches 6.25f64?);
+    expect(t7.col_get(6usize, 0usize) matches true?);
 
     -- FixedBufferAllocator OOM on SoaTupleVec
     var backing = Array<u64, 2>.from_repeat(0u64);
     let raw_layout = Layout.new(16u64, 8u64).unwrap();
 
     -- The aligned backing array outlives the fixed allocator and all rows.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, raw_layout);
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), raw_layout) }
     var fixed = FixedBufferAllocator.from_raw_block(block);
-    var ftv = SoaTupleVec<Tuple<u64, u64>, 2, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+    var ftv = SoaTupleVec<Tuple<u64, u64>, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = ftv.push((1u64, 2u64));
     expect(res.contains_err(AllocErr.OutOfMemory));
     expect(ftv.is_empty());
@@ -444,7 +471,7 @@ test soa_drops_whole_rows_and_reverse_fields {
     rows.clear();
     expect(trace == 321usize);
 
-    var tuples = SoaTupleVec<Tuple<TraceField, TraceField>, 2>.new();
+    var tuples = SoaTupleVec<Tuple<TraceField, TraceField>>.new();
     tuples.try_push((TraceField { digit: 4usize, trace: trace.ref }, TraceField { digit: 5usize, trace: trace.ref })).unwrap();
     tuples.truncate(0usize);
     expect(trace == 32154usize);

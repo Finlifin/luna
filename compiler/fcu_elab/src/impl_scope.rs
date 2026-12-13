@@ -306,8 +306,9 @@ fn select_inherent_member_inner(
             None => u32::MAX,
             Some(h) if h.subject == subject_ty => u32::MAX,
             Some(h)
-                if crate::sigs::match_impl_subject_pattern_sigs(
-                    elab.pool(),
+                if crate::sigs::match_impl_subject_with_variadic(
+                    exec,
+                    elab.pt,
                     h.subject,
                     subject_ty,
                     &mut SmallVec::new(),

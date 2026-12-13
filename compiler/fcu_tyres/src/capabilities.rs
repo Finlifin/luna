@@ -345,13 +345,18 @@ pub fn discharge_clauses<E: UnitExecutor>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> Result<Vec<CapabilityWitness>, CapabilityOutcome> {
-    let pool = &pt.fcu.pool;
     let core_args: SmallVec<[TermId; 4]> = subst_args.iter().map(|tr| tr.core).collect();
     let default_env = subst_args
         .iter()
         .find(|tr| tr.env != fcu::RuntimeEnvId::EMPTY)
         .map(|tr| tr.env)
         .unwrap_or(fcu::RuntimeEnvId::EMPTY);
+    let normalize = |pt: &mut PerThread<'_>, term: TermId| -> TermId {
+        match exec {
+            Some(e) => e.normalize_term(pt, term),
+            None => term,
+        }
+    };
 
     let mut witnesses = Vec::new();
     for clause in clauses {
@@ -362,21 +367,21 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 trait_id,
                 trait_args,
             } => {
-                let inst_subj = if core_args.is_empty() {
+                let raw_subj = if core_args.is_empty() {
                     *subject
                 } else {
-                    subst_term(pool, pt.tid, *subject, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
                 };
-                let inst_args: SmallVec<[TermId; 4]> = trait_args
-                    .iter()
-                    .map(|&a| {
-                        if core_args.is_empty() {
-                            a
-                        } else {
-                            subst_term(pool, pt.tid, a, 0, &core_args)
-                        }
-                    })
-                    .collect();
+                let inst_subj = normalize(pt, raw_subj);
+                let mut inst_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(trait_args.len());
+                for &a in trait_args {
+                    let raw_a = if core_args.is_empty() {
+                        a
+                    } else {
+                        subst_term(&pt.fcu.pool, pt.tid, a, 0, &core_args)
+                    };
+                    inst_args.push(normalize(pt, raw_a));
+                }
                 let sub_goal = TraitGoal {
                     subject: TypeRef::new(inst_subj, default_env),
                     trait_id: *trait_id,
@@ -398,16 +403,18 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::TypeEq { left, right } => {
-                let l = if core_args.is_empty() {
+                let raw_l = if core_args.is_empty() {
                     *left
                 } else {
-                    subst_term(pool, pt.tid, *left, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *left, 0, &core_args)
                 };
-                let r = if core_args.is_empty() {
+                let raw_r = if core_args.is_empty() {
                     *right
                 } else {
-                    subst_term(pool, pt.tid, *right, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *right, 0, &core_args)
                 };
+                let l = normalize(pt, raw_l);
+                let r = normalize(pt, raw_r);
                 let tl = TypeRef::new(l, default_env);
                 let tr = TypeRef::new(r, default_env);
                 if tl != tr {
@@ -423,16 +430,18 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::TypeNeq { left, right } => {
-                let l = if core_args.is_empty() {
+                let raw_l = if core_args.is_empty() {
                     *left
                 } else {
-                    subst_term(pool, pt.tid, *left, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *left, 0, &core_args)
                 };
-                let r = if core_args.is_empty() {
+                let raw_r = if core_args.is_empty() {
                     *right
                 } else {
-                    subst_term(pool, pt.tid, *right, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *right, 0, &core_args)
                 };
+                let l = normalize(pt, raw_l);
+                let r = normalize(pt, raw_r);
                 let tl = TypeRef::new(l, default_env);
                 let tr = TypeRef::new(r, default_env);
                 if tl == tr {
@@ -447,16 +456,18 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::Subtype { sub, sup } => {
-                let s = if core_args.is_empty() {
+                let raw_s = if core_args.is_empty() {
                     *sub
                 } else {
-                    subst_term(pool, pt.tid, *sub, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *sub, 0, &core_args)
                 };
-                let u = if core_args.is_empty() {
+                let raw_u = if core_args.is_empty() {
                     *sup
                 } else {
-                    subst_term(pool, pt.tid, *sup, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *sup, 0, &core_args)
                 };
+                let s = normalize(pt, raw_s);
+                let u = normalize(pt, raw_u);
                 let ts = TypeRef::new(s, default_env);
                 let tu = TypeRef::new(u, default_env);
                 if ts != tu {
@@ -472,12 +483,13 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 }
             }
             ClauseItem::ComptimePred { expr, expected } => {
-                let e = if core_args.is_empty() {
+                let raw_e = if core_args.is_empty() {
                     *expr
                 } else {
-                    subst_term(pool, pt.tid, *expr, 0, &core_args)
+                    subst_term(&pt.fcu.pool, pt.tid, *expr, 0, &core_args)
                 };
-                if let semantic_pool::TermData::ValBool(actual) = pool.view(e) {
+                let e = normalize(pt, raw_e);
+                if let semantic_pool::TermData::ValBool(actual) = pt.fcu.pool.view(e) {
                     if actual != *expected {
                         return Err(CapabilityOutcome::Unsatisfied);
                     }
