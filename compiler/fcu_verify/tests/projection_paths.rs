@@ -26,7 +26,8 @@ fn interface_packet_boundaries_are_independent_of_field_indices() {
         Write(0, &[1, 2]),
         Reach(1, &[5, 6, 0]),
         Reach(0, &[]),
-        ReachDeref(1),
+        ReachDeref(1, &[]),
+        ReachDeref(0, &[2, 1]),
         KillInterior(4),
         Separated(1, 3),
         System,
@@ -64,6 +65,12 @@ fn summary_codecs_and_hashes_preserve_projection_prefixes() {
             field_index: path,
         });
     }
+    draft.reachability.push(ReachabilityEdge {
+        source_kind: ReachSourceKind::Param,
+        strength: DepStrength::Alive,
+        param_slot: 0,
+        field_index: Projection::deref_fields(&[0, 1]),
+    });
     let fp = encode_footprint(&draft.footprint);
     let reach = encode_reachability(&draft.reachability);
     assert_eq!(decode_footprint(&fp), draft.footprint);
@@ -71,7 +78,7 @@ fn summary_codecs_and_hashes_preserve_projection_prefixes() {
     assert_eq!(decode_footprint(&fp[..fp.len() - 1]), draft.footprint[..2]);
     assert_eq!(
         decode_reachability(&reach[..reach.len() - 1]),
-        draft.reachability[..2]
+        draft.reachability[..3]
     );
     let first = draft.compute_summary_hash();
     draft.reachability[2].field_index = Projection::fields(&[1, 2, 1]);

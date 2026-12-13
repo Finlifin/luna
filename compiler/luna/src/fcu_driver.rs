@@ -1113,11 +1113,26 @@ fn prepare_fcu_session_once(
     let mut mounted_flimg_packages = Vec::new();
     let mut compiled_source_packages = Vec::new();
 
+    // Compute each package's root `resolve::DefId.index` base so mounted/exported `.flimg`
+    // images remain position-independent across different dependency graphs and sibling sets.
+    let pkg_def_base_for = |res_id: u32| -> Option<u32> {
+        let pkg_scope_id = *resolved.package_scopes.get(&res_id)?;
+        let pkg_scope = resolved.tree.scope_tree.get(pkg_scope_id)?;
+        if let Some(root_id) = pkg_scope.parent
+            && let Some(root_scope) = resolved.tree.scope_tree.get(root_id)
+        {
+            return Some(root_scope.owner_def.index);
+        }
+        Some(pkg_scope.owner_def.index)
+    };
+
     // First mount all upstream `.flimg` hits in topological order via zero-copy `open_and_bind_with_base`!
     for pkg_idx in 0..upstream_count {
         if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
             let pkg = &graph.packages[pkg_idx];
             let flags = default_package_flags(&pkg.name, false, true);
+            let def_binding = pkg_def_base_for(pkg.resolution_id)
+                .map(|def_base| (pkg.resolution_id, def_base));
             let fcu_pkg_id = match mount_upstream_flimg(
                 &mut fcu,
                 &pkg.name,
@@ -1125,6 +1140,7 @@ fn prepare_fcu_session_once(
                 flags,
                 pkg_merkles[pkg_idx],
                 flimg_path,
+                def_binding,
                 &mut ingest_report,
             ) {
                 Ok(id) => id,
@@ -1284,11 +1300,13 @@ fn prepare_fcu_session_once(
             let t_w = Instant::now();
             let mut builder = {
                 let _t = crate::timings::phase("fcu.flimg_export");
+                let pkg_def_base = pkg_def_base_for(graph.packages[pkg_idx].resolution_id);
                 export_package_to_flimg_with_options(
                     &fcu,
                     fcu_pkg_id,
                     pkg_merkles[pkg_idx],
                     &decl_to_def,
+                    pkg_def_base,
                     true,
                 )
             };
@@ -4383,7 +4401,7 @@ fn compute_package_merkle_keys(
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v3:");
+        h.update(b"flurry-fcu-pkg-merkle-v4:");
         h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
         h.update(&target.pointer_bits.to_le_bytes());
         h.update(target.arch.as_bytes());
@@ -4391,7 +4409,6 @@ fn compute_package_merkle_keys(
         h.update(target.os.as_bytes());
         h.update(&[0u8]);
         hash_target_features(&mut h);
-        h.update(&pkg.resolution_id.to_le_bytes());
         h.update(pkg.name.as_bytes());
         h.update(&[0u8]);
 

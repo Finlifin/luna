@@ -77,8 +77,15 @@ fn malformed_environment_bindings_and_missing_bodies_are_rejected() {
     ] {
         assert!(parse(source).is_err(), "{source}");
     }
-    let old = parse("^C fn() -> T");
-    assert!(old.is_err() || old.unwrap().1 == 0);
+    // `^C fn() -> T` is an attribute prefix on a function type (e.g. `^attrs.abi(.c) fn() -> T`),
+    // never the legacy closure-qualification form (which uses `%C fn() -> T`).
+    let (attr_ast, attr_root, attr_next) = parse("^C fn() -> T").unwrap();
+    assert_eq!(attr_next, TokenKind::Eof);
+    assert_eq!(attr_ast.get_node_kind(attr_root), Some(NodeKind::Attribute));
+    assert_ne!(
+        attr_ast.get_node_kind(attr_root),
+        Some(NodeKind::ClosureQualifiedType)
+    );
 }
 
 #[test]

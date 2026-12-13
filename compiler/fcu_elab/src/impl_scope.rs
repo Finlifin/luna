@@ -257,7 +257,36 @@ pub(crate) fn select_inherent_member(
     subject_ty: TermId,
     span: SourceSpan,
 ) -> ElabResult<Option<DeclId>> {
-    let query = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+    select_inherent_member_inner(exec, elab, candidates, subject_ty, false, span)
+}
+
+/// Like [`select_inherent_member`], but restricts selection to candidates whose phase satisfies
+/// the active elaboration context (so comptime contexts let comptime trait methods take priority
+/// over runtime inherent methods of the same name).
+pub(crate) fn select_inherent_member_matching_phase(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    candidates: &[DeclId],
+    subject_ty: TermId,
+    span: SourceSpan,
+) -> ElabResult<Option<DeclId>> {
+    select_inherent_member_inner(exec, elab, candidates, subject_ty, true, span)
+}
+
+fn select_inherent_member_inner(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    candidates: &[DeclId],
+    subject_ty: TermId,
+    require_phase_match: bool,
+    span: SourceSpan,
+) -> ElabResult<Option<DeclId>> {
+    let in_comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        );
+    let query = if in_comptime {
         QueryPhase::Comptime
     } else {
         QueryPhase::Runtime
@@ -268,6 +297,11 @@ pub(crate) fn select_inherent_member(
         let hdr = impl_parent(elab.pt.fcu, member)
             .map(|p| header(exec, elab, p))
             .transpose()?;
+        let member_phase = phase(elab.pt.fcu, member, hdr.as_ref());
+        let phase_ok = query.satisfied_by(member_phase);
+        if require_phase_match && !phase_ok {
+            continue;
+        }
         let depth = match hdr.as_ref() {
             None => u32::MAX,
             Some(h) if h.subject == subject_ty => u32::MAX,
@@ -301,10 +335,7 @@ pub(crate) fn select_inherent_member(
             }
             Some(_) => continue,
         };
-        let rank = (
-            query.satisfied_by(phase(elab.pt.fcu, member, hdr.as_ref())),
-            depth,
-        );
+        let rank = (phase_ok, depth);
         if best.is_none_or(|b| b < rank) {
             best = Some(rank);
             winners.clear();

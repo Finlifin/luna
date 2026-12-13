@@ -125,6 +125,7 @@ pub fn ingest_packages_into(
     report: &mut IngestReport,
 ) {
     let mut global_def_to_decl: FxHashMap<(u32, u32), DeclId> = report.def_to_decl.clone();
+    let mut mounted_impl_decls: FxHashSet<DeclId> = FxHashSet::default();
     let mut deferred_files: Vec<PendingFile<'_, '_>> = Vec::new();
 
     // Pass 1: Register packages, module trees, upstream `.flimg`s, and deterministically
@@ -163,6 +164,23 @@ pub fn ingest_packages_into(
             PackageSource::SourceFiles { mut files } => {
                 // Strict deterministic ordering by file_path within the package!
                 files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+                // Collect package-local `impl use` targets (`docs/traits/coherence.md`):
+                // mounting a package-private `impl:name` / `derive:name` upgrades it to a
+                // canonical impl in `FrozenImplIndex` / `FrozenInherentIndex` and removes it
+                // from the named-impl export table.
+                let mut pkg_mounted_defs: FxHashSet<(u32, u32)> = FxHashSet::default();
+                for file_in in &files {
+                    for (ow, _) in file_in.hir.owners() {
+                        if let Some(item) = file_in.hir.item(ow)
+                            && let hir::ItemKind::ImplUse(iu) = &item.kind
+                        {
+                            for (target_def, _) in iu.targets.iter().copied() {
+                                pkg_mounted_defs.insert((target_def.pkg, target_def.index));
+                            }
+                        }
+                    }
+                }
 
                 let mut mod_cache: FxHashMap<Vec<String>, ModuleId> = FxHashMap::default();
                 mod_cache.insert(Vec::new(), root_mod);
@@ -298,8 +316,15 @@ pub fn ingest_packages_into(
                         let name_str = item.ident.name.to_string();
                         let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
                         let is_public = file_in.hir.is_public(ow);
-                        let is_named_impl = file_in.hir.impl_name(ow).is_some()
+                        let is_raw_named_impl = file_in.hir.impl_name(ow).is_some()
                             || file_in.hir.derive_name(ow).is_some();
+                        let is_mounted_named_impl = is_raw_named_impl
+                            && !is_public
+                            && file_in
+                                .hir
+                                .owner_definition(ow)
+                                .is_some_and(|d| pkg_mounted_defs.contains(&(d.pkg, d.index)));
+                        let is_named_impl = is_raw_named_impl && !is_mounted_named_impl;
                         let (kind, mut flags, boundary) = classify_hir_item(
                             item,
                             is_public,
@@ -382,6 +407,9 @@ pub fn ingest_packages_into(
                         fcu.cold_meta.set_reflection_span(decl_id, file_id, span);
 
                         local_owner_to_decl.insert(ow.def_id.raw(), decl_id);
+                        if is_mounted_named_impl {
+                            mounted_impl_decls.insert(decl_id);
+                        }
                         if let Some(def_id) = file_in.hir.owner_definition(ow) {
                             global_def_to_decl.insert((def_id.pkg, def_id.index), decl_id);
                         }
@@ -403,10 +431,11 @@ pub fn ingest_packages_into(
                                     hir::common::TyParamKind::Case(_)
                                 ))
                         );
-                        if let Some(named) = file_in
-                            .hir
-                            .impl_name(ow)
-                            .or_else(|| file_in.hir.derive_name(ow))
+                        if is_named_impl
+                            && let Some(named) = file_in
+                                .hir
+                                .impl_name(ow)
+                                .or_else(|| file_in.hir.derive_name(ow))
                         {
                             let named_sym = fcu.pool.intern_sym(ThreadId::MAIN, &named.to_string());
                             fcu.modules.insert_export(mod_id, named_sym, decl_id);
@@ -557,6 +586,17 @@ pub fn ingest_packages_into(
     }
 
     for (file_id, pkg, module, file_path, mut owned) in lowered_files {
+        // Mounted `impl:name` / `derive:name` targets become canonical impls: strip them from
+        // `owned.named_impls` so both `FrozenImplIndex` and `elaborate_impl_header` treat them
+        // as canonical implementations exported with their type/trait.
+        if !mounted_impl_decls.is_empty() {
+            owned.named_impls.retain(|&idx, _| {
+                owned
+                    .items
+                    .get(idx as usize)
+                    .is_none_or(|it| !mounted_impl_decls.contains(&it.decl_id))
+            });
+        }
         // Expand multi-target `derive Trait1, Trait2 for T;` into one `DeclId` per target trait
         // so every derived trait has its own `ImplHeaderData` and enters `FrozenImplIndex`.
         let mut extra_derive_items: Vec<crate::hir_repr::OwnedItem> = Vec::new();

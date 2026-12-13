@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v23: `.dst true` variable-width pattern enums).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4969; // "FCU_FLIi"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v25: synth_methods + external_link_names + package-relative DefId offsets + ReachDeref paths + triangular SwissTable).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496b; // "FCU_FLIk"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -81,6 +81,10 @@ const PRES_SUMMARY_EXTRAS: u16 = 1 << 9;
 const PRES_CONTRACT: u16 = 1 << 10;
 
 const PRES_PATTERN_ENUM: u16 = 1 << 11;
+
+const PRES_SYNTH_METHOD: u16 = 1 << 12;
+
+const PRES_EXT_LINK_NAME: u16 = 1 << 13;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -2055,6 +2059,14 @@ struct RawPatternEnumRec {
     variants: Vec<RawPatternEnumVariantRec>,
 }
 
+struct RawSynthMethodRec {
+    target_ty: u32,
+    return_type: u32,
+    body_source_str: u32,
+    params: Vec<(u32, u32)>,
+    type_bindings: Vec<(u32, u32)>,
+}
+
 struct RawDeclMetaRec {
     parent_disk: u32,
     module_rel: u32,
@@ -2070,6 +2082,8 @@ struct RawDeclMetaRec {
     summary_extras: Option<RawSummaryExtrasRec>,
     contract: Option<RawContractRec>,
     pattern_enum: Option<RawPatternEnumRec>,
+    synth_method: Option<RawSynthMethodRec>,
+    ext_link_name_str: Option<u32>,
 }
 
 fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgError> {
@@ -2290,6 +2304,39 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
         } else {
             None
         };
+        let synth_method = if (mask & PRES_SYNTH_METHOD) != 0 {
+            let target_ty = r.get_u32()?;
+            let return_type = r.get_u32()?;
+            let body_source_str = r.get_u32()?;
+            let pcount = r.get_u32()? as usize;
+            let mut params = Vec::with_capacity(pcount);
+            for _ in 0..pcount {
+                let s = r.get_u32()?;
+                let t = r.get_u32()?;
+                params.push((s, t));
+            }
+            let bcount = r.get_u32()? as usize;
+            let mut type_bindings = Vec::with_capacity(bcount);
+            for _ in 0..bcount {
+                let s = r.get_u32()?;
+                let t = r.get_u32()?;
+                type_bindings.push((s, t));
+            }
+            Some(RawSynthMethodRec {
+                target_ty,
+                return_type,
+                body_source_str,
+                params,
+                type_bindings,
+            })
+        } else {
+            None
+        };
+        let ext_link_name_str = if (mask & PRES_EXT_LINK_NAME) != 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2305,6 +2352,8 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
             summary_extras,
             contract,
             pattern_enum,
+            synth_method,
+            ext_link_name_str,
         });
     }
     Ok(out)
@@ -2454,17 +2503,23 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
     merkle_key: [u8; 32],
     decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
 ) -> FlimgBuilder {
-    export_package_to_flimg_with_options(fcu, pkg_id, merkle_key, decl_to_def, false)
+    export_package_to_flimg_with_options(fcu, pkg_id, merkle_key, decl_to_def, None, false)
 }
 
 /// Build an immutable [`FlimgBuilder`] snapshot for `pkg_id`, optionally embedding demand-paged
 /// per-file `OwnedFileHir` payloads (`FLIMG_FLAG_HAS_BODIES`) for downstream `build`/`test`
 /// monomorphization without re-parsing upstream packages.
+///
+/// When `pkg_def_base` is `Some(base)`, each declaration's `resolve::DefId` is stored as a
+/// position-independent package-relative offset (`def_index - base`) so the `.flimg` can be
+/// safely mounted into any downstream dependency graph regardless of sibling package ordering
+/// or assigned `resolution_id`.
 pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
     fcu: &Fcu,
     pkg_id: PackageId,
     merkle_key: [u8; 32],
     decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
+    pkg_def_base: Option<u32>,
     include_bodies: bool,
 ) -> FlimgBuilder {
     let semantic_id = fcu.packages.package_semantic_id(pkg_id).unwrap_or(0);
@@ -2553,6 +2608,8 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 .copied();
             let contract_opt = fcu.decls.contracts.get(decl.0).copied();
             let pattern_enum_opt = fcu.pattern_enums.read().get(&decl).cloned();
+            let synth_method_opt = fcu.decls.synth_methods.read().get(&decl).cloned();
+            let ext_link_name_opt = fcu.decls.external_link_names.read().get(&decl).cloned();
 
             let mut mask = 0u16;
             if sig_opt.is_some() {
@@ -2590,6 +2647,12 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
             if pattern_enum_opt.is_some() {
                 mask |= PRES_PATTERN_ENUM;
+            }
+            if synth_method_opt.is_some() {
+                mask |= PRES_SYNTH_METHOD;
+            }
+            if ext_link_name_opt.is_some() {
+                mask |= PRES_EXT_LINK_NAME;
             }
             meta_blob.put_u16(mask);
 
@@ -2754,6 +2817,24 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                     }
                 }
             }
+            if let Some(sm) = &synth_method_opt {
+                meta_blob.put_u32(encoder.encode_term(sm.target_ty, 0));
+                meta_blob.put_u32(encoder.encode_term(sm.return_type, 0));
+                meta_blob.put_u32(encoder.builder.intern_string(&sm.body_source));
+                meta_blob.put_u32(sm.params.len() as u32);
+                for &(sym, ty) in &sm.params {
+                    meta_blob.put_u32(encoder.encode_sym(sym));
+                    meta_blob.put_u32(encoder.encode_term(ty, 0));
+                }
+                meta_blob.put_u32(sm.type_bindings.len() as u32);
+                for &(sym, ty) in &sm.type_bindings {
+                    meta_blob.put_u32(encoder.encode_sym(sym));
+                    meta_blob.put_u32(encoder.encode_term(ty, 0));
+                }
+            }
+            if let Some(link_name) = &ext_link_name_opt {
+                meta_blob.put_u32(encoder.builder.intern_string(link_name));
+            }
         }
 
         // If `include_bodies`, embed compact per-file `OwnedFileHir` payloads + DeclId remap table
@@ -2822,9 +2903,15 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             .fingerprint(Dependee::SrcBodyHash(decl))
             .unwrap_or(0)
             .to_le_bytes();
-        let (extra_start, extra_len) = match decl_to_def.get(&decl) {
-            Some(&(def_pkg, def_index)) => (def_index, def_pkg.saturating_add(1)),
-            None => (0, 0),
+        let (extra_start, extra_len) = match (decl_to_def.get(&decl), pkg_def_base) {
+            (Some(&(_def_pkg, def_index)), Some(base)) => {
+                match def_index.checked_sub(base) {
+                    Some(rel_offset) => (rel_offset, 1),
+                    None => (0, 0),
+                }
+            }
+            (Some(&(def_pkg, def_index)), None) => (def_index, def_pkg.saturating_add(1)),
+            (None, _) => (0, 0),
         };
 
         builder.decls.push(DeclEntryPod {
@@ -2877,6 +2964,7 @@ pub fn mount_upstream_flimg(
     flags: PackageFlags,
     merkle_key: [u8; 32],
     path: &Path,
+    def_binding: Option<(u32, u32)>,
     report: &mut IngestReport,
 ) -> Result<PackageId, FlimgError> {
     let local_decl_base = fcu.decls.decl_count();
@@ -2982,8 +3070,12 @@ pub fn mount_upstream_flimg(
         debug_assert_eq!(decl_id.0, local_decl_base + local_idx);
 
         if pod.extra_len > 0 {
-            let def_pkg = pod.extra_len - 1;
-            let def_index = pod.extra_start;
+            let (def_pkg, def_index) = match def_binding {
+                Some((cur_res_id, cur_def_base)) => {
+                    (cur_res_id, cur_def_base.wrapping_add(pod.extra_start))
+                }
+                None => (pod.extra_len - 1, pod.extra_start),
+            };
             report.def_to_decl.insert((def_pkg, def_index), decl_id);
         }
 
@@ -3268,6 +3360,71 @@ pub fn mount_upstream_flimg(
                         variants,
                     },
                 );
+            }
+            if let Some(sm) = &rec.synth_method {
+                let target_ty = term_table
+                    .get(sm.target_ty as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let return_type = term_table
+                    .get(sm.return_type as usize)
+                    .copied()
+                    .unwrap_or(TermId::VOID);
+                let body_source = flimg
+                    .string_at(sm.body_source_str)
+                    .unwrap_or("")
+                    .to_string();
+                let params: Vec<(SymId, TermId)> = sm
+                    .params
+                    .iter()
+                    .map(|&(s_idx, t_idx)| {
+                        let s = flimg.string_at(s_idx).unwrap_or("");
+                        let sym = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let ty = term_table
+                            .get(t_idx as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        (sym, ty)
+                    })
+                    .collect();
+                let type_bindings: Vec<(SymId, TermId)> = sm
+                    .type_bindings
+                    .iter()
+                    .map(|&(s_idx, t_idx)| {
+                        let s = flimg.string_at(s_idx).unwrap_or("");
+                        let sym = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let ty = term_table
+                            .get(t_idx as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        (sym, ty)
+                    })
+                    .collect();
+                let scope_module = fcu
+                    .decls
+                    .meta(decl_id)
+                    .map_or(root_mod, |m| m.module);
+                fcu.decls.synth_methods.write().insert(
+                    decl_id,
+                    fcu::SynthMethodData {
+                        target_ty,
+                        params,
+                        return_type,
+                        body_source,
+                        type_bindings,
+                        scope_pkg: pkg_id,
+                        scope_file: file_id,
+                        scope_module,
+                    },
+                );
+            }
+            if let Some(link_str_idx) = rec.ext_link_name_str
+                && let Ok(link_name) = flimg.string_at(link_str_idx)
+            {
+                fcu.decls
+                    .external_link_names
+                    .write()
+                    .insert(decl_id, link_name.to_string());
             }
             if let Some(tr) = &rec.trait_hdr {
                 let self_param = term_table

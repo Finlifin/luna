@@ -612,9 +612,16 @@ impl CalleeOracle for SingleFlightOracle<'_> {
             pt.record_dep(Dependee::DeclSig(callee));
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            return Ok(CalleeContractView::from_interface_signature(
+            let mut view = CalleeContractView::from_interface_signature(
                 pt.fcu, meta, sig, contract,
-            ));
+            );
+            if view.boundary != ContractBoundary::TraitMethod
+                && pt.fcu.decls.verify_summaries.get(callee.0).is_some()
+            {
+                pt.record_dep(Dependee::FnSummary(callee));
+                view.refine_callable_multi_from_published(pt.fcu, callee);
+            }
+            return Ok(view);
         }
 
         // Same-module private callee: demand its `FnVerificationSummary` via single-flight!

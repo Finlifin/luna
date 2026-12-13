@@ -320,6 +320,39 @@ impl CalleeContractView {
             from_interface_only: true,
         }
     }
+
+    /// Refine `PointerParamAttrs::CALLABLE_MULTI` on concrete non-trait interface callees
+    /// using their already-published `FnVerificationSummary` (available identically for
+    /// in-session upstream builds and mounted `.flimg` images). Trait methods, externs,
+    /// and unverified declarations retain the conservative `CALLABLE_MULTI` bound.
+    pub fn refine_callable_multi_from_published(&mut self, fcu: &Fcu, callee: DeclId) {
+        if self.boundary == ContractBoundary::TraitMethod {
+            return;
+        }
+        let Some(&sid) = fcu.decls.verify_summaries.get(callee.0) else {
+            return;
+        };
+        let Some(summary) = fcu.summaries.get(sid) else {
+            return;
+        };
+        let published_params = crate::codec::decode_param_contracts(
+            fcu.summaries.extra_slice(summary.param_contracts),
+        )
+        .params;
+        if published_params.is_empty() {
+            return;
+        }
+        for pc in &mut self.param_contracts {
+            if pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
+                && let Some(pub_pc) = published_params
+                    .iter()
+                    .find(|p| p.param_index == pc.param_index)
+                && !pub_pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
+            {
+                pc.ptr_attrs.remove(PointerParamAttrs::CALLABLE_MULTI);
+            }
+        }
+    }
 }
 
 /// Oracle interface bridging sub-verifiers to either single-flight `PerThread::ensure_fn_verify`

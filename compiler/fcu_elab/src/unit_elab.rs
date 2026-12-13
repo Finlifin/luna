@@ -43,6 +43,9 @@ pub struct ControlFrame {
     pub label: Option<SymId>,
     pub hir_label: Option<u32>,
     pub loop_local: LocalIdx,
+    /// When set (e.g. for `for` over `Iterator.iterate` + `EffectHandle`), `continue` breaks out
+    /// of this per-iteration one-shot loop instead of restarting the outer `loop_local`.
+    pub continue_break_local: Option<LocalIdx>,
     pub expected_break_ty: Option<TypeRef>,
     pub is_loop: bool,
 }
@@ -1296,8 +1299,7 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         decl: DeclId,
         type_args: &[TermId],
     ) -> VmResult<Option<Arc<BodyIr>>> {
-        self.inner
-            .ensure_specialized_comptime_body(decl, type_args)
+        self.inner.ensure_specialized_comptime_body(decl, type_args)
     }
 
     fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<fcu::ConstValData> {

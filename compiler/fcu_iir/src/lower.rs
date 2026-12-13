@@ -90,6 +90,7 @@ struct UnitLowerer<'a> {
 
     // Substitution maps
     type_args: SmallVec<[TermId; 8]>,
+    clause_arg_offset: usize,
     rigid_type_params: SmallVec<[DeclId; 4]>,
     comptime_param_values: FxHashMap<LocalIdx, TermId>,
 
@@ -121,19 +122,40 @@ impl<'a> UnitLowerer<'a> {
     ) -> Self {
         let type_args = fcu.pool.term_slice(key.type_args);
 
-        let rigid_type_params: SmallVec<[DeclId; 4]> = fcu
+        let sig_param_count = fcu
             .decls
             .sigs
             .get(key.decl.0)
-            .map(|sig| {
-                fcu.pool
-                    .extra_slice(sig.type_params)
-                    .iter()
-                    .copied()
-                    .map(DeclId)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map_or(0, |sig| fcu.pool.extra_slice(sig.type_params).len() / 4);
+        let parent_decl = fcu.decls.meta(key.decl).and_then(|m| m.parent.get());
+        let parent_kind = parent_decl
+            .and_then(|p| fcu.decls.meta(p))
+            .map(|pm| pm.kind);
+        let parent_is_deriver = parent_kind == Some(fcu::DeclKind::CodeGenerator);
+        let parent_is_trait = parent_kind == Some(fcu::DeclKind::Trait);
+        let trailing_ct_count = body
+            .locals
+            .iter()
+            .take((body.header.param_count as usize).min(body.locals.len()))
+            .filter(|l| l.flags.contains(LocalFlags::COMPTIME_REF))
+            .count();
+        let trait_has_prepended_self = parent_is_trait
+            && type_args.len() > sig_param_count + trailing_ct_count;
+        let clause_arg_offset = usize::from(trait_has_prepended_self);
+        let mut rigid_type_params: SmallVec<[DeclId; 4]> =
+            SmallVec::with_capacity(sig_param_count + clause_arg_offset);
+        if trait_has_prepended_self {
+            rigid_type_params.push(parent_decl.unwrap_or(key.decl));
+        }
+        for idx in 0..sig_param_count {
+            if idx == 0 && parent_is_deriver {
+                rigid_type_params.push(parent_decl.unwrap_or(key.decl));
+            } else {
+                rigid_type_params.push(DeclId(
+                    key.decl.0.wrapping_mul(1024).wrapping_add(idx as u32 + 1),
+                ));
+            }
+        }
 
         let flow_elisions = fcu.summaries.extra_slice(summary.flow_elisions);
         let decoded_plan = decode_cleanup_plan(fcu.summaries.extra_slice(summary.cleanup_sites));
@@ -232,6 +254,7 @@ impl<'a> UnitLowerer<'a> {
             body,
             summary,
             type_args,
+            clause_arg_offset,
             rigid_type_params,
             comptime_param_values: FxHashMap::default(),
             flow_elisions,
@@ -273,7 +296,7 @@ impl<'a> UnitLowerer<'a> {
         let (clause_count, ct_mask, dep_ty_mask) = self.callee_param_staging(self.key.decl);
         let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
         {
-            let mut ct_cursor = clause_count;
+            let mut ct_cursor = self.clause_arg_offset + clause_count;
             for i in 0..param_count {
                 let is_ct_param = ct_mask.get(i).copied().unwrap_or(false);
                 let is_dep_ty = !is_ct_param && dep_ty_mask.get(i).copied().unwrap_or(false);
@@ -419,6 +442,10 @@ impl<'a> UnitLowerer<'a> {
                     || (sig_is_err && !root_is_err)
                 {
                     ret_ty = TypeRef::new(sig_ret, ret_ty.env);
+                }
+            } else if matches!(ret_ty.core, TermId::VOID | TermId::NEVER) {
+                if let Some(inferred_ret) = self.infer_return_ty_from_returns(root_iir) {
+                    ret_ty = inferred_ret;
                 }
             }
             if matches!(
@@ -913,6 +940,10 @@ impl<'a> UnitLowerer<'a> {
         //      map `Bound(0, param_idx)` via `comptime_param_values` (preserving gaps for runtime params!)
         //      and substitute clause params at depth 1 (and depth 0 for non-comptime-param indices).
         //    - Otherwise substitute `Bound(0, index)` directly with `type_args`.
+        let clause_args: &[TermId] = self
+            .type_args
+            .get(self.clause_arg_offset..)
+            .unwrap_or(&[]);
         let t1 = if !self.comptime_param_values.is_empty() {
             let max_p = self
                 .comptime_param_values
@@ -935,21 +966,21 @@ impl<'a> UnitLowerer<'a> {
                     ));
                 }
             }
-            let after_clause = if self.type_args.is_empty() {
+            let after_clause = if clause_args.is_empty() {
                 term
             } else {
-                subst_term(pool, tid, term, 1, &self.type_args)
+                subst_term(pool, tid, term, 1, clause_args)
             };
             subst_term(pool, tid, after_clause, 0, &dep_vals)
-        } else if self.type_args.is_empty() {
+        } else if clause_args.is_empty() {
             term
         } else {
-            subst_term(pool, tid, term, 0, &self.type_args)
+            subst_term(pool, tid, term, 0, clause_args)
         };
 
         // 2. Substitute canonical `Hole { index, sort }`.
         let t2 = subst_holes(pool, tid, t1, &mut |idx, sort| match sort {
-            Sort::Type | Sort::ComptimeValue => self.type_args.get(idx as usize).copied(),
+            Sort::Type | Sort::ComptimeValue => clause_args.get(idx as usize).copied(),
             Sort::Runtime => {
                 let slot = self
                     .shape
@@ -976,15 +1007,28 @@ impl<'a> UnitLowerer<'a> {
             }
         });
 
-        // 3. Substitute `Rigid { decl, .. }` from signature's `type_params`.
-        let t3 = if self.rigid_type_params.is_empty() || self.type_args.is_empty() {
+        // 3. Substitute `Rigid { decl, .. }` from signature's `type_params` and comptime params.
+        let t3 = if (self.rigid_type_params.is_empty() || self.type_args.is_empty())
+            && self.comptime_param_values.is_empty()
+        {
             t2
         } else {
+            let fn_base = self.key.decl.0.wrapping_mul(1024);
             subst_rigids(pool, tid, t2, &mut |decl, _sort| {
-                self.rigid_type_params
-                    .iter()
-                    .position(|&d| d == decl)
-                    .and_then(|pos| self.type_args.get(pos).copied())
+                if let Some(pos) = self.rigid_type_params.iter().position(|&d| d == decl)
+                    && let Some(&arg) = self.type_args.get(pos)
+                {
+                    return Some(arg);
+                }
+                if !self.comptime_param_values.is_empty() {
+                    let offset = decl.0.wrapping_sub(fn_base);
+                    if (512..1024).contains(&offset) {
+                        if let Some(&v) = self.comptime_param_values.get(&LocalIdx(offset - 512)) {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
             })
         };
 
@@ -998,7 +1042,10 @@ impl<'a> UnitLowerer<'a> {
     fn term_has_pending_comptime(&self, term: TermId) -> bool {
         match self.fcu.pool.view(term) {
             TermData::Bound { .. }
-            | TermData::Hole { .. }
+            | TermData::Hole {
+                sort: Sort::Type | Sort::ComptimeValue,
+                ..
+            }
             | TermData::Rigid { .. }
             | TermData::FieldType { .. }
             | TermData::VariantFieldType { .. }
@@ -1507,18 +1554,57 @@ impl<'a> UnitLowerer<'a> {
                 );
             }
         }
-        // Empty error row `![] T` ALWAYS collapses to `T` (`AGENTS.md` §5).
+        // Normalize inner `DeferredErrorResult` / `![] T` layers inside canonicalized
+        // `ErrorResult { [DomainErr], DeferredErrorResult { DecideAllocErr(alloc), T } }`,
+        // `Optional`, and `Tuple` wrappers (`SemanticPool::intern_deferred_error_result_canonical`
+        // lifts outer concrete `ErrorResult` layers above `DeferredErrorResult`).
+        let mut term = term;
         if let TermData::ErrorResult { errors, result } = pool.view(term) {
+            let norm_res = self.apply_alloc_err_policy(result);
             if errors.is_empty() {
-                return result;
+                return norm_res;
+            }
+            if norm_res != result {
+                let errs_vec: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                term = pool.intern_term(
+                    tid,
+                    &TermKey::ErrorResult {
+                        errors: &errs_vec,
+                        result: norm_res,
+                    },
+                );
+            }
+        } else if let TermData::Optional(inner) = pool.view(term) {
+            let norm_inner = self.apply_alloc_err_policy(inner);
+            return if norm_inner != inner {
+                pool.intern_term(tid, &TermKey::Optional(norm_inner))
+            } else {
+                term
+            };
+        } else if let TermData::Tuple(items) = pool.view(term) {
+            let mut changed = false;
+            let mut norm_items: SmallVec<[TermId; 4]> = SmallVec::with_capacity(items.len());
+            for it in items {
+                let nit = self.apply_alloc_err_policy(it);
+                if nit != it {
+                    changed = true;
+                }
+                norm_items.push(nit);
+            }
+            if changed {
+                term = pool.intern_term(tid, &TermKey::Tuple(&norm_items));
             }
         }
         // Normalize deferred `!DecideAllocErr(alloc) T` on cross-package specializations
-        // when `eliminates_alloc_err` is known (`DefaultAllocator.default` -> `T`).
+        // whenever `alloc` is `DefaultAllocator.default` or `eliminates_alloc_err` is known.
         if let TermData::DeferredErrorResult { errors, result } = pool.view(term) {
-            let is_decide_alloc = match pool.view(errors) {
-                TermData::ComptimeCall { decl: head, .. } | TermData::NormalForm { head, .. } => {
-                    self.fcu
+            let (is_decide_alloc, arg_is_default_alloc) = match pool.view(errors) {
+                TermData::ComptimeCall {
+                    decl: head, args, ..
+                }
+                | TermData::NormalForm { head, args, .. } => {
+                    let is_da = self
+                        .fcu
                         .cold_meta
                         .decl_path(head)
                         .is_some_and(|p| p.ends_with(".DecideAllocErr") || p == "DecideAllocErr")
@@ -1526,19 +1612,60 @@ impl<'a> UnitLowerer<'a> {
                             .fcu
                             .decls
                             .meta(head)
-                            .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr"))
+                            .is_some_and(|m| pool.try_sym_str(m.name) == Some("DecideAllocErr"));
+                    let is_def = args.into_iter().next().is_some_and(|a| {
+                        matches!(
+                            pool.view(a),
+                            TermData::RuntimeGlobal(gid)
+                                if gid == GlobalRuntimeId(0)
+                                    || self.fcu.runtime_origins.origin(gid)
+                                        == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                    || pool
+                                        .global_runtime_info(gid)
+                                        .is_some_and(|d| {
+                                            d.label == "std.mem.DefaultAllocator.default"
+                                        })
+                        )
+                    });
+                    (is_da, is_def)
                 }
-                _ => false,
+                _ => (false, false),
             };
             if is_decide_alloc {
-                if self.shape.eliminates_alloc_err {
+                if self.shape.eliminates_alloc_err || arg_is_default_alloc {
                     return self.apply_alloc_err_policy(result);
-                } else if let Some(ae) = self.shape.alloc_err_ty {
+                }
+                let ae_opt = self
+                    .shape
+                    .alloc_err_ty
+                    .or_else(|| self.find_alloc_err_term());
+                if let Some(ae) = ae_opt {
+                    let norm_res = self.apply_alloc_err_policy(result);
+                    if let TermData::ErrorResult {
+                        errors: inner_errs,
+                        result: inner_res,
+                    } = pool.view(norm_res)
+                    {
+                        let mut combined: SmallVec<[TermId; 4]> = SmallVec::new();
+                        combined.push(ae);
+                        for ie in inner_errs {
+                            if !combined.contains(&ie) {
+                                combined.push(ie);
+                            }
+                        }
+                        return pool.intern_term(
+                            tid,
+                            &TermKey::ErrorResult {
+                                errors: &combined,
+                                result: inner_res,
+                            },
+                        );
+                    }
                     return pool.intern_term(
                         tid,
                         &TermKey::ErrorResult {
                             errors: &[ae],
-                            result,
+                            result: norm_res,
                         },
                     );
                 }
@@ -4548,6 +4675,108 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    fn find_alloc_err_term(&self) -> Option<TermId> {
+        let count = self.fcu.decls.decl_count();
+        for raw in 0..count {
+            let d = DeclId(raw);
+            if let Some(meta) = self.fcu.decls.meta(d)
+                && matches!(meta.kind, fcu::DeclKind::Enum | fcu::DeclKind::Struct)
+                && self.fcu.pool.try_sym_str(meta.name) == Some("AllocErr")
+                && self
+                    .fcu
+                    .cold_meta
+                    .decl_path(d)
+                    .is_none_or(|p| p.ends_with(".AllocErr") || p == "AllocErr")
+            {
+                return Some(self.fcu.pool.intern_term(
+                    self.tid,
+                    &TermKey::Nominal { decl: d, args: &[] },
+                ));
+            }
+        }
+        None
+    }
+
+    fn infer_return_ty_from_returns(&self, root: IirId) -> Option<TypeRef> {
+        use crate::unit::IirInstView;
+        let mut stack: SmallVec<[IirId; 32]> = SmallVec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            if !id.is_some() || !seen.insert(id) {
+                continue;
+            }
+            let Some(view) = self.unit.inst_view(id) else {
+                continue;
+            };
+            match view {
+                IirInstView::Return(v) => {
+                    if v.is_some() {
+                        let vt = self.unit.tys[v.index()];
+                        if !matches!(vt.core, TermId::VOID | TermId::NEVER | TermId::ANY_TYPE)
+                            && !self.term_has_pending_comptime(vt.core)
+                        {
+                            return Some(vt);
+                        }
+                    }
+                }
+                IirInstView::Block { stmts, result } => {
+                    stack.push(result);
+                    for s in stmts {
+                        stack.push(s);
+                    }
+                }
+                IirInstView::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    stack.push(cond);
+                    stack.push(then_br);
+                    stack.push(else_br);
+                }
+                IirInstView::Match { value, arms, .. }
+                | IirInstView::ErrorElim { value, arms, .. } => {
+                    stack.push(value);
+                    for arm in arms {
+                        stack.push(arm.guard);
+                        stack.push(arm.body);
+                    }
+                }
+                IirInstView::Loop { body, .. }
+                | IirInstView::UnsafeScope(body)
+                | IirInstView::Discard(body)
+                | IirInstView::EffectComputation { body, .. } => {
+                    stack.push(body);
+                }
+                IirInstView::CleanupScope { body, .. } => {
+                    stack.push(body);
+                }
+                IirInstView::EffectHandle {
+                    computation,
+                    handlers,
+                    ..
+                } => {
+                    stack.push(computation);
+                    for h in handlers {
+                        for arm in h.arms {
+                            stack.push(arm.guard);
+                            stack.push(arm.body);
+                        }
+                    }
+                }
+                IirInstView::Let { value, .. }
+                | IirInstView::LetPattern { value, .. }
+                | IirInstView::AssignLocal { value, .. } => {
+                    stack.push(value);
+                }
+                IirInstView::Closure { .. } => {}
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn concrete_sig_return_type(&self) -> Option<TermId> {
         let sig = self.fcu.decls.sigs.get(self.key.decl.0)?;
         let mut cur = sig.sig;
@@ -4559,10 +4788,14 @@ impl<'a> UnitLowerer<'a> {
                 | TermData::AbiFunction { inner, .. }
                 | TermData::NormalFormFunction { inner, .. } => cur = inner,
                 TermData::Function { result, .. } => {
-                    let shifted = if self.type_args.is_empty() {
+                    let clause_args: &[TermId] = self
+                        .type_args
+                        .get(self.clause_arg_offset..)
+                        .unwrap_or(&[]);
+                    let shifted = if clause_args.is_empty() {
                         result
                     } else {
-                        subst_term(&self.fcu.pool, self.tid, result, 1, &self.type_args)
+                        subst_term(&self.fcu.pool, self.tid, result, 1, clause_args)
                     };
                     let sub = self.subst_term_concrete(shifted);
                     if sub != TermId::ANY_TYPE && !self.term_has_pending_comptime(sub) {
@@ -4749,6 +4982,17 @@ impl<'a> UnitLowerer<'a> {
                 return;
             }
             let pool = &fcu.pool;
+            // Value arguments evaluated from effectful expressions carry a `Computation` wrapper;
+            // unwrap it unless the parameter template explicitly matches a `Computation`.
+            let concrete = if !matches!(pool.view(template), TermData::Computation { .. }) {
+                let mut cur = concrete;
+                while let TermData::Computation { result, .. } = pool.view(cur) {
+                    cur = result;
+                }
+                cur
+            } else {
+                concrete
+            };
             match (pool.view(template), pool.view(concrete)) {
                 (
                     TermData::Bound {
@@ -4777,6 +5021,70 @@ impl<'a> UnitLowerer<'a> {
                 (TermData::Pointer(t_in), TermData::Pointer(c_in))
                 | (TermData::Optional(t_in), TermData::Optional(c_in)) => {
                     match_template(fcu, t_in, c_in, limit, clause_names, out);
+                }
+                (
+                    TermData::ErrorResult {
+                        errors: t_errs,
+                        result: t_ok,
+                    },
+                    TermData::ErrorResult {
+                        errors: c_errs,
+                        result: c_ok,
+                    },
+                ) => {
+                    if t_errs.len() == c_errs.len() {
+                        for (te, ce) in t_errs.into_iter().zip(c_errs.into_iter()) {
+                            match_template(fcu, te, ce, limit, clause_names, out);
+                        }
+                    }
+                    match_template(fcu, t_ok, c_ok, limit, clause_names, out);
+                }
+                (
+                    TermData::ErrorResult { result: t_ok, .. }
+                    | TermData::DeferredErrorResult { result: t_ok, .. },
+                    TermData::ErrorResult { result: c_ok, .. }
+                    | TermData::DeferredErrorResult { result: c_ok, .. },
+                ) => {
+                    match_template(fcu, t_ok, c_ok, limit, clause_names, out);
+                }
+                (
+                    TermData::ErrorResult { result: t_ok, .. }
+                    | TermData::DeferredErrorResult { result: t_ok, .. },
+                    _,
+                ) => {
+                    match_template(fcu, t_ok, concrete, limit, clause_names, out);
+                }
+                (
+                    TermData::Computation { result: t_res, .. },
+                    TermData::Computation { result: c_res, .. },
+                ) => {
+                    match_template(fcu, t_res, c_res, limit, clause_names, out);
+                }
+                (TermData::Computation { result: t_res, .. }, _) => {
+                    match_template(fcu, t_res, concrete, limit, clause_names, out);
+                }
+                (TermData::Tuple(t_elems), TermData::Tuple(c_elems))
+                    if t_elems.len() == c_elems.len() =>
+                {
+                    for (te, ce) in t_elems.into_iter().zip(c_elems.into_iter()) {
+                        match_template(fcu, te, ce, limit, clause_names, out);
+                    }
+                }
+                (
+                    TermData::NormalForm {
+                        head: th,
+                        args: targs,
+                        ..
+                    },
+                    TermData::NormalForm {
+                        head: ch,
+                        args: cargs,
+                        ..
+                    },
+                ) if th == ch => {
+                    for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
+                        match_template(fcu, ta, ca, limit, clause_names, out);
+                    }
                 }
                 (
                     TermData::Nominal {
@@ -4833,6 +5141,7 @@ impl<'a> UnitLowerer<'a> {
             if ct_mask.get(i).copied().unwrap_or(false) {
                 let ct_term = self
                     .extract_comptime_arg_term(a)
+                    .map(|t| self.subst_term_concrete(t))
                     .unwrap_or(TermId::ANY_TYPE);
                 ct_arg_vals.push(ct_term);
                 continue;

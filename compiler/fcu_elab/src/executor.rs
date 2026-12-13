@@ -375,10 +375,7 @@ impl FcuElabExecutor {
                     Vec::with_capacity(pt.fcu.target_features.len());
                 for (fname, enabled) in &pt.fcu.target_features {
                     let fsym = pt.fcu.pool.intern_sym(pt.tid, fname);
-                    let fval = pt
-                        .fcu
-                        .pool
-                        .intern_term(pt.tid, &TermKey::ValBool(*enabled));
+                    let fval = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValBool(*enabled));
                     feat_entries.push((fsym, fval));
                 }
                 let entries_obj = pt
@@ -1605,10 +1602,8 @@ impl FcuElabExecutor {
             hir_pkg
         });
         let pkg_hir = hir_box.package();
-        let ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> = pkg_hir
-            .owners()
-            .map(|(ow, _)| (ow, decl, None))
-            .collect();
+        let ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> =
+            pkg_hir.owners().map(|(ow, _)| (ow, decl, None)).collect();
         let empty_defs = FxHashMap::default();
         let owned_file = std::sync::Arc::new(crate::hir_repr::FileHirLowerer::lower(
             sm.scope_file,
@@ -3299,6 +3294,19 @@ fn term_mentions_clause_indices(
                 || params.into_iter().any(|p| {
                     term_mentions_clause_indices(pool, p.ty, next_d, indices, rec_depth + 1)
                 })
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            term_mentions_clause_indices(pool, signature, target_depth, indices, rec_depth + 1)
+                || environment.into_iter().any(|e| {
+                    term_mentions_clause_indices(pool, e, target_depth, indices, rec_depth + 1)
+                })
+        }
+        TermData::ContextualClosure { context, signature } => {
+            term_mentions_clause_indices(pool, signature, target_depth, indices, rec_depth + 1)
+                || term_mentions_clause_indices(pool, context, target_depth, indices, rec_depth + 1)
         }
         _ => false,
     }

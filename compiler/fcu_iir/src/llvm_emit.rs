@@ -649,10 +649,27 @@ pub enum PhysicalLlvmType {
     },
 }
 
+/// Unwrap transparent value-preserving semantic wrappers (`Computation`, `Lift`,
+/// `DeferredErrorResult`, or empty `ErrorResult`) to expose the underlying value type
+/// for scalar signedness, float detection, and structural comparison lowering.
+#[inline]
+pub fn unwrap_value_term(fcu: &Fcu, mut term: TermId) -> TermId {
+    for _ in 0..8 {
+        match fcu.pool.view(term) {
+            TermData::Computation { result, .. }
+            | TermData::Lift(result)
+            | TermData::DeferredErrorResult { result, .. } => term = result,
+            TermData::ErrorResult { errors, result } if errors.is_empty() => term = result,
+            _ => break,
+        }
+    }
+    term
+}
+
 #[inline]
 pub fn is_unsigned_term(fcu: &Fcu, term: TermId) -> bool {
     matches!(
-        fcu.pool.view(term),
+        fcu.pool.view(unwrap_value_term(fcu, term)),
         TermData::Primitive(
             Primitive::Bool
                 | Primitive::Char
@@ -670,7 +687,7 @@ pub fn is_unsigned_term(fcu: &Fcu, term: TermId) -> bool {
 #[inline]
 pub fn is_float_term(fcu: &Fcu, term: TermId) -> bool {
     matches!(
-        fcu.pool.view(term),
+        fcu.pool.view(unwrap_value_term(fcu, term)),
         TermData::Primitive(
             Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64 | Primitive::Float
         )
@@ -4269,7 +4286,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     arg_unsigned.push(is_unsigned_term(self.fcu, ctx.unit.tys[inp.index()].core));
                 }
                 let op_id = binding.map_or(0, |b| b.operation_id);
-                let ret_unsigned = is_unsigned_term(self.fcu, inst_ty_term);
+                let ret_unsigned = match self.fcu.pool.view(unwrap_value_term(self.fcu, inst_ty_term))
+                {
+                    TermData::Optional(inner) => is_unsigned_term(self.fcu, inner),
+                    _ => is_unsigned_term(self.fcu, inst_ty_term),
+                };
                 Ok(self.sink.build_intrinsic_named(
                     family,
                     variant,
@@ -4629,7 +4650,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::IntBinary { op, left, right } => {
                 let l = self.emit_inst(ctx, left)?;
                 let r = self.emit_inst(ctx, right)?;
-                let lt = ctx.unit.tys[left.index()].core;
+                let lt = unwrap_value_term(self.fcu, ctx.unit.tys[left.index()].core);
                 if matches!(
                     self.fcu.pool.view(lt),
                     TermData::Primitive(Primitive::Str)
@@ -4711,7 +4732,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::ScalarCmp { op, left, right } => {
                 let l = self.emit_inst(ctx, left)?;
                 let r = self.emit_inst(ctx, right)?;
-                let lt = ctx.unit.tys[left.index()].core;
+                let lt = unwrap_value_term(self.fcu, ctx.unit.tys[left.index()].core);
                 if matches!(
                     self.fcu.pool.view(lt),
                     TermData::Primitive(Primitive::Str)

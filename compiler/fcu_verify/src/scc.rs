@@ -196,9 +196,11 @@ impl CalleeOracle for SccOracle<'_> {
             // Public / CaseDef / TraitMethod / cross-module: strictly interface signature ONLY!
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            return Ok(CalleeContractView::from_interface_signature(
+            let mut view = CalleeContractView::from_interface_signature(
                 pt.fcu, meta, sig, contract,
-            ));
+            );
+            view.refine_callable_multi_from_published(pt.fcu, callee);
+            return Ok(view);
         }
 
         // 3. Same-module private callee outside this SCC (strictly lower in SCC DAG):

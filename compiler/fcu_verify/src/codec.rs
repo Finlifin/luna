@@ -156,6 +156,7 @@ pub enum Projection {
     Path(std::sync::Arc<[u32]>),
     Interior,
     DerefValue,
+    DerefPath(std::sync::Arc<[u32]>),
     ParametricElement,
     ParametricValue,
     ConnectTarget(u32),
@@ -170,11 +171,22 @@ impl Projection {
         }
     }
 
+    pub fn deref_fields(indices: &[u32]) -> Self {
+        match indices {
+            [] => Self::DerefValue,
+            path => Self::DerefPath(path.into()),
+        }
+    }
+
+    pub fn is_deref_value(&self) -> bool {
+        matches!(self, Self::DerefValue | Self::DerefPath(_))
+    }
+
     pub fn indices(&self) -> Option<&[u32]> {
         match self {
             Self::Whole => Some(&[]),
             Self::Field(i) => Some(std::slice::from_ref(i)),
-            Self::Path(path) => Some(path),
+            Self::Path(path) | Self::DerefPath(path) => Some(path),
             _ => None,
         }
     }
@@ -188,7 +200,14 @@ impl Projection {
             return suffix.clone();
         }
         match (self.indices(), suffix.indices()) {
-            (Some(a), Some(b)) => Self::Path(a.iter().chain(b).copied().collect()),
+            (Some(a), Some(b)) => {
+                let combined: std::sync::Arc<[u32]> = a.iter().chain(b).copied().collect();
+                if matches!(self, Self::DerefPath(_)) || matches!(suffix, Self::DerefPath(_)) {
+                    Self::DerefPath(combined)
+                } else {
+                    Self::Path(combined)
+                }
+            }
             (_, None) => suffix.clone(),
             _ => self.clone(),
         }
@@ -207,8 +226,9 @@ impl Projection {
     }
 
     // Preserve the compact three-word representation for whole views and a single field.
-    // For nested views the high bit on the tag marks a length-prefixed vector of indices.
+    // For nested views the high bits on the tag mark a length-prefixed vector of indices.
     const PATH: u32 = 1 << 31;
+    const DEREF_PATH: u32 = 1 << 30;
 
     fn encode(&self, tag: u32, slot: u32, out: &mut Vec<u32>) {
         let field = match self {
@@ -218,6 +238,11 @@ impl Projection {
             Self::ParametricValue => u32::MAX - 3,
             Self::ConnectTarget(slot) => *slot,
             Self::Field(i) if *i < u32::MAX - 3 => *i,
+            Self::DerefPath(path) => {
+                out.extend([tag | Self::DEREF_PATH, slot, path.len() as u32]);
+                out.extend_from_slice(path);
+                return;
+            }
             Self::Field(_) | Self::Path(_) => {
                 let path = self.indices().expect("field projection");
                 out.extend([tag | Self::PATH, slot, path.len() as u32]);
@@ -231,7 +256,11 @@ impl Projection {
     fn decode(words: &mut &[u32], reach: bool) -> Option<(u32, u32, Self)> {
         let (&[tag, slot, field], rest) = words.split_first_chunk::<3>()?;
         *words = rest;
-        let projection = if tag & Self::PATH != 0 {
+        let projection = if tag & Self::DEREF_PATH != 0 {
+            let (path, rest) = rest.split_at_checked(field as usize)?;
+            *words = rest;
+            Self::deref_fields(path)
+        } else if tag & Self::PATH != 0 {
             let (path, rest) = rest.split_at_checked(field as usize)?;
             *words = rest;
             Self::fields(path)
@@ -252,7 +281,7 @@ impl Projection {
         } else {
             Self::Field(field)
         };
-        Some((tag & !Self::PATH, slot, projection))
+        Some((tag & !(Self::PATH | Self::DEREF_PATH), slot, projection))
     }
 }
 
@@ -270,6 +299,13 @@ impl fmt::Display for Projection {
             }
             Self::Interior => f.write_str("interior"),
             Self::DerefValue => f.write_str("deref-value"),
+            Self::DerefPath(path) => {
+                f.write_str("(deref-path")?;
+                for i in path.iter() {
+                    write!(f, " {i}")?;
+                }
+                f.write_str(")")
+            }
             Self::ParametricElement => f.write_str("element"),
             Self::ParametricValue => f.write_str("value"),
             Self::ConnectTarget(i) => write!(f, "(connect-target {i})"),
@@ -439,7 +475,7 @@ impl ReachabilityEdge {
     pub(crate) fn from_guarantee(g: SignatureGuarantee<'_>) -> Option<Self> {
         let (param_slot, field_index) = match g {
             SignatureGuarantee::Reach(slot, path) => (slot, Projection::fields(path)),
-            SignatureGuarantee::ReachDeref(slot) => (slot, Projection::DerefValue),
+            SignatureGuarantee::ReachDeref(slot, path) => (slot, Projection::deref_fields(path)),
             _ => return None,
         };
         Some(Self {

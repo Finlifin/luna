@@ -118,6 +118,7 @@ pub fn build_static_swiss_table<T: Copy>(
     for &(hash, val) in items {
         let tag = swiss_h2(hash);
         let mut pos = swiss_h1(hash) & mask;
+        let mut step = 0usize;
         loop {
             let empty_mask = swiss_match_group(&ctrl, pos, SWISS_CTRL_EMPTY);
             if empty_mask != 0 {
@@ -130,7 +131,8 @@ pub fn build_static_swiss_table<T: Copy>(
                 slots[slot] = val;
                 break;
             }
-            pos = (pos + SWISS_GROUP_WIDTH) & mask;
+            step += SWISS_GROUP_WIDTH;
+            pos = (pos + step) & mask;
         }
     }
 
@@ -1509,5 +1511,33 @@ impl ColdMetaStore {
 impl Default for ColdMetaStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod swiss_tests {
+    use super::*;
+
+    #[test]
+    fn static_swiss_table_handles_multi_group_triangular_overflow() {
+        // Force 60 distinct keys into the exact same starting H1 bucket (bucket 0) with a
+        // 128-slot table (8 groups of 16), overflowing the initial 16-slot group 3+ times.
+        let mut items: Vec<(u64, u32, u32)> = Vec::new();
+        for i in 0u32..60 {
+            // swiss_h1(hash) = hash >> 7 -> 0 when top bits are 0; vary H2 in low 7 bits
+            // (and repeat H2 tags too to verify collision chains).
+            let h = u64::from(i & 0x7F);
+            items.push((h, i, i * 10 + 1));
+        }
+        let table = FrozenSwissTable::build(&items, (u32::MAX, 0));
+        assert!(table.capacity() >= 64);
+        for &(h, k, expected) in &items {
+            assert_eq!(
+                table.get(h, k),
+                Some(expected),
+                "lost entry k={k} after 3+ group overflows"
+            );
+        }
+        assert_eq!(table.get(0, 9999), None);
     }
 }

@@ -615,10 +615,28 @@ fn unify_frozen(
 
     // Same core, different runtime env: if `core` contains no `Hole`, the runtime env is vacuous
     // (e.g. `u8 @ EMPTY` vs `u8 @ [arena]` when projecting args out of `Vec<u8, A, Hole(0)>`).
+    // If `core` DOES contain `Hole`s, check whether every referenced runtime `Hole(i)` resolves
+    // to the exact same `RuntimeAtom` in both `tr1.env` and `tr2.env` (e.g. `Hole(0) @ [a, b]`
+    // vs `Hole(0) @ [a]` refer to the identical runtime object `a`!).
     // Otherwise NEVER assume equal; ask PTC or fail with RuntimeIdentityMismatch!
     if tr1.core == tr2.core && tr1.env != tr2.env {
         if !has_any_hole(pool, tr1.core) {
             return Ok(());
+        }
+        let mut referenced_holes = SmallVec::<[u16; 4]>::new();
+        collect_runtime_hole_indices(pool, tr1.core, &mut referenced_holes, 0);
+        if !referenced_holes.is_empty() {
+            let atoms1 = pool.env_atoms(tr1.env);
+            let atoms2 = pool.env_atoms(tr2.env);
+            let all_same_atoms = referenced_holes.iter().all(|&h| {
+                matches!(
+                    (atoms1.get(h as usize), atoms2.get(h as usize)),
+                    (Some(a1), Some(a2)) if a1 == a2
+                )
+            });
+            if all_same_atoms {
+                return Ok(());
+            }
         }
         return match ptc.prove_type_eq(tr1, tr2, budget) {
             PtcDecision::Valid => Ok(()),
@@ -2429,6 +2447,35 @@ fn has_any_hole(pool: &SemanticPool, root: TermId) -> bool {
         }
     }
     false
+}
+
+fn collect_runtime_hole_indices(
+    pool: &SemanticPool,
+    root: TermId,
+    out: &mut SmallVec<[u16; 4]>,
+    _depth: u32,
+) {
+    let mut stack: SmallVec<[(TermId, u32); 16]> = SmallVec::new();
+    stack.push((root, 0));
+    let mut visited = 0usize;
+    while let Some((term, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            out.clear();
+            return;
+        }
+        match pool.view(term) {
+            TermData::Hole {
+                index,
+                sort: Sort::Runtime,
+            } => {
+                if !out.contains(&index) {
+                    out.push(index);
+                }
+            }
+            other => push_children(other, depth, &mut stack),
+        }
+    }
 }
 
 pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(TermId, u32); 16]>) {

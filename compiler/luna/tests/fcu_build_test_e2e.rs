@@ -167,10 +167,10 @@ fn soa_kit_tests_native() {
         }
     }
 
-    assert_eq!(report.total_tests, 7, "soa_kit must have 7 tests");
+    assert_eq!(report.total_tests, 10, "soa_kit must have 10 tests");
     assert_eq!(
-        report.passed_tests, 7,
-        "all 7/7 soa_kit tests must pass natively"
+        report.passed_tests, 10,
+        "all 10/10 soa_kit tests must pass natively"
     );
     assert_eq!(report.failed_tests, 0);
 
@@ -223,10 +223,10 @@ fn json_kit_tests_native() {
             );
         }
     }
-    assert_eq!(cold.total_tests, 25, "json_kit must have 25 tests");
+    assert_eq!(cold.total_tests, 30, "json_kit must have 30 tests");
     assert_eq!(
-        cold.passed_tests, 25,
-        "all 25/25 json_kit tests must pass natively"
+        cold.passed_tests, 30,
+        "all 30/30 json_kit tests must pass natively"
     );
 
     // 2. Edit a test in `src/conformance_tests.fl` and verify warm CGU + shared-lib reuse!
@@ -262,7 +262,7 @@ fn json_kit_tests_native() {
             );
         }
     }
-    assert_eq!(warm.passed_tests, 25);
+    assert_eq!(warm.passed_tests, 30);
     assert!(
         warm.codegen.cache_hits > 0,
         "warm re-run after editing a test must hit cached library .flobj CGUs"

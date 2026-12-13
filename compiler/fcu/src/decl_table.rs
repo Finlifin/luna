@@ -461,7 +461,7 @@ pub enum SignatureGuarantee<'a> {
     Reach(u32, &'a [u32]),
     Empty,
     KillInterior(u32),
-    ReachDeref(u32),
+    ReachDeref(u32, &'a [u32]),
     Read(u32, &'a [u32]),
     Write(u32, &'a [u32]),
 }
@@ -475,12 +475,16 @@ impl<'a> SignatureGuarantee<'a> {
             Self::Reach(slot, []) => out.extend([4, slot]),
             Self::Empty => out.push(5),
             Self::KillInterior(slot) => out.extend([6, slot]),
-            Self::ReachDeref(slot) => out.extend([7, slot]),
-            Self::Reach(slot, path) | Self::Read(slot, path) | Self::Write(slot, path) => {
+            Self::ReachDeref(slot, []) => out.extend([7, slot]),
+            Self::Reach(slot, path)
+            | Self::Read(slot, path)
+            | Self::Write(slot, path)
+            | Self::ReachDeref(slot, path) => {
                 let tag = match self {
                     Self::Reach(..) => 8,
                     Self::Read(..) => 9,
-                    _ => 10,
+                    Self::Write(..) => 10,
+                    _ => 11,
                 };
                 out.extend([tag, slot, path.len() as u32]);
                 out.extend_from_slice(path);
@@ -503,14 +507,15 @@ impl<'a> SignatureGuarantee<'a> {
                         3 => Self::Kill(slot),
                         4 => Self::Reach(slot, &[]),
                         6 => Self::KillInterior(slot),
-                        7 => Self::ReachDeref(slot),
-                        8..=10 => {
+                        7 => Self::ReachDeref(slot, &[]),
+                        8..=11 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;
                             match tag {
                                 8 => Self::Reach(slot, path),
                                 9 => Self::Read(slot, path),
-                                _ => Self::Write(slot, path),
+                                10 => Self::Write(slot, path),
+                                _ => Self::ReachDeref(slot, path),
                             }
                         }
                         _ => return None,

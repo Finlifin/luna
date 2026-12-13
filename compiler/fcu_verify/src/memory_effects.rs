@@ -3233,7 +3233,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .enumerate()
                         .filter_map(|(ni, n)| match n.origin {
                             ResourceOrigin::GlobalStatic(_) => Some(ResourceNodeId(ni as u32)),
-                            ResourceOrigin::Param(p_slot) => {
+                            ResourceOrigin::Param(p_slot)
+                                if self.boundary != ContractBoundary::Private =>
+                            {
                                 let p_ty = self
                                     .body
                                     .locals
@@ -4138,7 +4140,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         continue;
                     }
-                    let is_deref_elem = edge.field_index == DEREF_VALUE_PROVENANCE_FIELD
+                    let is_deref_elem = edge.field_index.is_deref_value()
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for adep in actuals {
@@ -4171,7 +4173,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         && ae.index() < self.body.node_count()
                                         && type_is_pointer(self.pt.fcu, self.body.ty(ae).core)
                                 });
-                            if (arg_is_ptr || edge.field_index == DEREF_VALUE_PROVENANCE_FIELD)
+                            if (arg_is_ptr || edge.field_index.is_deref_value())
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                             {
                                 propagated.interior_generation = Some(node.interior_generation);
@@ -5999,6 +6001,37 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
     }
 }
 
+/// Returns `true` iff compound type `haystack` strictly contains `needle` (`Bound`/`Rigid`)
+/// as a proper structural or generic sub-term (finite-type occurs check: e.g. `BTreeMap<K, V>`
+/// strictly contains `K` and `V`, so `K` can never equal `BTreeMap<K, V>`).
+fn term_strictly_contains(fcu: &fcu::Fcu, haystack: TermId, needle: TermId, depth: usize) -> bool {
+    use semantic_pool::TermData;
+    if depth > 6 {
+        return false;
+    }
+    let contains =
+        |t: TermId| -> bool { t == needle || term_strictly_contains(fcu, t, needle, depth + 1) };
+    match fcu.pool.view(haystack) {
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Pointer(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => contains(inner),
+        TermData::Tuple(elems) => elems.iter().any(|&e| contains(e)),
+        TermData::Record(fields) => fields.iter().any(|&(_, fty)| contains(fty)),
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1
+                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
+            {
+                return elems.iter().any(|&e| contains(e));
+            }
+            args.iter().any(|&a| contains(a))
+        }
+        TermData::Nominal { args, .. } => args.iter().any(|&a| contains(a)),
+        _ => false,
+    }
+}
+
 /// Returns `true` iff two pointee types `a` and `b` may directly alias each other
 /// (identical type, either is opaque/raw `Any`/`void`/type-param, `u8` when
 /// `allow_raw_byte_wildcard` is true at top-level `*u8`, or same nominal with
@@ -6012,6 +6045,18 @@ fn types_directly_may_alias(
     use semantic_pool::{Primitive, TermData};
     if a == b {
         return true;
+    }
+    let is_type_var = |t: TermId| {
+        matches!(
+            fcu.pool.view(t),
+            TermData::Bound { .. } | TermData::Rigid { .. }
+        )
+    };
+    if is_type_var(a) && term_strictly_contains(fcu, b, a, 0) {
+        return false;
+    }
+    if is_type_var(b) && term_strictly_contains(fcu, a, b, 0) {
+        return false;
     }
     let is_opaque_or_raw = |t: TermId| {
         t == TermId::ANY_TYPE

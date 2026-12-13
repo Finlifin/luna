@@ -1116,7 +1116,7 @@ fn elaborate_fn_sig_data(
         let is_reach = |g: SignatureGuarantee| {
             matches!(
                 g,
-                SignatureGuarantee::Reach(..) | SignatureGuarantee::ReachDeref(_)
+                SignatureGuarantee::Reach(..) | SignatureGuarantee::ReachDeref(..)
             )
         };
         let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
@@ -2326,6 +2326,67 @@ pub fn eval_type_expr(
             Ok(head_term)
         }
         OwnedExprKind::Lit(lit) => eval_type_level_lit(pool, tid, lit),
+        OwnedExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            let mut fields: SmallVec<[TermId; 3]> = SmallVec::new();
+            if let Some(s_id) = start {
+                fields.push(eval_type_expr(exec, pt, file, *s_id, scope)?);
+            }
+            if let Some(e_id) = end {
+                fields.push(eval_type_expr(exec, pt, file, *e_id, scope)?);
+            }
+            if *inclusive && start.is_some() && end.is_some() {
+                fields.push(pool.intern_term(tid, &TermKey::ValBool(false)));
+            }
+            let range_name = match (start.is_some(), end.is_some(), *inclusive) {
+                (true, true, false) => "Range",
+                (true, true, true) => "RangeInclusive",
+                (true, false, _) => "RangeFrom",
+                (false, true, false) => "RangeTo",
+                (false, true, true) => "RangeToInclusive",
+                (false, false, _) => "RangeFull",
+            };
+            let range_sym = pool.intern_sym(tid, range_name);
+            let builtin_sym = pool.intern_sym(tid, "builtin");
+            let range_decl = pt
+                .fcu
+                .packages
+                .find_by_name(builtin_sym)
+                .and_then(|(_, root)| pt.fcu.modules.lookup_export(root, range_sym))
+                .and_then(|d| {
+                    pt.fcu
+                        .decls
+                        .meta(d)
+                        .is_some_and(|m| m.kind == DeclKind::Struct)
+                        .then_some(d)
+                });
+            if let Some(decl) = range_decl {
+                let range_ty = if fields.is_empty() {
+                    pool.intern_term(tid, &TermKey::Nominal { decl, args: &[] })
+                } else {
+                    pool.intern_term(
+                        tid,
+                        &TermKey::Nominal {
+                            decl,
+                            args: &[TermId::INTEGER],
+                        },
+                    )
+                };
+                Ok(pool.intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: range_ty,
+                        variant: None,
+                        fields: &fields,
+                    },
+                ))
+            } else {
+                Ok(pool.intern_term(tid, &TermKey::ValTuple(&fields)))
+            }
+        }
         OwnedExprKind::LiteralConversion { literal, .. } => {
             eval_type_expr(exec, pt, file, *literal, scope)
         }
@@ -2759,13 +2820,27 @@ pub(crate) fn eval_assoc_type_closure_app(
     let Some(parent_decl) = item.parent_decl else {
         return Ok(None);
     };
-    if !pt
-        .fcu
-        .decls
-        .meta(parent_decl)
-        .is_some_and(|m| m.kind == DeclKind::Impl)
-    {
+    let Some(parent_kind) = pt.fcu.decls.meta(parent_decl).map(|m| m.kind) else {
         return Ok(None);
+    };
+    match parent_kind {
+        DeclKind::Impl | DeclKind::CodeGenerator => {}
+        DeclKind::Trait => {
+            // A trait's associated type default is overridable by `impl`s; never collapse it
+            // eagerly while its arguments are still symbolic (`Bound`/`Rigid`/`Meta`) during
+            // generic trait signature elaboration or impl conformance checking.
+            let has_symbolic_arg = args.iter().any(|&arg| {
+                arg == TermId::ANY_TYPE
+                    || matches!(
+                        pt.fcu.pool.view(arg),
+                        TermData::Bound { .. } | TermData::Rigid { .. }
+                    )
+            });
+            if has_symbolic_arg {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
     }
     let OwnedItemKind::Associated(a) = &item.kind else {
         return Ok(None);
@@ -2928,17 +3003,12 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     match meta.kind {
         DeclKind::TypeAlias => {
             let alias = pt.ensure_alias_def(decl, exec)?;
-            if args.is_empty() {
-                Ok(alias.target_ty)
+            let substituted = if args.is_empty() {
+                alias.target_ty
             } else {
-                Ok(semantic_pool::subst_term(
-                    pool,
-                    tid,
-                    alias.target_ty,
-                    0,
-                    args,
-                ))
-            }
+                semantic_pool::subst_term(pool, tid, alias.target_ty, 0, args)
+            };
+            Ok(normalize_deferred_error_result(exec, pt, substituted))
         }
         DeclKind::NormalFormHead => {
             // Normal-form head NEVER unfolds (`AGENTS.md` §5: `Identity<T> != T`)!
@@ -3484,6 +3554,27 @@ pub(crate) fn normalize_error_result_rec(
             };
             let mut err_items: SmallVec<[TermId; 4]> = SmallVec::new();
             flatten_error_row_term(&pt.fcu.pool, evaled, &mut err_items, 0);
+            if err_items.is_empty() {
+                return norm_res;
+            }
+            if let TermData::ErrorResult {
+                errors: inner_errs,
+                result: inner_res,
+            } = pt.fcu.pool.view(norm_res)
+            {
+                for ie in inner_errs {
+                    if !err_items.contains(&ie) {
+                        err_items.push(ie);
+                    }
+                }
+                return pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ErrorResult {
+                        errors: &err_items,
+                        result: inner_res,
+                    },
+                );
+            }
             pt.fcu.pool.intern_term(
                 pt.tid,
                 &TermKey::ErrorResult {
@@ -3491,6 +3582,79 @@ pub(crate) fn normalize_error_result_rec(
                     result: norm_res,
                 },
             )
+        }
+        TermData::Computation { effects, result } => {
+            let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            let mut changed = norm_res != result;
+            let mut norm_effects: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+            for eff in effects {
+                let mut nargs: SmallVec<[TermId; 4]> = SmallVec::new();
+                for a in eff.args {
+                    let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                    if na != a {
+                        changed = true;
+                    }
+                    nargs.push(na);
+                }
+                norm_effects.push((eff.decl, nargs));
+            }
+            if changed {
+                let eff_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = norm_effects
+                    .iter()
+                    .map(|(decl, args)| semantic_pool::EffectOpRef {
+                        decl: *decl,
+                        args: args.as_slice(),
+                    })
+                    .collect();
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Computation {
+                        effects: &eff_refs,
+                        result: norm_res,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::Tuple(elems) => {
+            let mut new_elems: SmallVec<[TermId; 8]> = SmallVec::with_capacity(elems.len());
+            let mut changed = false;
+            for e in elems {
+                let ne = normalize_error_result_rec(exec, pt, e, depth + 1);
+                if ne != e {
+                    changed = true;
+                }
+                new_elems.push(ne);
+            }
+            if changed {
+                pt.fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&new_elems))
+            } else {
+                ty
+            }
+        }
+        TermData::NormalForm { head, sort, args } => {
+            let mut new_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
+            let mut changed = false;
+            for a in args {
+                let na = normalize_error_result_rec(exec, pt, a, depth + 1);
+                if na != a {
+                    changed = true;
+                }
+                new_args.push(na);
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::NormalForm {
+                        head,
+                        sort,
+                        args: &new_args,
+                    },
+                )
+            } else {
+                ty
+            }
         }
         TermData::Optional(inner) => {
             let ni = normalize_error_result_rec(exec, pt, inner, depth + 1);
@@ -3517,6 +3681,17 @@ pub(crate) fn normalize_error_result_rec(
                     changed = true;
                 }
                 new_args.push(na);
+            }
+            if !new_args.is_empty()
+                && pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.kind == DeclKind::AssocType)
+                && let Ok(Some(reduced)) =
+                    eval_assoc_type_closure_app(exec, pt, decl, &new_args, None)
+            {
+                return normalize_error_result_rec(exec, pt, reduced, depth + 1);
             }
             if changed {
                 pt.fcu.pool.intern_term(
@@ -6195,12 +6370,12 @@ fn collect_sig_return_reachability(
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
                 for &t in targets {
                     if let Some(slot) = sig_expr_root_param(file, t, params) {
+                        let path = sig_param_path(exec, pt, file, t, params, domains)
+                            .map(|(_, path)| path)
+                            .unwrap_or_default();
                         if matches!(file.expr(t).kind, OwnedExprKind::Deref(_)) {
-                            SignatureGuarantee::ReachDeref(slot).encode(out);
+                            SignatureGuarantee::ReachDeref(slot, &path).encode(out);
                         } else {
-                            let path = sig_param_path(exec, pt, file, t, params, domains)
-                                .map(|(_, path)| path)
-                                .unwrap_or_default();
                             SignatureGuarantee::Reach(slot, &path).encode(out);
                         }
                     }
