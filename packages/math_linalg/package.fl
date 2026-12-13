@@ -6,18 +6,9 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Arbitrary-precision BigInt, exact Rational, Complex, dense Matrix/LU solver, Radix-2 Cooley-Tukey FFT, and statistics atop lang.flurry.numerics",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        numerics: {
-            namespace: "lang.flurry",
-            version: "^0.1.0",
-            path: "../../ecosystem/numerics",
-        },
-        simd: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../simd",
-        },
+        num_big: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../num_big" },
+        std: { namespace: "lang.flurry" },
+        numerics: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/numerics" },
+        simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" },
     },
 }

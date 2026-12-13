@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "num_big",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Arbitrary precision natural, signed and rational arithmetic",
+    dependencies: { std: { namespace: "lang.flurry" }, numerics: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/numerics" } },
+}
