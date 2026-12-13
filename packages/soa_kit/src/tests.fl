@@ -406,3 +406,66 @@ test soa_tuple_vec_arities_and_fixed_buffer_oom {
     expect(res.contains_err(AllocErr.OutOfMemory));
     expect(ftv.is_empty());
 }
+
+struct TraceField {
+    digit: usize,
+    trace: *usize,
+}
+
+impl Drop for TraceField {
+    fn drop(*self) {
+        let out = self.trace.*;
+        out.* = out.* * 10usize + self.digit.*;
+    }
+}
+
+struct TraceRow {
+    first: TraceField,
+    second: TraceField,
+}
+
+impl Drop for TraceRow {
+    fn drop(*self) {
+        let out = self.first.trace.*;
+        out.* = out.* * 10usize + 3usize;
+    }
+}
+
+derive SoaRecord for TraceRow;
+
+test soa_drops_whole_rows_and_reverse_fields {
+    var trace = 0usize;
+    var rows = SoaVec<TraceRow>.new();
+    rows
+        .try_push(TraceRow { first: TraceField { digit: 1usize, trace: trace.ref }, second: TraceField { digit: 2usize, trace: trace.ref } })
+        .unwrap();
+    rows.try_reserve(10usize).unwrap();
+    expect(trace == 0usize);
+    rows.clear();
+    expect(trace == 321usize);
+
+    var tuples = SoaTupleVec<Tuple<TraceField, TraceField>, 2>.new();
+    tuples.try_push((TraceField { digit: 4usize, trace: trace.ref }, TraceField { digit: 5usize, trace: trace.ref })).unwrap();
+    tuples.truncate(0usize);
+    expect(trace == 32154usize);
+}
+
+test soa_layout_overflow_preserves_live_rows {
+    var rows = SoaVec<Particle>.try_with_capacity(1usize).unwrap();
+    rows.push(Particle { x: 1.0f32, y: 2.0f32, z: 3.0f32, id: 8u64 });
+    expect(rows.try_reserve(usize.MAX).contains_err(AllocErr.InvalidLayout));
+    expect(rows.try_reserve(usize.MAX - 1usize).contains_err(AllocErr.InvalidLayout));
+    expect(rows.len() == 1usize and rows.capacity() == 1usize);
+    expect(rows.col_get(.id, 0usize).contains(8u64));
+    expect(rows.col_ptr(.x, 1usize).is_none());
+    expect(not rows.col_set(.x, 1usize, 2.0f32));
+    expect(rows.col_get(.x, 1usize).is_none());
+    typealias PairColumns = SoaTuple<u32, u64>();
+    expect(PairColumns.try_with_capacity(usize.MAX).contains_err(AllocErr.InvalidLayout));
+}
+
+test soa_generated_column_names_beyond_sixteen {
+    typealias Wide = StructOfTuple<u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u16, u64>();
+    expect(Type.size_of(meta.structs.FieldType(Wide, ._15)) == 2usize);
+    expect(Type.size_of(meta.structs.FieldType(Wide, ._16)) == 8usize);
+}

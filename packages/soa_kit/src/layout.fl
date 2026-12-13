@@ -1,113 +1,110 @@
-use meta;
-use std.mem.{AllocErr, Layout};
+use std.mem.Layout;
+use std.prelude.*;
 
-{-
-    Low-level single-block multi-column SoA layout math, stride/alignment
-    helpers, and comptime field lookup utilities shared by `SoaVec` and
-    `SoaTupleVec`.
--}
-
-pub pure fn elem_stride_fast() -> usize where T {
-    let size = builtin.mem.size_of(T);
-    if size == 0usize {
-        return 0usize;
-    }
-    if size == 1usize {
-        return 1usize;
-    }
-    let align = builtin.mem.align_of(T);
-    let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and(builtin.math.wrapping_add(size, mask), inv_mask)
-}
-
+-- All column offsets below are relative to a checked layout. Zero-sized
+-- elements need no storage but must still be accessed at an aligned address.
 pub pure fn col_slot_addr(col_base: usize, index: usize) -> usize where T {
-    let size = builtin.mem.size_of(T);
-    if size == 0usize {
-        return builtin.mem.align_of(T);
-    }
-    if size == 1usize {
-        return builtin.math.wrapping_add(col_base, index);
-    }
-    builtin.math.wrapping_add(col_base,
-        builtin.math.wrapping_mul(index, elem_stride_fast<T>()),)
+    return Type.align_of(T) while Type.size_of(T) == 0usize;
+    col_base + index * builtin.mem.stride_of(T)
 }
 
 pub pure fn align_up_checked(value: usize, align: usize) -> ?usize {
-    if align <= 1usize {
-        return value;
-    }
     builtin.mem.align_up_usize(value, align)
 }
 
-pub pure fn align_up_unchecked(value: usize, align: usize) -> usize {
-    if align <= 1usize {
-        return value;
-    }
-    let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and(builtin.math.wrapping_add(value, mask), inv_mask)
+pub fn align_up_validated(value: usize, align: usize) -> usize {
+    align_up_checked(value, align).expect("previously validated column alignment")
 }
 
 pub fn make_layout(total_bytes: usize, max_align: usize) -> ?Layout {
-    let bytes_u64 = builtin.compiler.try_usize_to_u64(total_bytes) match {
-        v? => v,
-        null => return null,
-    };
-    let align_u64 = builtin.compiler.try_usize_to_u64(max_align) match {
-        v? => v,
-        null => return null,
-    };
-    let layout = Layout.new(bytes_u64, align_u64) match {
-        v? => v,
-        null => return null,
-    };
-    let _ = layout.byte_size_usize() match {
-        v? => v,
-        null => return null,
-    };
-    layout
+    let bytes? = builtin.compiler.try_usize_to_u64(total_bytes) else { return null; }
+    let align? = builtin.compiler.try_usize_to_u64(max_align) else { return null; }
+    Layout.new(bytes, align)
 }
 
 pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
-    let min_cap: usize = 8usize;
-    let doubled = if cur_cap == 0usize {
-        min_cap
-    } else {
-        builtin.mem.checked_mul_usize(cur_cap, 2usize) match {
-            v? => v,
-            null => required,
-        }
-    };
-    var target = if doubled > required { doubled } else { required };
-    if target < min_cap {
-        target = min_cap;
-    }
-    target
+    cur_cap.checked_mul(2usize).unwrap_or(required).max(required).max(8usize)
 }
 
-pub fn map_realloc_err(err: AllocErr) -> AllocErr {
-    err
+-- Compute offsets before allocation. Slots that occupy no bytes do not
+-- consume capacity, even in a mixed-size record.
+fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
+    let align = Type.align_of(T);
+    max_align.* = max_align.*.max(align);
+    return off while Type.size_of(T) == 0usize;
+    let aligned? = align_up_checked(off, align) else { return null; }
+    let bytes? = cap.checked_mul(builtin.mem.stride_of(T)) else { return null; }
+    aligned.checked_add(bytes)
 }
 
-pub fn retire_value(value: T) where T {}
+fn step_offset(off: usize, cap: usize) -> usize where T {
+    return off while Type.size_of(T) == 0usize;
+    align_up_validated(off, Type.align_of(T)) + cap * builtin.mem.stride_of(T)
+}
 
-pub fn drop_column_range(col_base: usize, start: usize, end: usize) where T {
-    var i = start;
-    while i < end {
-        let elem = unsafe { builtin.mem.raw_read(T, col_slot_addr<T>(col_base, i)) };
-        retire_value(elem);
-        i = i + 1usize;
+fn col_base_at(base_addr: usize, off: usize) -> usize where T {
+    return Type.align_of(T) while Type.size_of(T) == 0usize;
+    base_addr + align_up_validated(off, Type.align_of(T))
+}
+
+fn col_slice_at(base_addr: usize, off: usize, len: usize) -> Slice<T> where T {
+    -- The caller supplies the initialized prefix of an aligned column.
+    unsafe { Slice<T>.from_raw_parts(col_base_at<T>(base_addr, off), len) }
+}
+
+fn col_ptr_at(base_addr: usize, off: usize, index: usize) -> *T where T {
+    let addr = col_slot_addr<T>(col_base_at<T>(base_addr, off), index);
+
+    -- The column owner bounds-checks index before projecting the slot.
+    unsafe { builtin.mem.raw_ptr(T, addr) }
+}
+
+fn col_read_at(base_addr: usize, off: usize, index: usize) -> T where T {
+    -- Reading an owned field transfers it once. Non-consuming reads require Copy.
+    unsafe { builtin.mem.read(col_ptr_at<T>(base_addr, off, index)) }
+}
+
+fn col_replace_at(base_addr: usize, off: usize, index: usize, value: T) where T {
+    let slot = col_ptr_at<T>(base_addr, off, index);
+
+    -- The previous element is initialized. Publish its replacement before Drop.
+    let old = unsafe { builtin.mem.replace(slot, value) }
+    std.mem.drop(old);
+}
+
+fn copy_one_col(new_addr: usize, new_off: usize, old_addr: usize, old_off: usize, len: usize) where T {
+    return while Type.size_of(T) == 0usize or len == 0usize;
+    let src = col_base_at<T>(old_addr, old_off);
+    let dst = col_base_at<T>(new_addr, new_off);
+    let bytes = len * builtin.mem.stride_of(T);
+
+    -- Both layouts were checked before growth. The allocator returned a
+    -- disjoint block and the old buffer is freed without dropping moved rows.
+    unsafe {
+        builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
     }
 }
 
-pub pure comptime fn find_field_index(names: meta.List<Symbol>, target: Symbol) -> Integer {
-    var i: Integer = 0;
-    while i < names.len() {
-        if names[i] == target {
-            return i;
-        }
-        i = i + 1;
+fn write_one_col(base_addr: usize, off: usize, index: usize, val: T) where T {
+    -- A scatter or move owns an empty slot within the reserved column.
+    unsafe {
+        builtin.mem.write(col_ptr_at<T>(base_addr, off, index), val);
     }
-    -1
+}
+
+fn move_one_col(base_addr: usize, off: usize, dst_idx: usize, src_idx: usize) where T {
+    return while Type.size_of(T) == 0usize or src_idx == dst_idx;
+    let moved = col_read_at<T>(base_addr, off, src_idx);
+    write_one_col(base_addr, off, dst_idx, moved);
+}
+
+fn swap_one_col(base_addr: usize, off: usize, a: usize, b: usize) where T {
+    return while Type.size_of(T) == 0usize or a == b;
+    let first = col_ptr_at<T>(base_addr, off, a);
+    let second = col_ptr_at<T>(base_addr, off, b);
+
+    -- Distinct indices name initialized, non-overlapping elements.
+    unsafe {
+        builtin.mem.swap(first, second);
+    }
 }

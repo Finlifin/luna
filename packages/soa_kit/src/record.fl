@@ -1,15 +1,19 @@
 use builtin.mem.MaybeUninit;
 use layout.{
     align_up_checked,
-    align_up_unchecked,
-    col_slot_addr,
-    drop_column_range,
-    elem_stride_fast,
-    find_field_index,
+    align_up_validated,
+    col_read_at,
+    copy_one_col,
     make_layout,
-};
+    move_one_col,
+    step_checked,
+    step_offset,
+    swap_one_col,
+    write_one_col,
+}
 use meta;
 use std.mem.Layout;
+use std.prelude.*;
 
 {-
     `SoaRecord` protocol and default `derive fn by_fields` for `struct` types.
@@ -23,13 +27,7 @@ pub trait SoaRecord {
     fn soa_is_all_zst() -> bool;
     fn soa_block_layout(cap: usize) -> ?Layout;
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize;
-    fn soa_copy_columns(
-        new_addr: usize,
-        new_cap: usize,
-        old_addr: usize,
-        old_cap: usize,
-        len: usize,
-    );
+    fn soa_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize);
     fn soa_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize);
     fn soa_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self);
     fn soa_gather_row(base_addr: usize, cap: usize, index: usize) -> Self;
@@ -48,243 +46,127 @@ where
     }
 
     fn soa_is_all_zst() -> bool {
-        const names = meta.reflection.struct_field_names(Self);
-        var any_nonzero = false;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of(F) > 0usize {
-                    any_nonzero = true;
-                }
-            }
+        const fields = meta.reflection.struct_field_types(Self);
+        inline for i in 0..fields.len() {
+            const F = fields[i];
+            return false while builtin.mem.size_of(F) != 0usize;
         }
-        not any_nonzero
+        true
     }
 
     fn soa_block_layout(cap: usize) -> ?Layout {
-        const names = meta.reflection.struct_field_names(Self);
+        const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
         var max_align: usize = 1usize;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                let a = builtin.mem.align_of(F);
-                if a > max_align {
-                    max_align = a;
-                }
-                if builtin.mem.size_of(F) > 0usize {
-                    off = align_up_checked(off, a) match {
-                        v? => v,
-                        null => return null,
-                    };
-                    let col_bytes = builtin.mem.checked_mul_usize(cap, elem_stride_fast<F>()) match {
-                        v? => v,
-                        null => return null,
-                    };
-                    off = builtin.mem.checked_add_usize(off, col_bytes) match {
-                        v? => v,
-                        null => return null,
-                    };
-                }
-            }
+        inline for i in 0..fields.len() {
+            const F = fields[i];
+            let next? = step_checked<F>(off, max_align.ref, cap) else { return null; }
+            off = next;
         }
-        let total = align_up_checked(off, max_align) match {
-            v? => v,
-            null => return null,
-        };
+        let total? = align_up_checked(off, max_align) else { return null; }
         make_layout(total, max_align)
     }
 
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
         const names = meta.reflection.struct_field_names(Self);
+        const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
         inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            const fname: str = sym'tag_name;
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of(F) > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                }
-                if field_name == fname {
-                    return off;
-                }
-                if builtin.mem.size_of(F) > 0usize {
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                }
-            }
+            const F = fields[i];
+            const sym = names[i];
+            return align_up_validated(off, Type.align_of(F)) while field_name == sym'tag_name;
+            off = step_offset<F>(off, cap);
         }
-        0usize
+        std.process.abort()
     }
 
-    fn soa_copy_columns(
-        new_addr: usize,
-        new_cap: usize,
-        old_addr: usize,
-        old_cap: usize,
-        len: usize,
-    ) {
-        if len == 0usize or old_addr == 0usize {
-            return;
-        }
-        const names = meta.reflection.struct_field_names(Self);
+    fn soa_copy_columns(new_addr: usize, new_cap: usize, old_addr: usize, old_cap: usize, len: usize) {
+        return while len == 0usize;
+        const fields = meta.reflection.struct_field_types(Self);
         var old_off: usize = 0usize;
         var new_off: usize = 0usize;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of(F) > 0usize {
-                    let a = builtin.mem.align_of(F);
-                    old_off = align_up_unchecked(old_off, a);
-                    new_off = align_up_unchecked(new_off, a);
-                    let src = builtin.math.wrapping_add(old_addr, old_off);
-                    let dst = builtin.math.wrapping_add(new_addr, new_off);
-                    let stride = elem_stride_fast<F>();
-                    let copy_bytes = builtin.math.wrapping_mul(len, stride);
-                    unsafe {
-                        builtin.mem.copy_bytes_nonoverlapping(dst, src, copy_bytes);
-                    }
-                    old_off = builtin.math.wrapping_add(old_off,
-                        builtin.math.wrapping_mul(old_cap, stride),);
-                    new_off = builtin.math.wrapping_add(new_off,
-                        builtin.math.wrapping_mul(new_cap, stride),);
-                }
-            }
+        inline for i in 0..fields.len() {
+            const F = fields[i];
+            copy_one_col<F>(new_addr, new_off, old_addr, old_off, len);
+            old_off = step_offset<F>(old_off, old_cap);
+            new_off = step_offset<F>(new_off, new_cap);
         }
     }
 
     fn soa_drop_columns(base_addr: usize, cap: usize, start: usize, end: usize) {
-        if start >= end {
-            return;
-        }
-        const names = meta.reflection.struct_field_names(Self);
-        var off: usize = 0usize;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of(F) == 0usize {
-                    builtin.mem.align_of(F)
-                } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                    let base = builtin.math.wrapping_add(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                    base
-                };
-                drop_column_range<F>(col_base, start, end);
-            }
+        -- Reconstitute each owned row before disposal so custom Drop runs
+        -- once and the language controls reverse field destruction.
+        for index in start..end {
+            std.mem.drop(Self.soa_gather_row(base_addr, cap, index));
         }
     }
 
     fn soa_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
         var wrapped = MaybeUninit<Self>.new(value);
-        let src_ptr = unsafe { wrapped.ref.as_ptr() };
+
+        -- MaybeUninit suppresses aggregate destruction while each field moves out.
+        let src_ptr = unsafe { wrapped.ref.as_ptr() }
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of(F) == 0usize {
-                    builtin.mem.align_of(F)
-                } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                    let base = builtin.math.wrapping_add(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                    base
-                };
                 let fp = meta.structs.field_ptr(src_ptr, sym);
-                let fval = unsafe { builtin.mem.read(fp) };
-                unsafe {
-                    builtin.mem.raw_write(col_slot_addr<F>(col_base, index), fval);
-                }
+
+                -- This field moves exactly once into its new column.
+                let value = unsafe { builtin.mem.read(fp) }
+                write_one_col(base_addr, off, index, value);
+                off = step_offset<F>(off, cap);
             }
         }
     }
 
     fn soa_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
-        var out = unsafe { MaybeUninit<Self>.uninit() };
-        let dst_ptr = unsafe { out.ref.as_mut_ptr() };
+        -- The destination starts uninitialized. Each reflected field
+        -- receives exactly one value from the same row.
+        var out = unsafe { MaybeUninit<Self>.uninit() }
+        let dst_ptr = unsafe { out.ref.as_mut_ptr() }
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of(F) == 0usize {
-                    builtin.mem.align_of(F)
-                } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                    let base = builtin.math.wrapping_add(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                    base
-                };
                 let fp = meta.structs.field_ptr(dst_ptr, sym);
-                let fval = unsafe { builtin.mem.raw_read(F, col_slot_addr<F>(col_base, index)) };
+                let value = col_read_at<F>(base_addr, off, index);
+
+                -- The field was not initialized before this write.
                 unsafe {
-                    builtin.mem.write(fp, fval);
+                    builtin.mem.write(fp, value);
                 }
+                off = step_offset<F>(off, cap);
             }
         }
+
+        -- All reflected fields have been written.
         unsafe { out.assume_init() }
     }
 
     fn soa_move_row(base_addr: usize, cap: usize, dst_idx: usize, src_idx: usize) {
-        if dst_idx == src_idx {
-            return;
-        }
-        const names = meta.reflection.struct_field_names(Self);
+        return while dst_idx == src_idx;
+        const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of(F) > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                    let col_base = builtin.math.wrapping_add(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                    let val = unsafe { builtin.mem.raw_read(F, col_slot_addr<F>(col_base, src_idx)) };
-                    unsafe {
-                        builtin.mem.raw_write(col_slot_addr<F>(col_base, dst_idx), val);
-                    }
-                }
-            }
+        inline for i in 0..fields.len() {
+            const F = fields[i];
+            move_one_col<F>(base_addr, off, dst_idx, src_idx);
+            off = step_offset<F>(off, cap);
         }
     }
 
     fn soa_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize) {
-        if a == b {
-            return;
-        }
-        const names = meta.reflection.struct_field_names(Self);
+        return while a == b;
+        const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.len() {
-            const sym: Symbol = names[i];
-            inline if Type.predicates.has_field(Self, sym) {
-                const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of(F) > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of(F));
-                    let col_base = builtin.math.wrapping_add(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add(off, col_bytes);
-                    let addr_a = col_slot_addr<F>(col_base, a);
-                    let addr_b = col_slot_addr<F>(col_base, b);
-                    let va = unsafe { builtin.mem.raw_read(F, addr_a) };
-                    let vb = unsafe { builtin.mem.raw_read(F, addr_b) };
-                    unsafe {
-                        builtin.mem.raw_write(addr_a, vb);
-                        builtin.mem.raw_write(addr_b, va);
-                    }
-                }
-            }
+        inline for i in 0..fields.len() {
+            const F = fields[i];
+            swap_one_col<F>(base_addr, off, a, b);
+            off = step_offset<F>(off, cap);
         }
     }
 }

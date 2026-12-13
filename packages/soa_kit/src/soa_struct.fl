@@ -1,15 +1,9 @@
-use layout.{col_slot_addr, compute_growth_cap, retire_value};
+use layout.{col_ptr_at, col_replace_at, compute_growth_cap}
 use meta;
 use record.SoaRecord;
 use std.collections.Slice;
-use std.mem.{
-    AllocErr,
-    Allocator,
-    DecideAllocErr,
-    DefaultAllocator,
-    RawBlock,
-    deliver_alloc,
-};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc, drop as retire_value}
+use std.prelude.*;
 
 {-
     Purpose-built Struct-of-Arrays vector `SoaVec<T, .A, quote .allocator>` for
@@ -42,10 +36,9 @@ where
     if addr == 0usize or cap == 0usize or T.soa_is_all_zst() {
         return;
     }
-    let layout = T.soa_block_layout(cap) match {
-        v? => v,
-        null => return,
-    };
+    let layout = T.soa_block_layout(cap).expect("allocated column layout");
+
+    -- The original allocator owns this block, and all rows have moved or dropped.
     unsafe {
         alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
     }
@@ -81,45 +74,34 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<u8>(self.raw_addr.*)'refcell
+    }
+
     pub fn new() -> Self {
-        SoaVec<T, .A = A, .allocator = alloc> {
-            raw_addr: 0usize,
-            raw_len: 0usize,
-            raw_cap: 0usize,
-        }
+        SoaVec<T, .A = A, .allocator = alloc> { raw_addr: 0usize, raw_len: 0usize, raw_cap: 0usize }
     }
 
     pub fn field_count() -> usize {
         T.soa_field_count()
     }
 
-    fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
         if capacity == 0usize or T.soa_is_all_zst() {
             return Self.new();
         }
-        let layout = T.soa_block_layout(capacity) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let layout = T.soa_block_layout(capacity).ok_or(AllocErr.InvalidLayout)!;
         let block = alloc.allocate(layout)!;
-        SoaVec<T, .A = A, .allocator = alloc> {
-            raw_addr: block.address(),
-            raw_len: 0usize,
-            raw_cap: capacity,
-        }
+        SoaVec<T, .A = A, .allocator = alloc> { raw_addr: block.address(), raw_len: 0usize, raw_cap: capacity }
     }
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(Self.with_capacity_raw(capacity))
+        deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
-    pub fn len(*self) -> usize {
-        self.raw_len.*
-    }
+    pub fn len(*self) -> usize = self.raw_len.*;
 
-    pub fn is_empty(*self) -> bool {
-        self.raw_len.* == 0usize
-    }
+    pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
 
     pub fn capacity(*self) -> usize {
         if T.soa_is_all_zst() {
@@ -141,10 +123,7 @@ where
             self.raw_cap.* = 0usize;
             return;
         }
-        let new_layout = T.soa_block_layout(new_cap) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let new_layout = T.soa_block_layout(new_cap).ok_or(AllocErr.InvalidLayout)!;
         let new_block = alloc.allocate(new_layout)!;
         let new_addr = new_block.address();
         T.soa_copy_columns(new_addr, new_cap, old_addr, old_cap, len);
@@ -153,12 +132,9 @@ where
         self.raw_cap.* = new_cap;
     }
 
-    fn reserve_raw(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
         let len = self.raw_len.*;
-        let required = builtin.mem.checked_add_usize(len, additional) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let required = len.checked_add(additional).ok_or(AllocErr.InvalidLayout)!;
         if T.soa_is_all_zst() or required <= self.raw_cap.* {
             return;
         }
@@ -167,10 +143,10 @@ where
     }
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
-        deliver_alloc<alloc>(self.reserve_raw(additional))
+        deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
-    fn shrink_to_fit_raw(*self) -> !AllocErr void {
+    pub fn try_shrink_to_fit(*self) -> !AllocErr void {
         if T.soa_is_all_zst() {
             return;
         }
@@ -183,31 +159,17 @@ where
     }
 
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
-        deliver_alloc<alloc>(self.shrink_to_fit_raw())
+        deliver_alloc<alloc>(self.try_shrink_to_fit())
     }
 
     pub fn push_raw(*self, value: T) -> !AllocErr void {
         let len = self.raw_len.*;
-        let next_len = builtin.mem.checked_add_usize(len, 1usize) match {
-            v? => v,
-            null => {
-                retire_value(value);
-                return error AllocErr.InvalidLayout;
-            },
-        };
-        if not T.soa_is_all_zst() and len >= self.raw_cap.* {
-            let target = compute_growth_cap(self.raw_cap.*, next_len);
-            self.reallocate_columns_raw(target) match {
-                _! => {},
-                error e => {
-                    retire_value(value);
-                    return error e;
-                },
-            };
-        }
+        self.try_reserve(1usize)!;
         T.soa_scatter_row(self.raw_addr.*, self.raw_cap.*, len, value);
-        self.raw_len.* = next_len;
+        self.raw_len.* = len + 1usize;
     }
+
+    pub fn try_push(*self, value: T) -> !AllocErr void = self.push_raw(value);
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
         deliver_alloc<alloc>(self.push_raw(value))
@@ -215,9 +177,7 @@ where
 
     pub fn pop(*self) -> ?T {
         let len = self.raw_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         let last = len - 1usize;
         self.raw_len.* = last;
         T.soa_gather_row(self.raw_addr.*, self.raw_cap.*, last)
@@ -231,16 +191,14 @@ where
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         let old = T.soa_gather_row(addr, cap, index);
-        retire_value(old);
         T.soa_scatter_row(addr, cap, index, value);
+        retire_value(old);
         true
     }
 
     pub fn swap_remove(*self, index: usize) -> ?T {
         let len = self.raw_len.*;
-        if index >= len {
-            return null;
-        }
+        return null while index >= len;
         let last = len - 1usize;
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
@@ -254,9 +212,7 @@ where
 
     pub fn swap(*self, a: usize, b: usize) -> bool {
         let len = self.raw_len.*;
-        if a >= len or b >= len {
-            return false;
-        }
+        return false while a >= len or b >= len;
         T.soa_swap_rows(self.raw_addr.*, self.raw_cap.*, a, b);
         true
     }
@@ -272,23 +228,14 @@ where
         T.soa_drop_columns(addr, cap, new_len, len);
     }
 
-    pub fn clear(*self) {
-        let len = self.raw_len.*;
-        if len == 0usize {
-            return;
-        }
-        let addr = self.raw_addr.*;
-        let cap = self.raw_cap.*;
-        self.raw_len.* = 0usize;
-        T.soa_drop_columns(addr, cap, 0usize, len);
-    }
+    pub fn clear(*self) = self.truncate(0usize);
 
     fn col_base_for(*self, name: str) -> usize where F {
         if builtin.mem.size_of(F) == 0usize {
             return builtin.mem.align_of(F);
         }
         let off = T.soa_col_offset_by_name(self.raw_cap.*, name);
-        builtin.math.wrapping_add(self.raw_addr.*, off)
+        self.raw_addr.* + off
     }
 
     pub fn col_addr(*self, comptime field: Symbol) -> usize
@@ -298,38 +245,31 @@ where
         self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name)
     }
 
-    fn make_col_slice(*self, name: str) -> &self Slice<F> where F {
+    fn make_col_slice(*self, name: str) -> &self.buffer() Slice<F> where F {
         let addr = self.col_base_for<F>(name);
         let len = self.raw_len.*;
+
+        -- Each column holds exactly raw_len initialized elements.
         unsafe { Slice<F>.from_raw_parts(addr, len) }
     }
 
-    pub fn col(*self, comptime field: Symbol) -> &self Slice<meta.structs.FieldType(T, field)>
+    pub fn col(*self, comptime field: Symbol) -> &self.buffer() Slice<meta.structs.FieldType(T, field)>
     where
         requires Type.predicates.has_field(T, field),
     {
         self.make_col_slice<meta.structs.FieldType(T, field)>(field'tag_name)
     }
 
-    pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self ?*meta.structs.FieldType(T, field)
+    pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self.buffer() ?*meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
     {
-        if index >= self.raw_len.* {
-            return null;
-        }
+        return null while index >= self.raw_len.*;
         let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
-        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let ptr = unsafe { builtin.mem.raw_ptr(meta.structs.FieldType(T, field), slot) };
-        ptr
+        col_ptr_at<meta.structs.FieldType(T, field)>(base, 0usize, index)
     }
 
-    pub fn col_set(
-        *self,
-        comptime field: Symbol,
-        index: usize,
-        value: meta.structs.FieldType(T, field),
-    ) -> bool
+    pub fn col_set(*self, comptime field: Symbol, index: usize, value: meta.structs.FieldType(T, field)) -> bool
     where
         requires Type.predicates.has_field(T, field),
     {
@@ -338,12 +278,7 @@ where
             return false;
         }
         let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
-        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let old = unsafe { builtin.mem.raw_read(meta.structs.FieldType(T, field), slot) };
-        unsafe {
-            builtin.mem.raw_write(slot, value);
-        }
-        retire_value(old);
+        col_replace_at(base, 0usize, index, value);
         true
     }
 
@@ -352,13 +287,7 @@ where
         requires Type.predicates.has_field(T, field),
         requires meta.structs.FieldType(T, field) :- Copy,
     {
-        if index >= self.raw_len.* {
-            return null;
-        }
-        let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
-        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let val = unsafe { builtin.mem.raw_read(meta.structs.FieldType(T, field), slot) };
-        val
+        self.col(field).get(index)
     }
 }
 
@@ -372,21 +301,15 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self, index: usize) -> ?T {
-        if index >= self.raw_len.* {
-            return null;
-        }
+        return null while index >= self.raw_len.*;
         T.soa_gather_row(self.raw_addr.*, self.raw_cap.*, index)
     }
 
-    pub fn first(*self) -> ?T {
-        self.get(0usize)
-    }
+    pub fn first(*self) -> ?T = self.get(0usize);
 
     pub fn last(*self) -> ?T {
         let len = self.raw_len.*;
-        if len == 0usize {
-            return null;
-        }
+        return null while len == 0usize;
         self.get(len - 1usize)
     }
 }
