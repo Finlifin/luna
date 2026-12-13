@@ -1,0 +1,383 @@
+use std.collections.HashMap;
+use std.hash.rapid_hash_str;
+use std.io.IoErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use std.string.Utf8Err;
+use width.scalar_width;
+
+pub enum LineBreaks {
+    diagnostic,
+    editor,
+}
+
+derive Clone, Copy, Eq, Debug for LineBreaks;
+
+pub struct Position {
+    line: usize,
+    column: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Position;
+
+-- A map-local snapshot identity. Adding a new version never invalidates the old ID.
+pub struct FileId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for FileId;
+
+impl OptionCase for FileId {
+    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = FileId { raw: u32.MAX }
+}
+
+pub struct SourceSpan {
+    file: FileId,
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy, Eq, Debug for SourceSpan;
+
+-- Half-open byte and Unicode scalar offsets, including the line terminator.
+pub struct Line {
+    byte_start: usize,
+    byte_end: usize,
+    char_start: usize,
+    char_end: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Line;
+
+pure fn is_break(ch: char) -> bool {
+    let cp = ch.as_u32();
+    cp match {
+        10u32..=13u32 => true,
+        _ => cp == 0x85u32 or cp == 0x2028u32 or cp == 0x2029u32,
+    }
+}
+
+struct Snapshot
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    name: String<.A = A, .allocator = alloc>,
+    text: String<.A = A, .allocator = alloc>,
+    lines: Vec<Line, .A = A, .allocator = alloc>,
+    chars: usize,
+    display: usize,
+    previous: ?FileId,
+}
+
+impl Snapshot<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn build(name: str, policy: LineBreaks, text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        var lines = Vec<Line, .A = A, .allocator = alloc>.new();
+        let input = text.as_str();
+        var byte = 0usize;
+        var scalar = 0usize;
+        var byte_start = 0usize;
+        var char_start = 0usize;
+        var it = input.chars();
+        while it.next() is ch? do {
+            byte += ch.len_utf8();
+            scalar += 1usize;
+            continue while not is_break(ch);
+            continue while policy == .editor and ch != '\n' and ch != '\r';
+
+            -- The LF of CRLF terminates the line, even when it ends the file.
+            continue while ch == '\r' and input.byte(byte.as(u64)).contains(10u8);
+            lines.try_push(Line { byte_start: byte_start, byte_end: byte, char_start: char_start, char_end: scalar })!;
+            byte_start = byte;
+            char_start = scalar;
+        }
+        if byte_start < byte or lines.is_empty() or policy == .editor {
+            lines.try_push(Line { byte_start: byte_start, byte_end: byte, char_start: char_start, char_end: scalar })!;
+        }
+        Snapshot<
+            A,
+            alloc> {
+            name: String<.A = A, .allocator = alloc>.from_str(name)!,
+            text: text,
+            lines: lines,
+            chars: scalar,
+            display: 0usize,
+            previous: null,
+        }
+    }
+
+    -- Find the last line starting at or before the selected offset.
+    fn locate(*self, pos: usize, .bytes: bool = false) -> ?usize {
+        let limit = if bytes { self.text.len() } else { self.chars.* }
+        return null while pos > limit;
+        var low = 0usize;
+        var high = self.lines.len();
+        while low + 1usize < high {
+            let mid = low + (high - low) / 2usize;
+            let line? = self.lines.get(mid) else { return null; }
+            let start = if bytes { line.byte_start } else { line.char_start }
+            if start <= pos {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+}
+
+pub struct SourceMap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    policy: LineBreaks,
+    names: HashMap<u64, FileId, .A = A, .allocator = allocator>,
+    files: Vec<Snapshot<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl SourceMap<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- A directory reallocation moves descriptors but preserves each snapshot's text.
+    spec fn snapshot_storage(*self, count: usize) -> MemoryView {
+        if count == 0usize {
+            empty_view()
+        } else {
+            union_view(self.snapshot_storage(count - 1usize), self.files[count - 1usize].name.buffer(), self.files[count - 1usize].text.buffer())
+        }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.snapshot_storage(self.files.length());
+
+    pub fn new(.line_breaks: LineBreaks = .diagnostic) -> Self {
+        SourceMap<.A = A, .allocator = alloc> {
+            policy: line_breaks,
+            names: HashMap<u64, FileId, .A = A, .allocator = alloc>.new(),
+            files: Vec<Snapshot<A, alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize = self.files.len();
+    pub fn is_empty(*self) -> bool = self.files.is_empty();
+
+    fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> !AllocErr FileId {
+        let index = self.files.len();
+        return error AllocErr.InvalidLayout while index >= u32.MAX.as(usize);
+        let id = FileId { raw: index.as(u32) }
+        let key = rapid_hash_str(name);
+        var snapshot = Snapshot<A, alloc>.build(name, self.policy.*, text)!;
+        snapshot.previous = self.names.get(key);
+        self.files.try_push(snapshot)!;
+
+        -- If the name table cannot grow, remove and drop the unpublished snapshot.
+        let previous = self.names.insert(key, id)! {
+            _ as err => {
+                let abandoned = self.files.pop();
+                return error err;
+            },
+        }
+        id
+    }
+
+    pub fn try_add(*self, name: str, text: str) -> !AllocErr FileId {
+        self.publish(name, String<.A = A, .allocator = alloc>.from_str(text)!)
+    }
+
+    pub fn add(*self, name: str, text: str) -> !DecideAllocErr(alloc) FileId {
+        deliver_alloc<alloc>(self.try_add(name, text))
+    }
+
+    -- Name hashes are only an index. Check the name itself before reusing a snapshot.
+    pub fn latest(*self, name: str) -> ?FileId {
+        var next = self.names.get(rapid_hash_str(name));
+        while next is id? do {
+            let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+            return id while file.name.equals_str(name);
+            next = file.previous.*;
+        }
+        null
+    }
+
+    pub fn fetch(*self, name: str, read: %c fn(str) -> ?str) -> !DecideAllocErr(alloc) ?FileId where c: Type.vars.Closure {
+        if self.latest(name) is cached? do {
+            return cached;
+        }
+        let input? = read(name) else { return null; }
+        let id = self.add(name, input)!;
+        id
+    }
+
+    pub fn try_load(*self, path: str) -> ![AllocErr, IoErr, Utf8Err] FileId {
+        if self.latest(path) is cached? do {
+            return cached;
+        }
+        let input = std.fs.read_to_string<.A = A, .allocator = alloc>(path)!;
+        self.publish(path, input)!
+    }
+
+    pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err] FileId {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.try_load(path)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_load(path)
+        }
+    }
+
+    pub fn name(*self, id: FileId) -> &self.buffer() ?str {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.name.as_str()
+    }
+
+    pub fn text(*self, id: FileId) -> &self.buffer() ?str {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.text.as_str()
+    }
+
+    pub fn get(*self, span: SourceSpan) -> &self.buffer() ?str {
+        let input? = self.text(span.file) else { return null; }
+        return null while span.start > span.end;
+        return null while span.end > input.len() or not input.is_char_boundary(span.start.as(u64)) or not input.is_char_boundary(span.end.as(u64));
+        input.slice(span.start.as(u64), span.end.as(u64))
+    }
+
+    pub fn display_offset(*self, id: FileId) -> ?usize {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.display.*
+    }
+
+    pub fn set_display_offset(*self, id: FileId, offset: usize) -> bool {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return false; }
+        return false while offset > usize.MAX - file.lines.len();
+        file.display.* = offset;
+        true
+    }
+
+    pub fn line_count(*self, id: FileId) -> ?usize {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.lines.len()
+    }
+
+    pub fn char_count(*self, id: FileId) -> ?usize {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.chars.*
+    }
+
+    pub fn line(*self, id: FileId, index: usize) -> ?Line {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.lines.get(index)
+    }
+
+    pub fn line_text(*self, id: FileId, index: usize) -> &self.buffer() ?str {
+        let row? = self.line(id, index) else { return null; }
+        self.get(SourceSpan { file: id, start: row.byte_start, end: row.byte_end })
+    }
+
+    pub fn line_index(*self, id: FileId, scalar: usize) -> ?usize {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.locate(scalar)
+    }
+
+    pub fn byte_line_index(*self, id: FileId, byte: usize) -> ?usize {
+        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        file.locate(byte, .bytes = true)
+    }
+
+    pub fn byte_to_char(*self, id: FileId, byte: usize) -> ?usize {
+        let idx? = self.byte_line_index(id, byte) else { return null; }
+        let row? = self.line(id, idx) else { return null; }
+        if row.byte_end - row.byte_start == row.char_end - row.char_start {
+            return row.char_start + (byte - row.byte_start);
+        }
+        let prefix? = self.get(SourceSpan { file: id, start: row.byte_start, end: byte }) else { return null; }
+        var count = row.char_start;
+        for ch in prefix.chars() {
+            count += 1usize;
+        }
+        count
+    }
+
+    pub fn char_to_byte(*self, id: FileId, scalar: usize) -> ?usize {
+        let idx? = self.line_index(id, scalar) else { return null; }
+        let row? = self.line(id, idx) else { return null; }
+        if row.byte_end - row.byte_start == row.char_end - row.char_start {
+            return row.byte_start + (scalar - row.char_start);
+        }
+        let text? = self.line_text(id, idx) else { return null; }
+        var byte = row.byte_start;
+        var pos = row.char_start;
+        for ch in text.chars() {
+            break while pos == scalar;
+            byte += ch.len_utf8();
+            pos += 1usize;
+        }
+        byte
+    }
+
+    -- UTF-16 positions never bisect a surrogate pair or refer to bytes in a CRLF.
+    fn line_content(*self, id: FileId, index: usize) -> &self.buffer() ?str {
+        let text? = self.line_text(id, index) else { return null; }
+        var iter = text.chars();
+        let last? = iter.next_back() else { return text; }
+        return text while not is_break(last);
+        return text while self.policy.* == .editor and last != '\n' and last != '\r';
+        let end = if last == '\n' and text.ends_with("\r\n") { text.len() - 2usize } else { text.len() - last.len_utf8() }
+        text.slice(0u64, end.as(u64))
+    }
+
+    pub fn utf16_to_byte(*self, id: FileId, position: Position) -> ?usize {
+        let row? = self.line(id, position.line) else { return null; }
+        let content? = self.line_content(id, position.line) else { return null; }
+        var byte = row.byte_start;
+        var units = 0usize;
+        for ch in content.chars() {
+            break while units >= position.column;
+            units += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+            byte += ch.len_utf8();
+        }
+        return null while units != position.column;
+        byte
+    }
+
+    pub fn byte_to_utf16(*self, id: FileId, byte: usize) -> ?Position {
+        let index? = self.byte_line_index(id, byte) else { return null; }
+        let row? = self.line(id, index) else { return null; }
+        let content? = self.line_content(id, index) else { return null; }
+        let offset = byte - row.byte_start;
+        return null while offset > content.len() or not content.is_char_boundary(offset.as(u64));
+        let prefix? = content.slice(0u64, offset.as(u64)) else { return null; }
+        var column = 0usize;
+        for ch in prefix.chars() {
+            column += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+        }
+        Position { line: index, column: column }
+    }
+
+    pub fn display_column(*self, id: FileId, byte: usize, .tab_width: usize = 4usize) -> ?usize {
+        return null while tab_width == 0usize;
+        let index? = self.byte_line_index(id, byte) else { return null; }
+        let row? = self.line(id, index) else { return null; }
+        let prefix? = self.get(SourceSpan { file: id, start: row.byte_start, end: byte }) else { return null; }
+        var column = 0usize;
+        for ch in prefix.chars() {
+            let width = if ch == '\t' { tab_width - column % tab_width } else { scalar_width(ch) }
+            let next? = column.checked_add(width) else { return null; }
+            column = next;
+        }
+        column
+    }
+}

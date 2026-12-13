@@ -1,0 +1,192 @@
+use sources.{FileId, Position, SourceMap, SourceSpan}
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use width.scalar_width;
+
+test source_positions {
+    var map = SourceMap<>.new();
+    let file = map.add("input.fl", "a水😀\r\nb");
+    assumes map.char_count(file).unwrap_or(0usize) == 6usize;
+    assumes map.line_count(file).unwrap_or(0usize) == 2usize;
+    assumes map.line_text(file, 0usize).unwrap_or("") == "a水😀\r\n";
+    assumes map.byte_to_char(file, 3usize) == null;
+    assumes map.byte_to_char(file, 8usize).unwrap_or(0usize) == 3usize;
+    assumes map.char_to_byte(file, 3usize).unwrap_or(0usize) == 8usize;
+    assumes scalar_width('水') == 2usize;
+    assumes scalar_width('a') == 1usize;
+}
+
+fn fail() -> NoReturn = std.process.abort();
+
+test source_editor_positions {
+    var map = SourceMap<>.new(.line_breaks = .editor);
+    let file = map.add("file", "a水😀\r\nb\n");
+    assumes map.line_count(file).contains(3usize);
+    let after? = map.byte_to_utf16(file, 8usize) else { fail() }
+    assumes after.line == 0usize and after.column == 4usize;
+    assumes map.utf16_to_byte(file, after).contains(8usize);
+    assumes map.utf16_to_byte(file, Position { line: 0usize, column: 3usize }) == null;
+    assumes map.byte_to_utf16(file, 9usize) == null;
+    assumes map.byte_to_utf16(file, 7usize) == null;
+    let eof? = map.byte_to_utf16(file, 12usize) else { fail() }
+    assumes eof.line == 2usize and eof.column == 0usize;
+    assumes map.utf16_to_byte(file, eof).contains(12usize);
+}
+
+test source_line_separators {
+    var map = SourceMap<>.new();
+    let empty = map.add("empty", "");
+    assumes map.line_count(empty).contains(1usize);
+    assumes map.line_index(empty, 0usize).contains(0usize);
+    assumes map.line_text(empty, 0usize).unwrap_or("?") == "";
+    let file = map.add("mixed", "a\r\n\n\r\x{b}\x{c}\x{85}\x{2028}\x{2029}");
+    assumes map.line_count(file).contains(8usize);
+    assumes map.line_text(file, 0usize).unwrap_or("") == "a\r\n";
+    assumes map.line_text(file, 7usize).unwrap_or("") == "\x{2029}";
+    assumes map.line_index(file, 10usize).contains(7usize);
+    assumes map.line_index(file, 11usize) == null;
+    assumes map.byte_to_char(file, 15usize).contains(10usize);
+    assumes map.byte_to_char(file, 16usize) == null;
+    assumes map.set_display_offset(file, 120usize);
+    assumes not map.set_display_offset(file, usize.MAX);
+    assumes map.display_offset(file).contains(120usize);
+}
+
+test source_span_boundaries {
+    var map = SourceMap<>.new();
+    let file = map.add("example", "a\t水e\x{301}😀");
+    assumes map.get(SourceSpan { file: file, start: 2usize, end: 5usize }).unwrap_or("") == "水";
+    assumes map.get(SourceSpan { file: file, start: 4usize, end: 5usize }) == null;
+    assumes map.get(SourceSpan { file: file, start: 5usize, end: 2usize }) == null;
+    assumes map.get(SourceSpan { file: file, start: 5usize, end: usize.MAX }) == null;
+    assumes map.display_column(file, 12usize).contains(9usize);
+    assumes map.display_column(file, 12usize, .tab_width = 8usize).contains(13usize);
+    assumes map.display_column(file, 12usize, .tab_width = 0usize) == null;
+    assumes map.display_column(file, 12usize, .tab_width = usize.MAX) == null;
+    assumes map.name(FileId { raw: 42u32 }) == null;
+    assumes map.line_text(file, usize.MAX) == null;
+    assumes map.char_to_byte(file, usize.MAX) == null;
+}
+
+fn sample(name: str) -> ?str {
+    if name == "source" { "one" } else { null }
+}
+
+test source_snapshot_resolver {
+    var map = SourceMap<>.new();
+    assumes map.fetch("missing", sample) == null;
+    assumes map.is_empty();
+    let original? = map.fetch("source", sample) else { fail() }
+    assumes map.fetch("source", sample).contains(original);
+    let replacement = map.add("source", "two");
+    assumes map.len() == 2usize;
+    assumes map.fetch("source", sample).contains(replacement);
+    assumes map.name(original).unwrap_or("") == "source";
+    assumes map.text(original).unwrap_or("") == "one";
+    assumes map.text(replacement).unwrap_or("") == "two";
+}
+
+test source_missing_file_not_cached {
+    var map = SourceMap<>.new();
+    let failed = map.load("missing-source-map-fixture/does-not-exist.fl") match {
+        error _ => true,
+        _ => false,
+    }
+    assumes failed and map.is_empty();
+}
+
+test source_failed_allocation_releases_snapshot {
+    var bytes = Array<u64, 32>.from_repeat(0u64);
+    let layout? = Layout.new(256u64, 8u64) else { fail() }
+
+    -- The aligned array backs the allocator and outlives every source.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        let failed = map.add("bad", "a\nb\nc\nd\ne\nf\ng\nh\ni\n") match {
+            error AllocErr.OutOfMemory => true,
+            _ => false,
+        }
+        assumes failed;
+        assumes map.is_empty() and map.latest("bad") == null;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
+
+fn current_source(implicit __file__: str) -> str = __file__;
+
+test source_owns_cached_file {
+    var map = SourceMap<>.new();
+    let path = current_source();
+    let first = map.load(path)! {
+        _ => fail(),
+    }
+    let second = map.load(path)! {
+        _ => fail(),
+    }
+    assumes first == second and map.len() == 1usize;
+    let text? = map.text(first) else { fail() }
+    assumes text.contains("test source_owns_cached_file");
+}
+
+test source_many_snapshots_and_custom_allocator {
+    var arena = std.mem.ArenaAllocator.new();
+    var map = SourceMap<.A = std.mem.ArenaAllocator, .allocator = arena.ref>.new();
+    let first = map.add("v", "original")! {
+        _ => fail(),
+    }
+    for i in 0usize..80usize {
+        let next = map.add("v", "revision")! {
+            _ => fail(),
+        }
+        assumes next.raw.as(usize) == i + 1usize;
+        assumes map.latest("v").contains(next);
+    }
+    assumes map.text(first).unwrap_or("") == "original";
+}
+
+test source_custom_allocator_releases_name_index {
+    var storage = Array<u64, 1024>.from_repeat(0u64);
+    let layout? = Layout.new(8192u64, 8u64) else { fail() }
+
+    -- The array is aligned, remains live and is used exclusively through the allocator.
+    let block = RawBlock.from_raw_parts(unsafe { storage.as_ptr().addr() }, layout);
+    var alloc = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var map = SourceMap<.A = FixedBufferAllocator, .allocator = alloc.ref>.new();
+        let first = map.add("v", "initial")! {
+            _ => fail(),
+        }
+        var exhausted = false;
+        for i in 0usize..300usize {
+            let next = map.add("v", "more data")! {
+                AllocErr.OutOfMemory => {
+                    exhausted = true;
+                    break;
+                },
+                _ => fail(),
+            }
+            assumes next.raw.as(usize) == i + 1usize;
+        }
+        assumes exhausted;
+        assumes map.text(first).unwrap_or("") == "initial";
+        let id? = map.latest("v") else { fail() }
+        assumes id.raw.as(usize) + 1usize == map.len();
+    }
+    assumes alloc.live_allocations() == 0usize;
+}
+
+test source_views_survive_directory_growth {
+    var map = SourceMap<>.new();
+    let first = map.add("path", "alpha\nβ");
+    let text? = map.text(first) else { fail() }
+    let path? = map.name(first) else { fail() }
+    let line? = map.line_text(first, 1usize) else { fail() }
+    for i in 0usize..100usize {
+        let id = map.add(path, text);
+        assumes id.raw.as(usize) == i + 1usize;
+    }
+    assumes text.len() == 8usize and path.len() == 4usize and line.len() == 2usize;
+    assumes text == "alpha\nβ" and path == "path" and line == "β";
+}

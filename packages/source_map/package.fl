@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "source_map",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Owned source snapshots, byte spans and Unicode position mapping for diagnostics and editors",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}
