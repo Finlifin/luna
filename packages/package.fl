@@ -44,6 +44,7 @@ pub const UMBRELLA = {
         "math_linalg",
         "observability",
         "async_rt",
+        "uring_rt",
         "vk_kit",
         "wgpu_kit",
         "silver_i18n",

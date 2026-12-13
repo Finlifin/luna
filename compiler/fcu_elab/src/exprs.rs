@@ -12249,6 +12249,45 @@ pub(crate) fn finish_decl_call_full(
                                 UnifyOptions::default(),
                                 &mut budget,
                             );
+                            // Sub-effecting: a closure with fewer (or zero) effects is valid
+                            // where a wider `#E1 #E2 R` effect row is expected, so also unify
+                            // the peeled value result types after stripping `Computation`.
+                            let p_res_val =
+                                unwrap_computation(elab.pool(), TypeRef::from_closed(p_fn_res))
+                                    .core;
+                            let a_res_val =
+                                unwrap_computation(elab.pool(), TypeRef::new(a_fn_res, a_ty.env));
+                            if p_res_val != p_fn_res || a_res_val.core != a_fn_res {
+                                let sh_rv = semantic_pool::shift_bound(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    p_res_val,
+                                    -(fn_inner_depth as i32),
+                                    fn_inner_depth,
+                                );
+                                let rv_inf = elab.inf.instantiate(
+                                    sh_rv,
+                                    fcu::RuntimeEnvId::EMPTY,
+                                    &clause_metas,
+                                );
+                                let arv_inf = elab.inf.frozen(a_res_val);
+                                let pool = elab.pool();
+                                let tid = elab.tid();
+                                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                                let mut ptc_adapter =
+                                    FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                                let mut budget = TyBudget::default();
+                                let _ = unify_with_ptc(
+                                    &mut elab.inf,
+                                    pool,
+                                    tid,
+                                    rv_inf,
+                                    arv_inf,
+                                    &mut ptc_adapter,
+                                    UnifyOptions::default(),
+                                    &mut budget,
+                                );
+                            }
                         }
                     }
                 }

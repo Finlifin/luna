@@ -1,0 +1,433 @@
+use async_rt.{sleep_ns, with_timeout};
+use builtin.atomics.{atomic_fetch_add, atomic_load, atomic_store};
+use builtin.mem.{ptr_addr, raw_read};
+use reactor.IoBackendKind;
+use runtime.{
+    AsyncTcpListener,
+    AsyncTcpStream,
+    UringBoundedRuntime,
+    UringRuntime,
+};
+use std.io.IoSlice;
+use std.net.{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std.os.linux;
+use std.prelude.*;
+use std.sync.thread.ThreadBuilder;
+use std.thread;
+use std.time.Duration;
+
+fn assert_true(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+async effect echo_client(r_addr: usize, port: u16) -> usize;
+async effect idle_recv_task(r_addr: usize, fd: i32) -> usize;
+async effect conn_worker(r_addr: usize, stream: AsyncTcpStream) -> usize;
+
+test auto_backend_probe_and_explicit_epoll {
+    var rt_auto = UringRuntime.new()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let bk = rt_auto.backend();
+    assert_true(bk == IoBackendKind.io_uring or bk == IoBackendKind.epoll);
+    assert_true(rt_auto.active_io_ops() == 0);
+
+    var rt_ep = UringRuntime.new_epoll()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    assert_true(rt_ep.backend() == IoBackendKind.epoll);
+    assert_true(rt_ep.active_io_ops() == 0);
+}
+
+test async_tcp_echo_and_scatter_gather_writev {
+    var rt = UringRuntime.new()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let r_addr = rt.reactor_addr();
+    var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let port = listener.local_port();
+    assert_true(port > 0u16);
+
+    let client_bytes = rt.block_on<usize>(|| {
+        do {
+            let cli_h = echo_client(r_addr, port)#;
+            var srv = listener.accept_on(r_addr)#! {
+                _ => {
+                    assert_true(false);
+                    return 0usize;
+                },
+            };
+
+            -- Read client's 10-byte request ("hello-ring").
+            var rbuf = unsafe { builtin.mem.zeroed(Array<u8, 32>) };
+            var got: usize = 0;
+            while got < 10usize {
+                let n = srv.read_on(r_addr, unsafe { ptr_addr(rbuf.ref) } + got, 32usize - got)#! {
+                    _ => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            assert_true(got == 10usize);
+            assert_true(rbuf[0].* == 104u8 and rbuf[9].* == 103u8);
+
+            -- Reply using scatter-gather `writev` (`IoSlice` header + body).
+            let hdr: Array<u8, 4> = [79u8, 75u8, 58u8, 32u8]; -- "OK: "
+            var iovs: Array<IoSlice, 2> = [
+                IoSlice.from_raw_parts(unsafe { ptr_addr(hdr.ref) }, 4usize),
+                IoSlice.from_raw_parts(unsafe { ptr_addr(rbuf.ref) }, 10usize),
+            ];
+            let wn = srv.write_vectored_on(
+                r_addr,
+                unsafe { builtin.Slice<IoSlice>.from_raw_parts(ptr_addr(iovs.ref), 2usize) },
+            )#! {
+                _ => 0usize,
+            };
+            assert_true(wn == 14usize);
+            srv.shutdown(linux.SHUT_WR);
+            cli_h.await
+        }# {
+            async echo_client(ra, p) => {
+                var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! {
+                    _ => return 0usize,
+                };
+                let msg: Array<u8, 10> = [104u8, 101u8, 108u8, 108u8, 111u8, 45u8, 114u8, 105u8, 110u8, 103u8];
+                cli.write_all_on(ra, unsafe { ptr_addr(msg.ref) }, 10usize)#! {
+                    _ => return 0usize,
+                };
+                var resp = unsafe { builtin.mem.zeroed(Array<u8, 32>) };
+                var total: usize = 0;
+                while total < 14usize {
+                    let n = cli.read_on(ra, unsafe { ptr_addr(resp.ref) } + total, 32usize - total)#! {
+                        _ => break,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                assert_true(total == 14usize);
+                assert_true(resp[0].* == 79u8 and resp[1].* == 75u8 and resp[4].* == 104u8 and resp[13].* == 103u8);
+                total
+            },
+        }
+    });
+
+    assert_true(client_bytes == 14usize);
+    assert_true(rt.active_io_ops() == 0);
+    assert_true(rt.total_io_completed() >= 4u64);
+    assert_true(rt.snapshot().active_tasks() == 0);
+}
+
+test in_flight_async_recv_cancelled_by_with_timeout_via_osdc {
+    var rt = UringRuntime.new()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let r_addr = rt.reactor_addr();
+    var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let port = listener.local_port();
+
+    let timed_out = rt.block_on<bool>(|| {
+        do {
+            let cli_h = echo_client(r_addr, port)#;
+            var srv = listener.accept_on(r_addr)#! {
+                _ => return false,
+            };
+            -- Drain client's 10 bytes so the socket becomes completely idle.
+            var drain = unsafe { builtin.mem.zeroed(Array<u8, 16>) };
+            var got: usize = 0;
+            while got < 10usize {
+                let n = srv.read_on(r_addr, unsafe { ptr_addr(drain.ref) } + got, 16usize - got)#! {
+                    _ => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            assert_true(got == 10usize);
+
+            -- Park an in-flight `async_recv` on the idle socket and race it against a 15ms timeout!
+            let recv_h = idle_recv_task(r_addr, srv.raw_fd())#;
+            let res = with_timeout<usize>(15_000_000u64, recv_h)#! {
+                .Elapsed => 9999usize,
+            };
+            -- Now close server side so echo_client exits cleanly.
+            srv.shutdown(linux.SHUT_RDWR);
+            let _ = cli_h.await;
+            res == 9999usize
+        }# {
+            async echo_client(ra, p) => {
+                var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! {
+                    _ => return 0usize,
+                };
+                let msg: Array<u8, 10> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8];
+                cli.write_all_on(ra, unsafe { ptr_addr(msg.ref) }, 10usize)#! {
+                    _ => return 0usize,
+                };
+                -- Hold socket open until server closes it.
+                var b = unsafe { builtin.mem.zeroed(Array<u8, 8>) };
+                let _ = cli.read_on(ra, unsafe { ptr_addr(b.ref) }, 8usize)#! { _ => 0usize };
+                10usize
+            },
+            async idle_recv_task(ra, fd) => {
+                var buf = unsafe { builtin.mem.zeroed(Array<u8, 64>) };
+                runtime.async_recv_on(ra, fd, unsafe { ptr_addr(buf.ref) }, 64usize)#! {
+                    _ => 0usize,
+                }
+            },
+        }
+    });
+
+    assert_true(timed_out);
+    assert_true(rt.active_io_ops() == 0);
+    assert_true(rt.total_io_cancelled() >= 1u64);
+    assert_true(rt.snapshot().active_tasks() == 0);
+}
+
+test cross_core_eventfd_wakes_sleeping_uring_runtime {
+    var rt = UringRuntime.new()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let wake_h = rt.wake_handle();
+    var woke_flag: u64 = 0u64;
+    let flag_addr = unsafe { ptr_addr(woke_flag.ref) };
+
+    -- Spawn a second OS thread that wakes our eventfd after 15ms.
+    let th = ThreadBuilder.new().spawn(|| {
+        thread.sleep(Duration.from_millis(15u64));
+        let ptr = unsafe { builtin.mem.raw_ptr(u64, flag_addr) };
+        unsafe { atomic_store(ptr, 1u64, 2u8); }
+        let _ = wake_h.wake();
+    })! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+
+    rt.block_on<void>(|| {
+        -- Poll timers alongside eventfd wakeups until the peer thread signals.
+        while unsafe { atomic_load(builtin.mem.raw_ptr(u64, flag_addr), 1u8) } == 0u64 {
+            sleep_ns(5_000_000u64)#;
+        }
+    });
+    let _ = th.join();
+    assert_true(rt.cross_core_wakes() >= 1u64);
+}
+
+test bounded_uring_runtime_and_concurrent_connections {
+    -- Note: `luna test` compiles at `-O0`, so use 16 KiB slots here (AOT `-O3` fits 4 KiB).
+    var rt = UringBoundedRuntime<16384usize>.with_config(256u32, 256usize, false)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let r_addr = rt.reactor_addr();
+    var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let port = listener.local_port();
+
+    -- Spawn a client OS thread sending 16 sequential/parallel requests to our bounded server.
+    var client_ok: u64 = 0u64;
+    let ok_addr = unsafe { ptr_addr(client_ok.ref) };
+    let cli_th = ThreadBuilder.new().spawn(|| {
+        var i: usize = 0;
+        let addr = SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), port));
+        while i < 16usize {
+            var s = TcpStream.connect(addr)! {
+                _ => break,
+            };
+            let req: Array<u8, 4> = [80u8, 73u8, 78u8, 71u8]; -- "PING"
+            let req_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(req.ref), 4usize) };
+            let _ = s.write(req_slice);
+            var rep = unsafe { builtin.mem.zeroed(Array<u8, 4>) };
+            let rep_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(rep.ref), 4usize) };
+            let n = s.read(rep_slice)! { _ => 0usize };
+            if n == 4usize and rep[0].* == 80u8 and rep[1].* == 79u8 and rep[2].* == 78u8 and rep[3].* == 71u8 {
+                let p = unsafe { builtin.mem.raw_ptr(u64, ok_addr) };
+                let _ = unsafe { atomic_fetch_add(p, 1u64, 3u8) };
+            }
+            i += 1;
+        }
+    })! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+
+    let handled = rt.block_on<usize>(|| {
+        do {
+            var served: usize = 0;
+            while served < 16usize {
+                let stream = listener.accept_on(r_addr)#! {
+                    _ => break,
+                };
+                let _ = conn_worker(r_addr, stream)#;
+                served += 1;
+            }
+            served
+        }# {
+            async conn_worker(ra, st) => {
+                var stream = st;
+                var buf = unsafe { builtin.mem.zeroed(Array<u8, 16>) };
+                let n = stream.read_on(ra, unsafe { ptr_addr(buf.ref) }, 16usize)#! {
+                    _ => return 0usize,
+                };
+                if n == 4usize and buf[0].* == 80u8 {
+                    let pong: Array<u8, 4> = [80u8, 79u8, 78u8, 71u8]; -- "PONG"
+                    let _ = stream.write_all_on(ra, unsafe { ptr_addr(pong.ref) }, 4usize)#;
+                }
+                n
+            },
+        }
+    });
+
+    let _ = cli_th.join();
+    assert_true(handled == 16usize);
+    assert_true(unsafe { atomic_load(builtin.mem.raw_ptr(u64, ok_addr), 1u8) } == 16u64);
+    assert_true(rt.active_io_ops() == 0);
+    assert_true(rt.active_stack_slots() == 0);
+    assert_true(rt.snapshot().active_tasks() == 0);
+}
+
+fn run_reuseport_worker(port: u16, served_addr: usize, stop_addr: usize) {
+    var rt = UringRuntime.new()! { _ => return };
+    let r_addr = rt.reactor_addr();
+    var listener = AsyncTcpListener.bind_loopback_reuseport(port)! { _ => return };
+    rt.block_on<void>(|| {
+        do {
+            while unsafe { atomic_load(builtin.mem.raw_ptr(u64, stop_addr), 1u8) } == 0u64 {
+                let acc_h = accept_once_task(r_addr, listener.raw_fd())#;
+                let fd_res = with_timeout<i32>(20_000_000u64, acc_h)#! {
+                    .Elapsed => -1,
+                };
+                if fd_res >= 0 {
+                    var stream = AsyncTcpStream.from_raw_fd(fd_res);
+                    let _ = stream.set_nodelay(true);
+                    let _ = conn_worker(r_addr, stream)#;
+                    let p = unsafe { builtin.mem.raw_ptr(u64, served_addr) };
+                    let _ = unsafe { atomic_fetch_add(p, 1u64, 3u8) };
+                }
+            }
+        }# {
+            async accept_once_task(ra, lfd) => {
+                runtime.async_accept_on(ra, lfd)#! { _ => -1 }
+            },
+            async conn_worker(ra, st) => {
+                var stream = st;
+                var buf = unsafe { builtin.mem.zeroed(Array<u8, 16>) };
+                let n = stream.read_on(ra, unsafe { ptr_addr(buf.ref) }, 16usize)#! {
+                    _ => return 0usize,
+                };
+                if n == 4usize and buf[0].* == 80u8 {
+                    let pong: Array<u8, 4> = [80u8, 79u8, 78u8, 71u8]; -- "PONG"
+                    let _ = stream.write_all_on(ra, unsafe { ptr_addr(pong.ref) }, 4usize)#;
+                }
+                n
+            },
+        }
+    });
+}
+
+async effect accept_once_task(r_addr: usize, listener_fd: i32) -> i32;
+
+test multi_core_reuseport_thread_per_core_server {
+    -- Probe an available ephemeral port with SO_REUSEPORT, then bind 2 isolated worker cores.
+    var probe = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let port = probe.local_port();
+    assert_true(port > 0u16);
+
+    var served_total: u64 = 0u64;
+    var stop_flag: u64 = 0u64;
+    let served_addr = unsafe { ptr_addr(served_total.ref) };
+    let stop_addr = unsafe { ptr_addr(stop_flag.ref) };
+
+    let w1 = ThreadBuilder.new().spawn(|| {
+        run_reuseport_worker(port, served_addr, stop_addr);
+    })! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+    let w2 = ThreadBuilder.new().spawn(|| {
+        run_reuseport_worker(port, served_addr, stop_addr);
+    })! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    };
+
+    -- Let both worker cores bind their SO_REUSEPORT listeners, then close the probe listener.
+    thread.sleep(Duration.from_millis(25u64));
+    let _ = probe;
+
+    -- Send 24 real TCP PING/PONG requests distributed by the kernel across both cores.
+    var ok_count: u64 = 0u64;
+    let addr = SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), port));
+    var i: usize = 0;
+    while i < 24usize {
+        var s = TcpStream.connect(addr)! {
+            _ => break,
+        };
+        let req: Array<u8, 4> = [80u8, 73u8, 78u8, 71u8]; -- "PING"
+        let req_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(req.ref), 4usize) };
+        let _ = s.write(req_slice);
+        var rep = unsafe { builtin.mem.zeroed(Array<u8, 4>) };
+        let rep_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(rep.ref), 4usize) };
+        let n = s.read(rep_slice)! { _ => 0usize };
+        if n == 4usize and rep[0].* == 80u8 and rep[1].* == 79u8 and rep[2].* == 78u8 and rep[3].* == 71u8 {
+            ok_count += 1u64;
+        }
+        i += 1;
+    }
+
+    unsafe { atomic_store(builtin.mem.raw_ptr(u64, stop_addr), 1u64, 2u8); }
+    let _ = w1.join();
+    let _ = w2.join();
+
+    assert_true(ok_count == 24u64);
+    assert_true(unsafe { atomic_load(builtin.mem.raw_ptr(u64, served_addr), 1u8) } == 24u64);
+}

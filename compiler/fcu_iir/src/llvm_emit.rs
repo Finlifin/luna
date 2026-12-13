@@ -1507,6 +1507,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             current_bb: entry_bb,
             terminated: false,
             fn_ret_ty: ret_ty,
+            fn_ret_term: unit.return_ty.core,
             fn_is_void,
             in_capturing_body: false,
             may_abort_unwind,
@@ -1655,6 +1656,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     current_bb: cl_entry,
                     terminated: false,
                     fn_ret_ty: cl.ret_ty,
+                    fn_ret_term: cl.ret_term,
                     fn_is_void: cl_is_void,
                     in_capturing_body: false,
                     may_abort_unwind: cl.takes_exec_ctx || may_abort_unwind,
@@ -1843,6 +1845,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     current_bb: hdl_entry,
                     terminated: false,
                     fn_ret_ty: hdl.ret_ty,
+                    fn_ret_term: hdl.ret_term,
                     fn_is_void: is_void_ret,
                     in_capturing_body: false,
                     may_abort_unwind: hdl_exec_ctx.is_some() && may_abort_unwind,
@@ -2083,6 +2086,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     current_bb: body_entry,
                     terminated: false,
                     fn_ret_ty: ptr_ty,
+                    fn_ret_term: unit.return_ty.core,
                     fn_is_void: false,
                     in_capturing_body: true,
                     may_abort_unwind: true,
@@ -2242,6 +2246,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     current_bb: hdl_entry,
                     terminated: false,
                     fn_ret_ty: ptr_ty,
+                    fn_ret_term: unit.return_ty.core,
                     fn_is_void: false,
                     in_capturing_body: false,
                     may_abort_unwind,
@@ -3475,20 +3480,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.terminated = true;
                     return Ok(self.sink.const_undef(inst_ty));
                 }
-                if !self.is_void_term(ctx.unit.return_ty.core) {
+                if !ctx.fn_is_void {
                     if val.is_some() {
                         let v = self.emit_inst(ctx, val)?;
                         if !ctx.terminated {
                             let val_term = ctx.unit.tys[val.index()].core;
-                            let ret_val =
-                                self.emit_error_coerce(v, val_term, ctx.unit.return_ty.core);
+                            let ret_val = self.emit_error_coerce(v, val_term, ctx.fn_ret_term);
                             self.emit_fn_epilogue_cleanup(ctx);
                             self.sink.build_ret(ret_val);
                         }
                     } else {
                         // Bare `return;` inside a `-> !E void` function returns `Ok(())` (`tag = 0`).
-                        let ret_ty = self.lower_type(ctx.unit.return_ty.core);
-                        let zero = self.sink.const_null(ret_ty);
+                        let zero = self.sink.const_null(ctx.fn_ret_ty);
                         self.emit_fn_epilogue_cleanup(ctx);
                         self.sink.build_ret(zero);
                     }
@@ -9561,6 +9564,7 @@ struct FnEmitCtx<'a> {
     current_bb: LlvmBlockId,
     terminated: bool,
     fn_ret_ty: LlvmTypeId,
+    fn_ret_term: TermId,
     fn_is_void: bool,
     in_capturing_body: bool,
     may_abort_unwind: bool,

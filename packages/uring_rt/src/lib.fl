@@ -1,0 +1,30 @@
+{-
+    `uring_rt`: Linux Thread-per-Core `io_uring` + `PBUF_RING` async I/O runtime
+    with automatic edge-triggered `epoll` fallback, stack-resident zero-allocation
+    I/O wait nodes, OSDCU cancellation hooks, and cross-core `eventfd` wakeups.
+-}
+pub mod reactor;
+pub mod runtime;
+pub mod sys;
+mod tests;
+
+pub use reactor.{CoreWakeHandle, IoBackendKind, IoReactor, IoWaitGuard, IoWaitNode};
+pub use runtime.{
+    AsyncTcpListener,
+    AsyncTcpStream,
+    PbufLease,
+    UringBoundedRuntime,
+    UringContextOps,
+    UringRuntime,
+    async_accept,
+    async_accept_on,
+    async_connect_ipv4_on,
+    async_recv,
+    async_recv_on,
+    async_recv_pbuf_on,
+    async_send,
+    async_send_on,
+    async_writev,
+    async_writev_on,
+};
+pub use sys.UringErr;

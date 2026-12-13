@@ -16,6 +16,7 @@ use builtin.{
 };
 use std.collections.Vec;
 use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
+use std.os.linux;
 use std.prelude.*;
 use std.runtime.{BoundedStackPool, GuardedStackPool, StackPool};
 use std.thread;
@@ -75,6 +76,16 @@ pure fn decode_task_gen(tid: u64) -> u32 {
 }
 
 fn noop_entry(_ctx: usize) -> #AsyncRuntimeOps void {}
+
+fn noop_io_poll(_ctx: usize, _max_wait_ns: u64) -> bool {
+    false
+}
+
+fn monotonic_clock_ns() -> u64 {
+    var ts = linux.Timespec.zero();
+    let _ = unsafe { linux.clock_gettime(linux.CLOCK_MONOTONIC, ts.ref) };
+    ts.secs().as(u64) * 1_000_000_000u64 + ts.nanos().as(u64)
+}
 
 {-
     Address-stable intrusive task descriptor stored inside contiguous 4096-slot
@@ -223,6 +234,10 @@ struct RuntimeState {
     pool_ctx: usize,
     launch_on_pool: fn(usize, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
     resume_on_pool: fn(usize, Continuation) -> #AsyncRuntimeOps StepOutcome,
+
+    -- Optional external I/O reactor poller (e.g. `uring_rt` io_uring/epoll engine)
+    io_poll_ctx: usize,
+    io_poll_fn: fn(usize, u64) -> bool,
 }
 
 -- ── Low-Level Allocation Helpers ─────────────────────────────────────────────
@@ -746,20 +761,9 @@ fn wheel_cascade_bucket(state: *RuntimeState, bucket: usize) {
     }
 }
 
-fn fire_due_timers(state: *RuntimeState) -> bool {
+fn drain_expired_timers_now(state: *RuntimeState) -> bool {
     if state.timers_active.* == 0 {
         return false;
-    }
-    let min_dl = wheel_find_min_deadline(state);
-    if min_dl == (0u64 -% 1u64) {
-        return false;
-    }
-    if min_dl > state.now_ns.* {
-        let delta = min_dl - state.now_ns.*;
-        if not state.virtual_clock.* {
-            thread.sleep(Duration.from_nanos(delta));
-        }
-        state.now_ns.* = min_dl;
     }
     let now = state.now_ns.*;
     let target_tick = now / WHEEL_TICK_NS;
@@ -812,6 +816,24 @@ fn fire_due_timers(state: *RuntimeState) -> bool {
         w += 1;
     }
     fired
+}
+
+fn fire_due_timers(state: *RuntimeState) -> bool {
+    if state.timers_active.* == 0 {
+        return false;
+    }
+    let min_dl = wheel_find_min_deadline(state);
+    if min_dl == (0u64 -% 1u64) {
+        return false;
+    }
+    if min_dl > state.now_ns.* {
+        let delta = min_dl - state.now_ns.*;
+        if not state.virtual_clock.* {
+            thread.sleep(Duration.from_nanos(delta));
+        }
+        state.now_ns.* = min_dl;
+    }
+    drain_expired_timers_now(state)
 }
 
 -- ── Waking & Suspension Handling (Zero Heap Alloc) ───────────────────────────
@@ -988,6 +1010,9 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
                         ready_push(state, tid);
                     } else {
                         slot.state.* = TASK_STATE_SLEEPING;
+                        if state.io_poll_ctx.* != 0 and not state.virtual_clock.* {
+                            state.now_ns.* = monotonic_clock_ns();
+                        }
                         let deadline = state.now_ns.* + nanos;
                         timer_wheel_insert(state, tid, deadline);
                     }
@@ -1205,6 +1230,37 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
             null => {},
         }
     }
+    if state.io_poll_ctx.* != 0 {
+        if not state.virtual_clock.* {
+            state.now_ns.* = monotonic_clock_ns();
+        }
+        -- First flush any timers that are already due without blocking.
+        if state.timers_active.* > 0 {
+            if drain_expired_timers_now(state) {
+                return true;
+            }
+        }
+        var max_wait_ns: u64 = 0u64 -% 1u64;
+        if state.timers_active.* > 0 {
+            let min_dl = wheel_find_min_deadline(state);
+            if min_dl != (0u64 -% 1u64) {
+                if min_dl <= state.now_ns.* {
+                    max_wait_ns = 0u64;
+                } else {
+                    max_wait_ns = min_dl - state.now_ns.*;
+                }
+            }
+        } else if state.active_tasks.* == 0 {
+            return false;
+        }
+        let poller = state.io_poll_fn.*;
+        let io_progressed = poller(state.io_poll_ctx.*, max_wait_ns);
+        if not state.virtual_clock.* {
+            state.now_ns.* = monotonic_clock_ns();
+        }
+        let timer_progressed = drain_expired_timers_now(state);
+        return io_progressed or timer_progressed or state.ready_head.* != 0u64;
+    }
     fire_due_timers(state)
 }
 
@@ -1411,6 +1467,8 @@ fn alloc_runtime_state(
         pool_ctx: pool_ctx,
         launch_on_pool: launch_fn,
         resume_on_pool: resume_fn,
+        io_poll_ctx: 0,
+        io_poll_fn: noop_io_poll,
     };
     unsafe {
         raw_write(addr, init);
@@ -1610,6 +1668,17 @@ impl LocalRuntime {
         snapshot_state(state)
     }
 
+    pub fn set_io_poller(*self, ctx: usize, poll_fn: fn(usize, u64) -> bool) {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.io_poll_ctx.* = ctx;
+        state.io_poll_fn.* = poll_fn;
+        if ctx != 0 and not state.virtual_clock.* {
+            let now = monotonic_clock_ns();
+            state.now_ns.* = now;
+            state.wheel_cursor_tick.* = now / WHEEL_TICK_NS;
+        }
+    }
+
     pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
     where
         R,
@@ -1757,6 +1826,17 @@ where
     pub fn snapshot(*self) -> TaskTreeSnapshot {
         let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
         snapshot_state(state)
+    }
+
+    pub fn set_io_poller(*self, ctx: usize, poll_fn: fn(usize, u64) -> bool) {
+        let state = unsafe { raw_ptr(RuntimeState, self.state_addr.*) };
+        state.io_poll_ctx.* = ctx;
+        state.io_poll_fn.* = poll_fn;
+        if ctx != 0 and not state.virtual_clock.* {
+            let now = monotonic_clock_ns();
+            state.now_ns.* = now;
+            state.wheel_cursor_tick.* = now / WHEEL_TICK_NS;
+        }
     }
 
     pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R

@@ -1,0 +1,1335 @@
+{-
+    Unified Linux I/O Reactor:
+    - Primary backend: `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`)
+      with `IORING_REGISTER_PBUF_RING` shared read buffer ring, batch `io_uring_enter`,
+      and `IORING_OP_ASYNC_CANCEL` cancellation hooks.
+    - Automatic fallback backend: edge-triggered `epoll` (`EPOLLET`) when `io_uring_setup`
+      is blocked (`-EPERM`, `-ENOSYS`, `-EACCES`) in containers or older kernels.
+    - Cross-core wakeup via `eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC)` on both backends.
+    - Generational waiter slot table (`[gen:32 | idx:32]`) preventing use-after-free
+      when cancelled tasks unwind stack-resident `IoWaitNode`s via OSDCU.
+-}
+use builtin.SyncWaitNode;
+use builtin.atomics.{atomic_load, atomic_store};
+use builtin.math.{bit_and, bit_or, wrapping_add, wrapping_mul, wrapping_shl, wrapping_shr};
+use builtin.mem.{align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of};
+use std.collections.Vec;
+use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
+use std.os.linux;
+use std.prelude.*;
+use sys.{
+    EAGAIN,
+    ECANCELED,
+    EFD_CLOEXEC,
+    EFD_NONBLOCK,
+    EINPROGRESS,
+    EINTR,
+    EINVAL,
+    ENOSYS,
+    EPERM,
+    ETIME,
+    IORING_CQE_BUFFER_SHIFT,
+    IORING_CQE_F_BUFFER,
+    IORING_ENTER_EXT_ARG,
+    IORING_ENTER_GETEVENTS,
+    IORING_FEAT_SINGLE_MMAP,
+    IORING_OFF_CQ_RING,
+    IORING_OFF_SQES,
+    IORING_OFF_SQ_RING,
+    IORING_OP_ACCEPT,
+    IORING_OP_ASYNC_CANCEL,
+    IORING_OP_CONNECT,
+    IORING_OP_POLL_ADD,
+    IORING_OP_RECV,
+    IORING_OP_SEND,
+    IORING_OP_WRITEV,
+    IORING_REGISTER_PBUF_RING,
+    IORING_SETUP_DEFER_TASKRUN,
+    IORING_SETUP_SINGLE_ISSUER,
+    IOSQE_BUFFER_SELECT,
+    IoUringBuf,
+    IoUringBufReg,
+    IoUringCqe,
+    IoUringGetEventsArg,
+    IoUringParams,
+    IoUringSqe,
+    KernelTimespec,
+    UringErr,
+};
+
+const ORDER_ACQUIRE: u8 = 1u8;
+const ORDER_RELEASE: u8 = 2u8;
+
+pub const OP_ACCEPT: u8 = 1u8;
+pub const OP_RECV: u8 = 2u8;
+pub const OP_SEND: u8 = 3u8;
+pub const OP_WRITEV: u8 = 4u8;
+pub const OP_CONNECT: u8 = 5u8;
+pub const OP_POLL_READ: u8 = 6u8;
+pub const OP_POLL_WRITE: u8 = 7u8;
+pub const OP_RECV_PBUF: u8 = 8u8;
+
+const NO_SLOT: usize = 0usize -% 1usize;
+const EVENTFD_USER_DATA: u64 = 0u64 -% 2u64;
+const CANCEL_OP_USER_DATA: u64 = 0u64 -% 3u64;
+
+const PBUF_BGID: u16 = 0u16;
+const PBUF_RING_ENTRIES: u32 = 256u32;
+const PBUF_RING_MASK: u32 = 255u32;
+const PBUF_SLOT_BYTES: usize = 4096usize;
+
+pub enum IoBackendKind {
+    io_uring,
+    epoll,
+}
+
+derive Clone, Copy, Eq, Debug for IoBackendKind;
+
+-- ── Low-Level Helpers ────────────────────────────────────────────────────────
+
+fn encode_token(slot_idx: usize, gen: u32) -> u64 {
+    let lo = bit_and(slot_idx.as(u64) + 1u64, 4294967295u64);
+    let hi = wrapping_shl(gen.as(u64), 32u32);
+    bit_or(hi, lo)
+}
+
+fn decode_slot(token: u64) -> usize {
+    let lo = bit_and(token, 4294967295u64);
+    if lo == 0u64 {
+        return NO_SLOT;
+    }
+    (lo - 1u64).as(usize)
+}
+
+fn decode_gen(token: u64) -> u32 {
+    wrapping_shr(token, 32u32)'bitvec[0..32].as(u32)
+}
+
+-- ── Stack-Resident IoWaitNode (Zero Heap Allocations per I/O Op) ─────────────
+
+pub struct IoWaitNode {
+    wnode: SyncWaitNode,
+    result: i64,
+    cqe_flags: u32,
+    op_kind: u8,
+    completed: bool,
+    cancelled: bool,
+    fd: i32,
+    buf_addr: usize,
+    buf_len: usize,
+    aux_addr: usize,
+    aux_len: usize,
+    token: u64,
+}
+
+impl IoWaitNode {
+    pub fn new(
+        op_kind: u8,
+        fd: i32,
+        buf_addr: usize,
+        buf_len: usize,
+        aux_addr: usize,
+        aux_len: usize,
+    ) -> Self {
+        IoWaitNode {
+            wnode: SyncWaitNode.new(0),
+            result: 0,
+            cqe_flags: 0u32,
+            op_kind: op_kind,
+            completed: false,
+            cancelled: false,
+            fd: fd,
+            buf_addr: buf_addr,
+            buf_len: buf_len,
+            aux_addr: aux_addr,
+            aux_len: aux_len,
+            token: 0u64,
+        }
+    }
+
+    pub fn wnode_addr(*self) -> usize {
+        unsafe { ptr_addr(self.wnode) }
+    }
+
+    pub pure fn result(self) -> i64 { self.result }
+    pub pure fn cqe_flags(self) -> u32 { self.cqe_flags }
+    pub pure fn is_completed(self) -> bool { self.completed }
+
+    pub pure fn pbuf_id(self) -> ?u16 {
+        if bit_and(self.cqe_flags, IORING_CQE_F_BUFFER) != 0u32 {
+            wrapping_shr(self.cqe_flags, IORING_CQE_BUFFER_SHIFT)'bitvec[0..16].as(u16)
+        } else {
+            null
+        }
+    }
+}
+
+-- ── Generational Waiter Table ────────────────────────────────────────────────
+
+struct WaiterSlot {
+    generation: u32,
+    active: bool,
+    is_write: bool,
+    fd: i32,
+    node_addr: usize,
+    next_free: usize,
+}
+
+-- ── Provided Buffer Ring (`IORING_REGISTER_PBUF_RING`) ───────────────────────
+
+struct ProvidedBufRing {
+    ring_addr: usize,
+    ring_bytes: usize,
+    slab_addr: usize,
+    slab_bytes: usize,
+    tail: u16,
+    registered: bool,
+}
+
+impl ProvidedBufRing {
+    fn empty() -> Self {
+        ProvidedBufRing {
+            ring_addr: 0,
+            ring_bytes: 0,
+            slab_addr: 0,
+            slab_bytes: 0,
+            tail: 0u16,
+            registered: false,
+        }
+    }
+
+    fn init_and_register(ring_fd: i32) -> Self {
+        let ring_bytes = 4096usize; -- 256 * 16B = 4096B (exact 1 page)
+        let slab_bytes = wrapping_mul(PBUF_RING_ENTRIES.as(usize), PBUF_SLOT_BYTES);
+        let prot = bit_or(linux.PROT_READ, linux.PROT_WRITE);
+        let flags = bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS);
+
+        let r_addr = unsafe { linux.mmap(0, ring_bytes, prot, flags, -1, 0) };
+        if linux.is_syscall_err(r_addr) or r_addr <= 0 {
+            return Self.empty();
+        }
+        let s_addr = unsafe { linux.mmap(0, slab_bytes, prot, flags, -1, 0) };
+        if linux.is_syscall_err(s_addr) or s_addr <= 0 {
+            let _ = unsafe { linux.munmap(r_addr.as(usize), ring_bytes) };
+            return Self.empty();
+        }
+
+        let reg = IoUringBufReg.new(r_addr.as(u64), PBUF_RING_ENTRIES, PBUF_BGID);
+        let rc = unsafe {
+            linux.io_uring_register(
+                ring_fd.as(u32),
+                IORING_REGISTER_PBUF_RING,
+                ptr_addr(reg.ref),
+                1u32,
+            )
+        };
+        if linux.is_syscall_err(rc) {
+            let _ = unsafe { linux.munmap(s_addr.as(usize), slab_bytes) };
+            let _ = unsafe { linux.munmap(r_addr.as(usize), ring_bytes) };
+            return Self.empty();
+        }
+
+        -- Populate all 256 buffer descriptors and publish tail = 256.
+        let r_base = r_addr.as(usize);
+        let s_base = s_addr.as(usize);
+        var i: u32 = 0u32;
+        while i < PBUF_RING_ENTRIES {
+            let buf_addr = wrapping_add(s_base, wrapping_mul(i.as(usize), PBUF_SLOT_BYTES));
+            let entry = IoUringBuf.new(buf_addr.as(u64), PBUF_SLOT_BYTES.as(u32), i.as(u16));
+            let desc_addr = wrapping_add(r_base, wrapping_mul(i.as(usize), 16usize));
+            unsafe {
+                raw_write(desc_addr, entry);
+            }
+            i += 1u32;
+        }
+        -- Tail lives at byte offset 14 of the ring page (atomic u16 release store).
+        let tail_ptr = unsafe { raw_ptr(u16, wrapping_add(r_base, 14usize)) };
+        unsafe {
+            atomic_store(tail_ptr, PBUF_RING_ENTRIES.as(u16), ORDER_RELEASE);
+        }
+
+        ProvidedBufRing {
+            ring_addr: r_base,
+            ring_bytes: ring_bytes,
+            slab_addr: s_base,
+            slab_bytes: slab_bytes,
+            tail: PBUF_RING_ENTRIES.as(u16),
+            registered: true,
+        }
+    }
+
+    fn buf_addr(*self, bid: u16) -> usize {
+        if not self.registered.* or bid.as(u32) >= PBUF_RING_ENTRIES {
+            return 0;
+        }
+        wrapping_add(self.slab_addr.*, wrapping_mul(bid.as(usize), PBUF_SLOT_BYTES))
+    }
+
+    fn recycle(*self, bid: u16) {
+        if not self.registered.* or bid.as(u32) >= PBUF_RING_ENTRIES {
+            return;
+        }
+        let idx = bit_and(self.tail.*.as(u32), PBUF_RING_MASK);
+        let b_addr = wrapping_add(self.slab_addr.*, wrapping_mul(bid.as(usize), PBUF_SLOT_BYTES));
+        let desc_addr = wrapping_add(self.ring_addr.*, wrapping_mul(idx.as(usize), 16usize));
+        let entry = IoUringBuf.new(b_addr.as(u64), PBUF_SLOT_BYTES.as(u32), bid);
+        unsafe {
+            raw_write(desc_addr, entry);
+        }
+        let next_tail = self.tail.* +% 1u16;
+        self.tail.* = next_tail;
+        let tail_ptr = unsafe { raw_ptr(u16, wrapping_add(self.ring_addr.*, 14usize)) };
+        unsafe {
+            atomic_store(tail_ptr, next_tail, ORDER_RELEASE);
+        }
+    }
+
+    fn destroy(*self) {
+        if self.slab_addr.* != 0 {
+            let _ = unsafe { linux.munmap(self.slab_addr.*, self.slab_bytes.*) };
+            self.slab_addr.* = 0;
+        }
+        if self.ring_addr.* != 0 {
+            let _ = unsafe { linux.munmap(self.ring_addr.*, self.ring_bytes.*) };
+            self.ring_addr.* = 0;
+        }
+        self.registered.* = false;
+    }
+}
+
+-- ── Linux io_uring Engine ────────────────────────────────────────────────────
+
+struct IoUringEngine {
+    ring_fd: i32,
+    sq_ring_addr: usize,
+    sq_ring_bytes: usize,
+    cq_ring_addr: usize,
+    cq_ring_bytes: usize,
+    single_mmap: bool,
+    sqes_addr: usize,
+    sqes_bytes: usize,
+
+    sq_head_addr: usize,
+    sq_tail_addr: usize,
+    sq_mask: u32,
+    sq_entries: u32,
+    sq_array_addr: usize,
+    sq_local_tail: u32,
+    pending_submit: u32,
+
+    cq_head_addr: usize,
+    cq_tail_addr: usize,
+    cq_mask: u32,
+    cqes_addr: usize,
+
+    pbuf: ProvidedBufRing,
+    eventfd_armed: bool,
+}
+
+impl IoUringEngine {
+    fn empty() -> Self {
+        IoUringEngine {
+            ring_fd: -1,
+            sq_ring_addr: 0,
+            sq_ring_bytes: 0,
+            cq_ring_addr: 0,
+            cq_ring_bytes: 0,
+            single_mmap: false,
+            sqes_addr: 0,
+            sqes_bytes: 0,
+            sq_head_addr: 0,
+            sq_tail_addr: 0,
+            sq_mask: 0u32,
+            sq_entries: 0u32,
+            sq_array_addr: 0,
+            sq_local_tail: 0u32,
+            pending_submit: 0u32,
+            cq_head_addr: 0,
+            cq_tail_addr: 0,
+            cq_mask: 0u32,
+            cqes_addr: 0,
+            pbuf: ProvidedBufRing.empty(),
+            eventfd_armed: false,
+        }
+    }
+
+    fn try_setup(entries: u32) -> !UringErr Self {
+        var params = IoUringParams.zeroed(bit_or(IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_DEFER_TASKRUN));
+        var fd = unsafe { linux.io_uring_setup(entries, ptr_addr(params.ref)) };
+        if fd == (0 - EINVAL) {
+            -- Older Linux kernel without SINGLE_ISSUER / DEFER_TASKRUN: retry with default flags.
+            params = IoUringParams.zeroed(0u32);
+            fd = unsafe { linux.io_uring_setup(entries, ptr_addr(params.ref)) };
+        }
+        if linux.is_syscall_err(fd) {
+            let errno = 0 - fd;
+            if errno == EPERM or errno == ENOSYS or errno == 13 {
+                return error UringErr.IoUringUnavailable;
+            }
+            return error UringErr.SetupFailed(errno);
+        }
+
+        let ring_fd = fd.as(i32);
+        let sq_off = params.sq_off();
+        let cq_off = params.cq_off();
+        let sq_sz = sq_off.array().as(usize) + wrapping_mul(params.sq_entries().as(usize), 4usize);
+        let cq_sz = cq_off.cqes().as(usize) + wrapping_mul(params.cq_entries().as(usize), 16usize);
+        let single_mmap = bit_and(params.features(), IORING_FEAT_SINGLE_MMAP) != 0u32;
+        let sq_map_sz = if single_mmap and cq_sz > sq_sz { cq_sz } else { sq_sz };
+
+        let prot = bit_or(linux.PROT_READ, linux.PROT_WRITE);
+        let mflags = bit_or(linux.MAP_SHARED, 32768); -- MAP_SHARED | MAP_POPULATE
+        let sq_ptr = unsafe { linux.mmap(0, sq_map_sz, prot, mflags, ring_fd, IORING_OFF_SQ_RING) };
+        if linux.is_syscall_err(sq_ptr) {
+            let _ = linux.close(ring_fd);
+            return error UringErr.MmapFailed(0 - sq_ptr);
+        }
+
+        let cq_ptr = if single_mmap {
+            sq_ptr
+        } else {
+            let p = unsafe { linux.mmap(0, cq_sz, prot, mflags, ring_fd, IORING_OFF_CQ_RING) };
+            if linux.is_syscall_err(p) {
+                let _ = unsafe { linux.munmap(sq_ptr.as(usize), sq_map_sz) };
+                let _ = linux.close(ring_fd);
+                return error UringErr.MmapFailed(0 - p);
+            }
+            p
+        };
+
+        let sqes_sz = wrapping_mul(params.sq_entries().as(usize), 64usize);
+        let sqes_ptr = unsafe { linux.mmap(0, sqes_sz, prot, mflags, ring_fd, IORING_OFF_SQES) };
+        if linux.is_syscall_err(sqes_ptr) {
+            if not single_mmap {
+                let _ = unsafe { linux.munmap(cq_ptr.as(usize), cq_sz) };
+            }
+            let _ = unsafe { linux.munmap(sq_ptr.as(usize), sq_map_sz) };
+            let _ = linux.close(ring_fd);
+            return error UringErr.MmapFailed(0 - sqes_ptr);
+        }
+
+        let sq_base = sq_ptr.as(usize);
+        let cq_base = cq_ptr.as(usize);
+        let sq_mask = unsafe { raw_read(u32, wrapping_add(sq_base, sq_off.ring_mask().as(usize))) };
+        let sq_ents = unsafe { raw_read(u32, wrapping_add(sq_base, sq_off.ring_entries().as(usize))) };
+        let cq_mask = unsafe { raw_read(u32, wrapping_add(cq_base, cq_off.ring_mask().as(usize))) };
+        let sq_tail_addr = wrapping_add(sq_base, sq_off.tail().as(usize));
+        let init_tail = unsafe { raw_read(u32, sq_tail_addr) };
+
+        let pbuf = ProvidedBufRing.init_and_register(ring_fd);
+
+        IoUringEngine {
+            ring_fd: ring_fd,
+            sq_ring_addr: sq_base,
+            sq_ring_bytes: sq_map_sz,
+            cq_ring_addr: cq_base,
+            cq_ring_bytes: cq_sz,
+            single_mmap: single_mmap,
+            sqes_addr: sqes_ptr.as(usize),
+            sqes_bytes: sqes_sz,
+            sq_head_addr: wrapping_add(sq_base, sq_off.head().as(usize)),
+            sq_tail_addr: sq_tail_addr,
+            sq_mask: sq_mask,
+            sq_entries: sq_ents,
+            sq_array_addr: wrapping_add(sq_base, sq_off.array().as(usize)),
+            sq_local_tail: init_tail,
+            pending_submit: 0u32,
+            cq_head_addr: wrapping_add(cq_base, cq_off.head().as(usize)),
+            cq_tail_addr: wrapping_add(cq_base, cq_off.tail().as(usize)),
+            cq_mask: cq_mask,
+            cqes_addr: wrapping_add(cq_base, cq_off.cqes().as(usize)),
+            pbuf: pbuf,
+            eventfd_armed: false,
+        }
+    }
+
+    fn flush_sq_tail(*self) -> u32 {
+        let to_submit = self.pending_submit.*;
+        if to_submit > 0u32 {
+            let tail_ptr = unsafe { raw_ptr(u32, self.sq_tail_addr.*) };
+            unsafe {
+                atomic_store(tail_ptr, self.sq_local_tail.*, ORDER_RELEASE);
+            }
+            self.pending_submit.* = 0u32;
+        }
+        to_submit
+    }
+
+    fn push_sqe(*self, sqe: IoUringSqe) -> bool {
+        let head_ptr = unsafe { raw_ptr(u32, self.sq_head_addr.*) };
+        let head = unsafe { atomic_load(head_ptr, ORDER_ACQUIRE) };
+        let used = self.sq_local_tail.* -% head;
+        if used >= self.sq_entries.* {
+            -- Ring full: flush currently queued SQEs into kernel once to make room.
+            let n = self.flush_sq_tail();
+            if n > 0u32 {
+                let _ = unsafe { linux.io_uring_enter(self.ring_fd.*.as(u32), n, 0u32, 0u32, 0, 0) };
+            }
+            let head2 = unsafe { atomic_load(head_ptr, ORDER_ACQUIRE) };
+            if (self.sq_local_tail.* -% head2) >= self.sq_entries.* {
+                return false;
+            }
+        }
+        let idx = bit_and(self.sq_local_tail.*, self.sq_mask.*);
+        let sqe_addr = wrapping_add(self.sqes_addr.*, wrapping_mul(idx.as(usize), 64usize));
+        unsafe {
+            raw_write(sqe_addr, sqe);
+        }
+        let arr_addr = wrapping_add(self.sq_array_addr.*, wrapping_mul(idx.as(usize), 4usize));
+        unsafe {
+            raw_write(arr_addr, idx);
+        }
+        self.sq_local_tail.* = self.sq_local_tail.* +% 1u32;
+        self.pending_submit.* += 1u32;
+        true
+    }
+
+    fn arm_eventfd(*self, efd: i32) {
+        if self.eventfd_armed.* or efd < 0 {
+            return;
+        }
+        var sqe = IoUringSqe.zeroed();
+        sqe.set_opcode(IORING_OP_POLL_ADD);
+        sqe.set_fd(efd);
+        sqe.set_op_flags(linux.EPOLLIN);
+        sqe.set_user_data(EVENTFD_USER_DATA);
+        if self.push_sqe(sqe) {
+            self.eventfd_armed.* = true;
+        }
+    }
+
+    fn submit_and_wait(*self, min_complete: u32, max_wait_ns: u64) {
+        let to_submit = self.flush_sq_tail();
+        if min_complete == 0u32 {
+            if to_submit > 0u32 {
+                let _ = unsafe {
+                    linux.io_uring_enter(self.ring_fd.*.as(u32), to_submit, 0u32, 0u32, 0, 0)
+                };
+            }
+            return;
+        }
+        if max_wait_ns == (0u64 -% 1u64) {
+            let _ = unsafe {
+                linux.io_uring_enter(
+                    self.ring_fd.*.as(u32),
+                    to_submit,
+                    min_complete,
+                    IORING_ENTER_GETEVENTS,
+                    0,
+                    0,
+                )
+            };
+        } else {
+            var ts = KernelTimespec.from_nanos(max_wait_ns);
+            var ext = IoUringGetEventsArg.with_timeout(unsafe { ptr_addr(ts.ref) }.as(u64));
+            let _ = unsafe {
+                linux.io_uring_enter(
+                    self.ring_fd.*.as(u32),
+                    to_submit,
+                    min_complete,
+                    bit_or(IORING_ENTER_GETEVENTS, IORING_ENTER_EXT_ARG),
+                    unsafe { ptr_addr(ext.ref) },
+                    size_of(IoUringGetEventsArg),
+                )
+            };
+        }
+    }
+
+    fn pop_cqe(*self) -> ?IoUringCqe {
+        let head_ptr = unsafe { raw_ptr(u32, self.cq_head_addr.*) };
+        let tail_ptr = unsafe { raw_ptr(u32, self.cq_tail_addr.*) };
+        let head = unsafe { raw_read(u32, self.cq_head_addr.*) };
+        let tail = unsafe { atomic_load(tail_ptr, ORDER_ACQUIRE) };
+        if head == tail {
+            return null;
+        }
+        let idx = bit_and(head, self.cq_mask.*);
+        let cqe_addr = wrapping_add(self.cqes_addr.*, wrapping_mul(idx.as(usize), 16usize));
+        let cqe = unsafe { raw_read(IoUringCqe, cqe_addr) };
+        unsafe {
+            atomic_store(head_ptr, head +% 1u32, ORDER_RELEASE);
+        }
+        cqe
+    }
+
+    fn destroy(*self) {
+        self.pbuf.destroy();
+        if self.sqes_addr.* != 0 {
+            let _ = unsafe { linux.munmap(self.sqes_addr.*, self.sqes_bytes.*) };
+            self.sqes_addr.* = 0;
+        }
+        if not self.single_mmap.* and self.cq_ring_addr.* != 0 {
+            let _ = unsafe { linux.munmap(self.cq_ring_addr.*, self.cq_ring_bytes.*) };
+            self.cq_ring_addr.* = 0;
+        }
+        if self.sq_ring_addr.* != 0 {
+            let _ = unsafe { linux.munmap(self.sq_ring_addr.*, self.sq_ring_bytes.*) };
+            self.sq_ring_addr.* = 0;
+        }
+        if self.ring_fd.* >= 0 {
+            let _ = linux.close(self.ring_fd.*);
+            self.ring_fd.* = -1;
+        }
+    }
+}
+
+-- ── Edge-Triggered Epoll Fallback Engine ─────────────────────────────────────
+
+struct EpollFdInterest {
+    fd: i32,
+    read_token: u64,
+    write_token: u64,
+}
+
+derive Clone, Copy for EpollFdInterest;
+
+struct EpollEngine {
+    epfd: i32,
+    fd_interests: Vec<EpollFdInterest>,
+}
+
+impl EpollEngine {
+    fn empty() -> Self {
+        EpollEngine {
+            epfd: -1,
+            fd_interests: Vec<EpollFdInterest>.new(),
+        }
+    }
+
+    fn setup(event_fd: i32) -> !UringErr Self {
+        let ep = linux.epoll_create1(linux.EPOLL_CLOEXEC);
+        if linux.is_syscall_err(ep) {
+            return error UringErr.SetupFailed(0 - ep);
+        }
+        let epfd = ep.as(i32);
+        if event_fd >= 0 {
+            let ev = linux.EpollEvent.new(bit_or(linux.EPOLLIN, linux.EPOLLET), EVENTFD_USER_DATA);
+            let _ = unsafe {
+                linux.epoll_ctl(epfd, linux.EPOLL_CTL_ADD, event_fd, ptr_addr(ev.ref))
+            };
+        }
+        EpollEngine {
+            epfd: epfd,
+            fd_interests: Vec<EpollFdInterest>.new(),
+        }
+    }
+
+    fn find_fd_idx(*self, fd: i32) -> ?usize {
+        var i: usize = 0;
+        let n = self.fd_interests.len();
+        while i < n {
+            if self.fd_interests[i].fd.* == fd {
+                return i;
+            }
+            i += 1;
+        }
+        null
+    }
+
+    fn register_interest(*self, fd: i32, is_write: bool, token: u64) {
+        self.find_fd_idx(fd) match {
+            idx? => {
+                if is_write {
+                    self.fd_interests[idx].write_token.* = token;
+                } else {
+                    self.fd_interests[idx].read_token.* = token;
+                }
+                var mask: u32 = bit_or(linux.EPOLLET, bit_or(linux.EPOLLERR, linux.EPOLLHUP));
+                if self.fd_interests[idx].read_token.* != 0u64 {
+                    mask = bit_or(mask, linux.EPOLLIN);
+                }
+                if self.fd_interests[idx].write_token.* != 0u64 {
+                    mask = bit_or(mask, linux.EPOLLOUT);
+                }
+                let ev = linux.EpollEvent.new(mask, fd.as(u64));
+                let rc = unsafe {
+                    linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_MOD, fd, ptr_addr(ev.ref))
+                };
+                if linux.is_syscall_err(rc) {
+                    let _ = unsafe {
+                        linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_ADD, fd, ptr_addr(ev.ref))
+                    };
+                }
+            },
+            null => {
+                let rt = if is_write { 0u64 } else { token };
+                let wt = if is_write { token } else { 0u64 };
+                self.fd_interests.push(EpollFdInterest {
+                    fd: fd,
+                    read_token: rt,
+                    write_token: wt,
+                })! {
+                    _ => builtin.control.runtime_abort(),
+                };
+                var mask: u32 = bit_or(linux.EPOLLET, bit_or(linux.EPOLLERR, linux.EPOLLHUP));
+                if is_write {
+                    mask = bit_or(mask, linux.EPOLLOUT);
+                } else {
+                    mask = bit_or(mask, linux.EPOLLIN);
+                }
+                let ev = linux.EpollEvent.new(mask, fd.as(u64));
+                let rc = unsafe {
+                    linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_ADD, fd, ptr_addr(ev.ref))
+                };
+                if linux.is_syscall_err(rc) {
+                    let _ = unsafe {
+                        linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_MOD, fd, ptr_addr(ev.ref))
+                    };
+                }
+            },
+        }
+    }
+
+    fn clear_interest(*self, fd: i32, is_write: bool, token: u64) {
+        self.find_fd_idx(fd) match {
+            idx? => {
+                if is_write {
+                    if self.fd_interests[idx].write_token.* == token {
+                        self.fd_interests[idx].write_token.* = 0u64;
+                    }
+                } else {
+                    if self.fd_interests[idx].read_token.* == token {
+                        self.fd_interests[idx].read_token.* = 0u64;
+                    }
+                }
+                let rt = self.fd_interests[idx].read_token.*;
+                let wt = self.fd_interests[idx].write_token.*;
+                if rt == 0u64 and wt == 0u64 {
+                    let _ = unsafe { linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_DEL, fd, 0) };
+                    let last = self.fd_interests.len() - 1;
+                    if idx != last {
+                        self.fd_interests[idx].* = self.fd_interests[last].*;
+                    }
+                    let _ = self.fd_interests.pop();
+                } else {
+                    var mask: u32 = bit_or(linux.EPOLLET, bit_or(linux.EPOLLERR, linux.EPOLLHUP));
+                    if rt != 0u64 {
+                        mask = bit_or(mask, linux.EPOLLIN);
+                    }
+                    if wt != 0u64 {
+                        mask = bit_or(mask, linux.EPOLLOUT);
+                    }
+                    let ev = linux.EpollEvent.new(mask, fd.as(u64));
+                    let _ = unsafe {
+                        linux.epoll_ctl(self.epfd.*, linux.EPOLL_CTL_MOD, fd, ptr_addr(ev.ref))
+                    };
+                }
+            },
+            null => {},
+        }
+    }
+
+    fn destroy(*self) {
+        if self.epfd.* >= 0 {
+            let _ = linux.close(self.epfd.*);
+            self.epfd.* = -1;
+        }
+    }
+}
+
+-- ── Nonblocking Direct Syscall Execution (Epoll Fallback Fast Path) ──────────
+
+fn try_nonblocking_op(node: *IoWaitNode) -> ?i64 {
+    let op = node.op_kind.*;
+    let fd = node.fd.*;
+    if op == OP_ACCEPT {
+        let rc = unsafe {
+            linux.accept4(
+                fd,
+                node.aux_addr.*,
+                node.aux_len.*,
+                bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC),
+            )
+        };
+        if rc == (0 - EAGAIN) or rc == (0 - EINTR) {
+            return null;
+        }
+        return rc;
+    }
+    if op == OP_RECV or op == OP_RECV_PBUF {
+        let rc = unsafe {
+            linux.recvfrom(fd, node.buf_addr.*, node.buf_len.*, linux.MSG_NOSIGNAL, 0, 0)
+        };
+        if rc == (0 - EAGAIN) or rc == (0 - EINTR) {
+            return null;
+        }
+        return rc;
+    }
+    if op == OP_SEND {
+        let rc = unsafe {
+            linux.sendto(fd, node.buf_addr.*, node.buf_len.*, linux.MSG_NOSIGNAL, 0, 0u32)
+        };
+        if rc == (0 - EAGAIN) or rc == (0 - EINTR) {
+            return null;
+        }
+        return rc;
+    }
+    if op == OP_WRITEV {
+        let rc = unsafe { linux.writev(fd, node.buf_addr.*, node.buf_len.*.as(i32)) };
+        if rc == (0 - EAGAIN) or rc == (0 - EINTR) {
+            return null;
+        }
+        return rc;
+    }
+    if op == OP_CONNECT {
+        -- Check SO_ERROR after connect completion / initial attempt.
+        var so_err: i32 = 0;
+        var optlen: u32 = 4u32;
+        let grc = unsafe {
+            linux.getsockopt(
+                fd,
+                linux.SOL_SOCKET,
+                linux.SO_ERROR,
+                ptr_addr(so_err.ref),
+                ptr_addr(optlen.ref),
+            )
+        };
+        if linux.is_syscall_err(grc) {
+            return grc;
+        }
+        if so_err != 0 {
+            return 0 - so_err.as(i64);
+        }
+        return 0;
+    }
+    0
+}
+
+fn op_is_write(op_kind: u8) -> bool {
+    op_kind == OP_SEND or op_kind == OP_WRITEV or op_kind == OP_CONNECT or op_kind == OP_POLL_WRITE
+}
+
+-- ── Unified IoReactor ────────────────────────────────────────────────────────
+
+pub struct IoReactor {
+    backend: IoBackendKind,
+    uring: IoUringEngine,
+    epoll: EpollEngine,
+    event_fd: i32,
+    waiters: Vec<WaiterSlot>,
+    free_head: usize,
+    active_ops: usize,
+    total_submitted: u64,
+    total_completed: u64,
+    total_cancelled: u64,
+    cross_core_wakes: u64,
+}
+
+impl IoReactor {
+    pub fn new(ring_entries: u32, force_epoll: bool) -> !UringErr Self {
+        let efd_raw = linux.eventfd2(0u32, bit_or(EFD_NONBLOCK, EFD_CLOEXEC));
+        let event_fd = if linux.is_syscall_err(efd_raw) { -1 } else { efd_raw.as(i32) };
+
+        if not force_epoll {
+            IoUringEngine.try_setup(ring_entries) match {
+                eng! => {
+                    var e = eng;
+                    e.arm_eventfd(event_fd);
+                    return IoReactor {
+                        backend: IoBackendKind.io_uring,
+                        uring: e,
+                        epoll: EpollEngine.empty(),
+                        event_fd: event_fd,
+                        waiters: Vec<WaiterSlot>.new(),
+                        free_head: NO_SLOT,
+                        active_ops: 0,
+                        total_submitted: 0u64,
+                        total_completed: 0u64,
+                        total_cancelled: 0u64,
+                        cross_core_wakes: 0u64,
+                    };
+                },
+                error UringErr.IoUringUnavailable => {
+                    -- Automatic transparent fallback to edge-triggered epoll.
+                },
+                error e => {
+                    if event_fd >= 0 {
+                        let _ = linux.close(event_fd);
+                    }
+                    return error e;
+                },
+            }
+        }
+
+        let ep = EpollEngine.setup(event_fd)! {
+            e => {
+                if event_fd >= 0 {
+                    let _ = linux.close(event_fd);
+                }
+                return error e;
+            },
+        };
+        IoReactor {
+            backend: IoBackendKind.epoll,
+            uring: IoUringEngine.empty(),
+            epoll: ep,
+            event_fd: event_fd,
+            waiters: Vec<WaiterSlot>.new(),
+            free_head: NO_SLOT,
+            active_ops: 0,
+            total_submitted: 0u64,
+            total_completed: 0u64,
+            total_cancelled: 0u64,
+            cross_core_wakes: 0u64,
+        }
+    }
+
+    pub fn backend(*self) -> IoBackendKind { self.backend.* }
+    pub fn event_fd(*self) -> i32 { self.event_fd.* }
+    pub fn active_ops(*self) -> usize { self.active_ops.* }
+    pub fn total_submitted(*self) -> u64 { self.total_submitted.* }
+    pub fn total_completed(*self) -> u64 { self.total_completed.* }
+    pub fn total_cancelled(*self) -> u64 { self.total_cancelled.* }
+    pub fn cross_core_wakes(*self) -> u64 { self.cross_core_wakes.* }
+    pub fn has_pbuf_ring(*self) -> bool { self.uring.pbuf.registered.* }
+
+    pub fn pbuf_addr(*self, bid: u16) -> usize {
+        self.uring.pbuf.buf_addr(bid)
+    }
+
+    pub fn pbuf_recycle(*self, bid: u16) {
+        self.uring.pbuf.recycle(bid);
+    }
+
+    fn alloc_waiter_slot(*self, fd: i32, is_write: bool, node_addr: usize) -> u64 {
+        if self.free_head.* != NO_SLOT {
+            let idx = self.free_head.*;
+            self.free_head.* = self.waiters[idx].next_free.*;
+            self.waiters[idx].active.* = true;
+            self.waiters[idx].is_write.* = is_write;
+            self.waiters[idx].fd.* = fd;
+            self.waiters[idx].node_addr.* = node_addr;
+            self.waiters[idx].next_free.* = NO_SLOT;
+            self.active_ops.* += 1;
+            return encode_token(idx, self.waiters[idx].generation.*);
+        }
+        let idx = self.waiters.len();
+        self.waiters.push(WaiterSlot {
+            generation: 1u32,
+            active: true,
+            is_write: is_write,
+            fd: fd,
+            node_addr: node_addr,
+            next_free: NO_SLOT,
+        })! {
+            _ => builtin.control.runtime_abort(),
+        };
+        self.active_ops.* += 1;
+        encode_token(idx, 1u32)
+    }
+
+    fn release_waiter_slot(*self, token: u64) -> usize {
+        let idx = decode_slot(token);
+        if idx == NO_SLOT or idx >= self.waiters.len() {
+            return 0;
+        }
+        if not self.waiters[idx].active.* or self.waiters[idx].generation.* != decode_gen(token) {
+            return 0;
+        }
+        let node_addr = self.waiters[idx].node_addr.*;
+        let next_gen = if self.waiters[idx].generation.* == 4294967295u32 {
+            1u32
+        } else {
+            self.waiters[idx].generation.* + 1u32
+        };
+        self.waiters[idx].generation.* = next_gen;
+        self.waiters[idx].active.* = false;
+        self.waiters[idx].node_addr.* = 0;
+        self.waiters[idx].next_free.* = self.free_head.*;
+        self.free_head.* = idx;
+        if self.active_ops.* > 0 {
+            self.active_ops.* -= 1;
+        }
+        node_addr
+    }
+
+    {-
+        Submit an I/O operation described by stack-resident `node`.
+        Returns `true` if the operation already completed inline (fast path,
+        caller does not need to suspend), or `false` if it was queued with the
+        kernel and caller should park on `node.wnode`.
+    -}
+    pub fn submit_op(*self, node: *IoWaitNode) -> bool {
+        self.total_submitted.* += 1u64;
+        let op = node.op_kind.*;
+        let fd = node.fd.*;
+        let is_write = op_is_write(op);
+
+        self.backend.* match {
+            IoBackendKind.io_uring => {
+                let token = self.alloc_waiter_slot(fd, is_write, unsafe { ptr_addr(node) });
+                node.token.* = token;
+                var sqe = IoUringSqe.zeroed();
+                sqe.set_fd(fd);
+                sqe.set_user_data(token);
+                if op == OP_ACCEPT {
+                    sqe.set_opcode(IORING_OP_ACCEPT);
+                    sqe.set_addr(node.aux_addr.*.as(u64));
+                    sqe.set_off(node.aux_len.*.as(u64));
+                    sqe.set_op_flags(bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC).as(u32));
+                } else if op == OP_RECV {
+                    sqe.set_opcode(IORING_OP_RECV);
+                    sqe.set_addr(node.buf_addr.*.as(u64));
+                    sqe.set_len(node.buf_len.*.as(u32));
+                    sqe.set_op_flags(linux.MSG_NOSIGNAL.as(u32));
+                } else if op == OP_RECV_PBUF {
+                    sqe.set_opcode(IORING_OP_RECV);
+                    if self.uring.pbuf.registered.* {
+                        sqe.set_flags(IOSQE_BUFFER_SELECT);
+                        sqe.set_buf_group(PBUF_BGID);
+                        sqe.set_addr(0u64);
+                        sqe.set_len(PBUF_SLOT_BYTES.as(u32));
+                    } else {
+                        sqe.set_addr(node.buf_addr.*.as(u64));
+                        sqe.set_len(node.buf_len.*.as(u32));
+                    }
+                    sqe.set_op_flags(linux.MSG_NOSIGNAL.as(u32));
+                } else if op == OP_SEND {
+                    sqe.set_opcode(IORING_OP_SEND);
+                    sqe.set_addr(node.buf_addr.*.as(u64));
+                    sqe.set_len(node.buf_len.*.as(u32));
+                    sqe.set_op_flags(linux.MSG_NOSIGNAL.as(u32));
+                } else if op == OP_WRITEV {
+                    sqe.set_opcode(IORING_OP_WRITEV);
+                    sqe.set_addr(node.buf_addr.*.as(u64));
+                    sqe.set_len(node.buf_len.*.as(u32));
+                } else if op == OP_CONNECT {
+                    sqe.set_opcode(IORING_OP_CONNECT);
+                    sqe.set_addr(node.aux_addr.*.as(u64));
+                    sqe.set_off(node.aux_len.*.as(u64));
+                } else {
+                    sqe.set_opcode(IORING_OP_POLL_ADD);
+                    sqe.set_op_flags(if is_write { linux.EPOLLOUT } else { linux.EPOLLIN });
+                }
+                if not self.uring.push_sqe(sqe) {
+                    let _ = self.release_waiter_slot(token);
+                    node.token.* = 0u64;
+                    node.result.* = 0 - 12; -- -ENOMEM / ring full
+                    node.completed.* = true;
+                    return true;
+                }
+                false
+            },
+            IoBackendKind.epoll => {
+                -- Fast path: attempt non-blocking syscall directly before arming epoll.
+                if op == OP_CONNECT {
+                    let rc = unsafe {
+                        linux.connect(fd, node.aux_addr.*, node.aux_len.*.as(u32))
+                    };
+                    if rc != (0 - EINPROGRESS) and rc != (0 - EAGAIN) {
+                        node.result.* = rc;
+                        node.completed.* = true;
+                        self.total_completed.* += 1u64;
+                        return true;
+                    }
+                } else if op != OP_POLL_READ and op != OP_POLL_WRITE {
+                    try_nonblocking_op(node) match {
+                        res? => {
+                            node.result.* = res;
+                            node.completed.* = true;
+                            self.total_completed.* += 1u64;
+                            return true;
+                        },
+                        null => {},
+                    }
+                }
+                let token = self.alloc_waiter_slot(fd, is_write, unsafe { ptr_addr(node) });
+                node.token.* = token;
+                self.epoll.register_interest(fd, is_write, token);
+                false
+            },
+        }
+    }
+
+    {-
+        Cancel an in-flight I/O registration (invoked by `IoWaitGuard.drop`
+        during OSDCU cancellation so no dangling pointer to an unwound stack
+        frame ever survives).
+    -}
+    pub fn cancel_op(*self, node: *IoWaitNode) {
+        let token = node.token.*;
+        if token == 0u64 or node.completed.* {
+            return;
+        }
+        node.token.* = 0u64;
+        node.cancelled.* = true;
+        let was_active = self.release_waiter_slot(token);
+        if was_active == 0 {
+            return;
+        }
+        self.total_cancelled.* += 1u64;
+        self.backend.* match {
+            IoBackendKind.io_uring => {
+                var csqe = IoUringSqe.zeroed();
+                csqe.set_opcode(IORING_OP_ASYNC_CANCEL);
+                csqe.set_addr(token);
+                csqe.set_user_data(CANCEL_OP_USER_DATA);
+                let _ = self.uring.push_sqe(csqe);
+                let _ = self.uring.flush_sq_tail();
+            },
+            IoBackendKind.epoll => {
+                self.epoll.clear_interest(node.fd.*, op_is_write(node.op_kind.*), token);
+            },
+        }
+    }
+
+    fn drain_eventfd(*self) {
+        if self.event_fd.* < 0 {
+            return;
+        }
+        var val: u64 = 0u64;
+        let _ = unsafe { linux.read_raw(self.event_fd.*, ptr_addr(val.ref), 8u64) };
+        self.cross_core_wakes.* += 1u64;
+    }
+
+    fn complete_token(*self, token: u64, res: i64, flags: u32) -> bool {
+        let node_addr = self.release_waiter_slot(token);
+        if node_addr == 0 {
+            -- Stale CQE from an already-cancelled operation: recycle PBUF if kernel attached one.
+            if bit_and(flags, IORING_CQE_F_BUFFER) != 0u32 {
+                let bid = wrapping_shr(flags, IORING_CQE_BUFFER_SHIFT)'bitvec[0..16].as(u16);
+                self.uring.pbuf.recycle(bid);
+            }
+            return false;
+        }
+        let node = unsafe { raw_ptr(IoWaitNode, node_addr) };
+        node.token.* = 0u64;
+        node.result.* = res;
+        node.cqe_flags.* = flags;
+        node.completed.* = true;
+        self.total_completed.* += 1u64;
+        let _ = node.wnode.wake();
+        true
+    }
+
+    fn poll_uring(*self, max_wait_ns: u64) -> bool {
+        var woke = false;
+        self.uring.arm_eventfd(self.event_fd.*);
+
+        -- First drain any CQEs already visible in userspace without a syscall.
+        var drained = false;
+        while true {
+            self.uring.pop_cqe() match {
+                cqe? => {
+                    drained = true;
+                    let ud = cqe.user_data();
+                    if ud == EVENTFD_USER_DATA {
+                        self.uring.eventfd_armed.* = false;
+                        self.drain_eventfd();
+                        self.uring.arm_eventfd(self.event_fd.*);
+                        woke = true;
+                    } else if ud != CANCEL_OP_USER_DATA {
+                        if self.complete_token(ud, cqe.res().as(i64), cqe.flags()) {
+                            woke = true;
+                        }
+                    }
+                },
+                null => break,
+            }
+        }
+        if drained {
+            -- Flush any new SQEs non-blockingly and return immediately.
+            self.uring.submit_and_wait(0u32, 0u64);
+            return woke;
+        }
+
+        if self.active_ops.* == 0 and self.event_fd.* < 0 and max_wait_ns == (0u64 -% 1u64) {
+            return false;
+        }
+
+        -- Single batch syscall: submit queued SQEs and wait for >= 1 completion or timeout.
+        let min_c = if max_wait_ns == 0u64 { 0u32 } else { 1u32 };
+        self.uring.submit_and_wait(min_c, max_wait_ns);
+
+        while true {
+            self.uring.pop_cqe() match {
+                cqe? => {
+                    let ud = cqe.user_data();
+                    if ud == EVENTFD_USER_DATA {
+                        self.uring.eventfd_armed.* = false;
+                        self.drain_eventfd();
+                        self.uring.arm_eventfd(self.event_fd.*);
+                        woke = true;
+                    } else if ud != CANCEL_OP_USER_DATA {
+                        if self.complete_token(ud, cqe.res().as(i64), cqe.flags()) {
+                            woke = true;
+                        }
+                    }
+                },
+                null => break,
+            }
+        }
+        woke
+    }
+
+    fn poll_epoll(*self, max_wait_ns: u64) -> bool {
+        if self.active_ops.* == 0 and max_wait_ns == (0u64 -% 1u64) and self.event_fd.* < 0 {
+            return false;
+        }
+        var timeout_ms: i32 = -1;
+        if max_wait_ns == 0u64 {
+            timeout_ms = 0;
+        } else if max_wait_ns != (0u64 -% 1u64) {
+            let ms = (max_wait_ns + 999_999u64) / 1_000_000u64;
+            timeout_ms = if ms > 2147483647u64 { 2147483647 } else { ms.as(i32) };
+        }
+
+        var events = unsafe { builtin.mem.zeroed(Array<linux.EpollEvent, 64>) };
+        let n = unsafe {
+            linux.epoll_pwait(self.epoll.epfd.*, ptr_addr(events.ref), 64, timeout_ms, 0, 8usize)
+        };
+        if n <= 0 {
+            return false;
+        }
+
+        var woke = false;
+        var i: i64 = 0;
+        while i < n {
+            let ev = events[i.as(usize)];
+            let data = ev.data();
+            let ev_mask = ev.events();
+            if data == EVENTFD_USER_DATA {
+                self.drain_eventfd();
+                woke = true;
+            } else {
+                let fd = data.as(i32);
+                self.epoll.find_fd_idx(fd) match {
+                    fidx? => {
+                        let rtok = self.epoll.fd_interests[fidx].read_token.*;
+                        let wtok = self.epoll.fd_interests[fidx].write_token.*;
+                        let err_hup = bit_or(linux.EPOLLERR, linux.EPOLLHUP);
+                        let readable = bit_and(ev_mask, bit_or(linux.EPOLLIN, err_hup)) != 0u32;
+                        let writable = bit_and(ev_mask, bit_or(linux.EPOLLOUT, err_hup)) != 0u32;
+
+                        if readable and rtok != 0u64 {
+                            let sidx = decode_slot(rtok);
+                            if sidx < self.waiters.len() and self.waiters[sidx].active.* {
+                                let naddr = self.waiters[sidx].node_addr.*;
+                                let node = unsafe { raw_ptr(IoWaitNode, naddr) };
+                                if node.op_kind.* == OP_POLL_READ {
+                                    self.epoll.clear_interest(fd, false, rtok);
+                                    if self.complete_token(rtok, ev_mask.as(i64), 0u32) {
+                                        woke = true;
+                                    }
+                                } else {
+                                    try_nonblocking_op(node) match {
+                                        res? => {
+                                            self.epoll.clear_interest(fd, false, rtok);
+                                            if self.complete_token(rtok, res, 0u32) {
+                                                woke = true;
+                                            }
+                                        },
+                                        null => {},
+                                    }
+                                }
+                            }
+                        }
+
+                        if writable and wtok != 0u64 {
+                            let sidx = decode_slot(wtok);
+                            if sidx < self.waiters.len() and self.waiters[sidx].active.* {
+                                let naddr = self.waiters[sidx].node_addr.*;
+                                let node = unsafe { raw_ptr(IoWaitNode, naddr) };
+                                if node.op_kind.* == OP_POLL_WRITE {
+                                    self.epoll.clear_interest(fd, true, wtok);
+                                    if self.complete_token(wtok, ev_mask.as(i64), 0u32) {
+                                        woke = true;
+                                    }
+                                } else {
+                                    try_nonblocking_op(node) match {
+                                        res? => {
+                                            self.epoll.clear_interest(fd, true, wtok);
+                                            if self.complete_token(wtok, res, 0u32) {
+                                                woke = true;
+                                            }
+                                        },
+                                        null => {},
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    null => {},
+                }
+            }
+            i += 1;
+        }
+        woke
+    }
+
+    pub fn poll_once(*self, max_wait_ns: u64) -> bool {
+        self.backend.* match {
+            IoBackendKind.io_uring => self.poll_uring(max_wait_ns),
+            IoBackendKind.epoll => self.poll_epoll(max_wait_ns),
+        }
+    }
+}
+
+impl Drop for IoReactor {
+    fn drop(*self) {
+        self.uring.destroy();
+        self.epoll.destroy();
+        if self.event_fd.* >= 0 {
+            let _ = linux.close(self.event_fd.*);
+            self.event_fd.* = -1;
+        }
+    }
+}
+
+-- ── RAII OSDCU Guard for Stack-Resident IoWaitNode ───────────────────────────
+
+pub struct IoWaitGuard {
+    reactor_addr: usize,
+    node_addr: usize,
+    active: bool,
+}
+
+impl IoWaitGuard {
+    pub fn new(reactor_addr: usize, node_addr: usize) -> Self {
+        IoWaitGuard {
+            reactor_addr: reactor_addr,
+            node_addr: node_addr,
+            active: true,
+        }
+    }
+
+    pub fn disarm(*self) {
+        self.active.* = false;
+    }
+}
+
+impl Drop for IoWaitGuard {
+    fn drop(*self) {
+        if self.active.* {
+            self.active.* = false;
+            if self.reactor_addr.* != 0 and self.node_addr.* != 0 {
+                let reactor = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+                let node = unsafe { raw_ptr(IoWaitNode, self.node_addr.*) };
+                reactor.cancel_op(node);
+            }
+        }
+    }
+}
+
+-- ── Thread-Safe Cross-Core EventFd Wake Handle ───────────────────────────────
+
+pub struct CoreWakeHandle {
+    event_fd: i32,
+}
+
+derive Clone, Copy, Eq, Debug for CoreWakeHandle;
+
+impl CoreWakeHandle {
+    pub fn from_raw_fd(fd: i32) -> Self {
+        CoreWakeHandle { event_fd: fd }
+    }
+
+    pub fn wake(self) -> bool {
+        if self.event_fd < 0 {
+            return false;
+        }
+        var one: u64 = 1u64;
+        let rc = unsafe { linux.write_raw(self.event_fd, ptr_addr(one.ref), 8u64) };
+        rc == 8
+    }
+}
