@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "arena_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Stable chunk storage, checked arena handles, prefix checkpoints and pooled UTF-8",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

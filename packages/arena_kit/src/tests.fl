@@ -1,0 +1,260 @@
+use chunks.ChunkedArena;
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock, drop}
+use std.prelude.*;
+use strings.StringArena;
+use typed.{ArenaErr, TypedArena}
+
+fn check(value: bool) {
+    if not value {
+        builtin.control.runtime_abort();
+    }
+}
+
+test chunk_growth {
+    var arena = ChunkedArena<usize>.new(.chunk_len = 3usize);
+    check(arena.push(100usize) == 0usize);
+    let first = arena.get_ref(0usize).unwrap();
+    for i in 1usize..700usize {
+        check(arena.push(i) == i);
+    }
+    check(first.* == 100usize);
+    check(first == arena.get_ref(0usize).unwrap());
+    check(arena.get(699usize).contains(699usize));
+    check(arena.get_ref(700usize).is_none());
+    check(arena.chunk_count() == 234usize);
+    check(arena.chunk(233usize).unwrap().len() == 1usize);
+}
+
+test nested_checkpoints {
+    var arena = TypedArena<u32>.new(.chunk_len = 2usize);
+    let empty = arena.checkpoint();
+    let a = arena.insert(11u32);
+    let prefix = arena.checkpoint();
+    let b = arena.insert(12u32);
+    let abandoned = arena.checkpoint();
+    let c = arena.insert(13u32);
+    var other = TypedArena<u32>.new();
+    let foreign = other.insert(8u32);
+    check(not arena.contains(foreign));
+    check(other.rollback(empty).contains_err(ArenaErr.ForeignCheckpoint));
+    check(other.get(foreign).contains(8u32));
+    arena.rollback(prefix).unwrap();
+    check(arena.chunk_count() == 1usize);
+    check(not arena.contains(c));
+    let d = arena.insert(14u32);
+    check(b.index() == d.index());
+    check(not arena.contains(b));
+    check(arena.rollback(abandoned).contains_err(ArenaErr.ExpiredCheckpoint));
+    check(arena.get(d).contains(14u32));
+    arena.rollback(prefix).unwrap();
+    let frozen = arena.freeze();
+    check(frozen.key_at(0usize).contains(a));
+    check(frozen.cloned(a).contains(11u32));
+    check(frozen.get(a).contains(11u32));
+    check(not frozen.contains(b));
+}
+
+struct Record {
+    id: usize,
+    trace: *usize,
+}
+
+impl Drop for Record {
+    fn drop(*self) {
+        let output = self.trace.*;
+        output.* = output.* * 10usize + self.id.*;
+    }
+}
+
+test affine_drop_reverse_order {
+    var trace = 0usize;
+    var arena = TypedArena<Record>.new(.chunk_len = 2usize);
+    let first = arena.insert(Record { id: 1usize, trace: trace.ref });
+    let mark = arena.checkpoint();
+    for i in 2usize..6usize {
+        arena.insert(Record { id: i, trace: trace.ref });
+    }
+    check(trace == 0usize);
+    arena.rollback(mark).unwrap();
+    check(trace == 5432usize);
+    check(arena.get_ref(first).unwrap().id.* == 1usize);
+    let frozen = arena.freeze();
+    check(frozen.contains(first));
+    drop(frozen);
+    check(trace == 54321usize);
+}
+
+test fixed_buffer_exhaustion {
+    let layout = Layout.new(192, 8).unwrap();
+    var memory = Array<u64, 24usize>.from_repeat(0u64);
+
+    -- This aligned stack array outlives the allocator and all of its objects.
+    let block = RawBlock.from_raw_parts(unsafe { memory.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var arena = TypedArena<u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new(.chunk_len = 2usize);
+        let k = arena.insert(17u64).unwrap();
+        let mark = arena.checkpoint();
+        for i in 0usize..256usize {
+            arena.insert(2u64) match {
+                _! => {},
+                error err => {
+                    check(err == AllocErr.OutOfMemory);
+                    check(arena.len() == i + 1usize);
+                    break;
+                },
+            }
+        }
+        check(arena.len() < 257usize);
+        check(arena.get(k).contains(17u64));
+        arena.rollback(mark).unwrap();
+        check(arena.len() == 1usize);
+    }
+    check(fba.live_allocations() == 0usize);
+}
+
+test text_packing_rollback_and_freeze {
+    var pool = StringArena.new(.slab_bytes = 8usize, .chunk_len = 2usize);
+    let empty = pool.insert("");
+    let han = pool.insert("雪");
+    let leading = pool.get(han).unwrap();
+    let mark = pool.checkpoint();
+    let utf8 = pool.insert("🌳");
+    check(pool.slab_count() == 1usize);
+    check(pool.get(utf8).contains("🌳"));
+    let oversized = pool.insert("label: compiler bootstrap");
+    check(pool.get(oversized).contains("label: compiler bootstrap"));
+    check(pool.slab_count() == 2usize);
+    check(leading == "雪");
+    check(leading.ptr() == pool.get(han).unwrap().ptr());
+    pool.rollback(mark).unwrap();
+    check(pool.slab_count() == 1usize);
+    check(not pool.contains(oversized));
+    let from_pool = pool.get(han).unwrap();
+    let copy = pool.insert(from_pool);
+    check(copy.index() == utf8.index());
+    check(not pool.contains(utf8));
+    check(pool.slab_count() == 1usize);
+    let frozen = pool.freeze();
+    check(frozen.len() == 3usize);
+    check(frozen.get(empty).contains(""));
+    check(frozen.get(han).contains("雪"));
+    check(frozen.get(copy).contains("雪"));
+    check(frozen.get(utf8).is_none());
+}
+
+test failed_chunk_publication_drops_input {
+    var trace = 0usize;
+    var memory = Array<u64, 3usize>.from_repeat(0u64);
+    let layout = Layout.new(24u64, 8u64).unwrap();
+
+    -- A single entry fits in the block, leaving no room for its directory.
+    let block = RawBlock.from_raw_parts(unsafe { memory.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var arena = TypedArena<Record, .A = FixedBufferAllocator, .allocator = fixed.ref>.new(.chunk_len = 1usize);
+    let before = arena.checkpoint();
+    let failed = arena.insert(Record { id: 7usize, trace: trace.ref });
+    check(failed.contains_err(AllocErr.OutOfMemory));
+    check(trace == 7usize);
+    check(arena.checkpoint() == before);
+    check(arena.chunk_count() == 0usize);
+    check(fixed.live_allocations() == 0usize);
+}
+
+test failed_string_publication_restores_prefix {
+    var memory = Array<u64, 64usize>.from_repeat(0u64);
+    let layout = Layout.new(512u64, 8u64).unwrap();
+
+    -- The arena and its backing allocator are confined to this stack frame.
+    let block = RawBlock.from_raw_parts(unsafe { memory.as_ptr().addr() }, layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var pool = StringArena<.A = FixedBufferAllocator, .allocator = fixed.ref>.new(.slab_bytes = 128usize, .chunk_len = 1usize);
+        let first = pool.insert("first").unwrap();
+        let mark = pool.checkpoint();
+        for i in 1usize..128usize {
+            let before = pool.checkpoint();
+            pool.insert("a") match {
+                _! => {},
+                error err => {
+                    check(err == AllocErr.OutOfMemory);
+                    check(pool.checkpoint() == before);
+                    check(pool.len() == i);
+                    break;
+                },
+            }
+        }
+        check(pool.len() < 128usize);
+        check(pool.slab_count() == 1usize);
+        check(pool.get(first).contains("first"));
+        pool.rollback(mark).unwrap();
+        check(pool.len() == 1usize);
+        pool.clear();
+        check(pool.is_empty());
+        check(pool.slab_count() == 0usize);
+    }
+    check(fixed.live_allocations() == 0usize);
+}
+
+test clear_reuse_and_boundary_inputs {
+    var arena = TypedArena<usize>.new(.chunk_len = 0usize);
+    let origin = arena.checkpoint();
+    let stale = arena.insert(0usize);
+    let first = arena.checkpoint();
+    arena.insert(1usize);
+    check(arena.chunk_count() == 2usize);
+    arena.clear();
+    check(arena.is_empty());
+    check(arena.rollback(first).contains_err(ArenaErr.ExpiredCheckpoint));
+    let fresh = arena.insert(2usize);
+    check(not arena.contains(stale));
+    check(arena.get(fresh).contains(2usize));
+    check(arena.rollback(first).contains_err(ArenaErr.ExpiredCheckpoint));
+    arena.rollback(origin).unwrap();
+    check(arena.key_at(0usize).is_none());
+    var huge = ChunkedArena<u64>.new(.chunk_len = usize.MAX);
+    check(huge.try_push(1u64).contains_err(AllocErr.InvalidLayout));
+    check(huge.is_empty());
+}
+
+struct Token {}
+
+test zero_sized_and_empty_slabs {
+    var arena = ChunkedArena<Token>.new(.chunk_len = 2usize);
+    for i in 0usize..5usize {
+        check(arena.push(Token {}) == i);
+    }
+    check(arena.chunk_count() == 3usize);
+    check(arena.chunk(0usize).unwrap().len() == 2usize);
+    check(arena.chunk(2usize).unwrap().len() == 1usize);
+    check(arena.chunk(3usize).is_none());
+    check(arena.get_ref(4usize).is_some());
+    check(arena.get_ref(5usize).is_none());
+
+    var text = StringArena.new(.slab_bytes = 0usize);
+    let empty = text.insert("");
+    let mark = text.checkpoint();
+    let key = text.insert("雪");
+    check(text.get(key).contains("雪"));
+    text.rollback(mark).unwrap();
+    check(text.get(empty).contains(""));
+    check(text.get(key).is_none());
+}
+
+test typed_keys_survive_growth_and_mutation {
+    var pool = TypedArena<u64>.default();
+    let key = pool.insert(1u64);
+    let ptr = pool.get_ref(key).unwrap();
+    for i in 0usize..4096usize {
+        pool.insert(i.as(u64));
+    }
+    check(pool.get_ref(key).unwrap() == ptr);
+    let mark = pool.checkpoint();
+    ptr.* = 2u64;
+    pool.insert(5000u64);
+    pool.rollback(mark).unwrap();
+    check(pool.get(key).contains(2u64));
+    check(pool.len() == mark.len());
+    check(pool.key_at(mark.len()).is_none());
+    check(pool.key_at(4096usize).unwrap().index() == 4096usize);
+}

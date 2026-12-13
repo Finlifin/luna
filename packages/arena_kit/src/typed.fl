@@ -1,0 +1,219 @@
+use chunks.ChunkedArena;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicOrdering, AtomicU64}
+
+{-
+    One relaxed counter per process, touched only on construction. A recycled
+    stack slot or heap address must never make a foreign checkpoint valid.
+-}
+static next_arena: AtomicU64 = static_atomic_u64(0u64);
+
+fn fresh_id() -> u64 {
+    next_arena.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed, |id| id.checked_add(1u64)).expect("arena identity space exhausted")
+}
+
+pub struct ArenaKey where T {
+    owner: u64,
+    index: usize,
+    serial: u64,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ArenaKey<T> where T;
+
+impl ArenaKey<T> where T {
+    pub pure fn index(self) -> usize = self.index;
+}
+
+pub struct Checkpoint {
+    owner: u64,
+    count: usize,
+    tail: ?u64,
+}
+
+derive Clone, Copy, Eq, Debug for Checkpoint;
+
+impl Checkpoint {
+    pub pure fn len(self) -> usize = self.count;
+}
+
+pub enum ArenaErr {
+    ForeignCheckpoint,
+    ExpiredCheckpoint,
+}
+
+derive Clone, Copy, Eq, Debug for ArenaErr;
+
+struct Entry where T {
+    value: T,
+    serial: u64,
+}
+
+pub struct TypedArena
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    items: ChunkedArena<Entry<T>, .A = A, .allocator = allocator>,
+    owner: u64,
+    next: u64,
+}
+
+impl TypedArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(.chunk_len: usize = 256usize) -> Self {
+        TypedArena<
+            T,
+            .A = A,
+            .allocator = alloc> {
+            items: ChunkedArena<Entry<T>, .A = A, .allocator = alloc>.new(.chunk_len = chunk_len),
+            owner: fresh_id(),
+            next: 0u64,
+        }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.items.buffer();
+    pub fn len(*self) -> usize = self.items.len();
+    pub fn is_empty(*self) -> bool = self.items.is_empty();
+    pub fn chunk_count(*self) -> usize = self.items.chunk_count();
+
+    pub fn try_insert(*self, value: T) -> !AllocErr ArenaKey<T> {
+        let serial = self.next.*;
+        let next? = serial.checked_add(1u64) else { return error AllocErr.InvalidLayout; }
+        let index = self.items.try_push(Entry<T> { value: value, serial: serial })!;
+        self.next.* = next;
+        ArenaKey<T> { owner: self.owner.*, index: index, serial: serial }
+    }
+
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) ArenaKey<T> {
+        deliver_alloc<alloc>(self.try_insert(value))
+    }
+
+    pub fn key_at(*self, index: usize) -> ?ArenaKey<T> {
+        let entry? = self.items.get_ref(index) else { return null; }
+        ArenaKey<T> { owner: self.owner.*, index: index, serial: entry.serial.* }
+    }
+
+    pub fn get_ref(*self, key: ArenaKey<T>) -> &self.buffer() ?*T {
+        return null while self.owner.* != key.owner;
+        let entry? = self.items.get_ref(key.index) else { return null; }
+        return null while entry.serial.* != key.serial;
+        entry.value
+    }
+
+    pub fn contains(*self, key: ArenaKey<T>) -> bool = self.get_ref(key).is_some();
+
+    fn tail_at(*self, count: usize) -> ?u64 {
+        return null while count == 0usize;
+        let last? = self.items.get_ref(count - 1usize) else { return null; }
+        last.serial.*
+    }
+
+    pub fn checkpoint(*self) -> Checkpoint {
+        Checkpoint { owner: self.owner.*, count: self.len(), tail: self.tail_at(self.len()) }
+    }
+
+    -- Only append and suffix removal change membership. Therefore a surviving
+    -- last insertion witnesses the identity of the entire saved prefix.
+    pub fn rollback(*self, saved: Checkpoint) -> !ArenaErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        return error ArenaErr.ForeignCheckpoint while saved.owner != self.owner.*;
+        return error ArenaErr.ExpiredCheckpoint while saved.count > self.len() or saved.tail != self.tail_at(saved.count);
+        self.items.truncate(saved.count);
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.items.truncate(0usize);
+    }
+
+    pub fn freeze(self) -> FrozenArena<T, .A = A, .allocator = alloc> {
+        FrozenArena<T, .A = A, .allocator = alloc> { arena: self }
+    }
+}
+
+impl TypedArena<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, key: ArenaKey<T>) -> ?T {
+        let value? = self.get_ref(key) else { return null; }
+        value.*
+    }
+}
+
+-- The frozen owner deliberately exports no writable *T.
+pub struct FrozenArena
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    arena: TypedArena<T, .A = A, .allocator = allocator>,
+}
+
+impl FrozenArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn len(*self) -> usize = self.arena.len();
+    pub fn is_empty(*self) -> bool = self.arena.is_empty();
+    pub fn contains(*self, key: ArenaKey<T>) -> bool = self.arena.contains(key);
+    pub fn key_at(*self, index: usize) -> ?ArenaKey<T> = self.arena.key_at(index);
+
+    pub fn get(*self, key: ArenaKey<T>) -> ?T
+    where
+        requires T :- Copy,
+    {
+        self.arena.get(key)
+    }
+
+    pub fn cloned(*self, key: ArenaKey<T>) -> ?T
+    where
+        requires T :- Clone,
+    {
+        let value? = self.arena.get_ref(key) else { return null; }
+        T.as(Clone).clone(value)
+    }
+}
+
+impl Default for TypedArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = Self.new();
+}

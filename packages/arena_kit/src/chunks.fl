@@ -1,0 +1,128 @@
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, drop}
+use std.prelude.*;
+
+{-
+    The directory may grow. Published chunks never grow past their initial
+    capacity, so appending never moves an existing element. No per-item tag.
+-}
+pub struct ChunkedArena
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    chunks: Vec<Vec<T, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    width: usize,
+    count: usize,
+}
+
+impl ChunkedArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- A zero hint selects a single element per chunk.
+    pub fn new(.chunk_len: usize = 256usize) -> Self {
+        ChunkedArena<T, .A = A, .allocator = alloc> {
+            chunks: Vec<Vec<T, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            width: if chunk_len == 0usize { 1usize } else { chunk_len },
+            count: 0usize,
+        }
+    }
+
+    pub fn len(*self) -> usize = self.count.*;
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+    pub fn chunk_count(*self) -> usize = self.chunks.len();
+    pub fn chunk_len(*self) -> usize = self.width.*;
+
+    -- Views depend on the individually allocated slabs, never the directory.
+    spec fn prefix_view(*self, n: usize) -> MemoryView {
+        if n == 0usize { empty_view() } else { union_view(self.prefix_view(n - 1usize), self.chunks[n - 1usize].buffer()) }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.prefix_view(self.chunks.length());
+
+    pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T {
+        return null while index >= self.len();
+        let chunk? = self.chunks.get_ref(index / self.width.*) else { return null; }
+        chunk.get_ref(index % self.width.*)
+    }
+
+    pub fn chunk(*self, index: usize) -> &self.buffer() ?Slice<T> {
+        let chunk? = self.chunks.get_ref(index) else { return null; }
+        chunk.as_slice()
+    }
+
+    pub fn try_push(*self, value: T) -> !AllocErr usize {
+        let index = self.len();
+        let next? = index.checked_add(1usize) else { return error AllocErr.InvalidLayout; }
+        let row = index / self.width.*;
+        if row == self.chunks.len() {
+            -- Publish only after both allocations and the first write succeed.
+            var fresh = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(self.width.*)!;
+            fresh.try_push(value)!;
+            self.chunks.try_push(fresh)!;
+        } else {
+            let existing = self.chunks.get_ref(row).expect("missing arena chunk");
+            existing.try_push(value)!;
+        }
+        self.count.* = next;
+        index
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) usize {
+        deliver_alloc<alloc>(self.try_push(value))
+    }
+
+    -- Only the checked layer can retire a suffix while retaining the prefix.
+    fn truncate(*self, keep: usize) {
+        while self.len() > keep {
+            let index = self.len() - 1usize;
+            let last = self.chunks.get_ref(index / self.width.*).expect("missing arena chunk");
+            self.count.* = index;
+            drop(last.pop());
+            if last.is_empty() {
+                drop(self.chunks.pop());
+            }
+        }
+    }
+}
+
+impl ChunkedArena<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, index: usize) -> ?T {
+        let value? = self.get_ref(index) else { return null; }
+        value.*
+    }
+}
+
+impl Drop for ChunkedArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        self.truncate(0usize);
+    }
+}
+
+impl Default for ChunkedArena<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = Self.new();
+}

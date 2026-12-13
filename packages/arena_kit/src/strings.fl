@@ -1,0 +1,189 @@
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use std.string.String;
+use typed.{ArenaErr, ArenaKey, Checkpoint, TypedArena}
+
+-- Each range lies in one slab and starts and ends on UTF-8 boundaries.
+struct TextRange {
+    slab: usize,
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy for TextRange;
+
+pub struct StringKey {
+    key: ArenaKey<TextRange>,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for StringKey;
+
+impl StringKey {
+    pub pure fn index(self) -> usize = self.key.index();
+}
+
+pub struct StringArena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    slabs: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    ranges: TypedArena<TextRange, .A = A, .allocator = allocator>,
+    slab_bytes: usize,
+}
+
+impl StringArena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(.slab_bytes: usize = 4096usize, .chunk_len: usize = 128usize) -> Self {
+        StringArena<.A = A, .allocator = alloc> {
+            slabs: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            ranges: TypedArena<TextRange, .A = A, .allocator = alloc>.new(.chunk_len = chunk_len),
+            slab_bytes: slab_bytes,
+        }
+    }
+
+    -- Views depend on the individually allocated slabs, never the directory.
+    spec fn prefix_view(*self, n: usize) -> MemoryView {
+        if n == 0usize { empty_view() } else { union_view(self.prefix_view(n - 1usize), self.slabs[n - 1usize].buffer()) }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.prefix_view(self.slabs.length());
+
+    pub fn len(*self) -> usize = self.ranges.len();
+    pub fn is_empty(*self) -> bool = self.ranges.is_empty();
+    pub fn slab_count(*self) -> usize = self.slabs.len();
+    pub fn checkpoint(*self) -> Checkpoint = self.ranges.checkpoint();
+    pub fn contains(*self, key: StringKey) -> bool = self.ranges.contains(key.key);
+
+    pub fn key_at(*self, index: usize) -> ?StringKey {
+        let key? = self.ranges.key_at(index) else { return null; }
+        StringKey { key: key }
+    }
+
+    pub fn get(*self, key: StringKey) -> &self.buffer() ?str {
+        let range? = self.ranges.get(key.key) else { return null; }
+        let slab? = self.slabs.get_ref(range.slab) else { return null; }
+        slab.as_str().slice(range.start.as(u64), range.end.as(u64))
+    }
+
+    fn append(*self, text: str) -> !AllocErr TextRange {
+        let bytes? = builtin.compiler.try_u64_to_usize(text.byte_length()) else { return error AllocErr.InvalidLayout; }
+        let count = self.slab_count();
+        if count > 0usize {
+            let last = self.slabs.get_ref(count - 1usize).unwrap();
+            let start = last.len();
+
+            -- Never grow a published slab, even when appending its own slice.
+            if bytes <= last.capacity() - start {
+                last.push_str(text)!;
+                return TextRange { slab: count - 1usize, start: start, end: start + bytes }
+            }
+        }
+        let cap = if bytes > self.slab_bytes.* { bytes } else { self.slab_bytes.* }
+        var fresh = String<.A = A, .allocator = alloc>.with_capacity(cap)!;
+        fresh.push_str(text)!;
+        self.slabs.try_push(fresh)!;
+        TextRange { slab: count, start: 0usize, end: bytes }
+    }
+
+    -- Restore precisely the byte prefix described by the committed ranges.
+    fn trim_slabs(*self) {
+        if self.is_empty() {
+            self.slabs.clear();
+            return;
+        }
+        let key = self.ranges.key_at(self.len() - 1usize).unwrap();
+        let tail = self.ranges.get(key).unwrap();
+        self.slabs.truncate(tail.slab + 1usize);
+        let last = self.slabs.get_ref(tail.slab).unwrap();
+        if not last.truncate(tail.end) {
+            builtin.control.runtime_abort();
+        }
+    }
+
+    pub fn try_insert(*self, text: str) -> !AllocErr StringKey {
+        let span = self.append(text)!;
+        let key = self.ranges.try_insert(span)! {
+            _ as err => {
+                self.trim_slabs();
+                return error err;
+            },
+        }
+        StringKey { key: key }
+    }
+
+    pub fn insert(*self, text: str) -> !DecideAllocErr(alloc) StringKey {
+        deliver_alloc<alloc>(self.try_insert(text))
+    }
+
+    pub fn rollback(*self, saved: Checkpoint) -> !ArenaErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.ranges.rollback(saved)!;
+        self.trim_slabs();
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.ranges.clear();
+        self.slabs.clear();
+    }
+
+    pub fn freeze(self) -> FrozenStrings<.A = A, .allocator = alloc> {
+        FrozenStrings<.A = A, .allocator = alloc> { arena: self }
+    }
+}
+
+pub struct FrozenStrings
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    arena: StringArena<.A = A, .allocator = allocator>,
+}
+
+impl FrozenStrings<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView = self.arena.buffer();
+
+    pub fn len(*self) -> usize = self.arena.len();
+    pub fn is_empty(*self) -> bool = self.arena.is_empty();
+    pub fn key_at(*self, index: usize) -> ?StringKey = self.arena.key_at(index);
+    pub fn contains(*self, key: StringKey) -> bool = self.arena.contains(key);
+    pub fn get(*self, key: StringKey) -> &self.buffer() ?str = self.arena.get(key);
+}
+
+impl Default for StringArena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = Self.new();
+}
