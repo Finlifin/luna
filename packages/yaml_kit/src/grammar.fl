@@ -1,0 +1,647 @@
+use attrs.compilation.inline_always;
+use builtin.text.FromStr;
+use std.prelude.*;
+use std.text.utf8.decode_hex_digit;
+
+{-
+    Declarative YAML 1.2 lexical grammar, bit-packed parser/block descriptors,
+    BitVec hex helpers, and YAML 1.2 Core Schema plain scalar resolution.
+
+    Every byte-class predicate uses `^attrs.layout.{base_type, width, discrete_tag}`
+    pattern enums with safe `.try_from(b)` instead of hand-written 256-byte LUTs
+    or scattered decimal ASCII magic numbers.
+-}
+
+-- Named ASCII byte constants for places requiring a concrete byte value to emit.
+pub const BYTE_TAB: u8 = 0x09u8;
+pub const BYTE_LF: u8 = 0x0Au8;
+pub const BYTE_CR: u8 = 0x0Du8;
+pub const BYTE_SPACE: u8 = 0x20u8;
+pub const BYTE_DQUOTE: u8 = 0x22u8;
+pub const BYTE_HASH: u8 = 0x23u8;
+pub const BYTE_PERCENT: u8 = 0x25u8;
+pub const BYTE_AMP: u8 = 0x26u8;
+pub const BYTE_SQUOTE: u8 = 0x27u8;
+pub const BYTE_STAR: u8 = 0x2Au8;
+pub const BYTE_PLUS: u8 = 0x2Bu8;
+pub const BYTE_COMMA: u8 = 0x2Cu8;
+pub const BYTE_DASH: u8 = 0x2Du8;
+pub const BYTE_DOT: u8 = 0x2Eu8;
+pub const BYTE_SLASH: u8 = 0x2Fu8;
+pub const BYTE_ZERO: u8 = 0x30u8;
+pub const BYTE_COLON: u8 = 0x3Au8;
+pub const BYTE_LT: u8 = 0x3Cu8;
+pub const BYTE_GT: u8 = 0x3Eu8;
+pub const BYTE_QUESTION: u8 = 0x3Fu8;
+pub const BYTE_LBRACKET: u8 = 0x5Bu8;
+pub const BYTE_BACKSLASH: u8 = 0x5Cu8;
+pub const BYTE_RBRACKET: u8 = 0x5Du8;
+pub const BYTE_LBRACE: u8 = 0x7Bu8;
+pub const BYTE_PIPE: u8 = 0x7Cu8;
+pub const BYTE_RBRACE: u8 = 0x7Du8;
+pub const BYTE_TILDE: u8 = 0x7Eu8;
+
+{-
+    YAML 1.2 structural and lexical byte classification.
+    Partial discrete-tag pattern enum queried via safe `YamlByte.try_from(b)`.
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YamlByte {
+    space = 0x20,
+    tab = 0x09,
+    nl.{
+        lf = 0x0A,
+        cr = 0x0D,
+    },
+    flow_ind.{
+        comma = 0x2C,
+        lbracket = 0x5B,
+        rbracket = 0x5D,
+        lbrace = 0x7B,
+        rbrace = 0x7D,
+    },
+    dash = 0x2D,
+    plus = 0x2B,
+    colon = 0x3A,
+    question = 0x3F,
+    hash = 0x23,
+    amp = 0x26,
+    star = 0x2A,
+    bang = 0x21,
+    pipe = 0x7C,
+    gt = 0x3E,
+    squote = 0x27,
+    dquote = 0x22,
+    percent = 0x25,
+    at = 0x40,
+    backtick = 0x60,
+    backslash = 0x5C,
+    dot = 0x2E,
+    tilde = 0x7E,
+    zero = 0x30,
+    digit_nz.{
+        d1 = 0x31,
+        d2 = 0x32,
+        d3 = 0x33,
+        d4 = 0x34,
+        d5 = 0x35,
+        d6 = 0x36,
+        d7 = 0x37,
+        d8 = 0x38,
+        d9 = 0x39,
+    },
+    ctrl_00_07: 0b00000 (lo: BitVec<3>),
+    ctrl_other.{
+        bs = 0x08,
+        vt = 0x0B,
+        ff = 0x0C,
+        c0e = 0x0E,
+        c0f = 0x0F,
+    },
+    ctrl_10_1f: 0b0001 (lo: BitVec<4>),
+    del = 0x7F,
+    utf8_high: 0b1 (bits: BitVec<7>),
+}
+
+{-
+    YAML 1.2 double-quoted escape specifier following `\` (§5.7).
+    Partial discrete-tag pattern enum queried via safe `YamlEscapeByte.try_from(b)`.
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YamlEscapeByte {
+    esc_0 = 0x30,
+    esc_a = 0x61,
+    esc_b = 0x62,
+    esc_t = 0x74,
+    esc_tab = 0x09,
+    esc_n = 0x6E,
+    esc_v = 0x76,
+    esc_f = 0x66,
+    esc_r = 0x72,
+    esc_e = 0x65,
+    esc_space = 0x20,
+    esc_dquote = 0x22,
+    esc_slash = 0x2F,
+    esc_backslash = 0x5C,
+    esc_nel = 0x4E,
+    esc_nbsp = 0x5F,
+    esc_ls = 0x4C,
+    esc_ps = 0x50,
+    esc_x = 0x78,
+    esc_u = 0x75,
+    esc_upper_u = 0x55,
+    esc_lf = 0x0A,
+    esc_cr = 0x0D,
+}
+
+{-
+    Emitter escape byte classification for double-quoted YAML strings.
+    Separates printable ASCII from quotes, backslashes, and C0/DEL control bytes.
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YamlEmitByte {
+    dquote = 0x22,
+    backslash = 0x5C,
+    ctrl_0x: 0b0000 (lo: BitVec<4>),
+    ctrl_1x: 0b0001 (lo: BitVec<4>),
+    del = 0x7F,
+}
+
+{- Octal digit (`'0'..'7'`) modeled directly as a 3-bit payload pattern enum. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YamlOctalByte {
+    oct: 0b00110 (d: BitVec<3>),
+}
+
+{- Decimal digit (`'0'..'9'`) pattern enum. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum YamlDigitByte {
+    d0_7: 0b00110 (d: BitVec<3>),
+    d8 = 0x38,
+    d9 = 0x39,
+}
+
+{-
+    1-byte bit-packed YAML 1.2 block scalar header (`|` / `>`, chomping `-` / `+`,
+    explicit indentation indicator `1..=9`, or `0` for auto-detect).
+-}
+^attrs.packed.bit
+pub struct BlockScalarHeader {
+    is_folded: bool,
+    chomp_strip: bool,
+    chomp_keep: bool,
+    explicit_indent: BitVec<4>,
+    reserved: bool,
+}
+
+derive Clone, Copy, Eq for BlockScalarHeader;
+
+impl BlockScalarHeader {
+    pub pure fn new(is_folded: bool, chomp_strip: bool, chomp_keep: bool, explicit_indent: u8) -> Self {
+        BlockScalarHeader {
+            is_folded: is_folded,
+            chomp_strip: chomp_strip,
+            chomp_keep: chomp_keep,
+            explicit_indent: explicit_indent'bitvec[0..4],
+            reserved: false,
+        }
+    }
+
+    pub pure fn is_folded(self) -> bool = self.is_folded;
+    pub pure fn is_strip(self) -> bool = self.chomp_strip;
+    pub pure fn is_keep(self) -> bool = self.chomp_keep;
+    pub pure fn is_clip(self) -> bool = not self.chomp_strip and not self.chomp_keep;
+    pub pure fn indent_hint(self) -> usize = self.explicit_indent.as(u8).as(usize);
+}
+
+{- 1-byte bit-packed parser configuration flags. -}
+^attrs.packed.bit
+pub struct ParserFlags {
+    resolve_merge_keys: bool,
+    allow_duplicate_keys: bool,
+    strict_yaml12: bool,
+    in_flow: bool,
+    has_bom: bool,
+    reserved: BitVec<3>,
+}
+
+derive Clone, Copy, Eq for ParserFlags;
+
+impl ParserFlags {
+    pub pure fn default_flags() -> Self {
+        ParserFlags { resolve_merge_keys: true, allow_duplicate_keys: true, strict_yaml12: true, in_flow: false, has_bom: false, reserved: 0 }
+    }
+}
+
+-- ============================================================================
+-- Declarative Byte Predicates (Pattern-Enum Backed, Zero Unsafe)
+-- ============================================================================
+^inline_always
+pub pure fn is_space_or_tab(b: u8) -> bool {
+    YamlByte.try_from(b) match {
+        yb? => {
+            yb match {
+                .space => true,
+                .tab => true,
+                _ => false,
+            }
+        },
+        null => false,
+    }
+}
+
+^inline_always
+pub pure fn is_line_break(b: u8) -> bool {
+    YamlByte.try_from(b) match {
+        yb? => {
+            yb match {
+                .nl => true,
+                _ => false,
+            }
+        },
+        null => false,
+    }
+}
+
+^inline_always
+pub pure fn is_ws_or_nl(b: u8) -> bool {
+    YamlByte.try_from(b) match {
+        yb? => {
+            yb match {
+                .space => true,
+                .tab => true,
+                .nl => true,
+                _ => false,
+            }
+        },
+        null => false,
+    }
+}
+
+^inline_always
+pub pure fn is_flow_indicator(b: u8) -> bool {
+    YamlByte.try_from(b) match {
+        yb? => {
+            yb match {
+                .flow_ind => true,
+                _ => false,
+            }
+        },
+        null => false,
+    }
+}
+
+^inline_always
+pub pure fn is_anchor_char(b: u8) -> bool {
+    YamlByte.try_from(b) match {
+        yb? => {
+            yb match {
+                .space => false,
+                .tab => false,
+                .nl => false,
+                .flow_ind => false,
+                .ctrl_00_07 { lo: _ } => false,
+                .ctrl_other => false,
+                .ctrl_10_1f { lo: _ } => false,
+                .del => false,
+                _ => true,
+            }
+        },
+        null => true,
+    }
+}
+
+^inline_always
+pub pure fn decode_dec_digit(b: u8) -> ?u64 {
+    let db? = YamlDigitByte.try_from(b) else { return null; }
+    db match {
+        .d0_7 { d } => d.as(u64),
+        .d8 => 8u64,
+        .d9 => 9u64,
+    }
+}
+
+^inline_always
+pub pure fn decode_oct_digit(b: u8) -> ?u64 {
+    let ob? = YamlOctalByte.try_from(b) else { return null; }
+    ob match {
+        .oct { d } => d.as(u64),
+    }
+}
+
+{- Converts a 4-bit nibble to uppercase ASCII hex (`'0'..'9'`, `'A'..'F'`). -}
+^inline_always
+pub pure fn hex_nibble_upper(n: BitVec<4>) -> u8 {
+    let v = n.as(u8);
+    if v < 10u8 { 0x30u8.wrapping_add(v) } else { 0x37u8.wrapping_add(v) }
+}
+
+{- Parses 2 ASCII hex bytes (`\xXX`) into a Unicode scalar value using `BitVec` `++`. -}
+^inline_always
+pub pure fn parse_hex2_bytes(b0: u8, b1: u8) -> ?u32 {
+    let d0? = decode_hex_digit(b0) else { return null; }
+    let d1? = decode_hex_digit(b1) else { return null; }
+    (d0'bitvec[0..4] ++ d1'bitvec[0..4]).as(u32)
+}
+
+{- Parses 8 ASCII hex bytes (`\UXXXXXXXX`) into a `u32` via `BitVec` concatenation. -}
+^inline_always
+pub pure fn parse_hex8_bytes(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> ?u32 {
+    let d0? = decode_hex_digit(b0) else { return null; }
+    let d1? = decode_hex_digit(b1) else { return null; }
+    let d2? = decode_hex_digit(b2) else { return null; }
+    let d3? = decode_hex_digit(b3) else { return null; }
+    let d4? = decode_hex_digit(b4) else { return null; }
+    let d5? = decode_hex_digit(b5) else { return null; }
+    let d6? = decode_hex_digit(b6) else { return null; }
+    let d7? = decode_hex_digit(b7) else { return null; }
+    let hi = d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4];
+    let lo = d4'bitvec[0..4] ++ d5'bitvec[0..4] ++ d6'bitvec[0..4] ++ d7'bitvec[0..4];
+    (hi ++ lo).as(u32)
+}
+
+-- ============================================================================
+-- YAML 1.2 Core Schema Plain Scalar Resolution (§10.3.2)
+-- ============================================================================
+pub enum CoreScalar {
+    null_scalar,
+    bool_scalar(bool),
+    int_scalar(i64),
+    uint_scalar(u64),
+    float_scalar(f64),
+    plain_str,
+}
+
+derive Clone, Copy for CoreScalar;
+
+pure fn parse_core_decimal_int(s: str) -> ?CoreScalar {
+    let len = s.byte_length();
+    return null while len == 0u64;
+    var i: u64 = 0u64;
+    var neg = false;
+    let first? = s.byte(0u64) else { return null; }
+    if first == BYTE_DASH {
+        neg = true;
+        i = 1u64;
+    } else if first == BYTE_PLUS {
+        i = 1u64;
+    }
+    return null while i >= len;
+    var acc: u64 = 0u64;
+    while i < len {
+        let b? = s.byte(i) else { return null; }
+        let d? = decode_dec_digit(b) else { return null; }
+        let mul? = acc.checked_mul(10u64) else { return null; }
+        let next? = mul.checked_add(d) else { return null; }
+        acc = next;
+        i += 1u64;
+    }
+    if neg {
+        if acc == 0x8000000000000000u64 {
+            return CoreScalar.int_scalar(i64.MIN);
+        }
+        return null while acc > 0x7FFFFFFFFFFFFFFFu64;
+        CoreScalar.int_scalar(-acc.as(i64))
+    } else if acc <= 0x7FFFFFFFFFFFFFFFu64 {
+        CoreScalar.int_scalar(acc.as(i64))
+    } else {
+        CoreScalar.uint_scalar(acc)
+    }
+}
+
+pure fn parse_core_octal_int(s: str) -> ?CoreScalar {
+    let len = s.byte_length();
+    return null while len < 3u64;
+    let b0? = s.byte(0u64) else { return null; }
+    let b1? = s.byte(1u64) else { return null; }
+    return null while b0 != BYTE_ZERO or b1 != 0x6Fu8;
+    var acc: u64 = 0u64;
+    var i: u64 = 2u64;
+    while i < len {
+        let b? = s.byte(i) else { return null; }
+        let d? = decode_oct_digit(b) else { return null; }
+        let mul? = acc.checked_mul(8u64) else { return null; }
+        let next? = mul.checked_add(d) else { return null; }
+        acc = next;
+        i += 1u64;
+    }
+    if acc <= 0x7FFFFFFFFFFFFFFFu64 { CoreScalar.int_scalar(acc.as(i64)) } else { CoreScalar.uint_scalar(acc) }
+}
+
+pure fn parse_core_hex_int(s: str) -> ?CoreScalar {
+    let len = s.byte_length();
+    return null while len < 3u64;
+    let b0? = s.byte(0u64) else { return null; }
+    let b1? = s.byte(1u64) else { return null; }
+    return null while b0 != BYTE_ZERO or b1 != 0x78u8;
+    var acc: u64 = 0u64;
+    var i: u64 = 2u64;
+    while i < len {
+        let b? = s.byte(i) else { return null; }
+        let d? = decode_hex_digit(b) else { return null; }
+        let mul? = acc.checked_mul(16u64) else { return null; }
+        let next? = mul.checked_add(d.as(u64)) else { return null; }
+        acc = next;
+        i += 1u64;
+    }
+    if acc <= 0x7FFFFFFFFFFFFFFFu64 { CoreScalar.int_scalar(acc.as(i64)) } else { CoreScalar.uint_scalar(acc) }
+}
+
+{-
+    Validates the YAML 1.2 Core Schema finite-float grammar:
+    `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`
+    requiring at least one `.` or exponent marker so plain integers stay `int`.
+-}
+pure fn is_core_finite_float_syntax(s: str) -> bool {
+    let len = s.byte_length();
+    return false while len == 0u64;
+    var i: u64 = 0u64;
+    let first? = s.byte(0u64) else { return false; }
+    if first == BYTE_DASH or first == BYTE_PLUS {
+        i = 1u64;
+    }
+    return false while i >= len;
+
+    var saw_int_digit = false;
+    while i < len {
+        let b? = s.byte(i) else { break; }
+        break while decode_dec_digit(b) matches null;
+        saw_int_digit = true;
+        i += 1u64;
+    }
+
+    var saw_dot = false;
+    var saw_frac_digit = false;
+    if i < len {
+        let dot_b? = s.byte(i) else { return false; }
+        if dot_b == BYTE_DOT {
+            saw_dot = true;
+            i += 1u64;
+            while i < len {
+                let b? = s.byte(i) else { break; }
+                break while decode_dec_digit(b) matches null;
+                saw_frac_digit = true;
+                i += 1u64;
+            }
+        }
+    }
+    return false while not saw_int_digit and not saw_frac_digit;
+
+    var saw_exp = false;
+    if i < len {
+        let eb? = s.byte(i) else { return false; }
+        if eb == 0x65u8 or eb == 0x45u8 {
+            saw_exp = true;
+            i += 1u64;
+            return false while i >= len;
+            let sb? = s.byte(i) else { return false; }
+            if sb == BYTE_PLUS or sb == BYTE_DASH {
+                i += 1u64;
+            }
+            var saw_exp_digit = false;
+            while i < len {
+                let b? = s.byte(i) else { break; }
+                break while decode_dec_digit(b) matches null;
+                saw_exp_digit = true;
+                i += 1u64;
+            }
+            return false while not saw_exp_digit;
+        }
+    }
+    i == len and (saw_dot or saw_exp)
+}
+
+{-
+    Resolves an unquoted YAML plain scalar strictly according to the
+    YAML 1.2 Core Schema (§10.3.2).
+-}
+pub fn resolve_core_plain_scalar(s: str) -> CoreScalar {
+    let len = s.byte_length();
+    return CoreScalar.null_scalar while len == 0u64;
+
+    when {
+        s == "~" or s == "null" or s == "Null" or s == "NULL" => return CoreScalar.null_scalar,
+        s == "true" or s == "True" or s == "TRUE" => return CoreScalar.bool_scalar(true),
+        s == "false" or s == "False" or s == "FALSE" => return CoreScalar.bool_scalar(false),
+        s == ".inf" or s == ".Inf" or s == ".INF" or s == "+.inf" or s == "+.Inf" or s == "+.INF" => {
+            return CoreScalar.float_scalar(f64.INFINITY);
+        },
+        s == "-.inf" or s == "-.Inf" or s == "-.INF" => {
+            return CoreScalar.float_scalar(f64.NEG_INFINITY);
+        },
+        s == ".nan" or s == ".NaN" or s == ".NAN" => {
+            return CoreScalar.float_scalar(f64.NAN);
+        },
+        else => {},
+    }
+
+    -- Note: YAML 1.2 Core Schema uses `0o` for octal and `0x` for hex, while
+    -- `[-+]?[0-9]+` resolves as base-10 integer (§10.3.2).
+    parse_core_octal_int(s) match {
+        v? => return v,
+        null => {},
+    }
+    parse_core_hex_int(s) match {
+        v? => return v,
+        null => {},
+    }
+    parse_core_decimal_int(s) match {
+        v? => return v,
+        null => {},
+    }
+    if is_core_finite_float_syntax(s) {
+        f64.as(FromStr).from_str(s) match {
+            fv! => return CoreScalar.float_scalar(fv),
+            error _ => {},
+        }
+    }
+    CoreScalar.plain_str
+}
+
+{-
+    Returns `true` if `s` would be misinterpreted as a non-string Core Schema value
+    or contains characters/prefixes requiring quotes when emitted in YAML 1.2.
+-}
+pub fn plain_scalar_needs_quoting(s: str) -> bool {
+    let len = s.byte_length();
+    return true while len == 0u64;
+
+    -- Must not resolve to null/bool/int/float under YAML 1.2 Core Schema
+    return true while not (resolve_core_plain_scalar(s) matches CoreScalar.plain_str);
+
+    -- Leading or trailing whitespace cannot survive plain scalar trimming
+    let first? = s.byte(0u64) else { return true; }
+    let last? = s.byte(len - 1u64) else { return true; }
+    return true while is_space_or_tab(first) or is_space_or_tab(last);
+
+    -- Document markers `---` and `...`, and YAML merge key `<<`
+    return true while s == "---" or s == "..." or s == "<<";
+
+    -- Indicators forbidden at start of a plain scalar
+    YamlByte.try_from(first) match {
+        yb? => {
+            yb match {
+                .flow_ind => return true,
+                .hash => return true,
+                .amp => return true,
+                .star => return true,
+                .bang => return true,
+                .pipe => return true,
+                .gt => return true,
+                .squote => return true,
+                .dquote => return true,
+                .percent => return true,
+                .at => return true,
+                .backtick => return true,
+                .dash => {
+                    return true while len == 1u64;
+                    let second? = s.byte(1u64) else { return true; }
+                    return true while is_ws_or_nl(second) or is_flow_indicator(second);
+                },
+                .question => {
+                    return true while len == 1u64;
+                    let second? = s.byte(1u64) else { return true; }
+                    return true while is_ws_or_nl(second) or is_flow_indicator(second);
+                },
+                .colon => {
+                    return true while len == 1u64;
+                    let second? = s.byte(1u64) else { return true; }
+                    return true while is_ws_or_nl(second) or is_flow_indicator(second);
+                },
+                _ => {},
+            }
+        },
+        null => {},
+    }
+
+    -- Scan interior bytes for control chars, line breaks, `: `, ` #`, flow indicators, trailing `:`
+    var prev_ws = false;
+    var i: u64 = 0u64;
+    while i < len {
+        let b? = s.byte(i) else { break; }
+        YamlByte.try_from(b) match {
+            yb? => {
+                yb match {
+                    .nl => return true,
+                    .tab => return true,
+                    .ctrl_00_07 { lo: _ } => return true,
+                    .ctrl_other => return true,
+                    .ctrl_10_1f { lo: _ } => return true,
+                    .del => return true,
+                    .flow_ind => return true,
+                    .hash => {
+                        return true while prev_ws;
+                        prev_ws = false;
+                    },
+                    .colon => {
+                        return true while i + 1u64 == len;
+                        let next? = s.byte(i + 1u64) else { return true; }
+                        return true while is_ws_or_nl(next) or is_flow_indicator(next);
+                        prev_ws = false;
+                    },
+                    .space => {
+                        prev_ws = true;
+                    },
+                    _ => {
+                        prev_ws = false;
+                    },
+                }
+            },
+            null => {
+                prev_ws = false;
+            },
+        }
+        i += 1u64;
+    }
+    false
+}

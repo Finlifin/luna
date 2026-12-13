@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "yaml_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "YAML 1.2 Core Schema zero-copy parser, allocator-parametric flat DOM, streaming algebraic-effect visitor, emitter, and Tier 2 serialization/config protocol derivers.",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        serialization: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/serialization" },
+        config: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/config" },
+    },
+}

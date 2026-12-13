@@ -1,0 +1,409 @@
+use builtin.fmt.{ByteWriter, Display}
+use dom.YamlDoc;
+use errors.{alloc_err_to_serialize_err, deliver_domain_alloc}
+use grammar.{BYTE_DQUOTE, BYTE_LF, BYTE_SPACE, YamlEmitByte, hex_nibble_upper, plain_scalar_needs_quoting}
+use serialization.SerializeErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use types.{YamlNode, YamlNodeId}
+
+{-
+    YAML 1.2 block-style emitter generic over any `builtin.fmt.ByteWriter`.
+
+    - Zero heap allocation on the formatting path (`StackFloatWriter` formats
+      finite `f64` values on the stack and ensures a decimal point or exponent
+      so floats roundtrip cleanly under YAML 1.2 Core Schema).
+    - Double-quoted string escaping dispatches on the `YamlEmitByte` discrete-tag
+      pattern enum with `BitVec<4>` hex nibbles.
+    - Exposes `IndentedWriter<W>` so nested `Serialize<.yaml>` values written
+      at indent 0 automatically align inside enclosing mappings and sequences.
+-}
+struct StackBufFullErr {}
+
+derive Clone, Copy, Eq for StackBufFullErr;
+
+struct StackFloatWriter {
+    buf: Array<u8, 64>,
+    len: usize,
+    has_dot_or_exp: bool,
+}
+
+impl StackFloatWriter {
+    pure fn new() -> Self {
+        StackFloatWriter {
+            buf: [
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+                0u8,
+            ],
+            len: 0usize,
+            has_dot_or_exp: false,
+        }
+    }
+}
+
+impl ByteWriter for StackFloatWriter {
+    assoc Err: Type = StackBufFullErr;
+
+    fn write_byte(*self, byte: u8) -> !StackBufFullErr void {
+        let i = self.len.*;
+        return error StackBufFullErr {} while i >= 64usize;
+        self.buf[i].* = byte;
+        if byte == 0x2Eu8 or byte == 0x65u8 or byte == 0x45u8 {
+            self.has_dot_or_exp.* = true;
+        }
+        self.len.* = i + 1usize;
+    }
+}
+
+{-
+    Zero-allocation `ByteWriter` wrapper that inserts `indent_spaces` spaces
+    after every emitted `\n`, allowing any `Serialize<.yaml>` value emitted at
+    indent 0 to nest seamlessly inside outer YAML mappings and sequences.
+-}
+pub struct IndentedWriter where W :- ByteWriter {
+    inner: *W,
+    indent_spaces: usize,
+}
+
+impl IndentedWriter<W> where W :- ByteWriter {
+    pub fn new(inner: *W, indent_spaces: usize) -> &inner Self {
+        IndentedWriter<W> { inner: inner, indent_spaces: indent_spaces }
+    }
+}
+
+impl ByteWriter for IndentedWriter<W> where W :- ByteWriter {
+    assoc Err: Type = W.Err;
+
+    fn write_byte(*self, byte: u8) -> !W.Err void {
+        self.inner.*.write_byte(byte)!;
+        if byte == BYTE_LF {
+            write_yaml_spaces(self.inner.*, self.indent_spaces.*)!;
+        }
+    }
+}
+
+pub fn write_yaml_spaces(out: *W, count: usize) -> !W.Err void where W :- ByteWriter {
+    for _ in 0usize..count {
+        out.write_byte(BYTE_SPACE)!;
+    }
+}
+
+pub fn write_yaml_quoted_str(out: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    out.write_byte(BYTE_DQUOTE)!;
+    let len = text.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b? = text.byte(i) else { break; }
+        YamlEmitByte.try_from(b) match {
+            eb? => {
+                eb match {
+                    .dquote => out.write_str("\\\"")!,
+                    .backslash => out.write_str("\\\\")!,
+                    .ctrl_0x { lo } => {
+                        lo match {
+                            0x0 => out.write_str("\\0")!,
+                            0x7 => out.write_str("\\a")!,
+                            0x8 => out.write_str("\\b")!,
+                            0x9 => out.write_str("\\t")!,
+                            0xA => out.write_str("\\n")!,
+                            0xB => out.write_str("\\v")!,
+                            0xC => out.write_str("\\f")!,
+                            0xD => out.write_str("\\r")!,
+                            _ => {
+                                out.write_str("\\x0")!;
+                                out.write_byte(hex_nibble_upper(lo))!;
+                            },
+                        }
+                    },
+                    .ctrl_1x { lo } => {
+                        if lo == 0xB {
+                            out.write_str("\\e")!;
+                        } else {
+                            out.write_str("\\x1")!;
+                            out.write_byte(hex_nibble_upper(lo))!;
+                        }
+                    },
+                    .del => out.write_str("\\x7F")!,
+                }
+            },
+            null => out.write_byte(b)!,
+        }
+        i += 1u64;
+    }
+    out.write_byte(BYTE_DQUOTE)
+}
+
+pub fn write_yaml_scalar_str(out: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    if plain_scalar_needs_quoting(text) { write_yaml_quoted_str(out, text) } else { out.write_str(text) }
+}
+
+pub fn write_yaml_f64(out: *W, value: f64) -> !W.Err void where W :- ByteWriter {
+    when {
+        value.is_nan() => out.write_str(".nan"),
+        value.is_infinite() => {
+            if value.is_sign_negative() { out.write_str("-.inf") } else { out.write_str(".inf") }
+        },
+        else => {
+            var sw = StackFloatWriter.new();
+            value.as(Display).fmt(sw.ref)! {
+                _ => return out.write_str("0.0"),
+            }
+            let n = sw.len;
+            for i in 0usize..n {
+                out.write_byte(sw.buf[i].*)!;
+            }
+            if not sw.has_dot_or_exp {
+                out.write_str(".0")!;
+            }
+        },
+    }
+}
+
+fn node_is_nonempty_block(doc: *YamlDoc<.A = A, .allocator = alloc>, id: YamlNodeId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n? = doc.node(id) else { return false; }
+    n match {
+        .seq_val(_, len) => len > 0u32,
+        .map_val(_, len) => len > 0u32,
+        _ => false,
+    }
+}
+
+pub fn emit_yaml_node(
+    doc: *YamlDoc<.A = A, .allocator = alloc>,
+    id: YamlNodeId,
+    out: *W,
+    indent_step: usize,
+    level: usize,
+    inline_first: bool,
+    depth: usize,
+    max_depth: usize,
+) -> ![SerializeErr, W.Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    return error SerializeErr.DepthLimitExceeded while depth > max_depth;
+    let n? = doc.node(id) else { return error SerializeErr.InvalidValue; }
+    let pad = level.wrapping_mul(indent_step);
+
+    n match {
+        .null_val => out.write_str("null")!,
+        .bool_val(b) => out.write_str(if b { "true" } else { "false" })!,
+        .int_val(i) => i.as(Display).fmt(out)!,
+        .uint_val(u) => u.as(Display).fmt(out)!,
+        .float_val(f) => write_yaml_f64(out, f)!,
+        .str_val(si) => {
+            let text = doc.string_at(si.as(usize)).unwrap_or("");
+            write_yaml_scalar_str(out, text)!;
+        },
+        .seq_val(_, len) => {
+            let count = len.as(usize);
+            if count == 0usize {
+                out.write_str("[]")!;
+                return;
+            }
+            for i in 0usize..count {
+                if i > 0usize {
+                    out.write_byte(BYTE_LF)!;
+                    write_yaml_spaces(out, pad)!;
+                } else if not inline_first {
+                    write_yaml_spaces(out, pad)!;
+                }
+                let child? = doc.seq_get(id, i) else { return error SerializeErr.InvalidValue; }
+                out.write_str("-")!;
+                if node_is_nonempty_block(doc, child) {
+                    out.write_byte(BYTE_LF)!;
+                    emit_yaml_node(doc, child, out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
+                } else {
+                    out.write_byte(BYTE_SPACE)!;
+                    emit_yaml_node(doc, child, out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
+                }
+            }
+        },
+        .map_val(_, len) => {
+            let count = len.as(usize);
+            if count == 0usize {
+                out.write_str("{}")!;
+                return;
+            }
+            for i in 0usize..count {
+                if i > 0usize {
+                    out.write_byte(BYTE_LF)!;
+                    write_yaml_spaces(out, pad)!;
+                } else if not inline_first {
+                    write_yaml_spaces(out, pad)!;
+                }
+                let (key, val_id)? = doc.map_entry(id, i) else { return error SerializeErr.InvalidValue; }
+                write_yaml_scalar_str(out, key)!;
+                out.write_str(":")!;
+                if node_is_nonempty_block(doc, val_id) {
+                    out.write_byte(BYTE_LF)!;
+                    emit_yaml_node(doc, val_id, out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
+                } else {
+                    out.write_byte(BYTE_SPACE)!;
+                    emit_yaml_node(doc, val_id, out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
+                }
+            }
+        },
+    }
+}
+
+pub fn emit_yaml_doc_writer(
+    doc: *YamlDoc<.A = A, .allocator = alloc>,
+    out: *W,
+    .indent: usize = 2usize,
+    .max_depth: usize = 64usize,
+) -> ![SerializeErr, W.Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    let step = if indent == 0usize { 2usize } else { indent }
+    let docs = doc.doc_count();
+    return while docs == 0usize;
+    if docs == 1usize {
+        let root? = doc.doc_root(0usize) else { return; }
+        emit_yaml_node(doc, root, out, step, 0usize, true, 0usize, max_depth)!;
+        return;
+    }
+    for i in 0usize..docs {
+        if i > 0usize {
+            out.write_byte(BYTE_LF)!;
+        }
+        out.write_str("---\n")!;
+        let root? = doc.doc_root(i) else { break; }
+        emit_yaml_node(doc, root, out, step, 0usize, true, 0usize, max_depth)!;
+    }
+}
+
+impl YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn write_yaml(*self, out: *W, .indent: usize = 2usize, .max_depth: usize = 64usize) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth)
+    }
+
+    pub fn to_yaml_into(
+        *self,
+        out: *Vec<u8, .A = OA, .allocator = oa>,
+        .indent: usize = 2usize,
+        .max_depth: usize = 64usize,
+    ) -> !DecideAllocErr(oa) !SerializeErr void
+    where
+        OA: Type,
+        requires OA :- Allocator,
+        quote oa: lift *OA,
+    {
+        deliver_domain_alloc<oa>(SerializeErr, emit_yaml_doc_writer(self, out, .indent = indent, .max_depth = max_depth))
+    }
+
+    fn to_yaml_string_alloc(*self, indent: usize, max_depth: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
+        var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+        emit_yaml_doc_writer(self, buf.ref, .indent = indent, .max_depth = max_depth)!;
+
+        -- SAFETY: `emit_yaml_doc_writer` writes only ASCII structure/escapes and validated UTF-8 strings.
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+    }
+
+    pub fn to_yaml_string(
+        *self,
+        .indent: usize = 2usize,
+        .max_depth: usize = 64usize,
+    ) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(SerializeErr, self.to_yaml_string_alloc(indent, max_depth))
+    }
+}
+
+struct IgnoreSerializeErrAdaptor {}
+
+impl HandleError<SerializeErr, void> for IgnoreSerializeErrAdaptor {
+    fn handle_error(*self, _e: SerializeErr) -> void {}
+}
+
+const ignore_serialize_err: IgnoreSerializeErrAdaptor = IgnoreSerializeErrAdaptor {}
+
+impl Display for YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        -- Best-effort Display projection: structural depth/value errors cannot occur on valid YamlDoc.
+        emit_yaml_doc_writer(self, output, .indent = 2usize, .max_depth = 64usize).use(ignore_serialize_err)!;
+    }
+}

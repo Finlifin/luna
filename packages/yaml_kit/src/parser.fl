@@ -1,0 +1,877 @@
+use dom.YamlDoc;
+use errors.{YamlErr, deliver_domain_alloc}
+use grammar.{
+    BYTE_AMP,
+    BYTE_COLON,
+    BYTE_COMMA,
+    BYTE_DASH,
+    BYTE_DQUOTE,
+    BYTE_GT,
+    BYTE_HASH,
+    BYTE_LBRACE,
+    BYTE_LBRACKET,
+    BYTE_PERCENT,
+    BYTE_PIPE,
+    BYTE_RBRACE,
+    BYTE_RBRACKET,
+    BYTE_SPACE,
+    BYTE_SQUOTE,
+    BYTE_STAR,
+    CoreScalar,
+    is_line_break,
+    resolve_core_plain_scalar,
+}
+use scanner.YamlCursor;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.string.CowStr;
+use types.{YamlEntry, YamlNode, YamlNodeId, YamlOptions, YamlSpan, on_yaml_event}
+
+{-
+    YAML 1.2 Core Schema recursive-descent parser & streaming event driver.
+
+    Features:
+    - Single & multi-document streams (`---`, `...`, `%YAML`/`%TAG` directives).
+    - Nested block mappings & sequences (`- key: val`, compact `- - a`,
+      same-indent sequence values under mapping keys, empty values -> `null`).
+    - Arbitrarily nested multiline flow sequences `[...]` and mappings `{...}`
+      with optional trailing commas and implicit null values.
+    - Anchors (`&name`), aliases (`*name`) with per-document scoping, RAII
+      active-anchor cycle detection (`YamlErr.CyclicAlias`), and expanded-weight
+      alias-bomb protection (`YamlErr.AliasExpansionLimitExceeded`).
+    - Optional merge keys (`<<: *alias` and `<<: [*a, *b]`) where explicit keys
+      always take precedence and quoted `"<<"` stays a literal key.
+    - Full `DecideAllocErr` / `deliver_domain_alloc` compliance: `DefaultAllocator`
+      callers see only `!YamlErr`, while custom allocators receive `![AllocErr, YamlErr]`.
+-}
+struct AnchorBinding {
+    name: YamlSpan,
+    node: YamlNodeId,
+    weight: usize,
+}
+
+derive Clone, Copy for AnchorBinding;
+
+{-
+    RAII guard popping an in-progress anchor from `active_anchors` on normal
+    return OR early error propagation, preventing stale cycle-detection state.
+-}
+struct ActiveAnchorGuard
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    active: *Vec<YamlSpan, .A = A, .allocator = alloc>,
+}
+
+impl Drop for ActiveAnchorGuard<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let _ = self.active.*.pop();
+    }
+}
+
+struct ParsedKey
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    text: CowStr<.A = A, .allocator = alloc>,
+    is_plain: bool,
+}
+
+struct YamlParser
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cursor: YamlCursor,
+    doc: YamlDoc<.A = A, .allocator = allocator>,
+    options: YamlOptions,
+    anchors: Vec<AnchorBinding, .A = A, .allocator = allocator>,
+    active_anchors: Vec<YamlSpan, .A = A, .allocator = allocator>,
+    weights: Vec<usize, .A = A, .allocator = allocator>,
+    alias_expansions: usize,
+}
+
+impl YamlParser<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(cursor: YamlCursor, options: YamlOptions) -> &cursor Self {
+        YamlParser<.A = A, .allocator = alloc> {
+            cursor: cursor,
+            doc: YamlDoc<.A = A, .allocator = alloc>.new(),
+            options: options,
+            anchors: Vec<AnchorBinding, .A = A, .allocator = alloc>.new(),
+            active_anchors: Vec<YamlSpan, .A = A, .allocator = alloc>.new(),
+            weights: Vec<usize, .A = A, .allocator = alloc>.new(),
+            alias_expansions: 0usize,
+        }
+    }
+
+    fn emit_node(*self, node: YamlNode, weight: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        let id = self.doc.push_node_raw(node)!;
+        self.weights.try_push(weight)!;
+        id
+    }
+
+    fn node_weight(*self, id: YamlNodeId) -> usize {
+        self.weights.get(id.index()).unwrap_or(1usize)
+    }
+
+    fn add_weight_capped(*self, acc: usize, add: usize) -> usize {
+        let cap = self.options.max_alias_expansions.*.wrapping_add(1usize);
+        let sum = acc.checked_add(add).unwrap_or(cap);
+        if sum > cap { cap } else { sum }
+    }
+
+    fn span_equals(*self, a: YamlSpan, b: YamlSpan) -> bool {
+        let src = self.cursor.source_str();
+        let sa? = a.slice_from(src) else { return false; }
+        let sb? = b.slice_from(src) else { return false; }
+        sa == sb
+    }
+
+    fn is_anchor_active(*self, name: YamlSpan) -> bool {
+        let len = self.active_anchors.len();
+        for i in 0usize..len {
+            let entry? = self.active_anchors.get(i) else { break; }
+            return true while self.span_equals(entry, name);
+        }
+        false
+    }
+
+    fn lookup_anchor(*self, name: YamlSpan) -> ?AnchorBinding {
+        let len = self.anchors.len();
+        var i = len;
+        while i > 0usize {
+            i -= 1usize;
+            let binding? = self.anchors.get(i) else { break; }
+            return binding while self.span_equals(binding.name, name);
+        }
+        null
+    }
+
+    fn bind_anchor(*self, name: YamlSpan, node: YamlNodeId) -> !AllocErr void {
+        let w = self.node_weight(node);
+        self.anchors.try_push(AnchorBinding { name: name, node: node, weight: w })
+    }
+
+    fn clear_document_anchors(*self) {
+        self.anchors.clear();
+        self.active_anchors.clear();
+    }
+
+    fn emit_plain_scalar_node(*self, cow: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] YamlNodeId {
+        let resolved = resolve_core_plain_scalar(cow.as_str());
+        resolved match {
+            .null_scalar => self.emit_node(YamlNode.null_val, 1usize),
+            .bool_scalar(b) => self.emit_node(YamlNode.bool_val(b), 1usize),
+            .int_scalar(i) => self.emit_node(YamlNode.int_val(i), 1usize),
+            .uint_scalar(u) => self.emit_node(YamlNode.uint_val(u), 1usize),
+            .float_scalar(f) => self.emit_node(YamlNode.float_val(f), 1usize),
+            .plain_str => {
+                let si = self.doc.push_cow_str_raw(cow)!;
+                self.emit_node(YamlNode.str_val(si), 1usize)
+            },
+        }
+    }
+
+    fn expect_end_of_line_or_comment(*self) -> !YamlErr void {
+        self.cursor.skip_inline_ws_and_comment();
+        return while self.cursor.is_eof();
+        return error YamlErr.TrailingContent while not self.cursor.consume_line_break();
+    }
+
+    -- ========================================================================
+    -- Stream & Document Drivers
+    -- ========================================================================
+    fn parse_stream(*self) -> ![AllocErr, YamlErr] void {
+        while true {
+            self.cursor.skip_blank_and_comment_lines()!;
+            if self.cursor.is_eof() {
+                if self.doc.doc_count() == 0usize {
+                    let empty_root = self.emit_node(YamlNode.null_val, 1usize)!;
+                    self.doc.push_root_raw(empty_root)!;
+                }
+                return;
+            }
+
+            -- Skip optional `%YAML` / `%TAG` directives preceding `---`
+            var saw_directive = false;
+            while self.cursor.at_line_start() and self.cursor.peek_is(BYTE_PERCENT) {
+                self.cursor.skip_directive_line()!;
+                saw_directive = true;
+                self.cursor.skip_blank_and_comment_lines()!;
+            }
+            if saw_directive and not self.cursor.is_doc_start_marker() {
+                return error YamlErr.UnexpectedToken;
+            }
+
+            -- Document end marker `...`
+            if self.cursor.is_doc_end_marker() {
+                self.cursor.advance(3usize);
+                self.expect_end_of_line_or_comment()!;
+                self.clear_document_anchors();
+                continue;
+            }
+
+            self.clear_document_anchors();
+
+            -- Explicit document start marker `---`
+            if self.cursor.is_doc_start_marker() {
+                self.cursor.advance(3usize);
+                self.cursor.skip_inline_ws_and_comment();
+                if self.cursor.is_eof() or self.cursor.consume_line_break() {
+                    self.cursor.skip_blank_and_comment_lines()!;
+                    if self.cursor.is_eof() or self.cursor.is_doc_start_marker() or self.cursor.is_doc_end_marker() {
+                        let null_id = self.emit_node(YamlNode.null_val, 1usize)!;
+                        self.doc.push_root_raw(null_id)!;
+                        continue;
+                    }
+                    let root_ind = self.cursor.peek_line_indent()!;
+                    let root_id = self.parse_block_content(root_ind, 0usize, 0usize, true)!;
+                    self.doc.push_root_raw(root_id)!;
+                } else {
+                    -- Content directly on the `---` line (e.g. `--- "hello"`, `--- [1, 2]`, `--- |`)
+                    let root_id = self.parse_inline_block_value(0usize, 0usize, 0usize, true, true)!;
+                    self.doc.push_root_raw(root_id)!;
+                }
+                self.finish_document_boundary()!;
+                continue;
+            }
+
+            -- Implicit document (no leading `---`)
+            let root_ind = self.cursor.peek_line_indent()!;
+            let root_id = self.parse_block_content(root_ind, 0usize, 0usize, true)!;
+            self.doc.push_root_raw(root_id)!;
+            self.finish_document_boundary()!;
+        }
+    }
+
+    fn finish_document_boundary(*self) -> !YamlErr void {
+        self.cursor.skip_blank_and_comment_lines()!;
+        return while self.cursor.is_eof();
+        return while self.cursor.is_doc_start_marker();
+        if self.cursor.is_doc_end_marker() {
+            self.cursor.advance(3usize);
+            self.expect_end_of_line_or_comment()!;
+            return;
+        }
+        error YamlErr.InvalidIndentation
+    }
+
+    -- ========================================================================
+    -- Block Node Dispatch
+    -- ========================================================================
+
+    {-
+        Parses a block node whose line starts at column 0 with indentation `indent`.
+    -}
+    fn parse_block_content(*self, indent: usize, parent_indent: usize, depth: usize, is_root: bool) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth > self.options.max_depth.*;
+
+        let line_start = self.cursor.position();
+        self.cursor.advance(indent);
+
+        if self.cursor.is_seq_entry_here() {
+            self.cursor.set_position(line_start);
+            return self.parse_block_seq_at(indent, false, depth);
+        }
+        if self.cursor.is_block_mapping_key_ahead() {
+            self.cursor.set_position(line_start);
+            return self.parse_block_map_at(indent, false, depth);
+        }
+
+        let min_cont = if is_root { indent } else { parent_indent + 1usize }
+        self.parse_inline_block_value(parent_indent, min_cont, depth, is_root, is_root)
+    }
+
+    {-
+        Parses a value positioned inline (after `key: `, `- `, `--- `, or at a
+        non-collection block start): handles `&anchor`, `*alias`, flow `[`/`{`,
+        block scalars `|`/`>`, quoted strings, and plain scalars.
+    -}
+    fn parse_inline_block_value(
+        *self,
+        parent_indent: usize,
+        min_indent: usize,
+        depth: usize,
+        is_root: bool,
+        allow_same_indent_seq: bool,
+    ) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth > self.options.max_depth.*;
+        let b? = self.cursor.peek() else { return self.emit_node(YamlNode.null_val, 1usize); }
+
+        -- Anchor definition `&name ...`
+        if b == BYTE_AMP {
+            self.cursor.advance(1usize);
+            let name_start = self.cursor.position();
+            let name_str = self.cursor.scan_anchor_name()!;
+            let anchor_span = YamlSpan.new(name_start, name_str.len());
+            self.active_anchors.try_push(anchor_span)!;
+            let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
+
+            self.cursor.skip_inline_ws_and_comment();
+            let val_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
+                self.parse_next_line_value(parent_indent, min_indent, depth, allow_same_indent_seq)!
+            } else {
+                self.parse_inline_block_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq)!
+            }
+            self.bind_anchor(anchor_span, val_id)!;
+            return val_id;
+        }
+
+        -- Alias reference `*name`
+        if b == BYTE_STAR {
+            let aliased = self.resolve_alias_at_cursor()!;
+            self.expect_end_of_line_or_comment()!;
+            return aliased;
+        }
+
+        -- Flow sequence `[...]`
+        if b == BYTE_LBRACKET {
+            let id = self.parse_flow_seq(depth)!;
+            self.expect_end_of_line_or_comment()!;
+            return id;
+        }
+
+        -- Flow mapping `{...}`
+        if b == BYTE_LBRACE {
+            let id = self.parse_flow_map(depth)!;
+            self.expect_end_of_line_or_comment()!;
+            return id;
+        }
+
+        -- Block scalar (`|` literal / `>` folded)
+        if b == BYTE_PIPE or b == BYTE_GT {
+            let cow = self.cursor.read_block_scalar<.A = A, .allocator = alloc>(parent_indent, is_root)!;
+            let si = self.doc.push_cow_str_raw(cow)!;
+            return self.emit_node(YamlNode.str_val(si), 1usize);
+        }
+
+        -- Single-quoted string (never Core-Schema-coerced)
+        if b == BYTE_SQUOTE {
+            let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+            self.expect_end_of_line_or_comment()!;
+            let si = self.doc.push_cow_str_raw(cow)!;
+            return self.emit_node(YamlNode.str_val(si), 1usize);
+        }
+
+        -- Double-quoted string (never Core-Schema-coerced)
+        if b == BYTE_DQUOTE {
+            let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+            self.expect_end_of_line_or_comment()!;
+            let si = self.doc.push_cow_str_raw(cow)!;
+            return self.emit_node(YamlNode.str_val(si), 1usize);
+        }
+
+        -- Plain scalar (Core Schema resolved, zero-copy when single-line)
+        let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(min_indent, false, true)!;
+        self.expect_end_of_line_or_comment()!;
+        self.emit_plain_scalar_node(cow)
+    }
+
+    fn resolve_alias_at_cursor(*self) -> !YamlErr YamlNodeId {
+        self.cursor.advance(1usize);
+        let name_start = self.cursor.position();
+        let name_str = self.cursor.scan_anchor_name()!;
+        let alias_span = YamlSpan.new(name_start, name_str.len());
+
+        return error YamlErr.CyclicAlias while self.is_anchor_active(alias_span);
+        let binding? = self.lookup_anchor(alias_span) else { return error YamlErr.UnknownAlias; }
+
+        -- Alias expansion / Billion Laughs bomb budget check
+        let next_exp = self.alias_expansions.*.checked_add(binding.weight);
+        let total? = next_exp else { return error YamlErr.AliasExpansionLimitExceeded; }
+        return error YamlErr.AliasExpansionLimitExceeded while total > self.options.max_alias_expansions.*;
+        self.alias_expansions.* = total;
+        binding.node
+    }
+
+    {-
+        Parses a value appearing on subsequent lines (after `key:\n` or `&a\n`).
+        Permits a block sequence at `next_indent == parent_indent` under a mapping
+        key per YAML 1.2 §8.2.1.
+    -}
+    fn parse_next_line_value(
+        *self,
+        parent_indent: usize,
+        min_indent: usize,
+        depth: usize,
+        allow_same_indent_seq: bool,
+    ) -> ![AllocErr, YamlErr] YamlNodeId {
+        self.cursor.skip_blank_and_comment_lines()!;
+        if self.cursor.is_eof() or self.cursor.is_doc_start_marker() or self.cursor.is_doc_end_marker() {
+            return self.emit_node(YamlNode.null_val, 1usize);
+        }
+        let next_ind = self.cursor.peek_line_indent()!;
+        if next_ind < min_indent {
+            if allow_same_indent_seq and next_ind == parent_indent {
+                let saved = self.cursor.position();
+                self.cursor.advance(next_ind);
+                let is_seq = self.cursor.is_seq_entry_here();
+                self.cursor.set_position(saved);
+                if is_seq {
+                    return self.parse_block_seq_at(next_ind, false, depth);
+                }
+            }
+            return self.emit_node(YamlNode.null_val, 1usize);
+        }
+        self.parse_block_content(next_ind, parent_indent, depth, false)
+    }
+
+    -- ========================================================================
+    -- Block Sequence Parser
+    -- ========================================================================
+    fn parse_block_seq_at(*self, seq_indent: usize, first_already_aligned: bool, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth >= self.options.max_depth.*;
+
+        var local_items = Vec<YamlNodeId, .A = A, .allocator = alloc>.new();
+        var total_weight: usize = 1usize;
+        var aligned = first_already_aligned;
+
+        while true {
+            if not aligned {
+                self.cursor.skip_blank_and_comment_lines()!;
+                break while self.cursor.is_eof() or self.cursor.is_doc_start_marker() or self.cursor.is_doc_end_marker();
+                let ind = self.cursor.peek_line_indent()!;
+                break while ind < seq_indent;
+                return error YamlErr.InvalidIndentation while ind > seq_indent;
+                let line_start = self.cursor.position();
+                self.cursor.advance(seq_indent);
+                if not self.cursor.is_seq_entry_here() {
+                    self.cursor.set_position(line_start);
+                    break;
+                }
+            }
+            aligned = false;
+
+            -- Consume `-`
+            self.cursor.advance(1usize);
+            self.cursor.skip_inline_ws();
+            self.cursor.skip_comment_to_eol();
+
+            let item_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
+                self.parse_next_line_value(seq_indent, seq_indent + 1usize, depth + 1usize, false)!
+            } else {
+                let item_col = self.cursor.current_column();
+                when {
+                    self.cursor.is_seq_entry_here() => { self.parse_block_seq_at(item_col, true, depth + 1usize)! },
+                    self.cursor.is_block_mapping_key_ahead() => { self.parse_block_map_at(item_col, true, depth + 1usize)! },
+                    else => { self.parse_inline_block_value(seq_indent, seq_indent + 1usize, depth + 1usize, false, false)! },
+                }
+            }
+
+            total_weight = self.add_weight_capped(total_weight, self.node_weight(item_id));
+            local_items.try_push(item_id)!;
+        }
+
+        let start = self.doc.children_len_raw();
+        let count = local_items.len();
+        for i in 0usize..count {
+            let cid? = local_items.get(i) else { break; }
+            self.doc.push_child_raw(cid)!;
+        }
+        self.emit_node(YamlNode.seq_val(start.as(u32), count.as(u32)), total_weight)
+    }
+
+    -- ========================================================================
+    -- Block Mapping Parser (with `<<:` Merge Key Support)
+    -- ========================================================================
+    fn read_mapping_key(*self, in_flow: bool) -> ![AllocErr, YamlErr] ParsedKey<A, alloc> {
+        let b? = self.cursor.peek() else { return error YamlErr.UnexpectedEof; }
+        when {
+            b == BYTE_SQUOTE => {
+                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                ParsedKey<A, alloc> { text: cow, is_plain: false }
+            },
+            b == BYTE_DQUOTE => {
+                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                ParsedKey<A, alloc> { text: cow, is_plain: false }
+            },
+            else => {
+                let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, in_flow, false)!;
+                ParsedKey<A, alloc> { text: cow, is_plain: true }
+            },
+        }
+    }
+
+    fn entries_find_key(*self, list: *Vec<YamlEntry, .A = A, .allocator = alloc>, key_text: str) -> ?usize {
+        let count = list.len();
+        for i in 0usize..count {
+            let entry? = list.get(i) else { break; }
+            let existing? = self.doc.string_at(entry.key_index()) else { continue; }
+            return i while existing == key_text;
+        }
+        null
+    }
+
+    fn collect_merge_source(*self, source_id: YamlNodeId, merged: *Vec<YamlEntry, .A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] void {
+        let n? = self.doc.node(source_id) else { return error YamlErr.InvalidMergeKey; }
+        n match {
+            .map_val(start, len) => {
+                let count = len.as(usize);
+                for i in 0usize..count {
+                    let entry? = self.doc.map_entry_raw(source_id, i) else { break; }
+                    let ktext? = self.doc.string_at(entry.key_index()) else { continue; }
+                    if self.entries_find_key(merged, ktext) matches null {
+                        merged.try_push(entry)!;
+                    }
+                }
+            },
+            .seq_val(_, len) => {
+                let count = len.as(usize);
+                for i in 0usize..count {
+                    let elem? = self.doc.seq_get(source_id, i) else { return error YamlErr.InvalidMergeKey; }
+                    let en? = self.doc.node(elem) else { return error YamlErr.InvalidMergeKey; }
+                    en match {
+                        .map_val(_, _) => self.collect_merge_source(elem, merged)!,
+                        _ => return error YamlErr.InvalidMergeKey,
+                    }
+                }
+            },
+            _ => return error YamlErr.InvalidMergeKey,
+        }
+    }
+
+    fn finalize_mapping_entries(
+        *self,
+        explicit: *Vec<YamlEntry, .A = A, .allocator = alloc>,
+        merged: *Vec<YamlEntry, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, YamlErr] YamlNodeId {
+        let start = self.doc.entries_len_raw();
+        var count: usize = 0usize;
+        var total_weight: usize = 1usize;
+
+        -- First emit merged entries that are NOT overridden by explicit keys
+        let mlen = merged.len();
+        for i in 0usize..mlen {
+            let entry? = merged.get(i) else { break; }
+            let ktext? = self.doc.string_at(entry.key_index()) else { continue; }
+            if self.entries_find_key(explicit, ktext) matches null {
+                self.doc.push_entry_raw(entry)!;
+                total_weight = self.add_weight_capped(total_weight, self.node_weight(entry.value_id()));
+                count += 1usize;
+            }
+        }
+
+        -- Then emit all explicit entries (guaranteed precedence over merged keys)
+        let elen = explicit.len();
+        for i in 0usize..elen {
+            let entry? = explicit.get(i) else { break; }
+            self.doc.push_entry_raw(entry)!;
+            total_weight = self.add_weight_capped(total_weight, self.node_weight(entry.value_id()));
+            count += 1usize;
+        }
+
+        self.emit_node(YamlNode.map_val(start.as(u32), count.as(u32)), total_weight)
+    }
+
+    fn insert_mapping_kv(
+        *self,
+        explicit: *Vec<YamlEntry, .A = A, .allocator = alloc>,
+        merged: *Vec<YamlEntry, .A = A, .allocator = alloc>,
+        key: ParsedKey<A, alloc>,
+        val_id: YamlNodeId,
+    ) -> ![AllocErr, YamlErr] void {
+        if self.options.resolve_merge_keys.* and key.is_plain and key.text.equals_str("<<") {
+            return self.collect_merge_source(val_id, merged);
+        }
+        let existing_idx = self.entries_find_key(explicit, key.text.as_str());
+        existing_idx match {
+            idx? => {
+                return error YamlErr.DuplicateKey while not self.options.allow_duplicate_keys.*;
+                let prev? = explicit.get(idx) else { return; }
+                let _ = explicit.set(idx, YamlEntry.new(prev.key_index().as(u32), val_id));
+            },
+            null => {
+                let ki = self.doc.push_cow_str_raw(key.text)!;
+                explicit.try_push(YamlEntry.new(ki, val_id))!;
+            },
+        }
+    }
+
+    fn parse_block_map_at(*self, map_indent: usize, first_already_aligned: bool, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth >= self.options.max_depth.*;
+
+        var explicit = Vec<YamlEntry, .A = A, .allocator = alloc>.new();
+        var merged = Vec<YamlEntry, .A = A, .allocator = alloc>.new();
+        var aligned = first_already_aligned;
+
+        while true {
+            if not aligned {
+                self.cursor.skip_blank_and_comment_lines()!;
+                break while self.cursor.is_eof() or self.cursor.is_doc_start_marker() or self.cursor.is_doc_end_marker();
+                let ind = self.cursor.peek_line_indent()!;
+                break while ind < map_indent;
+                return error YamlErr.InvalidIndentation while ind > map_indent;
+                let line_start = self.cursor.position();
+                self.cursor.advance(map_indent);
+                if not self.cursor.is_block_mapping_key_ahead() {
+                    self.cursor.set_position(line_start);
+                    break;
+                }
+            }
+            aligned = false;
+
+            let key = self.read_mapping_key(false)!;
+            self.cursor.skip_inline_ws();
+            return error YamlErr.UnexpectedToken while not self.cursor.is_colon_sep_here(false);
+            self.cursor.advance(1usize);
+            self.cursor.skip_inline_ws_and_comment();
+
+            let val_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
+                self.parse_next_line_value(map_indent, map_indent + 1usize, depth + 1usize, true)!
+            } else {
+                self.parse_inline_block_value(map_indent, map_indent + 1usize, depth + 1usize, false, true)!
+            }
+
+            self.insert_mapping_kv(explicit.ref, merged.ref, key, val_id)!;
+        }
+
+        self.finalize_mapping_entries(explicit.ref, merged.ref)
+    }
+
+    -- ========================================================================
+    -- Flow Collection Parsers (`[...]` and `{...}`)
+    -- ========================================================================
+    fn parse_flow_node(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth > self.options.max_depth.*;
+        self.cursor.skip_flow_ws()!;
+        let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+
+        -- Anchor in flow context (`&a value`)
+        if b == BYTE_AMP {
+            self.cursor.advance(1usize);
+            let name_start = self.cursor.position();
+            let name_str = self.cursor.scan_anchor_name()!;
+            let anchor_span = YamlSpan.new(name_start, name_str.len());
+            self.active_anchors.try_push(anchor_span)!;
+            let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
+
+            self.cursor.skip_flow_ws()!;
+            let next_b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            let val_id = if next_b == BYTE_COMMA or next_b == BYTE_RBRACKET or next_b == BYTE_RBRACE {
+                self.emit_node(YamlNode.null_val, 1usize)!
+            } else {
+                self.parse_flow_node(depth)!
+            }
+            self.bind_anchor(anchor_span, val_id)!;
+            return val_id;
+        }
+
+        -- Alias in flow context (`*a`)
+        if b == BYTE_STAR {
+            return self.resolve_alias_at_cursor();
+        }
+
+        when {
+            b == BYTE_LBRACKET => self.parse_flow_seq(depth),
+            b == BYTE_LBRACE => self.parse_flow_map(depth),
+            b == BYTE_SQUOTE => {
+                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                let si = self.doc.push_cow_str_raw(cow)!;
+                self.emit_node(YamlNode.str_val(si), 1usize)
+            },
+            b == BYTE_DQUOTE => {
+                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                let si = self.doc.push_cow_str_raw(cow)!;
+                self.emit_node(YamlNode.str_val(si), 1usize)
+            },
+            b == BYTE_RBRACKET or b == BYTE_RBRACE or b == BYTE_COMMA => error YamlErr.UnexpectedToken,
+            else => {
+                let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, true, true)!;
+                self.emit_plain_scalar_node(cow)
+            },
+        }
+    }
+
+    fn parse_flow_seq(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth >= self.options.max_depth.*;
+        self.cursor.advance(1usize); -- consume `[`
+
+        var local_items = Vec<YamlNodeId, .A = A, .allocator = alloc>.new();
+        var total_weight: usize = 1usize;
+
+        while true {
+            self.cursor.skip_flow_ws()!;
+            let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            if b == BYTE_RBRACKET {
+                self.cursor.advance(1usize);
+                break;
+            }
+            let elem = self.parse_flow_node(depth + 1usize)!;
+            total_weight = self.add_weight_capped(total_weight, self.node_weight(elem));
+            local_items.try_push(elem)!;
+
+            self.cursor.skip_flow_ws()!;
+            let sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            if sep == BYTE_COMMA {
+                self.cursor.advance(1usize);
+                continue;
+            }
+            if sep == BYTE_RBRACKET {
+                self.cursor.advance(1usize);
+                break;
+            }
+            return error YamlErr.UnexpectedToken;
+        }
+
+        let start = self.doc.children_len_raw();
+        let count = local_items.len();
+        for i in 0usize..count {
+            let cid? = local_items.get(i) else { break; }
+            self.doc.push_child_raw(cid)!;
+        }
+        self.emit_node(YamlNode.seq_val(start.as(u32), count.as(u32)), total_weight)
+    }
+
+    fn parse_flow_map(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        return error YamlErr.DepthLimitExceeded while depth >= self.options.max_depth.*;
+        self.cursor.advance(1usize); -- consume `{`
+
+        var explicit = Vec<YamlEntry, .A = A, .allocator = alloc>.new();
+        var merged = Vec<YamlEntry, .A = A, .allocator = alloc>.new();
+
+        while true {
+            self.cursor.skip_flow_ws()!;
+            let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            if b == BYTE_RBRACE {
+                self.cursor.advance(1usize);
+                break;
+            }
+
+            let key = self.read_mapping_key(true)!;
+            self.cursor.skip_flow_ws()!;
+
+            let sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            let val_id = if sep == BYTE_COLON {
+                self.cursor.advance(1usize);
+                self.cursor.skip_flow_ws()!;
+                let after? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+                if after == BYTE_COMMA or after == BYTE_RBRACE {
+                    self.emit_node(YamlNode.null_val, 1usize)!
+                } else {
+                    self.parse_flow_node(depth + 1usize)!
+                }
+            } else if sep == BYTE_COMMA or sep == BYTE_RBRACE {
+                self.emit_node(YamlNode.null_val, 1usize)!
+            } else {
+                return error YamlErr.UnexpectedToken;
+            }
+
+            self.insert_mapping_kv(explicit.ref, merged.ref, key, val_id)!;
+
+            self.cursor.skip_flow_ws()!;
+            let end_sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+            if end_sep == BYTE_COMMA {
+                self.cursor.advance(1usize);
+                continue;
+            }
+            if end_sep == BYTE_RBRACE {
+                self.cursor.advance(1usize);
+                break;
+            }
+            return error YamlErr.UnexpectedToken;
+        }
+
+        self.finalize_mapping_entries(explicit.ref, merged.ref)
+    }
+}
+
+-- ============================================================================
+-- Public Parsing & Streaming Entrypoints (`DecideAllocErr` Compliant)
+-- ============================================================================
+pub fn parse_yaml_alloc(
+    input: str,
+    .options: YamlOptions = YamlOptions.default_options(),
+) -> ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var parser = YamlParser<.A = A, .allocator = allocator>.new(YamlCursor.from_str(input), options);
+    parser.parse_stream()!;
+    parser.doc
+}
+
+pub fn parse_yaml_slice_alloc(
+    input: Slice<u8>,
+    .options: YamlOptions = YamlOptions.default_options(),
+) -> ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let cursor = YamlCursor.from_slice(input)!;
+    var parser = YamlParser<.A = A, .allocator = allocator>.new(cursor, options);
+    parser.parse_stream()!;
+    parser.doc
+}
+
+{-
+    Parses a YAML 1.2 document (or multi-document stream) from a `str`.
+    - With `DefaultAllocator`: returns `!YamlErr YamlDoc` (zero `AllocErr` noise).
+    - With custom allocators (`ArenaAllocator`, `FixedBufferAllocator`): returns
+      `![AllocErr, YamlErr] YamlDoc<.A, .allocator>`.
+-}
+pub fn parse_yaml(
+    input: str,
+    .options: YamlOptions = YamlOptions.default_options(),
+) -> !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(YamlErr, parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options))
+}
+
+{- Parses a YAML 1.2 document (or multi-document stream) from validated UTF-8 bytes. -}
+pub fn parse_yaml_slice(
+    input: Slice<u8>,
+    .options: YamlOptions = YamlOptions.default_options(),
+) -> !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(YamlErr, parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options))
+}
+
+{-
+    Parses `input` using the default allocator and streams its YAML 1.2 events
+    through the `on_yaml_event` algebraic effect handler.
+-}
+pub fn stream_yaml_events(input: str, .options: YamlOptions = YamlOptions.default_options()) -> #on_yaml_event !YamlErr void {
+    let doc = parse_yaml(input, .options = options)!;
+    doc.visit_events()#;
+}
+
+{-
+    Allocator-parametric streaming variant emitting YAML 1.2 events via
+    `on_yaml_event` while preserving recoverable `AllocErr` for custom allocators.
+-}
+pub fn stream_yaml_events_alloc(input: str, .options: YamlOptions = YamlOptions.default_options()) -> #on_yaml_event ![AllocErr, YamlErr] void
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options)!;
+    doc.visit_events()#;
+}

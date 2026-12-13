@@ -1,0 +1,679 @@
+use builtin.fmt.{ByteWriter, Display}
+use config.{ConfigErr, ConfigLoad}
+use dom.YamlDoc;
+use emitter.{IndentedWriter, emit_yaml_doc_writer, emit_yaml_node, write_yaml_f64, write_yaml_scalar_str, write_yaml_spaces}
+use errors.{alloc_err_to_deserialize_err, deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
+use grammar.{BYTE_LF, BYTE_SPACE}
+use parser.{parse_yaml_alloc, parse_yaml_slice_alloc}
+use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.string.CowStr;
+use types.{YamlNodeId, YamlOptions}
+
+{-
+    Local YAML 1.2 typed codec protocols (`YamlEncode`, `YamlDecode`) with
+    structural-precision specialization:
+
+    - Precision 0 blanket bridges integrate ANY user type implementing Tier 2
+      `serialization.Serialize<.yaml>` or `serialization.Deserialize<.yaml>`.
+    - Precision 1+ implementations provide direct encoding/decoding for Flurry
+      primitives (batch-derived via internal `derive fn`), `str`, `String`,
+      `CowStr`, `?T`, `Vec<T>`, and `YamlDoc`.
+    - Also integrates `YamlDoc` with Tier 2 `Serialize<.yaml>`, `Deserialize<.yaml>`,
+      and `config.ConfigLoad<.yaml>`.
+-}
+pub trait YamlEncode {
+    fn encode_yaml(
+        *self,
+        out: *W,
+        indent_step: usize,
+        level: usize,
+        inline_first: bool,
+        depth: usize,
+        max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
+
+    fn is_yaml_null(*self) -> bool = false;
+    fn is_yaml_block(*self) -> bool = false;
+}
+
+pub trait YamlDecode {
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA;
+
+    fn default_when_missing() -> !DeserializeErr Self {
+        error DeserializeErr.MissingField
+    }
+}
+
+-- ============================================================================
+-- Precision 0 Blanket Bridges (`Serialize<.yaml>` / `Deserialize<.yaml>`)
+-- ============================================================================
+impl YamlEncode for T
+where
+    T: Type,
+    requires not Type.predicates.is_pointer(T),
+    requires T :- Serialize<.yaml>,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        indent_step: usize,
+        level: usize,
+        inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        let pad = level.wrapping_mul(indent_step);
+        if pad == 0usize {
+            return self.as(Serialize<.yaml>).serialize_into(out);
+        }
+        if not inline_first {
+            write_yaml_spaces(out, pad)!;
+        }
+        var indented = IndentedWriter<W>.new(out, pad);
+        self.as(Serialize<.yaml>).serialize_into(indented.ref)
+    }
+
+    fn is_yaml_block(*self) -> bool {
+        Type.predicates.is_struct(Self)
+    }
+}
+
+impl YamlDecode for T
+where
+    T: Type,
+    requires not Type.predicates.is_pointer(T),
+    requires T :- Deserialize<.yaml>,
+{
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        var tmp = Vec<u8, .A = DA, .allocator = da>.new();
+        emit_yaml_node(doc, node_id, tmp.ref, 2usize, 0usize, true, 0usize, 64usize)! {
+            AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+            AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+            SerializeErr.DepthLimitExceeded => return error DeserializeErr.DepthLimitExceeded,
+            _ => return error DeserializeErr.SyntaxError,
+        }
+        inline if std.mem.Id<da> == std.mem.Id<DefaultAllocator.default> {
+            T.as(Deserialize<.yaml>).deserialize(tmp.as_slice())
+        } else {
+            T.as(Deserialize<.yaml>).deserialize<.A = DA, .allocator = da>(tmp.as_slice())! {
+                AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+                AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+            }
+        }
+    }
+}
+
+-- ============================================================================
+-- Precision 1 Primitives (Internal `derive fn` Eliminating Boilerplate)
+-- ============================================================================
+impl YamlEncode for void {
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        out.write_str("null")!
+    }
+
+    fn is_yaml_null(*self) -> bool = true;
+}
+
+impl YamlDecode for void {
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr void
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        return error DeserializeErr.TypeMismatch while not doc.is_null(node_id);
+    }
+}
+
+impl YamlEncode for bool {
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        out.write_str(if self.* { "true" } else { "false" })!
+    }
+}
+
+impl YamlDecode for bool {
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr bool
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        let b? = doc.as_bool(node_id) else { return error DeserializeErr.TypeMismatch; }
+        b
+    }
+}
+
+derive fn numeric_yaml_encode for YamlEncode
+where
+    requires Self :- Display,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        inline if Self is do {
+            'f32 => write_yaml_f64(out, self.*.as(f64))!,
+            'f64 => write_yaml_f64(out, self.*)!,
+            _ => self.as(Display).fmt(out)!,
+        }
+    }
+}
+
+derive fn numeric_yaml_decode for YamlDecode {
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        inline if Self is do {
+            'f32 => {
+                let fv? = doc.as_number_f64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                fv.as(f32)
+            },
+            'f64 => {
+                let fv? = doc.as_number_f64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                fv
+            },
+            'i8 => {
+                let iv? = doc.as_i64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while iv < -128i64 or iv > 127i64;
+                iv.as(i8)
+            },
+            'i16 => {
+                let iv? = doc.as_i64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while iv < -32768i64 or iv > 32767i64;
+                iv.as(i16)
+            },
+            'i32 => {
+                let iv? = doc.as_i64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while iv < -2147483648i64 or iv > 2147483647i64;
+                iv.as(i32)
+            },
+            'i64 => {
+                let iv? = doc.as_i64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                iv
+            },
+            'isize => {
+                let iv? = doc.as_i64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                iv.as(isize)
+            },
+            'u8 => {
+                let uv? = doc.as_u64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while uv > 255u64;
+                uv.as(u8)
+            },
+            'u16 => {
+                let uv? = doc.as_u64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while uv > 65535u64;
+                uv.as(u16)
+            },
+            'u32 => {
+                let uv? = doc.as_u64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                return error DeserializeErr.NumericOverflow while uv > 4294967295u64;
+                uv.as(u32)
+            },
+            'u64 => {
+                let uv? = doc.as_u64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                uv
+            },
+            'usize => {
+                let uv? = doc.as_u64(node_id) else { return error DeserializeErr.TypeMismatch; }
+                uv.as(usize)
+            },
+            _ => error DeserializeErr.TypeMismatch,
+        }
+    }
+}
+
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for i8;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for i16;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for i32;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for i64;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for isize;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for u8;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for u16;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for u32;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for u64;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for usize;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for f32;
+derive YamlEncode.use(numeric_yaml_encode), YamlDecode.use(numeric_yaml_decode) for f64;
+
+-- ============================================================================
+-- Precision 1 Strings, Optionals, Sequences, and `YamlDoc`
+-- ============================================================================
+impl YamlEncode for str {
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        write_yaml_scalar_str(out, self.*)!
+    }
+}
+
+impl YamlEncode for String<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        write_yaml_scalar_str(out, self.as_str())!
+    }
+}
+
+impl YamlDecode for String<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        let text? = doc.as_str(node_id) else { return error DeserializeErr.TypeMismatch; }
+        String<.A = SA, .allocator = sa>.from_str(text)! {
+            AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+            AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+        }
+    }
+}
+
+impl YamlEncode for CowStr<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        _indent_step: usize,
+        _level: usize,
+        _inline_first: bool,
+        _depth: usize,
+        _max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        write_yaml_scalar_str(out, self.as_str())!
+    }
+}
+
+impl YamlDecode for CowStr<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        let text? = doc.as_str(node_id) else { return error DeserializeErr.TypeMismatch; }
+        let owned = String<.A = SA, .allocator = sa>.from_str(text)! {
+            AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+            AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+        }
+        Self.from_string(owned)
+    }
+}
+
+impl YamlEncode for ?T
+where
+    T: Type,
+    requires not Type.predicates.is_error(T),
+    requires T :- YamlEncode,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        indent_step: usize,
+        level: usize,
+        inline_first: bool,
+        depth: usize,
+        max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        let taken = self.take();
+        taken match {
+            inner? => {
+                var val = inner;
+                let res = val.encode_yaml(out, indent_step, level, inline_first, depth, max_depth);
+                let _ = self.replace(val);
+                res
+            },
+            null => out.write_str("null")!,
+        }
+    }
+
+    fn is_yaml_null(*self) -> bool {
+        let taken = self.take();
+        taken match {
+            inner? => {
+                let _ = self.replace(inner);
+                false
+            },
+            null => true,
+        }
+    }
+
+    fn is_yaml_block(*self) -> bool {
+        let taken = self.take();
+        taken match {
+            inner? => {
+                var val = inner;
+                let is_blk = val.is_yaml_block();
+                let _ = self.replace(val);
+                is_blk
+            },
+            null => false,
+        }
+    }
+}
+
+impl YamlDecode for ?T where T :- YamlDecode {
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr ?T
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        return null while doc.is_null(node_id);
+        T.decode_yaml<DA, da>(doc, node_id)!
+    }
+
+    fn default_when_missing() -> !DeserializeErr ?T = null;
+}
+
+impl YamlEncode for Vec<T, .A = VA, .allocator = va>
+where
+    T: Type,
+    requires T :- YamlEncode,
+    VA: Type,
+    requires VA :- Allocator,
+    quote va: lift *VA,
+{
+    fn encode_yaml(
+        *self,
+        out: *W,
+        indent_step: usize,
+        level: usize,
+        inline_first: bool,
+        depth: usize,
+        max_depth: usize,
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        return error SerializeErr.DepthLimitExceeded while depth > max_depth;
+        let len = self.len();
+        if len == 0usize {
+            out.write_str("[]")!;
+            return;
+        }
+        let pad = level.wrapping_mul(indent_step);
+        for i in 0usize..len {
+            if i > 0usize {
+                out.write_byte(BYTE_LF)!;
+                write_yaml_spaces(out, pad)!;
+            } else if not inline_first {
+                write_yaml_spaces(out, pad)!;
+            }
+            let elem? = self.get_ref(i) else { break; }
+            out.write_str("-")!;
+            if elem.is_yaml_block() {
+                out.write_byte(BYTE_LF)!;
+                elem.encode_yaml(out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
+            } else {
+                out.write_byte(BYTE_SPACE)!;
+                elem.encode_yaml(out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
+            }
+        }
+    }
+
+    fn is_yaml_block(*self) -> bool = not self.is_empty();
+}
+
+impl YamlDecode for Vec<T, .A = VA, .allocator = va>
+where
+    T: Type,
+    requires T :- YamlDecode,
+    VA: Type,
+    requires VA :- Allocator,
+    quote va: lift *VA,
+{
+    fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> !DeserializeErr Self
+    where
+        DA: Type,
+        requires DA :- Allocator,
+        quote da: lift *DA,
+    {
+        let count? = doc.seq_len(node_id) else { return error DeserializeErr.TypeMismatch; }
+        var out = Self.new();
+        for i in 0usize..count {
+            let cid? = doc.seq_get(node_id, i) else { return error DeserializeErr.TypeMismatch; }
+            let item = T.decode_yaml<DA, da>(doc, cid)!;
+            out.try_push(item)! {
+                AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
+                AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
+            };
+        }
+        out
+    }
+}
+
+-- ============================================================================
+-- Tier 2 Protocol Impls on `YamlDoc`: `Serialize<.yaml>`, `Deserialize<.yaml>`, `ConfigLoad<.yaml>`
+-- ============================================================================
+impl Serialize<.yaml> for YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        emit_yaml_doc_writer(self, writer, .indent = 2usize, .max_depth = 64usize)
+    }
+}
+
+impl Deserialize<.yaml> for YamlDoc<.A = DocA, .allocator = doc_alloc>
+where
+    DocA: Type,
+    requires DocA :- Allocator,
+    quote doc_alloc: lift *DocA,
+{
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let parsed = parse_yaml_slice_alloc<.A = DocA, .allocator = doc_alloc>(input);
+        let mapped: ![AllocErr, DeserializeErr] Self = parsed.use(yaml_err_to_deserialize_err);
+        deliver_domain_alloc<allocator>(DeserializeErr, mapped)
+    }
+}
+
+impl ConfigLoad<.yaml> for YamlDoc<.A = DocA, .allocator = doc_alloc>
+where
+    DocA: Type,
+    requires DocA :- Allocator,
+    quote doc_alloc: lift *DocA,
+{
+    fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let parsed = parse_yaml_slice_alloc<.A = DocA, .allocator = doc_alloc>(bytes);
+        let mapped: ![AllocErr, ConfigErr] Self = parsed.use(yaml_err_to_config_err);
+        deliver_domain_alloc<allocator>(ConfigErr, mapped)
+    }
+}
+
+-- ============================================================================
+-- Top-Level Ergonomic Encode / Decode Entrypoints
+-- ============================================================================
+pub fn to_yaml_writer(value: *T, out: *W, .indent: usize = 2usize, .max_depth: usize = 64usize) -> ![SerializeErr, W.Err] void
+where
+    T: Type,
+    requires T :- YamlEncode,
+    W :- ByteWriter,
+{
+    let step = if indent == 0usize { 2usize } else { indent }
+    value.encode_yaml(out, step, 0usize, true, 0usize, max_depth)
+}
+
+pub fn to_yaml_into(
+    value: *T,
+    out: *Vec<u8, .A = OA, .allocator = oa>,
+    .indent: usize = 2usize,
+    .max_depth: usize = 64usize,
+) -> !DecideAllocErr(oa) !SerializeErr void
+where
+    T: Type,
+    requires T :- YamlEncode,
+    OA: Type,
+    requires OA :- Allocator,
+    quote oa: lift *OA,
+{
+    deliver_domain_alloc<oa>(SerializeErr, to_yaml_writer(value, out, .indent = indent, .max_depth = max_depth))
+}
+
+fn to_yaml_string_alloc(value: *T, indent: usize, max_depth: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- YamlEncode,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+    to_yaml_writer(value, buf.ref, .indent = indent, .max_depth = max_depth)!;
+
+    -- SAFETY: `YamlEncode` emits only ASCII structure/escapes and validated UTF-8 strings.
+    unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+}
+
+pub fn to_yaml_string(
+    value: *T,
+    .indent: usize = 2usize,
+    .max_depth: usize = 64usize,
+) -> !DecideAllocErr(allocator) !SerializeErr String<.A = A, .allocator = allocator>
+where
+    T: Type,
+    requires T :- YamlEncode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .allocator = allocator>(value, indent, max_depth))
+}
+
+fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+where
+    requires T :- YamlDecode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
+    let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
+    T.decode_yaml(doc.ref, root)
+}
+
+pub fn from_yaml_str(
+    comptime T: Type,
+    input: str,
+    .options: YamlOptions = YamlOptions {
+        max_depth: 64usize,
+        max_alias_expansions: 1024usize,
+        resolve_merge_keys: true,
+        allow_duplicate_keys: false,
+    },
+) -> !DecideAllocErr(allocator) !DeserializeErr T
+where
+    requires T :- YamlDecode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_str_alloc<.A = A, .allocator = allocator>(T, input, options))
+}
+
+fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+where
+    requires T :- YamlDecode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let doc = parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
+    let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
+    T.decode_yaml(doc.ref, root)
+}
+
+pub fn from_yaml_slice(
+    comptime T: Type,
+    input: Slice<u8>,
+    .options: YamlOptions = YamlOptions {
+        max_depth: 64usize,
+        max_alias_expansions: 1024usize,
+        resolve_merge_keys: true,
+        allow_duplicate_keys: false,
+    },
+) -> !DecideAllocErr(allocator) !DeserializeErr T
+where
+    requires T :- YamlDecode,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_slice_alloc<.A = A, .allocator = allocator>(T, input, options))
+}

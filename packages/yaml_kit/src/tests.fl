@@ -1,0 +1,858 @@
+use builtin.fmt.Display;
+use codec.{YamlDecode, YamlEncode, from_yaml_slice, from_yaml_str, to_yaml_into, to_yaml_string}
+use config.{ConfigErr, ConfigLoad}
+use deriving.{config_load_yaml, deserialize_yaml, serialize_yaml, yaml_schema}
+use dom.YamlDoc;
+use errors.{YamlErr, yaml_err_to_config_err, yaml_err_to_deserialize_err}
+use grammar.{BlockScalarHeader, ParserFlags}
+use parser.{parse_yaml, parse_yaml_slice, stream_yaml_events, stream_yaml_events_alloc}
+use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaField, SchemaKind, Serialize}
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DefaultAllocator, FixedBufferAllocator, Layout}
+use std.prelude.*;
+use types.{YamlEvent, YamlNodeId, YamlOptions, on_yaml_event}
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    std.process.abort()
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = s.byte(i).unwrap_or(0u8);
+        out.push(b);
+        i += 1u64;
+    }
+    out
+}
+
+-- Custom HandleError adaptor used to test OOM recovery via `.use(handler)`
+enum OomRecoveryErr {
+    HitOom,
+    OtherYaml(YamlErr),
+}
+
+derive Clone, Copy, Eq for OomRecoveryErr;
+
+struct AllocToOomAdaptor {}
+
+impl HandleError<AllocErr, !OomRecoveryErr T> for AllocToOomAdaptor where T {
+    fn handle_error(*self, _e: AllocErr) -> !OomRecoveryErr T {
+        error OomRecoveryErr.HitOom
+    }
+}
+
+struct YamlToOomAdaptor {}
+
+impl HandleError<YamlErr, !OomRecoveryErr T> for YamlToOomAdaptor where T {
+    fn handle_error(*self, e: YamlErr) -> !OomRecoveryErr T {
+        error OomRecoveryErr.OtherYaml(e)
+    }
+}
+
+fn parse_node_count_fba(src: str, fba: *FixedBufferAllocator) -> ![AllocErr, YamlErr] usize {
+    let doc = parse_yaml<.A = FixedBufferAllocator, .allocator = fba>(src)!;
+    doc.node_count()
+}
+
+const alloc_to_oom_handler: AllocToOomAdaptor = AllocToOomAdaptor {}
+const yaml_to_oom: YamlToOomAdaptor = YamlToOomAdaptor {}
+
+-- ============================================================================
+-- 1. Layout & Zero-Niche Representation Invariants
+-- ============================================================================
+test yaml_layout_option_case_and_packed_bit_invariants {
+    expect(Type.size_of(YamlNodeId) == 4usize);
+    expect(Type.size_of(?YamlNodeId) == Type.size_of(YamlNodeId));
+    expect(Type.size_of(BlockScalarHeader) == 1usize);
+    expect(Type.size_of(ParserFlags) == 1usize);
+
+    let some_id: ?YamlNodeId = YamlNodeId.new(42usize);
+    expect(some_id.is_some());
+    let unwrapped? = some_id else { fail() }
+    expect(unwrapped.index() == 42usize);
+
+    let none_id: ?YamlNodeId = null;
+    expect(not none_id.is_some());
+    expect(YamlNodeId.new(u32.MAX.as(usize)) matches null);
+
+    let hdr = BlockScalarHeader.new(true, false, true, 4u8);
+    expect(hdr.is_folded());
+    expect(not hdr.is_strip());
+    expect(hdr.is_keep());
+    expect(not hdr.is_clip());
+    expect(hdr.indent_hint() == 4usize);
+}
+
+-- ============================================================================
+-- 2. YAML 1.2 Core Schema Plain Scalars
+-- ============================================================================
+test yaml12_core_schema_scalars {
+    let src =
+        "n1: null\nn2: Null\nn3: NULL\nn4: ~\nn5:\nb1: true\nb2: True\nb3: TRUE\nb4: false\nb5: False\nb6: FALSE\ns_yes: yes\ns_no: no\ns_on: on\ns_off: off\ni_dec: -42\ni_plus: +123\ni_zero: 0\ni_lead0: 010\ni_min: -9223372036854775808\ni_max: 9223372036854775807\nu_big: 18446744073709551615\ni_oct: 0o755\ni_hex: 0xDEADBEEF\nf_pi: 3.14159\nf_lead_dot: .5\nf_trail_dot: 1.\nf_exp: -2.5e-2\nf_inf: .inf\nf_pinf: +.Inf\nf_ninf: -.INF\nf_nan: .NaN\ns_inf: inf\ns_nan: nan\ns_url: http://example.com:8080/a:b\ns_hash: foo#bar # trailing comment\n";
+    let doc = parse_yaml(src)! {
+        _ => fail(),
+    }
+    let root? = doc.root_id() else { fail() }
+
+    -- Null forms
+    let n1? = doc.map_get(root, "n1") else { fail() }
+    let n2? = doc.map_get(root, "n2") else { fail() }
+    let n3? = doc.map_get(root, "n3") else { fail() }
+    let n4? = doc.map_get(root, "n4") else { fail() }
+    let n5? = doc.map_get(root, "n5") else { fail() }
+    expect(doc.is_null(n1));
+    expect(doc.is_null(n2));
+    expect(doc.is_null(n3));
+    expect(doc.is_null(n4));
+    expect(doc.is_null(n5));
+
+    -- Booleans
+    expect(doc.get_bool("b1") matches true?);
+    expect(doc.get_bool("b2") matches true?);
+    expect(doc.get_bool("b3") matches true?);
+    expect(doc.get_bool("b4") matches false?);
+    expect(doc.get_bool("b5") matches false?);
+    expect(doc.get_bool("b6") matches false?);
+
+    -- YAML 1.1 booleans remain strings in YAML 1.2 Core Schema
+    expect(doc.get_str("s_yes") matches "yes"?);
+    expect(doc.get_str("s_no") matches "no"?);
+    expect(doc.get_str("s_on") matches "on"?);
+    expect(doc.get_str("s_off") matches "off"?);
+
+    -- Integers (decimal, octal `0o`, hex `0x`, i64.MIN, u64.MAX)
+    expect(doc.get_i64("i_dec") matches -42i64?);
+    expect(doc.get_i64("i_plus") matches 123i64?);
+    expect(doc.get_i64("i_zero") matches 0i64?);
+    expect(doc.get_i64("i_lead0") matches 10i64?);
+    let i_min? = doc.get_i64("i_min") else { fail() }
+    expect(i_min == i64.MIN);
+    let i_max? = doc.get_i64("i_max") else { fail() }
+    expect(i_max == i64.MAX);
+    let u_big? = doc.get_u64("u_big") else { fail() }
+    expect(u_big == u64.MAX);
+    expect(doc.get_i64("i_oct") matches 493i64?);
+    expect(doc.get_i64("i_hex") matches 3735928559i64?);
+
+    -- Floats (finite, .inf, -.inf, .nan)
+    let f_pi? = doc.get_f64("f_pi") else { fail() }
+    expect(f_pi > 3.1415 and f_pi < 3.1417);
+    let f_ld? = doc.get_f64("f_lead_dot") else { fail() }
+    expect(f_ld > 0.49 and f_ld < 0.51);
+    let f_td? = doc.get_f64("f_trail_dot") else { fail() }
+    expect(f_td > 0.99 and f_td < 1.01);
+    let f_exp? = doc.get_f64("f_exp") else { fail() }
+    expect(f_exp < -0.024 and f_exp > -0.026);
+    let f_inf? = doc.get_f64("f_inf") else { fail() }
+    expect(f_inf.is_infinite() and not f_inf.is_sign_negative());
+    let f_pinf? = doc.get_f64("f_pinf") else { fail() }
+    expect(f_pinf.is_infinite() and not f_pinf.is_sign_negative());
+    let f_ninf? = doc.get_f64("f_ninf") else { fail() }
+    expect(f_ninf.is_infinite() and f_ninf.is_sign_negative());
+    let f_nan? = doc.get_f64("f_nan") else { fail() }
+    expect(f_nan.is_nan());
+
+    -- Non-dot inf/nan, URL colons, and non-space hash stay plain strings
+    expect(doc.get_str("s_inf") matches "inf"?);
+    expect(doc.get_str("s_nan") matches "nan"?);
+    expect(doc.get_str("s_url") matches "http://example.com:8080/a:b"?);
+    expect(doc.get_str("s_hash") matches "foo#bar"?);
+
+    -- Empty input yields a single null document
+    let empty_doc = parse_yaml("   \n# only comment\n")! {
+        _ => fail(),
+    }
+    let er? = empty_doc.root_id() else { fail() }
+    expect(empty_doc.is_null(er));
+
+    -- Multiline plain scalar folding
+    let multi_plain = parse_yaml("desc: hello\n  world\n\n  para 2\nnext: 1\n")! {
+        _ => fail(),
+    }
+    expect(multi_plain.get_str("desc") matches "hello world\npara 2"?);
+    expect(multi_plain.get_i64("next") matches 1i64?);
+}
+
+-- ============================================================================
+-- 3. Single-Quoted & Double-Quoted Strings + All YAML 1.2 Escapes
+-- ============================================================================
+test yaml_quoted_strings_and_escapes {
+    let src =
+        "sq_plain: 'hello world'\nsq_esc: 'it''s ''yaml'''\nsq_num: '123'\nsq_bool: 'true'\nsq_multi: 'line 1\n  line 2\n\n  para 2'\ndq_plain: \"fast zero copy\"\ndq_esc: \"a\\nb\\rc\\td\\\\e\\\"f\\/g\\0h\\bi\\fj\"\ndq_hex: \"\\x41\\u0042\\u4E2D\\U0001F600\"\ndq_surr: \"hi \\uD83D\\uDE00!\"\ndq_cont: \"hello \\\n  world\"\ndq_fold: \"first\n  second\n\n  third\"\n";
+    let doc = parse_yaml(src)! {
+        _ => fail(),
+    }
+
+    expect(doc.get_str("sq_plain") matches "hello world"?);
+    expect(doc.get_str("sq_esc") matches "it's 'yaml'"?);
+    expect(doc.get_str("sq_num") matches "123"?);
+    expect(doc.get_str("sq_bool") matches "true"?);
+    expect(doc.get_str("sq_multi") matches "line 1 line 2\npara 2"?);
+
+    -- Verify single-line unescaped single/double quoted strings are zero-copy borrowed!
+    let sq_id? = doc.get_path("sq_plain") else { fail() }
+    let dq_id? = doc.get_path("dq_plain") else { fail() }
+    let esc_id? = doc.get_path("dq_esc") else { fail() }
+    expect(doc.is_str_borrowed(sq_id));
+    expect(doc.is_str_borrowed(dq_id));
+    expect(not doc.is_str_borrowed(esc_id));
+
+    expect(doc.get_str("dq_plain") matches "fast zero copy"?);
+    let dq_esc? = doc.get_str("dq_esc") else { fail() }
+    expect(dq_esc.byte_length() == 19u64);
+    expect(dq_esc.byte(1u64).unwrap_or(0xFFu8) == 0x0Au8); -- \n
+    expect(dq_esc.byte(3u64).unwrap_or(0xFFu8) == 0x0Du8); -- \r
+    expect(dq_esc.byte(5u64).unwrap_or(0xFFu8) == 0x09u8); -- \t
+    expect(dq_esc.byte(7u64).unwrap_or(0xFFu8) == 0x5Cu8); -- \\
+    expect(dq_esc.byte(9u64).unwrap_or(0xFFu8) == 0x22u8); -- \"
+    expect(dq_esc.byte(11u64).unwrap_or(0xFFu8) == 0x2Fu8); -- \/
+    expect(dq_esc.byte(13u64).unwrap_or(0xFFu8) == 0x00u8); -- \0
+    expect(dq_esc.byte(15u64).unwrap_or(0xFFu8) == 0x08u8); -- \b
+    expect(dq_esc.byte(17u64).unwrap_or(0xFFu8) == 0x0Cu8); -- \f
+
+    -- \x41 ('A') + \u0042 ('B') + \u4E2D ('中', 3 bytes) + \U0001F600 ('😀', 4 bytes) = 9 bytes
+    let dq_hex? = doc.get_str("dq_hex") else { fail() }
+    expect(dq_hex == "AB中😀");
+
+    -- UTF-16 surrogate pair \uD83D\uDE00 -> 😀
+    expect(doc.get_str("dq_surr") matches "hi 😀!"?);
+
+    -- Escaped line break and multiline folding
+    expect(doc.get_str("dq_cont") matches "hello world"?);
+    expect(doc.get_str("dq_fold") matches "first second\nthird"?);
+}
+
+-- ============================================================================
+-- 4. Block Scalars (`|` Literal & `>` Folded, Chomping `-`/`+`, Explicit Indent)
+-- ============================================================================
+test yaml_block_scalars_literal_folded_chomping_and_indent {
+    let src =
+        "lit_clip: |\n  alpha\n  beta\n\nlit_strip: |-\n  alpha\n  beta\n\nlit_keep: |+\n  alpha\n\nfold_clip: >\n  hello\n  world\n\n  next para\n    indented code\n  back\nfold_strip: >-\n  one\n  two\nexp_indent: |2-\n    two leading spaces\n  zero leading\n";
+    let doc = parse_yaml(src)! {
+        _ => fail(),
+    }
+
+    expect(doc.get_str("lit_clip") matches "alpha\nbeta\n"?);
+    expect(doc.get_str("lit_strip") matches "alpha\nbeta"?);
+    expect(doc.get_str("lit_keep") matches "alpha\n\n"?);
+    expect(doc.get_str("fold_clip") matches "hello world\nnext para\n  indented code\nback\n"?);
+    expect(doc.get_str("fold_strip") matches "one two"?);
+    expect(doc.get_str("exp_indent") matches "  two leading spaces\nzero leading"?);
+}
+
+-- ============================================================================
+-- 5. Block & Flow Collections, Compact Nesting, BOM, and Multi-Document Streams
+-- ============================================================================
+test yaml_block_flow_nesting_and_multidoc {
+    let src =
+        "server:\n  host: 127.0.0.1\n  ports:\n  - 80\n  - 443\n  users:\n    - name: Alice\n      roles: [admin, ops,]\n    - name: Bob\n      roles: {\n        read: true,\n        write: false,\n      }\nmatrix:\n  - - 1\n    - 2\n  - - 3\n    - 4\nempty_seq: []\nempty_map: {}\nflow_nulls: {a:, b}\n";
+    let doc = parse_yaml(src)! {
+        _ => fail(),
+    }
+
+    expect(doc.get_str("server.host") matches "127.0.0.1"?);
+    expect(doc.get_i64("server.ports.0") matches 80i64?);
+    expect(doc.get_i64("server.ports.1") matches 443i64?);
+    expect(doc.get_str("server.users.0.name") matches "Alice"?);
+    expect(doc.get_str("server.users.0.roles.0") matches "admin"?);
+    expect(doc.get_str("server.users.0.roles.1") matches "ops"?);
+    expect(doc.get_str("server.users.1.name") matches "Bob"?);
+    expect(doc.get_bool("server.users.1.roles.read") matches true?);
+    expect(doc.get_bool("server.users.1.roles.write") matches false?);
+    expect(doc.get_i64("matrix.0.0") matches 1i64?);
+    expect(doc.get_i64("matrix.0.1") matches 2i64?);
+    expect(doc.get_i64("matrix.1.0") matches 3i64?);
+    expect(doc.get_i64("matrix.1.1") matches 4i64?);
+
+    let es? = doc.get_path("empty_seq") else { fail() }
+    let em? = doc.get_path("empty_map") else { fail() }
+    expect(doc.seq_len(es) matches 0usize?);
+    expect(doc.map_len(em) matches 0usize?);
+
+    let fa? = doc.get_path("flow_nulls.a") else { fail() }
+    let fb? = doc.get_path("flow_nulls.b") else { fail() }
+    expect(doc.is_null(fa));
+    expect(doc.is_null(fb));
+
+    -- Multi-document stream with %YAML directive, `---`, `...`, and empty doc
+    let stream_src = "%YAML 1.2\n---\nname: doc0\n...\n---\n[10, 20]\n---\n...\n";
+    let sdoc = parse_yaml(stream_src)! {
+        _ => fail(),
+    }
+    expect(sdoc.doc_count() == 3usize);
+    expect(sdoc.get_str("name", .doc_index = 0usize) matches "doc0"?);
+    expect(sdoc.get_i64("0", .doc_index = 1usize) matches 10i64?);
+    expect(sdoc.get_i64("1", .doc_index = 1usize) matches 20i64?);
+    let d2? = sdoc.doc_root(2usize) else { fail() }
+    expect(sdoc.is_null(d2));
+
+    -- UTF-8 BOM stripped cleanly via `parse_yaml_slice`
+    var bom_bytes = Vec<u8>.new();
+    bom_bytes.push(0xEFu8);
+    bom_bytes.push(0xBBu8);
+    bom_bytes.push(0xBFu8);
+    let rest = str_to_bytes("ok: true");
+    for i in 0usize..rest.len() {
+        bom_bytes.push(rest.get(i).unwrap_or(0u8));
+    }
+    let bom_doc = parse_yaml_slice(bom_bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(bom_doc.get_bool("ok") matches true?);
+}
+
+-- ============================================================================
+-- 6. Anchors, Aliases, Shadowing, and Merge Keys (`<<:`)
+-- ============================================================================
+test yaml_anchors_aliases_and_merge_keys {
+    let src =
+        "defaults: &def\n  adapter: postgres\n  host: localhost\n  port: 5432\nextra: &ext\n  host: override-from-second\n  pool: 16\ndev:\n  <<: *def\n  port: 5433\nprod:\n  <<: [*def, *ext]\n  host: prod.db.internal\nliteral_merge:\n  \"<<\": kept_literal\nshadow_seq:\n  - &s first\n  - *s\n  - &s second\n  - *s\n";
+    let doc = parse_yaml(src)! {
+        _ => fail(),
+    }
+
+    -- Single merge key with explicit override after `<<:`
+    expect(doc.get_str("dev.adapter") matches "postgres"?);
+    expect(doc.get_str("dev.host") matches "localhost"?);
+    expect(doc.get_i64("dev.port") matches 5433i64?);
+
+    -- Sequence merge key `[*def, *ext]` + explicit override
+    expect(doc.get_str("prod.adapter") matches "postgres"?);
+    expect(doc.get_i64("prod.port") matches 5432i64?);
+    expect(doc.get_i64("prod.pool") matches 16i64?);
+    expect(doc.get_str("prod.host") matches "prod.db.internal"?);
+
+    -- Quoted `"<<"` is treated as an ordinary literal key
+    expect(doc.get_str("literal_merge.<<") matches "kept_literal"?);
+
+    -- Anchor shadowing
+    expect(doc.get_str("shadow_seq.0") matches "first"?);
+    expect(doc.get_str("shadow_seq.1") matches "first"?);
+    expect(doc.get_str("shadow_seq.2") matches "second"?);
+    expect(doc.get_str("shadow_seq.3") matches "second"?);
+
+    -- Merge key resolution can be disabled via YamlOptions
+    let no_merge_opts = YamlOptions { max_depth: 64usize, max_alias_expansions: 1024usize, resolve_merge_keys: false, allow_duplicate_keys: true }
+    let raw_merge = parse_yaml("<<: 123\n", .options = no_merge_opts)! {
+        _ => fail(),
+    }
+    expect(raw_merge.get_i64("<<") matches 123i64?);
+}
+
+-- ============================================================================
+-- 7. Emitter, `Display`, `to_yaml_into`, and Structural Roundtrip (`Eq`)
+-- ============================================================================
+test yaml_emitter_display_and_roundtrip {
+    let src =
+        "title: Flurry YAML\nversion: 1.0\npi: 3.14\ninf_val: .inf\nninf_val: -.inf\nnan_val: .nan\nempty: \"\"\nambig_bool: \"true\"\nambig_null: \"null\"\nambig_num: \"42\"\nambig_colon: \"a: b\"\nambig_merge: \"<<\"\nescaped: \"line1\\nline2\\t\\\"q\\\"\\\\end\"\nitems:\n  - name: alpha\n    tags: [x, y]\n  - name: beta\n    tags: []\n";
+    let doc1 = parse_yaml(src)! {
+        _ => fail(),
+    }
+
+    -- Emit with custom indent = 4
+    let emitted = doc1.to_yaml_string(.indent = 4usize)! {
+        _ => fail(),
+    }
+    let doc2 = parse_yaml(emitted.as_str())! {
+        _ => fail(),
+    }
+    expect(doc1.eq(doc2.ref));
+
+    -- Verify float `1.0` stayed float (not coerced to int!)
+    expect(doc2.get_f64("version") matches _?);
+    expect(doc2.get_i64("version") matches null);
+    expect(doc2.get_str("ambig_bool") matches "true"?);
+    expect(doc2.get_str("ambig_null") matches "null"?);
+    expect(doc2.get_str("ambig_num") matches "42"?);
+    expect(doc2.get_str("ambig_merge") matches "<<"?);
+
+    -- Reuse caller `Vec<u8>` via `to_yaml_into`
+    var out_buf = Vec<u8>.new();
+    doc1.to_yaml_into(out_buf.ref, .indent = 2usize)! {
+        _ => fail(),
+    }
+    let doc3 = parse_yaml_slice(out_buf.as_slice())! {
+        _ => fail(),
+    }
+    expect(doc1.eq(doc3.ref));
+
+    -- `Display` trait writes directly into `String` (`ByteWriter`)
+    var displayed = String.new();
+    doc1.as(Display).fmt(displayed.ref)! {
+        _ => fail(),
+    }
+    let doc4 = parse_yaml(displayed.as_str())! {
+        _ => fail(),
+    }
+    expect(doc1.eq(doc4.ref));
+
+    -- Multi-doc roundtrip
+    let multi = "---\na: 1\n---\nb: 2\n";
+    let m1 = parse_yaml(multi)! {
+        _ => fail(),
+    }
+    let m_out = m1.to_yaml_string()! {
+        _ => fail(),
+    }
+    let m2 = parse_yaml(m_out.as_str())! {
+        _ => fail(),
+    }
+    expect(m1.eq(m2.ref));
+    expect(m2.doc_count() == 2usize);
+}
+
+-- ============================================================================
+-- 8. Allocator-Parametric: `ArenaAllocator` (0-Byte Zero-Copy Proof!) & `FixedBufferAllocator` OOM
+-- ============================================================================
+test yaml_allocator_arena_zero_copy_and_fixed_buffer_oom {
+    -- 1. Prove 0-byte string allocation for zero-copy plain scalars on ArenaAllocator!
+    let short_yaml = "k: hello";
+    let long_yaml =
+        "k: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    var arena_short = ArenaAllocator.new();
+    var arena_long = ArenaAllocator.new();
+
+    let doc_short = parse_yaml<.A = ArenaAllocator, .allocator = arena_short.ref>(short_yaml)! {
+        _ => fail(),
+    }
+    let doc_long = parse_yaml<.A = ArenaAllocator, .allocator = arena_long.ref>(long_yaml)! {
+        _ => fail(),
+    }
+
+    let id_s? = doc_short.get_path("k") else { fail() }
+    let id_l? = doc_long.get_path("k") else { fail() }
+    expect(doc_short.is_str_borrowed(id_s));
+    expect(doc_long.is_str_borrowed(id_l));
+
+    -- Because both strings are zero-copy borrowed `CowStr`s, BOTH arenas allocate the EXACT same byte count!
+    expect(arena_short.total_allocated() == arena_long.total_allocated());
+
+    -- Meanwhile, an escaped string DOES allocate from the ArenaAllocator
+    let esc_yaml = "k: \"hello\\nworld_allocated_in_arena_buffer_1234567890\"";
+    var arena_esc = ArenaAllocator.new();
+    let doc_esc = parse_yaml<.A = ArenaAllocator, .allocator = arena_esc.ref>(esc_yaml)! {
+        _ => fail(),
+    }
+    let id_e? = doc_esc.get_path("k") else { fail() }
+    expect(not doc_esc.is_str_borrowed(id_e));
+    expect(arena_esc.total_allocated() > arena_short.total_allocated());
+
+    -- Arena-backed emission works cleanly too
+    let arena_str = doc_esc.to_yaml_string()! {
+        _ => fail(),
+    }
+    expect(arena_str.len() > 0usize);
+
+    -- 2. FixedBufferAllocator OOM recovery via `.use(handler)` without aborting!
+    var backing_buf: Array<u8, 48> =
+        [
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+    let layout? = Layout.new(48u64, 8u64) else { fail() }
+
+    -- SAFETY: `backing_buf` is a live 48-byte stack array outliving `fba`.
+    let block = std.mem.RawBlock.from_raw_parts(unsafe { backing_buf.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        let big_src = "a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7\nh: 8\ni: 9\nj: 10\n";
+        let recovered = parse_node_count_fba(big_src, fba.ref).use(alloc_to_oom_handler).use(yaml_to_oom);
+        expect(recovered.contains_err(OomRecoveryErr.HitOom));
+    }
+}
+
+-- ============================================================================
+-- 9. Streaming Algebraic Effect Handler (`#on_yaml_event`)
+-- ============================================================================
+test yaml_streaming_algebraic_effect_visitor {
+    let src = "service: api\nports:\n  - 80\n  - 443\nenabled: true\n";
+    var event_count: usize = 0usize;
+    var map_depth: usize = 0usize;
+    var seq_depth: usize = 0usize;
+    var sum_ports: i64 = 0i64;
+    var saw_service_key = false;
+    var saw_api_val = false;
+    var saw_enabled_true = false;
+
+    let stream_res: !YamlErr void = stream_yaml_events(src)# {
+        on_yaml_event(ev) => {
+            event_count += 1usize;
+            ev match {
+                .map_start => {
+                    map_depth += 1usize;
+                },
+                .map_end => {
+                    map_depth -= 1usize;
+                },
+                .seq_start => {
+                    seq_depth += 1usize;
+                },
+                .seq_end => {
+                    seq_depth -= 1usize;
+                },
+                .key_scalar(k) => {
+                    if k == "service" {
+                        saw_service_key = true;
+                    }
+                },
+                .str_scalar(v) => {
+                    if v == "api" {
+                        saw_api_val = true;
+                    }
+                },
+                .int_scalar(n) => {
+                    sum_ports += n;
+                },
+                .bool_scalar(b) => {
+                    if b {
+                        saw_enabled_true = true;
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+    stream_res! {
+        _ => fail(),
+    }
+
+    -- stream_start, doc_start, map_start, key(service), str(api), key(ports),
+    -- seq_start, int(80), int(443), seq_end, key(enabled), bool(true),
+    -- map_end, doc_end, stream_end = 15 events
+    expect(event_count == 15usize);
+    expect(map_depth == 0usize);
+    expect(seq_depth == 0usize);
+    expect(sum_ports == 523i64);
+    expect(saw_service_key);
+    expect(saw_api_val);
+    expect(saw_enabled_true);
+
+    -- Allocator-parametric streaming variant (`stream_yaml_events_alloc`) with ArenaAllocator
+    var stream_arena = ArenaAllocator.new();
+    var arena_events: usize = 0usize;
+    let arena_stream_res: ![AllocErr, YamlErr] void = stream_yaml_events_alloc<.A = ArenaAllocator, .allocator = stream_arena.ref>(src)# {
+        on_yaml_event(_) => {
+            arena_events += 1usize;
+        },
+    }
+    arena_stream_res! {
+        _ => fail(),
+    }
+    expect(arena_events == 15usize);
+}
+
+-- ============================================================================
+-- 10. Tier 2 `serialization` + `config` + Named `derive fn` Strategies
+-- ============================================================================
+struct Endpoint {
+    host: String,
+    port: u16,
+}
+
+derive Serialize<.yaml>.use(serialize_yaml(.indent = 2usize)) for Endpoint;
+derive Deserialize<.yaml>.use(deserialize_yaml()) for Endpoint;
+
+struct ServiceConfig
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ^serialization.attrs.rename("service_name")
+    name: String<.A = A, .allocator = allocator>,
+    ^serialization.attrs.skip
+    runtime_secret: u32,
+    ^serialization.attrs.skip_if_null
+    description: ?String<.A = A, .allocator = allocator>,
+    replicas: u32,
+    tags: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+derive Serialize<.yaml>
+    .use(serialize_yaml(.indent = 2usize)) for ServiceConfig<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+
+derive Deserialize<.yaml>.use(deserialize_yaml()) for ServiceConfig<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+
+derive Schema<.yaml>.use(yaml_schema) for ServiceConfig;
+derive ConfigLoad<.yaml>.use(config_load_yaml) for ServiceConfig;
+
+struct StrictService {
+    endpoint: Endpoint,
+    tls: bool,
+}
+
+derive Serialize<.yaml>.use(serialize_yaml(.indent = 2usize)) for StrictService;
+derive Deserialize<.yaml>.use(deserialize_yaml(.deny_unknown_fields = true)) for StrictService;
+
+test yaml_derive_serialization_config_and_schema {
+    var tags = Vec<String>.new();
+    tags
+        .push(
+            String.from_str("edge")! {
+                _ => fail(),
+            },
+        );
+    tags
+        .push(
+            String.from_str("v2")! {
+                _ => fail(),
+            },
+        );
+
+    let cfg = ServiceConfig {
+        name: String.from_str("gateway")! {
+            _ => fail(),
+        },
+        runtime_secret: 777u32,
+        description: null,
+        replicas: 3u32,
+        tags: tags,
+    }
+
+    -- Serialize honors rename("service_name"), skip(runtime_secret), skip_if_null(description)
+    let yaml_out = to_yaml_string(cfg.ref)! {
+        _ => fail(),
+    }
+    let parsed_out = parse_yaml(yaml_out.as_str())! {
+        _ => fail(),
+    }
+    expect(parsed_out.get_str("service_name") matches "gateway"?);
+    expect(parsed_out.get_path("runtime_secret") matches null);
+    expect(parsed_out.get_path("description") matches null);
+    expect(parsed_out.get_i64("replicas") matches 3i64?);
+    expect(parsed_out.get_str("tags.0") matches "edge"?);
+    expect(parsed_out.get_str("tags.1") matches "v2"?);
+
+    -- Deserialize directly from YAML using anchors, merge keys, comments, and out-of-order fields!
+    let svc_yaml = "tags:\n  - prod\n  - eu\nreplicas: 5\nservice_name: billing\nextra_ignored: [1, 2, 3]\n";
+    let decoded = from_yaml_str(ServiceConfig, svc_yaml)! {
+        _ => fail(),
+    }
+    expect(decoded.name.equals_str("billing"));
+    expect(decoded.runtime_secret == 0u32);
+    expect(decoded.description matches null);
+    expect(decoded.replicas == 5u32);
+    expect(decoded.tags.len() == 2usize);
+
+    -- Also verify YAML anchors + merge keys work seamlessly inside typed `from_yaml_str`!
+    let merge_typed_yaml = "base: &b\n  replicas: 7\n  tags: [canary]\n<<: *b\nservice_name: merged-svc\n";
+    let merged_cfg = from_yaml_str(ServiceConfig, merge_typed_yaml)! {
+        _ => fail(),
+    }
+    expect(merged_cfg.name.equals_str("merged-svc"));
+    expect(merged_cfg.replicas == 7u32);
+    expect(merged_cfg.tags.len() == 1usize);
+
+    -- Tier 2 `ConfigLoad<.yaml>` on user struct & `YamlDoc`
+    let wire_bytes = str_to_bytes("service_name: auth\ndescription: primary\nreplicas: 2\ntags: [core]\n");
+    let loaded = ServiceConfig.as(ConfigLoad<.yaml>).load_config(wire_bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(loaded.name.equals_str("auth"));
+    let desc? = loaded.description else { fail() }
+    expect(desc.equals_str("primary"));
+    expect(loaded.replicas == 2u32);
+
+    let cfg_doc = YamlDoc.as(ConfigLoad<.yaml>).load_config(wire_bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(cfg_doc.get_str("service_name") matches "auth"?);
+
+    -- Tier 2 `YamlDoc` Serialize<.yaml> + Deserialize<.yaml> roundtrip
+    let doc_bytes = cfg_doc.as(Serialize<.yaml>).serialize()! {
+        _ => fail(),
+    }
+    let doc_back = YamlDoc.as(Deserialize<.yaml>).deserialize(doc_bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(cfg_doc.eq(doc_back.ref));
+
+    -- Nested struct + `deny_unknown_fields = true`
+    let strict_yaml = "endpoint:\n  host: api.flurry.dev\n  port: 8443\ntls: true\n";
+    let strict_ok = from_yaml_str(StrictService, strict_yaml)! {
+        _ => fail(),
+    }
+    expect(strict_ok.ref.endpoint.host.equals_str("api.flurry.dev"));
+    expect(strict_ok.ref.endpoint.port.* == 8443u16);
+    expect(strict_ok.tls);
+
+    let strict_emitted = to_yaml_string(strict_ok.ref)! {
+        _ => fail(),
+    }
+    let strict_back = from_yaml_str(StrictService, strict_emitted.as_str())! {
+        _ => fail(),
+    }
+    expect(strict_back.ref.endpoint.host.equals_str("api.flurry.dev"));
+    expect(strict_back.ref.endpoint.port.* == 8443u16);
+
+    let unknown_yaml = "endpoint:\n  host: x\n  port: 80\ntls: false\noops: 1\n";
+    expect(from_yaml_str(StrictService, unknown_yaml).contains_err(DeserializeErr.UnknownField));
+
+    -- Missing required field, duplicate field, and partial-init drop safety on mid-struct error
+    expect(from_yaml_str(ServiceConfig, "replicas: 1\ntags: []\n").contains_err(DeserializeErr.MissingField));
+    expect(from_yaml_str(ServiceConfig, "service_name: a\nservice_name: b\nreplicas: 1\ntags: []\n").contains_err(DeserializeErr.DuplicateField));
+
+    -- `service_name` initializes heap `String`, then `replicas` fails TypeMismatch -> RAII `PartialStructGuard` cleanly drops `name`!
+    expect(
+        from_yaml_str(ServiceConfig, "service_name: heap_owned_value\nreplicas: not_a_number\ntags: []\n").contains_err(DeserializeErr.TypeMismatch),
+    );
+
+    -- Custom ArenaAllocator on derived struct
+    var arena = ArenaAllocator.new();
+    let arena_bytes = str_to_bytes("service_name: arena-svc\nreplicas: 4\ntags: [fast]\n");
+    let arena_cfg = ServiceConfig<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.yaml>).deserialize(arena_bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(arena_cfg.name.equals_str("arena-svc"));
+    expect(arena_cfg.replicas == 4u32);
+    expect(arena.total_allocated() > 0usize);
+
+    -- Compile-time `Schema<.yaml>` reflection
+    const schema_ok: bool = comptime {
+        let kind: SchemaKind = ServiceConfig.as(Schema<.yaml>).schema_kind()! {
+            _ => SchemaKind.unit_kind,
+        }
+        let fields: meta.List<SchemaField> = ServiceConfig.as(Schema<.yaml>).schema_fields()! {
+            _ => [],
+        };
+        (kind matches .struct_kind)
+            and fields.len() == 4
+            and fields[0].wire_name() == "service_name"
+            and fields[0].is_required()
+            and fields[1].wire_name() == "description"
+            and not fields[1].is_required()
+            and fields[2].wire_name() == "replicas"
+            and fields[2].is_required()
+            and fields[3].wire_name() == "tags"
+            and fields[3].is_required()
+    }
+    expect(schema_ok);
+
+    -- Reusable `HandleError` adaptors
+    let mapped_de = parse_yaml("*missing").use(yaml_err_to_deserialize_err);
+    expect(mapped_de.contains_err(DeserializeErr.SyntaxError));
+    let mapped_cfg = parse_yaml("*missing").use(yaml_err_to_config_err);
+    expect(mapped_cfg.contains_err(ConfigErr.ParseFailed));
+}
+
+-- ============================================================================
+-- 11. Negative & Adversarial Rejection Suite
+-- ============================================================================
+test yaml_negative_and_adversarial_rejections {
+    -- Tabs in indentation
+    expect(parse_yaml("\ta: 1\n").contains_err(YamlErr.TabInIndentation));
+    expect(parse_yaml("a:\n\t1\n").contains_err(YamlErr.TabInIndentation));
+    expect(parse_yaml("  \t- x\n").contains_err(YamlErr.TabInIndentation));
+
+    -- Bad indentation
+    expect(parse_yaml("a: 1\n  b: 2\n").contains_err(YamlErr.InvalidIndentation));
+    expect(parse_yaml("items:\n  - a\n - b\n").contains_err(YamlErr.InvalidIndentation));
+
+    -- Unterminated strings & flow collections
+    expect(parse_yaml("'unterminated").contains_err(YamlErr.UnterminatedString));
+    expect(parse_yaml("\"unterminated").contains_err(YamlErr.UnterminatedString));
+    expect(parse_yaml("[1, 2").contains_err(YamlErr.UnterminatedFlow));
+    expect(parse_yaml("{a: 1").contains_err(YamlErr.UnterminatedFlow));
+
+    -- Invalid escapes & invalid Unicode scalar values
+    expect(parse_yaml("\"\\q\"").contains_err(YamlErr.InvalidEscape));
+    expect(parse_yaml("\"\\xZZ\"").contains_err(YamlErr.InvalidEscape));
+    expect(parse_yaml("\"\\u123\"").contains_err(YamlErr.InvalidEscape));
+    expect(parse_yaml("\"\\uD800\"").contains_err(YamlErr.InvalidUnicode));
+    expect(parse_yaml("\"\\uDC00\"").contains_err(YamlErr.InvalidUnicode));
+    expect(parse_yaml("\"\\U00110000\"").contains_err(YamlErr.InvalidUnicode));
+
+    -- Invalid block scalar headers
+    expect(parse_yaml("|0\n a\n").contains_err(YamlErr.InvalidBlockHeader));
+    expect(parse_yaml("|x\n a\n").contains_err(YamlErr.InvalidBlockHeader));
+    expect(parse_yaml("|--\n a\n").contains_err(YamlErr.InvalidBlockHeader));
+
+    -- Unknown alias (and cross-document anchor isolation)
+    expect(parse_yaml("a: *does_not_exist\n").contains_err(YamlErr.UnknownAlias));
+    expect(parse_yaml("---\na: &x 1\n---\nb: *x\n").contains_err(YamlErr.UnknownAlias));
+
+    -- Cyclic alias detection (both flow seq and flow/block map)
+    expect(parse_yaml("&a [*a]").contains_err(YamlErr.CyclicAlias));
+    expect(parse_yaml("&a { self: *a }").contains_err(YamlErr.CyclicAlias));
+    expect(parse_yaml("--- &root\nself: *root\n").contains_err(YamlErr.CyclicAlias));
+
+    -- Alias expansion bomb / Billion Laughs defense (2^11 = 2048 > default 1024)
+    let bomb =
+        "a: &a [1, 1]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: &d [*c, *c]\ne: &e [*d, *d]\nf: &f [*e, *e]\ng: &g [*f, *f]\nh: &h [*g, *g]\ni: &i [*h, *h]\nj: &j [*i, *i]\nk: &k [*j, *j]\n";
+    expect(parse_yaml(bomb).contains_err(YamlErr.AliasExpansionLimitExceeded));
+
+    -- Invalid merge keys
+    expect(parse_yaml("<<: 123\n").contains_err(YamlErr.InvalidMergeKey));
+    expect(parse_yaml("<<: [1, 2]\n").contains_err(YamlErr.InvalidMergeKey));
+
+    -- Depth limit protection
+    let deep = "[[[[[1]]]]]";
+    let ok_opts = YamlOptions { max_depth: 5usize, max_alias_expansions: 1024usize, resolve_merge_keys: true, allow_duplicate_keys: true }
+    expect(parse_yaml(deep, .options = ok_opts) matches _!);
+    let tight_opts = YamlOptions { max_depth: 4usize, max_alias_expansions: 1024usize, resolve_merge_keys: true, allow_duplicate_keys: true }
+    expect(parse_yaml(deep, .options = tight_opts).contains_err(YamlErr.DepthLimitExceeded));
+
+    -- Invalid UTF-8 bytes rejected via `parse_yaml_slice`
+    var bad_utf8 = Vec<u8>.new();
+    bad_utf8.push(0xFFu8);
+    bad_utf8.push(0xFEu8);
+    expect(parse_yaml_slice(bad_utf8.as_slice()).contains_err(YamlErr.InvalidUtf8));
+
+    var overlong_utf8 = Vec<u8>.new();
+    overlong_utf8.push(0xC0u8);
+    overlong_utf8.push(0xAFu8);
+    expect(parse_yaml_slice(overlong_utf8.as_slice()).contains_err(YamlErr.InvalidUtf8));
+}

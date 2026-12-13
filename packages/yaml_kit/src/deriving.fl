@@ -1,0 +1,380 @@
+use builtin.fmt.ByteWriter;
+use codec.{YamlDecode, YamlEncode}
+use config.{ConfigErr, ConfigLoad}
+use dom.YamlDoc;
+use emitter.write_yaml_scalar_str;
+use errors.yaml_err_to_deserialize_err;
+use grammar.{BYTE_LF, BYTE_SPACE}
+use meta;
+use parser.parse_yaml_slice;
+use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, MaybeUninit}
+use std.prelude.*;
+use types.{YamlNodeId, YamlOptions}
+
+{-
+    Named Tier 3 derivation strategies for Tier 2 `serialization` and `config`:
+
+    - `serialize_yaml(.indent = 2usize)` for `Serialize<.yaml>`
+    - `deserialize_yaml(.deny_unknown_fields = false, .options = YamlOptions {})` for `Deserialize<.yaml>`
+    - `yaml_schema` for `Schema<.yaml>`
+    - `config_load_yaml` for `ConfigLoad<.yaml>`
+
+    Uses true `meta.reflection` (`struct_field_names`, `struct_field_types`,
+    `struct_field_attributes`) and an exception-safe RAII `PartialStructGuard`
+    that automatically drops initialized fields on any early return, supporting
+    arbitrary runtime-dependent allocator fields (`String<.A, .allocator>`,
+    `Vec<String<.A, .allocator>>`, etc.).
+-}
+
+-- ============================================================================
+-- Comptime Attribute & Bitmask Helpers (`serialization.attrs.*`)
+-- ============================================================================
+pub pure comptime fn field_attr_obj(attrs: meta.List<meta.Object>, idx: Integer) -> meta.Object {
+    attrs.get(idx).unwrap_or({})
+}
+
+pub pure comptime fn field_wire_name(obj: meta.Object, fallback: Symbol) -> str {
+    obj.get(.serialization_rename, str).unwrap_or(fallback'tag_name)
+}
+
+pub pure comptime fn field_is_skipped(obj: meta.Object) -> bool {
+    obj.get(.serialization_skip, bool).unwrap_or(false)
+}
+
+pub pure comptime fn field_skip_if_null(obj: meta.Object) -> bool {
+    obj.get(.serialization_skip_if_null, bool).unwrap_or(false)
+}
+
+pub pure comptime fn field_bit_u64(idx: Integer) -> u64 {
+    var acc: u64 = 1u64;
+    var i: Integer = 0;
+    while i < idx {
+        acc = acc * 2u64;
+        i = i + 1;
+    }
+    acc
+}
+
+-- ============================================================================
+-- Exception-Safe RAII Guard for Partial Struct Initialization
+-- ============================================================================
+pub struct PartialStructGuard where T {
+    addr: usize,
+    init_mask: u64,
+    active: bool,
+}
+
+impl Drop for PartialStructGuard<T> where T {
+    fn drop(*self) {
+        return while not self.active.*;
+        const field_names = meta.reflection.struct_field_names(T);
+        const field_count = field_names.len();
+        let mask = self.init_mask.*;
+
+        -- SAFETY: `addr` came from `out.as_mut_ptr().addr()` for live stack `MaybeUninit<T>`.
+        let base_ptr = unsafe { builtin.mem.raw_ptr(T, self.addr.*) }
+        inline for i in 0..field_count {
+            const sym: Symbol = field_names[i];
+            const bit: u64 = field_bit_u64(i);
+            inline if Type.predicates.has_field(T, sym) {
+                if builtin.math.bit_and(mask, bit) != 0u64 {
+                    let fptr = meta.structs.field_ptr(base_ptr, sym);
+
+                    -- SAFETY: `bit` in `init_mask` proves field `sym` was initialized and not yet moved out.
+                    unsafe {
+                        builtin.mem.drop_in_place(fptr);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn init_field_from_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, val_id: YamlNodeId, fptr: *F, mask: *u64, bit: u64) -> !DeserializeErr void
+where
+    DA: Type,
+    requires DA :- Allocator,
+    quote da: lift *DA,
+    F: Type,
+    requires F :- YamlDecode,
+{
+    return error DeserializeErr.DuplicateField while builtin.math.bit_and(mask.*, bit) != 0u64;
+    let decoded = F.decode_yaml<DA, da>(doc, val_id)!;
+
+    -- SAFETY: `fptr` points to uninitialized field slot inside `MaybeUninit<Self>`; `bit` was 0.
+    unsafe {
+        builtin.mem.write(fptr, decoded);
+    }
+    mask.* = builtin.math.bit_or(mask.*, bit);
+}
+
+pub fn init_field_missing(fptr: *F, mask: *u64, bit: u64) -> !DeserializeErr void
+where
+    F: Type,
+    requires F :- YamlDecode,
+{
+    let val = F.default_when_missing()!;
+
+    -- SAFETY: `fptr` points to uninitialized field slot inside `MaybeUninit<Self>`; caller checked `bit == 0`.
+    unsafe {
+        builtin.mem.write(fptr, val);
+    }
+    mask.* = builtin.math.bit_or(mask.*, bit);
+}
+
+pub fn init_field_default(fptr: *F, mask: *u64, bit: u64)
+where
+    F: Type,
+    requires F :- Default,
+{
+    let val = F.default();
+
+    -- SAFETY: `fptr` points to uninitialized skipped field slot inside `MaybeUninit<Self>`.
+    unsafe {
+        builtin.mem.write(fptr, val);
+    }
+    mask.* = builtin.math.bit_or(mask.*, bit);
+}
+
+-- ============================================================================
+-- Helper for Encoding One Struct Field
+-- ============================================================================
+pub fn emit_struct_field(
+    out: *W,
+    wire_key: str,
+    field_ptr: *F,
+    emitted_any: *bool,
+    indent_step: usize,
+    skip_if_null: bool,
+) -> ![SerializeErr, W.Err] void
+where
+    W :- ByteWriter,
+    F: Type,
+    requires F :- YamlEncode,
+{
+    return while skip_if_null and field_ptr.is_yaml_null();
+    if emitted_any.* {
+        out.write_byte(BYTE_LF)!;
+    }
+    emitted_any.* = true;
+    write_yaml_scalar_str(out, wire_key)!;
+    out.write_str(":")!;
+    if field_ptr.is_yaml_block() {
+        out.write_byte(BYTE_LF)!;
+        field_ptr.encode_yaml(out, indent_step, 1usize, false, 1usize, 64usize)!;
+    } else {
+        out.write_byte(BYTE_SPACE)!;
+        field_ptr.encode_yaml(out, indent_step, 1usize, true, 1usize, 64usize)!;
+    }
+}
+
+-- ============================================================================
+-- Named `derive fn` Strategies
+-- ============================================================================
+
+{-
+    Named `Serialize<.yaml>` derivation strategy for structs.
+    Honors `serialization.attrs.{rename, skip, skip_if_null}`.
+-}
+pub derive fn serialize_yaml(.indent: usize = 2usize) for Serialize<.yaml> {
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        inline if not Type.predicates.is_struct(Self) {
+            meta.compilation.err("yaml_kit.serialize_yaml only supports structs")
+        } else {
+            const field_names = meta.reflection.struct_field_names(Self);
+            const field_attrs = meta.reflection.struct_field_attributes(Self);
+            const field_count = field_names.len();
+            let step = if indent == 0usize { 2usize } else { indent }
+            var emitted_any = false;
+
+            inline for i in 0..field_count {
+                const sym: Symbol = field_names[i];
+                const fa: meta.Object = field_attr_obj(field_attrs, i);
+                inline if not field_is_skipped(fa) {
+                    inline if Type.predicates.has_field(Self, sym) {
+                        const wire_key: str = field_wire_name(fa, sym);
+                        const skip_null: bool = field_skip_if_null(fa);
+                        let fptr = meta.structs.field_ptr(self, sym);
+                        emit_struct_field(writer, wire_key, fptr, emitted_any.ref, step, skip_null)!;
+                    }
+                }
+            }
+            if not emitted_any {
+                writer.write_str("{}")!;
+            }
+        }
+    }
+}
+
+{-
+    Named `Deserialize<.yaml>` derivation strategy for structs.
+    Honors `serialization.attrs.{rename, skip, skip_if_null}`, supports anchors,
+    aliases, merge keys (`<<:`), out-of-order keys, missing `?T` defaults,
+    duplicate-key rejection, optional `.deny_unknown_fields`, and custom allocators.
+-}
+pub derive fn deserialize_yaml(
+    .deny_unknown_fields: bool = false,
+    .max_depth: usize = 64usize,
+    .max_alias_expansions: usize = 1024usize,
+    .resolve_merge_keys: bool = true,
+) for Deserialize<.yaml> {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if not Type.predicates.is_struct(Self) {
+            meta.compilation.err("yaml_kit.deserialize_yaml only supports structs")
+        } else {
+            const field_names = meta.reflection.struct_field_names(Self);
+            const field_attrs = meta.reflection.struct_field_attributes(Self);
+            const field_count = field_names.len();
+            inline if field_count > 64 {
+                meta.compilation.err("yaml_kit.deserialize_yaml supports structs with at most 64 fields")
+            } else {
+                let strict_opts = YamlOptions {
+                    max_depth: max_depth,
+                    max_alias_expansions: max_alias_expansions,
+                    resolve_merge_keys: resolve_merge_keys,
+                    allow_duplicate_keys: false,
+                }
+                let doc = parse_yaml_slice<.A = A, .allocator = allocator>(input, .options = strict_opts).use(yaml_err_to_deserialize_err)!;
+                let doc_ptr = doc.ref;
+                let root? = doc_ptr.root_id() else { return error DeserializeErr.UnexpectedEof; }
+                let entry_count? = doc_ptr.map_len(root) else { return error DeserializeErr.TypeMismatch; }
+
+                -- SAFETY: `out` is only accessed field-by-field via `out_ptr` after initialization,
+                -- guarded by `PartialStructGuard` until all fields are initialized before `assume_init`.
+                var out = unsafe { MaybeUninit<Self>.uninit() }
+                let out_ptr = unsafe { out.as_mut_ptr() }
+                var guard = PartialStructGuard<Self> {
+                    -- SAFETY: `out_ptr` is a valid stack address for the duration of this scope.
+                    addr: unsafe { out_ptr.addr() },
+                    init_mask: 0u64,
+                    active: true,
+                }
+
+                for idx in 0usize..entry_count {
+                    let (key_str, val_id)? = doc_ptr.map_entry(root, idx) else { return error DeserializeErr.SyntaxError; }
+                    var matched = false;
+                    inline for i in 0..field_count {
+                        const sym: Symbol = field_names[i];
+                        const fa: meta.Object = field_attr_obj(field_attrs, i);
+                        const bit: u64 = field_bit_u64(i);
+                        inline if not field_is_skipped(fa) {
+                            inline if Type.predicates.has_field(Self, sym) {
+                                if not matched {
+                                    const wire_key: str = field_wire_name(fa, sym);
+                                    if key_str == wire_key {
+                                        let fptr = meta.structs.field_ptr(out_ptr, sym);
+                                        init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if not matched {
+                        inline if deny_unknown_fields {
+                            return error DeserializeErr.UnknownField;
+                        }
+                    }
+                }
+
+                -- Populate skipped fields via `Default` and missing fields via `default_when_missing`
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    const fa: meta.Object = field_attr_obj(field_attrs, i);
+                    const bit: u64 = field_bit_u64(i);
+                    inline if Type.predicates.has_field(Self, sym) {
+                        if builtin.math.bit_and(guard.init_mask, bit) == 0u64 {
+                            let fptr = meta.structs.field_ptr(out_ptr, sym);
+                            inline if field_is_skipped(fa) {
+                                init_field_default(fptr, guard.ref.init_mask, bit);
+                            } else {
+                                init_field_missing(fptr, guard.ref.init_mask, bit)!;
+                            }
+                        }
+                    }
+                }
+
+                guard.active = false;
+
+                -- SAFETY: Every field `0..field_count` has been initialized above and `guard` is disarmed.
+                unsafe { out.assume_init() }
+            }
+        }
+    }
+}
+
+pure comptime fn yaml_struct_schema_fields(T: Type) -> meta.List<SchemaField> {
+    let field_names = meta.reflection.struct_field_names(T);
+    let field_types = meta.reflection.struct_field_types(T);
+    let field_attrs = meta.reflection.struct_field_attributes(T);
+    var out: meta.List<SchemaField> = [];
+    var it = field_names.iter().enumerate();
+    while true {
+        let e? = it.next() else { break; }
+        let (idx, sym) = e;
+        let fa = field_attr_obj(field_attrs, idx);
+        if not field_is_skipped(fa) {
+            let wire = field_wire_name(fa, sym);
+            let fty = field_types[idx];
+            let required = not Type.predicates.is_optional(fty) and not field_skip_if_null(fa);
+            out.append(SchemaField.new(wire, required, meta.reflection.type_name(fty)));
+        }
+    }
+    out
+}
+
+{- Compile-time `Schema<.yaml>` reflection strategy for structs. -}
+pub derive fn yaml_schema for Schema<.yaml> {
+    pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
+        if Type.predicates.is_struct(Self) { SchemaKind.struct_kind } else { error SchemaErr.UnsupportedType }
+    }
+
+    pure comptime fn schema_fields() -> !SchemaErr meta.List<SchemaField> {
+        if Type.predicates.is_struct(Self) { yaml_struct_schema_fields(Self) } else { error SchemaErr.UnsupportedType }
+    }
+}
+
+fn map_de_err_to_config_err(err: DeserializeErr) -> ConfigErr {
+    err match {
+        .MissingField => ConfigErr.KeyNotFound,
+        .TypeMismatch => ConfigErr.TypeMismatch,
+        .NumericOverflow => ConfigErr.TypeMismatch,
+        .AllocFailed => ConfigErr.AllocFailed,
+        _ => ConfigErr.ParseFailed,
+    }
+}
+
+pub struct DeserializeErrToConfigErrAdaptor {}
+
+impl HandleError<DeserializeErr, !ConfigErr T> for DeserializeErrToConfigErrAdaptor where T {
+    fn handle_error(*self, err: DeserializeErr) -> !ConfigErr T {
+        error map_de_err_to_config_err(err)
+    }
+}
+
+pub const deserialize_err_to_config_err: DeserializeErrToConfigErrAdaptor = DeserializeErrToConfigErrAdaptor {}
+
+{-
+    Named Tier 2 `config.ConfigLoad<.yaml>` derivation strategy bridging any
+    type implementing `Deserialize<.yaml>`.
+-}
+pub derive fn config_load_yaml for ConfigLoad<.yaml> {
+    fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if std.mem.Id<allocator> == std.mem.Id<DefaultAllocator.default> {
+            Self.as(Deserialize<.yaml>).deserialize(bytes).use(deserialize_err_to_config_err)
+        } else {
+            Self.as(Deserialize<.yaml>).deserialize<.A = A, .allocator = allocator>(bytes).use(deserialize_err_to_config_err)
+        }
+    }
+}

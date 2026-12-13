@@ -1,0 +1,182 @@
+use builtin.fmt.{ByteWriter, Debug}
+use std.prelude.*;
+
+{-
+    Core value types, zero-niche `OptionCase` handles, spans, parser options,
+    and streaming algebraic effect definitions for `yaml_kit`.
+-}
+
+{-
+    Compact 4-byte node handle with zero-tag `OptionCase` niche (`u32.MAX`).
+    `Type.size_of(?YamlNodeId) == Type.size_of(YamlNodeId) == 4`.
+-}
+pub struct YamlNodeId {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Debug for YamlNodeId;
+
+impl OptionCase for YamlNodeId {
+    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = YamlNodeId { raw: u32.MAX }
+}
+
+impl YamlNodeId {
+    pub pure fn new(index: usize) -> ?Self {
+        return null while index >= u32.MAX.as(usize);
+        YamlNodeId { raw: index.as(u32) }
+    }
+
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+}
+
+{- Compact 8-byte byte-range span into a YAML source buffer. -}
+pub struct YamlSpan {
+    start: u32,
+    len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for YamlSpan;
+
+impl YamlSpan {
+    pub pure fn new(start: usize, len: usize) -> Self {
+        YamlSpan { start: start.as(u32), len: len.as(u32) }
+    }
+
+    pub pure fn start(self) -> usize = self.start.as(usize);
+    pub pure fn len(self) -> usize = self.len.as(usize);
+    pub pure fn is_empty(self) -> bool = self.len == 0u32;
+
+    pub pure fn slice_from(self, source: str) -> &source ?str {
+        let s = self.start.as(u64);
+        let l = self.len.as(u64);
+        let e? = s.checked_add(l) else { return null; }
+        source.slice(s, e)
+    }
+}
+
+{- YAML scalar lexical presentation style. -}
+pub enum YamlScalarStyle {
+    plain,
+    single_quoted,
+    double_quoted,
+    literal_block,
+    folded_block,
+}
+
+derive Clone, Copy, Eq, Debug for YamlScalarStyle;
+
+{-
+    Flat DOM node stored contiguously inside `YamlDoc.nodes`.
+    Strings index into `YamlDoc.strings`; sequences slice `YamlDoc.children`;
+    mappings slice `YamlDoc.entries`.
+-}
+pub enum YamlNode {
+    null_val,
+    bool_val(bool),
+    int_val(i64),
+    uint_val(u64),
+    float_val(f64),
+    str_val(u32),
+    seq_val(u32, u32),
+    map_val(u32, u32),
+}
+
+derive Clone, Copy, Debug for YamlNode;
+
+{- Key-value entry in a flat YAML mapping (`key_idx` indexes `YamlDoc.strings`). -}
+pub struct YamlEntry {
+    key_idx: u32,
+    val_node: YamlNodeId,
+}
+
+derive Clone, Copy, Eq, Debug for YamlEntry;
+
+impl YamlEntry {
+    pub pure fn new(key_idx: u32, val_node: YamlNodeId) -> Self {
+        YamlEntry { key_idx: key_idx, val_node: val_node }
+    }
+
+    pub pure fn key_index(self) -> usize = self.key_idx.as(usize);
+    pub pure fn value_id(self) -> YamlNodeId = self.val_node;
+}
+
+{- Configurable parser & alias-bomb defense options with safe defaults. -}
+pub struct YamlOptions {
+    max_depth: usize = 64usize,
+    max_alias_expansions: usize = 1024usize,
+    resolve_merge_keys: bool = true,
+    allow_duplicate_keys: bool = true,
+}
+
+derive Clone, Copy, Eq, Debug for YamlOptions;
+
+impl YamlOptions {
+    pub pure fn default_options() -> Self {
+        YamlOptions { max_depth: 64usize, max_alias_expansions: 1024usize, resolve_merge_keys: true, allow_duplicate_keys: true }
+    }
+}
+
+impl Default for YamlOptions {
+    fn default() -> Self = YamlOptions.default_options();
+}
+
+{-
+    Streaming YAML event emitted through the `on_yaml_event` algebraic effect.
+    Carries zero-copy borrowed `str` payloads directly from the input or DOM.
+-}
+pub enum YamlEvent {
+    stream_start,
+    stream_end,
+    doc_start,
+    doc_end,
+    seq_start,
+    seq_end,
+    map_start,
+    map_end,
+    null_scalar,
+    bool_scalar(bool),
+    int_scalar(i64),
+    uint_scalar(u64),
+    float_scalar(f64),
+    str_scalar(str),
+    key_scalar(str),
+}
+
+derive Clone, Copy, Debug for YamlEvent;
+
+impl AsCell for YamlEvent {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .str_scalar(s) => s,
+            .key_scalar(s) => s,
+            _ => empty_view(),
+        }
+    }
+}
+
+impl Eq for YamlEvent {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (.stream_start, .stream_start) => true,
+            (.stream_end, .stream_end) => true,
+            (.doc_start, .doc_start) => true,
+            (.doc_end, .doc_end) => true,
+            (.seq_start, .seq_start) => true,
+            (.seq_end, .seq_end) => true,
+            (.map_start, .map_start) => true,
+            (.map_end, .map_end) => true,
+            (.null_scalar, .null_scalar) => true,
+            (.bool_scalar(a), .bool_scalar(b)) => a == b,
+            (.int_scalar(a), .int_scalar(b)) => a == b,
+            (.uint_scalar(a), .uint_scalar(b)) => a == b,
+            (.float_scalar(a), .float_scalar(b)) => (a.is_nan() and b.is_nan()) or a == b,
+            (.str_scalar(a), .str_scalar(b)) => a == b,
+            (.key_scalar(a), .key_scalar(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+{- Algebraic effect for zero-allocation streaming YAML traversal. -}
+pub effect on_yaml_event(event: YamlEvent);

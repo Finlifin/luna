@@ -1,0 +1,458 @@
+use builtin.fmt.{ByteWriter, Debug}
+use errors.YamlErr;
+use grammar.decode_dec_digit;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.string.CowStr;
+use types.{YamlEntry, YamlEvent, YamlNode, YamlNodeId, on_yaml_event}
+
+{-
+    Flat, cache-friendly, allocator-parametric YAML 1.2 DOM (`YamlDoc<.A, .allocator>`).
+
+    - Stores all nodes, zero-copy `CowStr` strings, sequence child handles,
+      mapping entries, and multi-document root handles in five contiguous `Vec`s.
+    - Does NOT implement `AsCell` (it is an owning heap container); exposes a
+      named `spec fn buffer(*self) -> MemoryView` so borrowed `&self.buffer() ?str`
+      views remain decoupled from moves of the `YamlDoc` descriptor itself.
+    - Supports single-document and multi-document YAML streams (`doc_count()`,
+      `doc_root(i)`, `root_id()`), dot-separated path queries (`get_path("a.0.b")`),
+      deep cross-allocator structural equality (`Eq`), and zero-allocation
+      algebraic-effect replay (`visit_events`).
+-}
+pub struct YamlDoc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<YamlNode, .A = A, .allocator = allocator>,
+    strings: Vec<CowStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    children: Vec<YamlNodeId, .A = A, .allocator = allocator>,
+    entries: Vec<YamlEntry, .A = A, .allocator = allocator>,
+    roots: Vec<YamlNodeId, .A = A, .allocator = allocator>,
+}
+
+pure fn parse_path_index(seg: str) -> ?usize {
+    let len = seg.byte_length();
+    return null while len == 0u64;
+    var acc: usize = 0usize;
+    var i: u64 = 0u64;
+    while i < len {
+        let b? = seg.byte(i) else { return null; }
+        let d? = decode_dec_digit(b) else { return null; }
+        let mul? = acc.checked_mul(10usize) else { return null; }
+        let next? = mul.checked_add(d.as(usize)) else { return null; }
+        acc = next;
+        i += 1u64;
+    }
+    acc
+}
+
+impl YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.strings.buffer()
+    }
+
+    pub pure fn new() -> Self {
+        YamlDoc<.A = A, .allocator = alloc> {
+            nodes: Vec<YamlNode, .A = A, .allocator = alloc>.new(),
+            strings: Vec<CowStr<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            children: Vec<YamlNodeId, .A = A, .allocator = alloc>.new(),
+            entries: Vec<YamlEntry, .A = A, .allocator = alloc>.new(),
+            roots: Vec<YamlNodeId, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    -- Internal pool builders used by `parser`
+    fn push_node_raw(*self, node: YamlNode) -> ![AllocErr, YamlErr] YamlNodeId {
+        let idx = self.nodes.len();
+        let id? = YamlNodeId.new(idx) else { return error YamlErr.AliasExpansionLimitExceeded; }
+        self.nodes.try_push(node)!;
+        id
+    }
+
+    fn push_cow_str_raw(*self, s: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] u32 {
+        let idx = self.strings.len();
+        return error YamlErr.AliasExpansionLimitExceeded while idx >= u32.MAX.as(usize);
+        self.strings.try_push(s)!;
+        idx.as(u32)
+    }
+
+    fn push_child_raw(*self, id: YamlNodeId) -> !AllocErr void {
+        self.children.try_push(id)
+    }
+
+    fn push_entry_raw(*self, entry: YamlEntry) -> !AllocErr void {
+        self.entries.try_push(entry)
+    }
+
+    fn push_root_raw(*self, id: YamlNodeId) -> !AllocErr void {
+        self.roots.try_push(id)
+    }
+
+    fn children_len_raw(*self) -> usize = self.children.len();
+    fn entries_len_raw(*self) -> usize = self.entries.len();
+
+    -- ========================================================================
+    -- Public Inspection & Query APIs
+    -- ========================================================================
+    pub fn doc_count(*self) -> usize = self.roots.len();
+    pub fn is_empty(*self) -> bool = self.roots.is_empty();
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn root_id(*self) -> ?YamlNodeId = self.roots.get(0usize);
+
+    pub fn doc_root(*self, doc_index: usize) -> ?YamlNodeId = self.roots.get(doc_index);
+
+    pub fn node(*self, id: YamlNodeId) -> ?YamlNode = self.nodes.get(id.index());
+
+    pub fn is_null(*self, id: YamlNodeId) -> bool {
+        self.node(id) match {
+            n? => n matches .null_val,
+            null => false,
+        }
+    }
+
+    pub fn as_bool(*self, id: YamlNodeId) -> ?bool {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .bool_val(b) => b,
+            _ => null,
+        }
+    }
+
+    pub fn as_i64(*self, id: YamlNodeId) -> ?i64 {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .int_val(i) => i,
+            _ => null,
+        }
+    }
+
+    pub fn as_u64(*self, id: YamlNodeId) -> ?u64 {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .uint_val(u) => u,
+            .int_val(i) => if i >= 0i64 { i.as(u64) } else { null },
+            _ => null,
+        }
+    }
+
+    pub fn as_f64(*self, id: YamlNodeId) -> ?f64 {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .float_val(f) => f,
+            _ => null,
+        }
+    }
+
+    pub fn as_number_f64(*self, id: YamlNodeId) -> ?f64 {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .float_val(f) => f,
+            .int_val(i) => i.as(f64),
+            .uint_val(u) => u.as(f64),
+            _ => null,
+        }
+    }
+
+    pub fn string_at(*self, index: usize) -> &self.buffer() ?str {
+        let cs? = self.strings.get_ref(index) else { return null; }
+        let len = cs.len();
+        return "" while len == 0usize;
+        let addr = cs.as_bytes_addr();
+
+        -- SAFETY: `CowStr` holds valid UTF-8 bytes at `addr[0..len]` tied to `self.strings` / input lifetime.
+        unsafe { builtin.mem.borrow_str(self.strings.as_ptr(), addr, len) }
+    }
+
+    pub fn as_str(*self, id: YamlNodeId) -> &self.buffer() ?str {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .str_val(si) => self.string_at(si.as(usize)),
+            _ => null,
+        }
+    }
+
+    {- Returns `true` if `id` is a string node backed by a zero-copy borrowed `CowStr`. -}
+    pub fn is_str_borrowed(*self, id: YamlNodeId) -> bool {
+        let n? = self.node(id) else { return false; }
+        n match {
+            .str_val(si) => {
+                let cs? = self.strings.get_ref(si.as(usize)) else { return false; }
+                cs.is_borrowed()
+            },
+            _ => false,
+        }
+    }
+
+    pub fn seq_len(*self, id: YamlNodeId) -> ?usize {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .seq_val(_, len) => len.as(usize),
+            _ => null,
+        }
+    }
+
+    pub fn seq_get(*self, id: YamlNodeId, index: usize) -> ?YamlNodeId {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .seq_val(start, len) => {
+                return null while index >= len.as(usize);
+                let pos? = start.as(usize).checked_add(index) else { return null; }
+                self.children.get(pos)
+            },
+            _ => null,
+        }
+    }
+
+    pub fn map_len(*self, id: YamlNodeId) -> ?usize {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .map_val(_, len) => len.as(usize),
+            _ => null,
+        }
+    }
+
+    pub fn map_entry_raw(*self, id: YamlNodeId, index: usize) -> ?YamlEntry {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .map_val(start, len) => {
+                return null while index >= len.as(usize);
+                let pos? = start.as(usize).checked_add(index) else { return null; }
+                self.entries.get(pos)
+            },
+            _ => null,
+        }
+    }
+
+    pub fn map_entry(*self, id: YamlNodeId, index: usize) -> &self.buffer() ?Tuple<str, YamlNodeId> {
+        let entry? = self.map_entry_raw(id, index) else { return null; }
+        let key? = self.string_at(entry.key_index()) else { return null; }
+        (key, entry.value_id())
+    }
+
+    pub fn map_get(*self, id: YamlNodeId, key: str) -> ?YamlNodeId {
+        let n? = self.node(id) else { return null; }
+        n match {
+            .map_val(start, len) => {
+                let count = len.as(usize);
+                let base = start.as(usize);
+                for i in 0usize..count {
+                    let entry? = self.entries.get(base + i) else { break; }
+                    let cs? = self.strings.get_ref(entry.key_index()) else { continue; }
+                    return entry.value_id() while cs.equals_str(key);
+                }
+                null
+            },
+            _ => null,
+        }
+    }
+
+    {-
+        Queries a nested node using a dot-separated path (e.g. `"server.tls.port"`
+        or `"users.1.name"`), resolving both mapping keys and numeric sequence indices.
+    -}
+    pub fn get_path(*self, path: str, .doc_index: usize = 0usize) -> ?YamlNodeId {
+        var cur? = self.doc_root(doc_index) else { return null; }
+        return cur while path.is_empty();
+        var rem = path;
+        while not rem.is_empty() {
+            let (seg, rest) = rem.split_once(".") match {
+                pair? => pair,
+                null => (rem, ""),
+            }
+            let n? = self.node(cur) else { return null; }
+            cur = n match {
+                .map_val(_, _) => {
+                    let found? = self.map_get(cur, seg) else { return null; }
+                    found
+                },
+                .seq_val(_, _) => {
+                    let idx? = parse_path_index(seg) else { return null; }
+                    let found? = self.seq_get(cur, idx) else { return null; }
+                    found
+                },
+                _ => return null,
+            }
+            rem = rest;
+        }
+        cur
+    }
+
+    pub fn get_str(*self, path: str, .doc_index: usize = 0usize) -> &self.buffer() ?str {
+        let id? = self.get_path(path, .doc_index = doc_index) else { return null; }
+        self.as_str(id)
+    }
+
+    pub fn get_bool(*self, path: str, .doc_index: usize = 0usize) -> ?bool {
+        let id? = self.get_path(path, .doc_index = doc_index) else { return null; }
+        self.as_bool(id)
+    }
+
+    pub fn get_i64(*self, path: str, .doc_index: usize = 0usize) -> ?i64 {
+        let id? = self.get_path(path, .doc_index = doc_index) else { return null; }
+        self.as_i64(id)
+    }
+
+    pub fn get_u64(*self, path: str, .doc_index: usize = 0usize) -> ?u64 {
+        let id? = self.get_path(path, .doc_index = doc_index) else { return null; }
+        self.as_u64(id)
+    }
+
+    pub fn get_f64(*self, path: str, .doc_index: usize = 0usize) -> ?f64 {
+        let id? = self.get_path(path, .doc_index = doc_index) else { return null; }
+        self.as_f64(id)
+    }
+
+    -- ========================================================================
+    -- Streaming Algebraic Effect Replay (`#on_yaml_event`)
+    -- ========================================================================
+    pub fn visit_node_events(*self, id: YamlNodeId) -> #on_yaml_event void {
+        let n? = self.node(id) else { return; }
+        n match {
+            .null_val => on_yaml_event(YamlEvent.null_scalar)#,
+            .bool_val(b) => on_yaml_event(YamlEvent.bool_scalar(b))#,
+            .int_val(i) => on_yaml_event(YamlEvent.int_scalar(i))#,
+            .uint_val(u) => on_yaml_event(YamlEvent.uint_scalar(u))#,
+            .float_val(f) => on_yaml_event(YamlEvent.float_scalar(f))#,
+            .str_val(si) => {
+                let text = self.string_at(si.as(usize)).unwrap_or("");
+                on_yaml_event(YamlEvent.str_scalar(text))#;
+            },
+            .seq_val(start, len) => {
+                on_yaml_event(YamlEvent.seq_start)#;
+                let base = start.as(usize);
+                let count = len.as(usize);
+                for i in 0usize..count {
+                    let cid? = self.children.get(base + i) else { break; }
+                    self.visit_node_events(cid)#;
+                }
+                on_yaml_event(YamlEvent.seq_end)#;
+            },
+            .map_val(start, len) => {
+                on_yaml_event(YamlEvent.map_start)#;
+                let base = start.as(usize);
+                let count = len.as(usize);
+                for i in 0usize..count {
+                    let entry? = self.entries.get(base + i) else { break; }
+                    let key = self.string_at(entry.key_index()).unwrap_or("");
+                    on_yaml_event(YamlEvent.key_scalar(key))#;
+                    self.visit_node_events(entry.value_id())#;
+                }
+                on_yaml_event(YamlEvent.map_end)#;
+            },
+        }
+    }
+
+    pub fn visit_events(*self, .doc_index: ?usize = null) -> #on_yaml_event void {
+        on_yaml_event(YamlEvent.stream_start)#;
+        doc_index match {
+            idx? => {
+                self.doc_root(idx) match {
+                    root? => {
+                        on_yaml_event(YamlEvent.doc_start)#;
+                        self.visit_node_events(root)#;
+                        on_yaml_event(YamlEvent.doc_end)#;
+                    },
+                    null => {},
+                }
+            },
+            null => {
+                let count = self.doc_count();
+                for i in 0usize..count {
+                    let root? = self.doc_root(i) else { break; }
+                    on_yaml_event(YamlEvent.doc_start)#;
+                    self.visit_node_events(root)#;
+                    on_yaml_event(YamlEvent.doc_end)#;
+                }
+            },
+        }
+        on_yaml_event(YamlEvent.stream_end)#;
+    }
+
+    -- ========================================================================
+    -- Deep Cross-Allocator Structural Equality
+    -- ========================================================================
+    pub fn nodes_equal(*self, a: YamlNodeId, other: *YamlDoc<.A = OA, .allocator = oa>, b: YamlNodeId) -> bool
+    where
+        OA: Type,
+        requires OA :- Allocator,
+        quote oa: lift *OA,
+    {
+        let na? = self.node(a) else { return false; }
+        let nb? = other.node(b) else { return false; }
+        (na, nb) match {
+            (.null_val, .null_val) => true,
+            (.bool_val(x), .bool_val(y)) => x == y,
+            (.int_val(x), .int_val(y)) => x == y,
+            (.uint_val(x), .uint_val(y)) => x == y,
+            (.float_val(x), .float_val(y)) => (x.is_nan() and y.is_nan()) or x == y,
+            (.str_val(sa), .str_val(sb)) => {
+                let ta? = self.string_at(sa.as(usize)) else { return false; }
+                let tb? = other.string_at(sb.as(usize)) else { return false; }
+                ta == tb
+            },
+            (.seq_val(start_a, len_a), .seq_val(start_b, len_b)) => {
+                return false while len_a != len_b;
+                let count = len_a.as(usize);
+                for i in 0usize..count {
+                    let ca? = self.children.get(start_a.as(usize) + i) else { return false; }
+                    let cb? = other.children.get(start_b.as(usize) + i) else { return false; }
+                    return false while not self.nodes_equal(ca, other, cb);
+                }
+                true
+            },
+            (.map_val(start_a, len_a), .map_val(start_b, len_b)) => {
+                return false while len_a != len_b;
+                let count = len_a.as(usize);
+                for i in 0usize..count {
+                    let ea? = self.entries.get(start_a.as(usize) + i) else { return false; }
+                    let key_a? = self.string_at(ea.key_index()) else { return false; }
+                    let val_b? = other.map_get(b, key_a) else { return false; }
+                    return false while not self.nodes_equal(ea.value_id(), other, val_b);
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Eq for YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool {
+        let count = self.doc_count();
+        return false while count != other.doc_count();
+        for i in 0usize..count {
+            let ra? = self.doc_root(i) else { return false; }
+            let rb? = other.doc_root(i) else { return false; }
+            return false while not self.nodes_equal(ra, other, rb);
+        }
+        true
+    }
+}
+
+impl Debug for YamlDoc<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("YamlDoc(docs=")!;
+        self.doc_count().as(Debug).write_debug(output)!;
+        output.write_str(", nodes=")!;
+        self.node_count().as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}

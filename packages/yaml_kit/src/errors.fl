@@ -1,0 +1,175 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.text.Utf8Err;
+use config.ConfigErr;
+use serialization.{DeserializeErr, SerializeErr}
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+
+{-
+    Domain error enumeration for YAML 1.2 parsing, resolution, and querying,
+    alongside reusable zero-sized `HandleError` adaptors for Tier 2
+    `serialization` and `config` error rows and `DecideAllocErr` delivery.
+-}
+pub enum YamlErr {
+    UnexpectedEof,
+    InvalidUtf8,
+    TabInIndentation,
+    InvalidIndentation,
+    UnexpectedToken,
+    UnterminatedString,
+    UnterminatedFlow,
+    InvalidEscape,
+    InvalidUnicode,
+    InvalidBlockHeader,
+    InvalidAnchor,
+    UnknownAlias,
+    CyclicAlias,
+    AliasExpansionLimitExceeded,
+    InvalidMergeKey,
+    DuplicateKey,
+    DepthLimitExceeded,
+    DocumentNotFound,
+    TypeMismatch,
+    TrailingContent,
+}
+
+derive Clone, Copy, Eq, Debug for YamlErr;
+
+impl Display for YamlErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let msg = self.* match {
+            .UnexpectedEof => "unexpected end of YAML input",
+            .InvalidUtf8 => "invalid UTF-8 byte sequence in YAML input",
+            .TabInIndentation => "tab character is forbidden in YAML indentation",
+            .InvalidIndentation => "invalid YAML block indentation",
+            .UnexpectedToken => "unexpected YAML token",
+            .UnterminatedString => "unterminated quoted YAML string",
+            .UnterminatedFlow => "unterminated YAML flow collection",
+            .InvalidEscape => "invalid escape sequence in double-quoted YAML string",
+            .InvalidUnicode => "invalid Unicode scalar value in escape sequence",
+            .InvalidBlockHeader => "invalid YAML block scalar header",
+            .InvalidAnchor => "invalid YAML anchor or alias name",
+            .UnknownAlias => "reference to undefined YAML alias",
+            .CyclicAlias => "cyclic YAML alias reference detected",
+            .AliasExpansionLimitExceeded => "YAML alias expansion budget exceeded",
+            .InvalidMergeKey => "YAML merge key `<<` requires a mapping or sequence of mappings",
+            .DuplicateKey => "duplicate key in YAML mapping",
+            .DepthLimitExceeded => "YAML nesting depth limit exceeded",
+            .DocumentNotFound => "YAML document index out of range",
+            .TypeMismatch => "YAML value type mismatch",
+            .TrailingContent => "unexpected trailing content in YAML document",
+        }
+        output.write_str(msg)
+    }
+}
+
+impl YamlErr {
+    pub pure fn to_deserialize_err(self) -> DeserializeErr {
+        self match {
+            .UnexpectedEof => DeserializeErr.UnexpectedEof,
+            .InvalidUtf8 => DeserializeErr.InvalidUtf8,
+            .InvalidUnicode => DeserializeErr.InvalidUtf8,
+            .DuplicateKey => DeserializeErr.DuplicateField,
+            .DepthLimitExceeded => DeserializeErr.DepthLimitExceeded,
+            .TypeMismatch => DeserializeErr.TypeMismatch,
+            .TrailingContent => DeserializeErr.TrailingData,
+            _ => DeserializeErr.SyntaxError,
+        }
+    }
+
+    pub pure fn to_config_err(self) -> ConfigErr {
+        self match {
+            .DocumentNotFound => ConfigErr.KeyNotFound,
+            .TypeMismatch => ConfigErr.TypeMismatch,
+            _ => ConfigErr.ParseFailed,
+        }
+    }
+}
+
+{- Reusable `.use(...)` error adaptor translating `YamlErr` into `DeserializeErr`. -}
+pub struct YamlErrToDeserializeErrAdaptor {}
+
+impl HandleError<YamlErr, !DeserializeErr T> for YamlErrToDeserializeErrAdaptor where T {
+    fn handle_error(*self, value: YamlErr) -> !DeserializeErr T {
+        error value.to_deserialize_err()
+    }
+}
+
+pub const yaml_err_to_deserialize_err: YamlErrToDeserializeErrAdaptor = YamlErrToDeserializeErrAdaptor {}
+
+{- Reusable `.use(...)` error adaptor translating `YamlErr` into `ConfigErr`. -}
+pub struct YamlErrToConfigErrAdaptor {}
+
+impl HandleError<YamlErr, !ConfigErr T> for YamlErrToConfigErrAdaptor where T {
+    fn handle_error(*self, value: YamlErr) -> !ConfigErr T {
+        error value.to_config_err()
+    }
+}
+
+pub const yaml_err_to_config_err: YamlErrToConfigErrAdaptor = YamlErrToConfigErrAdaptor {}
+
+{- Reusable `.use(...)` error adaptor translating `AllocErr` into `DeserializeErr.AllocFailed`. -}
+pub struct AllocErrToDeserializeErrAdaptor {}
+
+impl HandleError<AllocErr, !DeserializeErr T> for AllocErrToDeserializeErrAdaptor where T {
+    fn handle_error(*self, _value: AllocErr) -> !DeserializeErr T {
+        error DeserializeErr.AllocFailed
+    }
+}
+
+pub const alloc_err_to_deserialize_err: AllocErrToDeserializeErrAdaptor = AllocErrToDeserializeErrAdaptor {}
+
+{- Reusable `.use(...)` error adaptor translating `AllocErr` into `ConfigErr.AllocFailed`. -}
+pub struct AllocErrToConfigErrAdaptor {}
+
+impl HandleError<AllocErr, !ConfigErr T> for AllocErrToConfigErrAdaptor where T {
+    fn handle_error(*self, _value: AllocErr) -> !ConfigErr T {
+        error ConfigErr.AllocFailed
+    }
+}
+
+pub const alloc_err_to_config_err: AllocErrToConfigErrAdaptor = AllocErrToConfigErrAdaptor {}
+
+{- Reusable `.use(...)` error adaptor translating `AllocErr` into `SerializeErr.AllocFailed`. -}
+pub struct AllocErrToSerializeErrAdaptor {}
+
+impl HandleError<AllocErr, !SerializeErr T> for AllocErrToSerializeErrAdaptor where T {
+    fn handle_error(*self, _value: AllocErr) -> !SerializeErr T {
+        error SerializeErr.AllocFailed
+    }
+}
+
+pub const alloc_err_to_serialize_err: AllocErrToSerializeErrAdaptor = AllocErrToSerializeErrAdaptor {}
+
+{- Reusable `.use(...)` error adaptor translating `Utf8Err` into `YamlErr.InvalidUtf8`. -}
+pub struct Utf8ErrToYamlErrAdaptor {}
+
+impl HandleError<Utf8Err, !YamlErr T> for Utf8ErrToYamlErrAdaptor where T {
+    fn handle_error(*self, _value: Utf8Err) -> !YamlErr T {
+        error YamlErr.InvalidUtf8
+    }
+}
+
+pub const utf8_err_to_yaml_err: Utf8ErrToYamlErrAdaptor = Utf8ErrToYamlErrAdaptor {}
+
+{-
+    Delivers a fallible `(AllocErr, DomainErr)` computation according to Flurry's
+    zero-`AllocErr` default-allocator contract:
+    - For `DefaultAllocator.default`, `AllocErr` aborts via `builtin.control.runtime_abort()`,
+      reducing the return row to `!DomainErr T`.
+    - For any custom runtime-dependent allocator, both errors are preserved as
+      `![AllocErr, DomainErr] T`.
+-}
+pub fn deliver_domain_alloc(
+    comptime D: Type,
+    result: ![AllocErr, D] T,
+) -> !DecideAllocErr(allocator) !D T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}

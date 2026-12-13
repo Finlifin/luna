@@ -1,0 +1,56 @@
+{-
+    `lang.flurry.packages.yaml_kit` — YAML 1.2 Core Schema Parser, Zero-Copy
+    Flat DOM, Streaming Algebraic Effect Visitor, Block Emitter, and Tier 2
+    `serialization` & `config` Protocol Derivers.
+-}
+use tests;
+
+pub use codec.{YamlDecode, YamlEncode, from_yaml_slice, from_yaml_str, to_yaml_into, to_yaml_string, to_yaml_writer}
+pub use config.{ConfigErr, ConfigLoad}
+pub use deriving.{config_load_yaml, deserialize_yaml, serialize_yaml, yaml_schema}
+pub use dom.YamlDoc;
+pub use emitter.{IndentedWriter, emit_yaml_doc_writer, emit_yaml_node, write_yaml_f64, write_yaml_quoted_str, write_yaml_scalar_str}
+pub use errors.{
+    AllocErrToConfigErrAdaptor,
+    AllocErrToDeserializeErrAdaptor,
+    AllocErrToSerializeErrAdaptor,
+    Utf8ErrToYamlErrAdaptor,
+    YamlErr,
+    YamlErrToConfigErrAdaptor,
+    YamlErrToDeserializeErrAdaptor,
+    alloc_err_to_config_err,
+    alloc_err_to_deserialize_err,
+    alloc_err_to_serialize_err,
+    deliver_domain_alloc,
+    utf8_err_to_yaml_err,
+    yaml_err_to_config_err,
+    yaml_err_to_deserialize_err,
+}
+pub use grammar.{
+    BlockScalarHeader,
+    CoreScalar,
+    ParserFlags,
+    YamlByte,
+    YamlDigitByte,
+    YamlEmitByte,
+    YamlEscapeByte,
+    YamlOctalByte,
+    plain_scalar_needs_quoting,
+    resolve_core_plain_scalar,
+}
+pub use parser.{parse_yaml, parse_yaml_slice, stream_yaml_events, stream_yaml_events_alloc}
+pub use scanner.YamlCursor;
+pub use serialization.{
+    ComptimeSchemaFieldOps,
+    Deserialize,
+    DeserializeErr,
+    Schema,
+    SchemaErr,
+    SchemaField,
+    SchemaFieldOps,
+    SchemaKind,
+    Serialize,
+    SerializeErr,
+}
+pub use std.string.CowStr as YamlStr;
+pub use types.{YamlEntry, YamlEvent, YamlNode, YamlNodeId, YamlOptions, YamlScalarStyle, YamlSpan, on_yaml_event}

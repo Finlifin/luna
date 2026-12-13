@@ -1,0 +1,1160 @@
+use attrs.compilation.{cold, inline_always}
+use errors.{YamlErr, utf8_err_to_yaml_err}
+use grammar.{
+    BYTE_AMP,
+    BYTE_BACKSLASH,
+    BYTE_COLON,
+    BYTE_CR,
+    BYTE_DASH,
+    BYTE_DOT,
+    BYTE_DQUOTE,
+    BYTE_GT,
+    BYTE_HASH,
+    BYTE_LF,
+    BYTE_PERCENT,
+    BYTE_PIPE,
+    BYTE_PLUS,
+    BYTE_SPACE,
+    BYTE_SQUOTE,
+    BYTE_STAR,
+    BYTE_TAB,
+    BlockScalarHeader,
+    YamlByte,
+    YamlEscapeByte,
+    decode_dec_digit,
+    is_anchor_char,
+    is_flow_indicator,
+    is_line_break,
+    is_space_or_tab,
+    is_ws_or_nl,
+    parse_hex2_bytes,
+    parse_hex8_bytes,
+}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.string.CowStr;
+use std.text.utf8.{decode_utf16_surrogate_pair, parse_hex4_bytes, validate_utf8_slice}
+
+{-
+    YAML 1.2 zero-copy lexical cursor (`YamlCursor`) and scalar decoders.
+
+    - Implements `AsCell` so `&cursor` propagates exact reachability to the source
+      UTF-8 buffer without raw `usize` pointer arithmetic.
+    - Returns zero-copy `CowStr` (0 bytes allocated) for single-line plain,
+      single-quoted, and unescaped double-quoted scalars.
+    - Handles all YAML 1.2 double-quoted escapes (`\0`, `\a`, `\b`, `\t`, `\n`,
+      `\v`, `\f`, `\r`, `\e`, `\ `, `\"`, `\/`, `\\`, `\N`, `\_`, `\L`, `\P`,
+      `\xXX`, `\uXXXX` with UTF-16 surrogate pairs, `\UXXXXXXXX`, and escaped
+      line breaks) and literal (`|`) / folded (`>`) block scalars with chomping
+      (`-` / `+`) and explicit indent indicators (`1`..`9`).
+-}
+pub struct YamlCursor {
+    source: str,
+    pos: usize,
+}
+
+impl AsCell for YamlCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.source
+    }
+}
+
+-- ============================================================================
+-- Helper functions for UTF-8 and CowStr assembly
+-- ============================================================================
+fn push_codepoint_alloc(out: *String<.A = A, .allocator = alloc>, cp: u32) -> ![AllocErr, YamlErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return error YamlErr.InvalidUnicode while cp > 0x10FFFFu32 or (cp >= 0xD800u32 and cp <= 0xDFFFu32);
+    let ch? = char.from_u32(cp) else { return error YamlErr.InvalidUnicode; }
+    out.push_char(ch)!;
+}
+
+fn trim_trailing_spaces_in_string(out: *String<.A = A, .allocator = alloc>, floor_len: usize)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var new_len = out.len();
+    while new_len > floor_len {
+        let b? = out.byte(new_len - 1usize) else { break; }
+        break while not is_space_or_tab(b);
+        new_len -= 1usize;
+    }
+    let _ = out.truncate(new_len);
+}
+
+impl YamlCursor {
+    pub fn from_str(input: str) -> &input Self {
+        var cur = YamlCursor { source: input, pos: 0usize }
+        cur.skip_utf8_bom();
+        cur
+    }
+
+    pub fn from_slice(input: Slice<u8>) -> &input !YamlErr Self {
+        validate_utf8_slice(input).use(utf8_err_to_yaml_err)!;
+        let ptr = input.as_ptr();
+
+        -- SAFETY: `validate_utf8_slice` just proved `input[0..input.len()]` is valid RFC 3629 UTF-8.
+        let text = unsafe { builtin.mem.borrow_str(ptr, ptr.addr(), input.len()) }
+        var cur = YamlCursor { source: text, pos: 0usize }
+        cur.skip_utf8_bom();
+        cur
+    }
+
+    fn skip_utf8_bom(*self) {
+        let s = self.source.*;
+        return while s.len() < 3usize;
+        let b0? = s.byte(0u64) else { return; }
+        let b1? = s.byte(1u64) else { return; }
+        let b2? = s.byte(2u64) else { return; }
+        if b0 == 0xEFu8 and b1 == 0xBBu8 and b2 == 0xBFu8 {
+            self.pos.* = 3usize;
+        }
+    }
+
+    ^inline_always
+    pub fn source_str(*self) -> &self str = self.source.*;
+
+    ^inline_always
+    pub fn position(*self) -> usize = self.pos.*;
+
+    ^inline_always
+    pub fn set_position(*self, p: usize) {
+        self.pos.* = p;
+    }
+
+    ^inline_always
+    pub fn total_len(*self) -> usize = self.source.*.len();
+
+    ^inline_always
+    pub fn is_eof(*self) -> bool = self.pos.* >= self.source.*.len();
+
+    ^inline_always
+    pub fn peek(*self) -> ?u8 = self.source.*.byte(self.pos.*.as(u64));
+
+    ^inline_always
+    pub fn peek_is(*self, expected: u8) -> bool {
+        self.peek() match {
+            b? => b == expected,
+            null => false,
+        }
+    }
+
+    ^inline_always
+    pub fn peek_at(*self, offset: usize) -> ?u8 {
+        let idx? = self.pos.*.checked_add(offset) else { return null; }
+        self.source.*.byte(idx.as(u64))
+    }
+
+    ^inline_always
+    pub fn advance(*self, n: usize) {
+        let next = self.pos.*.wrapping_add(n);
+        let lim = self.source.*.len();
+        self.pos.* = if next > lim { lim } else { next }
+    }
+
+    ^inline_always
+    pub fn slice_str(*self, start: usize, end: usize) -> &self ?str {
+        self.source.*.slice(start.as(u64), end.as(u64))
+    }
+
+    {- Zero-copy `CowStr` view over validated UTF-8 range `[start..end)` of `self.source`. -}
+    pub fn borrow_cow_str(*self, start: usize, end: usize) -> CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        return CowStr<.A = A, .allocator = alloc>.empty() while start >= end;
+        let sub? = self.source.*.slice(start.as(u64), end.as(u64)) else { return CowStr<.A = A, .allocator = alloc>.empty(); }
+        let slen = sub.len();
+        return CowStr<.A = A, .allocator = alloc>.empty() while slen == 0usize;
+
+        -- SAFETY: `sub` is a boundary-verified UTF-8 slice of `self.source`; caller ensures input outlives `YamlDoc`.
+        unsafe { CowStr<.A = A, .allocator = alloc>.from_borrowed_raw(sub.ptr().addr(), slen) }
+    }
+
+    {- Returns `true` if `self.pos` is at column 0 of a line (start of input or after `\n`/`\r`). -}
+    pub fn at_line_start(*self) -> bool {
+        let p = self.pos.*;
+        return true while p == 0usize;
+        let prev? = self.source.*.byte((p - 1usize).as(u64)) else { return false; }
+        is_line_break(prev)
+    }
+
+    {- Computes current 0-based column offset from the start of the current line. -}
+    pub fn current_column(*self) -> usize {
+        var p = self.pos.*;
+        var col: usize = 0usize;
+        while p > 0usize {
+            let prev? = self.source.*.byte((p - 1usize).as(u64)) else { break; }
+            break while is_line_break(prev);
+            p -= 1usize;
+            col += 1usize;
+        }
+        col
+    }
+
+    {- Consumes one line break (`\r\n`, `\n`, or `\r`). Returns `true` if consumed. -}
+    pub fn consume_line_break(*self) -> bool {
+        let b? = self.peek() else { return false; }
+        if b == BYTE_CR {
+            self.advance(1usize);
+            if self.peek_is(BYTE_LF) {
+                self.advance(1usize);
+            }
+            return true;
+        }
+        if b == BYTE_LF {
+            self.advance(1usize);
+            return true;
+        }
+        false
+    }
+
+    {- Skips horizontal whitespace (`' '` and `\t`) on the current line. -}
+    pub fn skip_inline_ws(*self) {
+        while true {
+            let b? = self.peek() else { break; }
+            break while not is_space_or_tab(b);
+            self.advance(1usize);
+        }
+    }
+
+    {- Skips from `#` to end of line (does not consume the line break). -}
+    pub fn skip_comment_to_eol(*self) {
+        return while not self.peek_is(BYTE_HASH);
+        while true {
+            let b? = self.peek() else { break; }
+            break while is_line_break(b);
+            self.advance(1usize);
+        }
+    }
+
+    {- Skips horizontal spaces/tabs and an optional `# comment` to EOL. -}
+    pub fn skip_inline_ws_and_comment(*self) {
+        self.skip_inline_ws();
+        self.skip_comment_to_eol();
+    }
+
+    {- Checks if `self.pos` is at a 3-char document marker (`---` or `...`) at column 0. -}
+    fn matches_doc_marker(*self, marker_byte: u8) -> bool {
+        return false while not self.at_line_start();
+        let b0? = self.peek_at(0usize) else { return false; }
+        let b1? = self.peek_at(1usize) else { return false; }
+        let b2? = self.peek_at(2usize) else { return false; }
+        return false while b0 != marker_byte or b1 != marker_byte or b2 != marker_byte;
+        self.peek_at(3usize) match {
+            b3? => is_ws_or_nl(b3),
+            null => true,
+        }
+    }
+
+    pub fn is_doc_start_marker(*self) -> bool = self.matches_doc_marker(BYTE_DASH);
+    pub fn is_doc_end_marker(*self) -> bool = self.matches_doc_marker(BYTE_DOT);
+
+    {-
+        Skips blank lines and full-line `#` comments, leaving `self.pos` at
+        column 0 of the next non-blank content line (or EOF).
+        Rejects tabs used for indentation before non-empty content.
+    -}
+    pub fn skip_blank_and_comment_lines(*self) -> !YamlErr void {
+        while not self.is_eof() {
+            let line_start = self.pos.*;
+            var saw_tab = false;
+            while true {
+                let b? = self.peek() else { break; }
+                if b == BYTE_SPACE {
+                    self.advance(1usize);
+                } else if b == BYTE_TAB {
+                    saw_tab = true;
+                    self.advance(1usize);
+                } else {
+                    break;
+                }
+            }
+            if self.is_eof() {
+                return;
+            }
+            if self.consume_line_break() {
+                continue;
+            }
+            if self.peek_is(BYTE_HASH) {
+                self.skip_comment_to_eol();
+                let _ = self.consume_line_break();
+                continue;
+            }
+            return error YamlErr.TabInIndentation while saw_tab;
+            self.pos.* = line_start;
+            return;
+        }
+    }
+
+    {-
+        Counts leading spaces on the current line without consuming them.
+        Assumes `self.pos` is at column 0. Rejects tabs before content.
+    -}
+    pub fn peek_line_indent(*self) -> !YamlErr usize {
+        var off: usize = 0usize;
+        while true {
+            let b? = self.peek_at(off) else { return off; }
+            if b == BYTE_SPACE {
+                off += 1usize;
+            } else if b == BYTE_TAB {
+                -- Check if the line has non-whitespace/non-comment content after tabs
+                var scan = off + 1usize;
+                while true {
+                    let nb? = self.peek_at(scan) else { return off; }
+                    break while not is_space_or_tab(nb);
+                    scan += 1usize;
+                }
+                let after? = self.peek_at(scan) else { return off; }
+                return off while is_line_break(after) or after == BYTE_HASH;
+                return error YamlErr.TabInIndentation;
+            } else {
+                return off;
+            }
+        }
+        off
+    }
+
+    {- Skips spaces, tabs, line breaks, and `#` comments inside flow collections (`[...]` / `{...}`). -}
+    pub fn skip_flow_ws(*self) -> !YamlErr void {
+        while not self.is_eof() {
+            let b? = self.peek() else { break; }
+            when {
+                is_space_or_tab(b) => self.advance(1usize),
+                b == BYTE_HASH => self.skip_comment_to_eol(),
+                is_line_break(b) => {
+                    let _ = self.consume_line_break();
+
+                    -- Disallow document markers inside flow collections
+                    return error YamlErr.UnterminatedFlow while self.is_doc_start_marker() or self.is_doc_end_marker();
+                },
+                else => break,
+            }
+        }
+    }
+
+    {- Consumes a YAML directive line (`%YAML ...`, `%TAG ...`) at column 0. -}
+    pub fn skip_directive_line(*self) -> !YamlErr void {
+        return while not self.peek_is(BYTE_PERCENT);
+        while true {
+            let b? = self.peek() else { break; }
+            break while is_line_break(b);
+            self.advance(1usize);
+        }
+        let _ = self.consume_line_break();
+    }
+
+    {- Scans an anchor or alias name immediately following `&` or `*`. -}
+    pub fn scan_anchor_name(*self) -> &self !YamlErr str {
+        let start = self.pos.*;
+        while true {
+            let b? = self.peek() else { break; }
+            break while not is_anchor_char(b);
+            self.advance(1usize);
+        }
+        let end = self.pos.*;
+        return error YamlErr.InvalidAnchor while end == start;
+        let name? = self.slice_str(start, end) else { return error YamlErr.InvalidAnchor; }
+        name
+    }
+
+    {- Checks if current position is a block sequence entry indicator (`-` followed by ws/nl/EOF). -}
+    pub fn is_seq_entry_here(*self) -> bool {
+        let b0? = self.peek() else { return false; }
+        return false while b0 != BYTE_DASH;
+        self.peek_at(1usize) match {
+            b1? => is_ws_or_nl(b1),
+            null => true,
+        }
+    }
+
+    {- Checks if current position is an explicit mapping key indicator (`?` followed by ws/nl/EOF). -}
+    pub fn is_explicit_key_here(*self) -> bool {
+        let b0? = self.peek() else { return false; }
+        return false while b0 != 0x3Fu8;
+        self.peek_at(1usize) match {
+            b1? => is_ws_or_nl(b1),
+            null => true,
+        }
+    }
+
+    {- Checks if current position is a mapping value indicator (`:` followed by ws/nl/EOF or flow indicator). -}
+    pub fn is_colon_sep_here(*self, in_flow: bool) -> bool {
+        let b0? = self.peek() else { return false; }
+        return false while b0 != BYTE_COLON;
+        self.peek_at(1usize) match {
+            b1? => is_ws_or_nl(b1) or (in_flow and is_flow_indicator(b1)),
+            null => true,
+        }
+    }
+
+    {-
+        Non-destructively inspects the current line to test whether it starts an
+        implicit block mapping key (`key: value`).
+    -}
+    pub fn is_block_mapping_key_ahead(*self) -> bool {
+        let saved = self.pos.*;
+        let result = self.probe_block_mapping_key();
+        self.pos.* = saved;
+        result
+    }
+
+    fn probe_block_mapping_key(*self) -> bool {
+        let first? = self.peek() else { return false; }
+
+        -- Cannot start with sequence indicator, block scalar, flow container, or doc marker
+        return false while self.is_seq_entry_here() or self.is_doc_start_marker() or self.is_doc_end_marker();
+
+        when {
+            first == BYTE_SQUOTE => {
+                self.advance(1usize);
+                while true {
+                    let b? = self.peek() else { return false; }
+                    return false while is_line_break(b);
+                    if b == BYTE_SQUOTE {
+                        self.advance(1usize);
+                        if self.peek_is(BYTE_SQUOTE) {
+                            self.advance(1usize);
+                            continue;
+                        }
+                        break;
+                    }
+                    self.advance(1usize);
+                }
+                self.skip_inline_ws();
+                self.is_colon_sep_here(false)
+            },
+            first == BYTE_DQUOTE => {
+                self.advance(1usize);
+                while true {
+                    let b? = self.peek() else { return false; }
+                    return false while is_line_break(b);
+                    if b == BYTE_BACKSLASH {
+                        self.advance(2usize);
+                        continue;
+                    }
+                    if b == BYTE_DQUOTE {
+                        self.advance(1usize);
+                        break;
+                    }
+                    self.advance(1usize);
+                }
+                self.skip_inline_ws();
+                self.is_colon_sep_here(false)
+            },
+            first == BYTE_PIPE
+                or first == BYTE_GT
+                or first == BYTE_HASH
+                or first == BYTE_AMP
+                or first == BYTE_STAR
+                or is_flow_indicator(first) => { false },
+            else => {
+                -- Plain implicit key on a single line: scan until `:` followed by ws/nl/EOF
+                var prev_ws = false;
+                while true {
+                    let b? = self.peek() else { return false; }
+                    return false while is_line_break(b);
+                    return false while b == BYTE_HASH and prev_ws;
+                    return true while self.is_colon_sep_here(false);
+                    prev_ws = is_space_or_tab(b);
+                    self.advance(1usize);
+                }
+                false
+            },
+        }
+    }
+
+    -- ========================================================================
+    -- Single-Quoted String Decoder (`'...'`, zero-copy fast path)
+    -- ========================================================================
+    pub fn read_single_quoted(*self) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        return error YamlErr.UnexpectedToken while not self.peek_is(BYTE_SQUOTE);
+        self.advance(1usize);
+        let start = self.pos.*;
+
+        -- Fast zero-copy scan while on a single line without `''`
+        while true {
+            let b? = self.peek() else { return error YamlErr.UnterminatedString; }
+            if b == BYTE_SQUOTE {
+                let end = self.pos.*;
+                self.advance(1usize);
+                if self.peek_is(BYTE_SQUOTE) {
+                    -- Escaped `''`: switch to owned slow path
+                    self.pos.* = end;
+                    return self.read_single_quoted_slow<.A = A, .allocator = alloc>(start);
+                }
+                return self.borrow_cow_str<.A = A, .allocator = alloc>(start, end);
+            }
+            if is_line_break(b) {
+                return self.read_single_quoted_slow<.A = A, .allocator = alloc>(start);
+            }
+            self.advance(1usize);
+        }
+        error YamlErr.UnterminatedString
+    }
+
+    ^cold
+    fn read_single_quoted_slow(*self, prefix_start: usize) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var out = String<.A = A, .allocator = alloc>.new();
+        let prefix_end = self.pos.*;
+        if prefix_end > prefix_start {
+            let pre? = self.slice_str(prefix_start, prefix_end) else { return error YamlErr.UnterminatedString; }
+            out.push_str(pre)!;
+        }
+        var chunk_start = self.pos.*;
+
+        while true {
+            let b? = self.peek() else { return error YamlErr.UnterminatedString; }
+            if b == BYTE_SQUOTE {
+                let seg_end = self.pos.*;
+                if seg_end > chunk_start {
+                    let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
+                    out.push_str(seg)!;
+                }
+                self.advance(1usize);
+                if self.peek_is(BYTE_SQUOTE) {
+                    self.advance(1usize);
+                    out.push_str("'")!;
+                    chunk_start = self.pos.*;
+                    continue;
+                }
+                return CowStr<.A = A, .allocator = alloc>.from_string(out);
+            }
+            if is_line_break(b) {
+                let seg_end = self.pos.*;
+                if seg_end > chunk_start {
+                    let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
+                    out.push_str(seg)!;
+                }
+                trim_trailing_spaces_in_string(out.ref, 0usize);
+                let _ = self.consume_line_break();
+                var empty_lines: usize = 0usize;
+                while true {
+                    return error YamlErr.UnterminatedString while self.is_doc_start_marker() or self.is_doc_end_marker();
+                    self.skip_inline_ws();
+                    break while not self.consume_line_break();
+                    empty_lines += 1usize;
+                }
+                if empty_lines == 0usize {
+                    out.push_str(" ")!;
+                } else {
+                    for _ in 0usize..empty_lines {
+                        out.push_str("\n")!;
+                    }
+                }
+                chunk_start = self.pos.*;
+                continue;
+            }
+            self.advance(1usize);
+        }
+        error YamlErr.UnterminatedString
+    }
+
+    -- ========================================================================
+    -- Double-Quoted String Decoder (`"..."`, YAML 1.2 escapes, zero-copy fast path)
+    -- ========================================================================
+    pub fn read_double_quoted(*self) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        return error YamlErr.UnexpectedToken while not self.peek_is(BYTE_DQUOTE);
+        self.advance(1usize);
+        let start = self.pos.*;
+
+        -- Fast zero-copy scan while single-line and unescaped
+        while true {
+            let b? = self.peek() else { return error YamlErr.UnterminatedString; }
+            if b == BYTE_DQUOTE {
+                let end = self.pos.*;
+                self.advance(1usize);
+                return self.borrow_cow_str<.A = A, .allocator = alloc>(start, end);
+            }
+            if b == BYTE_BACKSLASH or is_line_break(b) {
+                return self.read_double_quoted_slow<.A = A, .allocator = alloc>(start);
+            }
+            self.advance(1usize);
+        }
+        error YamlErr.UnterminatedString
+    }
+
+    ^cold
+    fn read_double_quoted_slow(*self, prefix_start: usize) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var out = String<.A = A, .allocator = alloc>.new();
+        let prefix_end = self.pos.*;
+        if prefix_end > prefix_start {
+            let pre? = self.slice_str(prefix_start, prefix_end) else { return error YamlErr.UnterminatedString; }
+            out.push_str(pre)!;
+        }
+        var chunk_start = self.pos.*;
+        var escaped_floor: usize = 0usize;
+
+        while true {
+            let b? = self.peek() else { return error YamlErr.UnterminatedString; }
+            if b == BYTE_DQUOTE {
+                let seg_end = self.pos.*;
+                if seg_end > chunk_start {
+                    let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
+                    out.push_str(seg)!;
+                }
+                self.advance(1usize);
+                return CowStr<.A = A, .allocator = alloc>.from_string(out);
+            }
+            if b == BYTE_BACKSLASH {
+                let seg_end = self.pos.*;
+                if seg_end > chunk_start {
+                    let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
+                    out.push_str(seg)!;
+                }
+                self.advance(1usize);
+                self.decode_double_quote_escape(out.ref)!;
+                escaped_floor = out.len();
+                chunk_start = self.pos.*;
+                continue;
+            }
+            if is_line_break(b) {
+                let seg_end = self.pos.*;
+                if seg_end > chunk_start {
+                    let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
+                    out.push_str(seg)!;
+                }
+                trim_trailing_spaces_in_string(out.ref, escaped_floor);
+                let _ = self.consume_line_break();
+                var empty_lines: usize = 0usize;
+                while true {
+                    return error YamlErr.UnterminatedString while self.is_doc_start_marker() or self.is_doc_end_marker();
+                    self.skip_inline_ws();
+                    break while not self.consume_line_break();
+                    empty_lines += 1usize;
+                }
+                if empty_lines == 0usize {
+                    out.push_str(" ")!;
+                } else {
+                    for _ in 0usize..empty_lines {
+                        out.push_str("\n")!;
+                    }
+                }
+                escaped_floor = out.len();
+                chunk_start = self.pos.*;
+                continue;
+            }
+            self.advance(1usize);
+        }
+        error YamlErr.UnterminatedString
+    }
+
+    fn decode_double_quote_escape(*self, out: *String<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let esc? = self.peek() else { return error YamlErr.UnterminatedString; }
+        let kind? = YamlEscapeByte.try_from(esc) else { return error YamlErr.InvalidEscape; }
+        let simple_cp: ?u32 = kind match {
+            .esc_0 => 0x00u32,
+            .esc_a => 0x07u32,
+            .esc_b => 0x08u32,
+            .esc_t or .esc_tab => 0x09u32,
+            .esc_n => 0x0Au32,
+            .esc_v => 0x0Bu32,
+            .esc_f => 0x0Cu32,
+            .esc_r => 0x0Du32,
+            .esc_e => 0x1Bu32,
+            .esc_space => 0x20u32,
+            .esc_dquote => 0x22u32,
+            .esc_slash => 0x2Fu32,
+            .esc_backslash => 0x5Cu32,
+            .esc_nel => 0x0085u32,
+            .esc_nbsp => 0x00A0u32,
+            .esc_ls => 0x2028u32,
+            .esc_ps => 0x2029u32,
+            _ => null,
+        }
+        simple_cp match {
+            cp? => {
+                self.advance(1usize);
+                return push_codepoint_alloc(out, cp);
+            },
+            null => {},
+        }
+        kind match {
+            .esc_lf or .esc_cr => {
+                let _ = self.consume_line_break();
+                self.skip_inline_ws();
+            },
+            .esc_x => {
+                self.advance(1usize);
+                let b0? = self.peek_at(0usize) else { return error YamlErr.InvalidEscape; }
+                let b1? = self.peek_at(1usize) else { return error YamlErr.InvalidEscape; }
+                let cp? = parse_hex2_bytes(b0, b1) else { return error YamlErr.InvalidEscape; }
+                self.advance(2usize);
+                push_codepoint_alloc(out, cp)!;
+            },
+            .esc_u => {
+                self.advance(1usize);
+                let b0? = self.peek_at(0usize) else { return error YamlErr.InvalidEscape; }
+                let b1? = self.peek_at(1usize) else { return error YamlErr.InvalidEscape; }
+                let b2? = self.peek_at(2usize) else { return error YamlErr.InvalidEscape; }
+                let b3? = self.peek_at(3usize) else { return error YamlErr.InvalidEscape; }
+                let u1? = parse_hex4_bytes(b0, b1, b2, b3) else { return error YamlErr.InvalidEscape; }
+                self.advance(4usize);
+                if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
+                    let s0? = self.peek_at(0usize) else { return error YamlErr.InvalidUnicode; }
+                    let s1? = self.peek_at(1usize) else { return error YamlErr.InvalidUnicode; }
+                    return error YamlErr.InvalidUnicode while s0 != BYTE_BACKSLASH or s1 != 0x75u8;
+                    let c0? = self.peek_at(2usize) else { return error YamlErr.InvalidEscape; }
+                    let c1? = self.peek_at(3usize) else { return error YamlErr.InvalidEscape; }
+                    let c2? = self.peek_at(4usize) else { return error YamlErr.InvalidEscape; }
+                    let c3? = self.peek_at(5usize) else { return error YamlErr.InvalidEscape; }
+                    let u2? = parse_hex4_bytes(c0, c1, c2, c3) else { return error YamlErr.InvalidEscape; }
+                    let cp? = decode_utf16_surrogate_pair(u1, u2) else { return error YamlErr.InvalidUnicode; }
+                    self.advance(6usize);
+                    push_codepoint_alloc(out, cp)!;
+                } else if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
+                    return error YamlErr.InvalidUnicode;
+                } else {
+                    push_codepoint_alloc(out, u1)!;
+                }
+            },
+            .esc_upper_u => {
+                self.advance(1usize);
+                let b0? = self.peek_at(0usize) else { return error YamlErr.InvalidEscape; }
+                let b1? = self.peek_at(1usize) else { return error YamlErr.InvalidEscape; }
+                let b2? = self.peek_at(2usize) else { return error YamlErr.InvalidEscape; }
+                let b3? = self.peek_at(3usize) else { return error YamlErr.InvalidEscape; }
+                let b4? = self.peek_at(4usize) else { return error YamlErr.InvalidEscape; }
+                let b5? = self.peek_at(5usize) else { return error YamlErr.InvalidEscape; }
+                let b6? = self.peek_at(6usize) else { return error YamlErr.InvalidEscape; }
+                let b7? = self.peek_at(7usize) else { return error YamlErr.InvalidEscape; }
+                let cp? = parse_hex8_bytes(b0, b1, b2, b3, b4, b5, b6, b7) else { return error YamlErr.InvalidEscape; }
+                self.advance(8usize);
+                push_codepoint_alloc(out, cp)!;
+            },
+            _ => return error YamlErr.InvalidEscape,
+        }
+    }
+
+    -- ========================================================================
+    -- Block Scalar Decoder (`|` literal & `>` folded with `-`/`+` and `1`..`9`)
+    -- ========================================================================
+    fn parse_block_header(*self) -> !YamlErr BlockScalarHeader {
+        let style_byte? = self.peek() else { return error YamlErr.UnexpectedEof; }
+        let is_folded = when {
+            style_byte == BYTE_PIPE => false,
+            style_byte == BYTE_GT => true,
+            else => return error YamlErr.InvalidBlockHeader,
+        }
+        self.advance(1usize);
+
+        var has_chomp = false;
+        var chomp_strip = false;
+        var chomp_keep = false;
+        var has_indent = false;
+        var indent_digit: u8 = 0u8;
+
+        while true {
+            let b? = self.peek() else { break; }
+            if b == BYTE_DASH {
+                return error YamlErr.InvalidBlockHeader while has_chomp;
+                has_chomp = true;
+                chomp_strip = true;
+                self.advance(1usize);
+            } else if b == BYTE_PLUS {
+                return error YamlErr.InvalidBlockHeader while has_chomp;
+                has_chomp = true;
+                chomp_keep = true;
+                self.advance(1usize);
+            } else {
+                decode_dec_digit(b) match {
+                    d? => {
+                        return error YamlErr.InvalidBlockHeader while has_indent or d == 0u64;
+                        has_indent = true;
+                        indent_digit = d.as(u8);
+                        self.advance(1usize);
+                    },
+                    null => break,
+                }
+            }
+        }
+
+        -- Header line may only contain trailing spaces/tabs and an optional `# comment`
+        var saw_space = false;
+        while true {
+            let b? = self.peek() else { break; }
+            break while not is_space_or_tab(b);
+            saw_space = true;
+            self.advance(1usize);
+        }
+        if self.peek_is(BYTE_HASH) {
+            return error YamlErr.InvalidBlockHeader while not saw_space;
+            self.skip_comment_to_eol();
+        }
+        if not self.is_eof() {
+            return error YamlErr.InvalidBlockHeader while not self.consume_line_break();
+        }
+
+        BlockScalarHeader.new(is_folded, chomp_strip, chomp_keep, indent_digit)
+    }
+
+    fn detect_block_indent(*self, min_indent: usize) -> !YamlErr usize {
+        let saved = self.pos.*;
+        var max_empty_spaces: usize = 0usize;
+        var detected: usize = min_indent;
+
+        while not self.is_eof() {
+            var spaces: usize = 0usize;
+            while self.peek_is(BYTE_SPACE) {
+                spaces += 1usize;
+                self.advance(1usize);
+            }
+            if self.is_eof() or self.consume_line_break() {
+                if spaces > max_empty_spaces {
+                    max_empty_spaces = spaces;
+                }
+                continue;
+            }
+
+            -- First non-empty line found
+            if spaces < min_indent {
+                -- Block scalar has no content lines
+                detected = if max_empty_spaces > min_indent { max_empty_spaces } else { min_indent }
+                break;
+            }
+            if max_empty_spaces > spaces {
+                self.pos.* = saved;
+                return error YamlErr.InvalidIndentation;
+            }
+            detected = spaces;
+            break;
+        }
+        self.pos.* = saved;
+        detected
+    }
+
+    pub fn read_block_scalar(*self, parent_indent: usize, is_root: bool) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let header = self.parse_block_header()!;
+        let base_indent = if is_root { 0usize } else { parent_indent }
+        let min_content_indent = if is_root { 0usize } else { parent_indent + 1usize }
+        let block_indent = if header.indent_hint() > 0usize {
+            base_indent + header.indent_hint()
+        } else {
+            self.detect_block_indent(min_content_indent)!
+        }
+
+        var out = String<.A = A, .allocator = alloc>.new();
+        var trailing_empty_newlines: usize = 0usize;
+        var has_any_content = false;
+        var prev_was_more_indented = false;
+
+        while not self.is_eof() {
+            let line_start = self.pos.*;
+
+            -- Document markers at column 0 terminate block scalars when block_indent == 0 or dedented
+            break while self.is_doc_start_marker() or self.is_doc_end_marker();
+
+            var spaces: usize = 0usize;
+            while self.peek_is(BYTE_SPACE) {
+                spaces += 1usize;
+                self.advance(1usize);
+            }
+
+            -- Empty or spaces-only line
+            if self.is_eof() or is_line_break(self.peek().unwrap_or(BYTE_LF)) {
+                let had_nl = self.consume_line_break();
+                if spaces > block_indent {
+                    -- Spaces beyond block_indent are literal content on this line
+                    if has_any_content {
+                        let sep_count = trailing_empty_newlines + 1usize;
+                        for _ in 0usize..sep_count {
+                            out.push_str("\n")!;
+                        }
+                    } else if trailing_empty_newlines > 0usize {
+                        for _ in 0usize..trailing_empty_newlines {
+                            out.push_str("\n")!;
+                        }
+                    }
+                    trailing_empty_newlines = 0usize;
+                    let extra = spaces - block_indent;
+                    for _ in 0usize..extra {
+                        out.push_str(" ")!;
+                    }
+                    has_any_content = true;
+                    prev_was_more_indented = true;
+                } else if had_nl {
+                    trailing_empty_newlines += 1usize;
+                }
+                continue;
+            }
+
+            -- Tab before required block_indent is forbidden
+            if spaces < block_indent and self.peek_is(BYTE_TAB) {
+                self.pos.* = line_start;
+                return error YamlErr.TabInIndentation;
+            }
+
+            -- Dedented non-empty line ends the block scalar
+            if spaces < block_indent {
+                self.pos.* = line_start;
+                break;
+            }
+
+            -- Content line starts at `line_start + block_indent`
+            let content_start = line_start + block_indent;
+            self.pos.* = content_start;
+            let first_ch = self.peek().unwrap_or(BYTE_SPACE);
+            let cur_more_indented = first_ch == BYTE_SPACE or first_ch == BYTE_TAB;
+
+            while true {
+                let b? = self.peek() else { break; }
+                break while is_line_break(b);
+                self.advance(1usize);
+            }
+            let content_end = self.pos.*;
+            let _ = self.consume_line_break();
+
+            if has_any_content {
+                if not header.is_folded() {
+                    let nl_count = trailing_empty_newlines + 1usize;
+                    for _ in 0usize..nl_count {
+                        out.push_str("\n")!;
+                    }
+                } else {
+                    -- YAML 1.2 §8.1.3 folded line-break rules
+                    if prev_was_more_indented or cur_more_indented {
+                        let nl_count = trailing_empty_newlines + 1usize;
+                        for _ in 0usize..nl_count {
+                            out.push_str("\n")!;
+                        }
+                    } else if trailing_empty_newlines == 0usize {
+                        out.push_str(" ")!;
+                    } else {
+                        for _ in 0usize..trailing_empty_newlines {
+                            out.push_str("\n")!;
+                        }
+                    }
+                }
+            } else if trailing_empty_newlines > 0usize {
+                for _ in 0usize..trailing_empty_newlines {
+                    out.push_str("\n")!;
+                }
+            }
+            trailing_empty_newlines = 0usize;
+
+            if content_end > content_start {
+                let seg? = self.slice_str(content_start, content_end) else { return error YamlErr.InvalidBlockHeader; }
+                out.push_str(seg)!;
+            }
+            has_any_content = true;
+            prev_was_more_indented = cur_more_indented;
+        }
+
+        -- Apply YAML 1.2 chomping rules (`-` strip, default clip, `+` keep)
+        when {
+            header.is_strip() => {},
+            header.is_keep() => {
+                if has_any_content {
+                    out.push_str("\n")!;
+                }
+                for _ in 0usize..trailing_empty_newlines {
+                    out.push_str("\n")!;
+                }
+            },
+            else => {
+                if has_any_content {
+                    out.push_str("\n")!;
+                }
+            },
+        }
+
+        CowStr<.A = A, .allocator = alloc>.from_string(out)
+    }
+
+    -- ========================================================================
+    -- Plain Scalar Decoder (zero-copy single-line fast path + multiline folding)
+    -- ========================================================================
+    fn scan_plain_line_end(*self, in_flow: bool) -> usize {
+        var last_non_ws = self.pos.*;
+        var prev_ws = false;
+        while true {
+            let b? = self.peek() else { break; }
+            break while is_line_break(b);
+            break while b == BYTE_HASH and prev_ws;
+            break while in_flow and is_flow_indicator(b);
+            break while self.is_colon_sep_here(in_flow);
+            let is_ws = is_space_or_tab(b);
+            self.advance(1usize);
+            if not is_ws {
+                last_non_ws = self.pos.*;
+            }
+            prev_ws = is_ws;
+        }
+        last_non_ws
+    }
+
+    pub fn read_plain_scalar(
+        *self,
+        min_indent: usize,
+        in_flow: bool,
+        allow_multiline: bool,
+    ) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let start = self.pos.*;
+        let first_end = self.scan_plain_line_end(in_flow);
+
+        -- Fast path: single-line plain scalar (zero allocation, zero copy!)
+        return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end) while not allow_multiline;
+        let next_b? = self.peek() else { return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end); }
+        if not is_line_break(next_b) {
+            return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end);
+        }
+
+        -- Check if a valid continuation line follows; if not, stay zero-copy!
+        let after_first = self.pos.*;
+        let has_cont = self.peek_has_plain_continuation(min_indent, in_flow)!;
+        self.pos.* = after_first;
+        return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end) while not has_cont;
+
+        self.read_plain_multiline_slow<.A = A, .allocator = alloc>(start, first_end, min_indent, in_flow)
+    }
+
+    fn peek_has_plain_continuation(*self, min_indent: usize, in_flow: bool) -> !YamlErr bool {
+        let _ = self.consume_line_break();
+        while not self.is_eof() {
+            return false while self.is_doc_start_marker() or self.is_doc_end_marker();
+            var spaces: usize = 0usize;
+            while self.peek_is(BYTE_SPACE) {
+                spaces += 1usize;
+                self.advance(1usize);
+            }
+            if not in_flow {
+                -- Check if line is blank
+                if self.is_eof() or self.consume_line_break() {
+                    continue;
+                }
+                return false while self.peek_is(BYTE_HASH);
+                return error YamlErr.TabInIndentation while self.peek_is(BYTE_TAB) and spaces < min_indent;
+                return false while spaces < min_indent;
+
+                -- Do not swallow another block collection item or mapping key
+                return false while self.is_seq_entry_here() or self.is_block_mapping_key_ahead();
+                return true;
+            } else {
+                self.skip_inline_ws();
+                if self.is_eof() or self.consume_line_break() {
+                    continue;
+                }
+                let b? = self.peek() else { return false; }
+                return false while b == BYTE_HASH or is_flow_indicator(b) or self.is_colon_sep_here(true);
+                return true;
+            }
+        }
+        false
+    }
+
+    ^cold
+    fn read_plain_multiline_slow(
+        *self,
+        first_start: usize,
+        first_end: usize,
+        min_indent: usize,
+        in_flow: bool,
+    ) -> ![AllocErr, YamlErr] CowStr<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var out = String<.A = A, .allocator = alloc>.new();
+        if first_end > first_start {
+            let seg? = self.slice_str(first_start, first_end) else { return error YamlErr.UnexpectedToken; }
+            out.push_str(seg)!;
+        }
+
+        while not self.is_eof() {
+            let checkpoint = self.pos.*;
+            break while not self.consume_line_break();
+
+            var empty_lines: usize = 0usize;
+            var continued = false;
+            while not self.is_eof() {
+                break while self.is_doc_start_marker() or self.is_doc_end_marker();
+                var spaces: usize = 0usize;
+                while self.peek_is(BYTE_SPACE) {
+                    spaces += 1usize;
+                    self.advance(1usize);
+                }
+                if in_flow {
+                    self.skip_inline_ws();
+                }
+                if self.consume_line_break() {
+                    empty_lines += 1usize;
+                    continue;
+                }
+                let b? = self.peek() else { break; }
+                break while b == BYTE_HASH;
+                if in_flow {
+                    break while is_flow_indicator(b) or self.is_colon_sep_here(true);
+                } else {
+                    return error YamlErr.TabInIndentation while b == BYTE_TAB and spaces < min_indent;
+                    break while spaces < min_indent;
+                    break while self.is_seq_entry_here() or self.is_block_mapping_key_ahead();
+                }
+                let seg_start = self.pos.*;
+                let seg_end = self.scan_plain_line_end(in_flow);
+                if empty_lines == 0usize {
+                    out.push_str(" ")!;
+                } else {
+                    for _ in 0usize..empty_lines {
+                        out.push_str("\n")!;
+                    }
+                }
+                if seg_end > seg_start {
+                    let seg? = self.slice_str(seg_start, seg_end) else { return error YamlErr.UnexpectedToken; }
+                    out.push_str(seg)!;
+                }
+                continued = true;
+                break;
+            }
+            if not continued {
+                self.pos.* = checkpoint;
+                break;
+            }
+        }
+
+        CowStr<.A = A, .allocator = alloc>.from_string(out)
+    }
+}
