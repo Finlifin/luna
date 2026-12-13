@@ -2,9 +2,8 @@
     Core arena node types, TOML algebraic config effects, and zero-allocation
     `Copy` read-only snapshot view (`TomlView`).
 -}
-use builtin.mem as raw_mem;
 use config.ConfigErr;
-use scan_simd.{bytes_equal_raw, find_byte_from}
+use scan_simd.find_byte_from;
 use std.prelude.*;
 
 pub struct TomlNodeId {
@@ -14,8 +13,13 @@ pub struct TomlNodeId {
 derive Clone, Copy, Eq, Debug for TomlNodeId;
 
 impl TomlNodeId {
-    pub pure fn new(index: usize) -> Self { TomlNodeId { index: index } }
-    pub pure fn index(self) -> usize { self.index }
+    pub pure fn new(index: usize) -> Self {
+        TomlNodeId { index: index }
+    }
+
+    pub pure fn index(self) -> usize {
+        self.index
+    }
 }
 
 pub struct TomlSpan {
@@ -26,9 +30,28 @@ pub struct TomlSpan {
 derive Clone, Copy, Eq, Debug for TomlSpan;
 
 impl TomlSpan {
-    pub pure fn new(start: usize, len: usize) -> Self { TomlSpan { start: start, len: len } }
-    pub pure fn start(self) -> usize { self.start }
-    pub pure fn len(self) -> usize { self.len }
+    pub pure fn new(start: usize, len: usize) -> Self {
+        TomlSpan { start: start, len: len }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn len(self) -> usize {
+        self.len
+    }
+
+    pub fn slice_from(self, slab: str) -> &slab ?str {
+        let end = self.start.checked_add(self.len)?;
+        return null while not slab.is_char_boundary(self.start.as(u64)) or not slab.is_char_boundary(end.as(u64));
+        slab.slice(self.start.as(u64), end.as(u64))
+    }
+
+    pub fn bytes_from(self, slab: Slice<u8>) -> &slab ?Slice<u8> {
+        let end = self.start.checked_add(self.len)?;
+        slab.slice(self.start, end)
+    }
 }
 
 pub struct TomlTableEntry {
@@ -43,9 +66,18 @@ impl TomlTableEntry {
     pub pure fn new(key: TomlSpan, value: TomlNodeId, next: ?usize) -> Self {
         TomlTableEntry { key: key, value: value, next: next }
     }
-    pub pure fn key(self) -> TomlSpan { self.key }
-    pub pure fn value(self) -> TomlNodeId { self.value }
-    pub pure fn next(self) -> ?usize { self.next }
+
+    pub pure fn key(self) -> TomlSpan {
+        self.key
+    }
+
+    pub pure fn value(self) -> TomlNodeId {
+        self.value
+    }
+
+    pub pure fn next(self) -> ?usize {
+        self.next
+    }
 }
 
 pub struct TomlTableData {
@@ -59,26 +91,29 @@ pub struct TomlTableData {
 derive Clone, Copy, Eq, Debug for TomlTableData;
 
 impl TomlTableData {
-    pub pure fn new(
-        head: ?usize,
-        tail: ?usize,
-        count: usize,
-        is_inline: bool,
-        defined_explicitly: bool,
-    ) -> Self {
-        TomlTableData {
-            head: head,
-            tail: tail,
-            count: count,
-            is_inline: is_inline,
-            defined_explicitly: defined_explicitly,
-        }
+    pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_inline: bool, defined_explicitly: bool) -> Self {
+        TomlTableData { head: head, tail: tail, count: count, is_inline: is_inline, defined_explicitly: defined_explicitly }
     }
-    pub pure fn head(self) -> ?usize { self.head }
-    pub pure fn tail(self) -> ?usize { self.tail }
-    pub pure fn count(self) -> usize { self.count }
-    pub pure fn is_inline(self) -> bool { self.is_inline }
-    pub pure fn defined_explicitly(self) -> bool { self.defined_explicitly }
+
+    pub pure fn head(self) -> ?usize {
+        self.head
+    }
+
+    pub pure fn tail(self) -> ?usize {
+        self.tail
+    }
+
+    pub pure fn count(self) -> usize {
+        self.count
+    }
+
+    pub pure fn is_inline(self) -> bool {
+        self.is_inline
+    }
+
+    pub pure fn defined_explicitly(self) -> bool {
+        self.defined_explicitly
+    }
 }
 
 pub struct TomlArrayItem {
@@ -92,8 +127,14 @@ impl TomlArrayItem {
     pub pure fn new(value: TomlNodeId, next: ?usize) -> Self {
         TomlArrayItem { value: value, next: next }
     }
-    pub pure fn value(self) -> TomlNodeId { self.value }
-    pub pure fn next(self) -> ?usize { self.next }
+
+    pub pure fn value(self) -> TomlNodeId {
+        self.value
+    }
+
+    pub pure fn next(self) -> ?usize {
+        self.next
+    }
 }
 
 pub struct TomlArrayData {
@@ -107,17 +148,24 @@ derive Clone, Copy, Eq, Debug for TomlArrayData;
 
 impl TomlArrayData {
     pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_array_of_tables: bool) -> Self {
-        TomlArrayData {
-            head: head,
-            tail: tail,
-            count: count,
-            is_array_of_tables: is_array_of_tables,
-        }
+        TomlArrayData { head: head, tail: tail, count: count, is_array_of_tables: is_array_of_tables }
     }
-    pub pure fn head(self) -> ?usize { self.head }
-    pub pure fn tail(self) -> ?usize { self.tail }
-    pub pure fn count(self) -> usize { self.count }
-    pub pure fn is_array_of_tables(self) -> bool { self.is_array_of_tables }
+
+    pub pure fn head(self) -> ?usize {
+        self.head
+    }
+
+    pub pure fn tail(self) -> ?usize {
+        self.tail
+    }
+
+    pub pure fn count(self) -> usize {
+        self.count
+    }
+
+    pub pure fn is_array_of_tables(self) -> bool {
+        self.is_array_of_tables
+    }
 }
 
 pub enum TomlNode {
@@ -135,29 +183,15 @@ pub effect toml_lookup_node(path: Slice<u8>) -> ?TomlNodeId;
 pub effect toml_require_node(path: Slice<u8>) -> !ConfigErr TomlNodeId;
 pub effect toml_require_i64(path: Slice<u8>) -> !ConfigErr i64;
 
-pub unsafe fn parse_path_index_raw(base: usize, start: usize, end: usize) -> ?usize {
-    if start >= end {
-        return null;
+pub fn path_index(segment: str) -> ?usize {
+    return null while segment.is_empty();
+    var index = 0usize;
+    for byte in segment.bytes() {
+        return null while byte < 0x30u8 or byte > 0x39u8;
+        let tens? = index.checked_mul(10usize) else { return null; }
+        index = tens.checked_add((byte - 0x30u8).as(usize))?;
     }
-    var acc: usize = 0usize;
-    var i = start;
-    while i < end {
-        let d = raw_mem.raw_read(u8, base.wrapping_add(i)).wrapping_sub(48u8);
-        if d > 9u8 {
-            return null;
-        }
-        let mul = acc.checked_mul(10usize) match { v? => v, null => return null };
-        acc = mul.checked_add(d.as(usize)) match { v? => v, null => return null };
-        i = i.wrapping_add(1usize);
-    }
-    acc
-}
-
-pub fn slice_eq_span_u8(slab: Slice<u8>, span: TomlSpan, key: Slice<u8>) -> bool {
-    if span.len() != key.len() or span.start().wrapping_add(span.len()) > slab.len() {
-        return false;
-    }
-    unsafe { bytes_equal_raw(slab.as_addr().wrapping_add(span.start()), key.as_addr(), span.len()) }
+    index
 }
 
 pub struct TomlView {
@@ -174,10 +208,7 @@ impl AsCell for TomlView {
     spec fn as_cell(self) -> MemoryView {
         union_view(
             union_view(self.nodes, self.raw_bytes),
-            union_view(
-                union_view(self.tables, self.table_entries),
-                union_view(self.arrays, self.array_items),
-            ),
+            union_view(union_view(self.tables, self.table_entries), union_view(self.arrays, self.array_items)),
         )
     }
 }
@@ -210,14 +241,17 @@ impl TomlView {
     }
 
     pub fn table_get_bytes(self, table_node: TomlNodeId, key: Slice<u8>) -> ?TomlNodeId {
-        let n = self.node(table_node) match { v? => v, null => return null };
-        let tid = n match { .table_val(t) => t, _ => return null };
-        let tdata = self.tables.get(tid) match { t? => t, null => return null };
-        var cur = tdata.head;
-        while cur is idx? do {
-            let entry = self.table_entries.get(idx) match { e? => e, null => break };
-            if slice_eq_span_u8(self.raw_bytes, entry.key, key) {
-                return entry.value;
+        let .table_val(tid)? = self.node(table_node) else { return null; }
+        let table = self.tables.get(tid)?;
+
+        -- External snapshots may contain a cycle or a forged count.
+        return null while table.count > self.table_entries.len();
+        var cur = table.head;
+        for i in 0usize..table.count {
+            let entry = self.table_entries.get(cur?)?;
+            if entry.key.len() == key.len() {
+                let bytes = entry.key.bytes_from(self.raw_bytes)?;
+                return entry.value while bytes.as(Eq).eq(key.ref);
             }
             cur = entry.next;
         }
@@ -225,72 +259,49 @@ impl TomlView {
     }
 
     pub fn array_get(self, array_node: TomlNodeId, index: usize) -> ?TomlNodeId {
-        let n = self.node(array_node) match { v? => v, null => return null };
-        let aid = n match { .array_val(a) => a, _ => return null };
-        let adata = self.arrays.get(aid) match { a? => a, null => return null };
-        if index >= adata.count {
-            return null;
+        let .array_val(aid)? = self.node(array_node) else { return null; }
+        let array = self.arrays.get(aid)?;
+        return null while array.count > self.array_items.len() or index >= array.count;
+        var idx = array.head?;
+        for i in 0usize..index {
+            idx = self.array_items.get(idx)?.next?;
         }
-        var cur = adata.head;
-        var pos: usize = 0usize;
-        while cur is idx? do {
-            let item = self.array_items.get(idx) match { it? => it, null => return null };
-            if pos == index {
-                return item.value;
-            }
-            pos = pos.wrapping_add(1usize);
-            cur = item.next;
-        }
-        null
+        self.array_items.get(idx)?.value
     }
 
     pub fn resolve_path_bytes(self, path: Slice<u8>) -> ?TomlNodeId {
         let total = path.len();
-        if total == 0usize {
-            return self.root;
-        }
-        let pbase = path.as_addr();
+        return self.root while total == 0usize;
+        let base = path.ref.as_addr();
         var current = self.root;
-        var pos: usize = 0usize;
+        var pos = 0usize;
         while pos <= total {
-            let end = unsafe { find_byte_from(pbase, pos, total, 46u8) };
-            let n = self.node(current) match { v? => v, null => return null };
-            let next_node = n match {
-                .table_val(_) => {
-                    let seg = path.slice(pos, end) match { s? => s, null => return null };
-                    self.table_get_bytes(current, seg)
-                },
+            let end = unsafe { find_byte_from(base, pos, total, 0x2Eu8) }
+            let segment = path.slice(pos, end)?;
+            current = self.node(current)? match {
+                .table_val(_) => self.table_get_bytes(current, segment)?,
                 .array_val(_) => {
-                    let idx = unsafe { parse_path_index_raw(pbase, pos, end) } match { i? => i, null => return null };
-                    self.array_get(current, idx)
+                    let text = builtin.text.from_utf8(segment.ref)! {
+                        _ => return null,
+                    }
+                    self.array_get(current, path_index(text)?)?
                 },
                 _ => return null,
-            };
-            current = next_node match { id? => id, null => return null };
-            if end >= total {
-                break;
             }
-            pos = end.wrapping_add(1usize);
+            break while end == total;
+            pos = end + 1usize;
         }
         current
     }
 
     pub fn require_node_bytes(self, path: Slice<u8>) -> !ConfigErr TomlNodeId {
-        self.resolve_path_bytes(path) match {
-            id? => id,
-            null => error ConfigErr.KeyNotFound,
-        }
+        self.resolve_path_bytes(path).ok_or(ConfigErr.KeyNotFound)
     }
 
     pub fn require_i64_bytes(self, path: Slice<u8>) -> !ConfigErr i64 {
-        let id = self.resolve_path_bytes(path) match {
-            v? => v,
-            null => return error ConfigErr.KeyNotFound,
-        };
-        let n = self.node(id) match { v? => v, null => return error ConfigErr.KeyNotFound };
-        n match {
-            .int_val(i) => i,
-            _ => error ConfigErr.TypeMismatch,
-        }
+        let id = self.require_node_bytes(path)!;
+        let node = self.node(id).ok_or(ConfigErr.KeyNotFound)!;
+        let .int_val(value) = node else { return error ConfigErr.TypeMismatch; }
+        value
     }
 }

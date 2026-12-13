@@ -1,21 +1,21 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
 use luts.{hex_dec_lut_addr, hex_lower_pair_lut_addr, hex_upper_pair_lut_addr, str_raw_addr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use wire.deliver_decode;
 
 {-
     RFC 4648 Base16 / Hexadecimal wire encoding and decoding.
     Uses a 512-byte 2-char encode LUT (`u16` pair loads/stores), 256-byte decode LUT,
     and 4x-unrolled raw-pointer bulk loops.
 -}
-
-pub const HEX_LOWER_DIGITS: str = "0123456789abcdef";
-pub const HEX_UPPER_DIGITS: str = "0123456789ABCDEF";
+pub use luts.{HEX_LOWER_DIGITS, HEX_UPPER_DIGITS}
 
 pub fn encode_hex_nibble(nibble: u8, uppercase: bool) -> u8 {
     let idx = builtin.math.bit_and(nibble, 0x0Fu8).as(usize);
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
+    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
+
     -- Byte `idx` has low nibble = `idx` at offset `idx * 2 + 1`
     unsafe { builtin.mem.raw_read(u8, pair_lut.wrapping_add(idx.wrapping_shl(1u32)).wrapping_add(1usize)) }
 }
@@ -24,9 +24,9 @@ pub pure fn decode_hex_nibble(ch: u8) -> ?u8 {
     if ch >= 48u8 and ch <= 57u8 {
         ch - 48u8
     } else if ch >= 97u8 and ch <= 102u8 {
-        (ch - 97u8) + 10u8
+        ch - 97u8 + 10u8
     } else if ch >= 65u8 and ch <= 70u8 {
-        (ch - 65u8) + 10u8
+        ch - 65u8 + 10u8
     } else {
         null
     }
@@ -81,10 +81,13 @@ unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, de
         let h3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(6usize)).as(usize)));
         let l3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(7usize)).as(usize)));
 
-        let err = builtin.math.bit_or(
-            builtin.math.bit_or(builtin.math.bit_or(h0, l0), builtin.math.bit_or(h1, l1)),
-            builtin.math.bit_or(builtin.math.bit_or(h2, l2), builtin.math.bit_or(h3, l3)),
-        );
+        let err =
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.bit_or(builtin.math.bit_or(h0, l0), builtin.math.bit_or(h1, l1)),
+                    builtin.math.bit_or(builtin.math.bit_or(h2, l2), builtin.math.bit_or(h3, l3)),
+                );
         if err >= 16u8 {
             return error CodecErr.MalformedInput;
         }
@@ -110,26 +113,19 @@ unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, de
     }
 }
 
-pub fn encode_hex_into(
-    input: Slice<u8>,
-    out: *W,
-    .uppercase: bool = false,
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+pub fn encode_hex_into(input: Slice<u8>, out: *W, .uppercase: bool = false) -> ![CodecErr, W.Err] void where W :- ByteWriter {
     let len = input.len();
     return while len == 0usize;
 
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
+    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
     let src_base = input.ref.as_addr();
     var scratch = Array<u8, 256>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
 
     var pos: usize = 0usize;
     while pos < len {
         let rem = len - pos;
-        let chunk = if rem > 128usize { 128usize } else { rem };
+        let chunk = if rem > 128usize { 128usize } else { rem }
         unsafe {
             encode_hex_raw(src_base.wrapping_add(pos), chunk, scratch_addr, pair_lut);
             out.write_raw_bytes(scratch_addr, chunk.wrapping_shl(1u32))!;
@@ -138,13 +134,7 @@ where
     }
 }
 
-pub fn decode_hex_into(
-    input: str,
-    out: *W,
-) -> ![CodecErr, W.Err] void
-where
-    W :- ByteWriter,
-{
+pub fn decode_hex_into(input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
     let len = input.len();
     return while len == 0usize;
     if builtin.math.bit_and(len, 1usize) != 0usize {
@@ -154,13 +144,13 @@ where
     let dec_lut = hex_dec_lut_addr();
     let src_base = str_raw_addr(input);
     var scratch = Array<u8, 128>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
 
     let total_pairs = len.wrapping_shr(1u32);
     var done_pairs: usize = 0usize;
     while done_pairs < total_pairs {
         let rem = total_pairs - done_pairs;
-        let chunk = if rem > 128usize { 128usize } else { rem };
+        let chunk = if rem > 128usize { 128usize } else { rem }
         unsafe {
             decode_hex_raw(src_base.wrapping_add(done_pairs.wrapping_shl(1u32)), chunk, scratch_addr, dec_lut)!;
             out.write_raw_bytes(scratch_addr, chunk)!;
@@ -169,20 +159,17 @@ where
     }
 }
 
-fn encode_hex_alloc(
-    input: Slice<u8>,
-    uppercase: bool,
-) -> !AllocErr String<.A = A, .allocator = allocator>
+fn encode_hex_alloc(input: Slice<u8>, uppercase: bool) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    let out_len = len.saturating_mul(2usize);
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    let out_len = len.checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
     if len > 0usize {
-        let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
+        let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
         unsafe {
             encode_hex_raw(input.ref.as_addr(), len, buf.ref.as_addr(), pair_lut);
             buf.ref.set_len(out_len);
@@ -191,10 +178,7 @@ where
     unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
-pub fn encode_hex(
-    input: Slice<u8>,
-    .uppercase: bool = false,
-) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+pub fn encode_hex(input: Slice<u8>, .uppercase: bool = false) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -203,9 +187,7 @@ where
     deliver_alloc<allocator>(encode_hex_alloc<.A = A, .allocator = allocator>(input, uppercase))
 }
 
-fn decode_hex_alloc(
-    input: str,
-) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
+fn decode_hex_alloc(input: str) -> ![AllocErr, CodecErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -216,7 +198,7 @@ where
         return error CodecErr.MalformedInput;
     }
     let out_len = len.wrapping_shr(1u32);
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
     return buf while out_len == 0usize;
 
     let dec_lut = hex_dec_lut_addr();
@@ -227,22 +209,13 @@ where
     buf
 }
 
-pub fn decode_hex(
-    input: str,
-) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
+pub fn decode_hex(input: str) -> !DecideAllocErr(allocator) !CodecErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        decode_hex_alloc<.A = A, .allocator = allocator>(input)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        decode_hex_alloc<.A = A, .allocator = allocator>(input)
-    }
+    deliver_decode<allocator>(decode_hex_alloc<.A = A, .allocator = allocator>(input))
 }
 
 pub struct HexCodec {}
@@ -256,37 +229,21 @@ impl HexCodec {
 }
 
 impl WireEncode<.hex_lower> for HexCodec {
-    fn encode_wire(
-        *self,
-        input: Slice<u8>,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_hex_into(input, out, .uppercase = false)
     }
 
-    fn decode_wire(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_hex_into(input, out)
     }
 }
 
 impl WireEncode<.hex_upper> for HexCodec {
-    fn encode_wire(
-        *self,
-        input: Slice<u8>,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_hex_into(input, out, .uppercase = true)
     }
 
-    fn decode_wire(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_hex_into(input, out)
     }
 }

@@ -80,7 +80,32 @@ impl JsonTokenSpan {
     }
 
     pub fn slice_from(self, input: str) -> &input ?str {
-        input.slice(self.start, self.start.wrapping_add(self.len))
+        let end? = self.start.checked_add(self.len) else { return null; }
+        return null while not input.is_char_boundary(self.start) or not input.is_char_boundary(end);
+        input.slice(self.start, end)
+    }
+
+    fn token_from(self, input: str) -> &input !JsonErr JsonToken {
+        self.kind match {
+            .lbrace => JsonToken.lbrace,
+            .rbrace => JsonToken.rbrace,
+            .lbracket => JsonToken.lbracket,
+            .rbracket => JsonToken.rbracket,
+            .colon => JsonToken.colon,
+            .comma => JsonToken.comma,
+            .null_lit => JsonToken.null_lit,
+            .bool_true => JsonToken.bool_lit(true),
+            .bool_false => JsonToken.bool_lit(false),
+            .number_raw => {
+                let raw? = self.slice_from(input) else { return error JsonErr.InvalidNumber; }
+                JsonToken.number_raw(raw)
+            },
+            .string_raw => {
+                let raw? = self.slice_from(input) else { return error JsonErr.InvalidString; }
+                JsonToken.string_raw(raw)
+            },
+            .eof => JsonToken.eof,
+        }
     }
 }
 
@@ -327,7 +352,7 @@ impl JsonScanner {
     }
 
     pub fn remaining_len(*self) -> u64 {
-        self.len.wrapping_sub(self.pos.*).as(u64)
+        self.len.saturating_sub(self.pos.*).as(u64)
     }
 
     fn skip_ws_slow(*self, base: *u8, p: usize, len: usize) -> usize {
@@ -335,7 +360,7 @@ impl JsonScanner {
         let lim = if len.wrapping_sub(cur) > 16 { cur.wrapping_add(16) } else { len }
         while cur < lim {
             let b = unsafe { base.padding_add(cur).* }
-            return cur while b > 32 or (b != 32 and b != 10 and b != 13 and b != 9);
+            return cur while not is_json_ws(b);
             cur = cur.wrapping_add(1);
         }
         if cur < len {
@@ -351,7 +376,7 @@ impl JsonScanner {
             let base = self.base.*;
             let b = unsafe { base.padding_add(p).* }
             return while b > 32;
-            if b == 32 or b == 10 or b == 13 or b == 9 {
+            if is_json_ws(b) {
                 self.pos.* = self.skip_ws_slow(base, p, len);
             }
         }
@@ -370,7 +395,7 @@ impl JsonScanner {
         return JsonTokenSpan.new(JsonTokenKind.eof, p.as(u64), 0) while p >= len;
         var b = unsafe { bp.padding_add(p).* }
 
-        -- Fast zero-LUT-latency checks for the 3 hottest JSON tokens (72% of tokens!)
+        -- Handle common delimiters before loading the classification table.
         if b == 34 {
             let content_start = p.wrapping_add(1);
             let close = unsafe { scan_string_end_simd(bp, content_start, len) }!;
@@ -439,33 +464,15 @@ impl JsonScanner {
 
     pub fn next_token(*self) -> &self.input.* !JsonErr JsonToken {
         let sp = self.next_token_span()!;
-        sp.kind() match {
-            .lbrace => JsonToken.lbrace,
-            .rbrace => JsonToken.rbrace,
-            .lbracket => JsonToken.lbracket,
-            .rbracket => JsonToken.rbracket,
-            .colon => JsonToken.colon,
-            .comma => JsonToken.comma,
-            .null_lit => JsonToken.null_lit,
-            .bool_true => JsonToken.bool_lit(true),
-            .bool_false => JsonToken.bool_lit(false),
-            .number_raw => {
-                let raw? = self.input.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidNumber; }
-                JsonToken.number_raw(raw)
-            },
-            .string_raw => {
-                let raw? = self.input.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidString; }
-                JsonToken.string_raw(raw)
-            },
-            .eof => JsonToken.eof,
-        }
+        sp.token_from(self.input.*)
     }
 
     pub fn peek_token(*self) -> &self.input.* !JsonErr JsonToken {
         let saved = self.pos.*;
-        let res = self.next_token();
+        let pending = self.next_token_span();
         self.pos.* = saved;
-        res
+        let sp = pending!;
+        sp.token_from(self.input.*)
     }
 
     pub fn skip_value(*self, depth: usize, .max_depth: usize = 64usize) -> !JsonErr void {
@@ -555,4 +562,39 @@ pub fn scan_json_stream(input: str) -> #on_json_token !JsonErr void {
         on_json_token(span)#;
         break while done;
     }
+}
+
+test json_peek_borrows_input_and_preserves_position {
+    var scanner = JsonScanner.new("  \"α\"  -3.5  ?");
+    let first = scanner.peek_token().unwrap();
+    assumes scanner.position() == 0u64;
+    let .string_raw(text) = first else { std.process.abort(); }
+    assumes text == "α";
+    assumes scanner.next_token().unwrap() == first;
+    let after_string = scanner.position();
+    let number = scanner.peek_token().unwrap();
+    assumes scanner.position() == after_string;
+    let .number_raw(raw) = number else { std.process.abort(); }
+    assumes raw == "-3.5";
+    assumes scanner.next_token().unwrap() == number;
+    let after_number = scanner.position();
+    assumes scanner.peek_token() matches error JsonErr.UnexpectedToken;
+    assumes scanner.position() == after_number;
+    assumes scanner.next_token() matches error JsonErr.UnexpectedToken;
+    assumes text == "α";
+}
+
+test json_peek_eof_and_invalid_spans {
+    var scanner = JsonScanner.new("  ");
+    assumes scanner.peek_token().unwrap() matches .eof;
+    assumes scanner.position() == 0u64;
+    assumes scanner.next_token().unwrap() matches .eof;
+    assumes scanner.position() == 2u64;
+    let overflow = JsonTokenSpan.new(.string_raw, 1u64, u64.MAX);
+    assumes overflow.slice_from("abc").is_none();
+    let split = JsonTokenSpan.new(.number_raw, 0u64, 1u64);
+    assumes split.slice_from("α").is_none();
+    scanner.set_position(8u64);
+    assumes scanner.remaining_len() == 0u64;
+    assumes scanner.peek_token().unwrap() matches .eof;
 }

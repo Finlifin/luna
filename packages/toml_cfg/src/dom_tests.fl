@@ -1,0 +1,130 @@
+use config.{ConfigErr, ConfigLoad}
+use dom.TomlDoc;
+use errors.TomlErr;
+use parser.parse_toml;
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use types.{TomlSpan, TomlTableEntry, TomlView}
+
+test dom_invalid_span_and_path_boundaries {
+    let doc = parse_toml("values = [2, 3]\nkey = -11\n").unwrap();
+    let root = doc.ref.root_id();
+    let invalid = TomlSpan.new(usize.MAX, 3usize);
+    assumes doc.ref.table_get_span(root, invalid).is_none();
+    assumes doc.ref.table_insert_span(root, invalid, root, false) matches error TomlErr.InvalidKey;
+    assumes doc.ref.table_len(root) matches 2usize?;
+    assumes doc.ref.resolve_path("values.18446744073709551616").is_none();
+    assumes doc.ref.resolve_path("values.-1").is_none();
+    assumes doc.ref.resolve_path("values.").is_none();
+    assumes doc.ref.get_f64("key").unwrap() == -11.0f64;
+    let invalid_utf8 = Array<u8, 1>.from_repeat(0xFFu8);
+    assumes doc.ref.resolve_path_bytes(invalid_utf8.ref.as_slice()).is_none();
+    assumes doc.ref.push_utf8_bytes(invalid_utf8.ref.as_slice()) matches error TomlErr.InvalidUtf8;
+    assumes doc.ref.slab_str().len() == doc.ref.raw_bytes_slice().len();
+}
+
+test dom_merge_between_allocator_identities {
+    var arena = ArenaAllocator.new();
+    let doc = TomlDoc<.A = ArenaAllocator, .allocator = arena.ref>.new().unwrap();
+    do {
+        let layer = parse_toml("[net]\nname = 'luna'\nports = [80, 443]\n").unwrap();
+        doc.ref.merge_from(layer.ref)! {
+            _ => std.process.abort(),
+        }
+    }
+    assumes doc.ref.get_str("net.name").unwrap() == "luna";
+    assumes doc.ref.get_i64("net.ports.1") matches 443i64?;
+    let second = parse_toml("[net]\nname = 'new'\n").unwrap();
+    doc.ref.merge_from(second.ref)! {
+        _ => std.process.abort(),
+    }
+    assumes doc.ref.get_str("net.name").unwrap() == "new";
+    assumes doc.ref.get_i64("net.ports.0") matches 80i64?;
+}
+
+test dom_failed_append_preserves_slab_offsets {
+    let layout = Layout.new(2048u64, 8u64).unwrap();
+    var backing = Array<u64, 256>.from_repeat(0u64);
+
+    -- Aligned backing storage outlives both the allocator and its document.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    let doc = TomlDoc<.A = FixedBufferAllocator, .allocator = fba.ref>.new().unwrap();
+    var exhausted = false;
+    for i in 0usize..256usize {
+        let before = doc.ref.slab_str().len();
+        doc.ref.push_string_slice("0123456789") match {
+            span! => {
+                assumes span.start() == before;
+            },
+            error e => {
+                assumes e matches .OutOfMemory;
+                assumes doc.ref.slab_str().len() == before;
+                assumes doc.ref.raw_bytes_slice().len() == before;
+                exhausted = true;
+                break;
+            },
+        }
+    }
+    assumes exhausted;
+}
+
+test dom_config_load_preserves_storage_and_error_categories {
+    var arena = ArenaAllocator.new();
+    let bytes = Vec<u8>.new();
+    bytes.ref.extend_from_str("label = 'α'").unwrap();
+    let doc = TomlDoc<.A = ArenaAllocator, .allocator = arena.ref>.from_bytes(bytes.ref.as_slice())! {
+        _ => std.process.abort(),
+    }
+    assumes arena.ref.total_allocated() > 0usize;
+    assumes doc.ref.get_str("label").unwrap() == "α";
+    assumes doc.ref.table_get_span(doc.ref.root_id(), TomlSpan.new(5usize, 1usize)).is_none();
+    let invalid = Array<u8, 1>.from_repeat(0xFFu8);
+    assumes TomlDoc.from_bytes(invalid.ref.as_slice()) matches error TomlErr.InvalidUtf8;
+    assumes TomlDoc.as(ConfigLoad<.toml>).load_config(invalid.ref.as_slice()) matches error ConfigErr.ParseFailed;
+    bytes.ref.extend_from_str("\nlabel = 2").unwrap();
+    assumes TomlDoc.as(ConfigLoad<.toml>).load_config(bytes.ref.as_slice()) matches error ConfigErr.ParseFailed;
+}
+
+test dom_external_snapshot_validates_offsets_and_links {
+    let doc = parse_toml("x = [2, 4]").unwrap();
+    let root = doc.ref.root_id();
+    let child = doc.ref.table_get(root, "x").unwrap();
+    let overflow = TomlSpan.new(usize.MAX, 1usize);
+    assumes overflow.bytes_from(doc.ref.raw_bytes_slice()).is_none();
+    assumes overflow.slice_from(doc.ref.slab_str()).is_none();
+    let key = Array<u8, 1>.from_repeat(0x79u8);
+    let invalid_entries: Array<TomlTableEntry, 1> = [TomlTableEntry.new(overflow, child, null)];
+    let invalid =
+        TomlView
+            .from_slices(
+                doc.ref.nodes_slice(),
+                doc.ref.raw_bytes_slice(),
+                doc.ref.tables_slice(),
+                invalid_entries.ref.as_slice(),
+                doc.ref.arrays_slice(),
+                doc.ref.array_items_slice(),
+                root,
+            );
+    assumes invalid.table_get_bytes(root, key.ref.as_slice()).is_none();
+
+    let span = doc.ref.table_entries_slice().get(0usize).unwrap().key();
+    let cyclic: Array<TomlTableEntry, 1> = [TomlTableEntry.new(span, child, 0usize)];
+    let view =
+        TomlView
+            .from_slices(
+                doc.ref.nodes_slice(),
+                doc.ref.raw_bytes_slice(),
+                doc.ref.tables_slice(),
+                cyclic.ref.as_slice(),
+                doc.ref.arrays_slice(),
+                doc.ref.array_items_slice(),
+                root,
+            );
+    assumes view.table_get_bytes(root, key.ref.as_slice()).is_none();
+    let path = Vec<u8>.new();
+    path.ref.extend_from_str("x.1").unwrap();
+    assumes view.require_i64_bytes(path.ref.as_slice()).unwrap() == 4i64;
+    path.ref.extend_from_str("8446744073709551616").unwrap();
+    assumes view.resolve_path_bytes(path.ref.as_slice()).is_none();
+}

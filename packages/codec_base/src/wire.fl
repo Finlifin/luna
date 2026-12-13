@@ -1,0 +1,33 @@
+use encoding.{CodecErr, PaddingMode}
+use std.mem.{AllocErr, DecideAllocErr, is_default_allocator}
+use std.prelude.*;
+
+pub fn deliver_decode(result: ![AllocErr, CodecErr] T) -> !DecideAllocErr(allocator) !CodecErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if is_default_allocator(allocator) {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+pub pure fn should_emit_pad(padding: PaddingMode) -> bool = not (padding matches .forbidden);
+
+-- Both RFC 4648 encoders write whole groups and a possibly unpadded tail.
+pub pure fn encoded_len(len: usize, bytes: usize, symbols: usize, pad: bool) -> ?usize {
+    return null while bytes == 0usize;
+    let full = (len / bytes).checked_mul(symbols)?;
+    let rem = len % bytes;
+    return full while rem == 0usize;
+    let tail = if pad { symbols } else { rem.checked_mul(symbols)?.checked_add(bytes - 1usize)? / bytes }
+    full.checked_add(tail)
+}
+
+test codec_encoded_length_checked_before_writing {
+    assumes encoded_len(usize.MAX, 3usize, 4usize, true).is_none();
+    assumes encoded_len(usize.MAX, 5usize, 8usize, false).is_none();
+    assumes encoded_len(1usize, 3usize, 4usize, false) matches 2usize?;
+    assumes encoded_len(3usize, 5usize, 8usize, false) matches 5usize?;
+}

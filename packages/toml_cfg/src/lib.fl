@@ -3,6 +3,7 @@
     DOM, Typed Path Queries, Layered Configuration Merge, and Tier 2 `config`
     Protocol & Effect Handler Integration.
 -}
+use dom_tests;
 use tests;
 
 pub use config.{ConfigErr, ConfigLoad, config_get, config_get_or, config_require}
@@ -10,6 +11,7 @@ pub use dom.TomlDoc;
 pub use errors.TomlErr;
 pub use layered.LayeredConfig;
 pub use parser.parse_toml;
+pub use server_config.tier2_read_host_and_proto;
 pub use types.{
     TomlArrayData,
     TomlArrayItem,
@@ -22,11 +24,4 @@ pub use types.{
     toml_lookup_node,
     toml_require_i64,
     toml_require_node,
-}
-
--- Pure effect-polymorphic helper declaring Tier 2 `config` effects directly
-pub fn tier2_read_host_and_proto() -> #config_get #config_require !ConfigErr bool {
-    let host = config_require("server.host")#! ;
-    let proto = config_get_or("server.protocol", "https");
-    host.len() > 0usize and proto.len() > 0usize
 }

@@ -3,20 +3,47 @@
     - 8-byte unaligned `u64` bulk copy & SWAR splat fill
     - Wild 8-byte `u64` LZ match copy with overlap-safe RLE fast paths
     - 8-byte SWAR XOR + `trailing_zeros` match-length extension
-    - Single-reserve `Vec<u8>` raw append/fill/match helpers
+    - Single-reserve `Vec<u8>` fill and match helpers
 -}
 use compression.CompressErr;
-use std.mem.{AllocErr, Allocator};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, is_default_allocator}
 use std.prelude.*;
 
 const SPLAT_U8_MUL: u64 = 72340172838076673u64; -- 0x0101_0101_0101_0101
 
-pub fn slice_addr_u8(s: Slice<u8>) -> usize {
-    unsafe { builtin.mem.ptr_addr(s.as_ptr()) }
+pub fn deliver_compression(
+    result: ![CompressErr, AllocErr] T,
+) -> !DecideAllocErr(allocator) !CompressErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if is_default_allocator(allocator) {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
 }
 
-pub fn slice_addr_i64(s: Slice<i64>) -> usize {
-    unsafe { builtin.mem.ptr_addr(s.as_ptr()) }
+-- Hashing retains the high twelve bits of a multiplicative hash.
+pub pure fn hash_slot(key: u32) -> usize {
+    key.wrapping_mul(2654435761u32).wrapping_shr(20u32).as(usize)
+}
+
+pub fn new_match_table() -> !AllocErr Vec<u32, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let slots = 4096usize;
+    var table = Vec<u32, .A = A, .allocator = allocator>.try_with_capacity(slots)!;
+
+    -- All-one bits are the empty u32 slot. Initialize before publishing length.
+    unsafe {
+        raw_fill_byte_fast(table.ref.as_addr(), 0xFFu8, slots * Type.size_of(u32));
+        table.ref.set_len(slots);
+    }
+    table
 }
 
 pub unsafe fn raw_read_u32_le(base: usize, pos: usize) -> u32 {
@@ -65,12 +92,7 @@ pub unsafe fn raw_fill_byte_fast(dst: usize, val: u8, count: usize) {
 --   - `offset == 1`: SWAR 8-byte splat RLE fill
 --   - `offset == 2` / `4`: 8-byte pattern broadcast fill
 --   - other small offsets (`3, 5, 6, 7`): tight raw-pointer byte loop
-pub unsafe fn raw_copy_match_wild(
-    out_base: usize,
-    op: usize,
-    offset: usize,
-    match_len: usize,
-) {
+pub unsafe fn raw_copy_match_wild(out_base: usize, op: usize, offset: usize, match_len: usize) {
     let dst = out_base.wrapping_add(op);
     let src = dst.wrapping_sub(offset);
 
@@ -136,13 +158,7 @@ pub unsafe fn raw_copy_match_wild(
 }
 
 -- SWAR 8-byte XOR + `trailing_zeros() >> 3` match-length extension starting from `start_len`.
-pub unsafe fn raw_match_len_swar(
-    base: usize,
-    cand: usize,
-    pos: usize,
-    limit: usize,
-    start_len: usize,
-) -> usize {
+pub unsafe fn raw_match_len_swar(base: usize, cand: usize, pos: usize, limit: usize, start_len: usize) -> usize {
     var mlen = start_len;
     while pos.wrapping_add(mlen).wrapping_add(8usize) <= limit {
         let a = builtin.mem.raw_read_unaligned(u64, base.wrapping_add(cand.wrapping_add(mlen)));
@@ -162,30 +178,7 @@ pub unsafe fn raw_match_len_swar(
     mlen
 }
 
-pub fn vec_append_raw_fast(
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-    src_addr: usize,
-    count: usize,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    return while count == 0usize;
-    out.ensure_spare(count)!;
-    let old_len = out.len();
-    unsafe {
-        raw_copy_fast(out.spare_capacity_addr(), src_addr, count);
-        out.set_len(old_len.wrapping_add(count));
-    }
-}
-
-pub fn vec_fill_byte_fast(
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-    val: u8,
-    count: usize,
-) -> !AllocErr void
+pub fn vec_fill_byte_fast(out: *Vec<u8, .A = A, .allocator = alloc>, val: u8, count: usize) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -200,11 +193,7 @@ where
     }
 }
 
-pub fn vec_copy_match_fast(
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-    offset: usize,
-    match_len: usize,
-) -> !AllocErr void
+pub fn vec_copy_match_fast(out: *Vec<u8, .A = A, .allocator = alloc>, offset: usize, match_len: usize) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -214,7 +203,7 @@ where
     out.ensure_spare(match_len)!;
     let old_len = out.len();
     unsafe {
-        let base = out.spare_capacity_addr().wrapping_sub(old_len);
+        let base = out.as_addr();
         raw_copy_match_wild(base, old_len, offset, match_len);
         out.set_len(old_len.wrapping_add(match_len));
     }
@@ -225,7 +214,7 @@ pub fn copy_slice_checked(src: Slice<u8>, dst: Slice<u8>) -> !CompressErr usize 
     return error CompressErr.BufferTooSmall while n > dst.len();
     if n > 0usize {
         unsafe {
-            raw_copy_fast(slice_addr_u8(dst), slice_addr_u8(src), n);
+            raw_copy_fast(dst.ref.as_addr(), src.ref.as_addr(), n);
         }
     }
     n

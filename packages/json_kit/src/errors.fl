@@ -1,10 +1,10 @@
 use builtin.fmt.Debug;
 use fast_num.NumParseErr;
-use serialization.{DeserializeErr, SerializeErr}
+use serialization.DeserializeErr;
 use std.prelude.*;
 
 {-
-    Strict RFC 8259 / RFC 6901 error enumeration with lossless projection into
+    RFC 8259 / RFC 6901 errors and their shared categories in
     Tier 2 `serialization.DeserializeErr`.
 -}
 pub enum JsonErr {
@@ -27,16 +27,15 @@ impl JsonErr {
     pub pure fn to_deserialize_err(self) -> DeserializeErr {
         self match {
             .UnexpectedEof => DeserializeErr.UnexpectedEof,
-            .UnexpectedToken => DeserializeErr.SyntaxError,
-            .InvalidNumber => DeserializeErr.SyntaxError,
-            .InvalidString => DeserializeErr.SyntaxError,
-            .InvalidEscape => DeserializeErr.SyntaxError,
-            .InvalidSurrogate => DeserializeErr.InvalidUtf8,
-            .ControlCharInString => DeserializeErr.SyntaxError,
+            .UnexpectedToken
+            or .InvalidNumber
+            or .InvalidString
+            or .InvalidEscape
+            or .ControlCharInString
+            or .InvalidPointer => DeserializeErr.SyntaxError,
+            .InvalidSurrogate or .InvalidUtf8 => DeserializeErr.InvalidUtf8,
             .TrailingCharacters => DeserializeErr.TrailingData,
             .DepthLimitExceeded => DeserializeErr.DepthLimitExceeded,
-            .InvalidPointer => DeserializeErr.SyntaxError,
-            .InvalidUtf8 => DeserializeErr.InvalidUtf8,
         }
     }
 }
@@ -45,9 +44,7 @@ impl JsonErr {
 pub struct JsonErrToDeserializeErrAdaptor {}
 
 impl HandleError<JsonErr, !DeserializeErr T> for JsonErrToDeserializeErrAdaptor where T {
-    fn handle_error(*self, value: JsonErr) -> !DeserializeErr T {
-        error value.to_deserialize_err()
-    }
+    fn handle_error(*self, value: JsonErr) -> !DeserializeErr T = error value.to_deserialize_err();
 }
 
 pub const json_err_to_deserialize_err: JsonErrToDeserializeErrAdaptor = JsonErrToDeserializeErrAdaptor {}
@@ -68,3 +65,11 @@ impl HandleError<NumParseErr, !DeserializeErr T> for NumParseErrToDeserializeErr
 }
 
 pub const num_err_to_deserialize_err: NumParseErrToDeserializeErrAdaptor = NumParseErrToDeserializeErrAdaptor {}
+
+test json_error_categories {
+    assumes JsonErr.InvalidPointer.to_deserialize_err() matches .SyntaxError;
+    assumes JsonErr.InvalidSurrogate.to_deserialize_err() matches .InvalidUtf8;
+    assumes JsonErr.DepthLimitExceeded.to_deserialize_err() matches .DepthLimitExceeded;
+    assumes JsonErr.UnexpectedEof.to_deserialize_err() matches .UnexpectedEof;
+    assumes JsonErr.TrailingCharacters.to_deserialize_err() matches .TrailingData;
+}

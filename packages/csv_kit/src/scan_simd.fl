@@ -10,11 +10,7 @@ use std.asm.X86;
 use std.prelude.*;
 
 pub fn str_raw_addr(text: str) -> usize {
-    if text.byte_length() == 0u64 {
-        return 0usize;
-    }
-    var local_s = text;
-    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { text.ptr().addr() }
 }
 
 pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
@@ -35,13 +31,7 @@ fn tz64_usize(m: u64) -> usize {
 
 -- Scans `base[start..len]` for any of `{delim, quote, '\n' (10), '\r' (13)}`.
 -- Returns offset relative to `base`, or `len` if none found.
-pub unsafe fn find_csv_special(
-    base: usize,
-    start: usize,
-    len: usize,
-    delim: u8,
-    qch: u8,
-) -> usize {
+pub unsafe fn find_csv_special(base: usize, start: usize, len: usize, delim: u8, qch: u8) -> usize {
     var i = start;
 
     inline if simd.x86.has_avx512bw() {
@@ -115,10 +105,7 @@ pub unsafe fn find_csv_special(
 
     while i.wrapping_add(8usize) <= len {
         let w = raw_mem.raw_read_unaligned(u64, base.wrapping_add(i));
-        let m = math.bit_or(
-            math.bit_or(swar_eq_mask(w, delim), swar_eq_mask(w, qch)),
-            math.bit_or(swar_eq_mask(w, 10u8), swar_eq_mask(w, 13u8)),
-        );
+        let m = math.bit_or(math.bit_or(swar_eq_mask(w, delim), swar_eq_mask(w, qch)), math.bit_or(swar_eq_mask(w, 10u8), swar_eq_mask(w, 13u8)));
         if m != 0u64 {
             return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
         }

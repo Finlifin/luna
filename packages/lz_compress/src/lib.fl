@@ -1,6 +1,6 @@
 {-
     `lang.flurry.packages.lz_compress` — High-Throughput Lossless Compression Suite:
-    - LZ4 Block compressor & bounds-checked decompressor (4096-slot raw-pointer hash
+    - LZ4 Block compressor & bounds-checked decompressor (4096-slot multiplicative hash
       table, SWAR 8-byte match extension, wild 8-byte `u64` copy & RLE splat loops)
     - LZSS 4096-byte sliding-window compressor (O(1) 3-byte hash table) & decompressor
     - PackBits RLE byte-stream codec with SWAR splat fill & bulk literal copy
@@ -10,30 +10,8 @@
 use raw_ops;
 use tests;
 
-pub use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode};
-pub use delta_varint.{
-    DeltaVarintCodec,
-    delta_varint_decode,
-    delta_varint_encode,
-    zigzag_decode,
-    zigzag_encode,
-};
-pub use lz4.{
-    Lz4BlockCodec,
-    lz4_compress_block,
-    lz4_compress_bound,
-    lz4_decompress_block,
-    lz4_decompress_into_slice,
-};
-pub use lzss.{
-    LzssCodec,
-    lzss_compress,
-    lzss_compress_bound,
-    lzss_decompress,
-};
-pub use rle.{
-    PackBitsCodec,
-    packbits_compress,
-    packbits_compress_bound,
-    packbits_decompress,
-};
+pub use compression.{BoundedCompress, Compress, CompressErr, CompressStatus, Decompress, FlushMode}
+pub use delta_varint.{DeltaVarintCodec, delta_varint_decode, delta_varint_encode, zigzag_decode, zigzag_encode}
+pub use lz4.{Lz4BlockCodec, lz4_compress_block, lz4_compress_bound, lz4_decompress_block, lz4_decompress_into_slice}
+pub use lzss.{LzssCodec, lzss_compress, lzss_compress_bound, lzss_decompress}
+pub use rle.{PackBitsCodec, packbits_compress, packbits_compress_bound, packbits_decompress}

@@ -1,214 +1,155 @@
-{- Precomputed static lookup tables for Base64, Base32, Hex, and RFC 3986 Percent codecs. -}
-
+use meta;
 use std.prelude.*;
 
-static HEX_LOWER_PAIR_LUT: Array<u8, 512> = [
-     48u8,  48u8,  48u8,  49u8,  48u8,  50u8,  48u8,  51u8,  48u8,  52u8,  48u8,  53u8,  48u8,  54u8,  48u8,  55u8,
-     48u8,  56u8,  48u8,  57u8,  48u8,  97u8,  48u8,  98u8,  48u8,  99u8,  48u8, 100u8,  48u8, 101u8,  48u8, 102u8,
-     49u8,  48u8,  49u8,  49u8,  49u8,  50u8,  49u8,  51u8,  49u8,  52u8,  49u8,  53u8,  49u8,  54u8,  49u8,  55u8,
-     49u8,  56u8,  49u8,  57u8,  49u8,  97u8,  49u8,  98u8,  49u8,  99u8,  49u8, 100u8,  49u8, 101u8,  49u8, 102u8,
-     50u8,  48u8,  50u8,  49u8,  50u8,  50u8,  50u8,  51u8,  50u8,  52u8,  50u8,  53u8,  50u8,  54u8,  50u8,  55u8,
-     50u8,  56u8,  50u8,  57u8,  50u8,  97u8,  50u8,  98u8,  50u8,  99u8,  50u8, 100u8,  50u8, 101u8,  50u8, 102u8,
-     51u8,  48u8,  51u8,  49u8,  51u8,  50u8,  51u8,  51u8,  51u8,  52u8,  51u8,  53u8,  51u8,  54u8,  51u8,  55u8,
-     51u8,  56u8,  51u8,  57u8,  51u8,  97u8,  51u8,  98u8,  51u8,  99u8,  51u8, 100u8,  51u8, 101u8,  51u8, 102u8,
-     52u8,  48u8,  52u8,  49u8,  52u8,  50u8,  52u8,  51u8,  52u8,  52u8,  52u8,  53u8,  52u8,  54u8,  52u8,  55u8,
-     52u8,  56u8,  52u8,  57u8,  52u8,  97u8,  52u8,  98u8,  52u8,  99u8,  52u8, 100u8,  52u8, 101u8,  52u8, 102u8,
-     53u8,  48u8,  53u8,  49u8,  53u8,  50u8,  53u8,  51u8,  53u8,  52u8,  53u8,  53u8,  53u8,  54u8,  53u8,  55u8,
-     53u8,  56u8,  53u8,  57u8,  53u8,  97u8,  53u8,  98u8,  53u8,  99u8,  53u8, 100u8,  53u8, 101u8,  53u8, 102u8,
-     54u8,  48u8,  54u8,  49u8,  54u8,  50u8,  54u8,  51u8,  54u8,  52u8,  54u8,  53u8,  54u8,  54u8,  54u8,  55u8,
-     54u8,  56u8,  54u8,  57u8,  54u8,  97u8,  54u8,  98u8,  54u8,  99u8,  54u8, 100u8,  54u8, 101u8,  54u8, 102u8,
-     55u8,  48u8,  55u8,  49u8,  55u8,  50u8,  55u8,  51u8,  55u8,  52u8,  55u8,  53u8,  55u8,  54u8,  55u8,  55u8,
-     55u8,  56u8,  55u8,  57u8,  55u8,  97u8,  55u8,  98u8,  55u8,  99u8,  55u8, 100u8,  55u8, 101u8,  55u8, 102u8,
-     56u8,  48u8,  56u8,  49u8,  56u8,  50u8,  56u8,  51u8,  56u8,  52u8,  56u8,  53u8,  56u8,  54u8,  56u8,  55u8,
-     56u8,  56u8,  56u8,  57u8,  56u8,  97u8,  56u8,  98u8,  56u8,  99u8,  56u8, 100u8,  56u8, 101u8,  56u8, 102u8,
-     57u8,  48u8,  57u8,  49u8,  57u8,  50u8,  57u8,  51u8,  57u8,  52u8,  57u8,  53u8,  57u8,  54u8,  57u8,  55u8,
-     57u8,  56u8,  57u8,  57u8,  57u8,  97u8,  57u8,  98u8,  57u8,  99u8,  57u8, 100u8,  57u8, 101u8,  57u8, 102u8,
-     97u8,  48u8,  97u8,  49u8,  97u8,  50u8,  97u8,  51u8,  97u8,  52u8,  97u8,  53u8,  97u8,  54u8,  97u8,  55u8,
-     97u8,  56u8,  97u8,  57u8,  97u8,  97u8,  97u8,  98u8,  97u8,  99u8,  97u8, 100u8,  97u8, 101u8,  97u8, 102u8,
-     98u8,  48u8,  98u8,  49u8,  98u8,  50u8,  98u8,  51u8,  98u8,  52u8,  98u8,  53u8,  98u8,  54u8,  98u8,  55u8,
-     98u8,  56u8,  98u8,  57u8,  98u8,  97u8,  98u8,  98u8,  98u8,  99u8,  98u8, 100u8,  98u8, 101u8,  98u8, 102u8,
-     99u8,  48u8,  99u8,  49u8,  99u8,  50u8,  99u8,  51u8,  99u8,  52u8,  99u8,  53u8,  99u8,  54u8,  99u8,  55u8,
-     99u8,  56u8,  99u8,  57u8,  99u8,  97u8,  99u8,  98u8,  99u8,  99u8,  99u8, 100u8,  99u8, 101u8,  99u8, 102u8,
-    100u8,  48u8, 100u8,  49u8, 100u8,  50u8, 100u8,  51u8, 100u8,  52u8, 100u8,  53u8, 100u8,  54u8, 100u8,  55u8,
-    100u8,  56u8, 100u8,  57u8, 100u8,  97u8, 100u8,  98u8, 100u8,  99u8, 100u8, 100u8, 100u8, 101u8, 100u8, 102u8,
-    101u8,  48u8, 101u8,  49u8, 101u8,  50u8, 101u8,  51u8, 101u8,  52u8, 101u8,  53u8, 101u8,  54u8, 101u8,  55u8,
-    101u8,  56u8, 101u8,  57u8, 101u8,  97u8, 101u8,  98u8, 101u8,  99u8, 101u8, 100u8, 101u8, 101u8, 101u8, 102u8,
-    102u8,  48u8, 102u8,  49u8, 102u8,  50u8, 102u8,  51u8, 102u8,  52u8, 102u8,  53u8, 102u8,  54u8, 102u8,  55u8,
-    102u8,  56u8, 102u8,  57u8, 102u8,  97u8, 102u8,  98u8, 102u8,  99u8, 102u8, 100u8, 102u8, 101u8, 102u8, 102u8,
-];
+{-
+    Every decoder uses its encoder's alphabet. Generate reverse maps at
+    comptime and pack in byte order for contiguous bulk reads at runtime.
+-}
+pub const B64_STD_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub const B64_URL_STR: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B32_RFC: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const B32_CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub const HEX_LOWER_DIGITS: str = "0123456789abcdef";
+pub const HEX_UPPER_DIGITS: str = "0123456789ABCDEF";
 
-static HEX_UPPER_PAIR_LUT: Array<u8, 512> = [
-     48u8,  48u8,  48u8,  49u8,  48u8,  50u8,  48u8,  51u8,  48u8,  52u8,  48u8,  53u8,  48u8,  54u8,  48u8,  55u8,
-     48u8,  56u8,  48u8,  57u8,  48u8,  65u8,  48u8,  66u8,  48u8,  67u8,  48u8,  68u8,  48u8,  69u8,  48u8,  70u8,
-     49u8,  48u8,  49u8,  49u8,  49u8,  50u8,  49u8,  51u8,  49u8,  52u8,  49u8,  53u8,  49u8,  54u8,  49u8,  55u8,
-     49u8,  56u8,  49u8,  57u8,  49u8,  65u8,  49u8,  66u8,  49u8,  67u8,  49u8,  68u8,  49u8,  69u8,  49u8,  70u8,
-     50u8,  48u8,  50u8,  49u8,  50u8,  50u8,  50u8,  51u8,  50u8,  52u8,  50u8,  53u8,  50u8,  54u8,  50u8,  55u8,
-     50u8,  56u8,  50u8,  57u8,  50u8,  65u8,  50u8,  66u8,  50u8,  67u8,  50u8,  68u8,  50u8,  69u8,  50u8,  70u8,
-     51u8,  48u8,  51u8,  49u8,  51u8,  50u8,  51u8,  51u8,  51u8,  52u8,  51u8,  53u8,  51u8,  54u8,  51u8,  55u8,
-     51u8,  56u8,  51u8,  57u8,  51u8,  65u8,  51u8,  66u8,  51u8,  67u8,  51u8,  68u8,  51u8,  69u8,  51u8,  70u8,
-     52u8,  48u8,  52u8,  49u8,  52u8,  50u8,  52u8,  51u8,  52u8,  52u8,  52u8,  53u8,  52u8,  54u8,  52u8,  55u8,
-     52u8,  56u8,  52u8,  57u8,  52u8,  65u8,  52u8,  66u8,  52u8,  67u8,  52u8,  68u8,  52u8,  69u8,  52u8,  70u8,
-     53u8,  48u8,  53u8,  49u8,  53u8,  50u8,  53u8,  51u8,  53u8,  52u8,  53u8,  53u8,  53u8,  54u8,  53u8,  55u8,
-     53u8,  56u8,  53u8,  57u8,  53u8,  65u8,  53u8,  66u8,  53u8,  67u8,  53u8,  68u8,  53u8,  69u8,  53u8,  70u8,
-     54u8,  48u8,  54u8,  49u8,  54u8,  50u8,  54u8,  51u8,  54u8,  52u8,  54u8,  53u8,  54u8,  54u8,  54u8,  55u8,
-     54u8,  56u8,  54u8,  57u8,  54u8,  65u8,  54u8,  66u8,  54u8,  67u8,  54u8,  68u8,  54u8,  69u8,  54u8,  70u8,
-     55u8,  48u8,  55u8,  49u8,  55u8,  50u8,  55u8,  51u8,  55u8,  52u8,  55u8,  53u8,  55u8,  54u8,  55u8,  55u8,
-     55u8,  56u8,  55u8,  57u8,  55u8,  65u8,  55u8,  66u8,  55u8,  67u8,  55u8,  68u8,  55u8,  69u8,  55u8,  70u8,
-     56u8,  48u8,  56u8,  49u8,  56u8,  50u8,  56u8,  51u8,  56u8,  52u8,  56u8,  53u8,  56u8,  54u8,  56u8,  55u8,
-     56u8,  56u8,  56u8,  57u8,  56u8,  65u8,  56u8,  66u8,  56u8,  67u8,  56u8,  68u8,  56u8,  69u8,  56u8,  70u8,
-     57u8,  48u8,  57u8,  49u8,  57u8,  50u8,  57u8,  51u8,  57u8,  52u8,  57u8,  53u8,  57u8,  54u8,  57u8,  55u8,
-     57u8,  56u8,  57u8,  57u8,  57u8,  65u8,  57u8,  66u8,  57u8,  67u8,  57u8,  68u8,  57u8,  69u8,  57u8,  70u8,
-     65u8,  48u8,  65u8,  49u8,  65u8,  50u8,  65u8,  51u8,  65u8,  52u8,  65u8,  53u8,  65u8,  54u8,  65u8,  55u8,
-     65u8,  56u8,  65u8,  57u8,  65u8,  65u8,  65u8,  66u8,  65u8,  67u8,  65u8,  68u8,  65u8,  69u8,  65u8,  70u8,
-     66u8,  48u8,  66u8,  49u8,  66u8,  50u8,  66u8,  51u8,  66u8,  52u8,  66u8,  53u8,  66u8,  54u8,  66u8,  55u8,
-     66u8,  56u8,  66u8,  57u8,  66u8,  65u8,  66u8,  66u8,  66u8,  67u8,  66u8,  68u8,  66u8,  69u8,  66u8,  70u8,
-     67u8,  48u8,  67u8,  49u8,  67u8,  50u8,  67u8,  51u8,  67u8,  52u8,  67u8,  53u8,  67u8,  54u8,  67u8,  55u8,
-     67u8,  56u8,  67u8,  57u8,  67u8,  65u8,  67u8,  66u8,  67u8,  67u8,  67u8,  68u8,  67u8,  69u8,  67u8,  70u8,
-     68u8,  48u8,  68u8,  49u8,  68u8,  50u8,  68u8,  51u8,  68u8,  52u8,  68u8,  53u8,  68u8,  54u8,  68u8,  55u8,
-     68u8,  56u8,  68u8,  57u8,  68u8,  65u8,  68u8,  66u8,  68u8,  67u8,  68u8,  68u8,  68u8,  69u8,  68u8,  70u8,
-     69u8,  48u8,  69u8,  49u8,  69u8,  50u8,  69u8,  51u8,  69u8,  52u8,  69u8,  53u8,  69u8,  54u8,  69u8,  55u8,
-     69u8,  56u8,  69u8,  57u8,  69u8,  65u8,  69u8,  66u8,  69u8,  67u8,  69u8,  68u8,  69u8,  69u8,  69u8,  70u8,
-     70u8,  48u8,  70u8,  49u8,  70u8,  50u8,  70u8,  51u8,  70u8,  52u8,  70u8,  53u8,  70u8,  54u8,  70u8,  55u8,
-     70u8,  56u8,  70u8,  57u8,  70u8,  65u8,  70u8,  66u8,  70u8,  67u8,  70u8,  68u8,  70u8,  69u8,  70u8,  70u8,
-];
+const INVALID: u8 = 0xFFu8;
+const PADDING: u8 = 0xFEu8;
+const SEPARATOR: u8 = 0xFDu8;
 
-static HEX_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-      0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+pub pure comptime fn is_rfc3986_unreserved_ct(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 45u8 or b == 46u8 or b == 95u8 or b == 126u8
+}
 
-static B64_STD_ENC_LUT: Array<u8, 64> = [
-     65u8,  66u8,  67u8,  68u8,  69u8,  70u8,  71u8,  72u8,  73u8,  74u8,  75u8,  76u8,  77u8,  78u8,  79u8,  80u8,
-     81u8,  82u8,  83u8,  84u8,  85u8,  86u8,  87u8,  88u8,  89u8,  90u8,  97u8,  98u8,  99u8, 100u8, 101u8, 102u8,
-    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
-    119u8, 120u8, 121u8, 122u8,  48u8,  49u8,  50u8,  51u8,  52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  43u8,  47u8,
-];
+pub pure fn is_rfc3986_unreserved(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 45u8 or b == 46u8 or b == 95u8 or b == 126u8
+}
 
-static B64_URL_ENC_LUT: Array<u8, 64> = [
-     65u8,  66u8,  67u8,  68u8,  69u8,  70u8,  71u8,  72u8,  73u8,  74u8,  75u8,  76u8,  77u8,  78u8,  79u8,  80u8,
-     81u8,  82u8,  83u8,  84u8,  85u8,  86u8,  87u8,  88u8,  89u8,  90u8,  97u8,  98u8,  99u8, 100u8, 101u8, 102u8,
-    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
-    119u8, 120u8, 121u8, 122u8,  48u8,  49u8,  50u8,  51u8,  52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  45u8,  95u8,
-];
+pure comptime fn row(data: meta.List<u8>, i: Integer) -> Array<u8, 16> {
+    [
+        data[i + 0],
+        data[i + 1],
+        data[i + 2],
+        data[i + 3],
+        data[i + 4],
+        data[i + 5],
+        data[i + 6],
+        data[i + 7],
+        data[i + 8],
+        data[i + 9],
+        data[i + 10],
+        data[i + 11],
+        data[i + 12],
+        data[i + 13],
+        data[i + 14],
+        data[i + 15],
+    ]
+}
 
-static B64_STD_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,  62u8, 255u8, 255u8, 255u8,  63u8,
-     52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  58u8,  59u8,  60u8,  61u8, 255u8, 255u8, 255u8, 254u8, 255u8, 255u8,
-    255u8,   0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,  10u8,  11u8,  12u8,  13u8,  14u8,
-     15u8,  16u8,  17u8,  18u8,  19u8,  20u8,  21u8,  22u8,  23u8,  24u8,  25u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  26u8,  27u8,  28u8,  29u8,  30u8,  31u8,  32u8,  33u8,  34u8,  35u8,  36u8,  37u8,  38u8,  39u8,  40u8,
-     41u8,  42u8,  43u8,  44u8,  45u8,  46u8,  47u8,  48u8,  49u8,  50u8,  51u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+pure comptime fn pack(data: meta.List<u8>) -> Array<Array<u8, 16>, 16> {
+    [
+        row(data, 0),
+        row(data, 16),
+        row(data, 32),
+        row(data, 48),
+        row(data, 64),
+        row(data, 80),
+        row(data, 96),
+        row(data, 112),
+        row(data, 128),
+        row(data, 144),
+        row(data, 160),
+        row(data, 176),
+        row(data, 192),
+        row(data, 208),
+        row(data, 224),
+        row(data, 240),
+    ]
+}
 
-static B64_URL_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,  62u8, 255u8, 255u8,
-     52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  58u8,  59u8,  60u8,  61u8, 255u8, 255u8, 255u8, 254u8, 255u8, 255u8,
-    255u8,   0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,  10u8,  11u8,  12u8,  13u8,  14u8,
-     15u8,  16u8,  17u8,  18u8,  19u8,  20u8,  21u8,  22u8,  23u8,  24u8,  25u8, 255u8, 255u8, 255u8, 255u8,  63u8,
-    255u8,  26u8,  27u8,  28u8,  29u8,  30u8,  31u8,  32u8,  33u8,  34u8,  35u8,  36u8,  37u8,  38u8,  39u8,  40u8,
-     41u8,  42u8,  43u8,  44u8,  45u8,  46u8,  47u8,  48u8,  49u8,  50u8,  51u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+enum Alphabet {
+    hex,
+    b32,
+    crockford,
+    b64,
+    url,
+}
 
-static B32_RFC_ENC_LUT: Array<u8, 32> = [
-     65u8,  66u8,  67u8,  68u8,  69u8,  70u8,  71u8,  72u8,  73u8,  74u8,  75u8,  76u8,  77u8,  78u8,  79u8,  80u8,
-     81u8,  82u8,  83u8,  84u8,  85u8,  86u8,  87u8,  88u8,  89u8,  90u8,  50u8,  51u8,  52u8,  53u8,  54u8,  55u8,
-];
+pure comptime fn decode_byte(b: u8, alphabet: Alphabet, digits: str) -> u8 {
+    return PADDING while b == 0x3Du8 and not (alphabet matches .hex);
+    var key = b;
+    if alphabet matches .crockford or .hex {
+        if b >= 0x61u8 and b <= 0x7Au8 {
+            key = b - 0x20u8;
+        }
+    }
+    if alphabet matches .crockford {
+        return SEPARATOR while key == 0x2Du8;
+        return 0u8 while key == 0x4Fu8;
+        return 1u8 while key == 0x49u8 or key == 0x4Cu8;
+    }
+    var i = 0u64;
+    while i < digits.byte_length() {
+        let digit? = digits.byte(i) else { return INVALID; }
+        return i'bitvec[0..8].as(u8) while key == digit;
+        i = i + 1u64;
+    }
+    INVALID
+}
 
-static B32_CROCKFORD_ENC_LUT: Array<u8, 32> = [
-     48u8,  49u8,  50u8,  51u8,  52u8,  53u8,  54u8,  55u8,  56u8,  57u8,  65u8,  66u8,  67u8,  68u8,  69u8,  70u8,
-     71u8,  72u8,  74u8,  75u8,  77u8,  78u8,  80u8,  81u8,  82u8,  83u8,  84u8,  86u8,  87u8,  88u8,  89u8,  90u8,
-];
+pure comptime fn decode_table(alphabet: Alphabet) -> Array<Array<u8, 16>, 16> {
+    let digits = alphabet match {
+        .hex => HEX_UPPER_DIGITS,
+        .b32 => B32_RFC,
+        .crockford => B32_CROCKFORD,
+        .b64 => B64_STD_STR,
+        .url => B64_URL_STR,
+    }
+    var values: meta.List<u8> = [];
+    var i: Integer = 0;
+    while i < 256 {
+        values.append(decode_byte(i.as(u8), alphabet, digits));
+        i = i + 1;
+    }
+    pack(values)
+}
 
-static B32_RFC_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8,  26u8,  27u8,  28u8,  29u8,  30u8,  31u8, 255u8, 255u8, 255u8, 255u8, 255u8, 254u8, 255u8, 255u8,
-    255u8,   0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,  10u8,  11u8,  12u8,  13u8,  14u8,
-     15u8,  16u8,  17u8,  18u8,  19u8,  20u8,  21u8,  22u8,  23u8,  24u8,  25u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+pure comptime fn hex_pairs(digits: str, start: u64) -> Array<Array<u8, 16>, 16> {
+    var values: meta.List<u8> = [];
+    var i = start;
+    while i < start + 128u64 {
+        let high = digits.byte(i / 16u64) match {
+            b? => b,
+            null => INVALID,
+        }
+        let low = digits.byte(i % 16u64) match {
+            b? => b,
+            null => INVALID,
+        }
+        values.append(high);
+        values.append(low);
+        i = i + 1u64;
+    }
+    pack(values)
+}
 
-static B32_CROCKFORD_DEC_LUT: Array<u8, 256> = [
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 253u8, 255u8, 255u8,
-      0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8, 255u8, 255u8, 255u8, 254u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  16u8,  17u8,   1u8,  18u8,  19u8,   1u8,  20u8,  21u8,   0u8,
-     22u8,  23u8,  24u8,  25u8,  26u8, 255u8,  27u8,  28u8,  29u8,  30u8,  31u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  16u8,  17u8,   1u8,  18u8,  19u8,   1u8,  20u8,  21u8,   0u8,
-     22u8,  23u8,  24u8,  25u8,  26u8, 255u8,  27u8,  28u8,  29u8,  30u8,  31u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-];
+pure comptime fn unreserved_table() -> Array<Array<u8, 16>, 16> {
+    var values: meta.List<u8> = [];
+    var i: Integer = 0;
+    while i < 256 {
+        values.append(if is_rfc3986_unreserved_ct(i.as(u8)) { 1u8 } else { 0u8 });
+        i = i + 1;
+    }
+    pack(values)
+}
 
-static RFC3986_UNRESERVED_LUT: Array<u8, 256> = [
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   1u8,   1u8,   0u8,
-      1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,
-      1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   0u8,   0u8,   0u8,   0u8,   1u8,
-      0u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,
-      1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   1u8,   0u8,   0u8,   0u8,   1u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
-];
+static HEX_LOWER_PAIR_LUT: Array<Array<Array<u8, 16>, 16>, 2> = [hex_pairs(HEX_LOWER_DIGITS, 0u64), hex_pairs(HEX_LOWER_DIGITS, 128u64)];
+static HEX_UPPER_PAIR_LUT: Array<Array<Array<u8, 16>, 16>, 2> = [hex_pairs(HEX_UPPER_DIGITS, 0u64), hex_pairs(HEX_UPPER_DIGITS, 128u64)];
+static HEX_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.hex);
+static B64_STD_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.b64);
+static B64_URL_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.url);
+static B32_RFC_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.b32);
+static B32_CROCKFORD_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.crockford);
+static RFC3986_UNRESERVED_LUT: Array<Array<u8, 16>, 16> = unreserved_table();
 
 pub fn hex_lower_pair_lut_addr() -> usize {
     unsafe { builtin.mem.ptr_addr(HEX_LOWER_PAIR_LUT.as_ptr()) }
@@ -223,11 +164,11 @@ pub fn hex_dec_lut_addr() -> usize {
 }
 
 pub fn b64_std_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(B64_STD_ENC_LUT.as_ptr()) }
+    unsafe { B64_STD_STR.ptr().addr() }
 }
 
 pub fn b64_url_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(B64_URL_ENC_LUT.as_ptr()) }
+    unsafe { B64_URL_STR.ptr().addr() }
 }
 
 pub fn b64_std_dec_lut_addr() -> usize {
@@ -239,11 +180,11 @@ pub fn b64_url_dec_lut_addr() -> usize {
 }
 
 pub fn b32_rfc_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(B32_RFC_ENC_LUT.as_ptr()) }
+    unsafe { B32_RFC.ptr().addr() }
 }
 
 pub fn b32_crockford_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(B32_CROCKFORD_ENC_LUT.as_ptr()) }
+    unsafe { B32_CROCKFORD.ptr().addr() }
 }
 
 pub fn b32_rfc_dec_lut_addr() -> usize {
@@ -259,7 +200,18 @@ pub fn rfc3986_unreserved_lut_addr() -> usize {
 }
 
 pub fn str_raw_addr(text: str) -> usize {
-    return 0usize while text.len() == 0usize;
-    var local_s = text;
-    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { text.ptr().addr() }
+}
+
+test codec_hex_and_url_classes_cover_every_byte {
+    for i in 0usize..256usize {
+        let byte = i.as(u8);
+        let digit = std.text.utf8.decode_hex_digit(byte) match {
+            value? => value.as(u8),
+            null => INVALID,
+        }
+        assumes HEX_DEC_LUT[i / 16usize][i % 16usize].* == digit;
+        let unreserved = RFC3986_UNRESERVED_LUT[i / 16usize][i % 16usize].* != 0u8;
+        assumes unreserved == is_rfc3986_unreserved(byte);
+    }
 }
