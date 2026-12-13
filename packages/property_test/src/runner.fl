@@ -11,6 +11,33 @@ pub struct Failure where T {
     shrink_steps: usize,
 }
 
+-- Each emitted value is consumed once, including values streamed after
+-- the first failing candidate or the evaluation budget has been reached.
+struct Selection where T {
+    winner: ?T,
+    settled: bool,
+    remaining: usize,
+}
+
+impl Selection<T> where T {
+    fn new(budget: usize) -> Self = Self { winner: null, settled: false, remaining: budget }
+
+    fn begin_trial(*self) -> bool {
+        return false while self.settled.* or self.remaining.* == 0usize;
+        self.remaining.* -= 1usize;
+        true
+    }
+
+    fn consume(*self, candidate: T, failed: bool) {
+        if failed {
+            self.winner.* = candidate;
+            self.settled.* = true;
+        } else {
+            builtin.mem.drop(candidate);
+        }
+    }
+}
+
 pub fn check(comptime T: Type, property: %c fn(*T) -> bool, .config: PropertyConfig = PropertyConfig.DEFAULT) -> !TestErr ?Failure<T>
 where
     .strategy: Symbol = .uniform,
@@ -26,25 +53,18 @@ where
         var budget = config.max_shrink_steps;
         var best = T.as(Clone).clone(sample.ref);
         while budget > 0usize {
-            var next: ?T = null;
-            var selected = false;
+            var selection = Selection<T>.new(budget);
             do {
-                let slot = next.ref;
-                let found = selected.ref;
-                let remaining = budget.ref;
+                let sink = selection.ref;
                 best.shrink()# {
                     emit_item(candidate) => {
-                        if not found.* and remaining.* > 0usize {
-                            remaining.* -= 1usize;
-                            if not property(candidate.ref) {
-                                slot.* = candidate;
-                                found.* = true;
-                            }
-                        }
+                        let failed = sink.begin_trial() and not property(candidate.ref);
+                        sink.consume(candidate, failed);
                     },
                 }
             }
-            let smaller? = next else { break; }
+            budget = selection.remaining;
+            let smaller? = selection.winner else { break; }
             best = smaller;
         }
         return Failure<T> { seed: seed, iteration: iteration, original: sample, minimal: best, shrink_steps: config.max_shrink_steps - budget }

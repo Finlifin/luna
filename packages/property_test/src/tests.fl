@@ -141,3 +141,51 @@ test seed_replays_byte_stream {
     let cfg = config();
     assumes cfg.iterations == 100usize and cfg.max_shrink_steps == 256usize and cfg.max_size_hint == 64usize;
 }
+
+use std.mem.Rc;
+
+struct Owned {
+    depth: usize,
+    token: Rc<usize>,
+}
+
+impl Clone for Owned {
+    fn clone(*self) -> Self = Self { depth: self.depth.*, token: Rc<usize>.as(Clone).clone(self.token) }
+}
+
+impl Arbitrary<.owned> for Owned {
+    fn arbitrary(rng: *R, size_hint: usize) -> !TestErr Self where R :- RngCore {
+        Self { depth: 4usize, token: Rc<usize>.new(7usize) }
+    }
+}
+
+impl Shrink for Owned {
+    inline fn shrink(*self) -> #emit_item<Self> void {
+        if self.depth.* > 0usize {
+            emit_item(Self { depth: self.depth.* - 1usize, token: Rc<usize>.as(Clone).clone(self.token) })#;
+            emit_item(Self { depth: 0usize, token: Rc<usize>.as(Clone).clone(self.token) })#;
+        }
+    }
+}
+
+test affine_candidates_released {
+    let f? = check<.strategy = .owned>(Owned, |x| x.depth.* < 2usize)! {
+        _ => fail(),
+    } else {
+        fail()
+    }
+    assumes f.original.depth == 4usize and f.minimal.depth == 2usize and f.shrink_steps == 4usize;
+    assumes f.original.token.ptr_eq(f.minimal.token.ref);
+    assumes f.original.token.strong_count() == 2usize;
+}
+
+test shrink_budget_releases_unexamined_values {
+    let cfg = config(.max_shrink_steps = 1usize);
+    let f? = check<.strategy = .owned>(Owned, |x| x.depth.* < 4usize, .config = cfg)! {
+        _ => fail(),
+    } else {
+        fail()
+    }
+    assumes f.original.depth == 4usize and f.minimal.depth == 4usize and f.shrink_steps == 1usize;
+    assumes f.original.token.strong_count() == 2usize;
+}
