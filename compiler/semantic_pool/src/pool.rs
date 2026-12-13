@@ -828,7 +828,8 @@ impl SemanticPool {
             RawTag::ABI_FUNCTION => {
                 let w = self.read_term_extra_exact(id, data, 2);
                 let flags = w[0];
-                let abi = crate::AbiKind::from_u8((flags & 0xFF) as u8).unwrap_or(crate::AbiKind::C);
+                let abi =
+                    crate::AbiKind::from_u8((flags & 0xFF) as u8).unwrap_or(crate::AbiKind::C);
                 let variadic = ((flags >> 8) & 1) != 0;
                 TermData::AbiFunction {
                     abi,
@@ -1303,6 +1304,360 @@ impl SemanticPool {
         sa.cmp(&sb)
     }
 
+    /// Canonical, thread-independent total ordering over `EffectOp`s within this pool.
+    pub fn cmp_effect_op(&self, a: &EffectOp, b: &EffectOp) -> CmpOrdering {
+        if a.decl != b.decl {
+            return a.decl.0.cmp(&b.decl.0);
+        }
+        let len_ord = a.args.len().cmp(&b.args.len());
+        if len_ord != CmpOrdering::Equal {
+            return len_ord;
+        }
+        for (&x, &y) in a.args.iter().zip(b.args.iter()) {
+            let ord = self.cmp_term(x, y);
+            if ord != CmpOrdering::Equal {
+                return ord;
+            }
+        }
+        CmpOrdering::Equal
+    }
+
+    /// Conservative, sound structural distinctness check between two interned terms.
+    ///
+    /// Returns `true` ONLY when `a` and `b` are provably distinct closed heads/values that can
+    /// never become equal under substitution of symbolic binders/rigids/holes or comptime
+    /// reduction. Returns `false` whenever either side is symbolic, reducible, or ambiguous.
+    pub fn terms_provably_distinct(&self, a: TermId, b: TermId) -> bool {
+        self.terms_provably_distinct_depth(a, b, 0)
+    }
+
+    fn terms_provably_distinct_depth(&self, a: TermId, b: TermId, depth: u8) -> bool {
+        if a == b || depth >= 32 {
+            return false;
+        }
+        // Closed disjoint constructor category (only for heads that cannot reduce to another head).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ClosedHead {
+            Primitive,
+            Optional,
+            Pointer,
+            ComptimeFn,
+            UnsafeFn,
+            PureFn,
+            AbiFn,
+            NfFn,
+            Nominal,
+            TraitObject,
+            Function,
+            ErrorResult,
+            Computation,
+            Closure,
+            Tuple,
+            Record,
+            CodeExpr,
+            CodePattern,
+            ValUnit,
+            ValBool,
+            ValChar,
+            ValFloat16,
+            ValBFloat16,
+            ValFloat32,
+            ValFloat64,
+            ValInt,
+            ValDecimal,
+            ValBitVec,
+            ValString,
+            ValSymbol,
+            ValTuple,
+            ValRecord,
+            ValNominal,
+            ValOptional,
+            ValError,
+            ValFunction,
+            ValMethod,
+            RuntimeGlobal,
+        }
+
+        let head_of = |td: &TermData| -> Option<ClosedHead> {
+            match td {
+                TermData::Primitive(Primitive::Integer | Primitive::Float) => None,
+                TermData::Primitive(_) => Some(ClosedHead::Primitive),
+                TermData::Optional(_) => Some(ClosedHead::Optional),
+                TermData::Pointer(_) => Some(ClosedHead::Pointer),
+                TermData::ComptimeFunction(_) => Some(ClosedHead::ComptimeFn),
+                TermData::UnsafeFunction(_) => Some(ClosedHead::UnsafeFn),
+                TermData::PureFunction(_) => Some(ClosedHead::PureFn),
+                TermData::AbiFunction { .. } => Some(ClosedHead::AbiFn),
+                TermData::NormalFormFunction { .. } => Some(ClosedHead::NfFn),
+                TermData::Nominal { .. } => Some(ClosedHead::Nominal),
+                TermData::TraitObject { .. } => Some(ClosedHead::TraitObject),
+                TermData::Function { .. } => Some(ClosedHead::Function),
+                TermData::ErrorResult { errors, .. } if !errors.is_empty() => {
+                    Some(ClosedHead::ErrorResult)
+                }
+                TermData::Computation { effects, .. } if !effects.is_empty() => {
+                    Some(ClosedHead::Computation)
+                }
+                TermData::Closure { .. } => Some(ClosedHead::Closure),
+                TermData::Tuple(_) => Some(ClosedHead::Tuple),
+                TermData::Record(_) => Some(ClosedHead::Record),
+                TermData::CodeExpr { .. } => Some(ClosedHead::CodeExpr),
+                TermData::CodePattern { .. } => Some(ClosedHead::CodePattern),
+                TermData::ValUnit => Some(ClosedHead::ValUnit),
+                TermData::ValBool(_) => Some(ClosedHead::ValBool),
+                TermData::ValChar(_) => Some(ClosedHead::ValChar),
+                TermData::ValFloat16(_) => Some(ClosedHead::ValFloat16),
+                TermData::ValBFloat16(_) => Some(ClosedHead::ValBFloat16),
+                TermData::ValFloat32(_) => Some(ClosedHead::ValFloat32),
+                TermData::ValFloat64(_) => Some(ClosedHead::ValFloat64),
+                TermData::ValInt(_) => Some(ClosedHead::ValInt),
+                TermData::ValDecimal(_) => Some(ClosedHead::ValDecimal),
+                TermData::ValBitVec(_) => Some(ClosedHead::ValBitVec),
+                TermData::ValString(_) => Some(ClosedHead::ValString),
+                TermData::ValSymbol(_) => Some(ClosedHead::ValSymbol),
+                TermData::ValTuple(_) => Some(ClosedHead::ValTuple),
+                TermData::ValRecord(_) => Some(ClosedHead::ValRecord),
+                TermData::ValNominal { .. } => Some(ClosedHead::ValNominal),
+                TermData::ValOptional { .. } => Some(ClosedHead::ValOptional),
+                TermData::ValError { .. } => Some(ClosedHead::ValError),
+                TermData::ValFunction { .. } => Some(ClosedHead::ValFunction),
+                TermData::ValMethod { .. } => Some(ClosedHead::ValMethod),
+                TermData::RuntimeGlobal(_) => Some(ClosedHead::RuntimeGlobal),
+                // Symbolic / open / reducible / normal-form heads are never assumed distinct.
+                _ => None,
+            }
+        };
+
+        let va = self.view(a);
+        let vb = self.view(b);
+        let (Some(ha), Some(hb)) = (head_of(&va), head_of(&vb)) else {
+            return false;
+        };
+        if ha != hb {
+            // Do not assert `Primitive::Void` distinct from empty `Tuple([])` conservatively.
+            if matches!(
+                (&va, &vb),
+                (TermData::Primitive(Primitive::Void), TermData::Tuple(es))
+                | (TermData::Tuple(es), TermData::Primitive(Primitive::Void))
+                    if es.is_empty()
+            ) {
+                return false;
+            }
+            return true;
+        }
+
+        match (va, vb) {
+            (TermData::Primitive(p1), TermData::Primitive(p2)) => p1 != p2,
+            (TermData::Optional(x), TermData::Optional(y))
+            | (TermData::Pointer(x), TermData::Pointer(y))
+            | (TermData::ComptimeFunction(x), TermData::ComptimeFunction(y))
+            | (TermData::UnsafeFunction(x), TermData::UnsafeFunction(y))
+            | (TermData::PureFunction(x), TermData::PureFunction(y)) => {
+                self.terms_provably_distinct_depth(x, y, depth + 1)
+            }
+            (
+                TermData::AbiFunction {
+                    abi: a1,
+                    variadic: v1,
+                    inner: i1,
+                },
+                TermData::AbiFunction {
+                    abi: a2,
+                    variadic: v2,
+                    inner: i2,
+                },
+            ) => a1 != a2 || v1 != v2 || self.terms_provably_distinct_depth(i1, i2, depth + 1),
+            (
+                TermData::NormalFormFunction {
+                    inner: i1,
+                    collector_index: c1,
+                },
+                TermData::NormalFormFunction {
+                    inner: i2,
+                    collector_index: c2,
+                },
+            ) => c1 != c2 || self.terms_provably_distinct_depth(i1, i2, depth + 1),
+            (
+                TermData::Nominal { decl: d1, args: a1 },
+                TermData::Nominal { decl: d2, args: a2 },
+            ) => {
+                d1 != d2
+                    || a1.len() != a2.len()
+                    || a1
+                        .iter()
+                        .zip(a2.iter())
+                        .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+            }
+            (
+                TermData::TraitObject {
+                    interface: i1,
+                    args: a1,
+                },
+                TermData::TraitObject {
+                    interface: i2,
+                    args: a2,
+                },
+            ) => {
+                i1 != i2
+                    || a1.len() != a2.len()
+                    || a1
+                        .iter()
+                        .zip(a2.iter())
+                        .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+            }
+            (
+                TermData::Function {
+                    params: p1,
+                    result: r1,
+                },
+                TermData::Function {
+                    params: p2,
+                    result: r2,
+                },
+            ) => {
+                p1.len() != p2.len()
+                    || p1.iter().zip(p2.iter()).any(|(x, y)| {
+                        x.sort != y.sort
+                            || self.terms_provably_distinct_depth(x.ty, y.ty, depth + 1)
+                    })
+                    || self.terms_provably_distinct_depth(r1, r2, depth + 1)
+            }
+            (TermData::Tuple(xs), TermData::Tuple(ys))
+            | (TermData::ValTuple(xs), TermData::ValTuple(ys)) => {
+                xs.len() != ys.len()
+                    || xs
+                        .iter()
+                        .zip(ys.iter())
+                        .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+            }
+            (
+                TermData::ErrorResult {
+                    errors: e1,
+                    result: r1,
+                },
+                TermData::ErrorResult {
+                    errors: e2,
+                    result: r2,
+                },
+            ) => {
+                let closed_r1 =
+                    head_of(&self.view(r1)).is_some_and(|h| h != ClosedHead::ErrorResult);
+                let closed_r2 =
+                    head_of(&self.view(r2)).is_some_and(|h| h != ClosedHead::ErrorResult);
+                if closed_r1 && closed_r2 {
+                    if self.terms_provably_distinct_depth(r1, r2, depth + 1) {
+                        return true;
+                    }
+                    let absent_l = e1.iter().any(|&x| {
+                        e2.iter()
+                            .all(|&y| self.terms_provably_distinct_depth(x, y, depth + 1))
+                    });
+                    let absent_r = e2.iter().any(|&y| {
+                        e1.iter()
+                            .all(|&x| self.terms_provably_distinct_depth(x, y, depth + 1))
+                    });
+                    absent_l || absent_r
+                } else {
+                    false
+                }
+            }
+            (
+                TermData::Computation {
+                    effects: ef1,
+                    result: r1,
+                },
+                TermData::Computation {
+                    effects: ef2,
+                    result: r2,
+                },
+            ) => {
+                let closed_r1 =
+                    head_of(&self.view(r1)).is_some_and(|h| h != ClosedHead::Computation);
+                let closed_r2 =
+                    head_of(&self.view(r2)).is_some_and(|h| h != ClosedHead::Computation);
+                if closed_r1 && closed_r2 {
+                    if self.terms_provably_distinct_depth(r1, r2, depth + 1)
+                        || ef1.len() != ef2.len()
+                    {
+                        return true;
+                    }
+                    let absent_l = ef1.iter().any(|x| {
+                        ef2.iter()
+                            .all(|y| self.effect_ops_provably_distinct_depth(x, y, depth + 1))
+                    });
+                    let absent_r = ef2.iter().any(|y| {
+                        ef1.iter()
+                            .all(|x| self.effect_ops_provably_distinct_depth(x, y, depth + 1))
+                    });
+                    absent_l || absent_r
+                } else {
+                    false
+                }
+            }
+            (TermData::ValUnit, TermData::ValUnit) => false,
+            (TermData::ValBool(x), TermData::ValBool(y)) => x != y,
+            (TermData::ValChar(x), TermData::ValChar(y)) => x != y,
+            (TermData::ValFloat16(x), TermData::ValFloat16(y)) => x != y,
+            (TermData::ValBFloat16(x), TermData::ValBFloat16(y)) => x != y,
+            (TermData::ValFloat32(x), TermData::ValFloat32(y)) => x != y,
+            (TermData::ValFloat64(x), TermData::ValFloat64(y)) => x != y,
+            (TermData::ValInt(x), TermData::ValInt(y)) => x != y,
+            (TermData::ValDecimal(x), TermData::ValDecimal(y)) => x != y,
+            (TermData::ValBitVec(x), TermData::ValBitVec(y)) => x != y,
+            (TermData::ValString(x), TermData::ValString(y)) => x != y,
+            (TermData::ValSymbol(x), TermData::ValSymbol(y)) => x != y,
+            (TermData::RuntimeGlobal(x), TermData::RuntimeGlobal(y)) => x != y,
+            (
+                TermData::ValNominal {
+                    ty: t1,
+                    variant: v1,
+                    fields: f1,
+                },
+                TermData::ValNominal {
+                    ty: t2,
+                    variant: v2,
+                    fields: f2,
+                },
+            ) => {
+                v1 != v2
+                    || f1.len() != f2.len()
+                    || self.terms_provably_distinct_depth(t1, t2, depth + 1)
+                    || f1
+                        .iter()
+                        .zip(f2.iter())
+                        .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+            }
+            (
+                TermData::ValFunction { decl: d1, args: a1 },
+                TermData::ValFunction { decl: d2, args: a2 },
+            ) => {
+                d1 != d2
+                    || a1.len() != a2.len()
+                    || a1
+                        .iter()
+                        .zip(a2.iter())
+                        .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` iff two algebraic effect operation instances are provably distinct and
+    /// therefore safe to commute in a closed effect row without changing scoped-label semantics.
+    pub fn effect_ops_provably_distinct(&self, a: &EffectOp, b: &EffectOp) -> bool {
+        self.effect_ops_provably_distinct_depth(a, b, 0)
+    }
+
+    fn effect_ops_provably_distinct_depth(&self, a: &EffectOp, b: &EffectOp, depth: u8) -> bool {
+        if a.decl != b.decl || a.args.len() != b.args.len() {
+            return true;
+        }
+        a.args
+            .iter()
+            .zip(b.args.iter())
+            .any(|(&x, &y)| self.terms_provably_distinct_depth(x, y, depth + 1))
+    }
+
     // ── TermId Interning (Pre-interned Fast Path + Canonicalization + Shards) ─
 
     /// Intern a [`TermKey`] into the pool with full canonicalization and lock-free read
@@ -1352,6 +1707,9 @@ impl SemanticPool {
             }
             TermKey::DeferredErrorResult { errors, result } => {
                 return self.intern_deferred_error_result_canonical(tid, errors, result);
+            }
+            TermKey::Computation { effects, result } => {
+                return self.intern_computation_canonical(tid, effects, result);
             }
             TermKey::ContextualClosure { context, signature } => {
                 if context == TermId::VAL_EMPTY_CLOSURE_CTX {
@@ -1478,6 +1836,103 @@ impl SemanticPool {
         } else {
             self.intern_error_result_canonical(tid, &lifted, deferred)
         }
+    }
+
+    /// Canonicalize an algebraic effect `Computation` row per `docs/type/rows.md` and
+    /// `docs/type/qualified-types/effect-type.md`:
+    /// - Flatten adjacent `Computation` prefixes (stopping at any non-`Computation` result).
+    /// - Eliminate empty effect qualifiers (`#[] T == T`).
+    /// - Compute the unique lexicographically smallest topological sort of the dependence DAG
+    ///   (provably distinct operations commute; identical operations preserve multiplicity and
+    ///   relative order without deduplication; operations not provably distinct preserve their
+    ///   relative order constraints).
+    fn intern_computation_canonical(
+        &self,
+        tid: ThreadId,
+        effects: &[crate::term::EffectOpRef<'_>],
+        mut result: TermId,
+    ) -> TermId {
+        let mut flat: SmallVec<[EffectOp; 8]> = SmallVec::with_capacity(effects.len());
+        for op in effects {
+            flat.push(EffectOp {
+                decl: op.decl,
+                args: SmallVec::from_slice(op.args),
+            });
+        }
+        while self.raw_tag(result) == RawTag::COMPUTATION {
+            if let TermData::Computation {
+                effects: inner_effects,
+                result: inner_res,
+            } = self.view(result)
+            {
+                flat.extend(inner_effects);
+                result = inner_res;
+            } else {
+                break;
+            }
+        }
+        if flat.is_empty() {
+            return result;
+        }
+
+        let ordered: SmallVec<[EffectOp; 8]> = if flat.len() <= 1 {
+            flat
+        } else {
+            let n = flat.len();
+            let mut in_degree: SmallVec<[u32; 8]> = smallvec::smallvec![0; n];
+            let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if !self.effect_ops_provably_distinct(&flat[i], &flat[j]) {
+                        adj[i].push(j as u32);
+                        in_degree[j] += 1;
+                    }
+                }
+            }
+            let mut picked: SmallVec<[bool; 8]> = smallvec::smallvec![false; n];
+            let mut order: SmallVec<[usize; 8]> = SmallVec::with_capacity(n);
+            for _ in 0..n {
+                let mut best: Option<usize> = None;
+                for i in 0..n {
+                    if picked[i] || in_degree[i] != 0 {
+                        continue;
+                    }
+                    let is_better = match best {
+                        None => true,
+                        Some(b) => self.cmp_effect_op(&flat[i], &flat[b]) == CmpOrdering::Less,
+                    };
+                    if is_better {
+                        best = Some(i);
+                    }
+                }
+                let idx = best.expect("effect dependence graph is a strict DAG");
+                picked[idx] = true;
+                order.push(idx);
+                for &nxt in &adj[idx] {
+                    in_degree[nxt as usize] -= 1;
+                }
+            }
+            order.into_iter().map(|i| flat[i].clone()).collect()
+        };
+
+        let mut extra: SmallVec<[u32; 16]> = SmallVec::with_capacity(2 + ordered.len() * 2);
+        let mut h = StableHasher::new(domains::TERM);
+        h.write_u8(RawTag::COMPUTATION.0);
+        h.write_u64(self.stable_hash(result));
+        h.write_u32(ordered.len() as u32);
+        extra.push(result.0);
+        extra.push(ordered.len() as u32);
+        for op in &ordered {
+            extra.push(op.decl.0);
+            extra.push(op.args.len() as u32);
+            h.write_u32(op.decl.0);
+            h.write_u32(op.args.len() as u32);
+            for &a in &op.args {
+                extra.push(a.0);
+                h.write_u64(self.stable_hash(a));
+            }
+        }
+        self.intern_encoded(tid, RawTag::COMPUTATION, 0, &extra, h.finish())
     }
 
     fn encode_term_key(
@@ -1649,23 +2104,8 @@ impl SemanticPool {
                 pack_sorts(params, extra);
                 (RawTag::FUNCTION, 0)
             }
-            TermKey::Computation { effects, result } => {
-                h.write_u8(RawTag::COMPUTATION.0);
-                h.write_u64(self.stable_hash(result));
-                h.write_u32(effects.len() as u32);
-                extra.push(result.0);
-                extra.push(effects.len() as u32);
-                for op in effects {
-                    extra.push(op.decl.0);
-                    extra.push(op.args.len() as u32);
-                    h.write_u32(op.decl.0);
-                    h.write_u32(op.args.len() as u32);
-                    for &a in op.args {
-                        extra.push(a.0);
-                        h.write_u64(self.stable_hash(a));
-                    }
-                }
-                (RawTag::COMPUTATION, 0)
+            TermKey::Computation { .. } => {
+                unreachable!("handled by canonicalization fast path")
             }
             TermKey::ContextualClosure { context, signature } => {
                 h.write_u8(RawTag::CONTEXTUAL_CLOSURE.0);
@@ -2476,21 +2916,16 @@ impl SemanticPool {
                 (RawTag::DEFERRED_ERROR_RESULT, 0)
             }
             TermData::Computation { effects, result } => {
-                let op_refs: SmallVec<[crate::term::EffectOpRef<'_>; 4]> = effects
-                    .iter()
-                    .map(|op| crate::term::EffectOpRef {
-                        decl: op.decl,
-                        args: &op.args,
-                    })
-                    .collect();
-                self.encode_term_key(
-                    &TermKey::Computation {
-                        effects: &op_refs,
-                        result: *result,
-                    },
-                    extra,
-                    h,
-                )
+                extra.push(result.0);
+                extra.push(effects.len() as u32);
+                for op in effects {
+                    extra.push(op.decl.0);
+                    extra.push(op.args.len() as u32);
+                    for &a in &op.args {
+                        extra.push(a.0);
+                    }
+                }
+                (RawTag::COMPUTATION, 0)
             }
             TermData::ContextualClosure { context, signature } => self.encode_term_key(
                 &TermKey::ContextualClosure {

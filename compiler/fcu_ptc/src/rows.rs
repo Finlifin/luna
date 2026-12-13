@@ -162,7 +162,7 @@ pub fn extract_error_row<W: PtcQueryWorld + ?Sized>(
     let mut cur = egraph.find(start);
     let mut visited = BTreeSet::new();
 
-    for _ in 0..64 {
+    loop {
         budget.tick()?;
         if !visited.insert(cur) {
             break;
@@ -207,21 +207,31 @@ pub fn extract_effect_row<W: PtcQueryWorld + ?Sized>(
 ) -> Result<EffectRowSummary, QueryOutcome> {
     let mut ops: Vec<(DeclId, SmallVec<[NodeId; 2]>)> = Vec::new();
     let mut cur = egraph.find(start);
+    let mut first_node = Some(start);
     let mut visited = BTreeSet::new();
 
-    for _ in 0..64 {
+    loop {
         budget.tick()?;
         if !visited.insert(cur) {
             break;
         }
         let mut found_comp: Option<(TypeRef, NodeId)> = None;
-        for member in egraph.class_members(cur) {
-            if matches!(egraph.node(member).head, Some(HeadKey::Computation)) {
-                if let ENodeKey::Type(tr) = egraph.node(member).key {
-                    let children = &egraph.node(member).children;
-                    if let Some(&res_child) = children.last() {
-                        found_comp = Some((tr, res_child));
-                        break;
+        if let Some(exact) = first_node.take()
+            && matches!(egraph.node(exact).head, Some(HeadKey::Computation))
+            && let ENodeKey::Type(tr) = egraph.node(exact).key
+            && let Some(&res_child) = egraph.node(exact).children.last()
+        {
+            found_comp = Some((tr, res_child));
+        }
+        if found_comp.is_none() {
+            for member in egraph.class_members(cur) {
+                if matches!(egraph.node(member).head, Some(HeadKey::Computation)) {
+                    if let ENodeKey::Type(tr) = egraph.node(member).key {
+                        let children = &egraph.node(member).children;
+                        if let Some(&res_child) = children.last() {
+                            found_comp = Some((tr, res_child));
+                            break;
+                        }
                     }
                 }
             }
@@ -289,6 +299,71 @@ fn effect_ops_provably_distinct(
         .any(|(&a, &b)| egraph.are_provably_distinct(a, b))
 }
 
+/// Exact trace-monoid word equivalence modulo adjacent swaps of provably distinct effect ops.
+fn effect_rows_provably_equivalent(
+    egraph: &EGraph,
+    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>)],
+    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>)],
+) -> bool {
+    if ops_a.len() != ops_b.len() {
+        return false;
+    }
+    let mut used: SmallVec<[bool; 8]> = smallvec::smallvec![false; ops_b.len()];
+    for (da, aa) in ops_a {
+        let mut matched = false;
+        for (j, (db, ab)) in ops_b.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            if effect_ops_equal(egraph, *da, aa, *db, ab) {
+                used[j] = true;
+                matched = true;
+                break;
+            }
+            if !effect_ops_provably_distinct(egraph, *da, aa, *db, ab) {
+                return false;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sound conflict test for two closed-tail `Computation` effect rows in the same EUF class.
+fn effect_rows_provably_conflict(
+    egraph: &EGraph,
+    ops_a: &[(DeclId, SmallVec<[NodeId; 2]>)],
+    ops_b: &[(DeclId, SmallVec<[NodeId; 2]>)],
+) -> bool {
+    if ops_a.len() != ops_b.len() {
+        return true;
+    }
+    // Distinct nominal `DeclId`s can never unify, so per-decl multiplicity must match exactly.
+    for (da, _) in ops_a {
+        let ca = ops_a.iter().filter(|(d, _)| d == da).count();
+        let cb = ops_b.iter().filter(|(d, _)| d == da).count();
+        if ca != cb {
+            return true;
+        }
+    }
+    // Any op provably distinct from every op on the other side witnesses a conflict.
+    let absent_a = ops_a.iter().any(|(da, aa)| {
+        ops_b
+            .iter()
+            .all(|(db, ab)| effect_ops_provably_distinct(egraph, *da, aa, *db, ab))
+    });
+    if absent_a {
+        return true;
+    }
+    ops_b.iter().any(|(db, ab)| {
+        ops_a
+            .iter()
+            .all(|(da, aa)| effect_ops_provably_distinct(egraph, *db, ab, *da, aa))
+    })
+}
+
 /// Check all error-row and effect-row constraints (strictly separated) plus row-level
 /// equivalence and conflict checking for EUF-merged `ErrorResult` / `Computation` nodes.
 pub fn check_rows<W: PtcQueryWorld + ?Sized>(
@@ -337,6 +412,44 @@ pub fn check_rows<W: PtcQueryWorld + ?Sized>(
                         {
                             return Ok(RowStatus::Conflict);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Part A2: Computation equivalence & conflict checks inside EUF ────────
+    let mut comp_nodes: Vec<NodeId> = Vec::new();
+    for i in 0..egraph.len() {
+        let id = NodeId(i as u32);
+        if matches!(egraph.node(id).head, Some(HeadKey::Computation)) {
+            comp_nodes.push(id);
+        }
+    }
+    if comp_nodes.len() >= 2 {
+        let mut summaries = Vec::with_capacity(comp_nodes.len());
+        for &n in &comp_nodes {
+            summaries.push((n, extract_effect_row(world, stack, egraph, n, budget)?));
+        }
+        for i in 0..summaries.len() {
+            let (na, ref sa) = summaries[i];
+            for (nb, sb) in &summaries[i + 1..] {
+                budget.tick()?;
+                let same_tail = egraph.same_class(sa.tail_root, sb.tail_root);
+                if same_tail
+                    && effect_rows_provably_equivalent(egraph, &sa.ops, &sb.ops)
+                    && !egraph.same_class(na, *nb)
+                {
+                    implied_unions.push((na, *nb));
+                } else if egraph.same_class(na, *nb) && sa.tail_closed && sb.tail_closed {
+                    if egraph.are_provably_distinct(sa.tail_root, sb.tail_root) {
+                        return Ok(RowStatus::Conflict);
+                    }
+                    if !same_tail {
+                        implied_unions.push((sa.tail_root, sb.tail_root));
+                    }
+                    if effect_rows_provably_conflict(egraph, &sa.ops, &sb.ops) {
+                        return Ok(RowStatus::Conflict);
                     }
                 }
             }

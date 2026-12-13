@@ -390,16 +390,63 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 Ok(d.finish())
             }
             TermData::Computation { effects, result } => {
-                let mut d = CanonicalDigest::new(b"computation");
-                let res_d = self.type_digest(result, depth + 1)?;
-                d.digest32(&res_d);
-                d.usize(effects.len());
-                for op in effects {
-                    self.hash_decl_identity(op.decl, &mut d)?;
-                    d.usize(op.args.len());
-                    for arg in op.args {
+                let mut flat: SmallVec<[crate::term::EffectOp; 8]> = SmallVec::new();
+                flat.extend(effects);
+                let mut cur_res = result;
+                while let TermData::Computation {
+                    effects: inner_effects,
+                    result: inner_res,
+                } = self.world.pool().view(cur_res)
+                {
+                    flat.extend(inner_effects);
+                    cur_res = inner_res;
+                }
+                if flat.is_empty() {
+                    return self.type_digest(cur_res, depth + 1);
+                }
+                let mut op_digests: SmallVec<[[u8; 32]; 8]> = SmallVec::with_capacity(flat.len());
+                for op in &flat {
+                    let mut od = CanonicalDigest::new(b"effect-op");
+                    self.hash_decl_identity(op.decl, &mut od)?;
+                    od.usize(op.args.len());
+                    for &arg in &op.args {
                         let ad = self.arg_digest(arg, depth + 1)?;
-                        d.digest32(&ad);
+                        od.digest32(&ad);
+                    }
+                    op_digests.push(od.finish());
+                }
+                let n = flat.len();
+                let mut in_degree: SmallVec<[u32; 8]> = smallvec::smallvec![0; n];
+                let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+                let pool = self.world.pool();
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        if !pool.effect_ops_provably_distinct(&flat[i], &flat[j]) {
+                            adj[i].push(j as u32);
+                            in_degree[j] += 1;
+                        }
+                    }
+                }
+                let mut picked: SmallVec<[bool; 8]> = smallvec::smallvec![false; n];
+                let mut d = CanonicalDigest::new(b"computation");
+                let res_d = self.type_digest(cur_res, depth + 1)?;
+                d.digest32(&res_d);
+                d.usize(n);
+                for _ in 0..n {
+                    let mut best: Option<usize> = None;
+                    for i in 0..n {
+                        if picked[i] || in_degree[i] != 0 {
+                            continue;
+                        }
+                        if best.is_none_or(|b| op_digests[i] < op_digests[b]) {
+                            best = Some(i);
+                        }
+                    }
+                    let idx = best.expect("effect dependence graph is a strict DAG");
+                    picked[idx] = true;
+                    d.digest32(&op_digests[idx]);
+                    for &nxt in &adj[idx] {
+                        in_degree[nxt as usize] -= 1;
                     }
                 }
                 Ok(d.finish())

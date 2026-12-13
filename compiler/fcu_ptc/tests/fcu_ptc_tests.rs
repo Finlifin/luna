@@ -1134,6 +1134,107 @@ fn error_rows_and_effect_rows_are_strictly_separated() {
         ),
         QueryOutcome::Refuted
     );
+
+    // Effect row equality, multiplicity distinction, and conditional symbolic commutation.
+    let eff_state_twice = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[TermId::I32],
+                },
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[TermId::I32],
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(eff_state_twice),
+            TypeRef::from_closed(eff_state),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(eff_state),
+            TypeRef::from_closed(eff_log),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+
+    let t = rigid_ty(&fcu, alloc_decl(&fcu, DeclKind::TypeAlias, "EffT"));
+    let u = rigid_ty(&fcu, alloc_decl(&fcu, DeclKind::TypeAlias, "EffU"));
+    let eff_tu = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[t],
+                },
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[u],
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    let eff_ut = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[u],
+                },
+                EffectOpRef {
+                    decl: state_op,
+                    args: &[t],
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    // Without `T != U`, symbolic `[State<T>, State<U>]` and `[State<U>, State<T>]` stay Unknown.
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(eff_tu),
+            TypeRef::from_closed(eff_ut),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+    // Once `T != U` is assumed, PTC proves `[State<T>, State<U>] == [State<U>, State<T>]`.
+    let mut stack_ne = LocalPtcStack::new();
+    stack_ne.push_scope(&[]);
+    stack_ne.assume(Formula::type_neq(
+        TypeRef::from_closed(t),
+        TypeRef::from_closed(u),
+    ));
+    assert_eq!(
+        prove_type_eq(
+            &stack_ne,
+            &mut world,
+            TypeRef::from_closed(eff_tu),
+            TypeRef::from_closed(eff_ut),
+            budget
+        ),
+        QueryOutcome::Valid
+    );
 }
 
 // ── 7. Subtype, Compatible, HasField, NotSized, Matches & HasTrait ───────────

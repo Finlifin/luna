@@ -1034,13 +1034,14 @@ impl<'a> VerifyCtx<'a> {
                 if value.is_some() && value.index() < u.tys.len() {
                     let mut cur = u.tys[value.index()].core;
                     let mut was_comp = false;
-                    for _ in 0..8 {
-                        if let TermData::Computation { result, .. } = pool.view(cur) {
-                            was_comp = true;
-                            cur = result;
-                        } else {
+                    let mut visited = smallvec::SmallVec::<[TermId; 8]>::new();
+                    while let TermData::Computation { result, .. } = pool.view(cur) {
+                        if visited.contains(&cur) {
                             break;
                         }
+                        visited.push(cur);
+                        was_comp = true;
+                        cur = result;
                     }
                     if was_comp
                         && !matches!(
@@ -1784,19 +1785,19 @@ impl<'a> VerifyCtx<'a> {
     fn effect_in_unit_row(&self, op_decl: DeclId) -> bool {
         let parent_eff = self.fcu.decls.meta(op_decl).and_then(|m| m.parent.get());
         let mut cur = self.unit.effect_row;
-        for _ in 0..8 {
-            match self.fcu.pool.view(cur) {
-                TermData::Computation { effects, result } => {
-                    if effects
-                        .iter()
-                        .any(|op| op.decl == op_decl || parent_eff == Some(op.decl))
-                    {
-                        return true;
-                    }
-                    cur = result;
-                }
-                _ => break,
+        let mut visited = smallvec::SmallVec::<[TermId; 8]>::new();
+        while let TermData::Computation { effects, result } = self.fcu.pool.view(cur) {
+            if visited.contains(&cur) {
+                break;
             }
+            visited.push(cur);
+            if effects
+                .iter()
+                .any(|op| op.decl == op_decl || parent_eff == Some(op.decl))
+            {
+                return true;
+            }
+            cur = result;
         }
         false
     }

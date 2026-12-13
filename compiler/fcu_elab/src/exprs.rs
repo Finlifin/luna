@@ -118,18 +118,62 @@ pub fn elaborate_body_in_unit(
     Ok(coerced)
 }
 
-/// Unwrap an outer algebraic effect `Computation { result, .. }` to its underlying result type so
-/// error-handling and value coercion operate strictly on the result/error ABI without contaminating
-/// `ErrorWrap` with an outer `Computation` wrapper.
+/// Unwrap all adjacent outer algebraic effect `Computation { result, .. }` layers to the
+/// underlying result type (stopping at any non-`Computation` qualifier or type, with no fixed
+/// layer cap).
 fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef) -> TypeRef {
     let mut cur = tr.core;
-    for _ in 0..8 {
+    let mut visited: SmallVec<[TermId; 8]> = SmallVec::new();
+    while let TermData::Computation { result, .. } = pool.view(cur) {
+        if visited.contains(&cur) {
+            break;
+        }
+        visited.push(cur);
+        cur = result;
+    }
+    TypeRef::new(cur, tr.env)
+}
+
+/// Walk all adjacent `Computation` layers of `tr` without a fixed depth cap, preserving every
+/// full `(DeclId, args)` occurrence (without deduplication) and stopping at any non-`Computation`
+/// qualifier or type (such as `ErrorResult`, `Optional`, or `Function`).
+fn collect_computation_effects_and_result(
+    pool: &semantic_pool::SemanticPool,
+    tr: TypeRef,
+) -> (
+    TypeRef,
+    SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+    bool,
+) {
+    let mut cur = tr.core;
+    let mut ops: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+    let mut visited: SmallVec<[TermId; 8]> = SmallVec::new();
+    let mut has_symbolic_tail = false;
+    loop {
+        if cur == TermId::ANY_TYPE
+            || matches!(
+                pool.view(cur),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            )
+        {
+            has_symbolic_tail = true;
+            break;
+        }
         match pool.view(cur) {
-            TermData::Computation { result, .. } => cur = result,
+            TermData::Computation { effects, result } => {
+                if visited.contains(&cur) {
+                    break;
+                }
+                visited.push(cur);
+                for op in effects {
+                    ops.push((op.decl, op.args.iter().copied().collect()));
+                }
+                cur = result;
+            }
             _ => break,
         }
     }
-    TypeRef::new(cur, tr.env)
+    (TypeRef::new(cur, tr.env), ops, has_symbolic_tail)
 }
 
 fn optional_nesting_depth(pool: &semantic_pool::SemanticPool, mut term: TermId) -> u32 {
@@ -2437,20 +2481,29 @@ fn elaborate_expr_guarded(
         OwnedExprKind::EffectRequest(inner) => {
             elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, expected)?;
-            // Collect requested effect declaration(s) from either an `ExprView::EffectRequest`
-            // (`ping()#`) or a `TermData::Computation` (`effectful()#`).
-            let mut req_decls: SmallVec<[DeclId; 4]> = SmallVec::new();
-            if let body_ir::ExprView::EffectRequest { operation, .. } = elab.body.expr_view(v_e) {
-                req_decls.push(operation.declaration);
-            } else if let TermData::Computation { effects, .. } = elab.pool().view(v_ty.core) {
-                for op in effects {
-                    req_decls.push(op.decl);
-                }
+            // Collect all requested effect operation occurrences from either an
+            // `ExprView::EffectRequest` (`ping()#`) or all adjacent `Computation` layers
+            // (`effectful()#`), stopping at any non-`Computation` qualifier or function type.
+            let (res_ty, req_ops) = if let body_ir::ExprView::EffectRequest { operation, .. } =
+                elab.body.expr_view(v_e)
+            {
+                let op_args: SmallVec<[TermId; 4]> = elab
+                    .pool()
+                    .extra_slice(operation.arguments)
+                    .iter()
+                    .map(|&w| TermId(w))
+                    .collect();
+                let mut reqs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+                reqs.push((operation.declaration, op_args));
+                (unwrap_computation(elab.pool(), v_ty), reqs)
+            } else {
+                let (inner_res, reqs, _) =
+                    collect_computation_effects_and_result(elab.pool(), v_ty);
+                (inner_res, reqs)
+            };
+            if !req_ops.is_empty() {
+                check_effect_ops_allowed(elab, &req_ops, span)?;
             }
-            if !req_decls.is_empty() {
-                check_effect_decls_allowed(elab, &req_decls, span)?;
-            }
-            let res_ty = unwrap_computation(elab.pool(), v_ty);
             if matches!(
                 elab.body.expr_view(v_e),
                 body_ir::ExprView::EffectRequest { .. }
@@ -2843,8 +2896,7 @@ fn elaborate_expr_guarded(
                 v_ty.core,
                 target_ty.core,
                 is_in_unsafe_or_exempt(elab),
-            )
-            {
+            ) {
                 let src_str = elab.format_type_ref(v_ty);
                 let dst_str = elab.format_type_ref(target_ty);
                 let msg = if is_non_exhaustive_pattern_enum(elab.pt.fcu, target_ty.core) {
@@ -5350,23 +5402,17 @@ fn elaborate_as_async_thunk(
     elab.locals.push_scope();
     let prev_handled_len = elab.handled_effect_ops.len();
     if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
-        elab.handled_effect_ops.push(ops_decl);
+        elab.handled_effect_ops
+            .push(crate::unit_elab::HandledEffectEntry::wild(ops_decl));
     }
     // Proposal 0005/0006: `async` handler arm bodies inherit the enclosing
     // function's effect row (dispatched at runtime via O(1) immutable ancestor
     // handler snapshots in `ExecCtx.ancestor_ev`).
     if let Some(outer_exp) = elab.expected_return_ty {
-        let mut cur = outer_exp.core;
-        for _ in 0..8 {
-            match elab.pool().view(cur) {
-                TermData::Computation { effects, result } => {
-                    for op in effects {
-                        elab.handled_effect_ops.push(op.decl);
-                    }
-                    cur = result;
-                }
-                _ => break,
-            }
+        let (_, outer_ops, _) = collect_computation_effects_and_result(elab.pool(), outer_exp);
+        for (decl, args) in outer_ops {
+            elab.handled_effect_ops
+                .push(crate::unit_elab::HandledEffectEntry::exact(decl, args));
         }
     }
     let inner_expected = expected_ret.map(|t| unwrap_computation(elab.pool(), t));
@@ -5481,7 +5527,7 @@ fn elaborate_await_expr(
     };
     elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
     if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
-        check_effect_decls_allowed(elab, &[ops_decl], span)?;
+        check_effect_ops_allowed(elab, &[(ops_decl, SmallVec::new())], span)?;
     }
     let (adapted_recv, adapted_recv_ty) =
         adapt_method_receiver(exec, elab, method_decl, inner_e, inner_ty, range);
@@ -5649,138 +5695,406 @@ fn effect_op_is_inline(
     false
 }
 
-fn check_effect_decls_allowed(
-    elab: &mut UnitElab<'_, '_, '_>,
-    req_decls: &[DeclId],
-    span: SourceSpan,
-) -> ElabResult<()> {
-    if req_decls.is_empty() || elab.undo.in_speculative_probe() {
+fn effect_arg_compatible(fcu: &fcu::Fcu, a: TermId, b: TermId, depth: u8) -> bool {
+    if a == b || depth >= 16 {
+        return true;
+    }
+    let pool = &fcu.pool;
+    let is_sym = |t: TermId| {
+        t == TermId::ANY_TYPE
+            || match pool.view(t) {
+                TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::AssociatedType { .. }
+                | TermData::AssociatedValue { .. }
+                | TermData::AssociatedTypeCall { .. }
+                | TermData::FieldType { .. }
+                | TermData::VariantFieldType { .. }
+                | TermData::TupleAppend { .. }
+                | TermData::ComptimeCall { .. }
+                | TermData::DomainMarker(_) => true,
+                TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)),
+                _ => false,
+            }
+    };
+    if is_sym(a) || is_sym(b) {
+        return true;
+    }
+    let is_tuple_nf = |head: DeclId| {
+        fcu.decls.meta(head).is_some_and(|m| {
+            pool.sym_str(m.name) == "Tuple"
+                && fcu
+                    .protocols
+                    .builtin_implementation_packages
+                    .contains(&m.pkg)
+        })
+    };
+    let extract_nf_tuple_elems = |args: &[TermId]| -> SmallVec<[TermId; 8]> {
+        if args.len() == 1 {
+            match pool.view(args[0]) {
+                TermData::ValUnit => SmallVec::new(),
+                TermData::ValListConcat { parts, .. } => parts.into_iter().collect(),
+                TermData::ValTuple(xs) => xs.into_iter().collect(),
+                _ => SmallVec::from_slice(args),
+            }
+        } else {
+            SmallVec::from_slice(args)
+        }
+    };
+    match (pool.view(a), pool.view(b)) {
+        (TermData::Optional(x), TermData::Optional(y))
+        | (TermData::Pointer(x), TermData::Pointer(y))
+        | (TermData::Lift(x), TermData::Lift(y))
+        | (TermData::PureFunction(x), TermData::PureFunction(y))
+        | (TermData::UnsafeFunction(x), TermData::UnsafeFunction(y))
+        | (TermData::ComptimeFunction(x), TermData::ComptimeFunction(y)) => {
+            effect_arg_compatible(fcu, x, y, depth + 1)
+        }
+        (TermData::Tuple(xs), TermData::Tuple(ys))
+        | (TermData::ValTuple(xs), TermData::ValTuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+        }
+        (TermData::Tuple(es), TermData::NormalForm { head, args, .. })
+        | (TermData::NormalForm { head, args, .. }, TermData::Tuple(es))
+            if is_tuple_nf(head) =>
+        {
+            let nf_es = extract_nf_tuple_elems(&args);
+            es.len() == nf_es.len()
+                && es
+                    .iter()
+                    .zip(nf_es.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+        }
+        (TermData::Nominal { decl: d1, args: a1 }, TermData::Nominal { decl: d2, args: a2 }) => {
+            d1 == d2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+        }
+        (
+            TermData::NormalForm {
+                head: h1,
+                args: a1,
+                sort: s1,
+            },
+            TermData::NormalForm {
+                head: h2,
+                args: a2,
+                sort: s2,
+            },
+        ) => {
+            h1 == h2
+                && s1 == s2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+        }
+        (TermData::ValListConcat { parts: p1, .. }, TermData::ValListConcat { parts: p2, .. }) => {
+            p1.len() == p2.len()
+                && p1
+                    .iter()
+                    .zip(p2.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+        }
+        (
+            TermData::Function {
+                params: p1,
+                result: r1,
+            },
+            TermData::Function {
+                params: p2,
+                result: r2,
+            },
+        ) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| {
+                    x.sort == y.sort && effect_arg_compatible(fcu, x.ty, y.ty, depth + 1)
+                })
+                && effect_arg_compatible(fcu, r1, r2, depth + 1)
+        }
+        (
+            TermData::ErrorResult {
+                errors: e1,
+                result: r1,
+            },
+            TermData::ErrorResult {
+                errors: e2,
+                result: r2,
+            },
+        ) => {
+            e1.len() == e2.len()
+                && e1
+                    .iter()
+                    .zip(e2.iter())
+                    .all(|(&x, &y)| effect_arg_compatible(fcu, x, y, depth + 1))
+                && effect_arg_compatible(fcu, r1, r2, depth + 1)
+        }
+        (
+            TermData::Computation {
+                effects: ef1,
+                result: r1,
+            },
+            TermData::Computation {
+                effects: ef2,
+                result: r2,
+            },
+        ) => {
+            ef1.len() == ef2.len()
+                && ef1.iter().zip(ef2.iter()).all(|(x, y)| {
+                    x.decl == y.decl
+                        && x.args.len() == y.args.len()
+                        && x.args
+                            .iter()
+                            .zip(y.args.iter())
+                            .all(|(&xa, &ya)| effect_arg_compatible(fcu, xa, ya, depth + 1))
+                })
+                && effect_arg_compatible(fcu, r1, r2, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn effect_args_match(fcu: &fcu::Fcu, g_args: &[TermId], e_args: &[TermId]) -> bool {
+    if g_args == e_args {
+        return true;
+    }
+    if g_args.len() != e_args.len() {
+        return false;
+    }
+    g_args
+        .iter()
+        .zip(e_args.iter())
+        .all(|(&a, &b)| effect_arg_compatible(fcu, a, b, 0))
+}
+
+struct MissingEffectLayer {
+    decl: DeclId,
+    required_count: usize,
+    available_count: usize,
+    layer_index: usize,
+}
+
+fn expand_effect_entry_ops(
+    fcu: &fcu::Fcu,
+    decl: DeclId,
+    args: &SmallVec<[TermId; 4]>,
+    args_wild: bool,
+    out: &mut SmallVec<[crate::unit_elab::HandledEffectEntry; 8]>,
+) {
+    if fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| m.kind == DeclKind::Effect)
+    {
+        let mut found_child = false;
+        for idx in 0..fcu.decls.decl_count() {
+            let cd = DeclId(idx);
+            if fcu
+                .decls
+                .meta(cd)
+                .is_some_and(|m| m.parent.get() == Some(decl) && m.kind == DeclKind::EffectOp)
+            {
+                out.push(crate::unit_elab::HandledEffectEntry {
+                    decl: cd,
+                    args: args.clone(),
+                    args_wild,
+                });
+                found_child = true;
+            }
+        }
+        if found_child {
+            return;
+        }
+    }
+    out.push(crate::unit_elab::HandledEffectEntry {
+        decl,
+        args: args.clone(),
+        args_wild,
+    });
+}
+
+fn effect_ops_fit_in(
+    fcu: &fcu::Fcu,
+    req_ops: &[(DeclId, SmallVec<[TermId; 4]>)],
+    allowed_raw: &[crate::unit_elab::HandledEffectEntry],
+) -> Result<(), MissingEffectLayer> {
+    if req_ops.is_empty() {
         return Ok(());
     }
-    let mut allowed_decls: SmallVec<[DeclId; 4]> =
-        elab.handled_effect_ops.iter().copied().collect();
+    let mut allowed: SmallVec<[crate::unit_elab::HandledEffectEntry; 8]> = SmallVec::new();
+    for entry in allowed_raw {
+        expand_effect_entry_ops(fcu, entry.decl, &entry.args, entry.args_wild, &mut allowed);
+    }
+    let mut expanded_reqs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 8]> = SmallVec::new();
+    for (decl, args) in req_ops {
+        let mut tmp: SmallVec<[crate::unit_elab::HandledEffectEntry; 8]> = SmallVec::new();
+        expand_effect_entry_ops(fcu, *decl, args, false, &mut tmp);
+        for e in tmp {
+            expanded_reqs.push((e.decl, e.args));
+        }
+    }
+
+    let has_async_allowed = allowed.iter().any(|ad| {
+        if fcu
+            .decls
+            .meta(ad.decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_ASYNC_EFFECT))
+        {
+            return true;
+        }
+        if fcu
+            .decls
+            .meta(ad.decl)
+            .is_some_and(|m| m.kind == DeclKind::Effect)
+        {
+            for idx in 0..fcu.decls.decl_count() {
+                let cd = DeclId(idx);
+                if fcu.decls.meta(cd).is_some_and(|m| {
+                    m.parent.get() == Some(ad.decl) && m.flags.contains(DeclFlags::IS_ASYNC_EFFECT)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+
+    let mut used: SmallVec<[bool; 16]> = smallvec::smallvec![false; allowed.len()];
+    let mut seen_req_count: SmallVec<[((DeclId, SmallVec<[TermId; 4]>), usize); 8]> =
+        SmallVec::new();
+
+    for (req_decl, req_args) in &expanded_reqs {
+        let layer_index = if let Some((_, c)) = seen_req_count
+            .iter_mut()
+            .find(|((d, a), _)| *d == *req_decl && a == req_args)
+        {
+            *c += 1;
+            *c
+        } else {
+            seen_req_count.push(((*req_decl, req_args.clone()), 1));
+            1
+        };
+
+        // 1. Prefer exact `(decl, args)` occurrence match.
+        let mut matched_idx = allowed.iter().enumerate().position(|(j, a)| {
+            !used[j] && a.decl == *req_decl && !a.args_wild && a.args == *req_args
+        });
+        // 2. Fallback to symbolic / wildcard-arg match for the same operation declaration.
+        if matched_idx.is_none() {
+            matched_idx = allowed.iter().enumerate().position(|(j, a)| {
+                !used[j]
+                    && a.decl == *req_decl
+                    && (a.args_wild || effect_args_match(fcu, &a.args, req_args))
+            });
+        }
+        // 3. Fallback to an unexpanded parent `DeclKind::Effect` authorization.
+        if matched_idx.is_none()
+            && let Some(parent_eff) = fcu.decls.meta(*req_decl).and_then(|m| m.parent.get())
+        {
+            matched_idx = allowed.iter().enumerate().position(|(j, a)| {
+                !used[j]
+                    && a.decl == parent_eff
+                    && (a.args_wild
+                        || a.args.is_empty()
+                        || effect_args_match(fcu, &a.args, req_args))
+            });
+        }
+
+        if let Some(j) = matched_idx {
+            used[j] = true;
+            continue;
+        }
+
+        // 4. `AsyncRuntimeOps` is dynamically installed inside any enclosing async effect boundary.
+        if has_async_allowed
+            && let Some(ops_decl) = fcu.protocols.async_runtime_ops_effect
+            && (*req_decl == ops_decl
+                || fcu.decls.meta(*req_decl).and_then(|m| m.parent.get()) == Some(ops_decl))
+        {
+            continue;
+        }
+
+        let required_count = expanded_reqs
+            .iter()
+            .filter(|(d, a)| *d == *req_decl && a == req_args)
+            .count();
+        let available_count = allowed
+            .iter()
+            .filter(|a| {
+                (a.decl == *req_decl && (a.args_wild || effect_args_match(fcu, &a.args, req_args)))
+                    || fcu
+                        .decls
+                        .meta(*req_decl)
+                        .and_then(|m| m.parent.get())
+                        .is_some_and(|p| a.decl == p)
+            })
+            .count();
+        return Err(MissingEffectLayer {
+            decl: *req_decl,
+            required_count,
+            available_count,
+            layer_index,
+        });
+    }
+    Ok(())
+}
+
+fn check_effect_ops_allowed(
+    elab: &mut UnitElab<'_, '_, '_>,
+    req_ops: &[(DeclId, SmallVec<[TermId; 4]>)],
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if req_ops.is_empty() {
+        return Ok(());
+    }
+    let mut allowed_ops: SmallVec<[crate::unit_elab::HandledEffectEntry; 8]> =
+        elab.handled_effect_ops.iter().cloned().collect();
     let mut has_symbolic_row = false;
     if let Some(exp_ret) = elab.expected_return_ty {
-        let mut cur = exp_ret.core;
-        for _ in 0..8 {
-            if cur == TermId::ANY_TYPE
-                || matches!(
-                    elab.pool().view(cur),
-                    TermData::Bound { .. } | TermData::Rigid { .. }
-                )
-            {
-                has_symbolic_row = true;
-                break;
-            }
-            match elab.pool().view(cur) {
-                TermData::Computation { effects, result } => {
-                    for op in effects {
-                        allowed_decls.push(op.decl);
-                    }
-                    cur = result;
-                }
-                _ => break,
-            }
+        let (_, ret_ops, sym_tail) = collect_computation_effects_and_result(elab.pool(), exp_ret);
+        has_symbolic_row = sym_tail;
+        for (decl, args) in ret_ops {
+            allowed_ops.push(crate::unit_elab::HandledEffectEntry::exact(decl, args));
         }
     }
     if has_symbolic_row {
         return Ok(());
     }
-    for &req in req_decls {
-        let mut is_allowed = allowed_decls.contains(&req);
-        if !is_allowed
-            && let Some(parent_eff) = elab.pt.fcu.decls.meta(req).and_then(|m| m.parent.get())
-            && allowed_decls.contains(&parent_eff)
-        {
-            is_allowed = true;
+    if let Err(missing) = effect_ops_fit_in(elab.pt.fcu, req_ops, &allowed_ops) {
+        if elab.undo.in_speculative_probe() {
+            return Err(ElabError::TransitiveFail);
         }
-        if !is_allowed
-            && elab
-                .pt
-                .fcu
-                .decls
-                .meta(req)
-                .is_some_and(|m| m.kind == DeclKind::Effect)
-        {
-            let mut has_children = false;
-            let mut all_children_allowed = true;
-            for idx in 0..elab.pt.fcu.decls.decl_count() {
-                let cd = DeclId(idx);
-                if elab
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(cd)
-                    .is_some_and(|m| m.parent.get() == Some(req) && m.kind == DeclKind::EffectOp)
-                {
-                    has_children = true;
-                    if !allowed_decls.contains(&cd) {
-                        all_children_allowed = false;
-                        break;
-                    }
-                }
-            }
-            if has_children && all_children_allowed {
-                is_allowed = true;
-            }
-        }
-        if !is_allowed
-            && let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect
-            && (req == ops_decl
-                || elab.pt.fcu.decls.meta(req).and_then(|m| m.parent.get()) == Some(ops_decl))
-        {
-            // Any function whose allowed effect row includes an `async effect` runs inside an
-            // enclosing `.use(runtime)` boundary, so `AsyncRuntimeOps` is dynamically installed.
-            let has_async_allowed = allowed_decls.iter().any(|&ad| {
-                if elab
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(ad)
-                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_ASYNC_EFFECT))
-                {
-                    return true;
-                }
-                if elab
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(ad)
-                    .is_some_and(|m| m.kind == DeclKind::Effect)
-                {
-                    for idx in 0..elab.pt.fcu.decls.decl_count() {
-                        let cd = DeclId(idx);
-                        if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
-                            m.parent.get() == Some(ad)
-                                && m.flags.contains(DeclFlags::IS_ASYNC_EFFECT)
-                        }) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            });
-            if has_async_allowed {
-                is_allowed = true;
-            }
-        }
-        if !is_allowed {
-            let eff_name = elab
-                .pt
-                .fcu
-                .decls
-                .meta(req)
-                .map(|m| elab.pool().sym_str(m.name).to_string())
-                .unwrap_or_else(|| format!("effect#{}", req.0));
-            let diag = elab.emit_error(
-                span,
-                Some(2243),
-                format!(
-                    "unhandled effect `{eff_name}`: enclosing function does not declare `#{eff_name}` in its effect row"
-                ),
-            );
-            return Err(ElabError::Failed(diag));
-        }
+        let eff_name = elab
+            .pt
+            .fcu
+            .decls
+            .meta(missing.decl)
+            .map(|m| elab.pool().sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("effect#{}", missing.decl.0));
+        let msg = if missing.available_count == 0 {
+            format!(
+                "unhandled effect `{eff_name}`: enclosing function does not declare `#{eff_name}` in its effect row"
+            )
+        } else {
+            format!(
+                "unhandled effect `{eff_name}` (layer {} of {}): enclosing environment only provides {} layer(s) of `#{eff_name}`",
+                missing.layer_index, missing.required_count, missing.available_count
+            )
+        };
+        let diag = elab.emit_error(span, Some(2243), msg);
+        return Err(ElabError::Failed(diag));
     }
     Ok(())
 }
@@ -5859,36 +6173,43 @@ fn is_effect_handler_group_exhaustive(
     false
 }
 
-fn collect_comp_effects_from_term(
-    pool: &semantic_pool::SemanticPool,
-    mut ty: TermId,
+/// Join a subcomputation's required effect occurrences into `out` via per-operation max
+/// multiplicity: sequential subcomputations share a common allowed row (they do not multiply
+/// layer counts by call count, while preserving multi-layer requirements of any single call).
+fn join_effect_occurrences(
     out: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+    sub: &[(DeclId, SmallVec<[TermId; 4]>)],
 ) {
-    for _ in 0..8 {
-        match pool.view(ty) {
-            TermData::Computation { effects, result } => {
-                for op in effects {
-                    let op_args: SmallVec<[TermId; 4]> = op.args.into_iter().collect();
-                    if !out
-                        .iter()
-                        .any(|(d, a)| *d == op.decl && a.as_slice() == op_args.as_slice())
-                    {
-                        out.push((op.decl, op_args));
-                    }
-                }
-                ty = result;
-            }
-            _ => break,
+    let mut visited_keys: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+    for (decl, args) in sub {
+        if visited_keys.iter().any(|(d, a)| *d == *decl && a == args) {
+            continue;
+        }
+        visited_keys.push((*decl, args.clone()));
+        let need = sub.iter().filter(|(d, a)| *d == *decl && a == args).count();
+        let have = out.iter().filter(|(d, a)| *d == *decl && a == args).count();
+        for _ in have..need {
+            out.push((*decl, args.clone()));
         }
     }
 }
 
+fn collect_comp_effects_from_term(
+    pool: &semantic_pool::SemanticPool,
+    ty: TermId,
+    out: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+) {
+    let (_, ops, _) = collect_computation_effects_and_result(pool, TypeRef::from_closed(ty));
+    join_effect_occurrences(out, &ops);
+}
+
 fn collect_body_unhandled_effects(
     body: &body_ir::BodyIrBuilder,
-    pool: &semantic_pool::SemanticPool,
+    fcu: &fcu::Fcu,
     root: ExprId,
     out: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
 ) {
+    let pool = &fcu.pool;
     if root.is_none() {
         return;
     }
@@ -5926,18 +6247,29 @@ fn collect_body_unhandled_effects(
             } => {
                 let mut inner_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> =
                     SmallVec::new();
-                collect_body_unhandled_effects(body, pool, computation, &mut inner_effs);
-                let handled_decls: SmallVec<[DeclId; 4]> =
-                    handlers.iter().map(|h| h.operation.declaration).collect();
+                collect_body_unhandled_effects(body, fcu, computation, &mut inner_effs);
+                let mut handled_used: SmallVec<[bool; 4]> =
+                    smallvec::smallvec![false; handlers.len()];
+                let mut residual: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
                 for (d, a) in inner_effs {
-                    if !handled_decls.contains(&d)
-                        && !out
+                    let matched = handlers.iter().enumerate().position(|(i, h)| {
+                        if handled_used[i] || h.operation.declaration != d {
+                            return false;
+                        }
+                        let h_args: SmallVec<[TermId; 4]> = pool
+                            .extra_slice(h.operation.arguments)
                             .iter()
-                            .any(|(od, oa)| *od == d && oa.as_slice() == a.as_slice())
-                    {
-                        out.push((d, a));
+                            .map(|&w| TermId(w))
+                            .collect();
+                        effect_args_match(fcu, &h_args, &a)
+                    });
+                    if let Some(i) = matched {
+                        handled_used[i] = true;
+                    } else {
+                        residual.push((d, a));
                     }
                 }
+                join_effect_occurrences(out, &residual);
                 for h in handlers.iter() {
                     for arm in h.arms() {
                         stack.push(arm.guard);
@@ -6086,8 +6418,9 @@ fn elaborate_effect_handle_expr(
     let range = UnitElab::to_range(span);
     let prev_handled_len = elab.handled_effect_ops.len();
     let mut has_async_arm = false;
+    let mut added_handled: SmallVec<[crate::unit_elab::HandledEffectEntry; 4]> = SmallVec::new();
     for arm in arms {
-        let (op_decl_opt, _, _, arm_is_async) =
+        let (op_decl_opt, pat_targs, _, arm_is_async) =
             resolve_effect_pat_op(exec, elab, file, arm.pat, &[]);
         if arm_is_async {
             has_async_arm = true;
@@ -6102,28 +6435,29 @@ fn elaborate_effect_handle_expr(
             {
                 has_async_arm = true;
             }
-            elab.handled_effect_ops.push(d);
+            let args_wild = pat_targs.is_empty();
+            if !added_handled
+                .iter()
+                .any(|e| e.decl == d && e.args == pat_targs && e.args_wild == args_wild)
+            {
+                added_handled.push(crate::unit_elab::HandledEffectEntry {
+                    decl: d,
+                    args: pat_targs,
+                    args_wild,
+                });
+            }
         }
     }
+    elab.handled_effect_ops.extend(added_handled);
     let comp_res = elaborate_expr(exec, elab, file, comp_id, None);
     elab.handled_effect_ops.truncate(prev_handled_len);
     let (comp_e, comp_ty) = comp_res?;
     let (handled_res_ty, comp_effects): (TypeRef, SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>) =
         match elab.pool().view(comp_ty.core) {
             TermData::Computation { .. } => {
-                let mut effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-                let mut cur = comp_ty.core;
-                for _ in 0..8 {
-                    if let TermData::Computation { effects, result } = elab.pool().view(cur) {
-                        for op in effects {
-                            effs.push((op.decl, op.args.iter().copied().collect()));
-                        }
-                        cur = result;
-                    } else {
-                        break;
-                    }
-                }
-                (TypeRef::new(cur, comp_ty.env), effs)
+                let (res_ty, effs, _) =
+                    collect_computation_effects_and_result(elab.pool(), comp_ty);
+                (res_ty, effs)
             }
             TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. } => {
                 let diag = elab.emit_error(
@@ -6137,7 +6471,7 @@ fn elaborate_effect_handle_expr(
                 // Handle direct `do { ... op()# ... }` or parenthesized computation blocks whose
                 // value type is `T` while containing unhandled `EffectRequest`s in their body.
                 let mut body_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-                collect_body_unhandled_effects(&elab.body, elab.pool(), comp_e, &mut body_effs);
+                collect_body_unhandled_effects(&elab.body, elab.pt.fcu, comp_e, &mut body_effs);
                 if !body_effs.is_empty() {
                     (comp_ty, body_effs)
                 } else {
@@ -6308,7 +6642,8 @@ fn elaborate_effect_handle_expr(
                         .emit_local(sid_loc, TypeRef::from_closed(TermId::USIZE), arm_range);
                 let prev_h = elab.handled_effect_ops.len();
                 if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
-                    elab.handled_effect_ops.push(ops_decl);
+                    elab.handled_effect_ops
+                        .push(crate::unit_elab::HandledEffectEntry::wild(ops_decl));
                 }
                 let call_res = finish_decl_call_full(
                     exec,
@@ -6411,67 +6746,64 @@ fn elaborate_effect_handle_expr(
         }
     }
 
-    // Per `docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md` ("部分处理与转发"):
-    // Any effect in `comp_effects` not exhaustively handled (including guarded arms, partial
-    // argument patterns, or distinct generic instantiations) remains in the resulting computation's
-    // effect row and must be authorized by an enclosing handler or outer effect row.
+    // Per `docs/type/handlers.md` & `docs/type/rows.md`:
+    // Each exhaustive handler group eliminates AT MOST ONE matching occurrence layer from
+    // `comp_effects`. Any remaining layers (including outer same-operation layers, guarded/partial
+    // groups, or unhandled operations) are preserved with full multiplicity in `remaining_ops` and
+    // must be authorized by an enclosing handler or outer effect row.
+    let group_exhaustive: SmallVec<[bool; 4]> = groups
+        .iter()
+        .map(|g| {
+            is_effect_handler_group_exhaustive(&elab.body, elab.pt.fcu, &g.op_param_tys, &g.arms)
+        })
+        .collect();
+    let mut group_consumed: SmallVec<[bool; 4]> = smallvec::smallvec![false; groups.len()];
+    let mut group_matched_any: SmallVec<[bool; 4]> = smallvec::smallvec![false; groups.len()];
     let mut remaining_ops: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-    let push_remaining = |rem: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
-                          decl: DeclId,
-                          args: &SmallVec<[TermId; 4]>| {
-        if !rem.iter().any(|(d, a)| *d == decl && a == args) {
-            rem.push((decl, args.clone()));
+
+    for (eff_decl, eff_args) in &comp_effects {
+        // Track whether any non-exhaustive group targets this occurrence so we don't duplicate it.
+        for (gi, g) in groups.iter().enumerate() {
+            if !group_exhaustive[gi]
+                && g.op_decl == *eff_decl
+                && effect_args_match(elab.pt.fcu, &g.op_args, eff_args)
+            {
+                group_matched_any[gi] = true;
+            }
         }
-    };
-    for g in &groups {
-        if !is_effect_handler_group_exhaustive(&elab.body, elab.pt.fcu, &g.op_param_tys, &g.arms) {
-            push_remaining(&mut remaining_ops, g.op_decl, &g.op_args);
+        // Prefer an unconsumed exhaustive group with exact args, then symbolic-arg match.
+        let consumed_idx = groups
+            .iter()
+            .enumerate()
+            .position(|(gi, g)| {
+                group_exhaustive[gi]
+                    && !group_consumed[gi]
+                    && g.op_decl == *eff_decl
+                    && g.op_args == *eff_args
+            })
+            .or_else(|| {
+                groups.iter().enumerate().position(|(gi, g)| {
+                    group_exhaustive[gi]
+                        && !group_consumed[gi]
+                        && g.op_decl == *eff_decl
+                        && effect_args_match(elab.pt.fcu, &g.op_args, eff_args)
+                })
+            });
+        if let Some(gi) = consumed_idx {
+            group_consumed[gi] = true;
+        } else {
+            remaining_ops.push((*eff_decl, eff_args.clone()));
         }
     }
-    let effect_args_match =
-        |pool: &semantic_pool::SemanticPool, g_args: &[TermId], e_args: &[TermId]| -> bool {
-            if g_args == e_args {
-                return true;
-            }
-            if g_args.len() != e_args.len() {
-                return false;
-            }
-            let is_sym = |t: TermId| {
-                t == TermId::ANY_TYPE
-                    || matches!(
-                        pool.view(t),
-                        TermData::Bound { .. }
-                            | TermData::Rigid { .. }
-                            | TermData::Hole { .. }
-                            | TermData::AssociatedType { .. }
-                            | TermData::FieldType { .. }
-                            | TermData::ComptimeCall { .. }
-                            | TermData::DomainMarker(_)
-                    )
-            };
-            g_args
-                .iter()
-                .zip(e_args.iter())
-                .all(|(&a, &b)| a == b || is_sym(a) || is_sym(b))
-        };
-    for (eff_decl, eff_args) in &comp_effects {
-        let handled_exhaustively = groups.iter().any(|g| {
-            g.op_decl == *eff_decl
-                && effect_args_match(elab.pool(), &g.op_args, eff_args)
-                && is_effect_handler_group_exhaustive(
-                    &elab.body,
-                    elab.pt.fcu,
-                    &g.op_param_tys,
-                    &g.arms,
-                )
-        });
-        if !handled_exhaustively {
-            push_remaining(&mut remaining_ops, *eff_decl, eff_args);
+    // If a non-exhaustive group had no corresponding entry in `comp_effects` (e.g. open/symbolic
+    // scrutinee), it still requires an outer forwarding outlet for its operation.
+    for (gi, g) in groups.iter().enumerate() {
+        if !group_exhaustive[gi] && !group_matched_any[gi] {
+            remaining_ops.push((g.op_decl, g.op_args.clone()));
         }
     }
     if !remaining_ops.is_empty() {
-        let uneliminated: SmallVec<[DeclId; 4]> = remaining_ops.iter().map(|(d, _)| *d).collect();
-        check_effect_decls_allowed(elab, &uneliminated, span)?;
+        check_effect_ops_allowed(elab, &remaining_ops, span)?;
     }
 
     let handler_inputs: Vec<body_ir::EffectHandlerInput<'_>> = groups
@@ -6526,7 +6858,7 @@ fn elaborate_effect_handle_expr(
     ) && groups.iter().any(|g| g.abi == body_ir::EffectAbi::Async)
     {
         if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
-            check_effect_decls_allowed(elab, &[ops_decl], span)?;
+            check_effect_ops_allowed(elab, &[(ops_decl, SmallVec::new())], span)?;
         }
         let guard_ty = TypeRef::from_closed(elab.pool().intern_term(
             elab.tid(),
@@ -6549,7 +6881,8 @@ fn elaborate_effect_handle_expr(
             let void_ty = TypeRef::from_closed(TermId::VOID);
             let prev_h = elab.handled_effect_ops.len();
             if let Some(ops_decl) = elab.pt.fcu.protocols.async_runtime_ops_effect {
-                elab.handled_effect_ops.push(ops_decl);
+                elab.handled_effect_ops
+                    .push(crate::unit_elab::HandledEffectEntry::wild(ops_decl));
             }
             let (enter_call, _) = finish_decl_call_full(
                 exec,
@@ -8851,11 +9184,7 @@ fn elaborate_call_expr(
                 tr_scope.self_ty = Some(subj_ty);
                 let resolved_trait: Option<(DeclId, SmallVec<[TermId; 4]>)> =
                     if let Ok(Some((td, ta))) = crate::sigs::eval_trait_application(
-                        exec,
-                        elab.pt,
-                        file,
-                        trait_expr,
-                        &tr_scope,
+                        exec, elab.pt, file, trait_expr, &tr_scope,
                     ) {
                         if elab
                             .pt
@@ -9860,35 +10189,29 @@ fn elaborate_call_expr(
         };
         if let Some((inner_recv_id, trait_expr)) = as_trait_parts {
             let scope = current_type_scope(elab);
-            let is_trait_target = crate::sigs::eval_trait_application(
-                exec,
-                elab.pt,
-                file,
-                trait_expr,
-                &scope,
-            )
-            .ok()
-            .flatten()
-            .is_some_and(|(td, _)| {
-                elab.pt
-                    .fcu
-                    .decls
-                    .meta(td)
-                    .is_some_and(|m| m.kind == DeclKind::Trait)
-            }) || eval_type_expr(exec, elab.pt, file, trait_expr, &scope)
-                .ok()
-                .is_some_and(|tt| matches!(elab.pool().view(tt), TermData::TraitObject { .. }));
+            let is_trait_target =
+                crate::sigs::eval_trait_application(exec, elab.pt, file, trait_expr, &scope)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(td, _)| {
+                        elab.pt
+                            .fcu
+                            .decls
+                            .meta(td)
+                            .is_some_and(|m| m.kind == DeclKind::Trait)
+                    })
+                    || eval_type_expr(exec, elab.pt, file, trait_expr, &scope)
+                        .ok()
+                        .is_some_and(|tt| {
+                            matches!(elab.pool().view(tt), TermData::TraitObject { .. })
+                        });
             if is_trait_target {
                 let (inner_e, inner_ty) = elaborate_expr(exec, elab, file, inner_recv_id, None)?;
                 let mut tr_scope = current_type_scope(elab);
                 tr_scope.self_ty = Some(inner_ty.core);
                 let resolved_trait: Option<(DeclId, SmallVec<[TermId; 4]>)> =
                     if let Ok(Some((td, ta))) = crate::sigs::eval_trait_application(
-                        exec,
-                        elab.pt,
-                        file,
-                        trait_expr,
-                        &tr_scope,
+                        exec, elab.pt, file, trait_expr, &tr_scope,
                     ) {
                         Some((td, ta.into_iter().collect()))
                     } else if let Ok(trait_ty) =
@@ -9912,11 +10235,7 @@ fn elaborate_call_expr(
                     for _ in 0..4 {
                         tr_scope.self_ty = Some(search_ty);
                         if let Ok(Some((_, ta))) = crate::sigs::eval_trait_application(
-                            exec,
-                            elab.pt,
-                            file,
-                            trait_expr,
-                            &tr_scope,
+                            exec, elab.pt, file, trait_expr, &tr_scope,
                         ) {
                             trait_args_vec = ta.into_iter().collect();
                         }
@@ -10364,10 +10683,7 @@ fn elaborate_call_expr(
                                     TermData::NormalForm { .. }
                                 )
                                 || matched_impl.iter().any(|&t| {
-                                    matches!(
-                                        elab.pool().view(t),
-                                        TermData::ValListConcat { .. }
-                                    )
+                                    matches!(elab.pool().view(t), TermData::ValListConcat { .. })
                                 });
                             if needs_prebind {
                                 for &ra in &matched_impl {
@@ -16422,12 +16738,7 @@ fn elaborate_closure_expr(
             OwnedPatternKind::Binding { name, .. } => OptSymId::some(elab.intern_sym(name)),
             _ => OptSymId::NONE,
         };
-        let loc = elab.alloc_local(
-            pty,
-            LocalSlotFlags::IMMUTABLE,
-            p.local_id,
-            pname,
-        );
+        let loc = elab.alloc_local(pty, LocalSlotFlags::IMMUTABLE, p.local_id, pname);
         param_locals.push(loc);
         param_specs.push(semantic_pool::ParamSpec {
             ty: pty.core,
@@ -16489,7 +16800,7 @@ fn elaborate_closure_expr(
         Some(exp) if matches!(elab.pool().view(exp.core), TermData::Computation { .. }) => exp.core,
         _ => {
             let mut body_effs: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-            collect_body_unhandled_effects(&elab.body, elab.pool(), body_e, &mut body_effs);
+            collect_body_unhandled_effects(&elab.body, elab.pt.fcu, body_e, &mut body_effs);
             if !body_effs.is_empty() {
                 let eff_ops: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = body_effs
                     .iter()
@@ -18244,10 +18555,10 @@ fn check_binary_op_types(
         OwnedBinOp::Add(p) | OwnedBinOp::Sub(p) | OwnedBinOp::Mul(p) | OwnedBinOp::Div(p)
             if p == OpPostfix::PERCENT =>
         {
-            let lhs_ok =
-                is_unresolved(elab.pool(), l_ty.core) || is_fixed_width_int_term(elab.pool(), l_ty.core);
-            let rhs_ok =
-                is_unresolved(elab.pool(), r_ty.core) || is_fixed_width_int_term(elab.pool(), r_ty.core);
+            let lhs_ok = is_unresolved(elab.pool(), l_ty.core)
+                || is_fixed_width_int_term(elab.pool(), l_ty.core);
+            let rhs_ok = is_unresolved(elab.pool(), r_ty.core)
+                || is_fixed_width_int_term(elab.pool(), r_ty.core);
             if !lhs_ok || !rhs_ok {
                 let l_str = elab.format_type_ref(l_ty);
                 let r_str = elab.format_type_ref(r_ty);
@@ -18423,9 +18734,7 @@ fn check_binary_op_types(
             let diag = elab.emit_error(
                 span,
                 Some(2269),
-                format!(
-                    "binary operator `{op_str}` cannot be applied to `{l_str}` and `{r_str}`"
-                ),
+                format!("binary operator `{op_str}` cannot be applied to `{l_str}` and `{r_str}`"),
             );
             return Err(ElabError::Failed(diag));
         }
@@ -18576,9 +18885,8 @@ fn elaborate_binary_expr(
     let lhs_exp = if is_logical || is_cmp {
         None
     } else if is_same_type_arith || is_shift_or_rotate {
-        exp_val.filter(|e| {
-            is_integer_type(elab.pool(), e.core) || is_float_type(elab.pool(), e.core)
-        })
+        exp_val
+            .filter(|e| is_integer_type(elab.pool(), e.core) || is_float_type(elab.pool(), e.core))
     } else {
         None
     };
@@ -18737,11 +19045,7 @@ fn elaborate_binary_expr(
                             decode_decl_slice(elab.pool(), hdr.methods)
                                 .into_iter()
                                 .find(|&d| {
-                                    elab.pt
-                                        .fcu
-                                        .decls
-                                        .meta(d)
-                                        .is_some_and(|m| m.name == m_sym)
+                                    elab.pt.fcu.decls.meta(d).is_some_and(|m| m.name == m_sym)
                                 })
                         })
                         .or_else(|| {
@@ -18757,25 +19061,23 @@ fn elaborate_binary_expr(
                             Some(l_ty.core),
                             range,
                         );
-                        let (r_arg, r_arg_ty) = if matches!(
-                            elab.pool().view(r_ty.core),
-                            TermData::Pointer(_)
-                        ) {
-                            (r_e, r_ty)
-                        } else {
-                            let r_ptr_core = elab
-                                .pool()
-                                .intern_term(elab.tid(), &TermKey::Pointer(r_ty.core));
-                            let r_ptr_ty = TypeRef::new(r_ptr_core, r_ty.env);
-                            let r_addr = if let body_ir::ExprView::ReadPtr(base_p) =
-                                elab.body.expr_view(r_e)
-                            {
-                                base_p
+                        let (r_arg, r_arg_ty) =
+                            if matches!(elab.pool().view(r_ty.core), TermData::Pointer(_)) {
+                                (r_e, r_ty)
                             } else {
-                                elab.body.emit_address_of(r_e, r_ptr_ty, range)
+                                let r_ptr_core = elab
+                                    .pool()
+                                    .intern_term(elab.tid(), &TermKey::Pointer(r_ty.core));
+                                let r_ptr_ty = TypeRef::new(r_ptr_core, r_ty.env);
+                                let r_addr = if let body_ir::ExprView::ReadPtr(base_p) =
+                                    elab.body.expr_view(r_e)
+                                {
+                                    base_p
+                                } else {
+                                    elab.body.emit_address_of(r_e, r_ptr_ty, range)
+                                };
+                                (r_addr, r_ptr_ty)
                             };
-                            (r_addr, r_ptr_ty)
-                        };
                         let is_trait_default = elab
                             .pt
                             .fcu
@@ -19215,18 +19517,22 @@ fn emit_binary_op(
         }
     }
     match op {
-        OwnedBinOp::Add(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::Add, lhs, rhs, ty, range),
-        OwnedBinOp::Sub(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::Subtract, lhs, rhs, ty, range),
-        OwnedBinOp::Mul(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::Multiply, lhs, rhs, ty, range),
-        OwnedBinOp::Div(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::DivideTrunc, lhs, rhs, ty, range),
+        OwnedBinOp::Add(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::Add, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::Sub(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::Subtract, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::Mul(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::Multiply, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::Div(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::DivideTrunc, lhs, rhs, ty, range)
+        }
         OwnedBinOp::Rem(p) if p.is_empty() => {
             elab.body
                 .emit_int_binary(IntegerOp::RemainderTrunc, lhs, rhs, ty, range)
@@ -19265,15 +19571,17 @@ fn emit_binary_op(
         OwnedBinOp::Ne => elab
             .body
             .emit_int_binary(IntegerOp::NotEqual, lhs, rhs, ty, range),
-        OwnedBinOp::Lt(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::Less, lhs, rhs, ty, range),
+        OwnedBinOp::Lt(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::Less, lhs, rhs, ty, range)
+        }
         OwnedBinOp::Le => elab
             .body
             .emit_int_binary(IntegerOp::LessEqual, lhs, rhs, ty, range),
-        OwnedBinOp::Gt(p) if p.is_empty() => elab
-            .body
-            .emit_int_binary(IntegerOp::Greater, lhs, rhs, ty, range),
+        OwnedBinOp::Gt(p) if p.is_empty() => {
+            elab.body
+                .emit_int_binary(IntegerOp::Greater, lhs, rhs, ty, range)
+        }
         OwnedBinOp::Ge => elab
             .body
             .emit_int_binary(IntegerOp::GreaterEqual, lhs, rhs, ty, range),
@@ -19480,8 +19788,7 @@ fn try_eval_comptime_bool(
                         if elems.is_empty() {
                             TermId::VOID
                         } else {
-                            elab.pool()
-                                .intern_term(elab.tid(), &TermKey::Tuple(&elems))
+                            elab.pool().intern_term(elab.tid(), &TermKey::Tuple(&elems))
                         }
                     }
                     _ => term,
@@ -21333,33 +21640,33 @@ fn elaborate_for_impl(
     let into_iter_sym = elab.intern_sym("into_iter");
     let lookup_iter_method =
         |elab: &mut UnitElab<'_, '_, '_>, ty: TypeRef, sym: fcu::SymId| -> Option<DeclId> {
-        let inf = elab.inf.frozen(ty);
-        if let Some(m) = find_trait_method_for_receiver(exec, elab, inf, sym) {
-            return Some(m);
-        }
-        if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-            let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
-            for cap in fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities) {
-                if let fcu_tyres::ClauseItem::TraitBound {
-                    subject, trait_id, ..
-                } = cap
-                {
-                    let inst_subj = if rigids.is_empty() {
-                        subject
-                    } else {
-                        subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                    };
-                    if inst_subj == ty.core
-                        && let Some(m) =
-                            find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
+            let inf = elab.inf.frozen(ty);
+            if let Some(m) = find_trait_method_for_receiver(exec, elab, inf, sym) {
+                return Some(m);
+            }
+            if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
+                let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+                for cap in fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities) {
+                    if let fcu_tyres::ClauseItem::TraitBound {
+                        subject, trait_id, ..
+                    } = cap
                     {
-                        return Some(m);
+                        let inst_subj = if rigids.is_empty() {
+                            subject
+                        } else {
+                            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
+                        };
+                        if inst_subj == ty.core
+                            && let Some(m) =
+                                find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
+                        {
+                            return Some(m);
+                        }
                     }
                 }
             }
-        }
-        None
-    };
+            None
+        };
 
     let mut prelude_stmts: SmallVec<[ExprId; 2]> = SmallVec::new();
     prelude_stmts.push(init_it);
@@ -21413,16 +21720,11 @@ fn elaborate_for_impl(
         let prev_handled_len = elab.handled_effect_ops.len();
         if let Ok(iter_sig) = elab.pt.ensure_decl_sig(iterate_m, exec).copied() {
             let (_, raw_ret) = extract_callable_sig(elab.pool(), iter_sig.sig);
-            let mut cur = raw_ret;
-            for _ in 0..4 {
-                if let TermData::Computation { effects, result } = elab.pool().view(cur) {
-                    for op in effects {
-                        elab.handled_effect_ops.push(op.decl);
-                    }
-                    cur = result;
-                } else {
-                    break;
-                }
+            let (_, iter_ops, _) =
+                collect_computation_effects_and_result(elab.pool(), TypeRef::from_closed(raw_ret));
+            for (decl, args) in iter_ops {
+                elab.handled_effect_ops
+                    .push(crate::unit_elab::HandledEffectEntry::exact(decl, args));
             }
         }
         let it_ref = elab.body.emit_local(active_it_loc, active_it_ty, range);
@@ -21626,8 +21928,7 @@ fn elaborate_for_impl(
         );
         let loop_e = elab.body.emit_loop(label_local, match_e, void_ty, range);
         return Ok((
-            elab.body
-                .emit_block(&prelude_stmts, loop_e, void_ty, range),
+            elab.body.emit_block(&prelude_stmts, loop_e, void_ty, range),
             void_ty,
         ));
     }
@@ -21671,8 +21972,7 @@ fn elaborate_for_impl(
         .emit_block(&[bind_e, body_e], done_brk, void_ty, range);
     let loop_e = elab.body.emit_loop(label_local, loop_body, void_ty, range);
     Ok((
-        elab.body
-            .emit_block(&prelude_stmts, loop_e, void_ty, range),
+        elab.body.emit_block(&prelude_stmts, loop_e, void_ty, range),
         void_ty,
     ))
 }
@@ -21991,6 +22291,16 @@ pub(crate) fn unify_expected(
     expected: TypeRef,
     span: SourceSpan,
 ) -> ElabResult<()> {
+    unify_expected_inner(elab, found, expected, span, true)
+}
+
+fn unify_expected_inner(
+    elab: &mut UnitElab<'_, '_, '_>,
+    found: TypeRef,
+    expected: TypeRef,
+    span: SourceSpan,
+    allow_value_lifting: bool,
+) -> ElabResult<()> {
     if found == expected
         || found.core == TermId::NEVER
         || found.core == TermId::ANY_TYPE
@@ -22009,7 +22319,13 @@ pub(crate) fn unify_expected(
             if base == TermId::ANY_TYPE {
                 return Ok(());
             }
-            return unify_expected(elab, found, TypeRef::from_closed(base), span);
+            return unify_expected_inner(
+                elab,
+                found,
+                TypeRef::from_closed(base),
+                span,
+                allow_value_lifting,
+            );
         }
         (found_v, TermData::NormalForm { head, args, .. })
             if elab
@@ -22039,7 +22355,13 @@ pub(crate) fn unify_expected(
             }
             if act_elems.len() == exp_elems.len() {
                 for (&a, &e) in act_elems.iter().zip(exp_elems.iter()) {
-                    unify_expected(elab, TypeRef::from_closed(a), TypeRef::from_closed(e), span)?;
+                    unify_expected_inner(
+                        elab,
+                        TypeRef::from_closed(a),
+                        TypeRef::from_closed(e),
+                        span,
+                        allow_value_lifting,
+                    )?;
                 }
                 return Ok(());
             }
@@ -22131,11 +22453,12 @@ pub(crate) fn unify_expected(
                     if fe != ee
                         && fe != TermId::ANY_TYPE
                         && ee != TermId::ANY_TYPE
-                        && unify_expected(
+                        && unify_expected_inner(
                             elab,
                             TypeRef::new(fe, found.env),
                             TypeRef::new(ee, expected.env),
                             span,
+                            allow_value_lifting,
                         )
                         .is_err()
                     {
@@ -22494,11 +22817,12 @@ pub(crate) fn unify_expected(
             let cp = elab.begin_attempt(AttemptMode::Probe);
             let mut ok = true;
             for (&fpt, &ept) in f_params.iter().zip(e_params.iter()) {
-                if unify_expected(
+                if unify_expected_inner(
                     elab,
                     TypeRef::new(fpt, found_unwrapped.env),
                     TypeRef::new(ept, expected_unwrapped.env),
                     span,
+                    false,
                 )
                 .is_err()
                 {
@@ -22507,11 +22831,12 @@ pub(crate) fn unify_expected(
                 }
             }
             if ok
-                && unify_expected(
+                && unify_expected_inner(
                     elab,
                     TypeRef::new(fr, found_unwrapped.env),
                     TypeRef::new(er, expected_unwrapped.env),
                     span,
+                    false,
                 )
                 .is_err()
             {
@@ -22757,11 +23082,12 @@ pub(crate) fn unify_expected(
                 elab.pool().view(found_unwrapped.core),
             ) {
                 let cp = elab.begin_attempt(AttemptMode::Probe);
-                let ok = unify_expected(
+                let ok = unify_expected_inner(
                     elab,
                     TypeRef::new(fnd_in, found_unwrapped.env),
                     TypeRef::new(exp_in, expected_unwrapped.env),
                     span,
+                    allow_value_lifting,
                 )
                 .is_ok();
                 elab.rollback_attempt(cp, ok);
@@ -22788,17 +23114,23 @@ pub(crate) fn unify_expected(
                     elab.pool().view(exp_res),
                     TermData::DeferredErrorResult { .. }
                 );
-                if exp_has_deferred || fnd_errs.iter().all(|fe| exp_errs.contains(fe)) {
+                let errs_compat = if allow_value_lifting {
+                    exp_has_deferred || fnd_errs.iter().all(|fe| exp_errs.contains(fe))
+                } else {
+                    exp_has_deferred || fnd_errs == exp_errs
+                };
+                if errs_compat {
                     let eff_exp_res = match elab.pool().view(exp_res) {
                         TermData::DeferredErrorResult { result, .. } => result,
                         _ => exp_res,
                     };
                     let cp = elab.begin_attempt(AttemptMode::Probe);
-                    let ok = unify_expected(
+                    let ok = unify_expected_inner(
                         elab,
                         TypeRef::new(fnd_res, found_unwrapped.env),
                         TypeRef::new(eff_exp_res, expected_unwrapped.env),
                         span,
+                        allow_value_lifting,
                     )
                     .is_ok();
                     elab.rollback_attempt(cp, ok);
@@ -22807,62 +23139,84 @@ pub(crate) fn unify_expected(
                     }
                 }
             }
-            // Flurry implicit value lifting (supports multi-level e.g. `u8 -> ?u8 -> !IoErr ?u8`
-            // and `Vec -> !DecideAllocErr(allocator) !SerializeErr Vec`):
-            // - `T` lifts implicitly into `?T` (Optional),
-            // - `T` lifts implicitly into `!E T` (ErrorResult / DeferredErrorResult),
-            // - `T` lifts implicitly into `~Eff T` (Computation).
-            let mut cur_exp = expected_unwrapped;
-            for _ in 0..4 {
-                let next_inner = match elab.pool().view(cur_exp.core) {
-                    TermData::Optional(inner) => Some(TypeRef::new(inner, cur_exp.env)),
-                    TermData::ErrorResult { result, .. }
-                        if !matches!(
-                            elab.pool().view(found_unwrapped.core),
-                            TermData::ErrorResult { .. }
-                        ) =>
+            if allow_value_lifting {
+                // Flurry implicit value lifting (supports multi-level e.g. `u8 -> ?u8 -> !IoErr ?u8`
+                // and `Vec -> !DecideAllocErr(allocator) !SerializeErr Vec`):
+                // - `T` lifts implicitly into `?T` (Optional),
+                // - `T` lifts implicitly into `!E T` (ErrorResult / DeferredErrorResult),
+                // - `T` lifts implicitly into `#Eff T` (Computation).
+                let mut cur_exp = expected_unwrapped;
+                for _ in 0..4 {
+                    let next_inner = match elab.pool().view(cur_exp.core) {
+                        TermData::Optional(inner) => Some(TypeRef::new(inner, cur_exp.env)),
+                        TermData::ErrorResult { result, .. }
+                            if !matches!(
+                                elab.pool().view(found_unwrapped.core),
+                                TermData::ErrorResult { .. }
+                            ) =>
+                        {
+                            Some(TypeRef::new(result, cur_exp.env))
+                        }
+                        TermData::DeferredErrorResult { result, .. } => {
+                            Some(TypeRef::new(result, cur_exp.env))
+                        }
+                        TermData::Computation { result, .. }
+                            if !matches!(
+                                elab.pool().view(found_unwrapped.core),
+                                TermData::Computation { .. }
+                            ) =>
+                        {
+                            Some(TypeRef::new(result, cur_exp.env))
+                        }
+                        _ => None,
+                    };
+                    let Some(raw_inner_exp) = next_inner else {
+                        break;
+                    };
+                    let inner_exp = TypeRef::new(
+                        flatten_tuple_append_rec(elab.pt.fcu, elab.tid(), raw_inner_exp.core, 0),
+                        raw_inner_exp.env,
+                    );
+                    if inner_exp == found_unwrapped
+                        || try_unify(elab, inner_exp, found_unwrapped).is_ok()
                     {
-                        Some(TypeRef::new(result, cur_exp.env))
+                        return Ok(());
                     }
-                    TermData::DeferredErrorResult { result, .. } => {
-                        Some(TypeRef::new(result, cur_exp.env))
-                    }
-                    TermData::Computation { result, .. }
-                        if !matches!(
-                            elab.pool().view(found_unwrapped.core),
-                            TermData::Computation { .. }
-                        ) =>
-                    {
-                        Some(TypeRef::new(result, cur_exp.env))
-                    }
-                    _ => None,
-                };
-                let Some(raw_inner_exp) = next_inner else {
-                    break;
-                };
-                let inner_exp = TypeRef::new(
-                    flatten_tuple_append_rec(elab.pt.fcu, elab.tid(), raw_inner_exp.core, 0),
-                    raw_inner_exp.env,
-                );
-                if inner_exp == found_unwrapped
-                    || try_unify(elab, inner_exp, found_unwrapped).is_ok()
-                {
-                    return Ok(());
+                    cur_exp = inner_exp;
                 }
-                cur_exp = inner_exp;
-            }
-            if let TermData::Computation { effects, result } =
-                elab.pool().view(found_unwrapped.core)
-            {
-                let req_decls: SmallVec<[DeclId; 4]> = effects.iter().map(|op| op.decl).collect();
-                if !req_decls.is_empty() {
-                    check_effect_decls_allowed(elab, &req_decls, span)?;
-                }
-                let fnd_res = TypeRef::new(result, found_unwrapped.env);
-                if fnd_res == expected_unwrapped
-                    || try_unify(elab, fnd_res, expected_unwrapped).is_ok()
-                {
-                    return Ok(());
+                if matches!(
+                    elab.pool().view(found_unwrapped.core),
+                    TermData::Computation { .. }
+                ) {
+                    let (fnd_res, fnd_ops, _) =
+                        collect_computation_effects_and_result(elab.pool(), found_unwrapped);
+                    if matches!(
+                        elab.pool().view(expected_unwrapped.core),
+                        TermData::Computation { .. }
+                    ) {
+                        let (exp_res, exp_ops, exp_sym_tail) =
+                            collect_computation_effects_and_result(elab.pool(), expected_unwrapped);
+                        let allowed_exp: SmallVec<[crate::unit_elab::HandledEffectEntry; 8]> =
+                            exp_ops
+                                .into_iter()
+                                .map(|(d, a)| crate::unit_elab::HandledEffectEntry::exact(d, a))
+                                .collect();
+                        if (exp_sym_tail
+                            || effect_ops_fit_in(elab.pt.fcu, &fnd_ops, &allowed_exp).is_ok())
+                            && (fnd_res == exp_res || try_unify(elab, fnd_res, exp_res).is_ok())
+                        {
+                            return Ok(());
+                        }
+                    } else {
+                        if !fnd_ops.is_empty() {
+                            check_effect_ops_allowed(elab, &fnd_ops, span)?;
+                        }
+                        if fnd_res == expected_unwrapped
+                            || try_unify(elab, fnd_res, expected_unwrapped).is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             if !elab.undo.in_speculative_probe() {
@@ -24156,8 +24510,8 @@ fn adapt_method_receiver_for_subject(
         .and_then(|m| m.parent.get())
         .and_then(|p| elab.pt.ensure_impl_header(p, exec).ok())
         .map(|hdr| hdr.subject);
-    let subject_depth = subject_ty_opt
-        .map_or(0usize, |subj| count_ptr_depth_and_leaf(elab.pool(), subj).0);
+    let subject_depth =
+        subject_ty_opt.map_or(0usize, |subj| count_ptr_depth_and_leaf(elab.pool(), subj).0);
     let self_ptr_delta = expected_depth as isize - subject_depth as isize;
     let target_depth = if let Some(subj_ty) = matched_subject_ty {
         let (matched_depth, _) = count_ptr_depth_and_leaf(elab.pool(), subj_ty);

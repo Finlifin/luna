@@ -76,7 +76,12 @@ fn hash_decl_canonical_depth(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256, depth
                     match tag {
                         1 if ci + 1 < cwords.len() => {
                             hasher.update_u32(tag);
-                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            hash_term_canonical_depth(
+                                fcu,
+                                TermId(cwords[ci + 1]),
+                                hasher,
+                                depth + 1,
+                            );
                             ci += 2;
                         }
                         2 | 6 if ci + 3 < cwords.len() => {
@@ -85,8 +90,18 @@ fn hash_decl_canonical_depth(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256, depth
                                 break;
                             }
                             hasher.update_u32(tag);
-                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
-                            hash_decl_canonical_depth(fcu, DeclId(cwords[ci + 2]), hasher, depth + 1);
+                            hash_term_canonical_depth(
+                                fcu,
+                                TermId(cwords[ci + 1]),
+                                hasher,
+                                depth + 1,
+                            );
+                            hash_decl_canonical_depth(
+                                fcu,
+                                DeclId(cwords[ci + 2]),
+                                hasher,
+                                depth + 1,
+                            );
                             hasher.update_u32(arg_len as u32);
                             for k in 0..arg_len {
                                 hash_term_canonical_depth(
@@ -100,13 +115,28 @@ fn hash_decl_canonical_depth(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256, depth
                         }
                         3..=5 if ci + 2 < cwords.len() => {
                             hasher.update_u32(tag);
-                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
-                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 2]), hasher, depth + 1);
+                            hash_term_canonical_depth(
+                                fcu,
+                                TermId(cwords[ci + 1]),
+                                hasher,
+                                depth + 1,
+                            );
+                            hash_term_canonical_depth(
+                                fcu,
+                                TermId(cwords[ci + 2]),
+                                hasher,
+                                depth + 1,
+                            );
                             ci += 3;
                         }
                         7 if ci + 2 < cwords.len() => {
                             hasher.update_u32(tag);
-                            hash_term_canonical_depth(fcu, TermId(cwords[ci + 1]), hasher, depth + 1);
+                            hash_term_canonical_depth(
+                                fcu,
+                                TermId(cwords[ci + 1]),
+                                hasher,
+                                depth + 1,
+                            );
                             hasher.update_u8(u8::from(cwords[ci + 2] != 0));
                             ci += 3;
                         }
@@ -141,6 +171,10 @@ enum Part {
     BeginMember,
     EndMember,
     EndRow(usize),
+    EndEffectRow {
+        count: usize,
+        edges: Box<[(u32, u32)]>,
+    },
 }
 
 type Work = SmallVec<[Part; 16]>;
@@ -186,6 +220,35 @@ fn hash_parts(fcu: &Fcu, mut work: Work, hasher: &mut Sha256, depth: u8) {
                 for digest in members.drain(start..) {
                     hasher.update(&digest);
                 }
+            }
+            Part::EndEffectRow { count, edges } => {
+                let start = members.len() - count;
+                let digests = &members[start..];
+                let mut in_degree: SmallVec<[u32; 8]> = smallvec::smallvec![0; count];
+                let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); count];
+                for &(u, v) in edges.iter() {
+                    adj[u as usize].push(v);
+                    in_degree[v as usize] += 1;
+                }
+                let mut picked: SmallVec<[bool; 8]> = smallvec::smallvec![false; count];
+                for _ in 0..count {
+                    let mut best: Option<usize> = None;
+                    for i in 0..count {
+                        if picked[i] || in_degree[i] != 0 {
+                            continue;
+                        }
+                        if best.is_none_or(|b| digests[i] < digests[b]) {
+                            best = Some(i);
+                        }
+                    }
+                    let idx = best.expect("effect dependence graph is a strict DAG");
+                    picked[idx] = true;
+                    hasher.update(&digests[idx]);
+                    for &nxt in &adj[idx] {
+                        in_degree[nxt as usize] -= 1;
+                    }
+                }
+                members.truncate(start);
             }
         }
     }
@@ -241,16 +304,46 @@ fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
             work.push(Part::Term(result));
         }
         TermData::Computation { effects, result } => {
-            work.push(Part::Byte(17));
-            work.push(Part::Word(effects.len() as u32));
-            for e in effects {
-                work.push(Part::Decl(e.decl));
-                work.push(Part::Word(e.args.len() as u32));
-                for a in e.args {
-                    work.push(Part::Term(a));
+            let mut flat: SmallVec<[semantic_pool::EffectOp; 8]> = SmallVec::new();
+            flat.extend(effects);
+            let mut cur_res = result;
+            while let TermData::Computation {
+                effects: inner_effects,
+                result: inner_res,
+            } = pool.view(cur_res)
+            {
+                flat.extend(inner_effects);
+                cur_res = inner_res;
+            }
+            if flat.is_empty() {
+                work.push(Part::Term(cur_res));
+                return;
+            }
+            let n = flat.len();
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if !pool.effect_ops_provably_distinct(&flat[i], &flat[j]) {
+                        edges.push((i as u32, j as u32));
+                    }
                 }
             }
-            work.push(Part::Term(result));
+            work.push(Part::Byte(17));
+            work.push(Part::Word(n as u32));
+            for e in &flat {
+                work.push(Part::BeginMember);
+                work.push(Part::Decl(e.decl));
+                work.push(Part::Word(e.args.len() as u32));
+                for &a in &e.args {
+                    work.push(Part::Term(a));
+                }
+                work.push(Part::EndMember);
+            }
+            work.push(Part::EndEffectRow {
+                count: n,
+                edges: edges.into_boxed_slice(),
+            });
+            work.push(Part::Term(cur_res));
         }
         TermData::Rigid { decl, sort } => {
             work.push(Part::Byte(18));
@@ -751,6 +844,217 @@ mod tests {
         assert_ne!(
             error_order_key(&fcu, row(&[a, pure])),
             error_order_key(&fcu, row(&[b, pure]))
+        );
+    }
+
+    #[test]
+    fn effect_row_canonical_hash_is_decl_renumbering_invariant_and_preserves_symbolic_order() {
+        use crate::{
+            ContractBoundary, DeclFlags, DeclKind, DeclMeta, FileId, ModuleId, OptDeclId,
+            PackageId, StableDefHash128,
+        };
+        use semantic_pool::{EffectOpRef, Sort};
+
+        fn build_fcu_with_order(names: [&str; 3]) -> (Fcu, [DeclId; 3], TermId) {
+            let fcu = Fcu::new(1);
+            let mut decls = [DeclId(0); 3];
+            for (i, name) in names.iter().enumerate() {
+                let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+                let d = fcu.decls.alloc_static_decl(DeclMeta {
+                    pkg: PackageId(0),
+                    kind: DeclKind::EffectOp,
+                    boundary: ContractBoundary::Public,
+                    file: FileId(0),
+                    module: ModuleId(0),
+                    flags: DeclFlags::IS_PUBLIC,
+                    hir_item: 0,
+                    name: sym,
+                    parent: OptDeclId::NONE,
+                    stable_hash: StableDefHash128::ZERO,
+                });
+                fcu.cold_meta.set_decl_path(d, format!("app.{name}"));
+                decls[i] = d;
+            }
+            let t_decl = fcu.decls.alloc_static_decl(DeclMeta {
+                pkg: PackageId(0),
+                kind: DeclKind::TypeAlias,
+                boundary: ContractBoundary::Public,
+                file: FileId(0),
+                module: ModuleId(0),
+                flags: DeclFlags::IS_PUBLIC,
+                hir_item: 0,
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "T"),
+                parent: OptDeclId::NONE,
+                stable_hash: StableDefHash128::ZERO,
+            });
+            fcu.cold_meta.set_decl_path(t_decl, "app.T".to_string());
+            let rigid_t = fcu.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Rigid {
+                    decl: t_decl,
+                    sort: Sort::Type,
+                },
+            );
+            (fcu, decls, rigid_t)
+        }
+
+        let (fcu1, [a1, b1, s1], t1) = build_fcu_with_order(["alpha", "beta", "state"]);
+        let (fcu2, [b2, a2, s2], t2) = build_fcu_with_order(["beta", "alpha", "state"]);
+
+        let comp1 = |ops: &[EffectOpRef<'_>], res: TermId| {
+            fcu1.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Computation {
+                    effects: ops,
+                    result: res,
+                },
+            )
+        };
+        let comp2 = |ops: &[EffectOpRef<'_>], res: TermId| {
+            fcu2.pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Computation {
+                    effects: ops,
+                    result: res,
+                },
+            )
+        };
+
+        let ab1 = comp1(
+            &[
+                EffectOpRef {
+                    decl: a1,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: b1,
+                    args: &[],
+                },
+            ],
+            TermId::I32,
+        );
+        let ba2 = comp2(
+            &[
+                EffectOpRef {
+                    decl: b2,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: a2,
+                    args: &[],
+                },
+            ],
+            TermId::I32,
+        );
+        assert_eq!(error_order_key(&fcu1, ab1), error_order_key(&fcu2, ba2));
+
+        let aba1 = comp1(
+            &[
+                EffectOpRef {
+                    decl: a1,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: b1,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: a1,
+                    args: &[],
+                },
+            ],
+            TermId::I32,
+        );
+        let baa2 = comp2(
+            &[
+                EffectOpRef {
+                    decl: b2,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: a2,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: a2,
+                    args: &[],
+                },
+            ],
+            TermId::I32,
+        );
+        assert_eq!(error_order_key(&fcu1, aba1), error_order_key(&fcu2, baa2));
+
+        let aa1 = comp1(
+            &[
+                EffectOpRef {
+                    decl: a1,
+                    args: &[],
+                },
+                EffectOpRef {
+                    decl: a1,
+                    args: &[],
+                },
+            ],
+            TermId::I32,
+        );
+        let single_a1 = comp1(
+            &[EffectOpRef {
+                decl: a1,
+                args: &[],
+            }],
+            TermId::I32,
+        );
+        assert_ne!(
+            error_order_key(&fcu1, aa1),
+            error_order_key(&fcu1, single_a1)
+        );
+
+        let sym_lr1 = comp1(
+            &[
+                EffectOpRef {
+                    decl: s1,
+                    args: &[t1],
+                },
+                EffectOpRef {
+                    decl: s1,
+                    args: &[TermId::I32],
+                },
+            ],
+            TermId::I32,
+        );
+        let sym_rl1 = comp1(
+            &[
+                EffectOpRef {
+                    decl: s1,
+                    args: &[TermId::I32],
+                },
+                EffectOpRef {
+                    decl: s1,
+                    args: &[t1],
+                },
+            ],
+            TermId::I32,
+        );
+        let sym_lr2 = comp2(
+            &[
+                EffectOpRef {
+                    decl: s2,
+                    args: &[t2],
+                },
+                EffectOpRef {
+                    decl: s2,
+                    args: &[TermId::I32],
+                },
+            ],
+            TermId::I32,
+        );
+        assert_ne!(
+            error_order_key(&fcu1, sym_lr1),
+            error_order_key(&fcu1, sym_rl1)
+        );
+        assert_eq!(
+            error_order_key(&fcu1, sym_lr1),
+            error_order_key(&fcu2, sym_lr2)
         );
     }
 }

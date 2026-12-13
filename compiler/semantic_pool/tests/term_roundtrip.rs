@@ -1041,3 +1041,110 @@ fn machine_integer_widths_are_distinct_and_preserve_legacy_ids() {
         assert!(Primitive::fixed_integer(signed, 129).is_none());
     }
 }
+
+#[test]
+fn computation_effect_row_canonicalization_preserves_scoped_semantics() {
+    let pool = SemanticPool::new();
+    let tid = ThreadId::MAIN;
+    let alpha = DeclId(101);
+    let beta = DeclId(102);
+    let state = DeclId(103);
+    let rigid_t = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: DeclId(201),
+            sort: Sort::Type,
+        },
+    );
+    let rigid_u = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: DeclId(202),
+            sort: Sort::Type,
+        },
+    );
+
+    let comp = |ops: &[EffectOpRef<'_>], result: TermId| {
+        pool.intern_term(
+            tid,
+            &TermKey::Computation {
+                effects: ops,
+                result,
+            },
+        )
+    };
+
+    let op_a = EffectOpRef {
+        decl: alpha,
+        args: &[],
+    };
+    let op_b = EffectOpRef {
+        decl: beta,
+        args: &[],
+    };
+
+    // 1. Empty qualifier collapses to underlying result type (`#[] i32 == i32`).
+    assert_eq!(comp(&[], TermId::I32), TermId::I32);
+
+    // 2. Provably distinct ops commute (`#[alpha, beta] == #[beta, alpha]`).
+    let ab = comp(&[op_a, op_b], TermId::I32);
+    let ba = comp(&[op_b, op_a], TermId::I32);
+    assert_eq!(ab, ba);
+
+    // 3. Adjacent prefixes flatten (`#alpha #beta i32 == #[alpha, beta] i32`).
+    let nested_ab = comp(&[op_a], comp(&[op_b], TermId::I32));
+    assert_eq!(nested_ab, ab);
+
+    // 4. Repeated same op flattens without deduplication (`#alpha #alpha == #[alpha, alpha] != #alpha`).
+    let single_a = comp(&[op_a], TermId::I32);
+    let list_aa = comp(&[op_a, op_a], TermId::I32);
+    let nested_aa = comp(&[op_a], comp(&[op_a], TermId::I32));
+    assert_eq!(list_aa, nested_aa);
+    assert_ne!(list_aa, single_a);
+
+    // 5. Distinct op commutes across repeated same op (`#[alpha, beta, alpha] == #[beta, alpha, alpha]`).
+    let aba = comp(&[op_a, op_b, op_a], TermId::I32);
+    let baa = comp(&[op_b, op_a, op_a], TermId::I32);
+    assert_eq!(aba, baa);
+
+    // 6. Same decl with provably distinct concrete args commutes (`#[State<i32>, State<bool>] == #[State<bool>, State<i32>]`).
+    let st_i32 = EffectOpRef {
+        decl: state,
+        args: &[TermId::I32],
+    };
+    let st_bool = EffectOpRef {
+        decl: state,
+        args: &[TermId::BOOL],
+    };
+    assert_eq!(
+        comp(&[st_i32, st_bool], TermId::I32),
+        comp(&[st_bool, st_i32], TermId::I32)
+    );
+
+    // 7. Same decl with symbolic args NOT provably distinct preserves relative order!
+    let st_t = EffectOpRef {
+        decl: state,
+        args: &[rigid_t],
+    };
+    let st_u = EffectOpRef {
+        decl: state,
+        args: &[rigid_u],
+    };
+    assert_ne!(
+        comp(&[st_t, st_i32], TermId::I32),
+        comp(&[st_i32, st_t], TermId::I32)
+    );
+    assert_ne!(
+        comp(&[st_t, st_u], TermId::I32),
+        comp(&[st_u, st_t], TermId::I32)
+    );
+    // Unrelated op still commutes freely past symbolic ops while symbolic order stays intact.
+    assert_eq!(
+        comp(&[op_b, st_t, op_a, st_i32], TermId::I32),
+        comp(&[st_t, st_i32, op_a, op_b], TermId::I32)
+    );
+    assert_ne!(
+        comp(&[op_b, st_t, op_a, st_i32], TermId::I32),
+        comp(&[st_i32, st_t, op_a, op_b], TermId::I32)
+    );
+}

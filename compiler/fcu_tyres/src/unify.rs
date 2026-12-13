@@ -2315,6 +2315,59 @@ fn unify_template_vs_template<'bump>(
             )
         }
 
+        (
+            TermData::Computation {
+                effects: ef1,
+                result: r1,
+            },
+            TermData::Computation {
+                effects: ef2,
+                result: r2,
+            },
+        ) if ef1.len() == ef2.len()
+            && ef1
+                .iter()
+                .zip(ef2.iter())
+                .all(|(a, b)| a.decl == b.decl && a.args.len() == b.args.len()) =>
+        {
+            for (op1, op2) in ef1.iter().zip(ef2.iter()) {
+                for (&x, &y) in op1.args.iter().zip(op2.args.iter()) {
+                    unify_template_vs_template(
+                        arena,
+                        pool,
+                        tid,
+                        x,
+                        e1,
+                        a1,
+                        y,
+                        e2,
+                        a2,
+                        nesting,
+                        depth + 1,
+                        ptc,
+                        opts,
+                        budget,
+                    )?;
+                }
+            }
+            unify_template_vs_template(
+                arena,
+                pool,
+                tid,
+                *r1,
+                e1,
+                a1,
+                *r2,
+                e2,
+                a2,
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
+
         _ => Err(UnifyError::Mismatch {
             left: TypeRef::new(t1, e1),
             right: TypeRef::new(t2, e2),

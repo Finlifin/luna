@@ -97,6 +97,34 @@ pub struct CallArgDiagContext {
     pub callee_file: FileId,
 }
 
+/// One effect operation layer authorized by an enclosing `# { ... }` handler or synthetic scope.
+#[derive(Clone, Debug)]
+pub struct HandledEffectEntry {
+    pub decl: DeclId,
+    pub args: smallvec::SmallVec<[TermId; 4]>,
+    /// True when pre-scanned from a handler arm pattern without explicit type arguments
+    /// (e.g. `get() => ...` before `comp_id` is elaborated to infer `get<T>`).
+    pub args_wild: bool,
+}
+
+impl HandledEffectEntry {
+    pub fn exact(decl: DeclId, args: smallvec::SmallVec<[TermId; 4]>) -> Self {
+        Self {
+            decl,
+            args,
+            args_wild: false,
+        }
+    }
+
+    pub fn wild(decl: DeclId) -> Self {
+        Self {
+            decl,
+            args: smallvec::SmallVec::new(),
+            args_wild: true,
+        }
+    }
+}
+
 /// Active template test body waiting to be spliced at `~<body>` inside the expanded template.
 #[derive(Clone, Debug)]
 pub struct ActiveTemplateBody {
@@ -167,8 +195,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
 
     // ── Active function return expectation, clause parameter scope, modal flags, warnings ───
     pub expected_return_ty: Option<TypeRef>,
-    /// Effect operation declarations currently handled by enclosing `# { ... }` handlers.
-    pub handled_effect_ops: Vec<DeclId>,
+    /// Effect operation layers currently handled by enclosing `# { ... }` handlers.
+    pub handled_effect_ops: Vec<HandledEffectEntry>,
     /// Clause parameters in scope for the current declaration: `(name, def_id, rigid_term, domain_ty)`.
     pub clause_scope: Vec<(SymId, Option<(u32, u32)>, TermId, TermId)>,
     /// Source declaration spans for rigid clause parameters `(rigid_term, name, span)`.
