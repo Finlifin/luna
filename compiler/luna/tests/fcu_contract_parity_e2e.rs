@@ -4505,3 +4505,36 @@ pub fn main() -> i32 {
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);
 }
+
+#[test]
+fn computed_alias_inherent_members_follow_the_result_head() {
+    build_and_run_ok(
+        "computed_alias_members",
+        r#"
+comptime fn Record() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Pair);
+    draft.add_field(.left, i32);
+    draft.add_field(.right, i32);
+    draft.Build()
+}
+
+typealias Pair = Record();
+typealias PairView = Pair;
+
+impl Pair {
+    pub fn project(*self) -> &self.right *i32 {
+        self.right
+    }
+}
+
+fn main() -> i32 {
+    let pair = PairView { left: 11i32, right: 22i32 }
+    if pair.project().* == 22i32 and Pair.project(pair.ref).* == 22i32 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#,
+    );
+}

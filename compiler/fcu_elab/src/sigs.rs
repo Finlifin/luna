@@ -3957,6 +3957,12 @@ pub fn elaborate_alias_def(
         &mut scope,
     )?;
     let target_ty = eval_type_expr(exec, pt, &file, *target, &scope)?;
+    // A computed typealias may have only a provisional syntactic head at ingest.
+    // Bind its explicit implementation members before readers see the alias.
+    pt.fcu.inherent_index.bind_alias(
+        decl,
+        fcu_tyres::type_head_key_of_term(&pt.fcu.pool, target_ty),
+    );
     pt.fcu.decls.aliases.publish(
         decl.0,
         AliasDefData {

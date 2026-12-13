@@ -679,8 +679,22 @@ pub fn ingest_packages_into(
                     }
                 } else if let Some(head) = self_head {
                     // Inherent impl block: register each member into `FrozenInherentIndex`.
+                    let alias =
+                        resolve_syntactic_decl(&owned, imp.self_ty, &report.name_to_decl, pkg)
+                            .filter(|&id| {
+                                fcu.decls
+                                    .meta(id)
+                                    .is_some_and(|m| m.kind == DeclKind::TypeAlias)
+                            });
                     for &member_decl in &imp.items {
                         if let Some(member_meta) = fcu.decls.meta(member_decl) {
+                            if let Some(alias) = alias {
+                                fcu.inherent_index.register_alias_member(
+                                    alias,
+                                    member_meta.name,
+                                    member_decl,
+                                );
+                            }
                             fcu.inherent_index
                                 .insert(head, member_meta.name, member_decl);
                         }
