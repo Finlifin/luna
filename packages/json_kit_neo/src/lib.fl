@@ -4,7 +4,7 @@ pub mod grammar;
 pub mod reader;
 pub mod writer;
 
-pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string};
+pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string, to_json_vec};
 pub use dom.{JsonDoc, JsonField, JsonNode, parse_json, parse_json_slice};
 pub use grammar.{
     JsonByte,
@@ -156,4 +156,45 @@ test neo_dom_roundtrip_collections_and_depth_limit {
     expect(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 2usize).contains_err(JsonErr.DepthLimitExceeded));
     let deep = from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)! { _ => fail() };
     expect(deep.len() == 1usize);
+}
+
+struct DerivedMetric {
+    name: String,
+    value: u64,
+}
+
+derive JsonEncode, JsonDecode for DerivedMetric;
+
+struct DerivedResponse {
+    id: u64,
+    ok: bool,
+    tag: ?String,
+    metrics: Vec<DerivedMetric>,
+}
+
+derive JsonEncode, JsonDecode for DerivedResponse;
+
+test neo_streaming_derive_json_encode_decode_and_arena {
+    -- Out-of-order keys + unknown nested key skipped + optional omitted
+    let raw_in = "{\"unknown\":{\"skip\":[1,2,true]},\"metrics\":[{\"value\":42,\"name\":\"rps\"}],\"ok\":true,\"id\":7}";
+    let parsed = from_json_str(DerivedResponse, raw_in)! { _ => fail() };
+    expect(parsed.id == 7u64);
+    expect(parsed.ok);
+    expect(parsed.ref.tag match { null => true, _? => false });
+    expect(parsed.metrics.len() == 1usize);
+    let m0? = parsed.metrics.get_ref(0usize) else { fail() };
+    expect(m0.name.as_str() == "rps");
+    expect(m0.value.* == 42u64);
+
+    -- Direct zero-DOM streaming encode into an ArenaAllocator scratch buffer
+    var arena = ArenaAllocator.new();
+    var out = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    to_json_vec(parsed.ref, out.ref)! { _ => fail() };
+    let encoded = unsafe { String<.A = ArenaAllocator, .allocator = arena.ref>.from_utf8_unchecked(out) };
+    expect(encoded.as_str() == "{\"id\":7,\"ok\":true,\"tag\":null,\"metrics\":[{\"name\":\"rps\",\"value\":42}]}");
+
+    -- Missing required field fails cleanly with `JsonErr.MissingField`
+    expect(from_json_str(DerivedMetric, "{\"name\":\"only_name\"}").contains_err(JsonErr.MissingField));
+    -- Duplicate field fails cleanly with `JsonErr.DuplicateField`
+    expect(from_json_str(DerivedMetric, "{\"name\":\"a\",\"value\":1,\"value\":2}").contains_err(JsonErr.DuplicateField));
 }

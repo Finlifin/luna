@@ -7025,11 +7025,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::OptionalAbsent => {
-                let tag = if let TermData::Optional(inner_t) = self.fcu.pool.view(scrut_ty_term)
+                let (is_ptr_opt, opt_term, inner_opt) = match self.fcu.pool.view(scrut_ty_term) {
+                    TermData::Optional(inner_t) => (false, scrut_ty_term, Some(inner_t)),
+                    TermData::Pointer(pointee) => match self.fcu.pool.view(pointee) {
+                        TermData::Optional(inner_t) => (true, pointee, Some(inner_t)),
+                        _ => (false, scrut_ty_term, None),
+                    },
+                    _ => (false, scrut_ty_term, None),
+                };
+                let tag = if let Some(inner_t) = inner_opt
                     && self.fcu.has_option_case_impl(inner_t)
                 {
                     let inner_llvm = self.lower_type(inner_t);
-                    self.emit_option_case_is_some(ctx, scrut_val, inner_t, inner_llvm)?
+                    let val = if is_ptr_opt {
+                        self.sink.build_load(inner_llvm, scrut_val, "opt_ptr_load")
+                    } else {
+                        scrut_val
+                    };
+                    self.emit_option_case_is_some(ctx, val, inner_t, inner_llvm)?
+                } else if is_ptr_opt {
+                    let opt_llvm = self.lower_type(opt_term);
+                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+                    let tag_ptr = self.sink.build_struct_gep(opt_llvm, scrut_val, 0, "opt_tag_ptr");
+                    self.sink.build_load(i1_ty, tag_ptr, "opt_tag")
                 } else {
                     self.sink.build_extract_value(scrut_val, 0, "opt_tag")
                 };
@@ -7042,14 +7060,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::OptionalPresent(inner) => {
-                let inner_term = match self.fcu.pool.view(scrut_ty_term) {
-                    TermData::Optional(it) => it,
-                    _ => scrut_ty_term,
+                let (is_ptr_opt, opt_term, inner_term) = match self.fcu.pool.view(scrut_ty_term) {
+                    TermData::Optional(it) => (false, scrut_ty_term, it),
+                    TermData::Pointer(pointee) => match self.fcu.pool.view(pointee) {
+                        TermData::Optional(it) => (true, pointee, it),
+                        _ => (false, scrut_ty_term, scrut_ty_term),
+                    },
+                    _ => (false, scrut_ty_term, scrut_ty_term),
                 };
                 let is_niche = self.fcu.has_option_case_impl(inner_term);
                 let tag = if is_niche {
                     let inner_llvm = self.lower_type(inner_term);
-                    self.emit_option_case_is_some(ctx, scrut_val, inner_term, inner_llvm)?
+                    let val = if is_ptr_opt {
+                        self.sink.build_load(inner_llvm, scrut_val, "opt_ptr_load")
+                    } else {
+                        scrut_val
+                    };
+                    self.emit_option_case_is_some(ctx, val, inner_term, inner_llvm)?
+                } else if is_ptr_opt {
+                    let opt_llvm = self.lower_type(opt_term);
+                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+                    let tag_ptr = self.sink.build_struct_gep(opt_llvm, scrut_val, 0, "opt_tag_ptr");
+                    self.sink.build_load(i1_ty, tag_ptr, "opt_tag")
                 } else {
                     self.sink.build_extract_value(scrut_val, 0, "opt_tag")
                 };
@@ -7060,12 +7092,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(ok_bb);
                 ctx.current_bb = ok_bb;
                 if inner.is_some() {
-                    let payload = if is_niche {
-                        scrut_val
+                    let (payload, payload_term) = if is_ptr_opt {
+                        let ptr_inner = self.fcu.pool.intern_term(
+                            semantic_pool::ThreadId::MAIN,
+                            &semantic_pool::TermKey::Pointer(inner_term),
+                        );
+                        if is_niche {
+                            (scrut_val, ptr_inner)
+                        } else {
+                            let opt_llvm = self.lower_type(opt_term);
+                            let pay_ptr =
+                                self.sink.build_struct_gep(opt_llvm, scrut_val, 1, "opt_pay_ptr");
+                            (pay_ptr, ptr_inner)
+                        }
+                    } else if is_niche {
+                        (scrut_val, inner_term)
                     } else {
-                        self.sink.build_extract_value(scrut_val, 1, "opt_pay")
+                        (
+                            self.sink.build_extract_value(scrut_val, 1, "opt_pay"),
+                            inner_term,
+                        )
                     };
-                    self.emit_pattern_match(ctx, inner, payload, inner_term, fail_bb, used_fail)?;
+                    self.emit_pattern_match(ctx, inner, payload, payload_term, fail_bb, used_fail)?;
                 }
                 Ok(())
             }

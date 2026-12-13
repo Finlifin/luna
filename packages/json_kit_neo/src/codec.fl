@@ -1,4 +1,6 @@
+use builtin.mem.{MaybeUninit, ptr_addr, raw_read, raw_write};
 use grammar.{JsonByte, JsonErr, json_byte};
+use meta;
 use reader.{JsonReader, JsonStr};
 use std.mem.{Allocator, DefaultAllocator};
 use std.prelude.*;
@@ -97,6 +99,57 @@ impl JsonDecode for u32 {
 }
 
 impl JsonEncode for u32 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for u16 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u16 {
+        reader.read_int(u16)
+    }
+}
+
+impl JsonEncode for u16 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for u8 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u8 {
+        reader.read_int(u8)
+    }
+}
+
+impl JsonEncode for u8 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for usize {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr usize {
+        reader.read_int(usize)
+    }
+}
+
+impl JsonEncode for usize {
     fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
     where
         A: Type,
@@ -301,6 +354,20 @@ where
     val
 }
 
+pub fn to_json_vec(
+    value: *T,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !JsonErr void
+where
+    T: Type,
+    requires T :- JsonEncode,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    value.encode_json(out)
+}
+
 pub fn to_json_string(value: *T) -> !JsonErr String
 where
     T: Type,
@@ -312,4 +379,184 @@ where
     };
     value.encode_json(buf.ref)!;
     unsafe { String.from_utf8_unchecked(buf) }
+}
+
+-- ============================================================================
+-- Default Zero-DOM Streaming Derivers (`derive JsonEncode, JsonDecode for T;`)
+-- ============================================================================
+
+^attrs.derivation.default
+pub derive fn encode_by_fields for JsonEncode
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        const field_names = meta.reflection.struct_field_names(Self);
+        write_byte(out, 0x7Bu8)!; -- '{'
+        inline for i in 0..field_names.len() {
+            const sym: Symbol = field_names[i];
+            inline if Type.predicates.has_field(Self, sym) {
+                inline if i > 0 {
+                    write_byte(out, 0x2Cu8)!; -- ','
+                }
+                const key_name: str = sym'tag_name;
+                write_json_str(out, key_name)!;
+                write_byte(out, 0x3Au8)!; -- ':'
+                let fp = meta.structs.field_ptr(self, sym);
+                fp.encode_json(out)!;
+            }
+        }
+        write_byte(out, 0x7Du8) -- '}'
+    }
+}
+
+^attrs.derivation.default
+pub derive fn decode_by_fields for JsonDecode
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr Self {
+        return error JsonErr.DepthLimitExceeded while depth >= max_depth;
+        reader.expect_byte(0x7Bu8)!; -- '{'
+
+        const field_names = meta.reflection.struct_field_names(Self);
+        const field_count = field_names.len();
+        let next_depth = depth.wrapping_add(1usize);
+
+        var out_uninit = unsafe { MaybeUninit<Self>.uninit() };
+        let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
+        var seen = Vec<bool>.with_capacity(field_count.as(usize)) match {
+            v! => v,
+            error _ => return error JsonErr.OutOfMemory,
+        };
+        var init_i: usize = 0usize;
+        while init_i < field_count.as(usize) {
+            seen.push(false) match {
+                _! => {},
+                error _ => return error JsonErr.OutOfMemory,
+            }
+            init_i = init_i.wrapping_add(1usize);
+        }
+
+        var parse_err: ?JsonErr = null;
+        if not reader.try_consume_byte(0x7Du8) {
+            while true {
+                let key = reader.read_json_str() match {
+                    k! => k,
+                    error e => {
+                        parse_err = e;
+                        break;
+                    },
+                };
+                let colon_ok = reader.expect_byte(0x3Au8) match {
+                    _! => true,
+                    error e => {
+                        parse_err = e;
+                        false
+                    },
+                };
+                if not colon_ok {
+                    break;
+                }
+
+                var matched = false;
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    inline if Type.predicates.has_field(Self, sym) {
+                        const key_name: str = sym'tag_name;
+                        const fty = meta.structs.FieldType(Self, sym);
+                        if not matched and key.equals_str(key_name) {
+                            matched = true;
+                            if seen[i.as(usize)].* {
+                                parse_err = JsonErr.DuplicateField;
+                            } else {
+                                fty.as(JsonDecode).decode_json(reader, next_depth, max_depth) match {
+                                    v! => {
+                                        let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                                        unsafe {
+                                            raw_write(ptr_addr(fptr), v);
+                                        }
+                                        seen[i.as(usize)].* = true;
+                                    },
+                                    error e => {
+                                        parse_err = e;
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+                if parse_err match { _? => true, null => false } {
+                    break;
+                }
+                if not matched {
+                    reader.skip_value(next_depth, max_depth) match {
+                        _! => {},
+                        error e => {
+                            parse_err = e;
+                            break;
+                        },
+                    }
+                }
+                if not reader.try_consume_byte(0x2Cu8) {
+                    reader.expect_byte(0x7Du8) match {
+                        _! => {},
+                        error e => {
+                            parse_err = e;
+                        },
+                    }
+                    break;
+                }
+            }
+        }
+
+        -- Fill omitted optional fields with `null` or flag `MissingField` for required ones.
+        if parse_err match { null => true, _? => false } {
+            inline for i in 0..field_count {
+                const sym: Symbol = field_names[i];
+                inline if Type.predicates.has_field(Self, sym) {
+                    if not seen[i.as(usize)].* {
+                        const fty = meta.structs.FieldType(Self, sym);
+                        inline if Type.predicates.is_optional(fty) {
+                            let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                            let none_val: fty = null;
+                            unsafe {
+                                raw_write(ptr_addr(fptr), none_val);
+                            }
+                            seen[i.as(usize)].* = true;
+                        } else {
+                            if parse_err match { null => true, _? => false } {
+                                parse_err = JsonErr.MissingField;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        parse_err match {
+            e? => {
+                -- Cleanly drop every already-initialized field before returning error.
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    inline if Type.predicates.has_field(Self, sym) {
+                        if seen[i.as(usize)].* {
+                            const fty = meta.structs.FieldType(Self, sym);
+                            let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                            let _ = unsafe { raw_read(fty, ptr_addr(fptr)) };
+                        }
+                    }
+                }
+                return error e;
+            },
+            null => {},
+        }
+
+        unsafe { out_uninit.assume_init() }
+    }
 }

@@ -400,3 +400,92 @@ test linear_chunked_writer_mandatory_finish {
     let w2 = ChunkedWriter.new();
     w2.abort();
 }
+
+test http1_streaming_split_packets_keepalive_pipelining_and_writev_iovec {
+    use http1.{
+        ResponseIovec,
+        StreamParseResult,
+        parse_request_streaming,
+        write_fast_response_iovec,
+        write_response_iovec,
+    };
+
+    -- 1. TCP split-packet arrival: partial request line, split right at `\r`, partial headers, partial body.
+    let full_two = "POST /api/items HTTP/1.1\r\nHost: api.local\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\n{\"id\":42}GET /health HTTP/1.1\r\nHost: api.local\r\n\r\n";
+
+    -- Split mid-CRLF (`\r` without `\n`) must return `need_more`, NOT `ProtocolViolation`!
+    let part_cr = full_two.slice(0u64, 25u64) match { s? => s, null => "" };
+    let r_cr = parse_request_streaming(part_cr)! { _ => { assumes false; return; } };
+    assert_true(r_cr match { .need_more => true, .complete(_, _) => false });
+
+    -- Headers complete, body truncated ("{\"id\"") -> `need_more`.
+    let part_body = full_two.slice(0u64, 93u64) match { s? => s, null => "" };
+    let r_body = parse_request_streaming(part_body)! { _ => { assumes false; return; } };
+    assert_true(r_body match { .need_more => true, .complete(_, _) => false });
+
+    -- Full pipelined buffer -> parses request 1 (`POST /api/items`, 9-byte body), then request 2 (`GET /health`).
+    let r1 = parse_request_streaming(full_two)! { _ => { assumes false; return; } };
+    var consumed1: usize = 0usize;
+    r1 match {
+        .complete(req1, n1) => {
+            consumed1 = n1;
+            assert_true(req1.ref.method() == Method.post);
+            assert_true(req1.ref.target(full_two) == "/api/items");
+            let b1 = full_two.slice(req1.ref.body_offset().as(u64), n1.as(u64)) match {
+                s? => s,
+                null => "",
+            };
+            assert_true(b1 == "{\"id\":42}");
+        },
+        .need_more => assumes false,
+    }
+    assert_true(consumed1 > 0usize);
+
+    let rest = full_two.slice(consumed1.as(u64), full_two.len().as(u64)) match {
+        s? => s,
+        null => "",
+    };
+    let r2 = parse_request_streaming(rest)! { _ => { assumes false; return; } };
+    r2 match {
+        .complete(req2, n2) => {
+            assert_true(req2.ref.method() == Method.get);
+            assert_true(req2.ref.target(rest) == "/health");
+            assert_true(n2 == rest.len());
+        },
+        .need_more => assumes false,
+    }
+
+    -- 2. Scatter-gather `write_fast_response_iovec` + `write_response_iovec` (zero-copy body slice).
+    var head_buf = Vec<u8>.with_capacity(256usize)! { _ => { assumes false; return; } };
+    let body = "{\"ok\":true}";
+    let st200 = StatusCode.new(200u16)! { _ => { assumes false; return; } };
+    let st201 = StatusCode.new(201u16)! { _ => { assumes false; return; } };
+    let iov = write_fast_response_iovec(
+        st200,
+        "application/json",
+        true,
+        unsafe { body.ptr().addr() },
+        body.len(),
+        head_buf.ref,
+    )! { _ => { assumes false; return; } };
+    assert_true(iov.ref.count() == 2usize);
+    assert_true(iov.ref.total_bytes() == head_buf.ref.len() + body.len());
+    let sl = iov.ref.as_slices();
+    assert_true(sl.len() == 2usize);
+    assert_true(sl[0].*.as_addr() == unsafe { head_buf.ref.as_ptr().addr() });
+    assert_true(sl[1].*.as_addr() == unsafe { body.ptr().addr() });
+    assert_true(sl[1].*.len() == body.len());
+
+    var hdrs = HeaderList.new();
+    hdrs.ref.append("Content-Length", "11")! { _ => assumes false };
+    var head_buf2 = Vec<u8>.new();
+    let iov2 = write_response_iovec(
+        st201,
+        hdrs.ref,
+        unsafe { body.ptr().addr() },
+        body.len(),
+        head_buf2.ref,
+    )! { _ => { assumes false; return; } };
+    assert_true(iov2.ref.count() == 2usize);
+    assert_true(iov2.ref.total_bytes() == head_buf2.ref.len() + body.len());
+}

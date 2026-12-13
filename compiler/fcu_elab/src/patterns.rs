@@ -105,6 +105,14 @@ pub fn elaborate_pattern(
         OwnedPatternKind::OptionSome(inner_id) => {
             let inner_ty = match elab.pool().view(scrutinee_ty.core) {
                 TermData::Optional(inner) => TypeRef::new(inner, scrutinee_ty.env),
+                TermData::Pointer(pointee) => match elab.pool().view(pointee) {
+                    TermData::Optional(inner) => TypeRef::new(
+                        elab.pool()
+                            .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(inner)),
+                        scrutinee_ty.env,
+                    ),
+                    _ => scrutinee_ty,
+                },
                 _ => scrutinee_ty,
             };
             let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
