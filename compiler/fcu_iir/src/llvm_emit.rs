@@ -4034,15 +4034,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let rel_fn_ptr = self.emit_inst(ctx, inputs[1])?;
                     let pool_ctx_ptr = self.emit_inst(ctx, inputs[2])?;
                     let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    // Slot-aware ABI. The null prefix distinguishes this from a
+                    // raw C pool. Only the first three words are needed on release.
                     let vtable_ty = self.sink.define_type(LlvmTypeDesc::Struct {
-                        fields: vec![ptr_ty, ptr_ty, ptr_ty],
+                        fields: vec![ptr_ty; 4],
                         packed: false,
                     });
                     let vtable_slot = self.sink.build_alloca(vtable_ty, "sp_vtable");
                     let g0 = self
                         .sink
                         .build_struct_gep(vtable_ty, vtable_slot, 0, "sp_acq");
-                    self.sink.build_store(acq_fn_ptr, g0);
+                    let tag = self.sink.const_null(ptr_ty);
+                    self.sink.build_store(tag, g0);
+                    let acquire =
+                        self.sink
+                            .build_struct_gep(vtable_ty, vtable_slot, 3, "sp_slot_acquire");
+                    self.sink.build_store(acq_fn_ptr, acquire);
                     let g1 = self
                         .sink
                         .build_struct_gep(vtable_ty, vtable_slot, 1, "sp_rel");

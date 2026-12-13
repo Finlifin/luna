@@ -2131,3 +2131,81 @@ fn main() -> i32 {
     proj.build("pool_exit", options());
     assert_exit_code(&proj.run("pool_exit"), 7, "early return");
 }
+
+#[test]
+fn pool_release_preserves_independent_slot_token() {
+    let proj = TempFcuProject::new(
+        "pool_token",
+        r#"
+use std.runtime.{BoundedStackPool, StackPool, StackPoolErr, StackSlot}
+
+struct TaggedPool {
+    inner: *BoundedStackPool<65536>,
+    releases: usize,
+}
+
+impl StackPool for TaggedPool {
+    fn acquire_stack(*self, min_bytes: usize) -> !StackPoolErr StackSlot {
+        let raw = self.inner.*.as(StackPool).acquire_stack(min_bytes)!;
+        unsafe {
+            StackSlot.from_raw_parts(
+                raw.base_addr(), raw.top_addr(), raw.size_bytes(), raw.owner_pool_id(), 73usize,
+            )
+        }
+    }
+
+    unsafe fn release_stack(*self, slot: StackSlot) {
+        if slot.raw_token() == 73usize and slot.owner_pool_id() == self.inner.*.as(StackPool).pool_id() {
+            self.releases.* = self.releases.* + 1usize;
+        }
+        let inner = StackSlot.from_raw_parts(
+            slot.base_addr(), slot.top_addr(), slot.size_bytes(), slot.owner_pool_id(), slot.base_addr(),
+        );
+        self.inner.*.as(StackPool).release_stack(inner);
+    }
+
+    fn pool_id(*self) -> u64 {
+        self.inner.*.as(StackPool).pool_id()
+    }
+
+    fn slot_capacity_bytes(*self) -> ?usize {
+        65536usize
+    }
+}
+
+effect pause(catch k: builtin.Continuation);
+fn work() -> #pause u32 {
+    pause()#;
+    42u32
+}
+
+fn main() -> i32 {
+    var backing = BoundedStackPool<65536>.new(1)! { _ => return 1i32 };
+    var pool = TaggedPool { inner: backing.ref, releases: 0usize };
+    let value = (work()# {
+        pause(k) => { resume; },
+    }).use(pool.ref);
+    if value != 42u32 or pool.releases != 1usize or backing.ref.active_slots() != 0usize {
+        return 2i32;
+    }
+    0i32
+}
+"#,
+    );
+    for (name, level) in [
+        ("token_o0", OptimizationLevel::O0),
+        ("token_o2", OptimizationLevel::O2),
+    ] {
+        proj.build(
+            name,
+            FcuBuildOptions {
+                opt_level: level,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        );
+        assert_exit_code(&proj.run(name), 0, name);
+    }
+}
