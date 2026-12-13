@@ -1,0 +1,56 @@
+use properties.{Unicode, classify, display_width}
+use std.prelude.*;
+use unicode_protocol.{EastAsianWidth, GeneralCategory, UnicodeProperties}
+
+test properties_and_width {
+    let db = Unicode {}
+    assumes classify('Ω') matches .uppercase_letter;
+    assumes db.combining_class('\x{301}') == 230u8;
+    assumes db.east_asian_width('水') == EastAsianWidth.wide;
+    assumes db.is_xid_start('π') and not db.is_xid_start('_');
+    assumes db.is_xid_continue('_') and not db.is_xid_continue('!');
+    assumes display_width("a水e\x{301}") == 4usize;
+}
+
+use normalization.{Normalization, normalize}
+use unicode_protocol.{NormalizationForm, Normalizer}
+
+test canonical_composition_blocking_hangul_and_exclusions {
+    assumes normalize("e\x{301}각", .nfc).equals_str("é각");
+    assumes normalize("Å각", .nfd).equals_str("A\x{30a}각");
+    assumes normalize("a\x{305}\x{301}", .nfc).equals_str("a\x{305}\x{301}");
+    assumes normalize("a\x{315}\x{300}", .nfc).equals_str("à\x{315}");
+    assumes normalize("\x{344}", .nfc).equals_str("\x{308}\x{301}");
+    assumes normalize("ﬁ①", .nfkd).equals_str("fi1");
+    assumes normalize("", .nfkc).is_empty();
+}
+
+test protocol_normalization {
+    let engine = Normalization<.nfkc> {}
+    assumes not engine.is_normalized("ﬁ");
+    assumes engine.is_normalized("fi");
+    var buf = String<>.new();
+    engine.normalize_into("Ａe\x{301}", buf.ref)! {
+        _ => std.process.abort(),
+    }
+    assumes buf.equals_str("Aé");
+    let text = engine.normalize_string("Å")! {
+        _ => std.process.abort(),
+    }
+    assumes text.equals_str("Å");
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test normalization_fails_atomically {
+    var bytes = Array<u64, 4>.from_repeat(0u64);
+    let layout? = Layout.new(32u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        assumes normalize<.A = FixedBufferAllocator, .allocator = fba.ref>("hello, world", .nfd) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}

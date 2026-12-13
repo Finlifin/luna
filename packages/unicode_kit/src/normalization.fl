@@ -1,0 +1,193 @@
+use builtin.fmt.ByteWriter;
+use lookup.{mapping, pair, properties, scalar}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use unicode_protocol.{NormalizationForm, Normalizer, QuickCheckAnswer, UnicodeErr}
+
+const S_BASE: u32 = 0xac00u32;
+const L_BASE: u32 = 0x1100u32;
+const V_BASE: u32 = 0x1161u32;
+const T_BASE: u32 = 0x11a7u32;
+const T_COUNT: u32 = 28u32;
+const N_COUNT: u32 = 588u32;
+
+fn combine(first: u32, next: u32) -> ?u32 {
+    if first >= L_BASE and first < L_BASE + 19u32 and next >= V_BASE and next < V_BASE + 21u32 {
+        return S_BASE + (first - L_BASE) * N_COUNT + (next - V_BASE) * T_COUNT;
+    }
+    if first >= S_BASE and first <= 0xd7a3u32 and (first - S_BASE) % T_COUNT == 0u32 and next > T_BASE and next < T_BASE + T_COUNT {
+        return first + (next - T_BASE);
+    }
+    pair(first, next)
+}
+
+struct Unit {
+    code: u32,
+    rank: u32,
+}
+
+derive Clone, Copy for Unit;
+
+struct Buffer
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    units: Vec<Unit, .A = A, .allocator = alloc>,
+    compatibility: bool,
+}
+
+impl Buffer<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- Stable canonical ordering never crosses a starter.
+    fn append(*self, code: u32) -> !AllocErr void {
+        let rank = properties(code) / 256u32 % 256u32;
+        let unit = Unit { code: code, rank: rank }
+        var i = self.units.len();
+        self.units.try_push(unit)!;
+        if rank != 0u32 {
+            while i > 0usize and self.units[i - 1usize].rank.* > rank {
+                self.units[i].* = self.units[i - 1usize].*;
+                i -= 1usize;
+            }
+            self.units[i].* = unit;
+        }
+    }
+
+    -- The recursion follows only the fixed, acyclic UCD mappings.
+    fn decompose(*self, code: u32) -> !AllocErr void {
+        if code >= S_BASE and code <= 0xd7a3u32 {
+            let offset = code - S_BASE;
+            self.append(L_BASE + offset / N_COUNT)!;
+            self.append(V_BASE + offset % N_COUNT / T_COUNT)!;
+            let tail = offset % T_COUNT;
+            if tail != 0u32 {
+                self.append(T_BASE + tail)!;
+            }
+            return;
+        }
+        let item? = mapping(code) else { return self.append(code); }
+        return self.append(code) while item % 64u32 >= 32u32 and not self.compatibility.*;
+        let start = (item / 64u32).as(usize);
+        let count = (item % 32u32).as(usize);
+        for i in start..(start + count) {
+            self.decompose(scalar(i))!;
+        }
+    }
+
+    fn compose(*self) {
+        var starter: ?usize = null;
+        var last = 0u32;
+        var end = 0usize;
+        for i in 0usize..self.units.len() {
+            let unit = self.units[i].*;
+            if starter is pos? do {
+                if last == 0u32 or last < unit.rank {
+                    if combine(self.units[pos].code.*, unit.code) is merged? do {
+                        self.units[pos].code.* = merged;
+                        continue;
+                    }
+                }
+            }
+            if unit.rank == 0u32 {
+                starter = end;
+            }
+            last = unit.rank;
+            self.units[end].* = unit;
+            end += 1usize;
+        }
+        self.units.truncate(end);
+    }
+}
+
+pub fn try_normalize(input: str, form: NormalizationForm) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var buf = Buffer<A, allocator> { units: Vec<Unit, .A = A, .allocator = allocator>.new(), compatibility: form == .nfkc or form == .nfkd }
+    var it = input.chars();
+    while it.next() is ch? do {
+        buf.decompose(ch.as_u32())!;
+    }
+    if form == .nfc or form == .nfkc {
+        buf.compose();
+    }
+    var text = String<.A = A, .allocator = allocator>.new();
+    for i in 0usize..buf.units.len() {
+        let ch? = char.from_u32(buf.units[i].code.*) else { std.process.abort() }
+        text.push_char(ch)!;
+    }
+    text
+}
+
+pub fn normalize(input: str, form: NormalizationForm) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_normalize<.A = A, .allocator = allocator>(input, form))
+}
+
+pub struct Normalization
+where
+    form: Symbol,
+    requires form == .nfc or form == .nfd or form == .nfkc or form == .nfkd,
+{}
+
+impl Normalization<form>
+where
+    form: Symbol,
+    requires form == .nfc or form == .nfd or form == .nfkc or form == .nfkd,
+{
+    fn mode() -> NormalizationForm {
+        inline if form == .nfc {
+            return .nfc;
+        }
+        inline if form == .nfd {
+            return .nfd;
+        }
+        inline if form == .nfkc {
+            return .nfkc;
+        }
+        .nfkd
+    }
+}
+
+impl Normalizer<form> for Normalization<form>
+where
+    form: Symbol,
+    requires form == .nfc or form == .nfd or form == .nfkc or form == .nfkd,
+{
+    fn quick_check(*self, input: str) -> QuickCheckAnswer {
+        if self.is_normalized(input) { .yes } else { .no }
+    }
+
+    fn is_normalized(*self, input: str) -> bool {
+        let text = normalize(input, Self.mode());
+        text.equals_str(input)
+    }
+
+    fn normalize_into(*self, input: str, out: *W) -> ![UnicodeErr, W.Err] void where W :- ByteWriter {
+        let text = try_normalize(input, Self.mode())! {
+            _ => return error UnicodeErr.AllocFailed,
+        }
+        out.write_str(text.as_str())!;
+    }
+
+    fn normalize_string(*self, input: str) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        normalize<.A = A, .allocator = allocator>(input, Self.mode())!
+    }
+}

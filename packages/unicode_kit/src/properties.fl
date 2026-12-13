@@ -1,0 +1,73 @@
+use lookup.properties;
+use source_map.scalar_width;
+use std.prelude.*;
+use unicode_protocol.{EastAsianWidth, GeneralCategory, UnicodeProperties}
+
+pub struct Unicode {}
+
+pub fn display_width(text: str) -> usize {
+    var width = 0usize;
+    var it = text.chars();
+    while it.next() is ch? do {
+        width += scalar_width(ch);
+    }
+    width
+}
+
+pub fn classify(ch: char) -> GeneralCategory = category(properties(ch.as_u32()) % 32u32);
+
+fn category(id: u32) -> GeneralCategory {
+    id match {
+        0u32 => GeneralCategory.uppercase_letter,
+        1u32 => GeneralCategory.lowercase_letter,
+        2u32 => GeneralCategory.titlecase_letter,
+        3u32 => GeneralCategory.modifier_letter,
+        4u32 => GeneralCategory.other_letter,
+        5u32 => GeneralCategory.nonspacing_mark,
+        6u32 => GeneralCategory.spacing_mark,
+        7u32 => GeneralCategory.enclosing_mark,
+        8u32 => GeneralCategory.decimal_number,
+        9u32 => GeneralCategory.letter_number,
+        10u32 => GeneralCategory.other_number,
+        11u32 => GeneralCategory.connector_punctuation,
+        12u32 => GeneralCategory.dash_punctuation,
+        13u32 => GeneralCategory.open_punctuation,
+        14u32 => GeneralCategory.close_punctuation,
+        15u32 => GeneralCategory.initial_punctuation,
+        16u32 => GeneralCategory.final_punctuation,
+        17u32 => GeneralCategory.other_punctuation,
+        18u32 => GeneralCategory.math_symbol,
+        19u32 => GeneralCategory.currency_symbol,
+        20u32 => GeneralCategory.modifier_symbol,
+        21u32 => GeneralCategory.other_symbol,
+        22u32 => GeneralCategory.space_separator,
+        23u32 => GeneralCategory.line_separator,
+        24u32 => GeneralCategory.paragraph_separator,
+        25u32 => GeneralCategory.control,
+        26u32 => GeneralCategory.format,
+        27u32 => GeneralCategory.surrogate,
+        28u32 => GeneralCategory.private_use,
+        29u32 => GeneralCategory.unassigned,
+        _ => std.process.abort(),
+    }
+}
+
+fn width(id: u32) -> EastAsianWidth {
+    id match {
+        0u32 => EastAsianWidth.neutral,
+        1u32 => EastAsianWidth.narrow,
+        2u32 => EastAsianWidth.halfwidth,
+        3u32 => EastAsianWidth.ambiguous,
+        4u32 => EastAsianWidth.wide,
+        5u32 => EastAsianWidth.fullwidth,
+        _ => std.process.abort(),
+    }
+}
+
+impl UnicodeProperties<.unicode_16_0> for Unicode {
+    fn general_category(*self, ch: char) -> GeneralCategory = classify(ch);
+    fn east_asian_width(*self, ch: char) -> EastAsianWidth = width(properties(ch.as_u32()) / 32u32 % 8u32);
+    fn combining_class(*self, ch: char) -> u8 = (properties(ch.as_u32()) / 256u32 % 256u32).as(u8);
+    fn is_xid_start(*self, ch: char) -> bool = properties(ch.as_u32()) / 65536u32 % 2u32 == 1u32;
+    fn is_xid_continue(*self, ch: char) -> bool = properties(ch.as_u32()) >= 131072u32;
+}
