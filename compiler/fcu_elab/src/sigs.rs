@@ -949,6 +949,17 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    if pt.fcu.decls.meta(decl).is_some_and(|m| {
+        m.flags.intersects(
+            DeclFlags::C_ABI
+                | DeclFlags::SYSTEM_ABI
+                | DeclFlags::WIN64_ABI
+                | DeclFlags::SYSV64_ABI
+                | DeclFlags::STDCALL_ABI,
+        )
+    }) {
+        check_foreign_result(pt.fcu, sig_unit, item_file, item.span, result_ty)?;
+    }
     if is_effect_decl && eff_mods.is_async && is_type_linear(pt.fcu, result_ty, 0) {
         let rt_str = crate::type_display::format_term(pt.fcu, result_ty);
         return Err(sig_error(
@@ -1892,6 +1903,27 @@ pub fn eval_type_expr(
                     }
                     _ => eval_type_expr(exec, pt, file, target, scope)?,
                 };
+                let mut base = inner_ty;
+                loop {
+                    match pool.view(base) {
+                        TermData::PureFunction(inner)
+                        | TermData::UnsafeFunction(inner)
+                        | TermData::ComptimeFunction(inner)
+                        | TermData::AbiFunction { inner, .. }
+                        | TermData::NormalFormFunction { inner, .. } => base = inner,
+                        TermData::Function { result, .. } => {
+                            check_foreign_result(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                expr.span,
+                                result,
+                            )?;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 return Ok(pool.intern_term(
                     tid,
                     &TermKey::AbiFunction {
@@ -6177,6 +6209,31 @@ pub(crate) fn extract_type_abi_attr(
         OwnedExprKind::ResolvedDef { name, .. } => semantic_pool::AbiKind::from_sym_str(name),
         _ => None,
     }
+}
+
+/// Foreign entry points and function pointers have no Flurry evidence slots.
+/// Check before ABI erasure. Do not descend into a function-valued result or
+/// turn a user error row into an algebraic effect.
+fn check_foreign_result(
+    fcu: &Fcu,
+    unit: AnalUnit,
+    file: fcu::FileId,
+    span: fcu::SourceSpan,
+    mut ty: TermId,
+) -> ElabResult<()> {
+    while let TermData::Computation { effects, result } = fcu.pool.view(ty) {
+        if !effects.is_empty() {
+            return Err(sig_error(
+                fcu,
+                unit,
+                file,
+                span,
+                "C ABI requires an empty effect row; install handlers inside a Flurry wrapper",
+            ));
+        }
+        ty = result;
+    }
+    Ok(())
 }
 
 /// Emit an elaboration error for an invalid signature item and return `Err(ElabError::Failed)`.
