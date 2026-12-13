@@ -1,71 +1,22 @@
 use std.prelude.*;
 
-pub pure fn bit_and32(a: u32, b: u32) -> u32 {
-    builtin.math.bit_and(a, b)
+fn str_as_bytes(text: str) -> &text Slice<u8> {
+    return Slice<u8>.empty() while text.is_empty();
+
+    -- The UTF-8 payload remains readable through the borrowed text view.
+    unsafe { Slice<u8>.from_raw_parts(text.ptr().addr(), text.len()) }
 }
 
-pub pure fn bit_or32(a: u32, b: u32) -> u32 {
-    builtin.math.bit_or(a, b)
+fn read_u32_le(data: Slice<u8>, offset: usize) -> u32 {
+    let bytes = data.slice(offset, offset + 4usize).unwrap();
+
+    -- The checked slice covers exactly one word, with no alignment promise.
+    u32.from_le(unsafe { builtin.mem.raw_read_unaligned(u32, bytes.as_addr()) })
 }
 
-pub pure fn bit_not32(a: u32) -> u32 {
-    builtin.math.bit_xor(a, 0xFFFFFFFFu32)
-}
+fn read_u64_le(data: Slice<u8>, offset: usize) -> u64 {
+    let bytes = data.slice(offset, offset + 8usize).unwrap();
 
-pub pure fn bit_xor32(a: u32, b: u32) -> u32 {
-    builtin.math.bit_xor(a, b)
-}
-
-pub pure fn bit_and64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_and(a, b)
-}
-
-pub pure fn bit_or64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_or(a, b)
-}
-
-pub pure fn bit_not64(a: u64) -> u64 {
-    builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
-}
-
-pub pure fn bit_xor64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_xor(a, b)
-}
-
-pub fn usize_to_u64(n: usize) -> u64 {
-    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
-}
-
-pub fn usize_to_u32_trunc(n: usize) -> u32 {
-    usize_to_u64(n)'bitvec[0..32].as(u32)
-}
-
-pub fn str_as_bytes(text: str) -> &text Slice<u8> {
-    let len = text.len();
-    return Slice<u8>.empty() while len == 0usize;
-    var local_s = text;
-    unsafe {
-        let addr = builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref));
-        Slice<u8>.from_raw_parts(addr, len)
-    }
-}
-
-pub unsafe fn read_u32_le_raw(addr: usize) -> u32 {
-    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr))
-}
-
-pub unsafe fn read_u64_le_raw(addr: usize) -> u64 {
-    u64.from_le(builtin.mem.raw_read_unaligned(u64, addr))
-}
-
-pub fn read_u32_le_slice(data: Slice<u8>, offset: usize) -> u32 {
-    let len = data.len();
-    return 0u32 while offset > len or len - offset < 4usize;
-    unsafe { read_u32_le_raw(data.ref.as_addr().wrapping_add(offset)) }
-}
-
-pub fn read_u64_le_slice(data: Slice<u8>, offset: usize) -> u64 {
-    let len = data.len();
-    return 0u64 while offset > len or len - offset < 8usize;
-    unsafe { read_u64_le_raw(data.ref.as_addr().wrapping_add(offset)) }
+    -- The checked slice covers exactly one word, with no alignment promise.
+    u64.from_le(unsafe { builtin.mem.raw_read_unaligned(u64, bytes.as_addr()) })
 }

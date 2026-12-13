@@ -1,5 +1,6 @@
+use bits.{read_u32_le, str_as_bytes}
+use builtin.math.bit_xor;
 use std.prelude.*;
-use bits.{bit_xor32, read_u32_le_raw, str_as_bytes, usize_to_u32_trunc};
 
 const C1: u32 = 0xCC9E2D51;
 const C2: u32 = 0x1B873593;
@@ -10,13 +11,13 @@ pure fn mix_k1(k: u32) -> u32 {
 }
 
 pure fn mix_block(h: u32, k: u32) -> u32 {
-    bit_xor32(h, mix_k1(k)).rotate_left(13u32).wrapping_mul(5u32).wrapping_add(MIX_N)
+    bit_xor(h, mix_k1(k)).rotate_left(13u32).wrapping_mul(5u32).wrapping_add(MIX_N)
 }
 
 pure fn fmix32(hash: u32) -> u32 {
-    var h = bit_xor32(hash, hash.wrapping_shr(16u32)).wrapping_mul(0x85EBCA6Bu32);
-    h = bit_xor32(h, h.wrapping_shr(13u32)).wrapping_mul(0xC2B2AE35u32);
-    bit_xor32(h, h.wrapping_shr(16u32))
+    var h = bit_xor(hash, hash.wrapping_shr(16u32)).wrapping_mul(0x85EBCA6Bu32);
+    h = bit_xor(h, h.wrapping_shr(13u32)).wrapping_mul(0xC2B2AE35u32);
+    bit_xor(h, h.wrapping_shr(16u32))
 }
 
 pub struct Murmur3_32 {
@@ -30,85 +31,49 @@ derive Clone, Copy, Eq, Debug for Murmur3_32;
 
 impl Murmur3_32 {
     pub fn new(.seed: u32 = 0) -> Self {
-        Murmur3_32 {
-            h1: seed,
-            total_len: 0,
-            tail: Array<u8, 4>.from_repeat(0),
-            tail_len: 0,
-        }
+        Murmur3_32 { h1: seed, total_len: 0, tail: Array<u8, 4>.from_repeat(0), tail_len: 0 }
     }
 
     pub fn reset(*self, .seed: u32 = 0) {
-        self.h1.* = seed;
-        self.total_len.* = 0;
-        self.tail_len.* = 0;
+        self.* = Self.new(.seed = seed);
     }
 
     pub fn update(*self, data: Slice<u8>) {
-        let len = data.len();
-        return while len == 0usize;
-
-        self.total_len.* = self.total_len.*.wrapping_add(usize_to_u32_trunc(len));
-        let base = data.ref.as_addr();
-        var pos: usize = 0usize;
-        var h1 = self.h1.*;
-
-        let tlen = self.tail_len.*;
-        if tlen > 0usize {
-            let need = 4usize - tlen;
-            unsafe {
-                let tail_dst = builtin.mem.ptr_addr(self.tail.as_mut_ptr()).wrapping_add(tlen);
-                if len < need {
-                    builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, len);
-                    self.tail_len.* = tlen + len;
-                    return;
-                }
-                builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, need);
-                let block = read_u32_le_raw(builtin.mem.ptr_addr(self.tail.as_ptr()));
-                h1 = mix_block(h1, block);
+        let n = data.len();
+        self.total_len.* = self.total_len.*.wrapping_add(n.as(u64)'bitvec[0..32].as(u32));
+        var pos = 0usize;
+        let pending = self.tail_len.*;
+        if pending != 0usize {
+            pos = (4usize - pending).min(n);
+            for i in 0usize..pos {
+                self.tail[pending + i].* = data[i].*;
             }
-            self.tail_len.* = 0usize;
-            pos = need;
+            self.tail_len.* = pending + pos;
+            return while self.tail_len.* < 4usize;
+            self.h1.* = mix_block(self.h1.*, u32.from_le_bytes(self.tail.*));
         }
-
-        var cur = base.wrapping_add(pos);
-        let end = base.wrapping_add(len);
-        unsafe {
-            while cur.wrapping_add(4usize) <= end {
-                h1 = mix_block(h1, read_u32_le_raw(cur));
-                cur = cur.wrapping_add(4usize);
-            }
+        var h = self.h1.*;
+        while n - pos >= 4usize {
+            h = mix_block(h, read_u32_le(data, pos));
+            pos += 4usize;
         }
-        self.h1.* = h1;
-
-        let rem = end.wrapping_sub(cur);
-        if rem > 0usize {
-            unsafe {
-                let tail_dst = builtin.mem.ptr_addr(self.tail.as_mut_ptr());
-                builtin.mem.copy_bytes_nonoverlapping(tail_dst, cur, rem);
-            }
-            self.tail_len.* = rem;
+        self.h1.* = h;
+        self.tail_len.* = n - pos;
+        for i in 0usize..(n - pos) {
+            self.tail[i].* = data[pos + i].*;
         }
     }
 
-    pub fn update_str(*self, text: str) {
-        self.update(str_as_bytes(text));
-    }
+    pub fn update_str(*self, text: str) = self.update(str_as_bytes(text));
 
     pub fn finalize(*self) -> u32 {
-        var h = self.h1.*;
-        let tlen = self.tail_len.*;
-        if tlen > 0usize {
-            var k1: u32 = self.tail[0].*.as(u32);
-            if tlen >= 2usize {
-                k1 = bit_xor32(k1, self.tail[1].*.as(u32).wrapping_shl(8u32));
-            }
-            if tlen >= 3usize {
-                k1 = bit_xor32(k1, self.tail[2].*.as(u32).wrapping_shl(16u32));
-            }
-            h = bit_xor32(h, mix_k1(k1));
+        let tail_len = self.tail_len.*;
+        var block = Array<u8, 4>.from_repeat(0u8);
+        for i in 0usize..tail_len {
+            block[i].* = self.tail[i].*;
         }
-        fmix32(bit_xor32(h, self.total_len.*))
+        let h = bit_xor(self.h1.*, mix_k1(u32.from_le_bytes(block)));
+        fmix32(bit_xor(h, self.total_len.*))
     }
 }
 

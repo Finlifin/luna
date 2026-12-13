@@ -1,4 +1,34 @@
-use crc32.{CRC32C_COMPTIME_TABLE, CRC32_IEEE_COMPTIME_TABLE}
+pub const CRC32_IEEE_POLY: u32 = 0xEDB88320;
+pub const CRC32C_POLY: u32 = 0x82F63B78;
+
+pub pure comptime fn comptime_crc32_entry(index: u32, poly: u32) -> u32 {
+    var c = index;
+    var bit: u32 = 0;
+    while bit < 8 {
+        let odd = c % 2 != 0;
+        let half = c / 2;
+        if odd {
+            c = ((half'bitvec and not poly'bitvec) or (not half'bitvec and poly'bitvec)).as(u32);
+        } else {
+            c = half;
+        }
+        bit = bit + 1;
+    }
+    c
+}
+
+pub pure comptime fn comptime_crc32_table(poly: u32) -> meta.List<u32> {
+    var out: meta.List<u32> = [];
+    var i: u32 = 0;
+    while i < 256 {
+        out.append(comptime_crc32_entry(i, poly));
+        i = i + 1;
+    }
+    out
+}
+
+pub const CRC32_IEEE_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32_IEEE_POLY);
+pub const CRC32C_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32C_POLY);
 
 {-
     Each plane advances the preceding CRC by one zero byte. Rows and
