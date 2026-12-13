@@ -174,7 +174,7 @@ impl ColorGenerator {
         for step in 0usize..3usize {
             let i = 2usize - step;
             let delta = (40503usize * (i * 4usize + 1130usize)).as(u16);
-            self.state[i].* +%= delta;
+            self.state[i].* = self.state[i].* +% delta;
             let unit = self.state[i].*.as(f32) / 65535.0f32;
             index += (unit * (1.0f32 - floor) + floor) * scale;
             scale *= 6.0f32;
