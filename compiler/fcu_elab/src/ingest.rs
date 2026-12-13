@@ -1274,6 +1274,22 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.tuple_nf_decl = Some(decl);
         }
+        ("builtin", "Add", DeclKind::Trait) => fcu.protocols.add_trait = Some(decl),
+        ("builtin", "Sub", DeclKind::Trait) => fcu.protocols.sub_trait = Some(decl),
+        ("builtin", "Mul", DeclKind::Trait) => fcu.protocols.mul_trait = Some(decl),
+        ("builtin", "Div", DeclKind::Trait) => fcu.protocols.div_trait = Some(decl),
+        ("builtin", "Rem", DeclKind::Trait) => fcu.protocols.rem_trait = Some(decl),
+        ("builtin", "Lt", DeclKind::Trait) => fcu.protocols.lt_trait = Some(decl),
+        ("builtin", "Gt", DeclKind::Trait) => fcu.protocols.gt_trait = Some(decl),
+        ("builtin", "Ord", DeclKind::Trait) => fcu.protocols.ord_trait = Some(decl),
+        ("meta", "ComptimeAdd", DeclKind::Trait) => fcu.protocols.comptime_add_trait = Some(decl),
+        ("meta", "ComptimeSub", DeclKind::Trait) => fcu.protocols.comptime_sub_trait = Some(decl),
+        ("meta", "ComptimeMul", DeclKind::Trait) => fcu.protocols.comptime_mul_trait = Some(decl),
+        ("meta", "ComptimeDiv", DeclKind::Trait) => fcu.protocols.comptime_div_trait = Some(decl),
+        ("meta", "ComptimeRem", DeclKind::Trait) => fcu.protocols.comptime_rem_trait = Some(decl),
+        ("meta", "ComptimeLt", DeclKind::Trait) => fcu.protocols.comptime_lt_trait = Some(decl),
+        ("meta", "ComptimeGt", DeclKind::Trait) => fcu.protocols.comptime_gt_trait = Some(decl),
+        ("meta", "ComptimeOrd", DeclKind::Trait) => fcu.protocols.comptime_ord_trait = Some(decl),
         ("std", "DefaultAllocator", _) => {
             fcu.protocols.default_allocator_decl = Some(decl);
         }

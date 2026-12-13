@@ -130,23 +130,25 @@ pub(crate) enum ExprContext {
     ReachabilityAnnotation,
 }
 
-fn binary_operator(kind: NodeKind) -> Option<BinOp> {
+fn binary_operator(ast: &ast::Ast, node: NodeIndex, kind: NodeKind) -> Option<BinOp> {
     match kind {
-        NodeKind::AddAdd => Some(BinOp::Concat),
-        NodeKind::Add => Some(BinOp::Add),
-        NodeKind::Sub => Some(BinOp::Sub),
-        NodeKind::Mul => Some(BinOp::Mul),
-        NodeKind::Div => Some(BinOp::Div),
-        NodeKind::Mod => Some(BinOp::Rem),
-        NodeKind::WrappingAdd => Some(BinOp::WrappingAdd),
-        NodeKind::WrappingSub => Some(BinOp::WrappingSub),
-        NodeKind::WrappingMul => Some(BinOp::WrappingMul),
-        NodeKind::WrappingDiv => Some(BinOp::WrappingDiv),
+        NodeKind::Add => Some(BinOp::Add(ast::OpPostfix::EMPTY)),
+        NodeKind::Sub => Some(BinOp::Sub(ast::OpPostfix::EMPTY)),
+        NodeKind::Mul => Some(BinOp::Mul(ast::OpPostfix::EMPTY)),
+        NodeKind::Div => Some(BinOp::Div(ast::OpPostfix::EMPTY)),
+        NodeKind::Mod => Some(BinOp::Rem(ast::OpPostfix::EMPTY)),
+        NodeKind::PostfixAdd => Some(BinOp::Add(ast.decode_op_postfix(node))),
+        NodeKind::PostfixSub => Some(BinOp::Sub(ast.decode_op_postfix(node))),
+        NodeKind::PostfixMul => Some(BinOp::Mul(ast.decode_op_postfix(node))),
+        NodeKind::PostfixDiv => Some(BinOp::Div(ast.decode_op_postfix(node))),
+        NodeKind::PostfixRem => Some(BinOp::Rem(ast.decode_op_postfix(node))),
+        NodeKind::PostfixLt => Some(BinOp::Lt(ast.decode_op_postfix(node))),
+        NodeKind::PostfixGt => Some(BinOp::Gt(ast.decode_op_postfix(node))),
         NodeKind::BoolEq => Some(BinOp::Eq),
         NodeKind::BoolNotEq => Some(BinOp::Ne),
-        NodeKind::BoolGt => Some(BinOp::Gt),
+        NodeKind::BoolGt => Some(BinOp::Gt(ast::OpPostfix::EMPTY)),
         NodeKind::BoolGtEq => Some(BinOp::Ge),
-        NodeKind::BoolLt => Some(BinOp::Lt),
+        NodeKind::BoolLt => Some(BinOp::Lt(ast::OpPostfix::EMPTY)),
         NodeKind::BoolLtEq => Some(BinOp::Le),
         NodeKind::BoolAnd => Some(BinOp::And),
         NodeKind::BoolOr => Some(BinOp::Or),
@@ -227,7 +229,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         self.recursion_depth = depth + 1;
         let out = if depth & 15 == 15 {
             stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-                if binary_operator(kind).is_some()
+                if binary_operator(self.ast, node, kind).is_some()
                     || matches!(kind, NodeKind::Negative | NodeKind::BoolNot)
                 {
                     self.lower_operator_expr(ctx, node)
@@ -235,7 +237,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     self.lower_non_operator_expr(ctx, node)
                 }
             })
-        } else if binary_operator(kind).is_some()
+        } else if binary_operator(self.ast, node, kind).is_some()
             || matches!(kind, NodeKind::Negative | NodeKind::BoolNot)
         {
             self.lower_operator_expr(ctx, node)
@@ -1088,11 +1090,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             | NodeKind::SubAssign
             | NodeKind::MulAssign
             | NodeKind::DivAssign
-            | NodeKind::RemAssign
-            | NodeKind::WrappingAddAssign
-            | NodeKind::WrappingSubAssign
-            | NodeKind::WrappingMulAssign
-            | NodeKind::WrappingDivAssign => {
+            | NodeKind::RemAssign => {
                 self.lower_assign_op_expr(ctx, kind, children[0], children[1], span)
             }
             NodeKind::Assumes => {
@@ -1872,7 +1870,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 Work::Operand(node) => {
                     let (kind, span, children) =
                         self.ast.get_node(node).expect("operator operand AST node");
-                    if let Some(op) = binary_operator(kind) {
+                    if let Some(op) = binary_operator(self.ast, node, kind) {
                         pending.push(Work::Finish(op, span));
                         pending.push(Work::Operand(children[1]));
                         pending.push(Work::Operand(children[0]));
@@ -2443,15 +2441,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         span: Span,
     ) -> Expr<'hir> {
         let op = match kind {
-            NodeKind::AddAssign => BinOp::Add,
-            NodeKind::SubAssign => BinOp::Sub,
-            NodeKind::MulAssign => BinOp::Mul,
-            NodeKind::DivAssign => BinOp::Div,
-            NodeKind::RemAssign => BinOp::Rem,
-            NodeKind::WrappingAddAssign => BinOp::WrappingAdd,
-            NodeKind::WrappingSubAssign => BinOp::WrappingSub,
-            NodeKind::WrappingMulAssign => BinOp::WrappingMul,
-            NodeKind::WrappingDivAssign => BinOp::WrappingDiv,
+            NodeKind::AddAssign => BinOp::Add(ast::OpPostfix::EMPTY),
+            NodeKind::SubAssign => BinOp::Sub(ast::OpPostfix::EMPTY),
+            NodeKind::MulAssign => BinOp::Mul(ast::OpPostfix::EMPTY),
+            NodeKind::DivAssign => BinOp::Div(ast::OpPostfix::EMPTY),
+            NodeKind::RemAssign => BinOp::Rem(ast::OpPostfix::EMPTY),
             _ => unreachable!(),
         };
         let lhs = self.lower_expr(ExprContext::Location, lhs_node);
@@ -3912,7 +3906,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             let rhs = self.arena.alloc_expr(next);
             acc = Expr {
                 hir_id: self.next_hir_id(),
-                kind: ExprKind::Binary(BinOp::Concat, lhs, rhs),
+                kind: ExprKind::Binary(BinOp::Add(ast::OpPostfix::PLUS), lhs, rhs),
                 span,
             };
         }

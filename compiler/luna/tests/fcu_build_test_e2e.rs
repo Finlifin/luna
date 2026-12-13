@@ -360,21 +360,21 @@ comptime fn ct_loop_wrapping() -> u8 {
     var acc: u8 = 200u8;
     var i: u32 = 0;
     while i < 10 {
-        acc +%= 30u8;
+        acc = acc +% 30u8;
         i += 1;
     }
-    acc -%= 250u8;
-    acc *%= 3u8;
-    acc /%= 2u8;
+    acc = acc -% 250u8;
+    acc = acc *% 3u8;
+    acc = acc /% 2u8;
     acc
 }
 
 comptime fn ct_signed_compound() -> i8 {
     var x: i8 = -128i8;
-    x /%= -1i8;
-    x -%= 1i8;
-    x +%= 2i8;
-    x *%= 2i8;
+    x = x /% -1i8;
+    x = x -% 1i8;
+    x = x +% 2i8;
+    x = x *% 2i8;
     x
 }
 
@@ -411,20 +411,20 @@ test wrapping_comptime_and_runtime {
     asserts i128_min /% id_i128(-1i128) == i128_min;
 
     var a: u8 = 250u8;
-    a +%= 10u8;
+    a = a +% 10u8;
     asserts a == 4u8;
-    a -%= 10u8;
+    a = a -% 10u8;
     asserts a == 250u8;
-    a *%= 2u8;
+    a = a *% 2u8;
     asserts a == 244u8;
-    a /%= 4u8;
+    a = a /% 4u8;
     asserts a == 61u8;
 
     var c = Counter { val: 250u8 };
-    c.val +%= 10u8;
+    c.val = c.val +% 10u8;
     asserts c.val == 4u8;
     let p = c.val.ref;
-    p.* -%= 5u8;
+    p.* = p.* -% 5u8;
     asserts c.val == 255u8;
 }
 "#;

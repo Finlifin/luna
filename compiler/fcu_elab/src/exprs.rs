@@ -34,6 +34,7 @@ use fcu_tyres::{
 use pattern_automata::MatchArm as PaMatchArm;
 use semantic_pool::{Primitive, RuntimeAtom, TermData, TermKey, subst_term};
 use smallvec::SmallVec;
+use symbol::OpPostfix;
 
 use crate::cmtt_elab::{
     elaborate_code_pattern_quote, elaborate_code_quote, elaborate_code_splice,
@@ -1265,225 +1266,10 @@ fn elaborate_expr_guarded(
             elaborate_assign_target(exec, elab, file, *lhs, rhs_e, rhs_ty, range)
         }
         OwnedExprKind::AssignOp(op, lhs, rhs) => {
-            let (lhs_e, lhs_ty) = elaborate_expr(exec, elab, file, *lhs, None)?;
-            let (rhs_e, rhs_ty) = elaborate_expr(exec, elab, file, *rhs, Some(lhs_ty))?;
-            check_binary_op_types(exec, elab, *op, lhs_ty, rhs_ty, span)?;
-            let mut bin = emit_binary_op(elab, *op, lhs_e, rhs_e, lhs_ty, range);
-            if elab.in_comptime_block && !elab.control.iter().any(|c| c.is_loop) {
-                if let (Some(lt), Some(rt)) = (
-                    extract_simple_const_term(elab, lhs_e),
-                    extract_simple_const_term(elab, rhs_e),
-                ) {
-                    if let (TermData::ValInt(lbi), TermData::ValInt(rbi)) =
-                        (elab.pool().view(lt), elab.pool().view(rt))
-                    {
-                        let to_i128 = |bi: semantic_pool::BigIntData| -> Option<i128> {
-                            bi.to_i32()
-                                .map(|v| v as i128)
-                                .or_else(|| bi.to_u64().map(|v| v as i128))
-                        };
-                        if let (Some(lv), Some(rv)) = (to_i128(lbi), to_i128(rbi)) {
-                            let folded = match op {
-                                OwnedBinOp::Add | OwnedBinOp::WrappingAdd => lv.checked_add(rv),
-                                OwnedBinOp::Sub | OwnedBinOp::WrappingSub => lv.checked_sub(rv),
-                                OwnedBinOp::Mul | OwnedBinOp::WrappingMul => lv.checked_mul(rv),
-                                OwnedBinOp::Div | OwnedBinOp::WrappingDiv if rv != 0 => {
-                                    lv.checked_div(rv)
-                                }
-                                OwnedBinOp::Rem if rv != 0 => lv.checked_rem(rv),
-                                _ => None,
-                            };
-                            if let Some(fv) = folded {
-                                let bi = semantic_pool::BigIntData::from_i128(fv);
-                                let fterm = if let Some(i32v) = bi.to_i32() {
-                                    elab.pool()
-                                        .intern_term(elab.tid(), &TermKey::ValIntI32(i32v))
-                                } else {
-                                    elab.pool().intern_term(
-                                        elab.tid(),
-                                        &TermKey::ValIntBig {
-                                            negative: bi.negative,
-                                            limbs: &bi.limbs,
-                                        },
-                                    )
-                                };
-                                bin = elab.body.emit_comptime_value(
-                                    TypeRef::from_closed(fterm),
-                                    lhs_ty,
-                                    range,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            elaborate_assign_target(exec, elab, file, *lhs, bin, lhs_ty, range)
+            elaborate_assign_op_expr(exec, elab, file, *op, *lhs, *rhs, span, range)
         }
         OwnedExprKind::Binary(op, lhs, rhs) => {
-            let is_logical = matches!(op, OwnedBinOp::And | OwnedBinOp::Or | OwnedBinOp::Implies);
-            let is_cmp = matches!(
-                op,
-                OwnedBinOp::Eq
-                    | OwnedBinOp::Ne
-                    | OwnedBinOp::Lt
-                    | OwnedBinOp::Gt
-                    | OwnedBinOp::Le
-                    | OwnedBinOp::Ge
-            );
-            let is_unsuffixed_lit = |eid: OwnedExprId| -> bool {
-                matches!(
-                    file.expr(eid).kind,
-                    OwnedExprKind::Lit(OwnedLit::Integer(_) | OwnedLit::Float(_))
-                        | OwnedExprKind::Null
-                )
-            };
-            let lhs_exp = if is_logical {
-                None
-            } else if !is_cmp {
-                expected.filter(|e| {
-                    is_integer_type(elab.pool(), e.core) || is_float_type(elab.pool(), e.core)
-                })
-            } else {
-                None
-            };
-            let (l_e, l_ty, r_e, r_ty) = if !is_logical
-                && lhs_exp.is_none()
-                && is_unsuffixed_lit(*lhs)
-                && !is_unsuffixed_lit(*rhs)
-            {
-                // Bidirectional literal inference (`18446744073709551615 - padding`, `0 < len`):
-                // elaborate `rhs` first so unsuffixed `lhs` adopts `rhs`'s numeric type!
-                let (re, r_ty) = elaborate_expr(exec, elab, file, *rhs, None)?;
-                let (le, lty) = elaborate_expr(exec, elab, file, *lhs, Some(r_ty))?;
-                (le, lty, re, r_ty)
-            } else {
-                let (le, lty) = elaborate_expr(exec, elab, file, *lhs, lhs_exp)?;
-                let lhs_is_bitvec = matches!(
-                    elab.pool().view(lty.core),
-                    TermData::Primitive(Primitive::BitVec(_))
-                );
-                let lhs_is_mem_eff = lty.core == TermId::MEMORY_EFFECT;
-                let r_exp = if *op == OwnedBinOp::Concat && lhs_is_bitvec {
-                    None
-                } else if lhs_is_mem_eff {
-                    Some(TypeRef::from_closed(TermId::MEMORY_EFFECT))
-                } else if is_logical && !lhs_is_bitvec {
-                    Some(TypeRef::from_closed(TermId::BOOL))
-                } else {
-                    Some(lty)
-                };
-                let (re, rty) = elaborate_expr(exec, elab, file, *rhs, r_exp)?;
-                (le, lty, re, rty)
-            };
-            if *op == OwnedBinOp::Or
-                && (l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT)
-            {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2252),
-                    "`MemoryEffect` values cannot be combined with `or`; use `and` to compose memory effects",
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            check_binary_op_types(exec, elab, *op, l_ty, r_ty, span)?;
-            let lhs_is_bitvec = matches!(
-                elab.pool().view(l_ty.core),
-                TermData::Primitive(Primitive::BitVec(_))
-            );
-            let res_ty = if l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT
-            {
-                TypeRef::from_closed(TermId::MEMORY_EFFECT)
-            } else if is_cmp || (is_logical && !lhs_is_bitvec) {
-                TypeRef::from_closed(TermId::BOOL)
-            } else if *op == OwnedBinOp::Concat {
-                match (elab.pool().view(l_ty.core), elab.pool().view(r_ty.core)) {
-                    (
-                        TermData::Primitive(Primitive::BitVec(w1)),
-                        TermData::Primitive(Primitive::BitVec(w2)),
-                    ) => {
-                        let bv_ty = elab.pool().intern_term(
-                            elab.tid(),
-                            &TermKey::Primitive(Primitive::BitVec(w1.saturating_add(w2))),
-                        );
-                        TypeRef::from_closed(bv_ty)
-                    }
-                    _ => l_ty,
-                }
-            } else {
-                l_ty
-            };
-            if matches!(
-                *op,
-                OwnedBinOp::Add
-                    | OwnedBinOp::Sub
-                    | OwnedBinOp::Mul
-                    | OwnedBinOp::Div
-                    | OwnedBinOp::Rem
-            ) {
-                let const_int_val = |body: &BodyIrBuilder, id: ExprId| -> Option<i128> {
-                    match body.expr_view(id) {
-                        body_ir::ExprView::LitI64(v) => Some(v as i128),
-                        body_ir::ExprView::LitU64(v) => Some(v as i128),
-                        _ => None,
-                    }
-                };
-                if let (Some(lv), Some(rv)) = (
-                    const_int_val(&elab.body, l_e),
-                    const_int_val(&elab.body, r_e),
-                ) {
-                    let folded: Option<i128> = match op {
-                        OwnedBinOp::Add => lv.checked_add(rv),
-                        OwnedBinOp::Sub => lv.checked_sub(rv),
-                        OwnedBinOp::Mul => lv.checked_mul(rv),
-                        OwnedBinOp::Div if rv != 0 => lv.checked_div(rv),
-                        OwnedBinOp::Rem if rv != 0 => lv.checked_rem(rv),
-                        _ => None,
-                    };
-                    let ptr_bits = (elab.pt.fcu.target_pointer_bits as u32).clamp(8, 128);
-                    let bounds: Option<(i128, i128)> = match elab.pool().view(res_ty.core) {
-                        TermData::Primitive(Primitive::U8) => Some((0, u8::MAX as i128)),
-                        TermData::Primitive(Primitive::U16) => Some((0, u16::MAX as i128)),
-                        TermData::Primitive(Primitive::U32) => Some((0, u32::MAX as i128)),
-                        TermData::Primitive(Primitive::U64) => Some((0, u64::MAX as i128)),
-                        TermData::Primitive(Primitive::Usize) if ptr_bits < 128 => {
-                            Some((0, ((1u128 << ptr_bits) - 1).min(i128::MAX as u128) as i128))
-                        }
-                        TermData::Primitive(Primitive::I8) => {
-                            Some((i8::MIN as i128, i8::MAX as i128))
-                        }
-                        TermData::Primitive(Primitive::I16) => {
-                            Some((i16::MIN as i128, i16::MAX as i128))
-                        }
-                        TermData::Primitive(Primitive::I32) => {
-                            Some((i32::MIN as i128, i32::MAX as i128))
-                        }
-                        TermData::Primitive(Primitive::I64) => {
-                            Some((i64::MIN as i128, i64::MAX as i128))
-                        }
-                        TermData::Primitive(Primitive::Isize) if ptr_bits < 128 => {
-                            let half = 1i128 << (ptr_bits - 1);
-                            Some((-half, half - 1))
-                        }
-                        _ => None,
-                    };
-                    if let Some((min_v, max_v)) = bounds
-                        && let Some(fv) = folded
-                        && (fv < min_v || fv > max_v)
-                    {
-                        let ty_str = elab.format_type_ref(res_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2238),
-                            format!(
-                                "constant arithmetic result `{fv}` overflows target integer type `{ty_str}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                }
-            }
-            let e = emit_binary_op(elab, *op, l_e, r_e, res_ty, range);
-            Ok((e, res_ty))
+            elaborate_binary_expr(exec, elab, file, *op, *lhs, *rhs, expected, span, range)
         }
         OwnedExprKind::Unary(op, inner) => {
             if *op == OwnedUnOp::Neg {
@@ -4355,15 +4141,11 @@ fn is_comptime_type_or_reflection_cond(
                 || is_comptime_type_or_reflection_cond(file, *r, depth + 1)
         }
         OwnedExprKind::Binary(
-            OwnedBinOp::Eq
-            | OwnedBinOp::Ne
-            | OwnedBinOp::Lt
-            | OwnedBinOp::Le
-            | OwnedBinOp::Gt
-            | OwnedBinOp::Ge,
+            OwnedBinOp::Eq | OwnedBinOp::Ne | OwnedBinOp::Le | OwnedBinOp::Ge,
             _,
             _,
         ) => true,
+        OwnedExprKind::Binary(OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p), _, _) if p.is_empty() => true,
         OwnedExprKind::Application(..) | OwnedExprKind::NFApplication(..) => true,
         _ => false,
     }
@@ -9037,15 +8819,44 @@ fn elaborate_call_expr(
         };
         if let Some((inner_ty_id, trait_expr)) = type_as_trait {
             if let Some(subj_ty) = try_eval_type_receiver(exec, elab, file, inner_ty_id)? {
-                let scope = current_type_scope(elab);
-                if let Ok(trait_ty) = eval_type_expr(exec, elab.pt, file, trait_expr, &scope) {
-                    if let TermData::TraitObject {
-                        interface: trait_decl,
-                        args: trait_args,
-                    } = elab.pool().view(trait_ty)
+                let mut tr_scope = current_type_scope(elab);
+                tr_scope.self_ty = Some(subj_ty);
+                let resolved_trait: Option<(DeclId, SmallVec<[TermId; 4]>)> =
+                    if let Ok(Some((td, ta))) = crate::sigs::eval_trait_application(
+                        exec,
+                        elab.pt,
+                        file,
+                        trait_expr,
+                        &tr_scope,
+                    ) {
+                        if elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(td)
+                            .is_some_and(|m| m.kind == DeclKind::Trait)
+                        {
+                            Some((td, ta.into_iter().collect()))
+                        } else {
+                            None
+                        }
+                    } else if let Ok(trait_ty) =
+                        eval_type_expr(exec, elab.pt, file, trait_expr, &tr_scope)
                     {
-                        let trait_args_vec: SmallVec<[TermId; 4]> =
-                            trait_args.into_iter().collect();
+                        if let TermData::TraitObject {
+                            interface: trait_decl,
+                            args: trait_args,
+                        } = elab.pool().view(trait_ty)
+                        {
+                            Some((trait_decl, trait_args.into_iter().collect()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if let Some((trait_decl, trait_args_vec)) = resolved_trait {
+                    {
                         let query_subj_ty = match elab.pool().view(subj_ty) {
                             TermData::NormalForm { head, sort, args }
                                 if args.len() == 1
@@ -9948,18 +9759,66 @@ fn elaborate_call_expr(
         };
         if let Some((inner_recv_id, trait_expr)) = as_trait_parts {
             let scope = current_type_scope(elab);
-            if let Ok(trait_ty) = eval_type_expr(exec, elab.pt, file, trait_expr, &scope) {
-                if let TermData::TraitObject {
-                    interface: trait_decl,
-                    args: trait_args,
-                } = elab.pool().view(trait_ty)
-                {
-                    let trait_args_vec: SmallVec<[TermId; 4]> = trait_args.into_iter().collect();
-                    let (inner_e, inner_ty) =
-                        elaborate_expr(exec, elab, file, inner_recv_id, None)?;
+            let is_trait_target = crate::sigs::eval_trait_application(
+                exec,
+                elab.pt,
+                file,
+                trait_expr,
+                &scope,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|(td, _)| {
+                elab.pt
+                    .fcu
+                    .decls
+                    .meta(td)
+                    .is_some_and(|m| m.kind == DeclKind::Trait)
+            }) || eval_type_expr(exec, elab.pt, file, trait_expr, &scope)
+                .ok()
+                .is_some_and(|tt| matches!(elab.pool().view(tt), TermData::TraitObject { .. }));
+            if is_trait_target {
+                let (inner_e, inner_ty) = elaborate_expr(exec, elab, file, inner_recv_id, None)?;
+                let mut tr_scope = current_type_scope(elab);
+                tr_scope.self_ty = Some(inner_ty.core);
+                let resolved_trait: Option<(DeclId, SmallVec<[TermId; 4]>)> =
+                    if let Ok(Some((td, ta))) = crate::sigs::eval_trait_application(
+                        exec,
+                        elab.pt,
+                        file,
+                        trait_expr,
+                        &tr_scope,
+                    ) {
+                        Some((td, ta.into_iter().collect()))
+                    } else if let Ok(trait_ty) =
+                        eval_type_expr(exec, elab.pt, file, trait_expr, &tr_scope)
+                    {
+                        if let TermData::TraitObject {
+                            interface: trait_decl,
+                            args: trait_args,
+                        } = elab.pool().view(trait_ty)
+                        {
+                            Some((trait_decl, trait_args.into_iter().collect()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if let Some((trait_decl, mut trait_args_vec)) = resolved_trait {
                     let mut search_ty = inner_ty.core;
                     let mut target_method = None;
                     for _ in 0..4 {
+                        tr_scope.self_ty = Some(search_ty);
+                        if let Ok(Some((_, ta))) = crate::sigs::eval_trait_application(
+                            exec,
+                            elab.pt,
+                            file,
+                            trait_expr,
+                            &tr_scope,
+                        ) {
+                            trait_args_vec = ta.into_iter().collect();
+                        }
                         let search_inf = elab.inf.frozen(TypeRef::from_closed(search_ty));
                         let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                             QueryPhase::Comptime
@@ -17766,53 +17625,15 @@ fn check_binary_op_types(
             !resolve_inherent_members(elab.pt, &elab.inf, ty_inf, sym).is_empty()
                 || find_trait_method_for_receiver(exec, elab, ty_inf, sym).is_some()
         };
-    let op_str = match op {
-        OwnedBinOp::Add => "+",
-        OwnedBinOp::Sub => "-",
-        OwnedBinOp::Mul => "*",
-        OwnedBinOp::Div => "/",
-        OwnedBinOp::Rem => "%",
-        OwnedBinOp::WrappingAdd => "+%",
-        OwnedBinOp::WrappingSub => "-%",
-        OwnedBinOp::WrappingMul => "*%",
-        OwnedBinOp::WrappingDiv => "/%",
-        OwnedBinOp::Lt => "<",
-        OwnedBinOp::Le => "<=",
-        OwnedBinOp::Gt => ">",
-        OwnedBinOp::Ge => ">=",
-        OwnedBinOp::Eq => "==",
-        OwnedBinOp::Ne => "!=",
-        OwnedBinOp::And => "and",
-        OwnedBinOp::Or => "or",
-        OwnedBinOp::Implies => "implies",
-        OwnedBinOp::Concat => "++",
-    };
+    let op_str = format_owned_binop(op);
     match op {
-        OwnedBinOp::WrappingAdd
-        | OwnedBinOp::WrappingSub
-        | OwnedBinOp::WrappingMul
-        | OwnedBinOp::WrappingDiv => {
-            let is_fixed_width_int = |t: TermId| -> bool {
-                matches!(
-                    elab.pool().view(t),
-                    TermData::Primitive(
-                        Primitive::I8
-                            | Primitive::I16
-                            | Primitive::I32
-                            | Primitive::I64
-                            | Primitive::I128
-                            | Primitive::Isize
-                            | Primitive::U8
-                            | Primitive::U16
-                            | Primitive::U32
-                            | Primitive::U64
-                            | Primitive::U128
-                            | Primitive::Usize
-                    )
-                )
-            };
-            let lhs_ok = is_unresolved(elab.pool(), l_ty.core) || is_fixed_width_int(l_ty.core);
-            let rhs_ok = is_unresolved(elab.pool(), r_ty.core) || is_fixed_width_int(r_ty.core);
+        OwnedBinOp::Add(p) | OwnedBinOp::Sub(p) | OwnedBinOp::Mul(p) | OwnedBinOp::Div(p)
+            if p == OpPostfix::PERCENT =>
+        {
+            let lhs_ok =
+                is_unresolved(elab.pool(), l_ty.core) || is_fixed_width_int_term(elab.pool(), l_ty.core);
+            let rhs_ok =
+                is_unresolved(elab.pool(), r_ty.core) || is_fixed_width_int_term(elab.pool(), r_ty.core);
             if !lhs_ok || !rhs_ok {
                 let l_str = elab.format_type_ref(l_ty);
                 let r_str = elab.format_type_ref(r_ty);
@@ -17829,13 +17650,19 @@ fn check_binary_op_types(
                 unify_expected(elab, r_ty, l_ty, span)?;
             }
         }
-        OwnedBinOp::Add | OwnedBinOp::Sub | OwnedBinOp::Mul | OwnedBinOp::Div | OwnedBinOp::Rem => {
+        OwnedBinOp::Add(p)
+        | OwnedBinOp::Sub(p)
+        | OwnedBinOp::Mul(p)
+        | OwnedBinOp::Div(p)
+        | OwnedBinOp::Rem(p)
+            if p.is_empty() =>
+        {
             let op_method = match op {
-                OwnedBinOp::Add => "add",
-                OwnedBinOp::Sub => "sub",
-                OwnedBinOp::Mul => "mul",
-                OwnedBinOp::Div => "div",
-                OwnedBinOp::Rem => "rem",
+                OwnedBinOp::Add(_) => "add",
+                OwnedBinOp::Sub(_) => "sub",
+                OwnedBinOp::Mul(_) => "mul",
+                OwnedBinOp::Div(_) => "div",
+                OwnedBinOp::Rem(_) => "rem",
                 _ => unreachable!(),
             };
             let generic_param_lacks_arith = |elab: &mut UnitElab<'_, '_, '_>, ty: TermId| -> bool {
@@ -17849,33 +17676,7 @@ fn check_binary_op_types(
                     return false;
                 }
                 // Allow if PTC refines `ty` to any concrete numeric type (`inline if T == u32`, etc.).
-                let numeric_prims = [
-                    TermId::I8,
-                    TermId::I16,
-                    TermId::I32,
-                    TermId::I64,
-                    TermId::I128,
-                    TermId::ISIZE,
-                    TermId::U8,
-                    TermId::U16,
-                    TermId::U32,
-                    TermId::U64,
-                    TermId::U128,
-                    TermId::USIZE,
-                    TermId::F32,
-                    TermId::F64,
-                ];
-                if numeric_prims.iter().any(|&np| {
-                    use fcu_tyres::PtcOracle;
-                    let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                    let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
-                    let mut budget = TyBudget::default();
-                    adapter.prove_type_eq(
-                        TypeRef::from_closed(ty),
-                        TypeRef::from_closed(np),
-                        &mut budget,
-                    ) == fcu_tyres::PtcDecision::Valid
-                }) {
+                if is_ptc_refined_numeric_prim(elab, ty) {
                     return false;
                 }
                 // Allow if any lexical trait capability on `ty` declares `op_method` or is a numeric trait.
@@ -17927,7 +17728,29 @@ fn check_binary_op_types(
                 unify_expected(elab, r_ty, l_ty, span)?;
             }
         }
-        OwnedBinOp::Lt | OwnedBinOp::Le | OwnedBinOp::Gt | OwnedBinOp::Ge => {
+        OwnedBinOp::Le | OwnedBinOp::Ge => {
+            let lhs_bad = is_always_non_numeric(elab.pool(), l_ty.core, true)
+                || !nominal_has_op_impl(elab, l_ty.core, "cmp");
+            let rhs_bad = is_always_non_numeric(elab.pool(), r_ty.core, true)
+                || (matches!(elab.pool().view(r_ty.core), TermData::Nominal { .. })
+                    && !matches!(elab.pool().view(l_ty.core), TermData::Nominal { .. }));
+            if lhs_bad || rhs_bad {
+                let l_str = elab.format_type_ref(l_ty);
+                let r_str = elab.format_type_ref(r_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2269),
+                    format!(
+                        "comparison operator `{op_str}` cannot be applied to `{l_str}` and `{r_str}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            if !is_unresolved(elab.pool(), l_ty.core) && !is_unresolved(elab.pool(), r_ty.core) {
+                unify_expected(elab, r_ty, l_ty, span)?;
+            }
+        }
+        OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p) if p.is_empty() => {
             let lhs_bad = is_always_non_numeric(elab.pool(), l_ty.core, true)
                 || !nominal_has_op_impl(elab, l_ty.core, "cmp");
             let rhs_bad = is_always_non_numeric(elab.pool(), r_ty.core, true)
@@ -17978,9 +17801,663 @@ fn check_binary_op_types(
                 }
             }
         }
-        _ => {}
+        OwnedBinOp::Add(p) if p == OpPostfix::PLUS => {}
+        OwnedBinOp::And | OwnedBinOp::Or | OwnedBinOp::Implies => {}
+        _ => {
+            let l_str = elab.format_type_ref(l_ty);
+            let r_str = elab.format_type_ref(r_ty);
+            let diag = elab.emit_error(
+                span,
+                Some(2269),
+                format!(
+                    "binary operator `{op_str}` cannot be applied to `{l_str}` and `{r_str}`"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
     }
     Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn elaborate_assign_op_expr(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    op: OwnedBinOp,
+    lhs: OwnedExprId,
+    rhs: OwnedExprId,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let (lhs_e, lhs_ty) = elaborate_expr(exec, elab, file, lhs, None)?;
+    let r_exp = if is_integer_type(elab.pool(), lhs_ty.core)
+        || is_float_type(elab.pool(), lhs_ty.core)
+        || matches!(
+            elab.pool().view(lhs_ty.core),
+            TermData::Rigid { .. } | TermData::Bound { .. }
+        ) {
+        Some(lhs_ty)
+    } else {
+        None
+    };
+    let (rhs_e, rhs_ty) = elaborate_expr(exec, elab, file, rhs, r_exp)?;
+    let lhs_is_prim_num = is_integer_type(elab.pool(), lhs_ty.core)
+        || is_float_type(elab.pool(), lhs_ty.core)
+        || is_unresolved_binop_term(elab.pool(), lhs_ty.core);
+    let rhs_is_prim_num = is_integer_type(elab.pool(), rhs_ty.core)
+        || is_float_type(elab.pool(), rhs_ty.core)
+        || is_unresolved_binop_term(elab.pool(), rhs_ty.core);
+    let mut bin = if lhs_is_prim_num && rhs_is_prim_num {
+        check_binary_op_types(exec, elab, op, lhs_ty, rhs_ty, span)?;
+        emit_binary_op(elab, op, lhs_e, rhs_e, lhs_ty, range)
+    } else if let Some((call_e, _call_ty)) = try_elaborate_binary_op_via_protocol(
+        exec,
+        elab,
+        file,
+        op,
+        lhs_e,
+        lhs_ty,
+        rhs_e,
+        rhs_ty,
+        Some(lhs_ty),
+        span,
+        range,
+    )? {
+        call_e
+    } else {
+        check_binary_op_types(exec, elab, op, lhs_ty, rhs_ty, span)?;
+        emit_binary_op(elab, op, lhs_e, rhs_e, lhs_ty, range)
+    };
+    if elab.in_comptime_block && !elab.control.iter().any(|c| c.is_loop) {
+        if let (Some(lt), Some(rt)) = (
+            extract_simple_const_term(elab, lhs_e),
+            extract_simple_const_term(elab, rhs_e),
+        ) {
+            if let (TermData::ValInt(lbi), TermData::ValInt(rbi)) =
+                (elab.pool().view(lt), elab.pool().view(rt))
+            {
+                let to_i128 = |bi: semantic_pool::BigIntData| -> Option<i128> {
+                    bi.to_i32()
+                        .map(|v| v as i128)
+                        .or_else(|| bi.to_u64().map(|v| v as i128))
+                };
+                if let (Some(lv), Some(rv)) = (to_i128(lbi), to_i128(rbi)) {
+                    let folded = match op {
+                        OwnedBinOp::Add(p) if p.is_empty() => lv.checked_add(rv),
+                        OwnedBinOp::Sub(p) if p.is_empty() => lv.checked_sub(rv),
+                        OwnedBinOp::Mul(p) if p.is_empty() => lv.checked_mul(rv),
+                        OwnedBinOp::Div(p) if p.is_empty() && rv != 0 => lv.checked_div(rv),
+                        OwnedBinOp::Rem(p) if p.is_empty() && rv != 0 => lv.checked_rem(rv),
+                        _ => None,
+                    };
+                    if let Some(fv) = folded {
+                        let bi = semantic_pool::BigIntData::from_i128(fv);
+                        let fterm = if let Some(i32v) = bi.to_i32() {
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::ValIntI32(i32v))
+                        } else {
+                            elab.pool().intern_term(
+                                elab.tid(),
+                                &TermKey::ValIntBig {
+                                    negative: bi.negative,
+                                    limbs: &bi.limbs,
+                                },
+                            )
+                        };
+                        bin = elab.body.emit_comptime_value(
+                            TypeRef::from_closed(fterm),
+                            lhs_ty,
+                            range,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    elaborate_assign_target(exec, elab, file, lhs, bin, lhs_ty, range)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn elaborate_binary_expr(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    op: OwnedBinOp,
+    lhs: OwnedExprId,
+    rhs: OwnedExprId,
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let is_logical = matches!(op, OwnedBinOp::And | OwnedBinOp::Or | OwnedBinOp::Implies);
+    let is_cmp = matches!(
+        op,
+        OwnedBinOp::Eq | OwnedBinOp::Ne | OwnedBinOp::Le | OwnedBinOp::Ge
+    ) || matches!(op, OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p) if p.is_empty());
+    let is_shift_or_rotate = matches!(
+        op,
+        OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p)
+            if matches!(p, OpPostfix::LT | OpPostfix::LT_LT | OpPostfix::GT | OpPostfix::GT_GT)
+    );
+    let is_concat = matches!(op, OwnedBinOp::Add(p) if p == OpPostfix::PLUS);
+    let is_same_type_arith = matches!(
+        op,
+        OwnedBinOp::Add(p)
+            | OwnedBinOp::Sub(p)
+            | OwnedBinOp::Mul(p)
+            | OwnedBinOp::Div(p)
+            | OwnedBinOp::Rem(p)
+            if p.is_empty() || p == OpPostfix::PERCENT || p == OpPostfix::PIPE
+    );
+    let is_unsuffixed_lit = |eid: OwnedExprId| -> bool {
+        matches!(
+            file.expr(eid).kind,
+            OwnedExprKind::Lit(OwnedLit::Integer(_) | OwnedLit::Float(_)) | OwnedExprKind::Null
+        )
+    };
+    let lhs_exp = if is_logical || is_cmp {
+        None
+    } else if is_same_type_arith || is_shift_or_rotate {
+        expected.filter(|e| {
+            is_integer_type(elab.pool(), e.core) || is_float_type(elab.pool(), e.core)
+        })
+    } else {
+        None
+    };
+    let (l_e, l_ty, r_e, r_ty) = if (is_cmp || is_same_type_arith)
+        && !is_logical
+        && lhs_exp.is_none()
+        && is_unsuffixed_lit(lhs)
+        && !is_unsuffixed_lit(rhs)
+    {
+        let (re, r_ty) = elaborate_expr(exec, elab, file, rhs, None)?;
+        let (le, lty) = elaborate_expr(exec, elab, file, lhs, Some(r_ty))?;
+        (le, lty, re, r_ty)
+    } else {
+        let (le, lty) = elaborate_expr(exec, elab, file, lhs, lhs_exp)?;
+        let lhs_is_bitvec = matches!(
+            elab.pool().view(lty.core),
+            TermData::Primitive(Primitive::BitVec(_))
+        );
+        let lhs_is_mem_eff = lty.core == TermId::MEMORY_EFFECT;
+        let r_exp = if is_concat && lhs_is_bitvec {
+            None
+        } else if lhs_is_mem_eff {
+            Some(TypeRef::from_closed(TermId::MEMORY_EFFECT))
+        } else if is_logical && !lhs_is_bitvec {
+            Some(TypeRef::from_closed(TermId::BOOL))
+        } else if is_shift_or_rotate && (is_integer_type(elab.pool(), lty.core) || lhs_is_bitvec)
+        {
+            Some(TypeRef::from_closed(TermId::U32))
+        } else if is_cmp
+            || (is_same_type_arith
+                && (is_integer_type(elab.pool(), lty.core)
+                    || is_float_type(elab.pool(), lty.core)
+                    || matches!(
+                        elab.pool().view(lty.core),
+                        TermData::Rigid { .. } | TermData::Bound { .. }
+                    )))
+        {
+            Some(lty)
+        } else {
+            None
+        };
+        let (re, rty) = elaborate_expr(exec, elab, file, rhs, r_exp)?;
+        (le, lty, re, rty)
+    };
+    if op == OwnedBinOp::Or
+        && (l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT)
+    {
+        let diag = elab.emit_error(
+            span,
+            Some(2252),
+            "`MemoryEffect` values cannot be combined with `or`; use `and` to compose memory effects",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    let in_comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+    let lhs_is_bitvec = matches!(
+        elab.pool().view(l_ty.core),
+        TermData::Primitive(Primitive::BitVec(_))
+    );
+    let rhs_is_bitvec = matches!(
+        elab.pool().view(r_ty.core),
+        TermData::Primitive(Primitive::BitVec(_))
+    );
+    let lhs_is_prim_num = is_integer_type(elab.pool(), l_ty.core)
+        || is_float_type(elab.pool(), l_ty.core)
+        || is_unresolved_binop_term(elab.pool(), l_ty.core);
+    let rhs_is_prim_num = is_integer_type(elab.pool(), r_ty.core)
+        || is_float_type(elab.pool(), r_ty.core)
+        || is_unresolved_binop_term(elab.pool(), r_ty.core);
+    let lhs_is_fixed_int = is_fixed_width_int_term(elab.pool(), l_ty.core)
+        || is_unresolved_binop_term(elab.pool(), l_ty.core);
+    let rhs_is_fixed_int = is_fixed_width_int_term(elab.pool(), r_ty.core)
+        || is_unresolved_binop_term(elab.pool(), r_ty.core);
+    let is_comptime_fallback_concat =
+        is_concat && in_comptime && elab.pt.fcu.protocols.comptime_add_trait.is_none();
+    let is_plain_arith = matches!(
+        op,
+        OwnedBinOp::Add(p)
+            | OwnedBinOp::Sub(p)
+            | OwnedBinOp::Mul(p)
+            | OwnedBinOp::Div(p)
+            | OwnedBinOp::Rem(p)
+            if p.is_empty()
+    );
+    let is_wrapping_arith = matches!(
+        op,
+        OwnedBinOp::Add(p)
+            | OwnedBinOp::Sub(p)
+            | OwnedBinOp::Mul(p)
+            | OwnedBinOp::Div(p)
+            if p == OpPostfix::PERCENT
+    );
+    let use_fast_path = is_logical
+        || is_cmp
+        || (is_plain_arith && lhs_is_prim_num && rhs_is_prim_num)
+        || (is_wrapping_arith && lhs_is_fixed_int && rhs_is_fixed_int)
+        || (is_concat && ((lhs_is_bitvec && rhs_is_bitvec) || is_comptime_fallback_concat));
+
+    if !use_fast_path {
+        if let Some(res) = try_elaborate_binary_op_via_protocol(
+            exec, elab, file, op, l_e, l_ty, r_e, r_ty, expected, span, range,
+        )? {
+            return Ok(res);
+        }
+    }
+
+    check_binary_op_types(exec, elab, op, l_ty, r_ty, span)?;
+    let res_ty = if l_ty.core == TermId::MEMORY_EFFECT || r_ty.core == TermId::MEMORY_EFFECT {
+        TypeRef::from_closed(TermId::MEMORY_EFFECT)
+    } else if is_cmp || (is_logical && !lhs_is_bitvec) {
+        TypeRef::from_closed(TermId::BOOL)
+    } else if is_concat {
+        match (elab.pool().view(l_ty.core), elab.pool().view(r_ty.core)) {
+            (
+                TermData::Primitive(Primitive::BitVec(w1)),
+                TermData::Primitive(Primitive::BitVec(w2)),
+            ) => {
+                let bv_ty = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Primitive(Primitive::BitVec(w1.saturating_add(w2))),
+                );
+                TypeRef::from_closed(bv_ty)
+            }
+            _ => l_ty,
+        }
+    } else {
+        l_ty
+    };
+    if is_plain_arith {
+        let const_int_val = |body: &BodyIrBuilder, id: ExprId| -> Option<i128> {
+            match body.expr_view(id) {
+                body_ir::ExprView::LitI64(v) => Some(v as i128),
+                body_ir::ExprView::LitU64(v) => Some(v as i128),
+                _ => None,
+            }
+        };
+        if let (Some(lv), Some(rv)) = (
+            const_int_val(&elab.body, l_e),
+            const_int_val(&elab.body, r_e),
+        ) {
+            let folded: Option<i128> = match op {
+                OwnedBinOp::Add(_) => lv.checked_add(rv),
+                OwnedBinOp::Sub(_) => lv.checked_sub(rv),
+                OwnedBinOp::Mul(_) => lv.checked_mul(rv),
+                OwnedBinOp::Div(_) if rv != 0 => lv.checked_div(rv),
+                OwnedBinOp::Rem(_) if rv != 0 => lv.checked_rem(rv),
+                _ => None,
+            };
+            let ptr_bits = (elab.pt.fcu.target_pointer_bits as u32).clamp(8, 128);
+            let bounds: Option<(i128, i128)> = match elab.pool().view(res_ty.core) {
+                TermData::Primitive(Primitive::U8) => Some((0, u8::MAX as i128)),
+                TermData::Primitive(Primitive::U16) => Some((0, u16::MAX as i128)),
+                TermData::Primitive(Primitive::U32) => Some((0, u32::MAX as i128)),
+                TermData::Primitive(Primitive::U64) => Some((0, u64::MAX as i128)),
+                TermData::Primitive(Primitive::Usize) if ptr_bits < 128 => {
+                    Some((0, ((1u128 << ptr_bits) - 1).min(i128::MAX as u128) as i128))
+                }
+                TermData::Primitive(Primitive::I8) => Some((i8::MIN as i128, i8::MAX as i128)),
+                TermData::Primitive(Primitive::I16) => Some((i16::MIN as i128, i16::MAX as i128)),
+                TermData::Primitive(Primitive::I32) => Some((i32::MIN as i128, i32::MAX as i128)),
+                TermData::Primitive(Primitive::I64) => Some((i64::MIN as i128, i64::MAX as i128)),
+                TermData::Primitive(Primitive::Isize) if ptr_bits < 128 => {
+                    let half = 1i128 << (ptr_bits - 1);
+                    Some((-half, half - 1))
+                }
+                _ => None,
+            };
+            if let Some((min_v, max_v)) = bounds
+                && let Some(fv) = folded
+                && (fv < min_v || fv > max_v)
+            {
+                let ty_str = elab.format_type_ref(res_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2238),
+                    format!(
+                        "constant arithmetic result `{fv}` overflows target integer type `{ty_str}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+    let e = emit_binary_op(elab, op, l_e, r_e, res_ty, range);
+    Ok((e, res_ty))
+}
+
+fn format_owned_binop(op: OwnedBinOp) -> String {
+    match op {
+        OwnedBinOp::Add(p) => format!("+{p}"),
+        OwnedBinOp::Sub(p) => format!("-{p}"),
+        OwnedBinOp::Mul(p) => format!("*{p}"),
+        OwnedBinOp::Div(p) => format!("/{p}"),
+        OwnedBinOp::Rem(p) => format!("%{p}"),
+        OwnedBinOp::Lt(p) => format!("<{p}"),
+        OwnedBinOp::Gt(p) => format!(">{p}"),
+        OwnedBinOp::Le => "<=".to_string(),
+        OwnedBinOp::Ge => ">=".to_string(),
+        OwnedBinOp::Eq => "==".to_string(),
+        OwnedBinOp::Ne => "!=".to_string(),
+        OwnedBinOp::And => "and".to_string(),
+        OwnedBinOp::Or => "or".to_string(),
+        OwnedBinOp::Implies => "implies".to_string(),
+    }
+}
+
+fn is_unresolved_binop_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bool {
+    t == TermId::ANY_TYPE
+        || matches!(
+            pool.view(t),
+            TermData::Primitive(Primitive::Integer | Primitive::Float | Primitive::Object)
+        )
+}
+
+fn is_fixed_width_int_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bool {
+    matches!(
+        pool.view(t),
+        TermData::Primitive(
+            Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::I128
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::U128
+                | Primitive::Usize
+        )
+    )
+}
+
+fn is_ptc_refined_numeric_prim(elab: &mut UnitElab<'_, '_, '_>, ty: TermId) -> bool {
+    let numeric_prims = [
+        TermId::I8,
+        TermId::I16,
+        TermId::I32,
+        TermId::I64,
+        TermId::I128,
+        TermId::ISIZE,
+        TermId::U8,
+        TermId::U16,
+        TermId::U32,
+        TermId::U64,
+        TermId::U128,
+        TermId::USIZE,
+        TermId::F32,
+        TermId::F64,
+    ];
+    numeric_prims.iter().any(|&np| {
+        use fcu_tyres::PtcOracle;
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let mut budget = TyBudget::default();
+        adapter.prove_type_eq(
+            TypeRef::from_closed(ty),
+            TypeRef::from_closed(np),
+            &mut budget,
+        ) == fcu_tyres::PtcDecision::Valid
+    })
+}
+
+fn operator_protocol_for_binop(
+    fcu: &fcu::Fcu,
+    op: OwnedBinOp,
+    in_comptime: bool,
+) -> Option<(DeclId, &'static str, OpPostfix)> {
+    let p = &fcu.protocols;
+    let pick = |rt: Option<DeclId>, ct: Option<DeclId>| -> Option<DeclId> {
+        if in_comptime { ct } else { rt }
+    };
+    match op {
+        OwnedBinOp::Add(pf) => pick(p.add_trait, p.comptime_add_trait).map(|d| (d, "add", pf)),
+        OwnedBinOp::Sub(pf) => pick(p.sub_trait, p.comptime_sub_trait).map(|d| (d, "sub", pf)),
+        OwnedBinOp::Mul(pf) => pick(p.mul_trait, p.comptime_mul_trait).map(|d| (d, "mul", pf)),
+        OwnedBinOp::Div(pf) => pick(p.div_trait, p.comptime_div_trait).map(|d| (d, "div", pf)),
+        OwnedBinOp::Rem(pf) => pick(p.rem_trait, p.comptime_rem_trait).map(|d| (d, "rem", pf)),
+        OwnedBinOp::Lt(pf) if !pf.is_empty() => {
+            pick(p.lt_trait, p.comptime_lt_trait).map(|d| (d, "lt", pf))
+        }
+        OwnedBinOp::Gt(pf) if !pf.is_empty() => {
+            pick(p.gt_trait, p.comptime_gt_trait).map(|d| (d, "gt", pf))
+        }
+        _ => None,
+    }
+}
+
+/// Elaborate a separated binary operator (with optional postfix) via its protocol trait
+/// (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Lt`, `Gt`, or their `Comptime*` counterparts).
+///
+/// Returns `Ok(Some((expr, ty)))` when dispatched through the protocol trait, `Ok(None)` when
+/// the caller should fall back to built-in numeric lowering (e.g., no-sysroot tests or PTC-refined
+/// generic primitives with plain arithmetic), or `Err(...)` when the operator is definitively
+/// unsupported for the operand types.
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_binary_op_via_protocol(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    op: OwnedBinOp,
+    l_e: ExprId,
+    l_ty: TypeRef,
+    r_e: ExprId,
+    r_ty: TypeRef,
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<Option<(ExprId, TypeRef)>> {
+    let in_comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+    let Some((trait_decl, method_name, postfix)) =
+        operator_protocol_for_binop(elab.pt.fcu, op, in_comptime)
+    else {
+        return Ok(None);
+    };
+
+    // For plain empty-postfix arithmetic on a generic parameter that PTC proves equal to a
+    // concrete numeric primitive (`inline if T == i32 { a + b }`), allow the primitive fast path.
+    if postfix.is_empty()
+        && matches!(
+            elab.pool().view(l_ty.core),
+            TermData::Rigid { .. } | TermData::Bound { .. }
+        )
+        && is_ptc_refined_numeric_prim(elab, l_ty.core)
+    {
+        return Ok(None);
+    }
+
+    let phase = if in_comptime {
+        QueryPhase::Comptime
+    } else {
+        QueryPhase::Runtime
+    };
+    let postfix_sym = elab.intern_sym(postfix.as_str());
+    let postfix_term = elab
+        .pool()
+        .intern_term(elab.tid(), &TermKey::ValString(postfix_sym));
+    let trait_args_vec: SmallVec<[TermId; 4]> = smallvec::smallvec![r_ty.core, postfix_term];
+    let subj_inf = elab.inf.frozen(l_ty);
+    let trait_args_inf: SmallVec<[semantic_pool::InferTermId; 4]> = trait_args_vec
+        .iter()
+        .map(|&t| elab.inf.frozen(TypeRef::from_closed(t)))
+        .collect();
+    let method_sym = elab.intern_sym(method_name);
+
+    let sel = {
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let mut budget = TyBudget::default();
+        select_impl_driving(
+            elab.pt,
+            exec,
+            &mut elab.inf,
+            &qctx,
+            &elab.capabilities,
+            trait_decl,
+            subj_inf,
+            &trait_args_inf,
+            phase,
+            &mut ptc_adapter,
+            &mut budget,
+        )
+    };
+
+    if let ImplSelection::Selected(s) = sel {
+        if let Ok(hdr) = elab.pt.ensure_impl_header(s.impl_decl, exec) {
+            let methods = decode_decl_slice(elab.pool(), hdr.methods);
+            if let Some(method_decl) = methods.into_iter().find(|&m_decl| {
+                elab.pt
+                    .fcu
+                    .decls
+                    .meta(m_decl)
+                    .is_some_and(|m| m.name == method_sym)
+            }) {
+                let subst_args: SmallVec<[TermId; 8]> =
+                    s.subst_args.iter().map(|tr| tr.core).collect();
+                let (adapted_l, adapted_l_ty) =
+                    adapt_method_receiver(exec, elab, method_decl, l_e, l_ty, range);
+                let call = finish_decl_call_full(
+                    exec,
+                    elab,
+                    file,
+                    method_decl,
+                    vec![(adapted_l, adapted_l_ty), (r_e, r_ty)],
+                    &[],
+                    &[],
+                    &subst_args,
+                    &[],
+                    &[],
+                    expected,
+                    Some(l_ty.core),
+                    span,
+                )?;
+                return Ok(Some(call));
+            }
+        }
+    }
+
+    // Generic / trait-object subject: discharge the trait goal against lexical capabilities
+    // and emit a `TraitMethod` call for downstream monomorphization.
+    let is_generic_or_dyn = matches!(
+        elab.pool().view(l_ty.core),
+        TermData::Rigid { .. } | TermData::Bound { .. } | TermData::TraitObject { .. }
+    );
+    if is_generic_or_dyn {
+        let outcome = {
+            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+            let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+            let mut budget = TyBudget::default();
+            let goal = fcu_tyres::TraitGoal::new(l_ty, trait_decl, trait_args_vec.clone(), phase);
+            fcu_tyres::discharge_trait_goal(
+                elab.pt,
+                Some(exec),
+                &qctx,
+                &elab.capabilities,
+                &goal,
+                &mut adapter,
+                &mut budget,
+            )
+        };
+        if !matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+            if let Some(method_decl) =
+                find_member_in_trait_hierarchy(exec, elab.pt, trait_decl, method_sym, 0)
+            {
+                let (adapted_l, adapted_l_ty) =
+                    adapt_method_receiver(exec, elab, method_decl, l_e, l_ty, range);
+                let call = finish_decl_call_full(
+                    exec,
+                    elab,
+                    file,
+                    method_decl,
+                    vec![(adapted_l, adapted_l_ty), (r_e, r_ty)],
+                    &trait_args_vec,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    expected,
+                    Some(l_ty.core),
+                    span,
+                )?;
+                return Ok(Some(call));
+            }
+        }
+        // Preserve plain arithmetic fallback for generic bounds on non-protocol numeric traits
+        // (e.g., user/std `Numeric`, `Integer`, `Float`, `Signed`, `Unsigned`).
+        if postfix.is_empty() {
+            return Ok(None);
+        }
+    }
+
+    // Plain empty-postfix arithmetic on unresolved/error types falls through cleanly.
+    if postfix.is_empty()
+        && (is_unresolved_binop_term(elab.pool(), l_ty.core)
+            || is_unresolved_binop_term(elab.pool(), r_ty.core))
+    {
+        return Ok(None);
+    }
+
+    let op_str = format_owned_binop(op);
+    let l_str = elab.format_type_ref(l_ty);
+    let r_str = elab.format_type_ref(r_ty);
+    let trait_name = elab
+        .pt
+        .fcu
+        .decls
+        .meta(trait_decl)
+        .map(|m| elab.pool().sym_str(m.name).to_string())
+        .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+    let trait_desc = if postfix.is_empty() {
+        if l_ty.core == r_ty.core {
+            trait_name
+        } else {
+            format!("{trait_name}<.Rhs = {r_str}>")
+        }
+    } else if l_ty.core == r_ty.core {
+        format!("{trait_name}<.postfix = \"{}\">", postfix.as_str())
+    } else {
+        format!(
+            "{trait_name}<.Rhs = {r_str}, .postfix = \"{}\">",
+            postfix.as_str()
+        )
+    };
+    let diag = elab.emit_error(
+        span,
+        Some(2269),
+        format!(
+            "binary operator `{op_str}` cannot be applied to `{l_str}` and `{r_str}`: `{l_str}` does not implement `{trait_desc}`"
+        ),
+    );
+    Err(ElabError::Failed(diag))
 }
 
 fn emit_binary_op(
@@ -17993,11 +18470,11 @@ fn emit_binary_op(
 ) -> ExprId {
     if is_float_type(elab.pool(), elab.body.expr_ty(lhs).core) {
         let fop = match op {
-            OwnedBinOp::Add => Some(FloatOp::Add),
-            OwnedBinOp::Sub => Some(FloatOp::Subtract),
-            OwnedBinOp::Mul => Some(FloatOp::Multiply),
-            OwnedBinOp::Div => Some(FloatOp::Divide),
-            OwnedBinOp::Rem => Some(FloatOp::Remainder),
+            OwnedBinOp::Add(p) if p.is_empty() => Some(FloatOp::Add),
+            OwnedBinOp::Sub(p) if p.is_empty() => Some(FloatOp::Subtract),
+            OwnedBinOp::Mul(p) if p.is_empty() => Some(FloatOp::Multiply),
+            OwnedBinOp::Div(p) if p.is_empty() => Some(FloatOp::Divide),
+            OwnedBinOp::Rem(p) if p.is_empty() => Some(FloatOp::Remainder),
             _ => None,
         };
         if let Some(fop) = fop {
@@ -18005,63 +18482,39 @@ fn emit_binary_op(
         }
     }
     match op {
-        OwnedBinOp::Add => elab
+        OwnedBinOp::Add(p) if p.is_empty() => elab
             .body
             .emit_int_binary(IntegerOp::Add, lhs, rhs, ty, range),
-        OwnedBinOp::Sub => elab
+        OwnedBinOp::Sub(p) if p.is_empty() => elab
             .body
             .emit_int_binary(IntegerOp::Subtract, lhs, rhs, ty, range),
-        OwnedBinOp::Mul => elab
+        OwnedBinOp::Mul(p) if p.is_empty() => elab
             .body
             .emit_int_binary(IntegerOp::Multiply, lhs, rhs, ty, range),
-        OwnedBinOp::Div => elab
+        OwnedBinOp::Div(p) if p.is_empty() => elab
             .body
             .emit_int_binary(IntegerOp::DivideTrunc, lhs, rhs, ty, range),
-        OwnedBinOp::Rem => {
+        OwnedBinOp::Rem(p) if p.is_empty() => {
             elab.body
                 .emit_int_binary(IntegerOp::RemainderTrunc, lhs, rhs, ty, range)
         }
-        OwnedBinOp::WrappingAdd => {
+        OwnedBinOp::Add(p) if p == OpPostfix::PERCENT => {
             elab.body
                 .emit_int_binary(IntegerOp::WrappingAdd, lhs, rhs, ty, range)
         }
-        OwnedBinOp::WrappingSub => {
+        OwnedBinOp::Sub(p) if p == OpPostfix::PERCENT => {
             elab.body
                 .emit_int_binary(IntegerOp::WrappingSubtract, lhs, rhs, ty, range)
         }
-        OwnedBinOp::WrappingMul => {
+        OwnedBinOp::Mul(p) if p == OpPostfix::PERCENT => {
             elab.body
                 .emit_int_binary(IntegerOp::WrappingMultiply, lhs, rhs, ty, range)
         }
-        OwnedBinOp::WrappingDiv => {
+        OwnedBinOp::Div(p) if p == OpPostfix::PERCENT => {
             elab.body
                 .emit_int_binary(IntegerOp::WrappingDivideTrunc, lhs, rhs, ty, range)
         }
-        OwnedBinOp::Eq => elab
-            .body
-            .emit_int_binary(IntegerOp::Equal, lhs, rhs, ty, range),
-        OwnedBinOp::Ne => elab
-            .body
-            .emit_int_binary(IntegerOp::NotEqual, lhs, rhs, ty, range),
-        OwnedBinOp::Lt => elab
-            .body
-            .emit_int_binary(IntegerOp::Less, lhs, rhs, ty, range),
-        OwnedBinOp::Le => elab
-            .body
-            .emit_int_binary(IntegerOp::LessEqual, lhs, rhs, ty, range),
-        OwnedBinOp::Gt => elab
-            .body
-            .emit_int_binary(IntegerOp::Greater, lhs, rhs, ty, range),
-        OwnedBinOp::Ge => elab
-            .body
-            .emit_int_binary(IntegerOp::GreaterEqual, lhs, rhs, ty, range),
-        OwnedBinOp::And => elab
-            .body
-            .emit_binary(body_ir::RawOp::AND, lhs, rhs, ty, range),
-        OwnedBinOp::Or => elab
-            .body
-            .emit_binary(body_ir::RawOp::OR, lhs, rhs, ty, range),
-        OwnedBinOp::Concat => {
+        OwnedBinOp::Add(p) if p == OpPostfix::PLUS => {
             if matches!(
                 elab.pool().view(ty.core),
                 TermData::Primitive(Primitive::BitVec(_))
@@ -18073,6 +18526,30 @@ fn emit_binary_op(
                     .emit_binary(body_ir::RawOp::LIST_CONCAT, lhs, rhs, ty, range)
             }
         }
+        OwnedBinOp::Eq => elab
+            .body
+            .emit_int_binary(IntegerOp::Equal, lhs, rhs, ty, range),
+        OwnedBinOp::Ne => elab
+            .body
+            .emit_int_binary(IntegerOp::NotEqual, lhs, rhs, ty, range),
+        OwnedBinOp::Lt(p) if p.is_empty() => elab
+            .body
+            .emit_int_binary(IntegerOp::Less, lhs, rhs, ty, range),
+        OwnedBinOp::Le => elab
+            .body
+            .emit_int_binary(IntegerOp::LessEqual, lhs, rhs, ty, range),
+        OwnedBinOp::Gt(p) if p.is_empty() => elab
+            .body
+            .emit_int_binary(IntegerOp::Greater, lhs, rhs, ty, range),
+        OwnedBinOp::Ge => elab
+            .body
+            .emit_int_binary(IntegerOp::GreaterEqual, lhs, rhs, ty, range),
+        OwnedBinOp::And => elab
+            .body
+            .emit_binary(body_ir::RawOp::AND, lhs, rhs, ty, range),
+        OwnedBinOp::Or => elab
+            .body
+            .emit_binary(body_ir::RawOp::OR, lhs, rhs, ty, range),
         OwnedBinOp::Implies => {
             let not_l = elab
                 .body
@@ -18080,6 +18557,9 @@ fn emit_binary_op(
             elab.body
                 .emit_binary(body_ir::RawOp::OR, not_l, rhs, ty, range)
         }
+        _ => elab
+            .body
+            .emit_int_binary(IntegerOp::Add, lhs, rhs, ty, range),
     }
 }
 
@@ -18117,19 +18597,18 @@ fn try_eval_comptime_bool(
                 _ => None,
             }
         }
-        OwnedExprKind::Binary(
-            op @ (OwnedBinOp::Lt | OwnedBinOp::Le | OwnedBinOp::Gt | OwnedBinOp::Ge),
-            l,
-            r,
-        ) => {
+        OwnedExprKind::Binary(op, l, r)
+            if matches!(op, OwnedBinOp::Le | OwnedBinOp::Ge)
+                || matches!(op, OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p) if p.is_empty()) =>
+        {
             if let (Some(lv), Some(rv)) = (
                 try_eval_comptime_u64(exec, elab, file, *l),
                 try_eval_comptime_u64(exec, elab, file, *r),
             ) {
                 return Some(match op {
-                    OwnedBinOp::Lt => lv < rv,
+                    OwnedBinOp::Lt(_) => lv < rv,
                     OwnedBinOp::Le => lv <= rv,
-                    OwnedBinOp::Gt => lv > rv,
+                    OwnedBinOp::Gt(_) => lv > rv,
                     OwnedBinOp::Ge => lv >= rv,
                     _ => unreachable!(),
                 });

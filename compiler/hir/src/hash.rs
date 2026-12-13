@@ -1366,27 +1366,26 @@ impl<'a> HashCtx<'a> {
     }
 
     fn hash_binop(&mut self, op: BinOp) {
-        self.u8(match op {
-            BinOp::Concat => 0,
-            BinOp::Add => 1,
-            BinOp::Sub => 2,
-            BinOp::Mul => 3,
-            BinOp::Div => 4,
-            BinOp::Rem => 5,
-            BinOp::Eq => 6,
-            BinOp::Ne => 7,
-            BinOp::Lt => 8,
-            BinOp::Gt => 9,
-            BinOp::Le => 10,
-            BinOp::Ge => 11,
-            BinOp::And => 12,
-            BinOp::Or => 13,
-            BinOp::Implies => 14,
-            BinOp::WrappingAdd => 15,
-            BinOp::WrappingSub => 16,
-            BinOp::WrappingMul => 17,
-            BinOp::WrappingDiv => 18,
-        });
+        let (tag, postfix) = match op {
+            BinOp::Add(p) => (1u8, Some(p)),
+            BinOp::Sub(p) => (2, Some(p)),
+            BinOp::Mul(p) => (3, Some(p)),
+            BinOp::Div(p) => (4, Some(p)),
+            BinOp::Rem(p) => (5, Some(p)),
+            BinOp::Eq => (6, None),
+            BinOp::Ne => (7, None),
+            BinOp::Lt(p) => (8, Some(p)),
+            BinOp::Gt(p) => (9, Some(p)),
+            BinOp::Le => (10, None),
+            BinOp::Ge => (11, None),
+            BinOp::And => (12, None),
+            BinOp::Or => (13, None),
+            BinOp::Implies => (14, None),
+        };
+        self.u8(tag);
+        if let Some(p) = postfix {
+            self.u32(p.to_u32());
+        }
     }
 
     fn hash_unop(&mut self, op: UnOp) {

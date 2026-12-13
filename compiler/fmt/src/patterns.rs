@@ -343,7 +343,12 @@ impl<'a> Formatter<'a> {
         self.parsed
             .sig_tokens
             .get(slot.first)
-            .is_some_and(|t| matches!(t.kind, TokenKind::Minus | TokenKind::SeparatedMinus))
+            .is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::Minus | TokenKind::SeparatedMinus(ast::OpPostfix::EMPTY)
+                )
+            })
     }
 
     /// Format any pattern node in default (`Standalone`) mode.
@@ -462,7 +467,7 @@ impl<'a> Formatter<'a> {
                     .find_depth_zero_token(
                         lhs_slot.last + 1,
                         slot.last,
-                        |k| k == TokenKind::PlusPlus,
+                        |k| k == TokenKind::SeparatedPlus(ast::OpPostfix::PLUS),
                         false,
                     )
                     .unwrap_or(lhs_slot.last + 1);

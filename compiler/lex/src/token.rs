@@ -1,48 +1,41 @@
 use std::collections::HashMap;
 
+pub use symbol::OpPostfix;
+
 pub type Index = usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     // operators
-    Plus,             // +
-    PlusEq,           // +=
-    PlusPercent,      // +%
-    PlusPercentEq,    // +%=
-    PlusPlus,         // ++
-    SeparatedPlus,    // " + "
-    Lt,               // <
-    LtEq,             // <=
-    SeparatedLt,      // " < "
-    Gt,               // >
-    GtEq,             // >=
-    SeparatedGt,      // " > "
-    Bang,             // !
-    BangEq,           // !=
-    Minus,            // -
-    Arrow,            // ->
-    MinusEq,          // -=
-    MinusPercent,     // -%
-    MinusPercentEq,   // -%=
-    SeparatedMinus,   // " - "
-    Dot,              // .
-    Colon,            // :
-    ColonColon,       // ::
-    ColonTilde,       // :~
-    ColonMinus,       // :-
-    Star,             // *
-    StarEq,           // *=
-    StarPercent,      // *%
-    StarPercentEq,    // *%=
-    SeparatedStar,    // " * "
-    Slash,            // /
-    SlashEq,          // /=
-    SlashPercent,     // /%
-    SlashPercentEq,   // /%=
-    SeparatedSlash,   // " / "
-    Percent,          // %
-    PercentEq,        // %=
-    SeparatedPercent, // " % "
+    Plus,                       // +
+    PlusEq,                     // +=
+    SeparatedPlus(OpPostfix),   // " +... "
+    Lt,                         // <
+    LtEq,                       // <=
+    SeparatedLt(OpPostfix),     // " <... "
+    Gt,                         // >
+    GtEq,                       // >=
+    SeparatedGt(OpPostfix),     // " >... "
+    Bang,                       // !
+    BangEq,                     // !=
+    Minus,                      // -
+    Arrow,                      // ->
+    MinusEq,                    // -=
+    SeparatedMinus(OpPostfix),  // " -... "
+    Dot,                        // .
+    Colon,                      // :
+    ColonColon,                 // ::
+    ColonTilde,                 // :~
+    ColonMinus,                 // :-
+    Star,                       // *
+    StarEq,                     // *=
+    SeparatedStar(OpPostfix),   // " *... "
+    Slash,                      // /
+    SlashEq,                    // /=
+    SeparatedSlash(OpPostfix),  // " /... "
+    Percent,                    // %
+    PercentEq,                  // %=
+    SeparatedPercent(OpPostfix), // " %... "
     Eq,               // =
     FatArrow,         // =>
     EqEq,             // ==
@@ -195,28 +188,66 @@ impl AsRef<[TokenKind]> for TokenKind {
 }
 
 impl TokenKind {
+    #[inline]
+    pub const fn separated_op_postfix(self) -> Option<OpPostfix> {
+        match self {
+            TokenKind::SeparatedPlus(p)
+            | TokenKind::SeparatedMinus(p)
+            | TokenKind::SeparatedStar(p)
+            | TokenKind::SeparatedSlash(p)
+            | TokenKind::SeparatedPercent(p)
+            | TokenKind::SeparatedLt(p)
+            | TokenKind::SeparatedGt(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_separated_op(self) -> bool {
+        self.separated_op_postfix().is_some()
+    }
+
+    /// Stable hashable tag combining the token discriminant with any `OpPostfix` payload.
+    #[inline]
+    pub fn hash_tag(self) -> u64 {
+        let disc = std::mem::discriminant(&self);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&disc, &mut h);
+        let hi = std::hash::Hasher::finish(&h) & 0xFFFF_FFFF;
+        let lo = self.separated_op_postfix().map_or(0u32, OpPostfix::to_u32) as u64;
+        (hi << 32) | lo
+    }
+
+    pub fn display_lexeme(self) -> String {
+        match self {
+            TokenKind::SeparatedPlus(p) => format!(" +{} ", p.as_str()),
+            TokenKind::SeparatedMinus(p) => format!(" -{} ", p.as_str()),
+            TokenKind::SeparatedStar(p) => format!(" *{} ", p.as_str()),
+            TokenKind::SeparatedSlash(p) => format!(" /{} ", p.as_str()),
+            TokenKind::SeparatedPercent(p) => format!(" %{} ", p.as_str()),
+            TokenKind::SeparatedLt(p) => format!(" <{} ", p.as_str()),
+            TokenKind::SeparatedGt(p) => format!(" >{} ", p.as_str()),
+            other => other.lexme().to_string(),
+        }
+    }
+
     pub fn lexme(self) -> &'static str {
         match self {
             TokenKind::Plus => "+",
             TokenKind::PlusEq => "+=",
-            TokenKind::PlusPercent => "+%",
-            TokenKind::PlusPercentEq => "+%=",
-            TokenKind::PlusPlus => "++",
-            TokenKind::SeparatedPlus => " + ",
+            TokenKind::SeparatedPlus(_) => " + ",
             TokenKind::Lt => "<",
             TokenKind::LtEq => "<=",
-            TokenKind::SeparatedLt => " < ",
+            TokenKind::SeparatedLt(_) => " < ",
             TokenKind::Gt => ">",
             TokenKind::GtEq => ">=",
-            TokenKind::SeparatedGt => " > ",
+            TokenKind::SeparatedGt(_) => " > ",
             TokenKind::Bang => "!",
             TokenKind::BangEq => "!=",
             TokenKind::Minus => "-",
             TokenKind::Arrow => "->",
             TokenKind::MinusEq => "-=",
-            TokenKind::MinusPercent => "-%",
-            TokenKind::MinusPercentEq => "-%=",
-            TokenKind::SeparatedMinus => " - ",
+            TokenKind::SeparatedMinus(_) => " - ",
             TokenKind::Dot => ".",
             TokenKind::Colon => ":",
             TokenKind::ColonColon => "::",
@@ -224,17 +255,13 @@ impl TokenKind {
             TokenKind::ColonMinus => ":-",
             TokenKind::Star => "*",
             TokenKind::StarEq => "*=",
-            TokenKind::StarPercent => "*%",
-            TokenKind::StarPercentEq => "*%=",
-            TokenKind::SeparatedStar => " * ",
+            TokenKind::SeparatedStar(_) => " * ",
             TokenKind::Slash => "/",
             TokenKind::SlashEq => "/=",
-            TokenKind::SlashPercent => "/%",
-            TokenKind::SlashPercentEq => "/%=",
-            TokenKind::SeparatedSlash => " / ",
+            TokenKind::SeparatedSlash(_) => " / ",
             TokenKind::Percent => "%",
             TokenKind::PercentEq => "%=",
-            TokenKind::SeparatedPercent => " % ",
+            TokenKind::SeparatedPercent(_) => " % ",
             TokenKind::Eq => "=",
             TokenKind::FatArrow => "=>",
             TokenKind::EqEq => "==",
@@ -374,24 +401,19 @@ impl TokenKind {
         match self {
             TokenKind::Plus => "plus",
             TokenKind::PlusEq => "plus_eq",
-            TokenKind::PlusPercent => "plus_percent",
-            TokenKind::PlusPercentEq => "plus_percent_eq",
-            TokenKind::PlusPlus => "plus_plus",
-            TokenKind::SeparatedPlus => "separated_plus",
+            TokenKind::SeparatedPlus(_) => "separated_plus",
             TokenKind::Lt => "lt",
             TokenKind::LtEq => "lt_eq",
-            TokenKind::SeparatedLt => "separated_lt",
+            TokenKind::SeparatedLt(_) => "separated_lt",
             TokenKind::Gt => "gt",
             TokenKind::GtEq => "gt_eq",
-            TokenKind::SeparatedGt => "separated_gt",
+            TokenKind::SeparatedGt(_) => "separated_gt",
             TokenKind::Bang => "bang",
             TokenKind::BangEq => "bang_eq",
             TokenKind::Minus => "minus",
             TokenKind::Arrow => "arrow",
             TokenKind::MinusEq => "minus_eq",
-            TokenKind::MinusPercent => "minus_percent",
-            TokenKind::MinusPercentEq => "minus_percent_eq",
-            TokenKind::SeparatedMinus => "separated_minus",
+            TokenKind::SeparatedMinus(_) => "separated_minus",
             TokenKind::Dot => "dot",
             TokenKind::Colon => "colon",
             TokenKind::ColonColon => "colon_colon",
@@ -399,17 +421,13 @@ impl TokenKind {
             TokenKind::ColonMinus => "colon_minus",
             TokenKind::Star => "star",
             TokenKind::StarEq => "star_eq",
-            TokenKind::StarPercent => "star_percent",
-            TokenKind::StarPercentEq => "star_percent_eq",
-            TokenKind::SeparatedStar => "separated_star",
+            TokenKind::SeparatedStar(_) => "separated_star",
             TokenKind::Slash => "slash",
             TokenKind::SlashEq => "slash_eq",
-            TokenKind::SlashPercent => "slash_percent",
-            TokenKind::SlashPercentEq => "slash_percent_eq",
-            TokenKind::SeparatedSlash => "separated_slash",
+            TokenKind::SeparatedSlash(_) => "separated_slash",
             TokenKind::Percent => "percent",
             TokenKind::PercentEq => "percent_eq",
-            TokenKind::SeparatedPercent => "separated_percent",
+            TokenKind::SeparatedPercent(_) => "separated_percent",
             TokenKind::Eq => "eq",
             TokenKind::FatArrow => "fat_arrow",
             TokenKind::EqEq => "eq_eq",
@@ -549,24 +567,19 @@ impl TokenKind {
         Some(match name {
             "plus" => TokenKind::Plus,
             "plus_eq" => TokenKind::PlusEq,
-            "plus_percent" => TokenKind::PlusPercent,
-            "plus_percent_eq" => TokenKind::PlusPercentEq,
-            "plus_plus" => TokenKind::PlusPlus,
-            "separated_plus" => TokenKind::SeparatedPlus,
+            "separated_plus" => TokenKind::SeparatedPlus(OpPostfix::EMPTY),
             "lt" => TokenKind::Lt,
             "lt_eq" => TokenKind::LtEq,
-            "separated_lt" => TokenKind::SeparatedLt,
+            "separated_lt" => TokenKind::SeparatedLt(OpPostfix::EMPTY),
             "gt" => TokenKind::Gt,
             "gt_eq" => TokenKind::GtEq,
-            "separated_gt" => TokenKind::SeparatedGt,
+            "separated_gt" => TokenKind::SeparatedGt(OpPostfix::EMPTY),
             "bang" => TokenKind::Bang,
             "bang_eq" => TokenKind::BangEq,
             "minus" => TokenKind::Minus,
             "arrow" => TokenKind::Arrow,
             "minus_eq" => TokenKind::MinusEq,
-            "minus_percent" => TokenKind::MinusPercent,
-            "minus_percent_eq" => TokenKind::MinusPercentEq,
-            "separated_minus" => TokenKind::SeparatedMinus,
+            "separated_minus" => TokenKind::SeparatedMinus(OpPostfix::EMPTY),
             "dot" => TokenKind::Dot,
             "colon" => TokenKind::Colon,
             "colon_colon" => TokenKind::ColonColon,
@@ -574,17 +587,13 @@ impl TokenKind {
             "colon_minus" => TokenKind::ColonMinus,
             "star" => TokenKind::Star,
             "star_eq" => TokenKind::StarEq,
-            "star_percent" => TokenKind::StarPercent,
-            "star_percent_eq" => TokenKind::StarPercentEq,
-            "separated_star" => TokenKind::SeparatedStar,
+            "separated_star" => TokenKind::SeparatedStar(OpPostfix::EMPTY),
             "slash" => TokenKind::Slash,
             "slash_eq" => TokenKind::SlashEq,
-            "slash_percent" => TokenKind::SlashPercent,
-            "slash_percent_eq" => TokenKind::SlashPercentEq,
-            "separated_slash" => TokenKind::SeparatedSlash,
+            "separated_slash" => TokenKind::SeparatedSlash(OpPostfix::EMPTY),
             "percent" => TokenKind::Percent,
             "percent_eq" => TokenKind::PercentEq,
-            "separated_percent" => TokenKind::SeparatedPercent,
+            "separated_percent" => TokenKind::SeparatedPercent(OpPostfix::EMPTY),
             "eq" => TokenKind::Eq,
             "fat_arrow" => TokenKind::FatArrow,
             "eq_eq" => TokenKind::EqEq,
@@ -723,24 +732,19 @@ impl TokenKind {
     pub const ALL: &'static [Self] = &[
         TokenKind::Plus,
         TokenKind::PlusEq,
-        TokenKind::PlusPercent,
-        TokenKind::PlusPercentEq,
-        TokenKind::PlusPlus,
-        TokenKind::SeparatedPlus,
+        TokenKind::SeparatedPlus(OpPostfix::EMPTY),
         TokenKind::Lt,
         TokenKind::LtEq,
-        TokenKind::SeparatedLt,
+        TokenKind::SeparatedLt(OpPostfix::EMPTY),
         TokenKind::Gt,
         TokenKind::GtEq,
-        TokenKind::SeparatedGt,
+        TokenKind::SeparatedGt(OpPostfix::EMPTY),
         TokenKind::Bang,
         TokenKind::BangEq,
         TokenKind::Minus,
         TokenKind::Arrow,
         TokenKind::MinusEq,
-        TokenKind::MinusPercent,
-        TokenKind::MinusPercentEq,
-        TokenKind::SeparatedMinus,
+        TokenKind::SeparatedMinus(OpPostfix::EMPTY),
         TokenKind::Dot,
         TokenKind::Colon,
         TokenKind::ColonColon,
@@ -748,17 +752,13 @@ impl TokenKind {
         TokenKind::ColonMinus,
         TokenKind::Star,
         TokenKind::StarEq,
-        TokenKind::StarPercent,
-        TokenKind::StarPercentEq,
-        TokenKind::SeparatedStar,
+        TokenKind::SeparatedStar(OpPostfix::EMPTY),
         TokenKind::Slash,
         TokenKind::SlashEq,
-        TokenKind::SlashPercent,
-        TokenKind::SlashPercentEq,
-        TokenKind::SeparatedSlash,
+        TokenKind::SeparatedSlash(OpPostfix::EMPTY),
         TokenKind::Percent,
         TokenKind::PercentEq,
-        TokenKind::SeparatedPercent,
+        TokenKind::SeparatedPercent(OpPostfix::EMPTY),
         TokenKind::Eq,
         TokenKind::FatArrow,
         TokenKind::EqEq,

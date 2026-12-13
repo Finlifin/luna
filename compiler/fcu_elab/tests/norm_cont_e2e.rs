@@ -529,7 +529,7 @@ fn out_of_order_sibling_multi_hop_and_apply_first_via_goal_queue() {
                 &arena,
                 owner,
                 54,
-                ExprKind::Binary(BinOp::Add, item_ref, lit_1),
+                ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), item_ref, lit_1),
             );
             let ph0 = mk_expr(&arena, owner, 55, ExprKind::TyPlaceholder);
             pkg.insert_body(
@@ -624,7 +624,7 @@ fn out_of_order_sibling_multi_hop_and_apply_first_via_goal_queue() {
                 &arena,
                 owner,
                 54,
-                ExprKind::Binary(BinOp::Add, a_ref, lit_1),
+                ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), a_ref, lit_1),
             );
             let ph1 = mk_expr(&arena, owner, 55, ExprKind::TyPlaceholder);
             pkg.insert_body(
@@ -666,7 +666,7 @@ fn out_of_order_sibling_multi_hop_and_apply_first_via_goal_queue() {
                 &arena,
                 owner,
                 64,
-                ExprKind::Binary(BinOp::Add, b_ref, lit_2),
+                ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), b_ref, lit_2),
             );
             let ph2 = mk_expr(&arena, owner, 65, ExprKind::TyPlaceholder);
             pkg.insert_body(

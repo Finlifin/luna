@@ -866,27 +866,22 @@ impl<'a> Formatter<'a> {
                 | TokenKind::Do
                 | TokenKind::Matches
                 | TokenKind::Plus
-                | TokenKind::SeparatedPlus
-                | TokenKind::PlusPercent
+                | TokenKind::SeparatedPlus(_)
                 | TokenKind::Minus
-                | TokenKind::SeparatedMinus
-                | TokenKind::MinusPercent
+                | TokenKind::SeparatedMinus(_)
                 | TokenKind::Star
-                | TokenKind::SeparatedStar
-                | TokenKind::StarPercent
+                | TokenKind::SeparatedStar(_)
                 | TokenKind::Slash
-                | TokenKind::SeparatedSlash
-                | TokenKind::SlashPercent
+                | TokenKind::SeparatedSlash(_)
                 | TokenKind::Percent
-                | TokenKind::SeparatedPercent
-                | TokenKind::PlusPlus
+                | TokenKind::SeparatedPercent(_)
                 | TokenKind::EqEq
                 | TokenKind::BangEq
                 | TokenKind::Lt
-                | TokenKind::SeparatedLt
+                | TokenKind::SeparatedLt(_)
                 | TokenKind::LtEq
                 | TokenKind::Gt
-                | TokenKind::SeparatedGt
+                | TokenKind::SeparatedGt(_)
                 | TokenKind::GtEq
                 | TokenKind::And
                 | TokenKind::Or
@@ -1158,10 +1153,6 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::MulAssign
                 | NodeKind::DivAssign
                 | NodeKind::RemAssign
-                | NodeKind::WrappingAddAssign
-                | NodeKind::WrappingSubAssign
-                | NodeKind::WrappingMulAssign
-                | NodeKind::WrappingDivAssign
                 | NodeKind::Asserts
                 | NodeKind::Assumes
                 | NodeKind::Axiom
@@ -1206,10 +1197,6 @@ fn ends_in_open_expr(base_kind: Option<NodeKind>, ast: &ast::Ast, mut node: Node
             | NodeKind::MulAssign
             | NodeKind::DivAssign
             | NodeKind::RemAssign
-            | NodeKind::WrappingAddAssign
-            | NodeKind::WrappingSubAssign
-            | NodeKind::WrappingMulAssign
-            | NodeKind::WrappingDivAssign
             | NodeKind::ReturnStatement
             | NodeKind::ResumeStatement
             | NodeKind::BreakStatement

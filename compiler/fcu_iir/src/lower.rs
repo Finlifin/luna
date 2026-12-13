@@ -2743,11 +2743,9 @@ impl<'a> UnitLowerer<'a> {
                 self.dispatch_hasher.update(b"TRAIT_METHOD");
                 crate::mono::hash_decl_canonical(self.fcu, interface, &mut self.dispatch_hasher);
                 crate::mono::hash_decl_canonical(self.fcu, member, &mut self.dispatch_hasher);
-                crate::mono::hash_term_canonical(
-                    self.fcu,
-                    concrete_subj.core,
-                    &mut self.dispatch_hasher,
-                );
+                for &arg in &combined {
+                    crate::mono::hash_term_canonical(self.fcu, arg, &mut self.dispatch_hasher);
+                }
 
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &combined);
                 let env_shape = self.infer_env_shape_for_type(concrete_subj);
@@ -4953,11 +4951,9 @@ impl<'a> UnitLowerer<'a> {
                 self.dispatch_hasher.update(b"TRAIT_CALL");
                 crate::mono::hash_decl_canonical(self.fcu, interface, &mut self.dispatch_hasher);
                 crate::mono::hash_decl_canonical(self.fcu, member, &mut self.dispatch_hasher);
-                crate::mono::hash_term_canonical(
-                    self.fcu,
-                    concrete_subj.core,
-                    &mut self.dispatch_hasher,
-                );
+                for &arg in &combined {
+                    crate::mono::hash_term_canonical(self.fcu, arg, &mut self.dispatch_hasher);
+                }
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &combined);
                 Some(MonoKey::new(member, arg_slice, callee_env_shape))
             }

@@ -33,6 +33,7 @@ use definitions.{
     unions as def_unions,
 }
 use formatting;
+use int_ops;
 use numeric.{consts as math_consts, conversions, equality, math_ext, ordering, scalar_math}
 use range;
 use reflection.structure;
@@ -205,11 +206,12 @@ pub use object.Object;
 pub use ops.{
     ComptimeAdd,
     ComptimeAddAssign,
-    ComptimeConcat,
     ComptimeDiv,
     ComptimeDivAssign,
+    ComptimeGt,
     ComptimeImplies,
     ComptimeIndex,
+    ComptimeLt,
     ComptimeMul,
     ComptimeMulAssign,
     ComptimeNeg,
@@ -537,11 +539,12 @@ pub mod prelude {
     pub use ops.{
         ComptimeAdd,
         ComptimeAddAssign,
-        ComptimeConcat,
         ComptimeDiv,
         ComptimeDivAssign,
+        ComptimeGt,
         ComptimeImplies,
         ComptimeIndex,
+        ComptimeLt,
         ComptimeMul,
         ComptimeMulAssign,
         ComptimeNeg,

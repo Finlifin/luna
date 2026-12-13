@@ -19,6 +19,7 @@ use data.text.ComptimeTextBytes;
 pub pure comptime trait ComptimeAdd
 where
     .Rhs: Type = Self,
+    .postfix: str = "",
 {
     assoc Output: Type;
 
@@ -28,6 +29,7 @@ where
 pub pure comptime trait ComptimeSub
 where
     .Rhs: Type = Self,
+    .postfix: str = "",
 {
     assoc Output: Type;
 
@@ -37,6 +39,7 @@ where
 pub pure comptime trait ComptimeMul
 where
     .Rhs: Type = Self,
+    .postfix: str = "",
 {
     assoc Output: Type;
 
@@ -46,6 +49,7 @@ where
 pub pure comptime trait ComptimeDiv
 where
     .Rhs: Type = Self,
+    .postfix: str = "",
 {
     assoc Output: Type;
 
@@ -55,10 +59,31 @@ where
 pub pure comptime trait ComptimeRem
 where
     .Rhs: Type = Self,
+    .postfix: str = "",
 {
     assoc Output: Type;
 
     pure comptime fn rem(self, rhs: Rhs) -> Output;
+}
+
+pub pure comptime trait ComptimeLt
+where
+    .Rhs: Type = Self,
+    postfix: str,
+{
+    assoc Output: Type;
+
+    pure comptime fn lt(self, rhs: Rhs) -> Output;
+}
+
+pub pure comptime trait ComptimeGt
+where
+    .Rhs: Type = Self,
+    postfix: str,
+{
+    assoc Output: Type;
+
+    pure comptime fn gt(self, rhs: Rhs) -> Output;
 }
 
 pub pure comptime trait ComptimeNeg {
@@ -117,15 +142,6 @@ where
     comptime fn rem_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeConcat
-where
-    .Rhs: Type = Self,
-{
-    assoc Output: Type;
-
-    pure comptime fn concat(self, rhs: Rhs) -> Output;
-}
-
 pub pure comptime trait ComptimeIndex
 where
     Idx: Type,
@@ -135,18 +151,18 @@ where
     comptime fn index(self, idx: Idx) -> Output;
 }
 
-comptime impl ComptimeConcat<.Rhs = str> for str {
+comptime impl ComptimeAdd<.Rhs = str, .postfix = "+"> for str {
     assoc Output: Type = str;
 
-    pure comptime fn concat(self, rhs: str) -> str {
+    pure comptime fn add(self, rhs: str) -> str {
         self.as(ComptimeTextBytes).concat(rhs)
     }
 }
 
-comptime impl ComptimeConcat<.Rhs = List<T>> for List<T> where T: Type {
+comptime impl ComptimeAdd<.Rhs = List<T>, .postfix = "+"> for List<T> where T: Type {
     assoc Output: Type = List<T>;
 
-    pure comptime fn concat(self, rhs: List<T>) -> List<T> {
+    pure comptime fn add(self, rhs: List<T>) -> List<T> {
         List<T>.concat(self, rhs)
     }
 }

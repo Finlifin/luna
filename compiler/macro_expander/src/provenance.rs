@@ -272,14 +272,5 @@ pub fn escape_sexp_str(value: &str) -> String {
 }
 
 pub fn is_separated_kind(kind: TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::SeparatedPlus
-            | TokenKind::SeparatedMinus
-            | TokenKind::SeparatedStar
-            | TokenKind::SeparatedSlash
-            | TokenKind::SeparatedPercent
-            | TokenKind::SeparatedLt
-            | TokenKind::SeparatedGt
-    )
+    kind.is_separated_op()
 }

@@ -7,34 +7,46 @@ use protocols.memory.empty_view;
 --
 -- Operator protocol declarations. Compiler language-item binding is explicit;
 -- these names alone do not enable operator elaboration.
-pub trait Add where .Rhs: Type = Self {
+pub trait Add where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn add(self, rhs: Rhs) -> Output;
 }
 
-pub trait Sub where .Rhs: Type = Self {
+pub trait Sub where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn sub(self, rhs: Rhs) -> Output;
 }
 
-pub trait Mul where .Rhs: Type = Self {
+pub trait Mul where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn mul(self, rhs: Rhs) -> Output;
 }
 
-pub trait Div where .Rhs: Type = Self {
+pub trait Div where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn div(self, rhs: Rhs) -> Output;
 }
 
-pub trait Rem where .Rhs: Type = Self {
+pub trait Rem where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     fn rem(self, rhs: Rhs) -> Output;
+}
+
+pub trait Lt where .Rhs: Type = Self, postfix: str {
+    assoc Output: Type;
+
+    fn lt(self, rhs: Rhs) -> Output;
+}
+
+pub trait Gt where .Rhs: Type = Self, postfix: str {
+    assoc Output: Type;
+
+    fn gt(self, rhs: Rhs) -> Output;
 }
 
 pub trait Neg {
@@ -53,12 +65,6 @@ pub trait Implies where .Rhs: Type = Self {
     assoc Output: Type;
 
     fn implies(self, rhs: Rhs) -> Output;
-}
-
-pub trait Concat where .Rhs: Type = Self {
-    assoc Output: Type;
-
-    fn concat(self, rhs: Rhs) -> Output;
 }
 
 -- ── Index & SpaceApply ──────────────────────────────────────────────────────

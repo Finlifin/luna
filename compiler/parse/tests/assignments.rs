@@ -31,10 +31,6 @@ fn assignments_keep_their_operator_and_two_operands() {
         ("*=", NodeKind::MulAssign),
         ("/=", NodeKind::DivAssign),
         ("%=", NodeKind::RemAssign),
-        ("+%=", NodeKind::WrappingAddAssign),
-        ("-%=", NodeKind::WrappingSubAssign),
-        ("*%=", NodeKind::WrappingMulAssign),
-        ("/%=", NodeKind::WrappingDivAssign),
     ] {
         for target in ["value", "pointer.*", "record.field", "value[1]"] {
             let (ast, root) = parse(&format!("{target} {operator} amount + 1;")).unwrap();
@@ -44,6 +40,12 @@ fn assignments_keep_their_operator_and_two_operands() {
         }
         let error = parse(&format!("value {operator};")).unwrap_err();
         assert!(error.contains("Expected an expression"), "{error}");
+    }
+    for removed in ["+%=", "-%=", "*%=", "/%="] {
+        assert!(
+            parse(&format!("value {removed} 1;")).is_err(),
+            "wrapping compound assignment `{removed}` should be rejected"
+        );
     }
     assert!(parse("value %= 2 %= 3;").is_err());
 }

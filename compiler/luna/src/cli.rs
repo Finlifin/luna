@@ -43,8 +43,10 @@ pub struct Options {
     pub range_end_type: Option<String>,
     pub range_pattern_protocol: Option<String>,
     pub stable_range_pattern_protocol: Option<String>,
-    pub concat_protocol: Option<String>,
-    pub comptime_concat_protocol: Option<String>,
+    pub lt_protocol: Option<String>,
+    pub gt_protocol: Option<String>,
+    pub comptime_lt_protocol: Option<String>,
+    pub comptime_gt_protocol: Option<String>,
     pub concat_pattern_protocol: Option<String>,
     pub stable_concat_pattern_protocol: Option<String>,
     pub map_pattern_protocol: Option<String>,
@@ -252,8 +254,10 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     let mut range_end_type = None;
     let mut range_pattern_protocol = None;
     let mut stable_range_pattern_protocol = None;
-    let mut concat_protocol = None;
-    let mut comptime_concat_protocol = None;
+    let mut lt_protocol = None;
+    let mut gt_protocol = None;
+    let mut comptime_lt_protocol = None;
+    let mut comptime_gt_protocol = None;
     let mut concat_pattern_protocol = None;
     let mut stable_concat_pattern_protocol = None;
     let mut map_pattern_protocol = None;
@@ -1053,25 +1057,47 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     );
                     continue;
                 }
-                Some("--concat-protocol") => {
-                    if concat_protocol.is_some() {
-                        return Err("--concat-protocol may only be specified once".into());
+                Some("--lt-protocol") => {
+                    if lt_protocol.is_some() {
+                        return Err("--lt-protocol may only be specified once".into());
                     }
-                    concat_protocol = Some(
-                        option_value(&mut args, "--concat-protocol")?
+                    lt_protocol = Some(
+                        option_value(&mut args, "--lt-protocol")?
                             .into_string()
-                            .map_err(|_| "Concat protocol selector must be valid UTF-8")?,
+                            .map_err(|_| "Lt protocol selector must be valid UTF-8")?,
                     );
                     continue;
                 }
-                Some("--comptime-concat-protocol") => {
-                    if comptime_concat_protocol.is_some() {
-                        return Err("--comptime-concat-protocol may only be specified once".into());
+                Some("--gt-protocol") => {
+                    if gt_protocol.is_some() {
+                        return Err("--gt-protocol may only be specified once".into());
                     }
-                    comptime_concat_protocol = Some(
-                        option_value(&mut args, "--comptime-concat-protocol")?
+                    gt_protocol = Some(
+                        option_value(&mut args, "--gt-protocol")?
                             .into_string()
-                            .map_err(|_| "ComptimeConcat protocol selector must be valid UTF-8")?,
+                            .map_err(|_| "Gt protocol selector must be valid UTF-8")?,
+                    );
+                    continue;
+                }
+                Some("--comptime-lt-protocol") => {
+                    if comptime_lt_protocol.is_some() {
+                        return Err("--comptime-lt-protocol may only be specified once".into());
+                    }
+                    comptime_lt_protocol = Some(
+                        option_value(&mut args, "--comptime-lt-protocol")?
+                            .into_string()
+                            .map_err(|_| "ComptimeLt protocol selector must be valid UTF-8")?,
+                    );
+                    continue;
+                }
+                Some("--comptime-gt-protocol") => {
+                    if comptime_gt_protocol.is_some() {
+                        return Err("--comptime-gt-protocol may only be specified once".into());
+                    }
+                    comptime_gt_protocol = Some(
+                        option_value(&mut args, "--comptime-gt-protocol")?
+                            .into_string()
+                            .map_err(|_| "ComptimeGt protocol selector must be valid UTF-8")?,
                     );
                     continue;
                 }
@@ -1552,8 +1578,10 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
         range_end_type,
         range_pattern_protocol,
         stable_range_pattern_protocol,
-        concat_protocol,
-        comptime_concat_protocol,
+        lt_protocol,
+        gt_protocol,
+        comptime_lt_protocol,
+        comptime_gt_protocol,
         concat_pattern_protocol,
         stable_concat_pattern_protocol,
         map_pattern_protocol,
@@ -1760,8 +1788,10 @@ mod tests {
                 range_end_type: None,
                 range_pattern_protocol: None,
                 stable_range_pattern_protocol: None,
-                concat_protocol: None,
-                comptime_concat_protocol: None,
+                lt_protocol: None,
+                gt_protocol: None,
+                comptime_lt_protocol: None,
+                comptime_gt_protocol: None,
                 concat_pattern_protocol: None,
                 stable_concat_pattern_protocol: None,
                 map_pattern_protocol: None,
@@ -1843,8 +1873,10 @@ mod tests {
                 range_end_type: None,
                 range_pattern_protocol: None,
                 stable_range_pattern_protocol: None,
-                concat_protocol: None,
-                comptime_concat_protocol: None,
+                lt_protocol: None,
+                gt_protocol: None,
+                comptime_lt_protocol: None,
+                comptime_gt_protocol: None,
                 concat_pattern_protocol: None,
                 stable_concat_pattern_protocol: None,
                 map_pattern_protocol: None,
