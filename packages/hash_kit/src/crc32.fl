@@ -1,93 +1,33 @@
+use bits.{read_u64_le, str_as_bytes}
+use builtin.math.bit_xor;
+use crc32_tables.{CRC32C_SLICE8, CRC32_IEEE_SLICE8, Plane}
 use std.prelude.*;
-use bits.{bit_and32, bit_not32, bit_xor32, read_u64_le_raw, str_as_bytes};
-use crc32_tables.{CRC32C_SLICE8, CRC32_IEEE_SLICE8};
 
-pub const CRC32_IEEE_POLY: u32 = 0xEDB88320;
-pub const CRC32C_POLY: u32 = 0x82F63B78;
-
-pub pure comptime fn comptime_crc32_entry(index: u32, poly: u32) -> u32 {
-    var c = index;
-    var bit: u32 = 0;
-    while bit < 8 {
-        let odd = c % 2 != 0;
-        let half = c / 2;
-        if odd {
-            c = ((half'bitvec and not poly'bitvec) or (not half'bitvec and poly'bitvec)).as(u32);
-        } else {
-            c = half;
-        }
-        bit = bit + 1;
-    }
-    c
+fn entry(table: Slice<Plane>, plane: usize, byte: u8) -> u32 {
+    let hi = byte'bitvec[4..8].as(usize);
+    let lo = byte'bitvec[0..4].as(usize);
+    table[plane][hi][lo].*
 }
 
-pub pure comptime fn comptime_crc32_table(poly: u32) -> meta.List<u32> {
-    var out: meta.List<u32> = [];
-    var i: u32 = 0;
-    while i < 256 {
-        out.append(comptime_crc32_entry(i, poly));
-        i = i + 1;
-    }
-    out
+fn next_byte(table: Slice<Plane>, crc: u32, byte: u8) -> u32 {
+    let index = bit_xor(crc'bitvec[0..8].as(u8), byte);
+    bit_xor(entry(table, 0usize, index), crc'bitvec[8..32].as(u32))
 }
 
-pub const CRC32_IEEE_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32_IEEE_POLY);
-pub const CRC32C_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32C_POLY);
-
-unsafe fn lut_u32(table_base: usize, idx: usize) -> u32 {
-    builtin.mem.raw_read(u32, table_base.wrapping_add(idx.wrapping_shl(2u32)))
-}
-
-fn ieee_table_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(CRC32_IEEE_SLICE8.as_ptr()) }
-}
-
-fn crc32c_table_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr(CRC32C_SLICE8.as_ptr()) }
-}
-
-fn slice8_table_addr(variant: Crc32Variant) -> usize {
-    variant match {
-        .ieee => ieee_table_addr(),
-        .castagnoli => crc32c_table_addr(),
-    }
-}
-
-unsafe fn crc32_update_slice8(initial: u32, base: usize, len: usize, table_base: usize) -> u32 {
+fn update_slice8(table: Slice<Plane>, initial: u32, data: Slice<u8>) -> u32 {
     var crc = initial;
-    var cur = base;
-    let end = base.wrapping_add(len);
-
-    while cur.wrapping_add(8usize) <= end {
-        let word = read_u64_le_raw(cur);
-        let lo = bit_xor32(word'bitvec[0..32].as(u32), crc);
-        let hi = word.wrapping_shr(32u32)'bitvec[0..32].as(u32);
-
-        let a = bit_xor32(
-            lut_u32(table_base, 1792usize.wrapping_add(bit_and32(lo, 0xFFu32).as(usize))),
-            lut_u32(table_base, 1536usize.wrapping_add(bit_and32(lo.wrapping_shr(8u32), 0xFFu32).as(usize))),
-        );
-        let b = bit_xor32(
-            lut_u32(table_base, 1280usize.wrapping_add(bit_and32(lo.wrapping_shr(16u32), 0xFFu32).as(usize))),
-            lut_u32(table_base, 1024usize.wrapping_add(lo.wrapping_shr(24u32).as(usize))),
-        );
-        let c = bit_xor32(
-            lut_u32(table_base, 768usize.wrapping_add(bit_and32(hi, 0xFFu32).as(usize))),
-            lut_u32(table_base, 512usize.wrapping_add(bit_and32(hi.wrapping_shr(8u32), 0xFFu32).as(usize))),
-        );
-        let d = bit_xor32(
-            lut_u32(table_base, 256usize.wrapping_add(bit_and32(hi.wrapping_shr(16u32), 0xFFu32).as(usize))),
-            lut_u32(table_base, hi.wrapping_shr(24u32).as(usize)),
-        );
-        crc = bit_xor32(bit_xor32(a, b), bit_xor32(c, d));
-        cur = cur.wrapping_add(8usize);
+    var pos = 0usize;
+    while data.len() - pos >= 8usize {
+        let word = bit_xor(read_u64_le(data, pos), crc.as(u64));
+        let a = bit_xor(entry(table, 7, word'bitvec[0..8].as(u8)), entry(table, 6, word'bitvec[8..16].as(u8)));
+        let b = bit_xor(entry(table, 5, word'bitvec[16..24].as(u8)), entry(table, 4, word'bitvec[24..32].as(u8)));
+        let c = bit_xor(entry(table, 3, word'bitvec[32..40].as(u8)), entry(table, 2, word'bitvec[40..48].as(u8)));
+        let d = bit_xor(entry(table, 1, word'bitvec[48..56].as(u8)), entry(table, 0, word'bitvec[56..64].as(u8)));
+        crc = bit_xor(bit_xor(a, b), bit_xor(c, d));
+        pos += 8usize;
     }
-
-    while cur < end {
-        let byte = builtin.mem.raw_read(u8, cur).as(u32);
-        let idx = bit_and32(bit_xor32(crc, byte), 0xFFu32).as(usize);
-        crc = bit_xor32(lut_u32(table_base, idx), crc.wrapping_shr(8u32));
-        cur = cur.wrapping_add(1usize);
+    for i in pos..data.len() {
+        crc = next_byte(table, crc, data[i].*);
     }
     crc
 }
@@ -107,53 +47,38 @@ pub struct Crc32 {
 derive Clone, Copy, Eq, Debug for Crc32;
 
 impl Crc32 {
-    pub pure fn ieee() -> Self {
-        Crc32 { state: 0xFFFFFFFFu32, variant: .ieee }
-    }
+    pub pure fn ieee() -> Self = Crc32 { state: 0xFFFFFFFFu32, variant: .ieee }
 
-    pub pure fn castagnoli() -> Self {
-        Crc32 { state: 0xFFFFFFFFu32, variant: .castagnoli }
-    }
+    pub pure fn castagnoli() -> Self = Crc32 { state: 0xFFFFFFFFu32, variant: .castagnoli }
 
-    pub pure fn new(variant: Crc32Variant) -> Self {
-        Crc32 { state: 0xFFFFFFFFu32, variant: variant }
-    }
+    pub pure fn new(variant: Crc32Variant) -> Self = Crc32 { state: 0xFFFFFFFFu32, variant: variant }
 
     pub fn reset(*self) {
         self.state.* = 0xFFFFFFFFu32;
     }
 
-    pub fn variant(*self) -> Crc32Variant {
-        self.variant.*
+    pub fn variant(*self) -> Crc32Variant = self.variant.*;
+
+    fn table(*self) -> Slice<Plane> {
+        self.variant.* match {
+            .ieee => CRC32_IEEE_SLICE8.as_slice(),
+            .castagnoli => CRC32C_SLICE8.as_slice(),
+        }
     }
 
-    pub fn table_entry(*self, idx: u8) -> u32 {
-        let table_base = slice8_table_addr(self.variant.*);
-        unsafe { lut_u32(table_base, idx.as(usize)) }
-    }
+    pub fn table_entry(*self, idx: u8) -> u32 = entry(self.table(), 0usize, idx);
 
     pub fn update_byte(*self, byte: u8) {
-        let idx = bit_and32(bit_xor32(self.state.*, byte.as(u32)), 0xFFu32);
-        let entry = self.table_entry(idx'bitvec[0..8].as(u8));
-        self.state.* = bit_xor32(entry, self.state.*.wrapping_shr(8u32));
+        self.state.* = next_byte(self.table(), self.state.*, byte);
     }
 
     pub fn update(*self, data: Slice<u8>) {
-        let len = data.len();
-        return while len == 0usize;
-        let table_base = slice8_table_addr(self.variant.*);
-        self.state.* = unsafe {
-            crc32_update_slice8(self.state.*, data.ref.as_addr(), len, table_base)
-        };
+        self.state.* = update_slice8(self.table(), self.state.*, data);
     }
 
-    pub fn update_str(*self, text: str) {
-        self.update(str_as_bytes(text));
-    }
+    pub fn update_str(*self, text: str) = self.update(str_as_bytes(text));
 
-    pub fn finalize(*self) -> u32 {
-        bit_not32(self.state.*)
-    }
+    pub fn finalize(*self) -> u32 = (not self.state.*'bitvec).as(u32);
 }
 
 pub fn crc32_ieee(data: Slice<u8>) -> u32 {

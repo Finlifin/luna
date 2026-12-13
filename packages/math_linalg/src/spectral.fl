@@ -1,226 +1,163 @@
 {-
-    Iterative Radix-2 Cooley-Tukey Fast Fourier Transform (FFT & IFFT) and
-    SIMD-accelerated descriptive statistics (`mean`, `variance`, `std_dev`, `median`).
+    Iterative radix-2 Cooley-Tukey FFT and inverse FFT, SIMD reductions
+    and descriptive statistics.
 -}
 use builtin.math;
 use complex.Complex;
 use numerics.NumericErr;
-use simd_kernels.{sum_f64_raw, sum_sq_diff_f64_raw}
+use simd_kernels.{sum_f64, sum_sq_diff}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-pub const PI: f64 = 3.14159265358979323846f64;
-pub const TAU: f64 = 6.28318530717958647692f64;
+pub const PI: f64 = math.consts.f64.PI;
+pub const TAU: f64 = math.consts.f64.TAU;
 
-pure fn usize_to_f64(v: usize) -> f64 {
-    let v64: u64 = v.as(u64);
-    let hi: u32 = v64.wrapping_shr(32u32)'bitvec[0..32].as(u32);
-    let lo: u32 = v64'bitvec[0..32].as(u32);
-    hi.as(f64) * 4294967296.0f64 + lo.as(f64)
+fn butterflies(buf: Slice<Complex>, width: usize, sign: f64) {
+    let half = width / 2usize;
+    let step = Complex.from_polar(1.0f64, sign * TAU / width.as(f64));
+    var start = 0usize;
+    while start < buf.len() {
+        var w = Complex.one();
+        for i in start..(start + half) {
+            let u = buf[i].*;
+            let v = w.mul(buf[i + half].*);
+            buf[i].* = u.add(v);
+            buf[i + half].* = u.sub(v);
+            w = w.mul(step);
+        }
+        start += width;
+    }
 }
 
-fn fft_core(
-    input: Slice<Complex>,
-    inverse: bool,
-) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+-- The caller has established a nonzero power-of-two length.
+fn transform(buf: Slice<Complex>, inverse: bool) {
+    let n = buf.len();
+    var j = 0usize;
+    for i in 1usize..n {
+        var bit = n / 2usize;
+        while bit > 0usize and j >= bit {
+            j -= bit;
+            bit /= 2usize;
+        }
+        j += bit;
+        if i < j {
+            buf.swap(i, j).unwrap();
+        }
+    }
+
+    let sign = inverse.select(1.0f64, -1.0f64);
+    var width = 1usize;
+    while width < n {
+        width *= 2usize;
+        butterflies(buf, width, sign);
+    }
+    return while not inverse;
+    let scale = 1.0f64 / n.as(f64);
+    for i in 0usize..n {
+        buf[i].* = buf[i].*.scale(scale);
+    }
+}
+
+fn transform_copy(input: Slice<Complex>, inverse: bool) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let n = input.len();
-    if n == 0usize or not n.is_power_of_two() {
-        return error NumericErr.DimensionMismatch;
-    }
+    return error NumericErr.DimensionMismatch while n == 0usize or not n.is_power_of_two();
     var buf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
-    buf.ref.extend_from_slice(input)!;
-    if n == 1usize {
-        return buf;
-    }
-
-    -- In-place bit-reversal permutation
-    var j: usize = 0usize;
-    var i: usize = 1usize;
-    while i < n {
-        var bit = n.wrapping_shr(1u32);
-        while j >= bit and bit > 0usize {
-            j = j.wrapping_sub(bit);
-            bit = bit.wrapping_shr(1u32);
-        }
-        j = j.wrapping_add(bit);
-        if i < j {
-            let _ = buf.ref.swap(i, j);
-        }
-        i = i.wrapping_add(1usize);
-    }
-
-    -- Iterative Cooley-Tukey butterfly stages
-    let sign: f64 = if inverse { 1.0f64 } else { -1.0f64 };
-    var len: usize = 2usize;
-    while len <= n {
-        let half = len.wrapping_shr(1u32);
-        let angle = sign * TAU / usize_to_f64(len);
-        let w_len = Complex.new(math.cos(angle), math.sin(angle));
-
-        var start: usize = 0usize;
-        while start < n {
-            var w = Complex.one();
-            var k: usize = 0usize;
-            while k < half {
-                let u = buf.ref.get(start.wrapping_add(k)) match { x? => x, null => Complex.zero() };
-                let t = buf.ref.get(start.wrapping_add(k).wrapping_add(half)) match { x? => x, null => Complex.zero() };
-                let wt = w.mul(t);
-                let _ = buf.ref.set(start.wrapping_add(k), u.add(wt));
-                let _ = buf.ref.set(start.wrapping_add(k).wrapping_add(half), u.sub(wt));
-                w = w.mul(w_len);
-                k = k.wrapping_add(1usize);
-            }
-            start = start.wrapping_add(len);
-        }
-        len = len.wrapping_shl(1u32);
-    }
-
-    if inverse {
-        let inv_n = 1.0f64 / usize_to_f64(n);
-        var si: usize = 0usize;
-        while si < n {
-            let v = buf.ref.get(si) match { x? => x, null => Complex.zero() };
-            let _ = buf.ref.set(si, v.scale(inv_n));
-            si = si.wrapping_add(1usize);
-        }
-    }
+    deliver_alloc<allocator>(buf.extend_from_slice(input))!;
+    transform(buf.as_slice(), inverse);
     buf
 }
 
-pub fn fft(
-    input: Slice<Complex>,
-) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+pub fn fft(input: Slice<Complex>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    fft_core<.A = A, .allocator = allocator>(input, false)
+    transform_copy<.A = A, .allocator = allocator>(input, false)
 }
 
-pub fn ifft(
-    input: Slice<Complex>,
-) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+pub fn ifft(input: Slice<Complex>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    fft_core<.A = A, .allocator = allocator>(input, true)
+    transform_copy<.A = A, .allocator = allocator>(input, true)
 }
 
-pub fn fft_real(
-    samples: Slice<f64>,
-) -> ![NumericErr, AllocErr] Vec<Complex, .A = A, .allocator = allocator>
+pub fn fft_real(samples: Slice<f64>) -> !DecideAllocErr(allocator) !NumericErr Vec<Complex, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let n = samples.len();
-    var cbuf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
-    var i: usize = 0usize;
-    while i < n {
-        let s = samples.get(i) match { v? => v, null => 0.0f64 };
-        cbuf.ref.push(Complex.from_real(s))!;
-        i = i.wrapping_add(1usize);
+    return error NumericErr.DimensionMismatch while n == 0usize or not n.is_power_of_two();
+    var buf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
+    for i in 0usize..n {
+        buf.push(Complex.from_real(samples[i].*))!;
     }
-    fft<.A = A, .allocator = allocator>(cbuf.ref.as_slice())
+    transform(buf.as_slice(), false);
+    buf
 }
 
-pub fn magnitude_spectrum(
-    bins: Slice<Complex>,
-) -> !AllocErr Vec<f64, .A = A, .allocator = allocator>
+pub fn magnitude_spectrum(bins: Slice<Complex>) -> !DecideAllocErr(allocator) Vec<f64, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let n = bins.len();
-    var mags = Vec<f64, .A = A, .allocator = allocator>.with_capacity(n)!;
-    var i: usize = 0usize;
-    while i < n {
-        let c = bins.get(i) match { v? => v, null => Complex.zero() };
-        mags.ref.push(c.abs())!;
-        i = i.wrapping_add(1usize);
+    var mags = Vec<f64, .A = A, .allocator = allocator>.with_capacity(bins.len())!;
+    for i in 0usize..bins.len() {
+        mags.push(bins[i].*.abs())!;
     }
     mags
 }
 
--- SIMD-accelerated descriptive statistics over `Slice<f64>`.
 pub fn mean(data: Slice<f64>) -> !NumericErr f64 {
     let n = data.len();
-    if n == 0usize {
-        return error NumericErr.DomainError;
-    }
-    var sd = data;
-    unsafe { sum_f64_raw(sd.ref.as_addr(), n) / usize_to_f64(n) }
+    return error NumericErr.DomainError while n == 0usize;
+
+    sum_f64(data) / n.as(f64)
 }
 
 pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
     let n = data.len();
-    if n == 0usize or (sample and n < 2usize) {
-        return error NumericErr.DomainError;
-    }
+    return error NumericErr.DomainError while sample and n < 2usize;
     let mu = mean(data)!;
-    var sd = data;
-    let acc = unsafe { sum_sq_diff_f64_raw(sd.ref.as_addr(), mu, n) };
-    let denom = if sample { usize_to_f64(n.wrapping_sub(1usize)) } else { usize_to_f64(n) };
-    acc / denom
+
+    let acc = sum_sq_diff(data, mu);
+    let denom = if sample { n - 1usize } else { n }
+    acc / denom.as(f64)
 }
 
 pub fn std_dev(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
     math.sqrt(variance(data, .sample = sample)!)
 }
 
-pub fn median(
-    data: Slice<f64>,
-) -> ![NumericErr, AllocErr] f64
+pub fn median(data: Slice<f64>) -> !DecideAllocErr(allocator) !NumericErr f64
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let n = data.len();
-    if n == 0usize {
-        return error NumericErr.DomainError;
-    }
+    return error NumericErr.DomainError while n == 0usize;
     var sorted = Vec<f64, .A = A, .allocator = allocator>.with_capacity(n)!;
-    var i: usize = 0usize;
-    while i < n {
-        let v = data.get(i) match { x? => x, null => 0.0f64 };
-        if math.isnan(v) {
-            return error NumericErr.DomainError;
-        }
-        sorted.ref.push(v)!;
-        i = i.wrapping_add(1usize);
+    for i in 0usize..n {
+        let v = data[i].*;
+        return error NumericErr.DomainError while math.isnan(v);
+        sorted.push(v)!;
     }
-    var k: usize = 1usize;
-    while k < n {
-        let key = sorted.ref.get(k) match { x? => x, null => 0.0f64 };
-        var j = k;
-        while j > 0usize {
-            let prev = sorted.ref.get(j.wrapping_sub(1usize)) match { x? => x, null => 0.0f64 };
-            if prev <= key {
-                break;
-            }
-            let _ = sorted.ref.set(j, prev);
-            j = j.wrapping_sub(1usize);
-        }
-        let _ = sorted.ref.set(j, key);
-        k = k.wrapping_add(1usize);
-    }
-    let mid = n.wrapping_shr(1u32);
-    if (n'bitvec and 1usize'bitvec).as(usize) == 1usize {
-        return sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
-    }
-    let a = sorted.ref.get(mid.wrapping_sub(1usize)) match { x? => x, null => 0.0f64 };
-    let b = sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
-    (a + b) * 0.5f64
+    let values = sorted.as_slice();
+    values.sort_unstable_by(|a: *f64, b: *f64| -> Order { a.*.total_cmp(b.*) });
+    let mid = n / 2usize;
+    return values[mid].* while n % 2usize == 1usize;
+    values[mid - 1usize].*.midpoint(values[mid].*)
 }

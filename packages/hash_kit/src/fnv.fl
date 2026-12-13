@@ -1,5 +1,6 @@
+use bits.str_as_bytes;
+use builtin.math.bit_xor;
 use std.prelude.*;
-use bits.{bit_xor64, str_as_bytes};
 
 pub const FNV64_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
 pub const FNV64_PRIME: u64 = 0x00000100000001B3;
@@ -11,72 +12,39 @@ pub struct Fnv1a64 {
 derive Clone, Copy, Eq, Debug for Fnv1a64;
 
 impl Fnv1a64 {
-    pub fn new(.offset_basis: u64 = 0xCBF29CE484222325) -> Self {
-        Fnv1a64 { state: offset_basis }
-    }
+    pub fn new(.offset_basis: u64 = FNV64_OFFSET_BASIS) -> Self = Fnv1a64 { state: offset_basis }
 
-    pub fn reset(*self, .offset_basis: u64 = 0xCBF29CE484222325) {
+    pub fn reset(*self, .offset_basis: u64 = FNV64_OFFSET_BASIS) {
         self.state.* = offset_basis;
     }
 
     pub fn update_byte(*self, byte: u8) {
-        self.state.* = bit_xor64(self.state.*, byte.as(u64)).wrapping_mul(FNV64_PRIME);
+        self.state.* = bit_xor(self.state.*, byte.as(u64)).wrapping_mul(FNV64_PRIME);
     }
 
     pub fn update(*self, data: Slice<u8>) {
-        let len = data.len();
-        return while len == 0usize;
-
-        var cur = data.ref.as_addr();
-        let end = cur.wrapping_add(len);
         var h = self.state.*;
-        unsafe {
-            while cur.wrapping_add(4usize) <= end {
-                let w = u32.from_le(builtin.mem.raw_read_unaligned(u32, cur));
-                h = bit_xor64(h, builtin.math.bit_and(w, 0xFFu32).as(u64)).wrapping_mul(FNV64_PRIME);
-                h = bit_xor64(h, builtin.math.bit_and(w.wrapping_shr(8u32), 0xFFu32).as(u64))
-                    .wrapping_mul(FNV64_PRIME);
-                h = bit_xor64(h, builtin.math.bit_and(w.wrapping_shr(16u32), 0xFFu32).as(u64))
-                    .wrapping_mul(FNV64_PRIME);
-                h = bit_xor64(h, w.wrapping_shr(24u32).as(u64)).wrapping_mul(FNV64_PRIME);
-                cur = cur.wrapping_add(4usize);
-            }
-            while cur < end {
-                let b = builtin.mem.raw_read(u8, cur).as(u64);
-                h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
-                cur = cur.wrapping_add(1usize);
-            }
+        for i in 0usize..data.len() {
+            h = bit_xor(h, data[i].*.as(u64)).wrapping_mul(FNV64_PRIME);
         }
         self.state.* = h;
     }
 
-    pub fn update_str(*self, text: str) {
-        self.update(str_as_bytes(text));
-    }
+    pub fn update_str(*self, text: str) = self.update(str_as_bytes(text));
 
-    pub fn finalize(*self) -> u64 {
-        self.state.*
-    }
+    pub fn finalize(*self) -> u64 = self.state.*;
 }
 
 impl Default for Fnv1a64 {
-    fn default() -> Self {
-        Fnv1a64.new()
-    }
+    fn default() -> Self = Fnv1a64.new();
 }
 
 impl Hasher for Fnv1a64 {
-    fn finish(*self) -> u64 {
-        self.finalize()
-    }
+    fn finish(*self) -> u64 = self.finalize();
 
-    fn write(*self, bytes: Slice<u8>) {
-        self.update(bytes);
-    }
+    fn write(*self, bytes: Slice<u8>) = self.update(bytes);
 
-    fn write_u8(*self, value: u8) {
-        self.update_byte(value);
-    }
+    fn write_u8(*self, value: u8) = self.update_byte(value);
 }
 
 pub fn fnv1a_64(data: Slice<u8>) -> u64 {
