@@ -1,0 +1,85 @@
+{-
+    Node positions are stable until removal. No Vec can contain an element
+    at usize.MAX, so the optional list links need no extra tag.
+-}
+use std.prelude.*;
+
+struct NodeId {
+    index: usize,
+}
+
+derive Copy, Clone, Eq for NodeId;
+
+impl OptionCase for NodeId {
+    fn option_case_is_some(*self) -> bool = self.index.* != usize.MAX;
+    unsafe fn option_case_null() -> Self = NodeId { index: usize.MAX }
+}
+
+struct Payload where K, V {
+    key: K,
+    value: V,
+}
+
+struct Node where K, V, M {
+    payload: ?Payload<K, V>,
+    meta: M,
+    prev: ?NodeId,
+    next: ?NodeId,
+}
+
+impl Node<K, V, M> where K, V, M {
+    fn occupied(key: K, value: V, meta: M) -> Self {
+        Node<K, V, M> { payload: Payload<K, V> { key: key, value: value }, meta: meta, prev: null, next: null }
+    }
+
+    fn with_payload(*self, f: %c fn(*Payload<K, V>) -> R) -> ?R where R, c: Type.vars.Closure {
+        let p? = self.payload else { return null; }
+        f(p)
+    }
+
+    fn replace_value(*self, key: K, value: V) -> ?V {
+        let old? = self.payload.replace(Payload<K, V> { key: key, value: value }) else { return null; }
+        old.value
+    }
+}
+
+struct Queue {
+    head: ?NodeId,
+    tail: ?NodeId,
+    len: usize,
+}
+
+impl Queue {
+    fn empty() -> Self = Queue { head: null, tail: null, len: 0usize }
+
+    fn push_front(*self, nodes: Slice<Node<K, V, M>>, id: NodeId) where K, V, M {
+        let head = self.head.*;
+        let node = nodes[id.index];
+        node.prev.* = null;
+        node.next.* = head;
+        if head is old? do {
+            nodes[old.index].prev.* = id;
+        } else {
+            self.tail.* = id;
+        }
+        self.head.* = id;
+        self.len.* += 1usize;
+    }
+
+    fn detach(*self, nodes: Slice<Node<K, V, M>>, id: NodeId) where K, V, M {
+        let node = nodes[id.index];
+        let prev = node.prev.take();
+        let next = node.next.take();
+        if prev is left? do {
+            nodes[left.index].next.* = next;
+        } else {
+            self.head.* = next;
+        }
+        if next is right? do {
+            nodes[right.index].prev.* = prev;
+        } else {
+            self.tail.* = prev;
+        }
+        self.len.* -= 1usize;
+    }
+}

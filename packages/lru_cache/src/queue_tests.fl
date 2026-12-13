@@ -1,0 +1,121 @@
+use lru.LruCache;
+use s3_fifo.S3FifoCache;
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use std.string.String;
+
+test cache_affine_updates_and_slot_reuse {
+    var lru = LruCache<u64, String>.new(2usize).unwrap();
+    let key = 1u64;
+    assumes lru.put(key, String.from_str("one").unwrap()).is_none();
+    assumes lru.put(2u64, String.from_str("two").unwrap()).is_none();
+    let changed =
+        lru
+            .get_with(
+                key.ref,
+                |s| {
+                    s.push_str("!").unwrap();
+                    s.len()
+                },
+            );
+    assumes changed.contains(4usize);
+    assumes lru.put(3u64, String.from_str("three").unwrap()).is_none();
+    let old = lru.put(key, String.from_str("new").unwrap()).unwrap();
+    assumes old.equals_str("one!");
+    let removed = lru.remove(key.ref).unwrap();
+    assumes removed.equals_str("new");
+    assumes lru.put(4u64, String.from_str("four").unwrap()).is_none();
+    assumes lru.len() == 2usize;
+}
+
+test cache_bounded_ghost_readmission {
+    let huge = S3FifoCache<u64, u64>.new(usize.MAX, .small_percent = 50usize).unwrap();
+    assumes huge.small_capacity() == usize.MAX / 2usize;
+    var cache = S3FifoCache<u64, u64>.new(2usize).unwrap();
+    let a = 1u64;
+    let b = 2u64;
+    let c = 3u64;
+    for round in 0usize..100usize {
+        assumes cache.put(a, 10u64).is_none();
+        assumes cache.put(b, 20u64).is_none();
+        assumes cache.ghost_contains(a.ref);
+        assumes cache.put(a, 11u64).is_none();
+        assumes cache.ghost_len() == 0usize;
+        assumes cache.main_len() == 1usize;
+        assumes cache.put(c, 30u64).is_none();
+        assumes cache.ghost_contains(b.ref);
+        assumes cache.peek(a.ref).contains(11u64);
+        assumes cache.remove(a.ref).contains(11u64);
+        assumes cache.remove(c.ref).contains(30u64);
+        assumes cache.put(b, 21u64).is_none();
+        assumes cache.remove(b.ref).contains(21u64);
+        assumes cache.is_empty();
+        assumes cache.ghost_len() == 0usize;
+    }
+}
+
+test cache_failed_growth_preserves_recency {
+    let layout = Layout.new(4096, 8).unwrap();
+    var backing = Array<u64, 512>.from_repeat(0u64);
+
+    -- The aligned array encloses the lifetime of every cache allocation.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var lru = LruCache<u64, u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new(128).unwrap();
+        var failed = false;
+        for key in 0u64..128u64 {
+            lru.try_put(key, key) match {
+                _! => continue,
+                error err => {
+                    assumes err matches AllocErr.OutOfMemory;
+                    assumes key > 0u64 and lru.len() == key.as(usize);
+                    assumes not lru.contains(key.ref);
+                    let (head, _) = lru.peek_mru().unwrap();
+                    let (tail, _) = lru.peek_lru().unwrap();
+                    assumes head == key - 1u64;
+                    assumes tail == 0u64;
+                    assumes lru.peek(tail.ref).contains(tail);
+                    failed = true;
+                    break;
+                },
+            }
+        }
+        assumes failed;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
+
+test cache_promotions_and_second_chances {
+    var cache = S3FifoCache<u64, u64>.new(4usize, .small_percent = 50usize).unwrap();
+    let a = 1u64;
+    let b = 2u64;
+    let c = 3u64;
+    assumes cache.put(a, 10u64).is_none();
+    assumes cache.put(b, 20u64).is_none();
+    assumes cache.get(a.ref).contains(10u64);
+    assumes cache.put(c, 30u64).is_none();
+    assumes cache.main_len() == 1usize;
+    assumes cache.small_len() == 2usize;
+    assumes cache.contains(b.ref);
+    assumes cache.get(b.ref).contains(20u64);
+    assumes cache.put(4u64, 40u64).is_none();
+    assumes cache.main_len() == 2usize;
+    assumes cache.get(a.ref).contains(10u64);
+    assumes cache.get(c.ref).contains(30u64);
+    assumes cache.put(5u64, 50u64).is_none();
+    assumes cache.len() == 4usize;
+    assumes not cache.contains(b.ref);
+    assumes cache.contains(a.ref) and cache.contains(c.ref);
+}
+
+test cache_single_slot_turnover {
+    var cache = S3FifoCache<u64, u64>.new(1usize).unwrap();
+    for key in 0u64..16u64 {
+        assumes cache.put(key, key).is_none();
+        assumes cache.get(key.ref).contains(key);
+        assumes cache.main_len() == 1usize;
+        assumes cache.small_len() == 0usize;
+        assumes cache.ghost_len() == 0usize;
+    }
+}

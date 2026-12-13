@@ -4,9 +4,11 @@
 -}
 use effects;
 use lru;
+use queue;
+use queue_tests;
 use s3_fifo;
 use tests;
 
-pub use effects.{CacheErr, EvictionReason, on_evict};
+pub use effects.{CacheErr, EvictionReason, on_evict}
 pub use lru.LruCache;
 pub use s3_fifo.S3FifoCache;
