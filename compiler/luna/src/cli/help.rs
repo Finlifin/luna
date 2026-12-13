@@ -1,7 +1,7 @@
 //! Command-scoped help for the public CLI.
 pub const USAGE: &str = "Usage: luna <command> [options]\n       luna help [command]";
 
-pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  demangle    Decode FL3 symbols from arguments or stdin\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, NIR, IIR, LLVM, assembly or attributes\n  comptime    Invoke a comptime function\n  interpret   Execute a runtime entry in the reference interpreter\n  analyze     Inspect resources or text regions\n  packages    Apply a command to explicit package inputs\n  serve       Serve the versioned package stream protocol\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
+pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  demangle    Decode FL3 symbols from arguments or stdin\n  symbolize   Resolve a linked ELF address or Flurry path\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, NIR, IIR, LLVM, assembly or attributes\n  comptime    Invoke a comptime function\n  interpret   Execute a runtime entry in the reference interpreter\n  analyze     Inspect resources or text regions\n  packages    Apply a command to explicit package inputs\n  serve       Serve the versioned package stream protocol\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
 
 const FRONTEND: &str = "
 Frontend options:
@@ -38,6 +38,7 @@ const TARGET_OPTS: &str = "  --bin <name>               Select a named binary ta
 const HOST: &str = "
 Host options (build, run, native tests, LLVM/assembly dumps):
   --opt-level 0|1|2|3
+  --debug-output embedded|separate   Write a separate .debug file for Linux ELF
   --debug-info none|lines|full   Emit DWARF (-g for full, -g0 for none)
   --remap-path-prefix FROM=TO    Rewrite debug file paths (repeatable)
   --host-intrinsic <operation=selector> (repeatable)
@@ -99,6 +100,9 @@ fn command_help(name: &str) -> Result<String, String> {
     }
     if name == "fmt" {
         return Ok(fmt::render_help());
+    }
+    if name == "symbolize" {
+        return Ok("luna symbolize --object <ELF> (--address <link address> | --lookup <Flurry path>)\nAddresses use decimal or 0x-prefixed hexadecimal. Subtract the module load bias for a runtime PC.\n".into());
     }
     if name == "demangle" {
         return Ok("luna demangle [--verbose] [symbol ...]\nRead one symbol per line from stdin when no names are given.\n".into());

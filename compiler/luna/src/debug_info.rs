@@ -15,6 +15,7 @@ pub enum DebugLevel {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DebugOptions {
     pub level: DebugLevel,
+    pub separate: bool,
     pub prefixes: Vec<(PathBuf, PathBuf)>,
 }
 

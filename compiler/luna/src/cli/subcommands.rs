@@ -117,6 +117,43 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             std::iter::once(OsString::from("--packages-stream-v1")).chain(args.into_iter().skip(2)),
         );
     }
+    if first == "symbolize" {
+        use crate::symbolize::{Query, Selection};
+        let mut object = None;
+        let mut choice = None;
+        let mut i = 1;
+        while i < args.len() {
+            let flag = args[i].to_str().ok_or("expected a symbolize option")?;
+            match flag {
+                "--object" => once(&mut object, value(&args, &mut i, flag)?, flag)?,
+                "--address" | "--lookup" => {
+                    if choice.is_some() {
+                        return Err("expected exactly one --address or --lookup".into());
+                    }
+                    let v = value_utf8(&args, &mut i, flag)?;
+                    choice = Some(if flag == "--address" {
+                        let address = if let Some(hex) =
+                            v.strip_prefix("0x").or_else(|| v.strip_prefix("0X"))
+                        {
+                            u64::from_str_radix(hex, 16)
+                        } else {
+                            v.parse::<u64>()
+                        }
+                        .map_err(|_| format!("invalid link address {v}"))?;
+                        Selection::Address(address)
+                    } else {
+                        Selection::Lookup(v)
+                    });
+                }
+                _ => return Err(format!("unknown symbolize option '{flag}'")),
+            }
+            i += 1;
+        }
+        return Ok(Command::Symbolize(Query {
+            object: object.ok_or("symbolize requires --object")?.into(),
+            choice: choice.ok_or("symbolize requires --address or --lookup")?,
+        }));
+    }
     if first == "demangle" {
         let mut detailed = false;
         let mut names = Vec::new();
@@ -428,6 +465,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         "-g",
         "-g0",
         "--debug-info",
+        "--debug-output",
         "--remap-path-prefix",
         "--opt-level",
         "--host-intrinsic",
@@ -1363,6 +1401,7 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--comptime-not-protocol"
             | "--comptime-intrinsic"
             | "--debug-info"
+            | "--debug-output"
             | "--remap-path-prefix"
             | "--opt-level"
             | "--host-intrinsic"

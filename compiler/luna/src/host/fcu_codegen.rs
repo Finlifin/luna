@@ -685,6 +685,24 @@ pub fn link_cgu_artifacts(
     config: &FcuCodegenConfig,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
+    if config.debug.separate {
+        if !config.debug.enabled()
+            || !config
+                .toolchain
+                .target_triple
+                .as_deref()
+                .map_or(cfg!(target_os = "linux"), |t| {
+                    t.split('-').any(|v| v == "linux")
+                })
+        {
+            return Err("separate debug output requires debug information and Linux ELF".into());
+        }
+        let mut embedded = config.clone();
+        embedded.debug.separate = false;
+        return crate::symbolize::split(output_path, |staged| {
+            link_cgu_artifacts(artifacts, staged, kind, &embedded, cache_dir).map(|_| ())
+        });
+    }
     let _t_link = crate::timings::phase("fcu.link_cgu_artifacts");
     if artifacts.is_empty() {
         return Err("cannot link empty CGU artifact list".into());
@@ -960,6 +978,9 @@ pub fn link_cgu_artifacts(
         if use_lld {
             args.push("-fuse-ld=lld".into());
         }
+        if config.debug.enabled() && cfg!(target_os = "linux") {
+            args.push("-Wl,--build-id=sha1".into());
+        }
         if kind == LinkOutputKind::SharedLibrary {
             args.push("-shared".into());
             #[cfg(target_os = "linux")]
@@ -1120,6 +1141,7 @@ pub fn build_test_suite_with_shared_libs(
     let (shared_lib_path, shared_lib_reused) = if !lib_artifacts.is_empty() {
         let mut h = Sha256::new();
         h.update(b"FLURRY_TEST_SHARED_LIB_V1");
+        h.update_bool(config.debug.separate);
         h.update_u32(lib_artifacts.len() as u32);
         for art in &lib_artifacts {
             h.update(&art.cache_key.0);
@@ -1131,7 +1153,9 @@ pub fn build_test_suite_with_shared_libs(
         let lib_filename = format!("libflurry_deps_{}.so", &digest[..16]);
         let lib_path = output_dir.join(&lib_filename);
 
-        if lib_path.is_file() {
+        if lib_path.is_file()
+            && (!config.debug.separate || crate::symbolize::has_matching_debug(&lib_path))
+        {
             (Some(lib_path), true)
         } else {
             let lib_paths: Vec<PathBuf> = lib_artifacts.iter().map(|a| a.path.clone()).collect();

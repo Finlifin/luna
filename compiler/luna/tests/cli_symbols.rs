@@ -31,6 +31,33 @@ fn rejects_conflicting_or_inapplicable_debug_flags() {
     for args in [
         &["dump", "demo.fl", "--emit", "ast", "-g"][..],
         &["build", "demo.fl", "-o", "demo", "-g", "-g0"],
+        &[
+            "build",
+            "demo.fl",
+            "-o",
+            "demo",
+            "--debug-output",
+            "separate",
+        ],
+        &[
+            "dump",
+            "demo.fl",
+            "--emit",
+            "llvm",
+            "-g",
+            "--debug-output",
+            "separate",
+        ],
+        &["symbolize", "--address", "0x123"],
+        &[
+            "symbolize",
+            "--object",
+            "foo",
+            "--address",
+            "0x123",
+            "--lookup",
+            "bar",
+        ],
         &["build", "demo.fl", "-o", "demo", "--debug-info", "bad"],
         &[
             "build",
@@ -124,5 +151,58 @@ fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
     assert!(lines.contains("emissionKind: LineTablesOnly"));
     assert!(lines.contains("!DILocation(line: 3, column: 13,"));
     assert!(!lines.contains("DILocalVariable"));
+    let exe = root.join("sample");
+    let out = Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("build")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .args(["-g", "--debug-output", "separate", "--remap-path-prefix"])
+        .arg(format!("{}=/src", root.display()))
+        .arg("--sysroot")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library"))
+        .arg("--cache-dir")
+        .arg(root.join("cache"))
+        .args(["-j", "4"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(Command::new(&exe).status().unwrap().success());
+    let image = fs::read(&exe).unwrap();
+    assert!(image.windows(14).any(|w| w == b".gnu_debuglink"));
+    assert!(!image.windows(11).any(|w| w == b".debug_info"));
+    let debug = root.join("sample.debug");
+    let mut info = fs::read(&debug).unwrap();
+    assert!(info.windows(11).any(|w| w == b".debug_info"));
+    let query = |flag: &str, needle: &str| {
+        Command::new(env!("CARGO_BIN_EXE_luna"))
+            .args(["symbolize", "--object"])
+            .arg(&exe)
+            .args([flag, needle])
+            .output()
+            .unwrap()
+    };
+    let lookup = query("--lookup", "demo.bump");
+    assert!(lookup.status.success(), "{lookup:?}");
+    let text = String::from_utf8(lookup.stdout).unwrap();
+    assert!(text.contains(&sym), "{text}");
+    let addr = text.strip_prefix('[').unwrap().split_once(',').unwrap().0;
+    let entry = query("--address", addr);
+    assert!(entry.status.success(), "{entry:?}");
+    assert!(
+        String::from_utf8_lossy(&entry.stdout).contains("demo.bump  /src/demo.fl:2:"),
+        "{entry:?}"
+    );
+    info.push(0);
+    fs::write(&debug, &info).unwrap();
+    let bad = query("--address", addr);
+    assert!(
+        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("does not match"),
+        "{bad:?}"
+    );
     fs::remove_dir_all(&root).unwrap();
 }

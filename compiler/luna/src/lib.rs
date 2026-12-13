@@ -4,6 +4,7 @@
 pub mod build_context;
 pub mod cli;
 pub mod debug_info;
+pub mod symbolize;
 pub mod diagnostic_render;
 pub mod fcu_driver;
 pub mod host;

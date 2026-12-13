@@ -113,6 +113,7 @@ pub enum Command {
     HelpTopic(String),
     Fmt(Vec<OsString>),
     Lsp(Vec<OsString>),
+    Symbolize(crate::symbolize::Query),
     Demangle {
         detailed: bool,
         names: Vec<String>,
@@ -313,6 +314,7 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     use crate::debug_info::{DebugLevel, DebugOptions};
     let mut debug = DebugOptions::default();
     let mut debug_level = None;
+    let mut debug_output = None;
     let mut optimization = None;
     let mut interpret = None;
     let mut tests = false;
@@ -488,6 +490,18 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                             _ => return Err("--debug-info requires none, lines or full".into()),
                         },
                     });
+                    continue;
+                }
+                Some("--debug-output") => {
+                    if debug_output.is_some() {
+                        return Err("--debug-output may only be specified once".into());
+                    }
+                    debug_output =
+                        Some(match option_value(&mut args, "--debug-output")?.to_str() {
+                            Some("embedded") => false,
+                            Some("separate") => true,
+                            _ => return Err("--debug-output requires embedded or separate".into()),
+                        });
                     continue;
                 }
                 Some("--remap-path-prefix") => {
@@ -1467,6 +1481,13 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
         );
     }
     debug.level = debug_level.unwrap_or_default();
+    debug.separate = debug_output.unwrap_or(false);
+    if debug_output.is_some() && !debug.enabled() {
+        return Err("--debug-output requires enabled debug information".into());
+    }
+    if debug.separate && !matches!(&host, Some((_, HostOutput::Executable))) && !native_tests {
+        return Err("--debug-output separate requires a linked executable".into());
+    }
     if (debug_level.is_some() || !debug.prefixes.is_empty()) && host.is_none() && !native_tests {
         return Err("debug information requires native code generation".into());
     }

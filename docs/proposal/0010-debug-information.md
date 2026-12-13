@@ -29,7 +29,7 @@ demo.math.bump   /src/demo/math.fl:2:15
 
 适用于 `build`、`run`、原生 `test` 和相应 LLVM／汇编 dump。仅对最终链接产物接受显式分离请求。对语法 dump、纯检查、解释器、冲突选项或目标不支持的组合，显式请求给出诊断。无调试信息、生成后拆分、删除普通符号是三个操作，不隐式等同。
 
-建议的查询入口仍属于同一 `luna` 二进制。
+Linux ELF 上 `--debug-output embedded` 为默认值。`--debug-output separate` 要求开启调试信息并生成最终链接镜像，使用 `llvm-objcopy` 将调试节移至同目录的 `<镜像名>.debug` 并写入 GNU debug link。发布前校验 CRC 与 build ID。查询通过 `llvm-symbolizer` 获取地址与内联栈，通过 `llvm-nm` 查找有物理符号的入口和范围。查找工具时优先选择带 `-21` 的程序名，再尝试无版本后缀的程序名。查询分离产物时，将镜像和调试文件放在同一目录，缺失或错配会报错。当前不支持仅靠抽象定义或内联点反查名字。
 
 ```sh
 luna build . -o demo --opt-level 2 -g --debug-output separate

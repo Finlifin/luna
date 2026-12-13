@@ -67,6 +67,7 @@ fn main() -> ExitCode {
         }
         Command::Run(_)
         | Command::Fmt(_)
+        | Command::Symbolize(_)
         | Command::Demangle { .. }
         | Command::Lsp(_)
         | Command::PackageStream { .. }
@@ -82,6 +83,7 @@ fn main() -> ExitCode {
 
     let result = match command {
         Command::Fmt(_) | Command::Lsp(_) | Command::Run(_) => unreachable!(),
+        Command::Symbolize(q)=>q.execute().and_then(|text|output::write_stdout(&text)),
         Command::Demangle { detailed, names } => demangle(detailed, names).map_err(|e| e.to_string()),
         Command::Workspace(request) => request.execute(),
         Command::PkgInit(opts) => {
