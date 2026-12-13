@@ -204,7 +204,7 @@ test dense_matrix_lu_partial_pivoting_det_solve_and_inverse {
     }
     assert_true(math.abs(d_a * d_inv - 1.0f64) < 0.0000000001f64);
 
-    let tr = mat.ref.transpose().unwrap();
+    let tr = mat.transpose();
     let tr_v = tr.ref.get(2usize, 3usize).unwrap();
     assert_true(math.abs(tr_v - 5.0f64) < 0.0000000001f64);
 
@@ -288,7 +288,7 @@ test simd_dot_matvec_matmul_and_wide_lu {
             assert_true(mat.set(r, c, v));
         }
     }
-    let scaled = mat.ref.scale(2.0f64).unwrap();
+    let scaled = mat.scale(2.0f64);
     let doubled = mat.ref.add(mat.ref)! {
         _ => std.process.abort(),
     }
@@ -379,6 +379,41 @@ test spectral_fixed_allocator_single_buffer {
         for i in 0usize..4usize {
             assert_true(bins[i].*.approx_eq(Complex.one()));
         }
+    }
+    assert_true(arena.live_allocations() == 0usize);
+}
+
+test matrix_shapes_empty_products_and_pivot_tolerance {
+    assert_true(Matrix.zeros(usize.MAX, 2usize).contains_err(NumericErr.Overflow));
+    assert_true(Matrix.zeros(usize.MAX, 1usize).contains_err(NumericErr.Overflow));
+    let a = Matrix.zeros(3usize, 0usize).unwrap();
+    let b = Matrix.zeros(0usize, 2usize).unwrap();
+    let c = a.ref.matmul(b.ref).unwrap();
+    assert_true(c.ref.rows() == 3usize and c.ref.cols() == 2usize);
+    assert_true(c.ref.get(2usize, 1usize).unwrap() == 0.0f64);
+    assert_true(c.ref.get(3usize, 0usize).is_none());
+    let single = Matrix.identity(1usize).unwrap();
+    assert_true(single.ref.lu_decompose(.pivot_tol = -1.0f64).contains_err(NumericErr.DomainError));
+    assert_true(single.ref.lu_decompose(.pivot_tol = f64.NAN).contains_err(NumericErr.DomainError));
+    assert_true(dot_f64(Slice<f64>.empty(), single.ref.as_slice()).contains_err(NumericErr.DimensionMismatch));
+}
+
+test matrix_allocator_failure_and_recovery {
+    var backing = Array<u64, 8>.from_repeat(0u64);
+
+    -- The backing array supplies eight aligned words until all clients drop.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, Layout.new(64, 8).unwrap());
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        let m = Matrix<.A = FixedBufferAllocator, .allocator = arena.ref>.identity(2usize)! {
+            _ => std.process.abort(),
+        }
+        let failed = m.ref.lu_decompose();
+        assert_true(failed matches error AllocErr.OutOfMemory);
+        assert_true(arena.live_allocations() == 1usize);
+        assert_true(m.ref.get(1usize, 1usize).unwrap() == 1.0f64);
+        let copy = m.ref.transpose().unwrap();
+        assert_true(copy.ref.get(0usize, 0usize).unwrap() == 1.0f64);
     }
     assert_true(arena.live_allocations() == 0usize);
 }

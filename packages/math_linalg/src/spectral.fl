@@ -5,7 +5,7 @@
 use builtin.math;
 use complex.Complex;
 use numerics.NumericErr;
-use simd_kernels.{sum_f64_raw, sum_sq_diff_f64_raw}
+use simd_kernels.{sum_f64, sum_sq_diff}
 use std.collections.Vec;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -124,9 +124,7 @@ pub fn mean(data: Slice<f64>) -> !NumericErr f64 {
     let n = data.len();
     return error NumericErr.DomainError while n == 0usize;
 
-    -- The slice keeps all n contiguous f64 values readable for this call.
-    let total = unsafe { sum_f64_raw(data.as_addr(), n) }
-    total / n.as(f64)
+    sum_f64(data) / n.as(f64)
 }
 
 pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
@@ -134,8 +132,7 @@ pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
     return error NumericErr.DomainError while sample and n < 2usize;
     let mu = mean(data)!;
 
-    -- The reduction reads exactly the same n elements as mean.
-    let acc = unsafe { sum_sq_diff_f64_raw(data.as_addr(), mu, n) }
+    let acc = sum_sq_diff(data, mu);
     let denom = if sample { n - 1usize } else { n }
     acc / denom.as(f64)
 }

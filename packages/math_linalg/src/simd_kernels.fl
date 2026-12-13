@@ -1,186 +1,137 @@
 {-
-    SIMD-accelerated `f64` linear-algebra and statistics kernels powered by
-    `std.simd` (`NativeSimd<f64>` automatically adapting to AVX-512F / AVX2 /
-    SSE2 / portable lanes) with operator overloading (`+`, `-`, `*`, `+=`) and
-    `reduce_sum()`:
-    - `dot_f64_raw` / `dot_f64`: inner product
-    - `axpy_f64_raw`: `y[j] += alpha * x[j]` (powers SIMD `matmul` & LU elimination)
-    - `add_f64_raw`, `scale_f64_raw`: vectorized element-wise matrix ops
-    - `matmul_4x4_simd`: register-blocked 4x4 `f64x4` matrix multiplication
-    - `sum_f64_raw`, `sum_sq_diff_f64_raw`, `sum_sq_sub_f64_raw`: vectorized reductions
+    Native-width vector arithmetic on full slices. Scalar tails use the same
+    element indices, without rounding reads or writes past the slice end.
 -}
-use builtin.mem as raw_mem;
 use numerics.NumericErr;
 use std.prelude.*;
-use std.simd.{NativeSimd, f64x4, native_lanes};
+use std.simd.{Simd, f64x4, native_lanes}
 
-typealias F64Vec = NativeSimd<f64>;
-const F64_LANES: usize = native_lanes(f64);
+const LANES: usize = native_lanes(f64);
+typealias Lanes = Simd<f64, LANES>;
 
--- SIMD dot product over raw `f64` buffers `a[0..n]` and `b[0..n]`.
-pub unsafe fn dot_f64_raw(a: usize, b: usize, n: usize) -> f64 {
-    var i: usize = 0usize;
-    var acc = F64Vec.zero();
-    while i.wrapping_add(F64_LANES) <= n {
-        let off = i.wrapping_shl(3u32);
-        let va = F64Vec.load_unaligned(a.wrapping_add(off));
-        let vb = F64Vec.load_unaligned(b.wrapping_add(off));
-        acc += va * vb;
-        i = i.wrapping_add(F64_LANES);
+fn load(src: Slice<f64>, i: usize) -> Lanes = Lanes.from_slice(src.subslice_from(i).unwrap()).unwrap();
+
+fn store(dst: Slice<f64>, i: usize, values: Lanes) {
+    let wrote = values.write_to_slice(dst.subslice_from(i).unwrap());
+    if wrote != LANES {
+        std.process.abort();
     }
-    var total = acc.reduce_sum();
-    while i < n {
-        let off = i.wrapping_shl(3u32);
-        total = total + raw_mem.raw_read(f64, a.wrapping_add(off)) * raw_mem.raw_read(f64, b.wrapping_add(off));
-        i = i.wrapping_add(1usize);
-    }
-    total
 }
 
--- Public safe SIMD dot product over two equal-length `Slice<f64>` vectors.
 pub fn dot_f64(a: Slice<f64>, b: Slice<f64>) -> !NumericErr f64 {
-    let n = a.len();
-    if n != b.len() {
-        return error NumericErr.DimensionMismatch;
-    }
-    if n == 0usize {
-        return 0.0f64;
-    }
-    var sa = a;
-    var sb = b;
-    unsafe { dot_f64_raw(sa.ref.as_addr(), sb.ref.as_addr(), n) }
-}
-
--- SIMD AXPY kernel: `y[j] += alpha * x[j]` for `j in 0..n`.
-pub unsafe fn axpy_f64_raw(y: usize, x: usize, alpha: f64, n: usize) {
-    if alpha == 0.0f64 {
-        return;
-    }
-    var i: usize = 0usize;
-    let va = F64Vec.splat(alpha);
-    while i.wrapping_add(F64_LANES) <= n {
-        let off = i.wrapping_shl(3u32);
-        let vx = F64Vec.load_unaligned(x.wrapping_add(off));
-        let vy = F64Vec.load_unaligned(y.wrapping_add(off));
-        (vy + va * vx).store_unaligned(y.wrapping_add(off));
-        i = i.wrapping_add(F64_LANES);
-    }
-    while i < n {
-        let off = i.wrapping_shl(3u32);
-        let cur = raw_mem.raw_read(f64, y.wrapping_add(off));
-        let xv = raw_mem.raw_read(f64, x.wrapping_add(off));
-        raw_mem.raw_write(y.wrapping_add(off), cur + alpha * xv);
-        i = i.wrapping_add(1usize);
-    }
-}
-
--- Register-blocked 4x4 matrix multiply using `f64x4` (`C = A * B`).
--- Loads all 4 rows of `B` once into vector registers and broadcasts each `A[i, k]`.
-pub unsafe fn matmul_4x4_simd(a: usize, b: usize, out: usize) {
-    let b0 = f64x4.load_unaligned(b);
-    let b1 = f64x4.load_unaligned(b.wrapping_add(32usize));
-    let b2 = f64x4.load_unaligned(b.wrapping_add(64usize));
-    let b3 = f64x4.load_unaligned(b.wrapping_add(96usize));
-
-    var r: usize = 0usize;
-    while r < 4usize {
-        let row_off = r.wrapping_shl(5u32); -- r * 4 * 8
-        let a0 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off)));
-        let a1 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(8usize))));
-        let a2 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(16usize))));
-        let a3 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(24usize))));
-        let c_row = (a0 * b0 + a1 * b1) + (a2 * b2 + a3 * b3);
-        c_row.store_unaligned(out.wrapping_add(row_off));
-        r = r.wrapping_add(1usize);
-    }
-}
-
--- SIMD element-wise addition: `dst[i] = a[i] + b[i]`.
-pub unsafe fn add_f64_raw(dst: usize, a: usize, b: usize, n: usize) {
-    var i: usize = 0usize;
-    while i.wrapping_add(F64_LANES) <= n {
-        let off = i.wrapping_shl(3u32);
-        let sum = F64Vec.load_unaligned(a.wrapping_add(off))
-            + F64Vec.load_unaligned(b.wrapping_add(off));
-        sum.store_unaligned(dst.wrapping_add(off));
-        i = i.wrapping_add(F64_LANES);
-    }
-    while i < n {
-        let off = i.wrapping_shl(3u32);
-        let v = raw_mem.raw_read(f64, a.wrapping_add(off)) + raw_mem.raw_read(f64, b.wrapping_add(off));
-        raw_mem.raw_write(dst.wrapping_add(off), v);
-        i = i.wrapping_add(1usize);
-    }
-}
-
--- SIMD element-wise scaling: `dst[i] = src[i] * factor`.
-pub unsafe fn scale_f64_raw(dst: usize, src: usize, factor: f64, n: usize) {
-    var i: usize = 0usize;
-    let vf = F64Vec.splat(factor);
-    while i.wrapping_add(F64_LANES) <= n {
-        let off = i.wrapping_shl(3u32);
-        (F64Vec.load_unaligned(src.wrapping_add(off)) * vf).store_unaligned(dst.wrapping_add(off));
-        i = i.wrapping_add(F64_LANES);
-    }
-    while i < n {
-        let off = i.wrapping_shl(3u32);
-        raw_mem.raw_write(dst.wrapping_add(off), raw_mem.raw_read(f64, src.wrapping_add(off)) * factor);
-        i = i.wrapping_add(1usize);
-    }
-}
-
--- SIMD sum reduction over `x[0..n]`.
-pub unsafe fn sum_f64_raw(x: usize, n: usize) -> f64 {
-    var i: usize = 0usize;
-    var acc = F64Vec.zero();
-    while i.wrapping_add(F64_LANES) <= n {
-        acc += F64Vec.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32)));
-        i = i.wrapping_add(F64_LANES);
+    return error NumericErr.DimensionMismatch while a.len() != b.len();
+    var acc = Lanes.zero();
+    var i = 0usize;
+    while a.len() - i >= LANES {
+        acc = acc.add(load(a, i).mul(load(b, i)));
+        i += LANES;
     }
     var total = acc.reduce_sum();
-    while i < n {
-        total = total + raw_mem.raw_read(f64, x.wrapping_add(i.wrapping_shl(3u32)));
-        i = i.wrapping_add(1usize);
+    for j in i..a.len() {
+        total += a[j].* * b[j].*;
     }
     total
 }
 
--- SIMD squared-deviation sum: `sum((x[i] - mu)^2)` for `variance` / `std_dev`.
-pub unsafe fn sum_sq_diff_f64_raw(x: usize, mu: f64, n: usize) -> f64 {
-    var i: usize = 0usize;
-    let vmu = F64Vec.splat(mu);
-    var acc = F64Vec.zero();
-    while i.wrapping_add(F64_LANES) <= n {
-        let d = F64Vec.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32))) - vmu;
-        acc += d * d;
-        i = i.wrapping_add(F64_LANES);
+fn axpy(y: Slice<f64>, x: Slice<f64>, alpha: f64) {
+    return while alpha == 0.0f64;
+    let scale = Lanes.splat(alpha);
+    var i = 0usize;
+    while y.len() - i >= LANES {
+        store(y, i, load(y, i).add(scale.mul(load(x, i))));
+        i += LANES;
+    }
+    for j in i..y.len() {
+        y[j].* = y[j].* + alpha * x[j].*;
+    }
+}
+
+-- Register blocking keeps all rows of the right operand live across the four products.
+fn matmul_4x4(a: Slice<f64>, b: Slice<f64>, dst: Slice<f64>) {
+    let b0 = f64x4.from_slice(b).unwrap();
+    let b1 = f64x4.from_slice(b.subslice_from(4usize).unwrap()).unwrap();
+    let b2 = f64x4.from_slice(b.subslice_from(8usize).unwrap()).unwrap();
+    let b3 = f64x4.from_slice(b.subslice_from(12usize).unwrap()).unwrap();
+    for row in 0usize..4usize {
+        let i = row * 4usize;
+        let p0 = f64x4.splat(a[i].*).mul(b0);
+        let p1 = f64x4.splat(a[i + 1usize].*).mul(b1);
+        let p2 = f64x4.splat(a[i + 2usize].*).mul(b2);
+        let p3 = f64x4.splat(a[i + 3usize].*).mul(b3);
+        let result = p0.add(p1).add(p2.add(p3));
+        let wrote = result.write_to_slice(dst.subslice_from(i).unwrap());
+        if wrote != 4usize {
+            std.process.abort();
+        }
+    }
+}
+
+fn add_into(dst: Slice<f64>, a: Slice<f64>, b: Slice<f64>) {
+    var i = 0usize;
+    while dst.len() - i >= LANES {
+        store(dst, i, load(a, i).add(load(b, i)));
+        i += LANES;
+    }
+    for j in i..dst.len() {
+        dst[j].* = a[j].* + b[j].*;
+    }
+}
+
+fn scale_into(dst: Slice<f64>, src: Slice<f64>, factor: f64) {
+    let scale = Lanes.splat(factor);
+    var i = 0usize;
+    while dst.len() - i >= LANES {
+        store(dst, i, load(src, i).mul(scale));
+        i += LANES;
+    }
+    for j in i..dst.len() {
+        dst[j].* = src[j].* * factor;
+    }
+}
+
+fn sum_f64(x: Slice<f64>) -> f64 {
+    var acc = Lanes.zero();
+    var i = 0usize;
+    while x.len() - i >= LANES {
+        acc = acc.add(load(x, i));
+        i += LANES;
     }
     var total = acc.reduce_sum();
-    while i < n {
-        let d = raw_mem.raw_read(f64, x.wrapping_add(i.wrapping_shl(3u32))) - mu;
-        total = total + d * d;
-        i = i.wrapping_add(1usize);
+    for j in i..x.len() {
+        total += x[j].*;
     }
     total
 }
 
--- SIMD squared L2 distance: `sum((a[i] - b[i])^2)` for `residual_norm`.
-pub unsafe fn sum_sq_sub_f64_raw(a: usize, b: usize, n: usize) -> f64 {
-    var i: usize = 0usize;
-    var acc = F64Vec.zero();
-    while i.wrapping_add(F64_LANES) <= n {
-        let off = i.wrapping_shl(3u32);
-        let d = F64Vec.load_unaligned(a.wrapping_add(off))
-            - F64Vec.load_unaligned(b.wrapping_add(off));
-        acc += d * d;
-        i = i.wrapping_add(F64_LANES);
+fn sum_sq_diff(x: Slice<f64>, mu: f64) -> f64 {
+    let center = Lanes.splat(mu);
+    var acc = Lanes.zero();
+    var i = 0usize;
+    while x.len() - i >= LANES {
+        let d = load(x, i).sub(center);
+        acc = acc.add(d.mul(d));
+        i += LANES;
     }
     var total = acc.reduce_sum();
-    while i < n {
-        let off = i.wrapping_shl(3u32);
-        let d = raw_mem.raw_read(f64, a.wrapping_add(off)) - raw_mem.raw_read(f64, b.wrapping_add(off));
-        total = total + d * d;
-        i = i.wrapping_add(1usize);
+    for j in i..x.len() {
+        let d = x[j].* - mu;
+        total += d * d;
+    }
+    total
+}
+
+fn sum_sq_sub(a: Slice<f64>, b: Slice<f64>) -> f64 {
+    var acc = Lanes.zero();
+    var i = 0usize;
+    while a.len() - i >= LANES {
+        let d = load(a, i).sub(load(b, i));
+        acc = acc.add(d.mul(d));
+        i += LANES;
+    }
+    var total = acc.reduce_sum();
+    for j in i..a.len() {
+        let d = a[j].* - b[j].*;
+        total += d * d;
     }
     total
 }
