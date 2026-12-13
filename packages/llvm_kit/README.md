@@ -1,0 +1,44 @@
+# llvm_kit
+
+An LLVM-C backend for single-block integer functions. `Llvm.system_library()`
+uses the trusted Linux loader search path for `libLLVM.so`. This package was
+exercised on x86-64 Linux with LLVM 23.1.5. A caller can also open a trusted
+versioned library with `dynlib.Library.open` and pass it to `Llvm.load`.
+The shared library must implement the LLVM-C signatures and x86 registration
+symbols declared in `src/bindings.fl`. Only the load boundary and raw calls
+require the caller to assert ABI compatibility. The other packages do not
+link LLVM.
+
+The library outlives the borrowed dispatch table. Contexts own types and
+outlive their modules. Functions, blocks and values borrow their module.
+Builders, printed messages, target machines and output buffers have their own
+disposers. Keep operations on the same context serialized. Do not alter raw
+handles or mutate the module through foreign calls while using safe wrappers.
+
+`Context.integer` supports widths 1–64. `Module.function` accepts up to 32
+parameters with a common result and argument type. `Function.entry` reopens
+the same block. `Builder` checks operand ownership and rejects instructions
+after a return. It supports integer constants, addition, subtraction,
+multiplication and return. Verification reports malformed IR through
+`LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones
+the module before code generation. `ObjectEmitter.bytes()` borrows the native
+object buffer. `write(path)` persists it.
+
+## Native example
+
+The [Flurry program](examples/emit/src/main.fl) generates `weighted(x, y) = 3*x + y`.
+From the repository root with Linux, LLVM and Clang installed, run
+
+```sh
+mkdir -p target
+luna test packages/llvm_kit --sysroot library
+luna run packages/llvm_kit/examples/emit --sysroot library
+cat target/weighted.ll
+llvm-readobj --file-headers --symbols target/weighted.o
+clang packages/llvm_kit/examples/emit/caller.c target/weighted.o -o target/weighted-test
+./target/weighted-test
+```
+
+The C caller checks positive and negative arguments. The rejection fixture
+`luna check packages/llvm_kit/tests/escape_context --sysroot library`
+should report E7306 when a module escapes its local context.

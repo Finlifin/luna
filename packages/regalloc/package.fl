@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "regalloc",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Typed live intervals, linear-scan allocation and reusable spill slots",
+    dependencies: { std: { namespace: "lang.flurry" }, index_vec: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../index_vec" } },
+}

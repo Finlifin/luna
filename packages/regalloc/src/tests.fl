@@ -1,0 +1,91 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use intervals.{Interval, Intervals, RegErr, VReg}
+use plan.{Access, Location}
+
+test bounds {
+    check(Interval.new(4usize, 4usize) matches error RegErr.EmptyInterval);
+    var live = Intervals.new();
+    let id = live.add(Interval.new(4usize, 8usize).unwrap());
+    live.touch(id, 1usize).unwrap();
+    live.touch(id, 10usize).unwrap();
+    check(live.get(id).contains(Interval.new(1usize, 11usize).unwrap()));
+    check(live.touch(id, usize.MAX) matches error RegErr.PositionOverflow);
+    check(live.touch(VReg.new(9usize).unwrap(), 0usize) matches error RegErr.UnknownRegister);
+}
+
+test evict_longest {
+    var live = Intervals.new();
+    let short = live.add(Interval.new(1usize, 3usize).unwrap());
+    let long = live.add(Interval.new(0usize, 10usize).unwrap());
+    let tail = live.add(Interval.new(3usize, 6usize).unwrap());
+    let plan = live.allocate(1usize);
+    check(plan.spill_slots() == 1usize);
+    check(plan.location(long).contains(Location.spill { slot: 0usize }));
+    check(plan.location(short).contains(Location.physical { reg: 0usize }));
+    check(plan.location(tail) == plan.location(short));
+    check(plan.read(long, 0usize) matches error RegErr.ScratchConflict);
+    check(plan.read(long, 1usize).unwrap() == Access.reload { slot: 0usize, reg: 1usize });
+    check(plan.write(long, 1usize).unwrap() == Access.store { reg: 1usize, slot: 0usize });
+}
+
+test slot_reuse {
+    var live = Intervals.new();
+    let a = live.add(Interval.new(0usize, 8usize).unwrap());
+    let b = live.add(Interval.new(1usize, 2usize).unwrap());
+    let c = live.add(Interval.new(2usize, 4usize).unwrap());
+    let all = live.allocate(0usize);
+    check(all.spill_slots() == 2usize);
+    check(all.location(b) == all.location(c));
+    check(all.location(a) != all.location(c));
+    let enough = live.allocate(2usize);
+    check(enough.spill_slots() == 0usize);
+}
+
+test interference {
+    var live = Intervals.new();
+    for i in 0usize..48usize {
+        let start = i * 17usize % 23usize;
+        let _ = live.add(Interval.new(start, start + 1usize + i % 7usize).unwrap());
+    }
+    for k in 0usize..6usize {
+        let plan = live.allocate(k);
+        for i in 0usize..live.len() {
+            let a = VReg.new(i).unwrap();
+            check(plan.location(a).is_some());
+            for j in 0usize..i {
+                let b = VReg.new(j).unwrap();
+                if live.get(a).unwrap().overlaps(live.get(b).unwrap()) {
+                    check(plan.location(a) != plan.location(b));
+                }
+            }
+        }
+    }
+}
+
+test oom {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var live = Intervals<.A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        for i in 0usize..8usize {
+            let _ = live.add(Interval.new(i, 10usize).unwrap())! {
+                _ => std.process.abort(),
+            }
+        }
+        check(live.allocate(1usize) matches error AllocErr.OutOfMemory);
+        check(live.len() == 8usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}

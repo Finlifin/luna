@@ -1,0 +1,141 @@
+use intervals.{Intervals, RegErr, VReg}
+use std.collections.BinaryHeap;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum Location {
+    physical { reg: usize },
+    spill { slot: usize },
+}
+
+derive Clone, Copy, Eq, Debug for Location;
+
+pub enum Access {
+    direct { reg: usize },
+    reload { slot: usize, reg: usize },
+    store { reg: usize, slot: usize },
+}
+
+derive Clone, Copy, Eq, Debug for Access;
+
+struct Start {
+    position: usize,
+    id: VReg,
+}
+
+derive Clone, Copy, Eq, Ord for Start;
+
+struct Slot {
+    end: usize,
+    index: usize,
+}
+
+derive Clone, Copy, Eq for Slot;
+
+-- Reverse the heap order to reclaim the first slot whose lifetime ended.
+impl Ord for Slot {
+    fn cmp(*self, other: *Self) -> Order {
+        if self.end.* == other.end.* { other.index.cmp(self.index) } else { other.end.cmp(self.end) }
+    }
+}
+
+pub struct Allocation
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    locations: Vec<?Location, .A = A, .allocator = allocator>,
+    registers: usize,
+    slots: usize,
+}
+
+impl Allocation<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn len(*self) -> usize = self.locations.len();
+    pub fn spill_slots(*self) -> usize = self.slots.*;
+    pub fn location(*self, id: VReg) -> ?Location = self.locations.get(id.index()).flatten();
+
+    pub fn read(*self, id: VReg, scratch: usize) -> !RegErr Access {
+        let loc? = self.location(id) else { return error RegErr.UnknownRegister; }
+        loc match {
+            .physical { reg } => Access.direct { reg: reg },
+            .spill { slot } => {
+                return error RegErr.ScratchConflict while scratch < self.registers.*;
+                Access.reload { slot: slot, reg: scratch }
+            },
+        }
+    }
+
+    pub fn write(*self, id: VReg, scratch: usize) -> !RegErr Access {
+        let loc? = self.location(id) else { return error RegErr.UnknownRegister; }
+        loc match {
+            .physical { reg } => Access.direct { reg: reg },
+            .spill { slot } => {
+                return error RegErr.ScratchConflict while scratch < self.registers.*;
+                Access.store { reg: scratch, slot: slot }
+            },
+        }
+    }
+
+    fn scan(intervals: *Intervals<.A = A, .allocator = alloc>, registers: usize) -> !AllocErr Self {
+        let n = intervals.len();
+        var order = Vec<Start, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var chosen = Vec<?Location, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let id = VReg.new(i).unwrap();
+            order.try_push(Start { position: intervals.get(id).unwrap().start(), id: id })!;
+            chosen.try_push(null)!;
+        }
+        order.as_slice().sort_unstable();
+
+        -- Active positions correspond to physical register numbers.
+        -- Evict a longer-lived owner only when no register is free.
+        var owners = Vec<VReg, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n {
+            let item = order[i].*;
+            var last = intervals.get(item.id).unwrap().end();
+            var victim: ?usize = null;
+            var reusable: ?usize = null;
+            for r in 0usize..owners.len() {
+                let end = intervals.get(owners[r].*).unwrap().end();
+                if end <= item.position {
+                    reusable = r;
+                    break;
+                }
+                if end > last {
+                    last = end;
+                    victim = r;
+                }
+            }
+            if reusable is r? do {
+                owners[r].* = item.id;
+                chosen[item.id.index()].* = Location.physical { reg: r }
+            } else if owners.len() < registers {
+                chosen[item.id.index()].* = Location.physical { reg: owners.len() }
+                owners.try_push(item.id)!;
+            } else if victim is r? do {
+                chosen[owners[r].*.index()].* = null;
+                owners[r].* = item.id;
+                chosen[item.id.index()].* = Location.physical { reg: r }
+            }
+        }
+
+        -- Spill whole intervals. Assign slots only after all evictions are
+        -- known, so an earlier definition also uses its final location.
+        var slots = BinaryHeap<Slot, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n {
+            let item = order[i].*;
+            continue while chosen[item.id.index()].*.is_some();
+            var next = slots.len();
+            if slots.peek() is first? do {
+                if first.end <= item.position {
+                    next = slots.pop().unwrap().index;
+                }
+            }
+            let end = intervals.get(item.id).unwrap().end();
+            slots.try_push(Slot { end: end, index: next })!;
+            chosen[item.id.index()].* = Location.spill { slot: next }
+        }
+        Self { locations: chosen, registers: registers, slots: slots.len() }
+    }
+}

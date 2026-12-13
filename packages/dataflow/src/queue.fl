@@ -1,0 +1,63 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum FlowErr {
+    WrongSize,
+    UnknownNode,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for FlowErr;
+
+-- At most one outstanding entry for each node. A fixed ring can therefore
+-- serve arbitrarily many rounds without growing or shifting any items.
+pub struct Worklist
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    queue: Vec<usize, .A = A, .allocator = allocator>,
+    queued: Vec<bool, .A = A, .allocator = allocator>,
+    head: usize,
+    count: usize,
+}
+
+impl Worklist<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var queued = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            queue.try_push(i)!;
+            queued.try_push(false)!;
+        }
+        Self { queue: queue, queued: queued, head: 0usize, count: 0usize }
+    }
+
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n));
+    pub fn len(*self) -> usize = self.count.*;
+    pub fn is_empty(*self) -> bool = self.count.* == 0usize;
+
+    pub fn schedule(*self, node: usize) -> !FlowErr bool {
+        return error FlowErr.UnknownNode while node >= self.queued.len();
+        return false while self.queued[node].*;
+        let tail = (self.head.* + self.count.*) % self.queue.len();
+        self.queue[tail].* = node;
+        self.count.* += 1usize;
+        self.queued[node].* = true;
+        true
+    }
+
+    pub fn pop(*self) -> ?usize {
+        return null while self.is_empty();
+        let v = self.queue[self.head.*].*;
+        self.head.* = (self.head.* + 1usize) % self.queue.len();
+        self.count.* -= 1usize;
+        self.queued[v].* = false;
+        v
+    }
+
+    pub fn clear(*self) {
+        while self.pop().is_some() {}
+    }
+}

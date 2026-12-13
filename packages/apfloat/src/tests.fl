@@ -1,0 +1,136 @@
+use formats.{BINARY128, BINARY16, BINARY32, BINARY64, Class, Format, Rounding}
+use num_big.{BigInt, BigRational, NumericErr}
+use std.prelude.*;
+use value.APFloat;
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn ratio(fmt: Format, n: str, d: str, .mode: Rounding = .nearest_even) -> APFloat<> {
+    let r = BigRational<>.from_dec_str(n, d)! {
+        _ => fail(),
+    }
+    APFloat<>.from_ratio(fmt, r.ref, .mode = mode)! {
+        _ => fail(),
+    }
+}
+
+test rounding {
+    let even = ratio(BINARY16, "2049", "2048");
+    let away = ratio(BINARY16, "2049", "2048", .mode = .nearest_away);
+    assumes even.significand().magnitude_word(0usize) == 1024u32;
+    assumes away.significand().magnitude_word(0usize) == 1025u32;
+    assumes even.status().inexact;
+}
+
+fn half(raw: u64) -> APFloat<> {
+    let bits = BigInt<>.from_u64(raw)! {
+        _ => fail(),
+    }
+    APFloat<>.from_bits(BINARY16, bits.ref)! {
+        _ => fail(),
+    }
+}
+
+test half_roundtrip {
+    let samples = [0u64, 1u64, 1023u64, 1024u64, 0x3555u64, 0x3c00u64, 0x7bffu64, 0x7c00u64, 0x7e00u64, 0x8000u64, 0xfc00u64];
+    for i in 0usize..samples.len() {
+        let f = half(samples[i].*);
+        assumes f.to_bits().magnitude_word(0usize).as(u64) == samples[i].*;
+    }
+    let third = ratio(BINARY16, "1", "3");
+    assumes third.to_bits().magnitude_word(0usize) == 0x3555u32;
+    let exact = ratio(BINARY16, "1", "16777216");
+    assumes exact.class() == .subnormal and not exact.status().inexact;
+    let tiny = ratio(BINARY16, "-1", "33554432");
+    assumes tiny.status().underflow and tiny.is_negative() and tiny.class() == .zero;
+    let huge = ratio(BINARY16, "100000", "1", .mode = .toward_zero);
+    assumes huge.status().overflow and huge.to_bits().magnitude_word(0usize) == 0x7bffu32;
+}
+
+test special_arithmetic {
+    let zero = half(0u64);
+    let neg_zero = half(0x8000u64);
+    let one = half(0x3c00u64);
+    let div = one.arithmetic(.div, neg_zero.ref)! {
+        _ => fail(),
+    }
+    assumes div.class() == .infinity and div.is_negative() and div.status().division_by_zero;
+    let invalid = zero.arithmetic(.mul, div.ref)! {
+        _ => fail(),
+    }
+    assumes invalid.status().invalid and invalid.class() == .nan;
+    let cancel = one.arithmetic(.sub, one.ref, .mode = .toward_negative)! {
+        _ => fail(),
+    }
+    assumes cancel.class() == .zero and cancel.is_negative();
+    let infdiff = div.arithmetic(.sub, div.ref)! {
+        _ => fail(),
+    }
+    assumes infdiff.class() == .nan;
+    assumes invalid.to_int() matches error NumericErr.DomainError;
+}
+
+test beyond_binary64 {
+    let n = ratio(BINARY128, "1267650600228229401496703205377", "1");
+    let k = ratio(BINARY128, "1267650600228229401496703205376", "1");
+    let difference = n.arithmetic(.sub, k.ref)! {
+        _ => fail(),
+    }
+    let x = difference.to_int()! {
+        _ => fail(),
+    }
+    assumes x.bit_len() == 1usize and not x.is_negative();
+    let encoded = n.to_bits();
+    let restored = APFloat<>.from_bits(BINARY128, encoded.ref)! {
+        _ => fail(),
+    }
+    assumes restored.significand().equals(n.significand());
+    let narrowed = n.convert(BINARY64)! {
+        _ => fail(),
+    }
+    assumes narrowed.status().inexact;
+    let a = ratio(BINARY32, "1", "1");
+    let b = ratio(BINARY32, "3", "1");
+    let third = a.arithmetic(.div, b.ref)! {
+        _ => fail(),
+    }
+    assumes third.to_bits().magnitude_word(0usize) == 0x3eaaaaabu32;
+    let back = third.arithmetic(.mul, b.ref)! {
+        _ => fail(),
+    }
+    assumes back.to_bits().magnitude_word(0usize) == 0x3f800000u32;
+    assumes back.arithmetic(.add, n.ref) matches error NumericErr.DimensionMismatch;
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test round_oom {
+    var bytes = Array<u64, 32>.from_repeat(0u64);
+    let layout? = Layout.new(256u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        let n = BigInt<.A = FixedBufferAllocator, .allocator = fba.ref>.one()! {
+            _ => fail(),
+        }
+        let f = Format { precision: 4096usize, exponent_bits: 12usize }
+        assumes APFloat<.A = FixedBufferAllocator, .allocator = fba.ref>.from_int(f, n.ref) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
+
+test all_binary16_encodings {
+    for raw in 0usize..65536usize {
+        let v = half(raw.as(u64));
+        let out = v.to_bits().magnitude_word(0usize);
+        let mag = raw % 32768usize;
+        if mag > 0x7c00usize {
+            assumes v.class() == .nan;
+            assumes out.as(usize) == raw - mag + 0x7e00usize;
+        } else {
+            assumes out.as(usize) == raw;
+        }
+    }
+}
