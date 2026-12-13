@@ -1,6 +1,6 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
-use luts.{hex_dec_lut_addr, hex_lower_pair_lut_addr, hex_upper_pair_lut_addr, str_raw_addr}
+use luts.{hex_dec_lut, hex_lower_pair_lut, hex_upper_pair_lut}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use wire.deliver_decode;
@@ -14,10 +14,10 @@ pub use luts.{HEX_LOWER_DIGITS, HEX_UPPER_DIGITS}
 
 pub fn encode_hex_nibble(nibble: u8, uppercase: bool) -> u8 {
     let idx = builtin.math.bit_and(nibble, 0x0Fu8).as(usize);
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
+    let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
 
     -- Byte `idx` has low nibble = `idx` at offset `idx * 2 + 1`
-    unsafe { builtin.mem.raw_read(u8, pair_lut.wrapping_add(idx.wrapping_shl(1u32)).wrapping_add(1usize)) }
+    unsafe { pair_lut.read_padding(idx * 2usize + 1usize, u8) }
 }
 
 pub pure fn decode_hex_nibble(ch: u8) -> ?u8 {
@@ -32,54 +32,56 @@ pub pure fn decode_hex_nibble(ch: u8) -> ?u8 {
     }
 }
 
-unsafe fn encode_hex_raw(src_base: usize, len: usize, dst_base: usize, pair_lut: usize) {
+unsafe fn encode_hex_raw(src_base: *u8, len: usize, dst_base: *u8, pair_lut: *u8) {
     var src = src_base;
-    let end = src_base.wrapping_add(len);
     var dst = dst_base;
+    var rem = len;
 
-    while src.wrapping_add(4usize) <= end {
-        let b0 = builtin.mem.raw_read(u8, src).as(usize);
-        let b1 = builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize);
-        let b2 = builtin.mem.raw_read(u8, src.wrapping_add(2usize)).as(usize);
-        let b3 = builtin.mem.raw_read(u8, src.wrapping_add(3usize)).as(usize);
+    while rem >= 4usize {
+        let b0 = src.read_ptr().as(usize);
+        let b1 = src.read_padding(1usize, u8).as(usize);
+        let b2 = src.read_padding(2usize, u8).as(usize);
+        let b3 = src.read_padding(3usize, u8).as(usize);
 
-        let p0 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b0.wrapping_shl(1u32)));
-        let p1 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b1.wrapping_shl(1u32)));
-        let p2 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b2.wrapping_shl(1u32)));
-        let p3 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b3.wrapping_shl(1u32)));
+        let p0 = pair_lut.read_padding(b0 * 2usize, u16, .aligned = false);
+        let p1 = pair_lut.read_padding(b1 * 2usize, u16, .aligned = false);
+        let p2 = pair_lut.read_padding(b2 * 2usize, u16, .aligned = false);
+        let p3 = pair_lut.read_padding(b3 * 2usize, u16, .aligned = false);
 
-        builtin.mem.raw_write_unaligned(dst, p0);
-        builtin.mem.raw_write_unaligned(dst.wrapping_add(2usize), p1);
-        builtin.mem.raw_write_unaligned(dst.wrapping_add(4usize), p2);
-        builtin.mem.raw_write_unaligned(dst.wrapping_add(6usize), p3);
+        dst.cast_ptr(u16).write_ptr(p0, .aligned = false);
+        dst.write_padding(2usize, p1, .aligned = false);
+        dst.write_padding(4usize, p2, .aligned = false);
+        dst.write_padding(6usize, p3, .aligned = false);
 
-        src = src.wrapping_add(4usize);
-        dst = dst.wrapping_add(8usize);
+        src = src.padding_add(4usize);
+        dst = dst.padding_add(8usize);
+        rem -= 4usize;
     }
 
-    while src < end {
-        let b = builtin.mem.raw_read(u8, src).as(usize);
-        let p = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned(dst, p);
-        src = src.wrapping_add(1usize);
-        dst = dst.wrapping_add(2usize);
+    while rem > 0usize {
+        let b = src.read_ptr().as(usize);
+        let p = pair_lut.read_padding(b * 2usize, u16, .aligned = false);
+        dst.cast_ptr(u16).write_ptr(p, .aligned = false);
+        src = src.padding_add(1usize);
+        dst = dst.padding_add(2usize);
+        rem -= 1usize;
     }
 }
 
-unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, dec_lut: usize) -> !CodecErr void {
+unsafe fn decode_hex_raw(src_base: *u8, pair_count: usize, dst_base: *u8, dec_lut: *u8) -> !CodecErr void {
     var src = src_base;
-    let end = src_base.wrapping_add(pair_count.wrapping_shl(1u32));
     var dst = dst_base;
+    var rem_pairs = pair_count;
 
-    while src.wrapping_add(8usize) <= end {
-        let h0 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
-        let l0 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
-        let h1 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(2usize)).as(usize)));
-        let l1 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(3usize)).as(usize)));
-        let h2 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(4usize)).as(usize)));
-        let l2 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(5usize)).as(usize)));
-        let h3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(6usize)).as(usize)));
-        let l3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(7usize)).as(usize)));
+    while rem_pairs >= 4usize {
+        let h0 = dec_lut.read_padding(src.read_ptr().as(usize), u8);
+        let l0 = dec_lut.read_padding(src.read_padding(1usize, u8).as(usize), u8);
+        let h1 = dec_lut.read_padding(src.read_padding(2usize, u8).as(usize), u8);
+        let l1 = dec_lut.read_padding(src.read_padding(3usize, u8).as(usize), u8);
+        let h2 = dec_lut.read_padding(src.read_padding(4usize, u8).as(usize), u8);
+        let l2 = dec_lut.read_padding(src.read_padding(5usize, u8).as(usize), u8);
+        let h3 = dec_lut.read_padding(src.read_padding(6usize, u8).as(usize), u8);
+        let l3 = dec_lut.read_padding(src.read_padding(7usize, u8).as(usize), u8);
 
         let err =
             builtin
@@ -92,24 +94,26 @@ unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, de
             return error CodecErr.MalformedInput;
         }
 
-        builtin.mem.raw_write(dst, builtin.math.bit_or(h0.wrapping_shl(4u32), l0));
-        builtin.mem.raw_write(dst.wrapping_add(1usize), builtin.math.bit_or(h1.wrapping_shl(4u32), l1));
-        builtin.mem.raw_write(dst.wrapping_add(2usize), builtin.math.bit_or(h2.wrapping_shl(4u32), l2));
-        builtin.mem.raw_write(dst.wrapping_add(3usize), builtin.math.bit_or(h3.wrapping_shl(4u32), l3));
+        dst.write_ptr(builtin.math.bit_or(h0.wrapping_shl(4u32), l0));
+        dst.write_padding(1usize, builtin.math.bit_or(h1.wrapping_shl(4u32), l1));
+        dst.write_padding(2usize, builtin.math.bit_or(h2.wrapping_shl(4u32), l2));
+        dst.write_padding(3usize, builtin.math.bit_or(h3.wrapping_shl(4u32), l3));
 
-        src = src.wrapping_add(8usize);
-        dst = dst.wrapping_add(4usize);
+        src = src.padding_add(8usize);
+        dst = dst.padding_add(4usize);
+        rem_pairs -= 4usize;
     }
 
-    while src < end {
-        let hi = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
-        let lo = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
+    while rem_pairs > 0usize {
+        let hi = dec_lut.read_padding(src.read_ptr().as(usize), u8);
+        let lo = dec_lut.read_padding(src.read_padding(1usize, u8).as(usize), u8);
         if builtin.math.bit_or(hi, lo) >= 16u8 {
             return error CodecErr.MalformedInput;
         }
-        builtin.mem.raw_write(dst, builtin.math.bit_or(hi.wrapping_shl(4u32), lo));
-        src = src.wrapping_add(2usize);
-        dst = dst.wrapping_add(1usize);
+        dst.write_ptr(builtin.math.bit_or(hi.wrapping_shl(4u32), lo));
+        src = src.padding_add(2usize);
+        dst = dst.padding_add(1usize);
+        rem_pairs -= 1usize;
     }
 }
 
@@ -117,18 +121,18 @@ pub fn encode_hex_into(input: Slice<u8>, out: *W, .uppercase: bool = false) -> !
     let len = input.len();
     return while len == 0usize;
 
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
-    let src_base = input.ref.as_addr();
+    let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
+    let src_base = input.ref.as_ptr();
     var scratch = Array<u8, 256>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
+    let scratch_ptr = unsafe { scratch.as_mut_ptr() }
 
     var pos: usize = 0usize;
     while pos < len {
         let rem = len - pos;
         let chunk = if rem > 128usize { 128usize } else { rem }
         unsafe {
-            encode_hex_raw(src_base.wrapping_add(pos), chunk, scratch_addr, pair_lut);
-            out.write_raw_bytes(scratch_addr, chunk.wrapping_shl(1u32))!;
+            encode_hex_raw(src_base.padding_add(pos), chunk, scratch_ptr, pair_lut);
+            out.write_raw_bytes(scratch_ptr.addr(), chunk * 2usize)!;
         }
         pos = pos + chunk;
     }
@@ -141,19 +145,19 @@ pub fn decode_hex_into(input: str, out: *W) -> ![CodecErr, W.Err] void where W :
         return error CodecErr.MalformedInput;
     }
 
-    let dec_lut = hex_dec_lut_addr();
-    let src_base = str_raw_addr(input);
+    let dec_lut = hex_dec_lut();
+    let src_base = input.ptr();
     var scratch = Array<u8, 128>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
+    let scratch_ptr = unsafe { scratch.as_mut_ptr() }
 
-    let total_pairs = len.wrapping_shr(1u32);
+    let total_pairs = len / 2usize;
     var done_pairs: usize = 0usize;
     while done_pairs < total_pairs {
         let rem = total_pairs - done_pairs;
         let chunk = if rem > 128usize { 128usize } else { rem }
         unsafe {
-            decode_hex_raw(src_base.wrapping_add(done_pairs.wrapping_shl(1u32)), chunk, scratch_addr, dec_lut)!;
-            out.write_raw_bytes(scratch_addr, chunk)!;
+            decode_hex_raw(src_base.padding_add(done_pairs * 2usize), chunk, scratch_ptr, dec_lut)!;
+            out.write_raw_bytes(scratch_ptr.addr(), chunk)!;
         }
         done_pairs = done_pairs + chunk;
     }
@@ -169,9 +173,9 @@ where
     let out_len = len.checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
     var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
     if len > 0usize {
-        let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
+        let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
         unsafe {
-            encode_hex_raw(input.ref.as_addr(), len, buf.ref.as_addr(), pair_lut);
+            encode_hex_raw(input.ref.as_ptr(), len, buf.ref.as_ptr(), pair_lut);
             buf.ref.set_len(out_len);
         }
     }
@@ -197,13 +201,13 @@ where
     if builtin.math.bit_and(len, 1usize) != 0usize {
         return error CodecErr.MalformedInput;
     }
-    let out_len = len.wrapping_shr(1u32);
+    let out_len = len / 2usize;
     var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(out_len)!;
     return buf while out_len == 0usize;
 
-    let dec_lut = hex_dec_lut_addr();
+    let dec_lut = hex_dec_lut();
     unsafe {
-        decode_hex_raw(str_raw_addr(input), out_len, buf.ref.as_addr(), dec_lut)!;
+        decode_hex_raw(input.ptr(), out_len, buf.ref.as_ptr(), dec_lut)!;
         buf.ref.set_len(out_len);
     }
     buf

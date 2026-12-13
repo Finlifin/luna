@@ -1723,8 +1723,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     -- FixedBufferAllocator OOM test (tiny 64-byte buffer must cleanly return OOM without abort!)
     var tiny_storage = Array<u8, 64>.from_repeat(0u8);
     let tiny_layout? = Layout.array(u8, 64u64) else { fail() }
-    let tiny_addr = unsafe { builtin.mem.ptr_addr(tiny_storage.ref) }
-    let tiny_block = unsafe { RawBlock.from_raw_parts(tiny_addr, tiny_layout) }
+    let tiny_block = unsafe { RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout) }
 
     var fba1 = FixedBufferAllocator.from_raw_block(tiny_block);
     expect(check_dom_oom(pretty_5lvl, fba1.ref));

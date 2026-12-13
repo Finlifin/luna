@@ -23,10 +23,10 @@ pub pure fn lzss_compress_bound(input_len: usize) -> ?usize {
     input_len.checked_add(flags)
 }
 
-unsafe fn lzss_hash3(base: usize, pos: usize) -> usize {
-    let b0 = builtin.mem.raw_read(u8, base.wrapping_add(pos)).as(u32);
-    let b1 = builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(1usize))).as(u32);
-    let b2 = builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(2usize))).as(u32);
+unsafe fn lzss_hash3(base: *u8, pos: usize) -> usize {
+    let b0 = base.read_padding(pos, u8).as(u32);
+    let b1 = base.read_padding(pos.wrapping_add(1usize), u8).as(u32);
+    let b2 = base.read_padding(pos.wrapping_add(2usize), u8).as(u32);
     let key = b0.wrapping_add(b1.wrapping_shl(8u32)).wrapping_add(b2.wrapping_shl(16u32));
     hash_slot(key)
 }
@@ -41,7 +41,7 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(len.saturating_add(16usize))!;
     return out while len == 0usize;
 
-    let in_addr = input.ref.as_addr();
+    let in_ptr = input.ref.as_ptr();
     var table = new_match_table<.A = A, .allocator = allocator>()!;
 
     var pos: usize = 0usize;
@@ -57,7 +57,7 @@ where
             var best_dist: usize = 0usize;
 
             if rem >= LZSS_MIN_MATCH {
-                let h = unsafe { lzss_hash3(in_addr, pos) }
+                let h = unsafe { lzss_hash3(in_ptr, pos) }
                 let cand_u32 = table[h].*;
                 table[h].* = pos.as(u64)'bitvec[0..32].as(u32);
 
@@ -66,7 +66,7 @@ where
                     let dist = pos.wrapping_sub(cand);
                     if cand < pos and dist >= 1usize and dist <= LZSS_WINDOW {
                         let max_ml = if rem < LZSS_MAX_MATCH { rem } else { LZSS_MAX_MATCH }
-                        let ml = unsafe { raw_match_len_swar(in_addr, cand, pos, pos.wrapping_add(max_ml), 0usize) }
+                        let ml = unsafe { raw_match_len_swar(in_ptr, cand, pos, pos.wrapping_add(max_ml), 0usize) }
                         if ml >= LZSS_MIN_MATCH {
                             best_len = ml;
                             best_dist = dist;
@@ -88,14 +88,14 @@ where
                 while step < best_len and pos.wrapping_add(step).wrapping_add(LZSS_MIN_MATCH) <= len {
                     let p = pos.wrapping_add(step);
                     unsafe {
-                        let sh = lzss_hash3(in_addr, p);
+                        let sh = lzss_hash3(in_ptr, p);
                         table[sh].* = p.as(u64)'bitvec[0..32].as(u32);
                     }
                     step = step.wrapping_add(1usize);
                 }
                 pos = pos.wrapping_add(best_len);
             } else {
-                let lit = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(pos)) }
+                let lit = unsafe { in_ptr.read_padding(pos, u8) }
                 out.ref.try_push(lit)!;
                 pos = pos.wrapping_add(1usize);
             }
@@ -127,11 +127,11 @@ where
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     return out while in_len == 0usize;
 
-    let in_addr = input.ref.as_addr();
+    let in_ptr = input.ref.as_ptr();
     var ip: usize = 0usize;
 
     while ip < in_len {
-        let flags = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) }
+        let flags = unsafe { in_ptr.read_padding(ip, u8) }
         ip = ip.wrapping_add(1usize);
 
         return error CompressErr.UnexpectedEof while ip == in_len;
@@ -144,14 +144,14 @@ where
             let is_match = builtin.math.bit_and(flags.wrapping_shr(bit), 1u8) != 0u8;
             if not is_match {
                 return error CompressErr.BufferTooSmall while out.ref.len() >= max_output_len;
-                let lit = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) }
+                let lit = unsafe { in_ptr.read_padding(ip, u8) }
                 ip = ip.wrapping_add(1usize);
                 out.ref.try_push(lit)!;
                 bit = bit.wrapping_add(1u32);
                 continue;
             }
             return error CompressErr.UnexpectedEof while in_len.wrapping_sub(ip) < 2usize;
-            let packed = unsafe { raw_read_u16_le(in_addr, ip) }
+            let packed = unsafe { raw_read_u16_le(in_ptr, ip) }
             ip = ip.wrapping_add(2usize);
 
             let dist = packed'bitvec[0..12].as(u16).as(usize).wrapping_add(1usize);

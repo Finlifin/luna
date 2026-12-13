@@ -1,18 +1,11 @@
 use brace.expand_braces_raw;
-use byte_class.{
-    ByteClass,
-    bytes_eq_raw,
-    has_slash_in_range,
-    read_byte_raw,
-    slice_u8_addr,
-    str_raw_addr,
-};
+use byte_class.{ByteClass, bytes_eq_ptr, has_slash_in_range, read_byte_ptr}
 use errors.GlobErr;
-use glob_compile.{BranchFastKind, CompiledBranch, GlobToken, compile_single_branch};
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use glob_compile.{BranchFastKind, CompiledBranch, GlobToken, compile_single_branch}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 
-pub use brace.{MAX_BRACE_EXPANSIONS, expand_braces};
+pub use brace.{MAX_BRACE_EXPANSIONS, expand_braces}
 pub use byte_class.ByteClass;
 
 pure fn bor64(a: u64, b: u64) -> u64 {
@@ -24,47 +17,36 @@ pure fn band64(a: u64, b: u64) -> u64 {
 }
 
 -- ── Zero-Allocation Fast Paths & Register-Only Bitmask DP ────────────────────
-
-fn match_fast_branch(
-    kind: BranchFastKind,
-    text_addr: usize,
-    n: usize,
-    pref_addr: usize,
-    pref_len: usize,
-    suf_addr: usize,
-    suf_len: usize,
-) -> bool {
+fn match_fast_branch(kind: BranchFastKind, text_ptr: *u8, n: usize, pref_ptr: *u8, pref_len: usize, suf_ptr: *u8, suf_len: usize) -> bool {
     kind match {
-        .exact => n == pref_len and unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) },
+        .exact => n == pref_len and unsafe { bytes_eq_ptr(text_ptr, pref_ptr, pref_len) },
         .prefix_star => {
-            if n < pref_len or not unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) } {
+            if n < pref_len or not unsafe { bytes_eq_ptr(text_ptr, pref_ptr, pref_len) } {
                 return false;
             }
-            not has_slash_in_range(text_addr, pref_len, n)
+            not has_slash_in_range(text_ptr, pref_len, n)
         },
-        .prefix_globstar => n >= pref_len and unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) },
+        .prefix_globstar => n >= pref_len and unsafe { bytes_eq_ptr(text_ptr, pref_ptr, pref_len) },
         .star_suffix => {
             if n < suf_len {
                 return false;
             }
             let tail_start = n - suf_len;
-            if not unsafe { bytes_eq_raw(text_addr.wrapping_add(tail_start), suf_addr, suf_len) } {
+            if not unsafe { bytes_eq_ptr(text_ptr.padding_add(tail_start), suf_ptr, suf_len) } {
                 return false;
             }
-            not has_slash_in_range(text_addr, 0, tail_start)
+            not has_slash_in_range(text_ptr, 0, tail_start)
         },
-        .globstar_star_suffix => {
-            n >= suf_len and unsafe { bytes_eq_raw(text_addr.wrapping_add(n - suf_len), suf_addr, suf_len) }
-        },
+        .globstar_star_suffix => { n >= suf_len and unsafe { bytes_eq_ptr(text_ptr.padding_add(n - suf_len), suf_ptr, suf_len) } },
         .globstar_exact_tail => {
             if n < suf_len {
                 return false;
             }
             let tail_start = n - suf_len;
-            if not unsafe { bytes_eq_raw(text_addr.wrapping_add(tail_start), suf_addr, suf_len) } {
+            if not unsafe { bytes_eq_ptr(text_ptr.padding_add(tail_start), suf_ptr, suf_len) } {
                 return false;
             }
-            tail_start == 0 or unsafe { read_byte_raw(text_addr, tail_start - 1) } == 47
+            tail_start == 0 or unsafe { read_byte_ptr(text_ptr, tail_start - 1) } == 47
         },
         .general => false,
     }
@@ -97,40 +79,25 @@ fn step_token_u64(tok: GlobToken, classes: Slice<ByteClass>, ch: u8, j: usize, m
             if ch != 47 {
                 return bit_j1;
             }
-            if j + 2 <= m {
-                bor64(bit_j, bit_j.wrapping_shl(2u32))
-            } else {
-                bit_j
-            }
+            if j + 2 <= m { bor64(bit_j, bit_j.wrapping_shl(2u32)) } else { bit_j }
         },
         .globstar_body => {
             if ch != 47 {
                 return bit_j;
             }
-            if j >= 1 {
-                bor64(bit_j.wrapping_shr(1u32), bit_j1)
-            } else {
-                bit_j1
-            }
+            if j >= 1 { bor64(bit_j.wrapping_shr(1u32), bit_j1) } else { bit_j1 }
         },
         .class_ref(cid) => {
             let ok = classes.get(cid) match {
                 c? => c.contains(ch),
                 null => false,
-            };
+            }
             if ok { bit_j1 } else { 0u64 }
         },
     }
 }
 
-fn match_branch_bitset_u64(
-    tokens: Slice<GlobToken>,
-    classes: Slice<ByteClass>,
-    eps1: u64,
-    eps2: u64,
-    text_addr: usize,
-    n: usize,
-) -> bool {
+fn match_branch_bitset_u64(tokens: Slice<GlobToken>, classes: Slice<ByteClass>, eps1: u64, eps2: u64, text_ptr: *u8, n: usize) -> bool {
     let m = tokens.len();
     let accept_bit = 1u64.wrapping_shl(m'bitvec[0..32].as(u32));
     let active_mask = accept_bit.wrapping_sub(1u64);
@@ -138,13 +105,16 @@ fn match_branch_bitset_u64(
 
     var i: usize = 0;
     while i < n {
-        let ch = unsafe { read_byte_raw(text_addr, i) };
+        let ch = unsafe { read_byte_ptr(text_ptr, i) }
         var next: u64 = 0;
         var rem = band64(curr, active_mask);
         while rem != 0u64 {
             let j = rem.trailing_zeros().as(usize);
             rem = band64(rem, rem - 1u64);
-            let tok = tokens.get(j) match { t? => t, null => break };
+            let tok = tokens.get(j) match {
+                t? => t,
+                null => break,
+            }
             next = bor64(next, step_token_u64(tok, classes, ch, j, m));
         }
         if next == 0u64 {
@@ -157,11 +127,7 @@ fn match_branch_bitset_u64(
 }
 
 -- ── General Fallback DP Matcher (m >= 64 tokens) ─────────────────────────────
-
-fn close_epsilon_vec(
-    tokens: Slice<GlobToken>,
-    dp: *Vec<bool, .A = A, .allocator = alloc>,
-)
+fn close_epsilon_vec(tokens: Slice<GlobToken>, dp: *Vec<bool, .A = A, .allocator = alloc>)
 where
     A: Type,
     requires A :- Allocator,
@@ -170,15 +136,25 @@ where
     let m = tokens.len();
     var j: usize = 0;
     while j < m {
-        let active = dp.get(j) match { v? => v, null => false };
+        let active = dp.get(j) match {
+            v? => v,
+            null => false,
+        }
         if not active {
             j = j + 1;
             continue;
         }
-        let tok = tokens.get(j) match { t? => t, null => break };
+        let tok = tokens.get(j) match {
+            t? => t,
+            null => break,
+        }
         tok match {
-            .star_non_slash => { let _ = dp.set(j + 1, true); },
-            .globstar_any => { let _ = dp.set(j + 1, true); },
+            .star_non_slash => {
+                let _ = dp.set(j + 1, true);
+            },
+            .globstar_any => {
+                let _ = dp.set(j + 1, true);
+            },
             .globstar_entry => {
                 if j + 2 <= m {
                     let _ = dp.set(j + 2, true);
@@ -190,14 +166,7 @@ where
     }
 }
 
-fn step_token_vec(
-    tok: GlobToken,
-    classes: Slice<ByteClass>,
-    ch: u8,
-    j: usize,
-    m: usize,
-    next: *Vec<bool, .A = A, .allocator = alloc>,
-) -> bool
+fn step_token_vec(tok: GlobToken, classes: Slice<ByteClass>, ch: u8, j: usize, m: usize, next: *Vec<bool, .A = A, .allocator = alloc>) -> bool
 where
     A: Type,
     requires A :- Allocator,
@@ -205,17 +174,23 @@ where
 {
     tok match {
         .lit(expected) => {
-            if ch != expected { return false; }
+            if ch != expected {
+                return false;
+            }
             let _ = next.set(j + 1, true);
             true
         },
         .any_non_slash => {
-            if ch == 47 { return false; }
+            if ch == 47 {
+                return false;
+            }
             let _ = next.set(j + 1, true);
             true
         },
         .star_non_slash => {
-            if ch == 47 { return false; }
+            if ch == 47 {
+                return false;
+            }
             let _ = next.set(j, true);
             true
         },
@@ -246,20 +221,20 @@ where
             true
         },
         .class_ref(cid) => {
-            let ok = classes.get(cid) match { c? => c.contains(ch), null => false };
-            if not ok { return false; }
+            let ok = classes.get(cid) match {
+                c? => c.contains(ch),
+                null => false,
+            }
+            if not ok {
+                return false;
+            }
             let _ = next.set(j + 1, true);
             true
         },
     }
 }
 
-fn match_branch_vec_dp(
-    tokens: Slice<GlobToken>,
-    classes: Slice<ByteClass>,
-    text_addr: usize,
-    n: usize,
-) -> !AllocErr bool
+fn match_branch_vec_dp(tokens: Slice<GlobToken>, classes: Slice<ByteClass>, text_ptr: *u8, n: usize) -> !AllocErr bool
 where
     A: Type,
     requires A :- Allocator,
@@ -279,7 +254,7 @@ where
 
     var i: usize = 0;
     while i < n {
-        let ch = unsafe { read_byte_raw(text_addr, i) };
+        let ch = unsafe { read_byte_ptr(text_ptr, i) }
         var z: usize = 0;
         while z <= m {
             let _ = next.ref.set(z, false);
@@ -288,9 +263,15 @@ where
         var any_alive = false;
         var j: usize = 0;
         while j < m {
-            let active = curr.ref.get(j) match { v? => v, null => false };
+            let active = curr.ref.get(j) match {
+                v? => v,
+                null => false,
+            }
             if active {
-                let tok = tokens.get(j) match { t? => t, null => break };
+                let tok = tokens.get(j) match {
+                    t? => t,
+                    null => break,
+                }
                 if step_token_vec(tok, classes, ch, j, m, next.ref) {
                     any_alive = true;
                 }
@@ -307,14 +288,13 @@ where
         i = i + 1;
     }
 
-    curr.ref.get(m) match { v? => v, null => false }
+    curr.ref.get(m) match {
+        v? => v,
+        null => false,
+    }
 }
 
-fn match_branch_raw(
-    branch: *CompiledBranch<.A = A, .allocator = alloc>,
-    text_addr: usize,
-    n: usize,
-) -> !AllocErr bool
+fn match_branch_raw(branch: *CompiledBranch<.A = A, .allocator = alloc>, text_ptr: *u8, n: usize) -> !AllocErr bool
 where
     A: Type,
     requires A :- Allocator,
@@ -324,32 +304,24 @@ where
     let suf = branch.suffix_lit.as_slice();
     let pref_len = pref.len();
     let suf_len = suf.len();
-    let pref_addr = slice_u8_addr(pref);
-    let suf_addr = slice_u8_addr(suf);
+    let pref_ptr = pref.ref.as_ptr();
+    let suf_ptr = suf.ref.as_ptr();
 
     let is_fast = branch.fast_kind.* match {
         .general => false,
         _ => true,
-    };
+    }
     if is_fast {
-        return match_fast_branch(
-            branch.fast_kind.*,
-            text_addr,
-            n,
-            pref_addr,
-            pref_len,
-            suf_addr,
-            suf_len,
-        );
+        return match_fast_branch(branch.fast_kind.*, text_ptr, n, pref_ptr, pref_len, suf_ptr, suf_len);
     }
 
     if pref_len > 0 {
-        if n < pref_len or not unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) } {
+        if n < pref_len or not unsafe { bytes_eq_ptr(text_ptr, pref_ptr, pref_len) } {
             return false;
         }
     }
     if suf_len > 0 {
-        if n < suf_len or not unsafe { bytes_eq_raw(text_addr.wrapping_add(n - suf_len), suf_addr, suf_len) } {
+        if n < suf_len or not unsafe { bytes_eq_ptr(text_ptr.padding_add(n - suf_len), suf_ptr, suf_len) } {
             return false;
         }
     }
@@ -357,20 +329,12 @@ where
     let tokens = branch.tokens.as_slice();
     let classes = branch.classes.as_slice();
     if tokens.len() < 64 {
-        return match_branch_bitset_u64(
-            tokens,
-            classes,
-            branch.eps1_mask.*,
-            branch.eps2_mask.*,
-            text_addr,
-            n,
-        );
+        return match_branch_bitset_u64(tokens, classes, branch.eps1_mask.*, branch.eps2_mask.*, text_ptr, n);
     }
-    match_branch_vec_dp<A, alloc>(tokens, classes, text_addr, n)
+    match_branch_vec_dp<A, alloc>(tokens, classes, text_ptr, n)
 }
 
 -- ── Public Glob Matcher ──────────────────────────────────────────────────────
-
 pub struct Glob
 where
     .A: Type = DefaultAllocator,
@@ -396,7 +360,7 @@ where
             let s_ptr = exp_slice.ref.get_ref(i) match {
                 p? => p,
                 null => break,
-            };
+            }
             let b = compile_single_branch<A, alloc>(s_ptr.as_str())!;
             branches.ref.push(b)!;
             i = i + 1;
@@ -420,7 +384,7 @@ where
     }
 
     pub fn is_match_raw(*self, path: str) -> !AllocErr bool {
-        let text_addr = str_raw_addr(path);
+        let text_ptr = path.ptr();
         let n = path.len();
         let slice = self.branches.as_slice();
         let cnt = slice.ref.len();
@@ -429,8 +393,8 @@ where
             let b_ptr = slice.ref.get_ref(i) match {
                 p? => p,
                 null => break,
-            };
-            let ok = match_branch_raw<A, alloc>(b_ptr, text_addr, n)!;
+            }
+            let ok = match_branch_raw<A, alloc>(b_ptr, text_ptr, n)!;
             if ok {
                 return true;
             }

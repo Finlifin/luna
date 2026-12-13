@@ -1,4 +1,4 @@
-use builtin.mem.{ptr_addr, raw_ptr};
+use builtin.mem.NonNull;
 use builtin.{
     ASYNC_SELECT_PENDING,
     AsyncHandle,
@@ -171,20 +171,18 @@ where
 }
 
 struct SelectEntryCleanupGuard {
-    slot_addr: usize,
-    entry_addr: usize,
+    slot_hdr: ?NonNull<AsyncSlotHeader>,
+    entry_ptr: ?NonNull<SelectWaitEntry>,
 }
 
 impl Drop for SelectEntryCleanupGuard {
     fn drop(*self) {
-        let sa = self.slot_addr.*;
-        let ea = self.entry_addr.*;
-        if sa != 0usize and ea != 0usize {
-            self.slot_addr.* = 0usize;
-            self.entry_addr.* = 0usize;
-            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
-            let _ = hdr.unregister_select_entry(ea);
-        }
+        let hdr_nn? = self.slot_hdr.* else { return; };
+        let entry_nn? = self.entry_ptr.* else { return; };
+        self.slot_hdr.* = null;
+        self.entry_ptr.* = null;
+        let hdr = unsafe { hdr_nn.as_ptr() };
+        let _ = hdr.unregister_select_entry(entry_nn.addr());
     }
 }
 
@@ -211,33 +209,40 @@ where
     }
 
     var group = SelectGroup.new();
-    let grp_addr = unsafe { ptr_addr(group.ref) };
+    let grp_ptr = group.ref;
+    let grp_addr = unsafe { grp_ptr.addr() };
     var entry_a = SelectWaitEntry.new(grp_addr, 0usize);
     var entry_b = SelectWaitEntry.new(grp_addr, 1usize);
-    let ea_addr = unsafe { ptr_addr(entry_a.ref) };
-    let eb_addr = unsafe { ptr_addr(entry_b.ref) };
+    let ea_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_a.ref) };
+    let eb_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_b.ref) };
 
-    let sa = a.slot_addr();
-    let sb = b.slot_addr();
-    let hdr_a = unsafe { raw_ptr(AsyncSlotHeader, sa) };
-    let hdr_b = unsafe { raw_ptr(AsyncSlotHeader, sb) };
+    let hdr_a_nn = NonNull<AsyncSlotHeader>.from_addr(a.slot_addr()) match {
+        p? => p,
+        null => builtin.control.runtime_abort(),
+    };
+    let hdr_b_nn = NonNull<AsyncSlotHeader>.from_addr(b.slot_addr()) match {
+        p? => p,
+        null => builtin.control.runtime_abort(),
+    };
+    let hdr_a = unsafe { hdr_a_nn.as_ptr() };
+    let hdr_b = unsafe { hdr_b_nn.as_ptr() };
 
-    var guard_a = SelectEntryCleanupGuard { slot_addr: 0usize, entry_addr: 0usize };
-    var guard_b = SelectEntryCleanupGuard { slot_addr: 0usize, entry_addr: 0usize };
+    var guard_a = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null };
+    var guard_b = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null };
 
-    if not hdr_a.register_select_entry(ea_addr) {
+    if not hdr_a.register_select_entry(ea_nn.addr()) {
         let _ = SelectGroup.try_complete(grp_addr, 0usize);
     } else {
-        guard_a.slot_addr = sa;
-        guard_a.entry_addr = ea_addr;
+        guard_a.slot_hdr = hdr_a_nn;
+        guard_a.entry_ptr = ea_nn;
     }
 
     if not group.is_resolved() {
-        if not hdr_b.register_select_entry(eb_addr) {
+        if not hdr_b.register_select_entry(eb_nn.addr()) {
             let _ = SelectGroup.try_complete(grp_addr, 1usize);
         } else {
-            guard_b.slot_addr = sb;
-            guard_b.entry_addr = eb_addr;
+            guard_b.slot_hdr = hdr_b_nn;
+            guard_b.entry_ptr = eb_nn;
         }
     }
 
@@ -246,15 +251,15 @@ where
     }
 
     -- Unregister entries BEFORE cancelling losers so stack-resident entries never dangle.
-    if guard_a.slot_addr != 0usize {
-        guard_a.slot_addr = 0usize;
-        guard_a.entry_addr = 0usize;
-        let _ = hdr_a.unregister_select_entry(ea_addr);
+    if guard_a.slot_hdr match { _? => true, null => false } {
+        guard_a.slot_hdr = null;
+        guard_a.entry_ptr = null;
+        let _ = hdr_a.unregister_select_entry(ea_nn.addr());
     }
-    if guard_b.slot_addr != 0usize {
-        guard_b.slot_addr = 0usize;
-        guard_b.entry_addr = 0usize;
-        let _ = hdr_b.unregister_select_entry(eb_addr);
+    if guard_b.slot_hdr match { _? => true, null => false } {
+        guard_b.slot_hdr = null;
+        guard_b.entry_ptr = null;
+        let _ = hdr_b.unregister_select_entry(eb_nn.addr());
     }
 
     let winner = group.winner();
@@ -293,7 +298,7 @@ where
     }
 
     var group = SelectGroup.new();
-    let grp_addr = unsafe { ptr_addr(group.ref) };
+    let grp_addr = unsafe { group.ref.addr() };
 
     -- Check for already-ready handle first (zero-allocation fast path).
     var winner: usize = ASYNC_SELECT_PENDING;
@@ -315,9 +320,12 @@ where
         }
         var registered: usize = 0usize;
         while registered < count and not group.is_resolved() {
-            let sa = list[registered].slot_addr();
-            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
-            let ea = unsafe { ptr_addr(entries[registered]) };
+            let hdr_nn = NonNull<AsyncSlotHeader>.from_addr(list[registered].slot_addr()) match {
+                p? => p,
+                null => builtin.control.runtime_abort(),
+            };
+            let hdr = unsafe { hdr_nn.as_ptr() };
+            let ea = unsafe { entries[registered].addr() };
             if not hdr.register_select_entry(ea) {
                 let _ = SelectGroup.try_complete(grp_addr, registered);
                 break;
@@ -329,9 +337,12 @@ where
         }
         var u: usize = 0usize;
         while u < registered {
-            let sa = list[u].slot_addr();
-            let hdr = unsafe { raw_ptr(AsyncSlotHeader, sa) };
-            let ea = unsafe { ptr_addr(entries[u]) };
+            let hdr_nn = NonNull<AsyncSlotHeader>.from_addr(list[u].slot_addr()) match {
+                p? => p,
+                null => builtin.control.runtime_abort(),
+            };
+            let hdr = unsafe { hdr_nn.as_ptr() };
+            let ea = unsafe { entries[u].addr() };
             let _ = hdr.unregister_select_entry(ea);
             u += 1usize;
         }

@@ -32,31 +32,28 @@ where
     let slice = buf.as_slice();
 
     -- The writer consumes the initialized slice before returning.
-    unsafe {
-        let src = builtin.mem.ptr_addr(slice.as_ptr());
-        out.write_raw_bytes(src, len)
-    }
+    unsafe { out.write_raw_bytes(slice.as_ptr().addr(), len) }
 }
 
-unsafe fn write_u64_to_stack_end(end_ptr: usize, val: u64) -> usize {
-    let lut = builtin.mem.ptr_addr(DIGITS_200.ptr());
+unsafe fn write_u64_to_stack_end(end_ptr: *u8, val: u64) -> &end_ptr *u8 {
+    let lut = DIGITS_200.ptr();
     var p = end_ptr;
     var n = val;
     while n >= 100u64 {
         let rem = (n % 100)'bitvec[0..32].as(u32);
         n = n / 100;
-        p = p.wrapping_sub(2usize);
-        let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned(p, pair);
+        p = p.padding_sub(2usize);
+        let pair = lut.read_padding(rem.as(usize).wrapping_shl(1u32), u16, .aligned = false);
+        p.cast_ptr(u16).write_ptr(pair, .aligned = false);
     }
     if n >= 10u64 {
         let rem = n'bitvec[0..32].as(u32);
-        p = p.wrapping_sub(2usize);
-        let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned(p, pair);
+        p = p.padding_sub(2usize);
+        let pair = lut.read_padding(rem.as(usize).wrapping_shl(1u32), u16, .aligned = false);
+        p.cast_ptr(u16).write_ptr(pair, .aligned = false);
     } else {
-        p = p.wrapping_sub(1usize);
-        builtin.mem.raw_write(p, 48u8.wrapping_add(n'bitvec[0..8].as(u8)));
+        p = p.padding_sub(1usize);
+        p.write_ptr(48u8.wrapping_add(n'bitvec[0..8].as(u8)));
     }
     p
 }
@@ -66,9 +63,9 @@ pub fn write_u64_dec(val: u64, out: *W) -> !W.Err void where W :- ByteWriter {
 
     -- A sign and at most 20 decimal digits fit before the end pointer.
     unsafe {
-        let end_ptr = builtin.mem.ptr_addr(stack_buf.as_mut_ptr()).wrapping_add(24usize);
+        let end_ptr = stack_buf.as_mut_ptr().padding_add(24usize);
         let start_ptr = write_u64_to_stack_end(end_ptr, val);
-        out.write_raw_bytes(start_ptr, end_ptr.wrapping_sub(start_ptr))
+        out.write_raw_bytes(start_ptr.addr(), end_ptr.byte_diff(start_ptr))
     }
 }
 
@@ -77,14 +74,14 @@ pub fn write_i64_dec(val: i64, out: *W) -> !W.Err void where W :- ByteWriter {
 
     -- A sign and at most 20 decimal digits fit before the end pointer.
     unsafe {
-        let end_ptr = builtin.mem.ptr_addr(stack_buf.as_mut_ptr()).wrapping_add(24usize);
+        let end_ptr = stack_buf.as_mut_ptr().padding_add(24usize);
         let mag: u64 = if val < 0i64 { 0u64.wrapping_sub(val'bitvec.as(u64)) } else { val'bitvec.as(u64) }
         var start_ptr = write_u64_to_stack_end(end_ptr, mag);
         if val < 0i64 {
-            start_ptr = start_ptr.wrapping_sub(1usize);
-            builtin.mem.raw_write(start_ptr, 45u8);
+            start_ptr = start_ptr.padding_sub(1usize);
+            start_ptr.write_ptr(45u8);
         }
-        out.write_raw_bytes(start_ptr, end_ptr.wrapping_sub(start_ptr))
+        out.write_raw_bytes(start_ptr.addr(), end_ptr.byte_diff(start_ptr))
     }
 }
 
@@ -125,45 +122,30 @@ pub fn write_f64_clean(val: f64, out: *W) -> !W.Err void where W :- ByteWriter {
 
     -- Reserve 24 bytes for the signed integer and eight for the fraction.
     unsafe {
-        let base = builtin.mem.ptr_addr(stack_buf.as_mut_ptr());
-        let int_end = base.wrapping_add(24usize);
+        let base = stack_buf.as_mut_ptr();
+        let int_end = base.padding_add(24usize);
         var start_ptr = write_u64_to_stack_end(int_end, int_part);
         if is_neg {
-            start_ptr = start_ptr.wrapping_sub(1usize);
-            builtin.mem.raw_write(start_ptr, 45u8);
+            start_ptr = start_ptr.padding_sub(1usize);
+            start_ptr.write_ptr(45u8);
         }
         var end_ptr = int_end;
         if frac_part != 0u32 {
-            let lut = builtin.mem.ptr_addr(DIGITS_200.ptr());
-            builtin.mem.raw_write(end_ptr, 46u8); -- '.'
+            let lut = DIGITS_200.ptr();
+            end_ptr.write_ptr(46u8); -- '.'
             let d01 = frac_part / 10000;
             let rem4 = frac_part.wrapping_sub(d01.wrapping_mul(10000u32));
             let d23 = rem4 / 100;
             let d45 = rem4.wrapping_sub(d23.wrapping_mul(100u32));
-            builtin
-                .mem
-                .raw_write_unaligned(
-                    end_ptr.wrapping_add(1usize),
-                    builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d01.as(usize).wrapping_shl(1u32))),
-                );
-            builtin
-                .mem
-                .raw_write_unaligned(
-                    end_ptr.wrapping_add(3usize),
-                    builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d23.as(usize).wrapping_shl(1u32))),
-                );
-            builtin
-                .mem
-                .raw_write_unaligned(
-                    end_ptr.wrapping_add(5usize),
-                    builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d45.as(usize).wrapping_shl(1u32))),
-                );
-            end_ptr = end_ptr.wrapping_add(7usize);
-            while end_ptr > int_end.wrapping_add(2usize) and builtin.mem.raw_read(u8, end_ptr.wrapping_sub(1usize)) == 48u8 {
-                end_ptr = end_ptr.wrapping_sub(1usize);
+            end_ptr.write_padding(1usize, lut.read_padding(d01.as(usize).wrapping_shl(1u32), u16, .aligned = false), .aligned = false);
+            end_ptr.write_padding(3usize, lut.read_padding(d23.as(usize).wrapping_shl(1u32), u16, .aligned = false), .aligned = false);
+            end_ptr.write_padding(5usize, lut.read_padding(d45.as(usize).wrapping_shl(1u32), u16, .aligned = false), .aligned = false);
+            end_ptr = end_ptr.padding_add(7usize);
+            while end_ptr.byte_diff(int_end) > 2usize and end_ptr.padding_sub(1usize).read_ptr() == 48u8 {
+                end_ptr = end_ptr.padding_sub(1usize);
             }
         }
-        out.write_raw_bytes(start_ptr, end_ptr.wrapping_sub(start_ptr))
+        out.write_raw_bytes(start_ptr.addr(), end_ptr.byte_diff(start_ptr))
     }
 }
 
@@ -195,21 +177,21 @@ fn write_json_escape_byte(b: u8, out: *W) -> !W.Err void where W :- ByteWriter {
     Scans clean spans via `simd.bytes.find_json_escape` (AVX-512BW / AVX2 / SSE2)
     and copies each clean run in one bulk `write_raw_bytes` call.
 -}
-pub unsafe fn write_json_escaped_raw(base: usize, len: usize, out: *W) -> !W.Err void where W :- ByteWriter {
+pub unsafe fn write_json_escaped_raw(base: *u8, len: usize, out: *W) -> !W.Err void where W :- ByteWriter {
     out.write_byte(34u8)!;
     var pos: usize = 0usize;
     while pos < len {
         let rem = len.wrapping_sub(pos);
-        let cur = base.wrapping_add(pos);
-        let clean = simd.bytes.find_json_escape(cur, rem);
+        let cur = base.padding_add(pos);
+        let clean = simd.bytes.find_json_escape_ptr(cur, rem);
         if clean > 0usize {
-            out.write_raw_bytes(cur, clean)!;
+            out.write_raw_bytes(cur.addr(), clean)!;
             pos = pos.wrapping_add(clean);
         }
         if pos >= len {
             break;
         }
-        let esc_b = builtin.mem.raw_read(u8, base.wrapping_add(pos));
+        let esc_b = base.read_padding(pos, u8);
         write_json_escape_byte(esc_b, out)!;
         pos = pos.wrapping_add(1usize);
     }
@@ -223,7 +205,7 @@ pub fn write_json_escaped(text: str, out: *W) -> !W.Err void where W :- ByteWrit
     }
 
     -- The SIMD scanner borrows exactly the UTF-8 bytes of text.
-    unsafe { write_json_escaped_raw(builtin.mem.ptr_addr(text.ptr()), len, out) }
+    unsafe { write_json_escaped_raw(text.ptr(), len, out) }
 }
 
 pub fn write_string_bytes(s: *String<.A = A, .allocator = alloc>, out: *W) -> !W.Err void

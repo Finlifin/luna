@@ -1,4 +1,3 @@
-use builtin.mem.ptr_addr;
 use http_wire.Method;
 use json_kit_neo.{JsonDecode, JsonEncode, from_json_str};
 use middleware.{AuthOps, MetricsOps, MetricsSink, TraceOps, with_auth, with_metrics, with_trace};
@@ -69,13 +68,12 @@ fn business_handler() -> #TraceOps #AuthOps #MetricsOps u64 {
 
 test algebraic_effect_middleware_composition {
     var sink = MetricsSink.new();
-    let sink_addr = unsafe { ptr_addr(sink.ref) };
+    let sink_ptr = sink.ref;
     let res = (business_handler()# {
         TraceOps.trace_id() => 700u64,
         AuthOps.current_principal() => "alice",
         MetricsOps.record_request(status, bytes) => {
-            let s = unsafe { builtin.mem.raw_ptr(MetricsSink, sink_addr) };
-            s.record(status, bytes);
+            sink_ptr.record(status, bytes);
         },
     });
     assert_true(res == 800u64);
@@ -100,22 +98,22 @@ struct EchoReply {
 }
 derive JsonEncode for EchoReply;
 
-async effect gateway_client_keepalive(r_addr: usize, port: u16) -> bool;
-async effect gateway_client_sse(r_addr: usize, port: u16) -> bool;
+async effect gateway_client_keepalive(reactor_ctx: usize, port: u16) -> bool;
+async effect gateway_client_sse(reactor_ctx: usize, port: u16) -> bool;
 
 fn str_contains(hay: str, needle: str) -> bool {
     let hn = hay.len();
     let nn = needle.len();
     if nn == 0usize { return true; }
     if nn > hn { return false; }
-    let hb = unsafe { hay.ptr().addr() };
-    let nb = unsafe { needle.ptr().addr() };
+    let hb = hay.ptr();
+    let nb = needle.ptr();
     var i: usize = 0usize;
     while i + nn <= hn {
         var j: usize = 0usize;
         var eq = true;
         while j < nn {
-            if unsafe { builtin.mem.raw_read(u8, hb + i + j) } != unsafe { builtin.mem.raw_read(u8, nb + j) } {
+            if unsafe { hb.read_padding(i + j, u8) } != unsafe { nb.read_padding(j, u8) } {
                 eq = false;
                 break;
             }
@@ -129,7 +127,7 @@ fn str_contains(hay: str, needle: str) -> bool {
 
 test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     var rt = UringRuntime.new()! { _ => { assert_true(false); return; } };
-    let r_addr = rt.reactor_addr();
+    let reactor_ctx = rt.reactor_addr();
     var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! { _ => { assert_true(false); return; } };
     let port = listener.local_port();
 
@@ -138,19 +136,19 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     router.add_route(Method.post, "/api/echo/:user", 2usize);
     router.add_route(Method.get, "/events", 3usize);
     var metrics = MetricsSink.new();
-    let metrics_addr = unsafe { ptr_addr(metrics.ref) };
+    let metrics_ptr = metrics.ref;
 
     let ok = rt.block_on<bool>(|| {
         do {
-            let c1 = gateway_client_keepalive(r_addr, port)#;
-            let c2 = gateway_client_sse(r_addr, port)#;
+            let c1 = gateway_client_keepalive(reactor_ctx, port)#;
+            let c2 = gateway_client_sse(reactor_ctx, port)#;
 
             -- Serve 2 incoming connections sequentially/concurrently (Keep-Alive + SSE).
             var conns: usize = 0usize;
             while conns < 2usize {
-                var stream = listener.accept_on(r_addr)#! { _ => return false };
+                var stream = listener.accept_on(reactor_ctx)#! { _ => return false };
                 let _ = serve_http1_connection(
-                    r_addr,
+                    reactor_ctx,
                     stream.ref,
                     router.ref,
                     |req: *RequestCtx, rw: *ResponseWriter| {
@@ -184,8 +182,7 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                             }
                             return false; -- Close SSE stream after sending test events.
                         }
-                        let ms = unsafe { builtin.mem.raw_ptr(MetricsSink, metrics_addr) };
-                        ms.record(rw.status_sent(), rw.bytes_sent());
+                        metrics_ptr.record(rw.status_sent(), rw.bytes_sent());
                         true
                     },
                 )#;
@@ -202,14 +199,15 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                 cli.write_all_on(ra, unsafe { pipelined.ptr().addr() }, pipelined.len())#! { _ => return false };
                 var resp = Vec<u8>.with_capacity(512usize)! { _ => return false };
                 var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) };
+                let chunk_ptr = unsafe { chunk.ref.as_ptr() };
                 while true {
-                    let n = cli.read_on(ra, unsafe { ptr_addr(chunk.ref) }, 256usize)#! { _ => break };
+                    let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! { _ => break };
                     if n == 0usize { break; }
-                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(chunk.ref), n) };
+                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) };
                     let _ = resp.extend_from_slice(sl);
                 }
-                let r_addr0 = unsafe { resp.as_ptr().addr() };
-                let rs = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, r_addr0), r_addr0, resp.len()) };
+                let rp = resp.as_ptr();
+                let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) };
                 str_contains(rs, "HTTP/1.1 200 OK")
                     and str_contains(rs, "\r\n\r\nOK")
                     and str_contains(rs, "\"doubled\":42")
@@ -221,14 +219,15 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                 cli.write_all_on(ra, unsafe { req.ptr().addr() }, req.len())#! { _ => return false };
                 var resp = Vec<u8>.with_capacity(512usize)! { _ => return false };
                 var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) };
+                let chunk_ptr = unsafe { chunk.ref.as_ptr() };
                 while true {
-                    let n = cli.read_on(ra, unsafe { ptr_addr(chunk.ref) }, 256usize)#! { _ => break };
+                    let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! { _ => break };
                     if n == 0usize { break; }
-                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(chunk.ref), n) };
+                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) };
                     let _ = resp.extend_from_slice(sl);
                 }
-                let r_addr0 = unsafe { resp.as_ptr().addr() };
-                let rs = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, r_addr0), r_addr0, resp.len()) };
+                let rp = resp.as_ptr();
+                let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) };
                 str_contains(rs, "text/event-stream")
                     and str_contains(rs, "event: tick\ndata: {\"n\":1}\n\n")
                     and str_contains(rs, ": ping\n\n")

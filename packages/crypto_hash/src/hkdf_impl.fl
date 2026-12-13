@@ -1,7 +1,7 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
 use errors.CryptoHashErr;
-use hmac_impl.{HmacSha256, hmac_sha256};
+use hmac_impl.{HmacSha256, hmac_sha256}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
 
 pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 8160;
 
@@ -28,11 +28,7 @@ impl HkdfSha256 {
         hkdf_sha256_expand_into(self.prk_bytes.*, info, okm)
     }
 
-    pub fn expand(
-        *self,
-        info: Slice<u8>,
-        out_len: usize,
-    ) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+    pub fn expand(*self, info: Slice<u8>, out_len: usize) -> ![CryptoHashErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -55,22 +51,18 @@ pub fn hkdf_sha256_extract(salt: ?Slice<u8>, ikm: Slice<u8>) -> Array<u8, 32> {
     let effective_salt = salt match {
         s? => if s.len() == 0usize { zeros.as_slice() } else { s },
         null => zeros.as_slice(),
-    };
+    }
     hmac_sha256(effective_salt, ikm)
 }
 
-pub fn hkdf_sha256_expand_into(
-    prk: Array<u8, 32>,
-    info: Slice<u8>,
-    okm: Slice<u8>,
-) -> !CryptoHashErr void {
+pub fn hkdf_sha256_expand_into(prk: Array<u8, 32>, info: Slice<u8>, okm: Slice<u8>) -> !CryptoHashErr void {
     let total = okm.len();
     if total > HKDF_SHA256_MAX_OUTPUT_LEN {
         return error CryptoHashErr.InvalidOutputLength;
     }
     return while total == 0usize;
 
-    let okm_base = okm.ref.as_addr();
+    let okm_base = okm.ref.as_ptr();
     var prev = Array<u8, 32>.from_repeat(0u8);
     var written: usize = 0usize;
     var counter: u8 = 1u8;
@@ -85,10 +77,9 @@ pub fn hkdf_sha256_expand_into(
         prev = mac.ref.finalize();
 
         let rem = total - written;
-        let take = if rem < 32usize { rem } else { 32usize };
+        let take = if rem < 32usize { rem } else { 32usize }
         unsafe {
-            let src = builtin.mem.ptr_addr(prev.as_ptr());
-            builtin.mem.copy_bytes_nonoverlapping(okm_base.wrapping_add(written), src, take);
+            builtin.mem.copy_nonoverlapping(prev.as_ptr(), okm_base.padding_add(written), take);
         }
         written = written + take;
         if written < total {

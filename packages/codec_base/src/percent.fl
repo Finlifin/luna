@@ -1,6 +1,6 @@
 use builtin.fmt.ByteWriter;
 use encoding.{CodecErr, WireEncode}
-use luts.{hex_dec_lut_addr, hex_lower_pair_lut_addr, hex_upper_pair_lut_addr, rfc3986_unreserved_lut_addr, str_raw_addr}
+use luts.{hex_dec_lut, hex_lower_pair_lut, hex_upper_pair_lut, rfc3986_unreserved_lut}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use wire.deliver_decode;
@@ -25,40 +25,42 @@ fn write_percent(input: Slice<u8>, out: *W, uppercase: bool, space_as_plus: bool
     let len = input.len();
     return while len == 0usize;
 
-    let unres_lut = rfc3986_unreserved_lut_addr();
-    let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() }
-    var cur = input.ref.as_addr();
-    let end = cur.wrapping_add(len);
+    let unres_lut = rfc3986_unreserved_lut();
+    let pair_lut = if uppercase { hex_upper_pair_lut() } else { hex_lower_pair_lut() }
+    var cur = input.ref.as_ptr();
+    var rem = len;
     var esc = Array<u8, 3>.from_repeat(37u8);
-    let esc_addr = unsafe { builtin.mem.ptr_addr(esc.as_mut_ptr()) }
+    let esc_ptr = unsafe { esc.as_mut_ptr() }
 
     unsafe {
-        while cur < end {
+        while rem > 0usize {
             -- Scan clean unreserved run and flush in a single bulk write
             let run_start = cur;
-            while cur < end {
-                let b = builtin.mem.raw_read(u8, cur);
-                if builtin.mem.raw_read(u8, unres_lut.wrapping_add(b.as(usize))) == 0u8 {
+            while rem > 0usize {
+                let b = cur.read_ptr();
+                if unres_lut.read_padding(b.as(usize), u8) == 0u8 {
                     break;
                 }
-                cur = cur.wrapping_add(1usize);
+                cur = cur.padding_add(1usize);
+                rem -= 1usize;
             }
-            let run_len = cur.wrapping_sub(run_start);
+            let run_len = cur.byte_diff(run_start);
             if run_len > 0usize {
-                out.write_raw_bytes(run_start, run_len)!;
+                out.write_raw_bytes(run_start.addr(), run_len)!;
             }
-            if cur >= end {
+            if rem == 0usize {
                 break;
             }
 
-            let b = builtin.mem.raw_read(u8, cur);
-            cur = cur.wrapping_add(1usize);
+            let b = cur.read_ptr();
+            cur = cur.padding_add(1usize);
+            rem -= 1usize;
             if space_as_plus and b == 32u8 {
                 out.write_byte(43u8)!;
             } else {
-                let pair = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)));
-                builtin.mem.raw_write_unaligned(esc_addr.wrapping_add(1usize), pair);
-                out.write_raw_bytes(esc_addr, 3usize)!;
+                let pair = pair_lut.read_padding(b.as(usize) * 2usize, u16, .aligned = false);
+                esc_ptr.write_padding(1usize, pair, .aligned = false);
+                out.write_raw_bytes(esc_ptr.addr(), 3usize)!;
             }
         }
     }
@@ -68,45 +70,48 @@ pub fn decode_percent_into(input: str, out: *W, .plus_as_space: bool = false) ->
     let len = input.len();
     return while len == 0usize;
 
-    let dec_lut = hex_dec_lut_addr();
-    var cur = str_raw_addr(input);
-    let end = cur.wrapping_add(len);
+    let dec_lut = hex_dec_lut();
+    var cur = input.ptr();
+    var rem = len;
 
     unsafe {
-        while cur < end {
+        while rem > 0usize {
             -- Scan clean verbatim run and flush in a single bulk write
             let run_start = cur;
-            while cur < end {
-                let b = builtin.mem.raw_read(u8, cur);
+            while rem > 0usize {
+                let b = cur.read_ptr();
                 if b == 37u8 or (plus_as_space and b == 43u8) {
                     break;
                 }
-                cur = cur.wrapping_add(1usize);
+                cur = cur.padding_add(1usize);
+                rem -= 1usize;
             }
-            let run_len = cur.wrapping_sub(run_start);
+            let run_len = cur.byte_diff(run_start);
             if run_len > 0usize {
-                out.write_raw_bytes(run_start, run_len)!;
+                out.write_raw_bytes(run_start.addr(), run_len)!;
             }
-            if cur >= end {
+            if rem == 0usize {
                 break;
             }
 
-            let b = builtin.mem.raw_read(u8, cur);
+            let b = cur.read_ptr();
             if b == 43u8 {
                 out.write_byte(32u8)!;
-                cur = cur.wrapping_add(1usize);
+                cur = cur.padding_add(1usize);
+                rem -= 1usize;
                 continue;
             }
-            if end.wrapping_sub(cur) < 3usize {
+            if rem < 3usize {
                 return error CodecErr.MalformedInput;
             }
-            let hi = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(1usize)).as(usize)));
-            let lo = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(2usize)).as(usize)));
+            let hi = dec_lut.read_padding(cur.read_padding(1usize, u8).as(usize), u8);
+            let lo = dec_lut.read_padding(cur.read_padding(2usize, u8).as(usize), u8);
             if builtin.math.bit_or(hi, lo) >= 16u8 {
                 return error CodecErr.MalformedInput;
             }
             out.write_byte(builtin.math.bit_or(hi.wrapping_shl(4u32), lo))!;
-            cur = cur.wrapping_add(3usize);
+            cur = cur.padding_add(3usize);
+            rem -= 3usize;
         }
     }
 }

@@ -3,14 +3,7 @@
     support), zero-copy query parameter parser, and bulk-run percent codec.
 -}
 use builtin.fmt.ByteWriter;
-use builtin.mem as raw_mem;
-use scan_simd.{
-    find_byte_range_raw,
-    find_either_byte,
-    hex_val_lut,
-    str_raw_addr,
-    upper_hex_nibble,
-}
+use scan_simd.{find_byte_range_raw, find_either_byte, hex_val_lut, upper_hex_nibble}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -31,30 +24,48 @@ pub struct ParsedUri {
 
 impl AsCell for ParsedUri {
     spec fn as_cell(self) -> MemoryView {
-        union_view(
-            self.scheme,
-            self.authority,
-            self.userinfo,
-            self.host,
-            self.path,
-            self.query,
-            self.fragment,
-        )
+        union_view(self.scheme, self.authority, self.userinfo, self.host, self.path, self.query, self.fragment)
     }
 }
 
 derive Copy, Clone, Eq, Debug for ParsedUri;
 
 impl ParsedUri {
-    pub pure fn scheme(self) -> &self ?str { self.scheme }
-    pub pure fn authority(self) -> &self ?str { self.authority }
-    pub pure fn userinfo(self) -> &self ?str { self.userinfo }
-    pub pure fn host(self) -> &self ?str { self.host }
-    pub pure fn port(self) -> ?u16 { self.port }
-    pub pure fn is_ipv6_host(self) -> bool { self.is_ipv6_host }
-    pub pure fn path(self) -> &self str { self.path }
-    pub pure fn query(self) -> &self ?str { self.query }
-    pub pure fn fragment(self) -> &self ?str { self.fragment }
+    pub pure fn scheme(self) -> &self ?str {
+        self.scheme
+    }
+
+    pub pure fn authority(self) -> &self ?str {
+        self.authority
+    }
+
+    pub pure fn userinfo(self) -> &self ?str {
+        self.userinfo
+    }
+
+    pub pure fn host(self) -> &self ?str {
+        self.host
+    }
+
+    pub pure fn port(self) -> ?u16 {
+        self.port
+    }
+
+    pub pure fn is_ipv6_host(self) -> bool {
+        self.is_ipv6_host
+    }
+
+    pub pure fn path(self) -> &self str {
+        self.path
+    }
+
+    pub pure fn query(self) -> &self ?str {
+        self.query
+    }
+
+    pub pure fn fragment(self) -> &self ?str {
+        self.fragment
+    }
 
     pub pure fn to_uri_view(self) -> &self UriView {
         UriView.new(self.scheme, self.authority, self.path, self.query, self.fragment)
@@ -75,8 +86,13 @@ impl AsCell for QueryParam {
 derive Copy, Clone, Eq, Debug for QueryParam;
 
 impl QueryParam {
-    pub pure fn key(self) -> &self str { self.key }
-    pub pure fn value(self) -> &self str { self.value }
+    pub pure fn key(self) -> &self str {
+        self.key
+    }
+
+    pub pure fn value(self) -> &self str {
+        self.value
+    }
 }
 
 pure fn is_alpha(b: u8) -> bool {
@@ -96,8 +112,17 @@ pure fn is_unreserved(b: u8) -> bool {
 }
 
 pure fn is_valid_uri_byte(b: u8) -> bool {
-    b > 32u8 and b < 127u8 and b != 34u8 and b != 60u8 and b != 62u8
-        and b != 92u8 and b != 94u8 and b != 96u8 and b != 123u8 and b != 124u8 and b != 125u8
+    b > 32u8
+        and b < 127u8
+        and b != 34u8
+        and b != 60u8
+        and b != 62u8
+        and b != 92u8
+        and b != 94u8
+        and b != 96u8
+        and b != 123u8
+        and b != 124u8
+        and b != 125u8
 }
 
 fn slice_checked(input: str, start: usize, end: usize) -> &input !WireErr str {
@@ -107,15 +132,15 @@ fn slice_checked(input: str, start: usize, end: usize) -> &input !WireErr str {
     }
 }
 
-unsafe fn parse_port_raw(base: usize, start: usize, end: usize) -> !WireErr u16 {
-    let len = end.wrapping_sub(start);
+unsafe fn parse_port_raw(base: *u8, start: usize, end: usize) -> !WireErr u16 {
+    let len = end - start;
     if len == 0usize or len > 5usize {
         return error WireErr.InvalidUri;
     }
     var acc: u32 = 0u32;
     var i = start;
     while i < end {
-        let d = raw_mem.raw_read(u8, base.wrapping_add(i)).wrapping_sub(48u8);
+        let d = base.read_padding(i, u8).wrapping_sub(48u8);
         if d > 9u8 {
             return error WireErr.InvalidUri;
         }
@@ -123,25 +148,25 @@ unsafe fn parse_port_raw(base: usize, start: usize, end: usize) -> !WireErr u16 
         if acc > 65535u32 {
             return error WireErr.InvalidUri;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     acc'bitvec[0..16].as(u16)
 }
 
-unsafe fn validate_ipv6_raw(base: usize, start: usize, end: usize) -> bool {
-    if end.wrapping_sub(start) < 2usize {
+unsafe fn validate_ipv6_raw(base: *u8, start: usize, end: usize) -> bool {
+    if end - start < 2usize {
         return false;
     }
     var has_colon = false;
     var i = start;
     while i < end {
-        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
+        let b = base.read_padding(i, u8);
         if b == 58u8 {
             has_colon = true;
         } else if hex_val_lut(b) == 255u8 and b != 46u8 {
             return false;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     has_colon
 }
@@ -159,82 +184,76 @@ impl AsCell for AuthorityParts {
     }
 }
 
-fn parse_ipv6_authority(
-    auth: str,
-    base: usize,
-    host_start: usize,
-    len: usize,
-    userinfo: ?str,
-) -> &(auth, userinfo) !WireErr AuthorityParts {
-    let close_idx = unsafe { find_byte_range_raw(base, host_start.wrapping_add(1usize), len, 93u8) };
+fn parse_ipv6_authority(auth: str, base: *u8, host_start: usize, len: usize, userinfo: ?str) -> &(auth, userinfo) !WireErr AuthorityParts {
+    let close_idx = unsafe { find_byte_range_raw(base, host_start + 1usize, len, 93u8) }
     if close_idx >= len {
         return error WireErr.InvalidUri;
     }
-    if not unsafe { validate_ipv6_raw(base, host_start.wrapping_add(1usize), close_idx) } {
+    if not unsafe { validate_ipv6_raw(base, host_start + 1usize, close_idx) } {
         return error WireErr.InvalidUri;
     }
-    let after = close_idx.wrapping_add(1usize);
+    let after = close_idx + 1usize;
     let host_slice = slice_checked(auth, host_start, after)!;
     if after == len {
-        return AuthorityParts { userinfo: userinfo, host: host_slice, port: null, is_ipv6_host: true };
+        return AuthorityParts { userinfo: userinfo, host: host_slice, port: null, is_ipv6_host: true }
     }
-    if unsafe { raw_mem.raw_read(u8, base.wrapping_add(after)) } != 58u8 {
+    if unsafe { base.read_padding(after, u8) } != 58u8 {
         return error WireErr.InvalidUri;
     }
-    let port_val = unsafe { parse_port_raw(base, after.wrapping_add(1usize), len) }!;
+    let port_val = unsafe { parse_port_raw(base, after + 1usize, len) }!;
     AuthorityParts { userinfo: userinfo, host: host_slice, port: port_val, is_ipv6_host: true }
 }
 
 fn parse_authority(auth: str) -> &auth !WireErr AuthorityParts {
     let len = auth.len();
-    let base = str_raw_addr(auth);
+    let base = auth.ptr();
     var host_start: usize = 0usize;
     var userinfo: ?str = null;
 
-    let at_idx = unsafe { find_byte_range_raw(base, 0usize, len, 64u8) };
+    let at_idx = unsafe { find_byte_range_raw(base, 0usize, len, 64u8) }
     if at_idx < len {
         let ui = slice_checked(auth, 0usize, at_idx)!;
         userinfo = ui;
-        host_start = at_idx.wrapping_add(1usize);
+        host_start = at_idx + 1usize;
     }
     if host_start >= len {
         let empty = slice_checked(auth, host_start, len)!;
-        return AuthorityParts { userinfo: userinfo, host: empty, port: null, is_ipv6_host: false };
+        return AuthorityParts { userinfo: userinfo, host: empty, port: null, is_ipv6_host: false }
     }
-    let first_b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(host_start)) };
+    let first_b = unsafe { base.read_padding(host_start, u8) }
     if first_b == 91u8 {
         let v6 = parse_ipv6_authority(auth, base, host_start, len, userinfo)!;
         return v6;
     }
 
-    let colon_idx = unsafe { find_byte_range_raw(base, host_start, len, 58u8) };
+    let colon_idx = unsafe { find_byte_range_raw(base, host_start, len, 58u8) }
     if colon_idx >= len {
         let host_slice = slice_checked(auth, host_start, len)!;
-        return AuthorityParts { userinfo: userinfo, host: host_slice, port: null, is_ipv6_host: false };
+        return AuthorityParts { userinfo: userinfo, host: host_slice, port: null, is_ipv6_host: false }
     }
-    let second_colon = unsafe { find_byte_range_raw(base, colon_idx.wrapping_add(1usize), len, 58u8) };
+    let second_colon = unsafe { find_byte_range_raw(base, colon_idx + 1usize, len, 58u8) }
     if second_colon < len {
         return error WireErr.InvalidUri;
     }
     let host_slice = slice_checked(auth, host_start, colon_idx)!;
-    let port_val = unsafe { parse_port_raw(base, colon_idx.wrapping_add(1usize), len) }!;
+    let port_val = unsafe { parse_port_raw(base, colon_idx + 1usize, len) }!;
     AuthorityParts { userinfo: userinfo, host: host_slice, port: port_val, is_ipv6_host: false }
 }
 
-unsafe fn find_scheme_end(base: usize, end: usize) -> ?usize {
-    if end == 0usize or not is_alpha(raw_mem.raw_read(u8, base)) {
+unsafe fn find_scheme_end(base: *u8, end: usize) -> ?usize {
+    if end == 0usize or not is_alpha(base.read_ptr()) {
         return null;
     }
     var i: usize = 1usize;
     while i < end {
-        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
+        let b = base.read_padding(i, u8);
         if b == 58u8 {
             return i;
         }
         if not is_scheme_char(b) {
             return null;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     null
 }
@@ -245,28 +264,28 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
     if len == 0usize {
         return error WireErr.InvalidUri;
     }
-    let base = str_raw_addr(input);
+    let base = input.ptr();
     var vi: usize = 0usize;
     while vi < len {
-        if not is_valid_uri_byte(unsafe { raw_mem.raw_read(u8, base.wrapping_add(vi)) }) {
+        if not is_valid_uri_byte(unsafe { base.read_padding(vi, u8) }) {
             return error WireErr.InvalidUri;
         }
-        vi = vi.wrapping_add(1usize);
+        vi += 1usize;
     }
 
     var end = len;
     var fragment: ?str = null;
-    let hash_idx = unsafe { find_byte_range_raw(base, 0usize, end, 35u8) };
+    let hash_idx = unsafe { find_byte_range_raw(base, 0usize, end, 35u8) }
     if hash_idx < end {
-        let frag_s = slice_checked(input, hash_idx.wrapping_add(1usize), end)!;
+        let frag_s = slice_checked(input, hash_idx + 1usize, end)!;
         fragment = frag_s;
         end = hash_idx;
     }
 
     var query: ?str = null;
-    let q_idx = unsafe { find_byte_range_raw(base, 0usize, end, 63u8) };
+    let q_idx = unsafe { find_byte_range_raw(base, 0usize, end, 63u8) }
     if q_idx < end {
-        let q_s = slice_checked(input, q_idx.wrapping_add(1usize), end)!;
+        let q_s = slice_checked(input, q_idx + 1usize, end)!;
         query = q_s;
         end = q_idx;
     }
@@ -277,10 +296,10 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
         colon? => {
             let sc_s = slice_checked(input, 0usize, colon)!;
             scheme = sc_s;
-            pos = colon.wrapping_add(1usize);
+            pos = colon + 1usize;
         },
         null => {},
-    };
+    }
 
     var authority: ?str = null;
     var userinfo: ?str = null;
@@ -288,12 +307,9 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
     var port: ?u16 = null;
     var is_ipv6 = false;
 
-    if pos.wrapping_add(1usize) < end
-        and unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) } == 47u8
-        and unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(1usize))) } == 47u8
-    {
-        pos = pos.wrapping_add(2usize);
-        let auth_end = unsafe { find_byte_range_raw(base, pos, end, 47u8) };
+    if pos + 1usize < end and unsafe { base.read_padding(pos, u8) } == 47u8 and unsafe { base.read_padding(pos + 1usize, u8) } == 47u8 {
+        pos += 2usize;
+        let auth_end = unsafe { find_byte_range_raw(base, pos, end, 47u8) }
         let auth_slice = slice_checked(input, pos, auth_end)!;
         let parsed_auth = parse_authority(auth_slice)!;
         authority = auth_slice;
@@ -323,9 +339,7 @@ pub fn parse_uri_view(input: str) -> &input !WireErr UriView {
     parsed.to_uri_view()
 }
 
-pub fn parse_owned_uri(
-    input: str,
-) -> ![WireErr, AllocErr] OwnedUri<.A = A, .allocator = allocator>
+pub fn parse_owned_uri(input: str) -> ![WireErr, AllocErr] OwnedUri<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -334,8 +348,11 @@ where
     let parsed = parse_uri(input)!;
     let raw = String<.A = A, .allocator = allocator>.from_str(input)!;
 
-    let scheme_len: usize = parsed.scheme match { s? => s.len(), null => 0usize };
-    var cursor: usize = if scheme_len > 0usize { scheme_len.wrapping_add(1usize) } else { 0usize };
+    let scheme_len: usize = parsed.scheme match {
+        s? => s.len(),
+        null => 0usize,
+    }
+    var cursor: usize = if scheme_len > 0usize { scheme_len.wrapping_add(1usize) } else { 0usize }
 
     var auth_start: usize = 0usize;
     var auth_len: usize = 0usize;
@@ -347,7 +364,7 @@ where
             cursor = cursor.wrapping_add(auth_len);
         },
         null => {},
-    };
+    }
 
     let path_start = cursor;
     let path_len = parsed.path.len();
@@ -363,7 +380,7 @@ where
             cursor = cursor.wrapping_add(query_len);
         },
         null => {},
-    };
+    }
 
     var frag_start: usize = 0usize;
     var frag_len: usize = 0usize;
@@ -374,20 +391,10 @@ where
             frag_len = f.len();
         },
         null => {},
-    };
+    }
 
-    OwnedUri<.A = A, .allocator = allocator>.from_parts(
-        raw,
-        scheme_len,
-        auth_start,
-        auth_len,
-        path_start,
-        path_len,
-        query_start,
-        query_len,
-        frag_start,
-        frag_len,
-    )
+    OwnedUri<.A = A, .allocator = allocator>
+        .from_parts(raw, scheme_len, auth_start, auth_len, path_start, path_len, query_start, query_len, frag_start, frag_len)
 }
 
 pub struct QuerySpan {
@@ -414,13 +421,27 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn len(*self) -> usize { self.spans.len() }
-    pub fn is_empty(*self) -> bool { self.spans.is_empty() }
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
 
     pub fn get_at(*self, query: str, index: usize) -> &query ?QueryParam {
-        let sp = self.spans.get(index) match { s? => s, null => return null };
-        let k = query.slice(sp.key_start, sp.key_end) match { s? => s, null => return null };
-        let v = query.slice(sp.value_start, sp.value_end) match { s? => s, null => return null };
+        let sp = self.spans.get(index) match {
+            s? => s,
+            null => return null,
+        }
+        let k = query.slice(sp.key_start, sp.key_end) match {
+            s? => s,
+            null => return null,
+        }
+        let v = query.slice(sp.value_start, sp.value_end) match {
+            s? => s,
+            null => return null,
+        }
         QueryParam { key: k, value: v }
     }
 
@@ -429,9 +450,15 @@ where
         let key_len = key.byte_length();
         var i: usize = 0usize;
         while i < n {
-            let sp = self.spans.get(i) match { s? => s, null => break };
+            let sp = self.spans.get(i) match {
+                s? => s,
+                null => break,
+            }
             if sp.key_end.wrapping_sub(sp.key_start) == key_len {
-                let k = query.slice(sp.key_start, sp.key_end) match { s? => s, null => "" };
+                let k = query.slice(sp.key_start, sp.key_end) match {
+                    s? => s,
+                    null => "",
+                }
                 if k == key {
                     return query.slice(sp.value_start, sp.value_end);
                 }
@@ -442,9 +469,7 @@ where
     }
 }
 
-pub fn parse_query_params(
-    query: str,
-) -> !AllocErr QueryView<.A = A, .allocator = allocator>
+pub fn parse_query_params(query: str) -> !AllocErr QueryView<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -453,45 +478,33 @@ where
     var spans = Vec<QuerySpan, .A = A, .allocator = allocator>.new();
     let len = query.len();
     if len == 0usize {
-        return QueryView<.A = A, .allocator = allocator> { spans: spans };
+        return QueryView<.A = A, .allocator = allocator> { spans: spans }
     }
-    let base = str_raw_addr(query);
+    let base = query.ptr();
     var start: usize = 0usize;
     while start <= len {
-        let seg_end = unsafe { find_byte_range_raw(base, start, len, 38u8) };
+        let seg_end = unsafe { find_byte_range_raw(base, start, len, 38u8) }
         if seg_end > start {
-            let eq_idx = unsafe { find_byte_range_raw(base, start, seg_end, 61u8) };
-            let (ke, vs) = if eq_idx < seg_end {
-                (eq_idx, eq_idx.wrapping_add(1usize))
-            } else {
-                (seg_end, seg_end)
-            };
-            spans.ref.push(QuerySpan {
-                key_start: start.as(u64),
-                key_end: ke.as(u64),
-                value_start: vs.as(u64),
-                value_end: seg_end.as(u64),
-            })!;
+            let eq_idx = unsafe { find_byte_range_raw(base, start, seg_end, 61u8) }
+            let (ke, vs) = if eq_idx < seg_end { (eq_idx, eq_idx + 1usize) } else { (seg_end, seg_end) }
+            spans.ref.push(QuerySpan { key_start: start.as(u64), key_end: ke.as(u64), value_start: vs.as(u64), value_end: seg_end.as(u64) })!;
         }
         if seg_end >= len {
             break;
         }
-        start = seg_end.wrapping_add(1usize);
+        start = seg_end + 1usize;
     }
     QueryView<.A = A, .allocator = allocator> { spans: spans }
 }
 
-pub fn percent_encode(
-    input: str,
-    .space_as_plus: bool = false,
-) -> !AllocErr String<.A = A, .allocator = allocator>
+pub fn percent_encode(input: str, .space_as_plus: bool = false) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    let base = str_raw_addr(input);
+    let base = input.ptr();
     var out = String<.A = A, .allocator = allocator>.new();
     if len > 0usize {
         out.ref.reserve(len)!;
@@ -499,17 +512,20 @@ where
     var pos: usize = 0usize;
     while pos < len {
         let run_start = pos;
-        while pos < len and is_unreserved(unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) }) {
-            pos = pos.wrapping_add(1usize);
+        while pos < len and is_unreserved(unsafe { base.read_padding(pos, u8) }) {
+            pos += 1usize;
         }
         if pos > run_start {
-            let clean = input.slice(run_start.as(u64), pos.as(u64)) match { s? => s, null => "" };
+            let clean = input.slice(run_start.as(u64), pos.as(u64)) match {
+                s? => s,
+                null => "",
+            }
             out.ref.push_str(clean)!;
         }
         if pos >= len {
             break;
         }
-        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
+        let b = unsafe { base.read_padding(pos, u8) }
         if space_as_plus and b == 32u8 {
             out.ref.push_str("+")!;
         } else {
@@ -517,25 +533,24 @@ where
             esc[1].* = upper_hex_nibble(b.wrapping_shr(4u32));
             esc[2].* = upper_hex_nibble(b'bitvec[0..4].as(u8));
             var tmp_slice = esc.ref.as_slice();
-            let esc_str = builtin.text.from_utf8(tmp_slice.ref)! { _ => "" };
+            let esc_str = builtin.text.from_utf8(tmp_slice.ref)! {
+                _ => "",
+            }
             out.ref.push_str(esc_str)!;
         }
-        pos = pos.wrapping_add(1usize);
+        pos += 1usize;
     }
     out
 }
 
-pub fn percent_decode_bytes(
-    input: str,
-    .plus_as_space: bool = false,
-) -> ![WireErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+pub fn percent_decode_bytes(input: str, .plus_as_space: bool = false) -> ![WireErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = input.len();
-    let base = str_raw_addr(input);
+    let base = input.ptr();
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len)!;
     var pos: usize = 0usize;
     while pos < len {
@@ -543,46 +558,42 @@ where
             unsafe { find_either_byte(base, pos, len, 37u8, 43u8) }
         } else {
             unsafe { find_byte_range_raw(base, pos, len, 37u8) }
-        };
+        }
         if hit > pos {
-            unsafe { out.ref.write_raw_bytes(base.wrapping_add(pos), hit.wrapping_sub(pos))!; }
+            unsafe {
+                out.ref.write_raw_bytes(base.padding_add(pos).addr(), hit - pos)!;
+            }
         }
         if hit >= len {
             break;
         }
-        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit)) };
+        let b = unsafe { base.read_padding(hit, u8) }
         if b == 43u8 {
             out.ref.push(32u8)!;
-            pos = hit.wrapping_add(1usize);
+            pos = hit + 1usize;
             continue;
         }
-        if hit.wrapping_add(2usize) >= len {
+        if hit + 2usize >= len {
             return error WireErr.InvalidUri;
         }
-        let hi = hex_val_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(1usize))) });
-        let lo = hex_val_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(2usize))) });
+        let hi = hex_val_lut(unsafe { base.read_padding(hit + 1usize, u8) });
+        let lo = hex_val_lut(unsafe { base.read_padding(hit + 2usize, u8) });
         if hi == 255u8 or lo == 255u8 {
             return error WireErr.InvalidUri;
         }
         out.ref.push(hi.wrapping_shl(4u32).wrapping_add(lo))!;
-        pos = hit.wrapping_add(3usize);
+        pos = hit + 3usize;
     }
     out
 }
 
-pub fn percent_decode(
-    input: str,
-    .plus_as_space: bool = false,
-) -> ![WireErr, AllocErr] String<.A = A, .allocator = allocator>
+pub fn percent_decode(input: str, .plus_as_space: bool = false) -> ![WireErr, AllocErr] String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let raw = percent_decode_bytes<.A = A, .allocator = allocator>(
-        input,
-        .plus_as_space = plus_as_space,
-    )!;
+    let raw = percent_decode_bytes<.A = A, .allocator = allocator>(input, .plus_as_space = plus_as_space)!;
     String<.A = A, .allocator = allocator>.from_utf8(raw)! {
         _ => error WireErr.InvalidUri,
     }

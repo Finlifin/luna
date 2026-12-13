@@ -3,32 +3,25 @@ use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
 
-pub fn str_raw_addr(text: str) -> usize {
-    return 0usize while text.is_empty();
-
-    -- The caller keeps the text alive for the duration of the byte scan.
-    unsafe { builtin.mem.ptr_addr(text.ptr()) }
-}
-
-pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
-    builtin.mem.raw_read(u8, addr.wrapping_add(idx))
+pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8 {
+    builtin.mem.read(ptr.padding_add(idx))
 }
 
 -- SWAR 8-byte word comparison + scalar tail.
-pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
+pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool {
     var i: usize = 0;
 
     -- The start of a substring has no word alignment guarantee.
     while len - i >= 8usize {
-        let wa = builtin.mem.raw_read_unaligned(u64, a_addr.wrapping_add(i));
-        let wb = builtin.mem.raw_read_unaligned(u64, b_addr.wrapping_add(i));
+        let wa = builtin.mem.read_unaligned(a.padding_add(i).cast_ptr(u64));
+        let wb = builtin.mem.read_unaligned(b.padding_add(i).cast_ptr(u64));
         if wa != wb {
             return false;
         }
         i = i + 8;
     }
     while i < len {
-        if read_byte_raw(a_addr, i) != read_byte_raw(b_addr, i) {
+        if read_byte_ptr(a, i) != read_byte_ptr(b, i) {
             return false;
         }
         i = i + 1;
@@ -44,15 +37,15 @@ pub fn str_bytes_eq(a: str, b: str) -> bool {
     if alen == 0 {
         return true;
     }
-    unsafe { bytes_eq_raw(str_raw_addr(a), str_raw_addr(b), alen) }
+    unsafe { bytes_eq_ptr(a.ptr(), b.ptr(), alen) }
 }
 
 -- Fast FNV-1a 64-bit hash over raw bytes.
-pub unsafe fn hash_bytes_raw(addr: usize, len: usize) -> u64 {
+pub unsafe fn hash_bytes_ptr(ptr: *u8, len: usize) -> u64 {
     var h: u64 = 14695981039346656037u64;
     var i: usize = 0;
     while i < len {
-        let b = read_byte_raw(addr, i).as(u64);
+        let b = read_byte_ptr(ptr, i).as(u64);
         h = builtin.math.bit_xor(h, b);
         h = h.wrapping_mul(1099511628211u64);
         i = i + 1;
@@ -107,10 +100,10 @@ pub fn span_equals_bytes(a_text: str, a_span: LineSpan, b_text: str, b_span: Lin
     if alen == 0 {
         return true;
     }
-    unsafe { bytes_eq_raw(str_raw_addr(a_text).wrapping_add(a_span.start), str_raw_addr(b_text).wrapping_add(b_span.start), alen) }
+    unsafe { bytes_eq_ptr(a_text.ptr().padding_add(a_span.start), b_text.ptr().padding_add(b_span.start), alen) }
 }
 
-pub fn hashed_line_equals(a_addr: usize, a: HashedLine, b_addr: usize, b: HashedLine) -> bool {
+pub fn hashed_line_equals(a_ptr: *u8, a: HashedLine, b_ptr: *u8, b: HashedLine) -> bool {
     if a.hash != b.hash {
         return false;
     }
@@ -121,7 +114,7 @@ pub fn hashed_line_equals(a_addr: usize, a: HashedLine, b_addr: usize, b: Hashed
     if alen == 0 {
         return true;
     }
-    unsafe { bytes_eq_raw(a_addr.wrapping_add(a.span.start), b_addr.wrapping_add(b.span.start), alen) }
+    unsafe { bytes_eq_ptr(a_ptr.padding_add(a.span.start), b_ptr.padding_add(b.span.start), alen) }
 }
 
 pub fn split_line_spans_raw(text: str) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
@@ -135,17 +128,17 @@ where
     if len == 0 {
         return (spans, false);
     }
-    let addr = str_raw_addr(text);
+    let ptr = text.ptr();
     var line_start: usize = 0;
     var i: usize = 0;
     while i < len {
-        if unsafe { read_byte_raw(addr, i) } == 10 {
+        if unsafe { read_byte_ptr(ptr, i) } == 10 {
             spans.ref.push(LineSpan { start: line_start, end: i })!;
             line_start = i + 1;
         }
         i = i + 1;
     }
-    let has_trailing_nl = unsafe { read_byte_raw(addr, len - 1) } == 10;
+    let has_trailing_nl = unsafe { read_byte_ptr(ptr, len - 1) } == 10;
     if not has_trailing_nl {
         spans.ref.push(LineSpan { start: line_start, end: len })!;
     }
@@ -163,12 +156,12 @@ where
     if len == 0 {
         return (lines, false);
     }
-    let addr = str_raw_addr(text);
+    let ptr = text.ptr();
     var line_start: usize = 0;
     var h: u64 = 14695981039346656037u64;
     var i: usize = 0;
     while i < len {
-        let b = unsafe { read_byte_raw(addr, i) }
+        let b = unsafe { read_byte_ptr(ptr, i) }
         if b == 10 {
             lines.ref.push(HashedLine { span: LineSpan { start: line_start, end: i }, hash: h })!;
             line_start = i + 1;
@@ -179,7 +172,7 @@ where
         }
         i = i + 1;
     }
-    let has_trailing_nl = unsafe { read_byte_raw(addr, len - 1) } == 10;
+    let has_trailing_nl = unsafe { read_byte_ptr(ptr, len - 1) } == 10;
     if not has_trailing_nl {
         lines.ref.push(HashedLine { span: LineSpan { start: line_start, end: len }, hash: h })!;
     }

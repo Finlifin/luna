@@ -1,6 +1,6 @@
-use byte_class.{bytes_eq_raw, find_byte_from_simd, read_byte_raw, str_raw_addr};
+use byte_class.{bytes_eq_ptr, find_byte_from_simd, read_byte_ptr}
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 
 pure fn slice_u64(s: str, start: u64, end: u64) -> &s str {
@@ -94,7 +94,7 @@ pub pure fn path_extension(path: str) -> &path ?str {
     let name = path_file_name(path) match {
         n? => n,
         null => return null,
-    };
+    }
     let nlen = name.byte_length();
     if nlen <= 1 {
         return null;
@@ -116,7 +116,7 @@ pub pure fn path_stem(path: str) -> &path ?str {
     let name = path_file_name(path) match {
         n? => n,
         null => return null,
-    };
+    }
     let nlen = name.byte_length();
     var i = nlen;
     while i > 0 {
@@ -139,30 +139,23 @@ struct SegSpan {
 
 derive Copy, Clone, Eq for SegSpan;
 
-fn seg_is_dot(addr: usize, start: usize, end: usize) -> bool {
-    end - start == 1 and unsafe { read_byte_raw(addr, start) } == 46
+fn seg_is_dot(ptr: *u8, start: usize, end: usize) -> bool {
+    end - start == 1 and unsafe { read_byte_ptr(ptr, start) } == 46
 }
 
-fn seg_is_dotdot(addr: usize, start: usize, end: usize) -> bool {
-    end - start == 2
-        and unsafe { read_byte_raw(addr, start) } == 46
-        and unsafe { read_byte_raw(addr, start + 1) } == 46
+fn seg_is_dotdot(ptr: *u8, start: usize, end: usize) -> bool {
+    end - start == 2 and unsafe { read_byte_ptr(ptr, start) } == 46 and unsafe { read_byte_ptr(ptr, start + 1) } == 46
 }
 
-fn seg_equals(a_addr: usize, a: SegSpan, b_addr: usize, b: SegSpan) -> bool {
+fn seg_equals(a_ptr: *u8, a: SegSpan, b_ptr: *u8, b: SegSpan) -> bool {
     let len = a.end - a.start;
     if len != b.end - b.start {
         return false;
     }
-    unsafe { bytes_eq_raw(a_addr.wrapping_add(a.start), b_addr.wrapping_add(b.start), len) }
+    unsafe { bytes_eq_ptr(a_ptr.padding_add(a.start), b_ptr.padding_add(b.start), len) }
 }
 
-fn push_dotdot_seg(
-    stack: *Vec<SegSpan, .A = A, .allocator = alloc>,
-    start: usize,
-    end: usize,
-    is_abs: bool,
-) -> !AllocErr void
+fn push_dotdot_seg(stack: *Vec<SegSpan, .A = A, .allocator = alloc>, start: usize, end: usize, is_abs: bool) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -173,7 +166,7 @@ where
         let top = stack.get(slen - 1) match {
             v? => v,
             null => SegSpan { start: 0, end: 0, is_dotdot: true },
-        };
+        }
         if not top.is_dotdot {
             let _ = stack.pop();
             return;
@@ -184,33 +177,31 @@ where
     }
 }
 
-fn collect_normalized_segments(
-    path: str,
-) -> !AllocErr Tuple<bool, Vec<SegSpan, .A = A, .allocator = alloc>>
+fn collect_normalized_segments(path: str) -> !AllocErr Tuple<bool, Vec<SegSpan, .A = A, .allocator = alloc>>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
     let is_abs = path_is_absolute(path);
-    let addr = str_raw_addr(path);
+    let ptr = path.ptr();
     let len = path.len();
     var stack = Vec<SegSpan, .A = A, .allocator = alloc>.new();
     var i: usize = 0;
     while i < len {
-        while i < len and unsafe { read_byte_raw(addr, i) } == 47 {
+        while i < len and unsafe { read_byte_ptr(ptr, i) } == 47 {
             i = i + 1;
         }
         if i >= len {
             break;
         }
         let start = i;
-        let end = find_byte_from_simd(addr, len, start, 47u8);
+        let end = find_byte_from_simd(ptr, len, start, 47u8);
         i = end;
-        if seg_is_dot(addr, start, end) {
+        if seg_is_dot(ptr, start, end) {
             continue;
         }
-        if seg_is_dotdot(addr, start, end) {
+        if seg_is_dotdot(ptr, start, end) {
             push_dotdot_seg(stack.ref, start, end, is_abs)!;
         } else {
             stack.ref.push(SegSpan { start: start, end: end, is_dotdot: false })!;
@@ -240,7 +231,10 @@ where
         if i > 0 {
             out.ref.push_str("/")!;
         }
-        let seg = segs.ref.get(i) match { v? => v, null => break };
+        let seg = segs.ref.get(i) match {
+            v? => v,
+            null => break,
+        }
         out.ref.push_str(slice_u64(path, seg.start.as(u64), seg.end.as(u64)))!;
         i = i + 1;
     }
@@ -279,10 +273,7 @@ where
     out
 }
 
-pub fn path_join(
-    base: str,
-    other: str,
-) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+pub fn path_join(base: str, other: str) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -291,10 +282,7 @@ where
     deliver_alloc<allocator>(path_join_raw<A, allocator>(base, other))
 }
 
-fn path_relative_raw(
-    target: str,
-    base: str,
-) -> ![AllocErr, GlobErr] String<.A = A, .allocator = alloc>
+fn path_relative_raw(target: str, base: str) -> ![AllocErr, GlobErr] String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -305,15 +293,21 @@ where
     if t_abs != b_abs {
         return error GlobErr.IncompatiblePathRoots;
     }
-    let t_addr = str_raw_addr(target);
-    let b_addr = str_raw_addr(base);
+    let t_ptr = target.ptr();
+    let b_ptr = base.ptr();
     let tlen = t_segs.ref.len();
     let blen = b_segs.ref.len();
     var common: usize = 0;
     while common < tlen and common < blen {
-        let ts = t_segs.ref.get(common) match { v? => v, null => break };
-        let bs = b_segs.ref.get(common) match { v? => v, null => break };
-        if not seg_equals(t_addr, ts, b_addr, bs) {
+        let ts = t_segs.ref.get(common) match {
+            v? => v,
+            null => break,
+        }
+        let bs = b_segs.ref.get(common) match {
+            v? => v,
+            null => break,
+        }
+        if not seg_equals(t_ptr, ts, b_ptr, bs) {
             break;
         }
         common = common + 1;
@@ -334,7 +328,10 @@ where
         if wrote_any {
             out.ref.push_str("/")!;
         }
-        let ts = t_segs.ref.get(ti) match { v? => v, null => break };
+        let ts = t_segs.ref.get(ti) match {
+            v? => v,
+            null => break,
+        }
         out.ref.push_str(slice_u64(target, ts.start.as(u64), ts.end.as(u64)))!;
         wrote_any = true;
         ti = ti + 1;
@@ -345,10 +342,7 @@ where
     out
 }
 
-pub fn path_relative(
-    target: str,
-    base: str,
-) -> !DecideAllocErr(allocator) !GlobErr String<.A = A, .allocator = allocator>
+pub fn path_relative(target: str, base: str) -> !DecideAllocErr(allocator) !GlobErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

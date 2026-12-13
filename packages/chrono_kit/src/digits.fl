@@ -11,20 +11,13 @@ const DIGITS_200: str =
 
 static POW10_U32: Array<u32, 10usize> = [1u32, 10u32, 100u32, 1000u32, 10000u32, 100000u32, 1000000u32, 10000000u32, 100000000u32, 1000000000u32];
 
-pub fn str_raw_addr(text: str) -> usize {
-    return 0usize while text.is_empty();
-
-    -- The caller keeps the text alive for the duration of the byte scan.
-    unsafe { builtin.mem.ptr_addr(text.ptr()) }
-}
-
 {-
     Branchless 2-digit ASCII parser at `base + offset`.
     Safety: caller guarantees `offset + 2 <= len`.
 -}
-pub unsafe fn parse_2_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
-    let d0 = builtin.mem.raw_read(u8, base.wrapping_add(offset)).wrapping_sub(48u8);
-    let d1 = builtin.mem.raw_read(u8, base.wrapping_add(offset.wrapping_add(1usize))).wrapping_sub(48u8);
+pub unsafe fn parse_2_digits_raw(base: *u8, offset: usize) -> !DateTimeErr u32 {
+    let d0 = base.read_padding(offset, u8).wrapping_sub(48u8);
+    let d1 = base.read_padding(offset.wrapping_add(1usize), u8).wrapping_sub(48u8);
     if d0 > 9u8 or d1 > 9u8 {
         return error DateTimeErr.ParseFailed;
     }
@@ -35,12 +28,12 @@ pub unsafe fn parse_2_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32
     Branchless 4-digit ASCII parser at `base + offset`.
     Safety: caller guarantees `offset + 4 <= len`.
 -}
-pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
-    let p = base.wrapping_add(offset);
-    let d0 = builtin.mem.raw_read(u8, p).wrapping_sub(48u8);
-    let d1 = builtin.mem.raw_read(u8, p.wrapping_add(1usize)).wrapping_sub(48u8);
-    let d2 = builtin.mem.raw_read(u8, p.wrapping_add(2usize)).wrapping_sub(48u8);
-    let d3 = builtin.mem.raw_read(u8, p.wrapping_add(3usize)).wrapping_sub(48u8);
+pub unsafe fn parse_4_digits_raw(base: *u8, offset: usize) -> !DateTimeErr u32 {
+    let p = base.padding_add(offset);
+    let d0 = p.read_ptr().wrapping_sub(48u8);
+    let d1 = p.read_padding(1usize, u8).wrapping_sub(48u8);
+    let d2 = p.read_padding(2usize, u8).wrapping_sub(48u8);
+    let d3 = p.read_padding(3usize, u8).wrapping_sub(48u8);
     if d0 > 9u8 or d1 > 9u8 or d2 > 9u8 or d3 > 9u8 {
         return error DateTimeErr.ParseFailed;
     }
@@ -57,12 +50,12 @@ pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32
     Returns `(nanoseconds, next_pos)` with zero divisions inside the loop.
     Safety: caller guarantees `start <= len` and `base` has `len` readable bytes.
 -}
-pub unsafe fn parse_frac_nanos_raw(base: usize, start: usize, len: usize) -> !DateTimeErr Tuple<u32, usize> {
+pub unsafe fn parse_frac_nanos_raw(base: *u8, start: usize, len: usize) -> !DateTimeErr Tuple<u32, usize> {
     var pos = start;
     var acc: u32 = 0u32;
     var digits: usize = 0usize;
     while pos < len {
-        let d = builtin.mem.raw_read(u8, base.wrapping_add(pos)).wrapping_sub(48u8);
+        let d = base.read_padding(pos, u8).wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -77,8 +70,7 @@ pub unsafe fn parse_frac_nanos_raw(base: usize, start: usize, len: usize) -> !Da
         return error DateTimeErr.ParseFailed;
     }
     let scale_idx = 9usize.wrapping_sub(digits);
-    let pow_base = builtin.mem.ptr_addr(POW10_U32.as_ptr());
-    let scale = builtin.mem.raw_read(u32, pow_base.wrapping_add(scale_idx.wrapping_shl(2u32)));
+    let scale = POW10_U32.as_ptr().read_padding(scale_idx.wrapping_shl(2u32), u32);
     (acc.wrapping_mul(scale), pos)
 }
 
@@ -87,21 +79,20 @@ pub unsafe fn parse_frac_nanos_raw(base: usize, start: usize, len: usize) -> !Da
     16-bit load from `DIGITS_200` and a single 16-bit store into `dst`.
     Safety: caller guarantees `val < 100` and `dst` has >= 2 writable bytes.
 -}
-pub unsafe fn write_2_digits_raw(dst: usize, val: u32) {
-    let lut = str_raw_addr(DIGITS_200);
-    let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(val.as(usize).wrapping_shl(1u32)));
-    builtin.mem.raw_write_unaligned(dst, pair);
+pub unsafe fn write_2_digits_raw(dst: *u8, val: u32) {
+    let pair = DIGITS_200.ptr().read_padding(val.as(usize).wrapping_shl(1u32), u16, .aligned = false);
+    dst.cast_ptr(u16).write_ptr(pair, .aligned = false);
 }
 
 {-
     Writes 4 zero-padded decimal digits for `val < 10000` using two 16-bit LUT stores.
     Safety: caller guarantees `val < 10000` and `dst` has >= 4 writable bytes.
 -}
-pub unsafe fn write_4_digits_raw(dst: usize, val: u32) {
+pub unsafe fn write_4_digits_raw(dst: *u8, val: u32) {
     let hi = val / 100;
     let lo = val.wrapping_sub(hi.wrapping_mul(100u32));
     write_2_digits_raw(dst, hi);
-    write_2_digits_raw(dst.wrapping_add(2usize), lo);
+    write_2_digits_raw(dst.padding_add(2usize), lo);
 }
 
 {-
@@ -109,11 +100,11 @@ pub unsafe fn write_4_digits_raw(dst: usize, val: u32) {
     into `dst`, returning the number of bytes written (`0` if `digits == 0`, else `digits + 1`).
     Safety: caller guarantees `digits <= 9` and `dst` has >= 10 writable bytes.
 -}
-pub unsafe fn write_frac_nanos_raw(dst: usize, nanos: u32, digits: u8) -> usize {
+pub unsafe fn write_frac_nanos_raw(dst: *u8, nanos: u32, digits: u8) -> usize {
     if digits == 0u8 {
         return 0usize;
     }
-    builtin.mem.raw_write(dst, 46u8); -- '.'
+    dst.write_ptr(46u8); -- '.'
 
     -- Render all 9 digits into `dst + 1..dst + 10` using 4-digit/2-digit LUT writes,
     -- then return `1 + digits` so the caller slices the exact prefix without per-digit divisions.
@@ -121,9 +112,9 @@ pub unsafe fn write_frac_nanos_raw(dst: usize, nanos: u32, digits: u8) -> usize 
     let rem8 = nanos.wrapping_sub(top1.wrapping_mul(100000000u32));
     let hi4 = rem8 / 10000;
     let lo4 = rem8.wrapping_sub(hi4.wrapping_mul(10000u32));
-    builtin.mem.raw_write(dst.wrapping_add(1usize), 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
-    write_4_digits_raw(dst.wrapping_add(2usize), hi4);
-    write_4_digits_raw(dst.wrapping_add(6usize), lo4);
+    dst.write_padding(1usize, 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
+    write_4_digits_raw(dst.padding_add(2usize), hi4);
+    write_4_digits_raw(dst.padding_add(6usize), lo4);
     1usize.wrapping_add(digits.as(usize))
 }
 

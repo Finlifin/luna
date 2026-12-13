@@ -1,38 +1,26 @@
-use std.prelude.*;
 use builtin.fmt.ByteWriter;
-use std.collections.Vec;
-use std.mem.{
-    AllocErr,
-    Allocator,
-    DefaultAllocator,
-};
-use std.string.String;
-use datetime.{
-    CivilDate,
-    CivilTime,
-    DateTimeErr,
-    DateTimeFormat,
-    UtcOffset,
-};
-use calendar.{is_valid_civil_date, is_valid_civil_time};
+use calendar.{is_valid_civil_date, is_valid_civil_time}
+use datetime.{CivilDate, CivilTime, DateTimeErr, DateTimeFormat, UtcOffset}
 use digits.{
     minimal_frac_digits,
     parse_2_digits_raw,
     parse_4_digits_raw,
     parse_frac_nanos_raw,
-    str_raw_addr,
     write_2_digits_raw,
     write_4_digits_raw,
     write_frac_nanos_raw,
-};
-use timezone.{civil_to_epoch_nanos, utc_nanos_to_civil_parts};
+}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.string.String;
+use timezone.{civil_to_epoch_nanos, utc_nanos_to_civil_parts}
 
 {-
     Strict RFC 3339 and ISO-8601 timestamp parser & zero-allocation stack-buffered
     `ByteWriter` formatter, implementing `datetime.DateTimeFormat<.rfc3339>` and
     `datetime.DateTimeFormat<.iso8601>`.
 -}
-
 pub struct Rfc3339Codec {
     fractional_digits: ?u8,
     use_z_for_utc: bool,
@@ -50,17 +38,10 @@ where
     quote alloc: lift *A,
 {
     var stack_buf = Array<u8, 40usize>.from_repeat(0u8);
-    let written = format_rfc3339_to_buf(
-        utc_epoch_nanos,
-        offset,
-        fractional_digits,
-        use_z_for_utc,
-        stack_buf.ref,
-    )!;
+    let written = format_rfc3339_to_buf(utc_epoch_nanos, offset, fractional_digits, use_z_for_utc, stack_buf.ref)!;
     var vec = Vec<u8, .A = A, .allocator = alloc>.with_capacity(written)!;
     unsafe {
-        let src_addr = builtin.mem.ptr_addr(stack_buf.as_ptr());
-        vec.ref.write_raw_bytes(src_addr, written)!;
+        vec.ref.write_raw_bytes(stack_buf.as_ptr().addr(), written)!;
     }
     String<.A = A, .allocator = alloc>.from_utf8(vec)! {
         _ => error DateTimeErr.FormatFailed,
@@ -68,29 +49,12 @@ where
 }
 
 impl Rfc3339Codec {
-    pub pure fn new(
-        .fractional_digits: ?u8 = null,
-        .use_z_for_utc: bool = true,
-    ) -> Self {
-        Rfc3339Codec {
-            fractional_digits: fractional_digits,
-            use_z_for_utc: use_z_for_utc,
-        }
+    pub pure fn new(.fractional_digits: ?u8 = null, .use_z_for_utc: bool = true) -> Self {
+        Rfc3339Codec { fractional_digits: fractional_digits, use_z_for_utc: use_z_for_utc }
     }
 
-    pub fn format_timestamp(
-        *self,
-        utc_epoch_nanos: i128,
-        offset: UtcOffset,
-        out: *W,
-    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
-        format_rfc3339_parts(
-            utc_epoch_nanos,
-            offset,
-            self.fractional_digits.*,
-            self.use_z_for_utc.*,
-            out,
-        )
+    pub fn format_timestamp(*self, utc_epoch_nanos: i128, offset: UtcOffset, out: *W) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
+        format_rfc3339_parts(utc_epoch_nanos, offset, self.fractional_digits.*, self.use_z_for_utc.*, out)
     }
 
     pub fn parse_timestamp(*self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset> {
@@ -98,22 +62,13 @@ impl Rfc3339Codec {
         parse_rfc3339(input)
     }
 
-    pub fn format_to_string(
-        *self,
-        utc_epoch_nanos: i128,
-        offset: UtcOffset,
-    ) -> ![DateTimeErr, AllocErr] String<.A = A, .allocator = allocator>
+    pub fn format_to_string(*self, utc_epoch_nanos: i128, offset: UtcOffset) -> ![DateTimeErr, AllocErr] String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        format_to_string_raw<A, allocator>(
-            utc_epoch_nanos,
-            offset,
-            self.fractional_digits.*,
-            self.use_z_for_utc.*,
-        )
+        format_to_string_raw<A, allocator>(utc_epoch_nanos, offset, self.fractional_digits.*, self.use_z_for_utc.*)
     }
 }
 
@@ -125,29 +80,12 @@ pub struct Iso8601Codec {
 }
 
 impl Iso8601Codec {
-    pub pure fn new(
-        .fractional_digits: ?u8 = null,
-        .use_z_for_utc: bool = true,
-    ) -> Self {
-        Iso8601Codec {
-            fractional_digits: fractional_digits,
-            use_z_for_utc: use_z_for_utc,
-        }
+    pub pure fn new(.fractional_digits: ?u8 = null, .use_z_for_utc: bool = true) -> Self {
+        Iso8601Codec { fractional_digits: fractional_digits, use_z_for_utc: use_z_for_utc }
     }
 
-    pub fn format_timestamp(
-        *self,
-        utc_epoch_nanos: i128,
-        offset: UtcOffset,
-        out: *W,
-    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
-        format_rfc3339_parts(
-            utc_epoch_nanos,
-            offset,
-            self.fractional_digits.*,
-            self.use_z_for_utc.*,
-            out,
-        )
+    pub fn format_timestamp(*self, utc_epoch_nanos: i128, offset: UtcOffset, out: *W) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
+        format_rfc3339_parts(utc_epoch_nanos, offset, self.fractional_digits.*, self.use_z_for_utc.*, out)
     }
 
     pub fn parse_timestamp(*self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset> {
@@ -158,36 +96,30 @@ impl Iso8601Codec {
 
 derive Copy, Clone, Eq, Debug for Iso8601Codec;
 
-unsafe fn parse_utc_offset_raw(
-    base: usize,
-    start: usize,
-    len: usize,
-    allow_compact_offset: bool,
-) -> !DateTimeErr UtcOffset {
+unsafe fn parse_utc_offset_raw(base: *u8, start: usize, len: usize, allow_compact_offset: bool) -> !DateTimeErr UtcOffset {
     if start >= len {
         return error DateTimeErr.ParseFailed;
     }
-    let tz_b = builtin.mem.raw_read(u8, base.wrapping_add(start));
+    let tz_b = base.read_padding(start, u8);
     if tz_b == 90u8 or tz_b == 122u8 {
         if start.wrapping_add(1usize) != len {
             return error DateTimeErr.ParseFailed;
         }
-        return UtcOffset { total_seconds: 0i32 };
+        return UtcOffset { total_seconds: 0i32 }
     }
     if tz_b != 43u8 and tz_b != 45u8 {
         return error DateTimeErr.ParseFailed;
     }
-    let sign: i32 = if tz_b == 45u8 { -1i32 } else { 1i32 };
+    let sign: i32 = if tz_b == 45u8 { -1i32 } else { 1i32 }
     let mut_pos = start.wrapping_add(1usize);
     let rem = len.wrapping_sub(mut_pos);
-    let has_colon = rem == 5usize
-        and builtin.mem.raw_read(u8, base.wrapping_add(mut_pos.wrapping_add(2usize))) == 58u8;
+    let has_colon = rem == 5usize and base.read_padding(mut_pos.wrapping_add(2usize), u8) == 58u8;
     let is_compact = rem == 4usize and allow_compact_offset;
     if not has_colon and not is_compact {
         return error DateTimeErr.ParseFailed;
     }
     let off_h = parse_2_digits_raw(base, mut_pos)!;
-    let min_off = if has_colon { 3usize } else { 2usize };
+    let min_off = if has_colon { 3usize } else { 2usize }
     let off_m = parse_2_digits_raw(base, mut_pos.wrapping_add(min_off))!;
     if off_h > 23u32 or off_m > 59u32 {
         return error DateTimeErr.ParseFailed;
@@ -196,22 +128,20 @@ unsafe fn parse_utc_offset_raw(
     UtcOffset.from_whole_seconds(total_secs)
 }
 
-fn parse_timestamp_core(
-    input: str,
-    allow_compact_offset: bool,
-) -> !DateTimeErr Tuple<i128, UtcOffset> {
+fn parse_timestamp_core(input: str, allow_compact_offset: bool) -> !DateTimeErr Tuple<i128, UtcOffset> {
     let len = input.byte_length().as(usize);
+
     -- Minimum RFC 3339 string: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
     if len < 20usize {
         return error DateTimeErr.ParseFailed;
     }
-    let base = str_raw_addr(input);
+    let base = input.ptr();
     unsafe {
-        let sep_d0 = builtin.mem.raw_read(u8, base.wrapping_add(4usize));
-        let sep_d1 = builtin.mem.raw_read(u8, base.wrapping_add(7usize));
-        let sep_dt = builtin.mem.raw_read(u8, base.wrapping_add(10usize));
-        let sep_t0 = builtin.mem.raw_read(u8, base.wrapping_add(13usize));
-        let sep_t1 = builtin.mem.raw_read(u8, base.wrapping_add(16usize));
+        let sep_d0 = base.read_padding(4usize, u8);
+        let sep_d1 = base.read_padding(7usize, u8);
+        let sep_dt = base.read_padding(10usize, u8);
+        let sep_t0 = base.read_padding(13usize, u8);
+        let sep_t1 = base.read_padding(16usize, u8);
         if sep_d0 != 45u8 or sep_d1 != 45u8 or sep_t0 != 58u8 or sep_t1 != 58u8 {
             return error DateTimeErr.ParseFailed;
         }
@@ -228,18 +158,14 @@ fn parse_timestamp_core(
 
         var pos: usize = 19usize;
         var nanos: u32 = 0u32;
-        if builtin.mem.raw_read(u8, base.wrapping_add(pos)) == 46u8 {
+        if base.read_padding(pos, u8) == 46u8 {
             let (parsed_nanos, next_pos) = parse_frac_nanos_raw(base, pos.wrapping_add(1usize), len)!;
             nanos = parsed_nanos;
             pos = next_pos;
         }
 
         let offset = parse_utc_offset_raw(base, pos, len, allow_compact_offset)!;
-        let date = CivilDate {
-            year: year_u32'bitvec.as(i32),
-            month: month_u32'bitvec[0..8].as(u8),
-            day: day_u32'bitvec[0..8].as(u8),
-        };
+        let date = CivilDate { year: year_u32'bitvec.as(i32), month: month_u32'bitvec[0..8].as(u8), day: day_u32'bitvec[0..8].as(u8) }
         if not is_valid_civil_date(date) {
             return error DateTimeErr.InvalidDate;
         }
@@ -248,7 +174,7 @@ fn parse_timestamp_core(
             minute: minute_u32'bitvec[0..8].as(u8),
             second: second_u32'bitvec[0..8].as(u8),
             nanosecond: nanos,
-        };
+        }
         if not is_valid_civil_time(time) {
             return error DateTimeErr.InvalidTime;
         }
@@ -282,42 +208,44 @@ fn format_rfc3339_to_buf(
     }
     let digits: u8 = fractional_digits match {
         n? => {
-            if n > 9u8 { return error DateTimeErr.FormatFailed; }
+            if n > 9u8 {
+                return error DateTimeErr.FormatFailed;
+            }
             n
         },
         null => minimal_frac_digits(time.nanosecond()),
-    };
+    }
 
     unsafe {
-        let dst = builtin.mem.ptr_addr(buf.*.as_ptr());
+        let dst = buf.*.as_mut_ptr();
         write_4_digits_raw(dst, date.year()'bitvec.as(u32));
-        builtin.mem.raw_write(dst.wrapping_add(4usize), 45u8);
-        write_2_digits_raw(dst.wrapping_add(5usize), date.month().as(u32));
-        builtin.mem.raw_write(dst.wrapping_add(7usize), 45u8);
-        write_2_digits_raw(dst.wrapping_add(8usize), date.day().as(u32));
-        builtin.mem.raw_write(dst.wrapping_add(10usize), 84u8);
-        write_2_digits_raw(dst.wrapping_add(11usize), time.hour().as(u32));
-        builtin.mem.raw_write(dst.wrapping_add(13usize), 58u8);
-        write_2_digits_raw(dst.wrapping_add(14usize), time.minute().as(u32));
-        builtin.mem.raw_write(dst.wrapping_add(16usize), 58u8);
-        write_2_digits_raw(dst.wrapping_add(17usize), time.second().as(u32));
+        dst.write_padding(4usize, 45u8);
+        write_2_digits_raw(dst.padding_add(5usize), date.month().as(u32));
+        dst.write_padding(7usize, 45u8);
+        write_2_digits_raw(dst.padding_add(8usize), date.day().as(u32));
+        dst.write_padding(10usize, 84u8);
+        write_2_digits_raw(dst.padding_add(11usize), time.hour().as(u32));
+        dst.write_padding(13usize, 58u8);
+        write_2_digits_raw(dst.padding_add(14usize), time.minute().as(u32));
+        dst.write_padding(16usize, 58u8);
+        write_2_digits_raw(dst.padding_add(17usize), time.second().as(u32));
 
-        let frac_len = write_frac_nanos_raw(dst.wrapping_add(19usize), time.nanosecond(), digits);
+        let frac_len = write_frac_nanos_raw(dst.padding_add(19usize), time.nanosecond(), digits);
         var pos = 19usize.wrapping_add(frac_len);
 
         let off_secs = offset.total_seconds();
         if off_secs == 0i32 and use_z_for_utc {
-            builtin.mem.raw_write(dst.wrapping_add(pos), 90u8);
+            dst.write_padding(pos, 90u8);
             return pos.wrapping_add(1usize);
         }
-        let sign_b: u8 = if off_secs < 0i32 { 45u8 } else { 43u8 };
+        let sign_b: u8 = if off_secs < 0i32 { 45u8 } else { 43u8 }
         let abs_secs: u32 = (if off_secs < 0i32 { -off_secs } else { off_secs })'bitvec.as(u32);
         let off_h: u32 = abs_secs / 3600;
         let off_m: u32 = (abs_secs.wrapping_sub(off_h.wrapping_mul(3600u32))) / 60;
-        builtin.mem.raw_write(dst.wrapping_add(pos), sign_b);
-        write_2_digits_raw(dst.wrapping_add(pos.wrapping_add(1usize)), off_h);
-        builtin.mem.raw_write(dst.wrapping_add(pos.wrapping_add(3usize)), 58u8);
-        write_2_digits_raw(dst.wrapping_add(pos.wrapping_add(4usize)), off_m);
+        dst.write_padding(pos, sign_b);
+        write_2_digits_raw(dst.padding_add(pos.wrapping_add(1usize)), off_h);
+        dst.write_padding(pos.wrapping_add(3usize), 58u8);
+        write_2_digits_raw(dst.padding_add(pos.wrapping_add(4usize)), off_m);
         pos.wrapping_add(6usize)
     }
 }
@@ -330,26 +258,12 @@ pub fn format_rfc3339_parts(
     out: *W,
 ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
     var stack_buf = Array<u8, 40usize>.from_repeat(0u8);
-    let written = format_rfc3339_to_buf(
-        utc_epoch_nanos,
-        offset,
-        fractional_digits,
-        use_z_for_utc,
-        stack_buf.ref,
-    )!;
-    unsafe {
-        let src_addr = builtin.mem.ptr_addr(stack_buf.as_ptr());
-        out.write_raw_bytes(src_addr, written)
-    }
+    let written = format_rfc3339_to_buf(utc_epoch_nanos, offset, fractional_digits, use_z_for_utc, stack_buf.ref)!;
+    unsafe { out.write_raw_bytes(stack_buf.as_ptr().addr(), written) }
 }
 
 impl DateTimeFormat<.rfc3339> for Rfc3339Codec {
-    fn format_timestamp(
-        *self,
-        utc_epoch_nanos: i128,
-        offset: UtcOffset,
-        out: *W,
-    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
+    fn format_timestamp(*self, utc_epoch_nanos: i128, offset: UtcOffset, out: *W) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         Rfc3339Codec.format_timestamp(self, utc_epoch_nanos, offset, out)
     }
 
@@ -360,12 +274,7 @@ impl DateTimeFormat<.rfc3339> for Rfc3339Codec {
 }
 
 impl DateTimeFormat<.iso8601> for Iso8601Codec {
-    fn format_timestamp(
-        *self,
-        utc_epoch_nanos: i128,
-        offset: UtcOffset,
-        out: *W,
-    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
+    fn format_timestamp(*self, utc_epoch_nanos: i128, offset: UtcOffset, out: *W) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         Iso8601Codec.format_timestamp(self, utc_epoch_nanos, offset, out)
     }
 

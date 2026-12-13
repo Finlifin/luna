@@ -18,10 +18,10 @@ use std.prelude.*;
 {-
     High-throughput pure-Flurry numeric formatting and parsing kernels:
     - Complete decimal tokens from borrowed text via `parse_number`
-    - Jeaiii / 2-digit 200-byte LUT integer formatting directly into `dst: usize`
-    - Schubfach shortest-round-trip IEEE-754 `f64` formatting directly into `dst: usize`
-    - Lemire 8-digit SWAR + unchecked raw-pointer RFC 8259 integer parsing
-    - Eisel-Lemire 128-bit + fast exact-table `f64`/`f32` raw-pointer parsing
+    - Jeaiii / 2-digit 200-byte LUT integer formatting directly into `dst: *u8`
+    - Schubfach shortest-round-trip IEEE-754 `f64` formatting directly into `dst: *u8`
+    - Lemire 8-digit SWAR + unchecked typed-pointer RFC 8259 integer parsing
+    - Eisel-Lemire 128-bit + fast exact-table `f64`/`f32` typed-pointer parsing
 
     Zero `snprintf`, zero `strtod`, zero intermediate heap allocations.
 -}
@@ -289,27 +289,21 @@ unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
 -}
 pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
     return error NumParseErr.UnexpectedEof while text.is_empty();
-    let start = str_raw_addr(text);
-    let end = start.checked_add(text.len()).ok_or(NumParseErr.NumericOverflow)!;
+    let start = text.ptr();
+    let end = unsafe { start.padding_add(text.len()) }
 
     -- The string owns the entire readable range for this call. The raw
-    -- parser does not retain addresses or require padding past the end.
-    let parsed: !NumParseErr Tuple<T, usize> = unsafe {
+    -- parser does not retain pointers or require padding past the end.
+    let parsed: !NumParseErr Tuple<T, *u8> = unsafe {
         inline if T is do {
-            'f32 => parse_f32_raw(start, end),
-            'f64 => parse_f64_raw(start, end),
-            _ => parse_int_raw(T, start, end),
+            'f32 => parse_f32_ptr(start, end),
+            'f64 => parse_f64_ptr(start, end),
+            _ => parse_int_ptr(T, start, end),
         }
     }
     let (number, next) = parsed!;
-    return error NumParseErr.SyntaxError while next != end;
+    return error NumParseErr.SyntaxError while unsafe { end.byte_diff(next) } != 0usize;
     number
-}
-
--- Borrow the address only while the caller holds the source string.
-^inline_always
-pub fn str_raw_addr(text: str) -> usize {
-    unsafe { text.ptr().addr() }
 }
 
 ^inline_always
@@ -486,19 +480,18 @@ unsafe fn write_u64_digits(dst: *u8, v: u64) -> usize {
     n.wrapping_add(16usize)
 }
 
-{- Formats any integer or float scalar `v: T` into `dst`. Returns bytes written. -}
+{- Formats any integer or float scalar `v: T` into `dst: *u8`. Returns bytes written. -}
 ^inline_always
-pub unsafe fn write_num_raw(dst: usize, v: T) -> usize where T: Type {
-    let p = builtin.mem.raw_ptr(u8, dst);
+pub unsafe fn write_num_ptr(dst: *u8, v: T) -> usize where T: Type {
     inline if T is do {
-        'u8 or 'u16 => write_u32_digits(p, v.as(u32)),
-        'u32 => write_u32_digits(p, v),
-        'u64 => write_u64_digits(p, v),
-        'usize => write_u64_digits(p, v.as(u64)),
-        'i8 or 'i16 => write_i32_digits(p, v.as(i32)),
-        'i32 => write_i32_digits(p, v),
-        'i64 => write_i64_digits(p, v),
-        'isize => write_i64_digits(p, v.as(i64)),
+        'u8 or 'u16 => write_u32_digits(dst, v.as(u32)),
+        'u32 => write_u32_digits(dst, v),
+        'u64 => write_u64_digits(dst, v),
+        'usize => write_u64_digits(dst, v.as(u64)),
+        'i8 or 'i16 => write_i32_digits(dst, v.as(i32)),
+        'i32 => write_i32_digits(dst, v),
+        'i64 => write_i64_digits(dst, v),
+        'isize => write_i64_digits(dst, v.as(i64)),
         'f32 => write_f64_raw(dst, v.as(f64)),
         'f64 => write_f64_raw(dst, v),
         _ => 0,
@@ -964,8 +957,7 @@ unsafe fn write_f64_finite_slow(dst: *u8, p: *u8, abs_bits: u64) -> usize {
 }
 
 ^inline_always
-unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool, comptime inline_schubfach: bool, dst_addr: usize, v: f64) -> usize {
-    let dst = builtin.mem.raw_ptr(u8, dst_addr);
+unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool, comptime inline_schubfach: bool, dst: *u8, v: f64) -> usize {
     let bits = v.to_bits();
     let abs_bits = bits'bitvec[0..63].as(u64);
     dst.* = 45u8;
@@ -1029,22 +1021,22 @@ unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool,
 }
 
 ^inline_always
-pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
+pub unsafe fn write_f64_raw(dst: *u8, v: f64) -> usize {
     write_f64_impl(false, true, true, dst, v)
 }
 
 ^inline_always
-pub unsafe fn write_f64_raw_schubfach(dst: usize, v: f64) -> usize {
+pub unsafe fn write_f64_raw_schubfach(dst: *u8, v: f64) -> usize {
     write_f64_impl(false, false, true, dst, v)
 }
 
 ^inline_always
-pub unsafe fn write_f64_raw_compact(dst: usize, v: f64) -> usize {
+pub unsafe fn write_f64_raw_compact(dst: *u8, v: f64) -> usize {
     write_f64_impl(false, true, false, dst, v)
 }
 
 ^inline_always
-pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
+pub unsafe fn write_f64_finite_raw(dst: *u8, v: f64) -> usize {
     write_f64_impl(true, true, false, dst, v)
 }
 
@@ -1071,84 +1063,69 @@ pure fn is_json_token_start(b: u8) -> bool {
     b == 34u8 or b == 123u8 or b == 91u8 or b == 116u8 or b == 102u8 or b == 110u8
 }
 
-^inline_always
-unsafe fn read_u8_at(addr: usize) -> u8 {
-    builtin.mem.raw_ptr(u8, addr).*
-}
-
-^inline_always
-unsafe fn read_u32_unaligned_at(addr: usize) -> u32 {
-    builtin.mem.raw_ptr(u8, addr).read_padding(0, u32, .aligned = false)
-}
-
-^inline_always
-unsafe fn read_u64_unaligned_at(addr: usize) -> u64 {
-    builtin.mem.raw_ptr(u8, addr).read_padding(0, u64, .aligned = false)
-}
-
 ^cold
-unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !NumParseErr Tuple<usize, bool> {
+unsafe fn skip_rest_of_number_check_float(pos: *u8, end: *u8) -> !NumParseErr Tuple<*u8, bool> {
     var p = pos;
     var is_float = false;
-    while p < end and is_ascii_digit(read_u8_at(p)) {
-        p = p.wrapping_add(1usize);
+    while end.byte_diff(p) > 0usize and is_ascii_digit(p.*) {
+        p = p.padding_add(1usize);
     }
-    if p < end and read_u8_at(p) == 46u8 {
+    if end.byte_diff(p) > 0usize and p.* == 46u8 {
         is_float = true;
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end or not is_ascii_digit(read_u8_at(p));
-        p = p.wrapping_add(1usize);
-        while p < end and is_ascii_digit(read_u8_at(p)) {
-            p = p.wrapping_add(1usize);
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize or not is_ascii_digit(p.*);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize and is_ascii_digit(p.*) {
+            p = p.padding_add(1usize);
         }
     }
-    if p < end and is_exp_char(read_u8_at(p)) {
+    if end.byte_diff(p) > 0usize and is_exp_char(p.*) {
         is_float = true;
-        p = p.wrapping_add(1usize);
-        if p < end and is_sign_char(read_u8_at(p)) {
-            p = p.wrapping_add(1usize);
+        p = p.padding_add(1usize);
+        if end.byte_diff(p) > 0usize and is_sign_char(p.*) {
+            p = p.padding_add(1usize);
         }
-        return error NumParseErr.SyntaxError while p >= end or not is_ascii_digit(read_u8_at(p));
-        p = p.wrapping_add(1usize);
-        while p < end and is_ascii_digit(read_u8_at(p)) {
-            p = p.wrapping_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize or not is_ascii_digit(p.*);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize and is_ascii_digit(p.*) {
+            p = p.padding_add(1usize);
         }
     }
     (p, is_float)
 }
 
 {- Unified single-pass RFC 8259 64-bit integer parser (`signed = false` -> u64, `signed = true` -> i64 bits). -}
-unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !NumParseErr Tuple<u64, usize> {
-    return error NumParseErr.UnexpectedEof while pos >= end;
-    let first = read_u8_at(pos);
+unsafe fn parse_int64_core(comptime signed: bool, pos: *u8, end: *u8) -> !NumParseErr Tuple<u64, *u8> {
+    return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
+    let first = pos.*;
     var neg = false;
     var num_start = pos;
     if first == 45u8 {
         inline if not signed {
-            let p1 = pos.wrapping_add(1usize);
-            return error NumParseErr.SyntaxError while p1 >= end;
-            let d0 = read_u8_at(p1);
+            let p1 = pos.padding_add(1usize);
+            return error NumParseErr.SyntaxError while end.byte_diff(p1) == 0usize;
+            let d0 = p1.*;
             if d0 == 48u8 {
-                let p2 = p1.wrapping_add(1usize);
-                return error NumParseErr.SyntaxError while p2 < end and is_ascii_digit(read_u8_at(p2));
+                let p2 = p1.padding_add(1usize);
+                return error NumParseErr.SyntaxError while end.byte_diff(p2) > 0usize and is_ascii_digit(p2.*);
                 let (_, is_float) = skip_rest_of_number_check_float(p2, end)!;
                 return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             } else if d0 >= 49u8 and d0 <= 57u8 {
-                let (_, is_float) = skip_rest_of_number_check_float(p1.wrapping_add(1usize), end)!;
+                let (_, is_float) = skip_rest_of_number_check_float(p1.padding_add(1usize), end)!;
                 return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             }
             return error NumParseErr.SyntaxError;
         } else {
             neg = true;
-            num_start = pos.wrapping_add(1usize);
-            return error NumParseErr.SyntaxError while num_start >= end;
+            num_start = pos.padding_add(1usize);
+            return error NumParseErr.SyntaxError while end.byte_diff(num_start) == 0usize;
         }
     }
-    let lead = read_u8_at(num_start);
+    let lead = num_start.*;
     if lead == 48u8 {
-        let p = num_start.wrapping_add(1usize);
-        if p < end {
-            let nx = read_u8_at(p);
+        let p = num_start.padding_add(1usize);
+        if end.byte_diff(p) > 0usize {
+            let nx = p.*;
             return error NumParseErr.SyntaxError while is_ascii_digit(nx);
             if is_float_trigger(nx) {
                 let _ = skip_rest_of_number_check_float(p, end)!;
@@ -1163,69 +1140,69 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
     }
 
     var acc: u64 = (lead - 48u8).as(u64);
-    var p = num_start.wrapping_add(1usize);
-    let rem_tot = end.wrapping_sub(num_start);
+    var p = num_start.padding_add(1usize);
+    let rem_tot = end.byte_diff(num_start);
     if rem_tot >= 8usize {
-        swar_try_parse_8digits(read_u64_unaligned_at(num_start)) match {
+        swar_try_parse_8digits(num_start.read_padding(0, u64, .aligned = false)) match {
             v8? => {
                 acc = v8;
-                p = num_start.wrapping_add(8usize);
-                if end.wrapping_sub(p) >= 8usize {
-                    swar_try_parse_8digits(read_u64_unaligned_at(p)) match {
+                p = num_start.padding_add(8usize);
+                if end.byte_diff(p) >= 8usize {
+                    swar_try_parse_8digits(p.read_padding(0, u64, .aligned = false)) match {
                         v8b? => {
                             acc = acc.wrapping_mul(100000000u64).wrapping_add(v8b);
-                            p = p.wrapping_add(8usize);
+                            p = p.padding_add(8usize);
                         },
                         null => {},
                     }
                 }
             },
             null => {
-                swar_try_parse_4digits(read_u32_unaligned_at(num_start)) match {
+                swar_try_parse_4digits(num_start.read_padding(0, u32, .aligned = false)) match {
                     v4? => {
                         acc = v4;
-                        p = num_start.wrapping_add(4usize);
+                        p = num_start.padding_add(4usize);
                     },
                     null => {},
                 }
             },
         }
     } else if rem_tot >= 4usize {
-        swar_try_parse_4digits(read_u32_unaligned_at(num_start)) match {
+        swar_try_parse_4digits(num_start.read_padding(0, u32, .aligned = false)) match {
             v4? => {
                 acc = v4;
-                p = num_start.wrapping_add(4usize);
+                p = num_start.padding_add(4usize);
             },
             null => {},
         }
     }
     const fast_digits: usize = inline if signed { 18usize } else { 19usize }
-    let fast_end = if rem_tot > fast_digits { num_start.wrapping_add(fast_digits) } else { end }
-    while p < fast_end {
-        let d = read_u8_at(p).wrapping_sub(48u8);
+    let fast_end = if rem_tot > fast_digits { num_start.padding_add(fast_digits) } else { end }
+    while fast_end.byte_diff(p) > 0usize {
+        let d = p.*.wrapping_sub(48u8);
         break while d > 9u8;
         acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
-        p = p.wrapping_add(1usize);
+        p = p.padding_add(1usize);
     }
-    if p == fast_end and p < end {
+    if fast_end.byte_diff(p) == 0usize and end.byte_diff(p) > 0usize {
         let max_div10: u64 = inline if signed { 922337203685477580u64 } else { 1844674407370955161u64 }
         let max_last: u8 = inline if signed {
             if neg { 8u8 } else { 7u8 }
         } else {
             5u8
         }
-        while p < end {
-            let d = read_u8_at(p).wrapping_sub(48u8);
+        while end.byte_diff(p) > 0usize {
+            let d = p.*.wrapping_sub(48u8);
             break while d > 9u8;
             if acc > max_div10 or (acc == max_div10 and d > max_last) {
                 let (_, is_float) = skip_rest_of_number_check_float(p, end)!;
                 return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             }
             acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     }
-    if p < end and is_float_trigger(read_u8_at(p)) {
+    if end.byte_diff(p) > 0usize and is_float_trigger(p.*) {
         let _ = skip_rest_of_number_check_float(p, end)!;
         return error NumParseErr.TypeMismatch;
     }
@@ -1237,7 +1214,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
     (out_bits, p)
 }
 
-pub unsafe fn parse_int_raw(comptime T: Type, pos: usize, end: usize) -> !NumParseErr Tuple<T, usize> {
+pub unsafe fn parse_int_ptr(comptime T: Type, pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<T, *u8> {
     inline if T is do {
         'u64 => parse_int64_core(false, pos, end),
         'i64 => {
@@ -1378,30 +1355,30 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
 }
 
 ^cold
-unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
-    return error NumParseErr.UnexpectedEof while pos >= end;
+unsafe fn parse_f64_slow(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> {
+    return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
     var p = pos;
     var neg = false;
-    if read_u8_at(p) == 45u8 {
+    if p.* == 45u8 {
         neg = true;
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
     }
-    let d0 = read_u8_at(p);
+    let d0 = p.*;
     var mant: u64 = 0u64;
     var digits: u32 = 0u32;
     var dec_exp: i32 = 0i32;
     var truncated = false;
 
     if d0 == 48u8 {
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) > 0usize and is_ascii_digit(p.*);
     } else if d0 >= 49u8 and d0 <= 57u8 {
         mant = d0.wrapping_sub(48u8).as(u64);
         digits = 1u32;
-        p = p.wrapping_add(1usize);
-        while p < end {
-            let d = read_u8_at(p).wrapping_sub(48u8);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize {
+            let d = p.*.wrapping_sub(48u8);
             break while d > 9u8;
             if digits < 19u32 {
                 mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
@@ -1414,17 +1391,17 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
                     dec_exp = dec_exp.wrapping_add(1i32);
                 }
             }
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     } else {
         return error NumParseErr.TypeMismatch while not neg and is_json_token_start(d0);
         return error NumParseErr.SyntaxError;
     }
 
-    if p < end and read_u8_at(p) == 46u8 {
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
-        let f0 = read_u8_at(p).wrapping_sub(48u8);
+    if end.byte_diff(p) > 0usize and p.* == 46u8 {
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
+        let f0 = p.*.wrapping_sub(48u8);
         return error NumParseErr.SyntaxError while f0 > 9u8;
         if mant == 0u64 and f0 == 0u8 {
             dec_exp = dec_exp.wrapping_sub(1i32);
@@ -1435,9 +1412,9 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         } else if f0 != 0u8 {
             truncated = true;
         }
-        p = p.wrapping_add(1usize);
-        while p < end {
-            let d = read_u8_at(p).wrapping_sub(48u8);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize {
+            let d = p.*.wrapping_sub(48u8);
             break while d > 9u8;
             if mant == 0u64 and d == 0u8 {
                 if dec_exp > -100000i32 {
@@ -1452,11 +1429,11 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
             } else if d != 0u8 {
                 truncated = true;
             }
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     }
 
-    if p < end and is_exp_char(read_u8_at(p)) {
+    if end.byte_diff(p) > 0usize and is_exp_char(p.*) {
         let (ep, exp_delta) = parse_exp_part(p, end)!;
         p = ep;
         dec_exp = dec_exp.wrapping_add(exp_delta);
@@ -1482,7 +1459,7 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         return (f64.from_bits(el_bits), p) while el_bits != EISEL_LEMIRE_FAIL;
     }
 
-    let raw_slice = Slice<u8>.from_raw_parts(pos, p.wrapping_sub(pos));
+    let raw_slice = Slice<u8>.from_raw_parts(pos.addr(), p.byte_diff(pos));
     var s_copy = raw_slice;
     let raw_str = builtin.text.from_utf8_unchecked(s_copy.ref);
     let parsed = builtin.text.parse_f64(raw_str) match {
@@ -1494,23 +1471,23 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
 }
 
 ^inline_always
-unsafe fn parse_f64_tail_after_8(q_in: usize, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<usize, u64, usize, bool> {
+unsafe fn parse_f64_tail_after_8(q_in: *u8, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<*u8, u64, usize, bool> {
     var q = q_in;
     var mant = mant_in;
     var frac_digits = frac_in;
-    let sub2 = swar_sub_zero8(read_u64_unaligned_at(q));
+    let sub2 = swar_sub_zero8(q.read_padding(0, u64, .aligned = false));
     let non2 = swar_non_digit_mask8(sub2);
     if non2 == 0u64 {
         mant = mant.wrapping_mul(100000000u64).wrapping_add(swar_fold_8digits(sub2));
-        q = q.wrapping_add(8usize);
+        q = q.padding_add(8usize);
         frac_digits = frac_digits.wrapping_add(8usize);
 
-        let (c3, nd3) = swar_digits_upto4(read_u32_unaligned_at(q));
+        let (c3, nd3) = swar_digits_upto4(q.read_padding(0, u32, .aligned = false));
         mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(c3);
-        q = q.wrapping_add(nd3);
+        q = q.padding_add(nd3);
         frac_digits = frac_digits.wrapping_add(nd3);
         inline if check_overflow {
-            return (q, mant, frac_digits, false) while nd3 == 4usize and read_u8_at(q).wrapping_sub(48u8) <= 9u8;
+            return (q, mant, frac_digits, false) while nd3 == 4usize and q.*.wrapping_sub(48u8) <= 9u8;
         }
     } else {
         let nd2_bits = (ctz64(non2)'bitvec and 56u64'bitvec).as(u64);
@@ -1518,7 +1495,7 @@ unsafe fn parse_f64_tail_after_8(q_in: usize, mant_in: u64, frac_in: usize, comp
             let c2 = swar_fold_8digits(sub2.wrapping_shl(64u32.wrapping_sub(nd2_bits'bitvec[0..32].as(u32))));
             let nd2 = nd2_bits.wrapping_shr(3u32).as(usize);
             mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(c2);
-            q = q.wrapping_add(nd2);
+            q = q.padding_add(nd2);
             frac_digits = frac_digits.wrapping_add(nd2);
         }
     }
@@ -1526,38 +1503,38 @@ unsafe fn parse_f64_tail_after_8(q_in: usize, mant_in: u64, frac_in: usize, comp
 }
 
 ^inline_always
-unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u64) -> !NumParseErr Tuple<usize, u64, usize, bool> {
-    var p = p_in.wrapping_add(1usize);
+unsafe fn parse_frac_swar(p_in: *u8, end: *u8, int_digits: usize, mant_in: u64) -> !NumParseErr Tuple<*u8, u64, usize, bool> {
+    var p = p_in.padding_add(1usize);
     var mant = mant_in;
     var frac_digits: usize = 0usize;
     var need_slow = false;
-    return error NumParseErr.SyntaxError while p >= end;
-    if end.wrapping_sub(p) >= 8usize {
-        let (f1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
+    return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
+    if end.byte_diff(p) >= 8usize {
+        let (f1, nd1) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
         return error NumParseErr.SyntaxError while nd1 == 0usize;
         if int_digits.wrapping_add(nd1) > 19usize {
             need_slow = true;
         } else {
             mant = mant.wrapping_mul(pow10_u64_at(nd1)).wrapping_add(f1);
-            p = p.wrapping_add(nd1);
+            p = p.padding_add(nd1);
             frac_digits = nd1;
             if nd1 == 8usize {
-                if end.wrapping_sub(p) >= 8usize {
-                    let (f2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
+                if end.byte_diff(p) >= 8usize {
+                    let (f2, nd2) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
                     if nd2 > 0usize {
                         if int_digits.wrapping_add(8usize).wrapping_add(nd2) > 19usize {
                             need_slow = true;
                         } else {
                             mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(f2);
-                            p = p.wrapping_add(nd2);
+                            p = p.padding_add(nd2);
                             frac_digits = frac_digits.wrapping_add(nd2);
-                            if nd2 == 8usize and p < end and is_ascii_digit(read_u8_at(p)) {
-                                if end.wrapping_sub(p) >= 8usize {
-                                    let (f3, nd3) = swar_digits_upto8(read_u64_unaligned_at(p));
+                            if nd2 == 8usize and end.byte_diff(p) > 0usize and is_ascii_digit(p.*) {
+                                if end.byte_diff(p) >= 8usize {
+                                    let (f3, nd3) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
                                     let fits = (nd3 <= 4usize and mant <= 999999999999999u64) or (mant <= 99999999999u64);
                                     if fits and nd3 < 8usize {
                                         mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(f3);
-                                        p = p.wrapping_add(nd3);
+                                        p = p.padding_add(nd3);
                                         frac_digits = frac_digits.wrapping_add(nd3);
                                     } else {
                                         need_slow = true;
@@ -1569,8 +1546,8 @@ unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u
                         }
                     }
                 } else {
-                    while p < end {
-                        let d = read_u8_at(p).wrapping_sub(48u8);
+                    while end.byte_diff(p) > 0usize {
+                        let d = p.*.wrapping_sub(48u8);
                         break while d > 9u8;
                         if int_digits.wrapping_add(frac_digits) >= 19usize {
                             need_slow = true;
@@ -1578,22 +1555,22 @@ unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u
                         }
                         mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                         frac_digits = frac_digits.wrapping_add(1usize);
-                        p = p.wrapping_add(1usize);
+                        p = p.padding_add(1usize);
                     }
                 }
             }
         }
     } else {
-        let f0 = read_u8_at(p).wrapping_sub(48u8);
+        let f0 = p.*.wrapping_sub(48u8);
         return error NumParseErr.SyntaxError while f0 > 9u8;
         if int_digits >= 19usize {
             need_slow = true;
         } else {
             mant = mant.wrapping_mul(10u64).wrapping_add(f0.as(u64));
             frac_digits = 1usize;
-            p = p.wrapping_add(1usize);
-            while p < end {
-                let d = read_u8_at(p).wrapping_sub(48u8);
+            p = p.padding_add(1usize);
+            while end.byte_diff(p) > 0usize {
+                let d = p.*.wrapping_sub(48u8);
                 break while d > 9u8;
                 if int_digits.wrapping_add(frac_digits) >= 19usize {
                     need_slow = true;
@@ -1601,7 +1578,7 @@ unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u
                 }
                 mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                 frac_digits = frac_digits.wrapping_add(1usize);
-                p = p.wrapping_add(1usize);
+                p = p.padding_add(1usize);
             }
         }
     }
@@ -1609,30 +1586,30 @@ unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u
 }
 
 ^inline_always
-unsafe fn parse_exp_part(p_in: usize, end: usize) -> !NumParseErr Tuple<usize, i32> {
-    var p = p_in.wrapping_add(1usize);
+unsafe fn parse_exp_part(p_in: *u8, end: *u8) -> !NumParseErr Tuple<*u8, i32> {
+    var p = p_in.padding_add(1usize);
     var exp_neg = false;
-    if p < end {
-        let sb = read_u8_at(p);
+    if end.byte_diff(p) > 0usize {
+        let sb = p.*;
         if sb == 45u8 {
             exp_neg = true;
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         } else if sb == 43u8 {
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     }
-    return error NumParseErr.SyntaxError while p >= end;
-    let e0 = read_u8_at(p).wrapping_sub(48u8);
+    return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
+    let e0 = p.*.wrapping_sub(48u8);
     return error NumParseErr.SyntaxError while e0 > 9u8;
     var exp_val: i32 = e0.as(i32);
-    p = p.wrapping_add(1usize);
-    while p < end {
-        let d = read_u8_at(p).wrapping_sub(48u8);
+    p = p.padding_add(1usize);
+    while end.byte_diff(p) > 0usize {
+        let d = p.*.wrapping_sub(48u8);
         break while d > 9u8;
         if exp_val < 100000i32 {
             exp_val = exp_val.wrapping_mul(10i32).wrapping_add(d.as(i32));
         }
-        p = p.wrapping_add(1usize);
+        p = p.padding_add(1usize);
     }
     let delta = if exp_neg { 0i32.wrapping_sub(exp_val) } else { exp_val };
     (p, delta)
@@ -1645,54 +1622,54 @@ unsafe fn parse_exp_part(p_in: usize, end: usize) -> !NumParseErr Tuple<usize, i
     Eisel-Lemire.
 -}
 ^inline_always
-unsafe fn try_parse_decimal_pext_bits(pos: usize, end: usize, out_bits: *u64) -> usize {
-    return 0usize while pos >= end or end - pos < 22usize;
-    let w0 = read_u64_unaligned_at(pos);
-    let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
+unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u8 {
+    return null while end.byte_diff(pos) < 22usize;
+    let w0 = pos.read_padding(0, u64, .aligned = false);
+    let w1 = pos.read_padding(1, u64, .aligned = false);
     let neg = w0'bitvec[0..8].as(u8) == 45u8;
-    let p = pos.wrapping_add(if neg { 1usize } else { 0usize });
+    let p = pos.padding_add(if neg { 1usize } else { 0usize });
     let w = if neg { w1 } else { w0 }
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
     if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return 0usize;
+        return null;
     }
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
-    return 0usize while f_bytes == 0u64;
+    return null while f_bytes == 0u64;
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     var mant = swar_fold_8digits(merged);
     var frac_digits = f_bytes.wrapping_shr(3u32).as(usize);
-    var q = p.wrapping_add(end_bits.wrapping_shr(3u32).as(usize));
+    var q = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
 
     if end_bits == 64u64 {
         let (q2, m2, fd2, ok) = parse_f64_tail_after_8(q, mant, frac_digits, true);
-        return 0usize while not ok;
+        return null while not ok;
         q = q2;
         mant = m2;
         frac_digits = fd2;
     }
 
-    return 0usize while is_exp_char(read_u8_at(q));
+    return null while is_exp_char(q.*);
     let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
     let bits = eisel_lemire_bits(mant, dec_exp, neg);
-    return 0usize while bits == EISEL_LEMIRE_FAIL;
+    return null while bits == EISEL_LEMIRE_FAIL;
     out_bits.* = bits;
     q
 }
 
-unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
-    return error NumParseErr.UnexpectedEof while pos >= end;
+unsafe fn parse_f64_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> {
+    return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
     var p = pos;
     var neg = false;
-    var b = read_u8_at(p);
+    var b = p.*;
     if b == 45u8 {
         neg = true;
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
-        b = read_u8_at(p);
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
+        b = p.*;
     }
     let d0 = b.wrapping_sub(48u8);
     if d0 > 9u8 {
@@ -1704,24 +1681,24 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     var int_digits: usize = 0usize;
     var need_slow = false;
     if d0 == 0u8 {
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
-    } else if end.wrapping_sub(p) >= 8usize {
-        let (v1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) > 0usize and is_ascii_digit(p.*);
+    } else if end.byte_diff(p) >= 8usize {
+        let (v1, nd1) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
         mant = v1;
-        p = p.wrapping_add(nd1);
+        p = p.padding_add(nd1);
         int_digits = nd1;
         if nd1 == 8usize {
-            if end.wrapping_sub(p) >= 8usize {
-                let (v2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
+            if end.byte_diff(p) >= 8usize {
+                let (v2, nd2) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
                 if nd2 > 0usize {
                     mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(v2);
-                    p = p.wrapping_add(nd2);
+                    p = p.padding_add(nd2);
                     int_digits = int_digits.wrapping_add(nd2);
                 }
                 if nd2 == 8usize {
-                    while p < end {
-                        let d = read_u8_at(p).wrapping_sub(48u8);
+                    while end.byte_diff(p) > 0usize {
+                        let d = p.*.wrapping_sub(48u8);
                         break while d > 9u8;
                         if int_digits >= 19usize {
                             need_slow = true;
@@ -1729,34 +1706,34 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
                         }
                         mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                         int_digits = int_digits.wrapping_add(1usize);
-                        p = p.wrapping_add(1usize);
+                        p = p.padding_add(1usize);
                     }
                 }
             } else {
-                while p < end {
-                    let d = read_u8_at(p).wrapping_sub(48u8);
+                while end.byte_diff(p) > 0usize {
+                    let d = p.*.wrapping_sub(48u8);
                     break while d > 9u8;
                     mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                     int_digits = int_digits.wrapping_add(1usize);
-                    p = p.wrapping_add(1usize);
+                    p = p.padding_add(1usize);
                 }
             }
         }
     } else {
         mant = d0.as(u64);
         int_digits = 1usize;
-        p = p.wrapping_add(1usize);
-        while p < end {
-            let d = read_u8_at(p).wrapping_sub(48u8);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize {
+            let d = p.*.wrapping_sub(48u8);
             break while d > 9u8;
             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
             int_digits = int_digits.wrapping_add(1usize);
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     }
 
     var frac_digits: usize = 0usize;
-    if not need_slow and p < end and read_u8_at(p) == 46u8 {
+    if not need_slow and end.byte_diff(p) > 0usize and p.* == 46u8 {
         let (p2, m2, fd2, slow2) = parse_frac_swar(p, end, int_digits, mant)!;
         p = p2;
         mant = m2;
@@ -1766,7 +1743,7 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
 
     if not need_slow {
         var dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
-        if p < end and is_exp_char(read_u8_at(p)) {
+        if end.byte_diff(p) > 0usize and is_exp_char(p.*) {
             let (ep, exp_delta) = parse_exp_part(p, end)!;
             p = ep;
             dec_exp = dec_exp.wrapping_add(exp_delta);
@@ -1777,23 +1754,26 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     parse_f64_slow(pos, end)
 }
 
-pub unsafe fn parse_f64_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
+pub unsafe fn parse_f64_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f64, *u8> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
-    return (f64.from_bits(bits), np) while np != 0usize;
+    np match {
+        next? => return (f64.from_bits(bits), next),
+        null => {},
+    }
     parse_f64_general(pos, end)
 }
 
-unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr Tuple<bool, u64, usize> {
-    return error NumParseErr.UnexpectedEof while pos >= end;
+unsafe fn parse_json_number_dom_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<bool, u64, *u8> {
+    return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
     var p = pos;
     var neg = false;
-    var b = read_u8_at(p);
+    var b = p.*;
     if b == 45u8 {
         neg = true;
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
-        b = read_u8_at(p);
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) == 0usize;
+        b = p.*;
     }
     let d0 = b.wrapping_sub(48u8);
     return error NumParseErr.SyntaxError while d0 > 9u8;
@@ -1801,40 +1781,40 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     var mant: u64 = 0u64;
     var int_digits: usize = 0usize;
     if d0 == 0u8 {
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
-    } else if end.wrapping_sub(p) >= 8usize {
-        let (v1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
+        p = p.padding_add(1usize);
+        return error NumParseErr.SyntaxError while end.byte_diff(p) > 0usize and is_ascii_digit(p.*);
+    } else if end.byte_diff(p) >= 8usize {
+        let (v1, nd1) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
         mant = v1;
-        p = p.wrapping_add(nd1);
+        p = p.padding_add(nd1);
         int_digits = nd1;
         if nd1 == 8usize {
-            if end.wrapping_sub(p) >= 8usize {
-                let (v2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
+            if end.byte_diff(p) >= 8usize {
+                let (v2, nd2) = swar_digits_upto8(p.read_padding(0, u64, .aligned = false));
                 if nd2 > 0usize {
                     mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(v2);
-                    p = p.wrapping_add(nd2);
+                    p = p.padding_add(nd2);
                     int_digits = int_digits.wrapping_add(nd2);
                 }
             }
-            let dig_end = pos.wrapping_add(if neg { 19usize } else { 18usize });
-            let lim = if dig_end < end { dig_end } else { end }
-            while p < lim {
-                let d = read_u8_at(p).wrapping_sub(48u8);
+            let max_dig: usize = if neg { 19usize } else { 18usize }
+            let lim = if end.byte_diff(pos) > max_dig { pos.padding_add(max_dig) } else { end }
+            while lim.byte_diff(p) > 0usize {
+                let d = p.*.wrapping_sub(48u8);
                 break while d > 9u8;
                 mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                 int_digits = int_digits.wrapping_add(1usize);
-                p = p.wrapping_add(1usize);
+                p = p.padding_add(1usize);
             }
-            if p == lim and p < end and is_ascii_digit(read_u8_at(p)) {
-                let (iv, ip) = parse_int_raw(i64, pos, end) match {
+            if lim.byte_diff(p) == 0usize and end.byte_diff(p) > 0usize and is_ascii_digit(p.*) {
+                let (iv, ip) = parse_int_ptr(i64, pos, end) match {
                     ok! => ok,
                     error _ => {
                         let (fv, fp) = parse_f64_slow(pos, end)!;
                         return (true, fv.to_bits(), fp);
                     },
                 }
-                if ip < end and is_float_trigger(read_u8_at(ip)) {
+                if end.byte_diff(ip) > 0usize and is_float_trigger(ip.*) {
                     let (fv, fp) = parse_f64_slow(pos, end)!;
                     return (true, fv.to_bits(), fp);
                 }
@@ -1844,18 +1824,18 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     } else {
         mant = d0.as(u64);
         int_digits = 1usize;
-        p = p.wrapping_add(1usize);
-        while p < end {
-            let d = read_u8_at(p).wrapping_sub(48u8);
+        p = p.padding_add(1usize);
+        while end.byte_diff(p) > 0usize {
+            let d = p.*.wrapping_sub(48u8);
             break while d > 9u8;
             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
             int_digits = int_digits.wrapping_add(1usize);
-            p = p.wrapping_add(1usize);
+            p = p.padding_add(1usize);
         }
     }
 
-    if p < end {
-        var nx = read_u8_at(p);
+    if end.byte_diff(p) > 0usize {
+        var nx = p.*;
         if is_float_trigger(nx) {
             var frac_digits: usize = 0usize;
             var need_slow = false;
@@ -1865,7 +1845,7 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
                 mant = m2;
                 frac_digits = fd2;
                 need_slow = slow2;
-                nx = if p < end { read_u8_at(p) } else { 0u8 }
+                nx = if end.byte_diff(p) > 0usize { p.* } else { 0u8 }
             }
 
             if not need_slow {
@@ -1888,10 +1868,13 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     (false, bits, p)
 }
 
-pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !NumParseErr Tuple<bool, u64, usize> {
+pub unsafe fn parse_json_number_dom(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<bool, u64, *u8> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
-    return (true, bits, np) while np != 0usize;
+    np match {
+        next? => return (true, bits, next),
+        null => {},
+    }
     parse_json_number_dom_general(pos, end)
 }
 
@@ -1906,100 +1889,99 @@ pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
     Zero-sret 64-bit 8-digit SWAR fast paths for `u64` / `u32` / `i64` / `f64`.
 -}
 ^inline_always
-unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: usize, end: usize, out: *u64) -> usize {
+unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: *u8, end: *u8, out: *u64) -> ?*u8 {
     const min_rem: usize = inline if is_u32 { 9usize } else { 19usize }
-    return 0usize while pos >= end or end - pos < min_rem;
-    let sub = swar_sub_zero8(read_u64_unaligned_at(pos));
+    return null while end.byte_diff(pos) < min_rem;
+    let sub = swar_sub_zero8(pos.read_padding(0, u64, .aligned = false));
     let nd_bits = (ctz64(swar_non_digit_mask8(sub))'bitvec and 120u64'bitvec).as(u64);
-    return 0usize while nd_bits == 0u64 or (is_u32 and nd_bits == 64u64) or (sub'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
-    var p = pos.wrapping_add(nd_bits.wrapping_shr(3u32).as(usize));
+    return null while nd_bits == 0u64 or (is_u32 and nd_bits == 64u64) or (sub'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
+    var p = pos.padding_add(nd_bits.wrapping_shr(3u32).as(usize));
     inline if is_u32 {
-        return 0usize while not is_fast_num_delim(read_u8_at(p));
+        return null while not is_fast_num_delim(p.*);
     }
     var acc = swar_fold_8digits(sub.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
     inline if not is_u32 {
         if nd_bits == 64u64 {
-            let lim = pos.wrapping_add(18usize);
-            while p < lim {
-                let d = read_u8_at(p).wrapping_sub(48u8);
+            let lim = pos.padding_add(18usize);
+            while lim.byte_diff(p) > 0usize {
+                let d = p.*.wrapping_sub(48u8);
                 break while d > 9u8;
                 acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
-                p = p.wrapping_add(1usize);
+                p = p.padding_add(1usize);
             }
         }
-        return 0usize while not is_fast_num_delim(read_u8_at(p));
+        return null while not is_fast_num_delim(p.*);
     }
     out.* = acc;
     p
 }
 
 ^inline_always
-pub unsafe fn parse_u64_fast_inline(pos: usize, end: usize, out: *u64) -> usize {
+pub unsafe fn parse_u64_fast_inline(pos: *u8, end: *u8, out: *u64) -> &pos ?*u8 {
     parse_uint_fast_inline_core(false, pos, end, out)
 }
 
 ^inline_always
-pub unsafe fn parse_u32_fast_inline(pos: usize, end: usize, out: *u32) -> usize {
+pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 {
     var acc: u64 = 0u64;
-    let p = parse_uint_fast_inline_core(true, pos, end, acc.ref);
-    return 0usize while p == 0usize;
+    let p? = parse_uint_fast_inline_core(true, pos, end, acc.ref) else { return null; }
     out.* = acc'bitvec[0..32].as(u32);
     p
 }
 
 ^inline_always
-pub unsafe fn parse_i64_fast_inline(pos: usize, end: usize, out: *i64) -> usize {
-    return 0usize while pos >= end or end - pos < 10usize;
-    let w_a = read_u64_unaligned_at(pos);
-    let w_b = read_u64_unaligned_at(pos.wrapping_add(1usize));
+pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 {
+    return null while end.byte_diff(pos) < 10usize;
+    let w_a = pos.read_padding(0, u64, .aligned = false);
+    let w_b = pos.read_padding(1, u64, .aligned = false);
     let neg = w_a'bitvec[0..8].as(u8) == 45u8;
-    let dig_start = pos.wrapping_add(if neg { 1usize } else { 0usize });
+    let dig_start = pos.padding_add(if neg { 1usize } else { 0usize });
     let sub0 = swar_sub_zero8(if neg { w_b } else { w_a });
     let nd_bits = (ctz64(swar_non_digit_mask8(sub0))'bitvec and 120u64'bitvec).as(u64);
-    return 0usize while nd_bits == 0u64 or (sub0'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
+    return null while nd_bits == 0u64 or (sub0'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
     let acc = swar_fold_8digits(sub0.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
-    let p = dig_start.wrapping_add(nd_bits.wrapping_shr(3u32).as(usize));
-    return 0usize while not is_fast_num_delim(read_u8_at(p));
+    let p = dig_start.padding_add(nd_bits.wrapping_shr(3u32).as(usize));
+    return null while not is_fast_num_delim(p.*);
     out.* = if neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
     p
 }
 
-unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> usize {
-    let q0 = p.wrapping_add(8usize);
-    return 0usize while q0 >= end or end - q0 < 13usize;
+unsafe fn parse_f64_long_after_w(p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> ?*u8 {
+    let q0 = p.padding_add(8usize);
+    return null while end.byte_diff(q0) < 13usize;
     let mant0 = swar_fold_8digits(swar_remove_dot(sub, dot_bits'bitvec[0..32].as(u32)));
     let frac0 = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
     let (q, mant, frac_digits, _) = parse_f64_tail_after_8(q0, mant0, frac0, false);
 
-    return 0usize while not is_fast_num_delim(read_u8_at(q));
+    return null while not is_fast_num_delim(q.*);
     let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
     let bits = eisel_lemire_bits(mant, dec_exp, neg);
-    return 0usize while bits == EISEL_LEMIRE_FAIL;
+    return null while bits == EISEL_LEMIRE_FAIL;
     out.* = f64.from_bits(bits);
     q
 }
 
 ^inline_always
-pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize {
-    return 0usize while pos >= end or end - pos < 10usize;
-    let w0 = read_u64_unaligned_at(pos);
-    let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
+pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
+    return null while end.byte_diff(pos) < 10usize;
+    let w0 = pos.read_padding(0, u64, .aligned = false);
+    let w1 = pos.read_padding(1, u64, .aligned = false);
     let neg = w0'bitvec[0..8].as(u8) == 45u8;
-    let p = pos.wrapping_add(if neg { 1usize } else { 0usize });
+    let p = pos.padding_add(if neg { 1usize } else { 0usize });
     let w = if neg { w1 } else { w0 }
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
     if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return 0usize;
+        return null;
     }
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
-    let end_p = p.wrapping_add(end_bits.wrapping_shr(3u32).as(usize));
-    if f_bytes == 0u64 or not is_fast_num_delim(read_u8_at(end_p)) {
+    let end_p = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
+    if f_bytes == 0u64 or not is_fast_num_delim(end_p.*) {
         return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out) while end_bits == 64u64 and f_bytes > 0u64;
-        return 0usize;
+        return null;
     }
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     let mant = swar_fold_8digits(merged);
@@ -2009,9 +1991,9 @@ pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize 
     end_p
 }
 
-pub unsafe fn parse_f32_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f32, usize> {
+pub unsafe fn parse_f32_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f32, *u8> {
     let (_, p) = parse_f64_slow(pos, end)!;
-    let raw_slice = Slice<u8>.from_raw_parts(pos, p.wrapping_sub(pos));
+    let raw_slice = Slice<u8>.from_raw_parts(pos.addr(), p.byte_diff(pos));
     var s_copy = raw_slice;
     let raw_str = builtin.text.from_utf8_unchecked(s_copy.ref);
     let parsed = builtin.text.parse_f32(raw_str) match {

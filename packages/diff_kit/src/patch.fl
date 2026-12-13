@@ -1,9 +1,9 @@
 use errors.DiffErr;
-use lines.{LineSpan, read_byte_raw, split_line_spans_raw, str_bytes_eq, str_raw_addr};
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id};
+use lines.{LineSpan, read_byte_ptr, split_line_spans_raw, str_bytes_eq}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 
-pub use unified.{unified_diff, unified_diff_raw};
+pub use unified.{unified_diff, unified_diff_raw}
 
 struct ParsedHunkHeader {
     old_start: usize,
@@ -23,12 +23,12 @@ enum OutLine {
 
 derive Copy, Clone, Eq for OutLine;
 
-fn parse_uint_from(addr: usize, len: usize, start: usize) -> !DiffErr Tuple<usize, usize> {
+fn parse_uint_from(ptr: *u8, len: usize, start: usize) -> !DiffErr Tuple<usize, usize> {
     var i = start;
     var acc: usize = 0;
     var saw = false;
     while i < len {
-        let b = unsafe { read_byte_raw(addr, i) };
+        let b = unsafe { read_byte_ptr(ptr, i) }
         if b < 48 or b > 57 {
             break;
         }
@@ -46,55 +46,42 @@ fn parse_hunk_header(line: str) -> !DiffErr ParsedHunkHeader {
     if not line.starts_with("@@ -") {
         return error DiffErr.InvalidHunkHeader;
     }
-    let addr = str_raw_addr(line);
+    let ptr = line.ptr();
     let len = line.len();
-    let (old_start, pos1) = parse_uint_from(addr, len, 4)!;
+    let (old_start, pos1) = parse_uint_from(ptr, len, 4)!;
     var old_count: usize = 1;
     var pos = pos1;
-    if pos < len and unsafe { read_byte_raw(addr, pos) } == 44 {
-        let (oc, pos2) = parse_uint_from(addr, len, pos + 1)!;
+    if pos < len and unsafe { read_byte_ptr(ptr, pos) } == 44 {
+        let (oc, pos2) = parse_uint_from(ptr, len, pos + 1)!;
         old_count = oc;
         pos = pos2;
     }
-    if pos + 1 >= len
-        or unsafe { read_byte_raw(addr, pos) } != 32
-        or unsafe { read_byte_raw(addr, pos + 1) } != 43
-    {
+    if pos + 1 >= len or unsafe { read_byte_ptr(ptr, pos) } != 32 or unsafe { read_byte_ptr(ptr, pos + 1) } != 43 {
         return error DiffErr.InvalidHunkHeader;
     }
-    let (new_start, pos3) = parse_uint_from(addr, len, pos + 2)!;
+    let (new_start, pos3) = parse_uint_from(ptr, len, pos + 2)!;
     var new_count: usize = 1;
     pos = pos3;
-    if pos < len and unsafe { read_byte_raw(addr, pos) } == 44 {
-        let (nc, pos4) = parse_uint_from(addr, len, pos + 1)!;
+    if pos < len and unsafe { read_byte_ptr(ptr, pos) } == 44 {
+        let (nc, pos4) = parse_uint_from(ptr, len, pos + 1)!;
         new_count = nc;
         pos = pos4;
     }
     let tail = line.slice(pos.as(u64), line.byte_length()) match {
         s? => s,
         null => "",
-    };
+    }
     if not tail.starts_with(" @@") {
         return error DiffErr.InvalidHunkHeader;
     }
-    ParsedHunkHeader {
-        old_start: old_start,
-        old_count: old_count,
-        new_start: new_start,
-        new_count: new_count,
-    }
+    ParsedHunkHeader { old_start: old_start, old_count: old_count, new_start: new_start, new_count: new_count }
 }
 
-fn verify_old_line(
-    old_text: str,
-    old_s: Slice<LineSpan>,
-    old_cursor: usize,
-    expected_body: str,
-) -> !DiffErr void {
+fn verify_old_line(old_text: str, old_s: Slice<LineSpan>, old_cursor: usize, expected_body: str) -> !DiffErr void {
     let sp = old_s.get(old_cursor) match {
         v? => v,
         null => return error DiffErr.ContextMismatch,
-    };
+    }
     if not str_bytes_eq(sp.as_str(old_text), expected_body) {
         return error DiffErr.ContextMismatch;
     }
@@ -128,7 +115,7 @@ where
         hdr.old_start - 1
     } else {
         return error DiffErr.InvalidHunkHeader;
-    };
+    }
     if target_old < cur.old_cursor.* or target_old > old_cnt {
         return error DiffErr.ContextMismatch;
     }
@@ -137,7 +124,7 @@ where
         let sp = old_s.get(cur.old_cursor.*) match {
             v? => v,
             null => return error DiffErr.ContextMismatch,
-        };
+        }
         out_lines.push(OutLine.from_old(sp))!;
         cur.final_has_nl.* = true;
         cur.old_cursor.* = cur.old_cursor.* + 1;
@@ -145,6 +132,7 @@ where
 
     var seen_old: usize = 0;
     var seen_new: usize = 0;
+
     -- 0 = none, 1 = context (' '), 2 = delete ('-'), 3 = insert ('+')
     var last_kind: u8 = 0;
 
@@ -155,7 +143,7 @@ where
         let pspan = patch_s.get(cur.pi.*) match {
             v? => v,
             null => return error DiffErr.UnexpectedEof,
-        };
+        }
         let pline = pspan.as_str(patch);
         if pline.starts_with("\\") {
             if last_kind == 1 or last_kind == 3 {
@@ -166,15 +154,11 @@ where
         }
         let plen = pspan.len();
         let prefix = if plen > 0 {
-            unsafe { read_byte_raw(str_raw_addr(patch), pspan.start()) }
+            unsafe { read_byte_ptr(patch.ptr(), pspan.start()) }
         } else {
             32u8
-        };
-        let body_span = if plen > 0 {
-            LineSpan.new(pspan.start() + 1, pspan.end())
-        } else {
-            LineSpan.new(pspan.start(), pspan.start())
-        };
+        }
+        let body_span = if plen > 0 { LineSpan.new(pspan.start() + 1, pspan.end()) } else { LineSpan.new(pspan.start(), pspan.start()) }
         let body = body_span.as_str(patch);
 
         if prefix == 32 {
@@ -206,7 +190,7 @@ where
         let maybe_marker = patch_s.get(cur.pi.*) match {
             v? => v.as_str(patch),
             null => "",
-        };
+        }
         if maybe_marker.starts_with("\\") {
             if last_kind == 1 or last_kind == 3 {
                 cur.final_has_nl.* = false;
@@ -220,12 +204,7 @@ where
     }
 }
 
-fn render_out_lines(
-    out_lines: Slice<OutLine>,
-    old_text: str,
-    patch: str,
-    final_has_nl: bool,
-) -> !AllocErr String<.A = A, .allocator = alloc>
+fn render_out_lines(out_lines: Slice<OutLine>, old_text: str, patch: str, final_has_nl: bool) -> !AllocErr String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -235,21 +214,31 @@ where
     var total_bytes: usize = 0;
     var i: usize = 0;
     while i < out_cnt {
-        let item = out_lines.get(i) match { v? => v, null => break };
+        let item = out_lines.get(i) match {
+            v? => v,
+            null => break,
+        }
         let line_len = item match {
             .from_old(sp) => sp.len(),
             .from_patch(sp) => sp.len(),
-        };
+        }
         total_bytes = total_bytes + line_len + 1;
         i = i + 1;
     }
     var result = String<.A = A, .allocator = alloc>.with_capacity(total_bytes)!;
     i = 0;
     while i < out_cnt {
-        let item = out_lines.get(i) match { v? => v, null => break };
+        let item = out_lines.get(i) match {
+            v? => v,
+            null => break,
+        }
         item match {
-            .from_old(sp) => { result.ref.push_str(sp.as_str(old_text))!; },
-            .from_patch(sp) => { result.ref.push_str(sp.as_str(patch))!; },
+            .from_old(sp) => {
+                result.ref.push_str(sp.as_str(old_text))!;
+            },
+            .from_patch(sp) => {
+                result.ref.push_str(sp.as_str(patch))!;
+            },
         }
         if i + 1 < out_cnt or final_has_nl {
             result.ref.push_str("\n")!;
@@ -259,10 +248,7 @@ where
     result
 }
 
-pub fn apply_patch_raw(
-    old_text: str,
-    patch: str,
-) -> ![AllocErr, DiffErr] String<.A = A, .allocator = alloc>
+pub fn apply_patch_raw(old_text: str, patch: str) -> ![AllocErr, DiffErr] String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -279,20 +265,22 @@ where
     let old_cnt = old_s.len();
     let p_cnt = patch_s.len();
 
-    var cur = PatchCursor {
-        pi: 0,
-        old_cursor: 0,
-        final_has_nl: old_nl,
-    };
+    var cur = PatchCursor { pi: 0, old_cursor: 0, final_has_nl: old_nl }
 
     if cur.pi < p_cnt {
-        let l0 = patch_s.get(cur.pi) match { v? => v.as_str(patch), null => "" };
+        let l0 = patch_s.get(cur.pi) match {
+            v? => v.as_str(patch),
+            null => "",
+        }
         if l0.starts_with("--- ") {
             cur.pi = cur.pi + 1;
             if cur.pi >= p_cnt {
                 return error DiffErr.InvalidPatchHeader;
             }
-            let l1 = patch_s.get(cur.pi) match { v? => v.as_str(patch), null => "" };
+            let l1 = patch_s.get(cur.pi) match {
+                v? => v.as_str(patch),
+                null => "",
+            }
             if not l1.starts_with("+++ ") {
                 return error DiffErr.InvalidPatchHeader;
             }
@@ -304,7 +292,10 @@ where
     var saw_hunk = false;
 
     while cur.pi < p_cnt {
-        let hdr_str = patch_s.get(cur.pi) match { v? => v.as_str(patch), null => break };
+        let hdr_str = patch_s.get(cur.pi) match {
+            v? => v.as_str(patch),
+            null => break,
+        }
         if hdr_str.len() == 0 {
             cur.pi = cur.pi + 1;
             continue;
@@ -321,7 +312,10 @@ where
 
     var copied_trailing = false;
     while cur.old_cursor < old_cnt {
-        let sp = old_s.get(cur.old_cursor) match { v? => v, null => break };
+        let sp = old_s.get(cur.old_cursor) match {
+            v? => v,
+            null => break,
+        }
         out_lines.ref.push(OutLine.from_old(sp))!;
         copied_trailing = true;
         cur.old_cursor = cur.old_cursor + 1;
@@ -333,10 +327,7 @@ where
     render_out_lines<A, alloc>(out_lines.ref.as_slice(), old_text, patch, cur.final_has_nl)!
 }
 
-pub fn apply_patch(
-    old_text: str,
-    patch: str,
-) -> !DecideAllocErr(allocator) !DiffErr String<.A = A, .allocator = allocator>
+pub fn apply_patch(old_text: str, patch: str) -> !DecideAllocErr(allocator) !DiffErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

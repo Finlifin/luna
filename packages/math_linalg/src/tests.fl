@@ -344,7 +344,7 @@ test spectral_fixed_allocator_failure {
     var backing = Array<u64, 1>.from_repeat(0u64);
 
     -- The aligned storage outlives all uses of the fixed allocator.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, Layout.new(8, 8).unwrap());
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), Layout.new(8, 8).unwrap()) }
     var arena = FixedBufferAllocator.from_raw_block(block);
     let input: Array<f64, 2> = [1.0, 2.0];
     let failed = fft_real<.A = FixedBufferAllocator, .allocator = arena.ref>(input.as_slice());
@@ -368,7 +368,7 @@ test complex_scaled_magnitudes_and_division {
 test spectral_fixed_allocator_single_buffer {
     -- Exactly one four-element complex buffer fits in this aligned array.
     var backing = Array<u64, 8>.from_repeat(0u64);
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, Layout.new(64, 8).unwrap());
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), Layout.new(64, 8).unwrap()) }
     var arena = FixedBufferAllocator.from_raw_block(block);
     let input: Array<f64, 4> = [1.0, 0.0, 0.0, 0.0];
     do {
@@ -402,7 +402,7 @@ test matrix_allocator_failure_and_recovery {
     var backing = Array<u64, 8>.from_repeat(0u64);
 
     -- The backing array supplies eight aligned words until all clients drop.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, Layout.new(64, 8).unwrap());
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), Layout.new(64, 8).unwrap()) }
     var arena = FixedBufferAllocator.from_raw_block(block);
     do {
         let m = Matrix<.A = FixedBufferAllocator, .allocator = arena.ref>.identity(2usize)! {

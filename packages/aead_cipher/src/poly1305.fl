@@ -1,5 +1,5 @@
-use std.prelude.*;
 use secret.zeroize_array;
+use std.prelude.*;
 
 pub const POLY1305_KEY_LEN: usize = 32;
 pub const POLY1305_TAG_LEN: usize = 16;
@@ -19,17 +19,17 @@ pure fn not64(a: u64) -> u64 {
     builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
 }
 
-unsafe fn load_u64_le_raw(addr: usize) -> u64 {
-    u64.from_le(builtin.mem.raw_read_unaligned(u64, addr))
+unsafe fn load_u64_le_raw(ptr: *u8) -> u64 {
+    u64.from_le(ptr.cast_ptr(u64).read_ptr(.aligned = false))
 }
 
-unsafe fn load_u32_le_as_u64_raw(addr: usize) -> u64 {
-    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr)).as(u64)
+unsafe fn load_u32_le_as_u64_raw(ptr: *u8) -> u64 {
+    u32.from_le(ptr.cast_ptr(u32).read_ptr(.aligned = false)).as(u64)
 }
 
-unsafe fn store_u32_le_raw(addr: usize, val: u64) {
+unsafe fn store_u32_le_raw(ptr: *u8, val: u64) {
     let w = val'bitvec[0..32].as(u32);
-    builtin.mem.raw_write_unaligned(addr, w.to_le());
+    ptr.cast_ptr(u32).write_ptr(w.to_le(), .aligned = false);
 }
 
 {-
@@ -69,13 +69,13 @@ impl Poly1305 {
         var p2: u64 = 0u64;
         var p3: u64 = 0u64;
         unsafe {
-            let k_addr = builtin.mem.ptr_addr(key.as_ptr());
-            t_lo = load_u64_le_raw(k_addr);
-            t_hi = load_u64_le_raw(k_addr.wrapping_add(8usize));
-            p0 = load_u32_le_as_u64_raw(k_addr.wrapping_add(16usize));
-            p1 = load_u32_le_as_u64_raw(k_addr.wrapping_add(20usize));
-            p2 = load_u32_le_as_u64_raw(k_addr.wrapping_add(24usize));
-            p3 = load_u32_le_as_u64_raw(k_addr.wrapping_add(28usize));
+            let k_ptr = key.as_ptr();
+            t_lo = load_u64_le_raw(k_ptr);
+            t_hi = load_u64_le_raw(k_ptr.padding_add(8usize));
+            p0 = load_u32_le_as_u64_raw(k_ptr.padding_add(16usize));
+            p1 = load_u32_le_as_u64_raw(k_ptr.padding_add(20usize));
+            p2 = load_u32_le_as_u64_raw(k_ptr.padding_add(24usize));
+            p3 = load_u32_le_as_u64_raw(k_ptr.padding_add(28usize));
         }
 
         let r0 = and64(t_lo, 0x03FFFFFFu64);
@@ -108,7 +108,7 @@ impl Poly1305 {
         }
     }
 
-    unsafe fn process_blocks_raw(*self, start: usize, block_count: usize, hibit: u64) {
+    unsafe fn process_blocks_raw(*self, start: *u8, block_count: usize, hibit: u64) {
         var h0 = self.h0.*;
         var h1 = self.h1.*;
         var h2 = self.h2.*;
@@ -129,7 +129,7 @@ impl Poly1305 {
         var rem = block_count;
         while rem > 0usize {
             let lo = load_u64_le_raw(cur);
-            let hi = load_u64_le_raw(cur.wrapping_add(8usize));
+            let hi = load_u64_le_raw(cur.padding_add(8usize));
 
             h0 = h0.wrapping_add(and64(lo, MASK_26));
             h1 = h1.wrapping_add(and64(lo.wrapping_shr(26u32), MASK_26));
@@ -137,31 +137,41 @@ impl Poly1305 {
             h3 = h3.wrapping_add(and64(hi.wrapping_shr(14u32), MASK_26));
             h4 = h4.wrapping_add(or64(hi.wrapping_shr(40u32), hibit));
 
-            let d0 = h0.wrapping_mul(r0)
-                .wrapping_add(h1.wrapping_mul(s4))
-                .wrapping_add(h2.wrapping_mul(s3))
-                .wrapping_add(h3.wrapping_mul(s2))
-                .wrapping_add(h4.wrapping_mul(s1));
-            var d1 = h0.wrapping_mul(r1)
-                .wrapping_add(h1.wrapping_mul(r0))
-                .wrapping_add(h2.wrapping_mul(s4))
-                .wrapping_add(h3.wrapping_mul(s3))
-                .wrapping_add(h4.wrapping_mul(s2));
-            var d2 = h0.wrapping_mul(r2)
-                .wrapping_add(h1.wrapping_mul(r1))
-                .wrapping_add(h2.wrapping_mul(r0))
-                .wrapping_add(h3.wrapping_mul(s4))
-                .wrapping_add(h4.wrapping_mul(s3));
-            var d3 = h0.wrapping_mul(r3)
-                .wrapping_add(h1.wrapping_mul(r2))
-                .wrapping_add(h2.wrapping_mul(r1))
-                .wrapping_add(h3.wrapping_mul(r0))
-                .wrapping_add(h4.wrapping_mul(s4));
-            var d4 = h0.wrapping_mul(r4)
-                .wrapping_add(h1.wrapping_mul(r3))
-                .wrapping_add(h2.wrapping_mul(r2))
-                .wrapping_add(h3.wrapping_mul(r1))
-                .wrapping_add(h4.wrapping_mul(r0));
+            let d0 =
+                h0
+                    .wrapping_mul(r0)
+                    .wrapping_add(h1.wrapping_mul(s4))
+                    .wrapping_add(h2.wrapping_mul(s3))
+                    .wrapping_add(h3.wrapping_mul(s2))
+                    .wrapping_add(h4.wrapping_mul(s1));
+            var d1 =
+                h0
+                    .wrapping_mul(r1)
+                    .wrapping_add(h1.wrapping_mul(r0))
+                    .wrapping_add(h2.wrapping_mul(s4))
+                    .wrapping_add(h3.wrapping_mul(s3))
+                    .wrapping_add(h4.wrapping_mul(s2));
+            var d2 =
+                h0
+                    .wrapping_mul(r2)
+                    .wrapping_add(h1.wrapping_mul(r1))
+                    .wrapping_add(h2.wrapping_mul(r0))
+                    .wrapping_add(h3.wrapping_mul(s4))
+                    .wrapping_add(h4.wrapping_mul(s3));
+            var d3 =
+                h0
+                    .wrapping_mul(r3)
+                    .wrapping_add(h1.wrapping_mul(r2))
+                    .wrapping_add(h2.wrapping_mul(r1))
+                    .wrapping_add(h3.wrapping_mul(r0))
+                    .wrapping_add(h4.wrapping_mul(s4));
+            var d4 =
+                h0
+                    .wrapping_mul(r4)
+                    .wrapping_add(h1.wrapping_mul(r3))
+                    .wrapping_add(h2.wrapping_mul(r2))
+                    .wrapping_add(h3.wrapping_mul(r1))
+                    .wrapping_add(h4.wrapping_mul(r0));
 
             var c = d0.wrapping_shr(26u32);
             h0 = and64(d0, MASK_26);
@@ -183,8 +193,8 @@ impl Poly1305 {
             h0 = and64(h0, MASK_26);
             h1 = h1.wrapping_add(c);
 
-            cur = cur.wrapping_add(16usize);
-            rem = rem.wrapping_sub(1usize);
+            cur = cur.padding_add(16usize);
+            rem -= 1usize;
         }
 
         self.h0.* = h0;
@@ -198,41 +208,40 @@ impl Poly1305 {
         let len = data.len();
         return while len == 0usize;
 
-        let base = data.ref.as_addr();
-        var cur = base;
-        let end = base.wrapping_add(len);
+        var cur = data.ref.as_ptr();
+        var rem = len;
 
         let bl = self.buf_len.*;
         if bl > 0usize {
             let need = 16usize - bl;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr(self.buf.as_mut_ptr());
-                if len < need {
-                    builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
-                    self.buf_len.* = bl + len;
+                let buf_ptr = self.buf.as_mut_ptr();
+                if rem < need {
+                    builtin.mem.copy_nonoverlapping(cur, buf_ptr.padding_add(bl), rem);
+                    self.buf_len.* = bl + rem;
                     return;
                 }
-                builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, need);
-                self.process_blocks_raw(buf_addr, 1usize, 0x01000000u64);
+                builtin.mem.copy_nonoverlapping(cur, buf_ptr.padding_add(bl), need);
+                self.process_blocks_raw(buf_ptr, 1usize, 0x01000000u64);
+                cur = cur.padding_add(need);
             }
             self.buf_len.* = 0usize;
-            cur = base.wrapping_add(need);
+            rem -= need;
         }
 
-        let avail = end.wrapping_sub(cur);
-        let full_blocks = avail.wrapping_shr(4u32);
+        let full_blocks = rem / 16usize;
         if full_blocks > 0usize {
+            let consumed = full_blocks * 16usize;
             unsafe {
                 self.process_blocks_raw(cur, full_blocks, 0x01000000u64);
+                cur = cur.padding_add(consumed);
             }
-            cur = cur.wrapping_add(full_blocks.wrapping_shl(4u32));
+            rem -= consumed;
         }
 
-        let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr(self.buf.as_mut_ptr());
-                builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
+                builtin.mem.copy_nonoverlapping(cur, self.buf.as_mut_ptr(), rem);
             }
             self.buf_len.* = rem;
         }
@@ -255,13 +264,13 @@ impl Poly1305 {
         if st.buf_len > 0usize and st.buf_len < 16usize {
             let bl = st.buf_len;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr(st.buf.as_mut_ptr());
-                builtin.mem.raw_write(buf_addr.wrapping_add(bl), 1u8);
+                let buf_ptr = st.buf.as_mut_ptr();
+                buf_ptr.write_padding(bl, 1u8);
                 let zero_len = 15usize - bl;
                 if zero_len > 0usize {
-                    builtin.mem.set_bytes(buf_addr.wrapping_add(bl.wrapping_add(1usize)), 0u8, zero_len);
+                    builtin.mem.write_bytes(buf_ptr.padding_add(bl + 1usize), 0u8, zero_len);
                 }
-                st.ref.process_blocks_raw(buf_addr, 1usize, 0u64);
+                st.ref.process_blocks_raw(buf_ptr, 1usize, 0u64);
             }
             st.buf_len = 0usize;
         }
@@ -334,11 +343,11 @@ impl Poly1305 {
 
         var tag = Array<u8, 16>.from_repeat(0u8);
         unsafe {
-            let dst = builtin.mem.ptr_addr(tag.as_mut_ptr());
+            let dst = tag.as_mut_ptr();
             store_u32_le_raw(dst, w0);
-            store_u32_le_raw(dst.wrapping_add(4usize), w1);
-            store_u32_le_raw(dst.wrapping_add(8usize), w2);
-            store_u32_le_raw(dst.wrapping_add(12usize), w3);
+            store_u32_le_raw(dst.padding_add(4usize), w1);
+            store_u32_le_raw(dst.padding_add(8usize), w2);
+            store_u32_le_raw(dst.padding_add(12usize), w3);
         }
         tag
     }
@@ -347,19 +356,19 @@ impl Poly1305 {
 impl Drop for Poly1305 {
     fn drop(*self) {
         unsafe {
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r0), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r1), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r2), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r3), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r4), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s1), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s2), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s3), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s4), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad0), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad1), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad2), 0u64);
-            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad3), 0u64);
+            builtin.mem.volatile_write(self.r0, 0u64);
+            builtin.mem.volatile_write(self.r1, 0u64);
+            builtin.mem.volatile_write(self.r2, 0u64);
+            builtin.mem.volatile_write(self.r3, 0u64);
+            builtin.mem.volatile_write(self.r4, 0u64);
+            builtin.mem.volatile_write(self.s1, 0u64);
+            builtin.mem.volatile_write(self.s2, 0u64);
+            builtin.mem.volatile_write(self.s3, 0u64);
+            builtin.mem.volatile_write(self.s4, 0u64);
+            builtin.mem.volatile_write(self.pad0, 0u64);
+            builtin.mem.volatile_write(self.pad1, 0u64);
+            builtin.mem.volatile_write(self.pad2, 0u64);
+            builtin.mem.volatile_write(self.pad3, 0u64);
         }
         zeroize_array(self.buf);
     }

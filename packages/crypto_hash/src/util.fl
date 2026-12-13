@@ -64,67 +64,67 @@ pub fn str_as_bytes(text: str) -> &text Slice<u8> {
     return Slice<u8>.empty() while len == 0usize;
 
     -- Borrow exactly the initialized UTF-8 bytes, tied to the text view.
-    unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(text.ptr()), len) }
+    unsafe { Slice<u8>.from_raw_parts(text.ptr().addr(), len) }
 }
 
-pub unsafe fn load_u32_be_raw(addr: usize) -> u32 {
-    u32.from_be(builtin.mem.raw_read_unaligned(u32, addr))
+pub unsafe fn load_u32_be_raw(ptr: *u8) -> u32 {
+    u32.from_be(ptr.cast_ptr(u32).read_ptr(.aligned = false))
 }
 
-pub unsafe fn load_u32_le_raw(addr: usize) -> u32 {
-    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr))
+pub unsafe fn load_u32_le_raw(ptr: *u8) -> u32 {
+    u32.from_le(ptr.cast_ptr(u32).read_ptr(.aligned = false))
 }
 
-pub unsafe fn load_u64_be_raw(addr: usize) -> u64 {
-    u64.from_be(builtin.mem.raw_read_unaligned(u64, addr))
+pub unsafe fn load_u64_be_raw(ptr: *u8) -> u64 {
+    u64.from_be(ptr.cast_ptr(u64).read_ptr(.aligned = false))
 }
 
-pub unsafe fn store_u32_be_raw(addr: usize, val: u32) {
-    builtin.mem.raw_write_unaligned(addr, val.to_be());
+pub unsafe fn store_u32_be_raw(ptr: *u8, val: u32) {
+    ptr.cast_ptr(u32).write_ptr(val.to_be(), .aligned = false);
 }
 
-pub unsafe fn store_u32_le_raw(addr: usize, val: u32) {
-    builtin.mem.raw_write_unaligned(addr, val.to_le());
+pub unsafe fn store_u32_le_raw(ptr: *u8, val: u32) {
+    ptr.cast_ptr(u32).write_ptr(val.to_le(), .aligned = false);
 }
 
-pub unsafe fn store_u64_be_raw(addr: usize, val: u64) {
-    builtin.mem.raw_write_unaligned(addr, val.to_be());
+pub unsafe fn store_u64_be_raw(ptr: *u8, val: u64) {
+    ptr.cast_ptr(u64).write_ptr(val.to_be(), .aligned = false);
 }
 
 pub fn load_u32_be(data: Slice<u8>, off: usize) -> u32 {
     let len = data.len();
     return 0u32 while off > len or len - off < 4usize;
-    unsafe { load_u32_be_raw(data.ref.as_addr().wrapping_add(off)) }
+    unsafe { load_u32_be_raw(data.ref.as_ptr().padding_add(off)) }
 }
 
 pub fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
     let len = data.len();
     return 0u32 while off > len or len - off < 4usize;
-    unsafe { load_u32_le_raw(data.ref.as_addr().wrapping_add(off)) }
+    unsafe { load_u32_le_raw(data.ref.as_ptr().padding_add(off)) }
 }
 
 pub fn load_u64_be(data: Slice<u8>, off: usize) -> u64 {
     let len = data.len();
     return 0u64 while off > len or len - off < 8usize;
-    unsafe { load_u64_be_raw(data.ref.as_addr().wrapping_add(off)) }
+    unsafe { load_u64_be_raw(data.ref.as_ptr().padding_add(off)) }
 }
 
 pub fn write_u32_be_to_array(dst: Slice<u8>, off: usize, val: u32) {
     let len = dst.len();
     return while off > len or len - off < 4usize;
-    unsafe { store_u32_be_raw(dst.ref.as_addr().wrapping_add(off), val) };
+    unsafe { store_u32_be_raw(dst.ref.as_ptr().padding_add(off), val) };
 }
 
 pub fn write_u32_le_to_slice(dst: Slice<u8>, off: usize, val: u32) {
     let len = dst.len();
     return while off > len or len - off < 4usize;
-    unsafe { store_u32_le_raw(dst.ref.as_addr().wrapping_add(off), val) };
+    unsafe { store_u32_le_raw(dst.ref.as_ptr().padding_add(off), val) };
 }
 
 pub fn write_u64_be_to_slice(dst: Slice<u8>, off: usize, val: u64) {
     let len = dst.len();
     return while off > len or len - off < 8usize;
-    unsafe { store_u64_be_raw(dst.ref.as_addr().wrapping_add(off), val) };
+    unsafe { store_u64_be_raw(dst.ref.as_ptr().padding_add(off), val) };
 }
 
 {- Constant-time byte-slice equality without secret-dependent early exit. -}
@@ -133,26 +133,28 @@ pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
     return false while la != b.len();
     return true while la == 0usize;
 
-    var pa = a.ref.as_addr();
-    var pb = b.ref.as_addr();
-    let end_a = pa.wrapping_add(la);
+    var pa = a.ref.as_ptr();
+    var pb = b.ref.as_ptr();
+    var rem = la;
     var diff64: u64 = 0u64;
     var diff8: u8 = 0u8;
 
     unsafe {
-        while pa.wrapping_add(8usize) <= end_a {
-            let wa = builtin.mem.raw_read_unaligned(u64, pa);
-            let wb = builtin.mem.raw_read_unaligned(u64, pb);
+        while rem >= 8usize {
+            let wa = pa.cast_ptr(u64).read_ptr(.aligned = false);
+            let wb = pb.cast_ptr(u64).read_ptr(.aligned = false);
             diff64 = or64(diff64, xor64(wa, wb));
-            pa = pa.wrapping_add(8usize);
-            pb = pb.wrapping_add(8usize);
+            pa = pa.padding_add(8usize);
+            pb = pb.padding_add(8usize);
+            rem -= 8usize;
         }
-        while pa < end_a {
-            let ba = builtin.mem.raw_read(u8, pa);
-            let bb = builtin.mem.raw_read(u8, pb);
+        while rem > 0usize {
+            let ba = pa.read_ptr();
+            let bb = pb.read_ptr();
             diff8 = or8(diff8, xor8(ba, bb));
-            pa = pa.wrapping_add(1usize);
-            pb = pb.wrapping_add(1usize);
+            pa = pa.padding_add(1usize);
+            pb = pb.padding_add(1usize);
+            rem -= 1usize;
         }
     }
     diff64 == 0u64 and diff8 == 0u8

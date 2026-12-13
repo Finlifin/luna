@@ -1,14 +1,7 @@
-use charset.{
-    CharClass,
-    bytes_eq_raw,
-    find_literal_simd,
-    read_byte_raw,
-    slice_u8_addr,
-    str_raw_addr,
-};
-use compiler.{FastKind, Inst, compile_program};
+use charset.{CharClass, bytes_eq_ptr, find_literal_simd, read_byte_ptr}
+use compiler.{FastKind, Inst, compile_program}
 use errors.RegexErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 use vm.pike_search_raw;
 
@@ -21,10 +14,7 @@ derive Copy, Clone, Eq, Debug for MatchSpan;
 
 impl MatchSpan {
     pub pure fn new(start: usize, end: usize) -> Self {
-        MatchSpan {
-            start: start,
-            end: end,
-        }
+        MatchSpan { start: start, end: end }
     }
 
     pub pure fn start(self) -> usize {
@@ -36,11 +26,7 @@ impl MatchSpan {
     }
 
     pub pure fn len(self) -> usize {
-        if self.end >= self.start {
-            self.end - self.start
-        } else {
-            0usize
-        }
+        if self.end >= self.start { self.end - self.start } else { 0usize }
     }
 
     pub pure fn is_empty(self) -> bool {
@@ -83,11 +69,11 @@ where
         let s = self.slots.get(s_idx) match {
             v? => v,
             null => return null,
-        };
+        }
         let e = self.slots.get(e_idx) match {
             v? => v,
             null => return null,
-        };
+        }
         if s < 0 or e < 0 or e < s {
             return null;
         }
@@ -121,40 +107,27 @@ pure fn slice_or_empty(s: str, start: usize, end: usize) -> &s str {
     }
 }
 
-fn match_fast_literal(
-    fast_kind: FastKind,
-    lit: Slice<u8>,
-    text: str,
-    start_pos: usize,
-) -> ?MatchSpan {
+fn match_fast_literal(fast_kind: FastKind, lit: Slice<u8>, text: str, start_pos: usize) -> ?MatchSpan {
     let text_len = text.len();
     if start_pos > text_len {
         return null;
     }
     let lit_len = lit.len();
-    let text_addr = str_raw_addr(text);
-    let lit_addr = slice_u8_addr(lit);
+    let text_ptr = text.ptr();
+    let lit_ptr = lit.ref.as_ptr();
 
     fast_kind match {
         .exact_lit => {
             if start_pos != 0 or text_len != lit_len {
                 return null;
             }
-            if unsafe { bytes_eq_raw(text_addr, lit_addr, lit_len) } {
-                MatchSpan.new(0, lit_len)
-            } else {
-                null
-            }
+            if unsafe { bytes_eq_ptr(text_ptr, lit_ptr, lit_len) } { MatchSpan.new(0, lit_len) } else { null }
         },
         .prefix_lit => {
             if start_pos != 0 or text_len < lit_len {
                 return null;
             }
-            if unsafe { bytes_eq_raw(text_addr, lit_addr, lit_len) } {
-                MatchSpan.new(0, lit_len)
-            } else {
-                null
-            }
+            if unsafe { bytes_eq_ptr(text_ptr, lit_ptr, lit_len) } { MatchSpan.new(0, lit_len) } else { null }
         },
         .suffix_lit => {
             if text_len < lit_len {
@@ -164,14 +137,10 @@ fn match_fast_literal(
             if start_pos > pos {
                 return null;
             }
-            if unsafe { bytes_eq_raw(text_addr.wrapping_add(pos), lit_addr, lit_len) } {
-                MatchSpan.new(pos, text_len)
-            } else {
-                null
-            }
+            if unsafe { bytes_eq_ptr(text_ptr.padding_add(pos), lit_ptr, lit_len) } { MatchSpan.new(pos, text_len) } else { null }
         },
         .plain_lit => {
-            find_literal_simd(text_addr, text_len, start_pos, lit_addr, lit_len) match {
+            find_literal_simd(text_ptr, text_len, start_pos, lit_ptr, lit_len) match {
                 pos? => MatchSpan.new(pos, pos + lit_len),
                 null => null,
             }
@@ -197,16 +166,16 @@ where
         return;
     }
     let rlen = replacement.len();
-    let raddr = str_raw_addr(replacement);
+    let rptr = replacement.ptr();
     var i: usize = 0;
     var chunk_start: usize = 0;
     while i < rlen {
-        let b = unsafe { read_byte_raw(raddr, i) };
+        let b = unsafe { read_byte_ptr(rptr, i) }
         if b != 36 or i + 1 >= rlen {
             i = i + 1;
             continue;
         }
-        let next = unsafe { read_byte_raw(raddr, i + 1) };
+        let next = unsafe { read_byte_ptr(rptr, i + 1) }
         if next != 36 and (next < 48 or next > 57) {
             i = i + 1;
             continue;
@@ -251,18 +220,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn compile(
-        pattern: str,
-        .dot_matches_newline: bool = false,
-    ) -> !DecideAllocErr(alloc) !RegexErr Self {
+    pub fn compile(pattern: str, .dot_matches_newline: bool = false) -> !DecideAllocErr(alloc) !RegexErr Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let prog = (compile_program<.A = A, .allocator = alloc>(
-                pattern,
-                dot_matches_newline,
-            )! {
-                AllocErr.OutOfMemory => std.process.abort(),
-                AllocErr.InvalidLayout => std.process.abort(),
-            })!;
+            let prog =
+                (compile_program<.A = A, .allocator = alloc>(pattern, dot_matches_newline)! {
+                    AllocErr.OutOfMemory => std.process.abort(),
+                    AllocErr.InvalidLayout => std.process.abort(),
+                })!;
             Regex<.A = A, .allocator = alloc> {
                 insts: prog.insts,
                 classes: prog.classes,
@@ -272,10 +236,7 @@ where
                 prefix_lit: prog.prefix_lit,
             }
         } else {
-            let prog = compile_program<.A = A, .allocator = alloc>(
-                pattern,
-                dot_matches_newline,
-            )!;
+            let prog = compile_program<.A = A, .allocator = alloc>(pattern, dot_matches_newline)!;
             Regex<.A = A, .allocator = alloc> {
                 insts: prog.insts,
                 classes: prog.classes,
@@ -307,17 +268,11 @@ where
             return match_fast_literal(self.fast_kind.*, self.prefix_lit.as_slice(), text, 0) match {
                 _? => true,
                 null => false,
-            };
+            }
         }
-        pike_search_raw<A, alloc>(
-            self.insts.as_slice(),
-            self.classes.as_slice(),
-            self.is_anchored_start.*,
-            self.prefix_lit.as_slice(),
-            text,
-            0,
-            0,
-        )! match {
+        pike_search_raw<
+            A,
+            alloc>(self.insts.as_slice(), self.classes.as_slice(), self.is_anchored_start.*, self.prefix_lit.as_slice(), text, 0, 0)! match {
             _? => true,
             null => false,
         }
@@ -331,26 +286,20 @@ where
         if self.has_fast_lit() {
             return match_fast_literal(self.fast_kind.*, self.prefix_lit.as_slice(), text, start);
         }
-        let slots = pike_search_raw<A, alloc>(
-            self.insts.as_slice(),
-            self.classes.as_slice(),
-            self.is_anchored_start.*,
-            self.prefix_lit.as_slice(),
-            text,
-            start,
-            2,
-        )! match {
+        let slots = pike_search_raw<
+            A,
+            alloc>(self.insts.as_slice(), self.classes.as_slice(), self.is_anchored_start.*, self.prefix_lit.as_slice(), text, start, 2)! match {
             v? => v,
             null => return null,
-        };
+        }
         let s = slots.ref.get(0) match {
             v? => v,
             null => return null,
-        };
+        }
         let e = slots.ref.get(1) match {
             v? => v,
             null => return null,
-        };
+        }
         if s < 0 or e < 0 or e < s {
             return null;
         }
@@ -370,7 +319,7 @@ where
             let sp_opt = self.find_at_raw(text, 0)! {
                 AllocErr.OutOfMemory => std.process.abort(),
                 AllocErr.InvalidLayout => std.process.abort(),
-            };
+            }
             sp_opt match {
                 sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
                 null => null,
@@ -384,28 +333,21 @@ where
         }
     }
 
-    fn captures_at_raw(
-        *self,
-        text: str,
-        start: usize,
-    ) -> !AllocErr ?Captures<.A = A, .allocator = alloc> {
+    fn captures_at_raw(*self, text: str, start: usize) -> !AllocErr ?Captures<.A = A, .allocator = alloc> {
         if self.has_fast_lit() {
-            let sp = match_fast_literal(
-                self.fast_kind.*,
-                self.prefix_lit.as_slice(),
-                text,
-                start,
-            ) match {
+            let sp = match_fast_literal(self.fast_kind.*, self.prefix_lit.as_slice(), text, start) match {
                 v? => v,
                 null => return null,
-            };
+            }
             var slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(2)!;
             slots.ref.push(sp.start()'bitvec.as(i64))!;
             slots.ref.push(sp.end()'bitvec.as(i64))!;
-            return Captures<.A = A, .allocator = alloc> { slots: slots };
+            return Captures<.A = A, .allocator = alloc> { slots: slots }
         }
         let num_slots = self.num_groups.* * 2;
-        let slots = pike_search_raw<A, alloc>(
+        let slots = pike_search_raw<
+            A,
+            alloc>(
             self.insts.as_slice(),
             self.classes.as_slice(),
             self.is_anchored_start.*,
@@ -416,22 +358,15 @@ where
         )! match {
             v? => v,
             null => return null,
-        };
+        }
         Captures<.A = A, .allocator = alloc> { slots: slots }
     }
 
-    pub fn captures_at(
-        *self,
-        text: str,
-        start: usize,
-    ) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
+    pub fn captures_at(*self, text: str, start: usize) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.captures_at_raw(text, start))
     }
 
-    pub fn captures(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
+    pub fn captures(*self, text: str) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
         self.captures_at(text, 0)
     }
 
@@ -443,7 +378,7 @@ where
             let sp = self.find_at_raw(text, pos)! match {
                 v? => v,
                 null => break,
-            };
+            }
             out.ref.push(sp)!;
             if sp.end() > pos {
                 pos = sp.end();
@@ -456,19 +391,11 @@ where
         out
     }
 
-    pub fn find_all(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
+    pub fn find_all(*self, text: str) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.find_all_raw(text))
     }
 
-    fn replace_all_raw(
-        *self,
-        text: str,
-        replacement: str,
-        expand_captures: bool,
-    ) -> !AllocErr String<.A = A, .allocator = alloc> {
+    fn replace_all_raw(*self, text: str, replacement: str, expand_captures: bool) -> !AllocErr String<.A = A, .allocator = alloc> {
         var out = String<.A = A, .allocator = alloc>.new();
         let text_len = text.len();
         var search_pos: usize = 0;
@@ -477,7 +404,7 @@ where
             let caps = self.captures_at_raw(text, search_pos)! match {
                 v? => v,
                 null => break,
-            };
+            }
             let sp = caps.ref.full_span();
             if sp.start() > last_emitted {
                 out.ref.push_str(slice_or_empty(text, last_emitted, sp.start()))!;
@@ -520,7 +447,7 @@ where
             let sp = self.find_at_raw(text, search_pos)! match {
                 v? => v,
                 null => break,
-            };
+            }
             out.ref.push(MatchSpan.new(seg_start, sp.start()))!;
             seg_start = sp.end();
             if sp.end() > search_pos {
@@ -535,17 +462,11 @@ where
         out
     }
 
-    pub fn split_spans(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
+    pub fn split_spans(*self, text: str) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.split_spans_raw(text))
     }
 
-    fn split_raw(
-        *self,
-        text: str,
-    ) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+    fn split_raw(*self, text: str) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         let spans = self.split_spans_raw(text)!;
         let cnt = spans.ref.len();
         var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(cnt)!;
@@ -554,7 +475,7 @@ where
             let sp = spans.ref.get(i) match {
                 s? => s,
                 null => break,
-            };
+            }
             let part = String<.A = A, .allocator = alloc>.from_str(sp.as_str(text))!;
             out.ref.push(part)!;
             i = i + 1;
@@ -562,10 +483,7 @@ where
         out
     }
 
-    pub fn split(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+    pub fn split(*self, text: str) -> !DecideAllocErr(alloc) Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.split_raw(text))
     }
 }

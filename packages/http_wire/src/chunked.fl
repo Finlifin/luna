@@ -29,12 +29,20 @@ pub struct ChunkedFrame {
 derive Copy, Clone, Eq, Debug for ChunkedFrame;
 
 impl ChunkedFrame {
-    pub pure fn data_start(self) -> usize { self.data_start }
-    pub pure fn data_len(self) -> usize { self.data_len }
-    pub pure fn is_final(self) -> bool { self.is_final }
+    pub pure fn data_start(self) -> usize {
+        self.data_start
+    }
+
+    pub pure fn data_len(self) -> usize {
+        self.data_len
+    }
+
+    pub pure fn is_final(self) -> bool {
+        self.is_final
+    }
 }
 
-unsafe fn find_slice_crlf_raw(base: usize, start: usize, len: usize) -> !WireErr ?usize {
+unsafe fn find_slice_crlf_raw(base: *u8, start: usize, len: usize) -> !WireErr ?usize {
     if start >= len {
         return null;
     }
@@ -42,25 +50,20 @@ unsafe fn find_slice_crlf_raw(base: usize, start: usize, len: usize) -> !WireErr
     if hit >= len {
         return null;
     }
-    let b0 = raw_mem.raw_read(u8, base.wrapping_add(hit));
+    let b0 = base.read_padding(hit, u8);
     if b0 == 10u8 {
         return error WireErr.MalformedFrame;
     }
-    if hit.wrapping_add(1usize) >= len {
+    if hit + 1usize >= len {
         return null;
     }
-    if raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(1usize))) != 10u8 {
+    if base.read_padding(hit + 1usize, u8) != 10u8 {
         return error WireErr.MalformedFrame;
     }
     hit
 }
 
-unsafe fn parse_chunk_size_raw(
-    base: usize,
-    start: usize,
-    line_end: usize,
-    max_chunk_size: usize,
-) -> ![ChunkErr, WireErr] usize {
+unsafe fn parse_chunk_size_raw(base: *u8, start: usize, line_end: usize, max_chunk_size: usize) -> ![ChunkErr, WireErr] usize {
     if start >= line_end {
         return error ChunkErr.InvalidChunkSize;
     }
@@ -68,7 +71,7 @@ unsafe fn parse_chunk_size_raw(
     var digits: usize = 0usize;
     var acc: u64 = 0u64;
     while i < line_end {
-        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
+        let b = base.read_padding(i, u8);
         if b == 59u8 or b == 32u8 or b == 9u8 {
             break;
         }
@@ -80,30 +83,30 @@ unsafe fn parse_chunk_size_raw(
             return error ChunkErr.ChunkTooLarge;
         }
         acc = acc.wrapping_shl(4u32).wrapping_add(d.as(u64));
-        digits = digits.wrapping_add(1usize);
-        i = i.wrapping_add(1usize);
+        digits += 1usize;
+        i += 1usize;
     }
     if digits == 0usize {
         return error ChunkErr.InvalidChunkSize;
     }
     while i < line_end {
-        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
+        let b = base.read_padding(i, u8);
         if b != 32u8 and b != 9u8 {
             break;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     if i < line_end {
-        if raw_mem.raw_read(u8, base.wrapping_add(i)) != 59u8 {
+        if base.read_padding(i, u8) != 59u8 {
             return error ChunkErr.InvalidChunkSize;
         }
-        var ei = i.wrapping_add(1usize);
+        var ei = i + 1usize;
         while ei < line_end {
-            let eb = raw_mem.raw_read(u8, base.wrapping_add(ei));
+            let eb = base.read_padding(ei, u8);
             if eb == 0u8 or eb == 10u8 or eb == 13u8 {
                 return error WireErr.MalformedFrame;
             }
-            ei = ei.wrapping_add(1usize);
+            ei += 1usize;
         }
     }
     if acc > max_chunk_size.as(u64) {
@@ -137,8 +140,8 @@ pub fn write_hex_usize(val: usize, out: *W) -> !W.Err void where W :- ByteWriter
         buf[pos].* = upper_hex_nibble(nib);
         n = n.wrapping_shr(4u32);
     }
-    let base = unsafe { raw_mem.ptr_addr(buf.ref) };
-    unsafe { out.write_raw_bytes(base.wrapping_add(pos), 16usize.wrapping_sub(pos)) }
+    let ptr = unsafe { buf.ref.as_ptr().padding_add(pos) }
+    unsafe { out.write_raw_bytes(ptr.addr(), 16usize - pos) }
 }
 
 pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void where W :- ByteWriter {
@@ -146,7 +149,9 @@ pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void where W :- ByteWrit
     write_hex_usize(len, out)!;
     out.write_str("\r\n")!;
     if len > 0usize {
-        unsafe { out.write_raw_bytes(data.as_addr(), len)!; }
+        unsafe {
+            out.write_raw_bytes(data.as_addr(), len)!;
+        }
     }
     out.write_str("\r\n")
 }
@@ -155,11 +160,7 @@ pub fn encode_final_chunk(out: *W) -> !W.Err void where W :- ByteWriter {
     out.write_str("0\r\n\r\n")
 }
 
-pub fn encode_chunked_stream(
-    payload: Slice<u8>,
-    out: *W,
-    .chunk_size: usize = 4096usize,
-) -> ![ChunkErr, W.Err] void where W :- ByteWriter {
+pub fn encode_chunked_stream(payload: Slice<u8>, out: *W, .chunk_size: usize = 4096usize) -> ![ChunkErr, W.Err] void where W :- ByteWriter {
     if chunk_size == 0usize {
         return error ChunkErr.InvalidChunkSize;
     }
@@ -167,8 +168,11 @@ pub fn encode_chunked_stream(
     var pos: usize = 0usize;
     while pos < total {
         let rem = total.wrapping_sub(pos);
-        let step = if rem < chunk_size { rem } else { chunk_size };
-        let piece = payload.slice(pos, pos.wrapping_add(step)) match { s? => s, null => break };
+        let step = if rem < chunk_size { rem } else { chunk_size }
+        let piece = payload.slice(pos, pos.wrapping_add(step)) match {
+            s? => s,
+            null => break,
+        }
         encode_chunk(piece, out)!;
         pos = pos.wrapping_add(step);
     }
@@ -188,50 +192,46 @@ impl Codec<.http1_chunked> for ChunkedCodec {
         if len == 0usize {
             return null;
         }
-        let base = src.as_addr();
+        let base = src.ref.as_ptr();
         let line_end = unsafe { find_slice_crlf_raw(base, 0usize, len) }! match {
             idx? => idx,
             null => return null,
-        };
+        }
         let chunk_len = unsafe { parse_chunk_size_raw(base, 0usize, line_end, self.max_chunk_size.*) }!;
-        let data_start = line_end.wrapping_add(2usize);
+        let data_start = line_end + 2usize;
 
         if chunk_len == 0usize {
             var tpos = data_start;
             while true {
-                if tpos.wrapping_add(1usize) >= len {
+                if tpos + 1usize >= len {
                     return null;
                 }
                 let t_end = unsafe { find_slice_crlf_raw(base, tpos, len) }! match {
                     idx? => idx,
                     null => return null,
-                };
-                if t_end == tpos {
-                    let frame = ChunkedFrame { data_start: data_start, data_len: 0usize, is_final: true };
-                    return (frame, tpos.wrapping_add(2usize));
                 }
-                tpos = t_end.wrapping_add(2usize);
+                if t_end == tpos {
+                    let frame = ChunkedFrame { data_start: data_start, data_len: 0usize, is_final: true }
+                    return (frame, tpos + 2usize);
+                }
+                tpos = t_end + 2usize;
             }
         }
 
-        let after_data = data_start.wrapping_add(chunk_len);
-        if after_data.wrapping_add(2usize) > len {
+        let after_data = data_start + chunk_len;
+        if after_data + 2usize > len {
             return null;
         }
-        let cr = unsafe { raw_mem.raw_read(u8, base.wrapping_add(after_data)) };
-        let lf = unsafe { raw_mem.raw_read(u8, base.wrapping_add(after_data.wrapping_add(1usize))) };
+        let cr = unsafe { base.read_padding(after_data, u8) }
+        let lf = unsafe { base.read_padding(after_data + 1usize, u8) }
         if cr != 13u8 or lf != 10u8 {
             return error ChunkErr.MissingCrlf;
         }
         let frame = ChunkedFrame { data_start: data_start, data_len: chunk_len, is_final: false };
-        (frame, after_data.wrapping_add(2usize))
+        (frame, after_data + 2usize)
     }
 
-    fn encode(
-        *self,
-        item: *ChunkedFrame,
-        dst: *W,
-    ) -> ![ChunkErr, WireErr, W.Err] void where W :- ByteWriter {
+    fn encode(*self, item: *ChunkedFrame, dst: *W) -> ![ChunkErr, WireErr, W.Err] void where W :- ByteWriter {
         let _ = self;
         if item.is_final.* {
             encode_final_chunk(dst)!;
@@ -271,9 +271,17 @@ where
         }
     }
 
-    pub fn is_finished(*self) -> bool { self.finished.* }
-    pub fn chunks_seen(*self) -> usize { self.chunks_seen.* }
-    pub fn unconsumed_len(*self) -> usize { self.pending.len() }
+    pub fn is_finished(*self) -> bool {
+        self.finished.*
+    }
+
+    pub fn chunks_seen(*self) -> usize {
+        self.chunks_seen.*
+    }
+
+    pub fn unconsumed_len(*self) -> usize {
+        self.pending.len()
+    }
 
     pub fn decoded_bytes(*self) -> &self.decoded.buffer() Slice<u8> {
         self.decoded.as_slice()
@@ -281,11 +289,12 @@ where
 
     fn compact_pending(*self, consumed: usize) {
         let total = self.pending.len();
-        let rem = total.wrapping_sub(consumed);
+        let rem = total - consumed;
         if rem > 0usize and consumed > 0usize {
-            let sl = self.pending.as_slice();
-            let base = sl.ref.as_addr();
-            unsafe { raw_mem.copy_bytes(base, base.wrapping_add(consumed), rem); }
+            let base = self.pending.as_ptr();
+            unsafe {
+                raw_mem.copy(base.padding_add(consumed), base, rem);
+            }
         }
         self.pending.truncate(rem);
     }
@@ -299,19 +308,19 @@ where
             let step = do {
                 let slice = self.pending.as_slice();
                 self.codec.as(Codec<.http1_chunked>).decode(slice)!
-            };
-            let (frame, consumed) = step match { pair? => pair, null => break };
+            }
+            let (frame, consumed) = step match {
+                pair? => pair,
+                null => break,
+            }
             if frame.is_final {
                 self.finished.* = true;
             } else {
                 let full_sl = self.pending.as_slice();
-                let chunk_slice = full_sl.ref.slice(
-                    frame.data_start,
-                    frame.data_start.wrapping_add(frame.data_len),
-                ) match {
+                let chunk_slice = full_sl.ref.slice(frame.data_start, frame.data_start.wrapping_add(frame.data_len)) match {
                     s? => s,
                     null => return error WireErr.MalformedFrame,
-                };
+                }
                 self.decoded.extend_from_slice(chunk_slice)!;
                 self.chunks_seen.* = self.chunks_seen.*.wrapping_add(1usize);
             }
@@ -336,9 +345,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var dec = ChunkedStreamDecoder<.A = A, .allocator = allocator>.new(
-        .max_chunk_size = max_chunk_size,
-    );
+    var dec = ChunkedStreamDecoder<.A = A, .allocator = allocator>.new(.max_chunk_size = max_chunk_size);
     let done = dec.ref.feed(src)!;
     if not done {
         return error WireErr.IncompleteFrame;
@@ -376,10 +383,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        ChunkedWriter<.A = A, .allocator = alloc> {
-            buf: Vec<u8, .A = A, .allocator = alloc>.new(),
-            chunks_written: 0usize,
-        }
+        ChunkedWriter<.A = A, .allocator = alloc> { buf: Vec<u8, .A = A, .allocator = alloc>.new(), chunks_written: 0usize }
     }
 
     pub fn chunks_written(*self) -> usize {

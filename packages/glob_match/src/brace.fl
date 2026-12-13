@@ -1,6 +1,6 @@
-use byte_class.{find_byte_from_simd, read_byte_raw, str_raw_addr};
+use byte_class.{find_byte_from_simd, read_byte_ptr}
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 
 pub const MAX_BRACE_EXPANSIONS: usize = 1024;
@@ -26,15 +26,15 @@ pure fn slice_or_empty(s: str, start: usize, end: usize) -> &s str {
     }
 }
 
-fn skip_bracket_prefix(addr: usize, len: usize, start: usize) -> usize {
+fn skip_bracket_prefix(ptr: *u8, len: usize, start: usize) -> usize {
     var i = start;
     if i < len {
-        let nb = unsafe { read_byte_raw(addr, i) };
+        let nb = unsafe { read_byte_ptr(ptr, i) }
         if nb == 33 or nb == 94 {
             i = i + 1;
         }
     }
-    if i < len and unsafe { read_byte_raw(addr, i) } == 93 {
+    if i < len and unsafe { read_byte_ptr(ptr, i) } == 93 {
         i = i + 1;
     }
     i
@@ -42,16 +42,17 @@ fn skip_bracket_prefix(addr: usize, len: usize, start: usize) -> usize {
 
 fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
     let len = s.len();
-    let addr = str_raw_addr(s);
+    let ptr = s.ptr();
+
     -- SIMD fast-path: if there are no '{', '}', or '\\', return null immediately.
-    let has_open = find_byte_from_simd(addr, len, 0, 123u8) < len;
-    let has_close = find_byte_from_simd(addr, len, 0, 125u8) < len;
+    let has_open = find_byte_from_simd(ptr, len, 0, 123u8) < len;
+    let has_close = find_byte_from_simd(ptr, len, 0, 125u8) < len;
     if not has_open and not has_close {
-        if len > 0 and unsafe { read_byte_raw(addr, len - 1) } == 92 {
+        if len > 0 and unsafe { read_byte_ptr(ptr, len - 1) } == 92 {
             -- Check whether trailing backslash is escaped or dangling
             var bs_cnt: usize = 0;
             var k = len;
-            while k > 0 and unsafe { read_byte_raw(addr, k - 1) } == 92 {
+            while k > 0 and unsafe { read_byte_ptr(ptr, k - 1) } == 92 {
                 bs_cnt = bs_cnt + 1;
                 k = k - 1;
             }
@@ -68,7 +69,7 @@ fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
     var open_pos: usize = 0;
 
     while i < len {
-        let b = unsafe { read_byte_raw(addr, i) };
+        let b = unsafe { read_byte_ptr(ptr, i) }
         if b == 92 {
             if i + 1 >= len {
                 return error GlobErr.TrailingEscape;
@@ -85,7 +86,7 @@ fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
         }
         if b == 91 {
             in_bracket = true;
-            i = skip_bracket_prefix(addr, len, i + 1);
+            i = skip_bracket_prefix(ptr, len, i + 1);
             continue;
         }
         if b == 123 {
@@ -99,10 +100,7 @@ fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
             }
             depth = depth - 1;
             if depth == 0 {
-                return BraceSpan {
-                    open_idx: open_pos,
-                    close_idx: i,
-                };
+                return BraceSpan { open_idx: open_pos, close_idx: i }
             }
         }
         i = i + 1;
@@ -113,25 +111,21 @@ fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
     null
 }
 
-fn split_top_level_alts(
-    s: str,
-    inner_start: usize,
-    inner_end: usize,
-) -> ![AllocErr, GlobErr] Vec<AltSpan, .A = A, .allocator = alloc>
+fn split_top_level_alts(s: str, inner_start: usize, inner_end: usize) -> ![AllocErr, GlobErr] Vec<AltSpan, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
     var alts = Vec<AltSpan, .A = A, .allocator = alloc>.new();
-    let addr = str_raw_addr(s);
+    let ptr = s.ptr();
     var seg_start = inner_start;
     var i = inner_start;
     var depth: usize = 0;
     var in_bracket = false;
 
     while i < inner_end {
-        let b = unsafe { read_byte_raw(addr, i) };
+        let b = unsafe { read_byte_ptr(ptr, i) }
         if b == 92 {
             if i + 1 >= inner_end {
                 return error GlobErr.TrailingEscape;
@@ -185,6 +179,7 @@ where
     let alts = split_top_level_alts<A, alloc>(cur_str, span.open_idx + 1, span.close_idx)!;
     let prefix = slice_or_empty(cur_str, 0, span.open_idx);
     let suffix = slice_or_empty(cur_str, span.close_idx + 1, cur_str.len());
+
     -- Push in reverse so pop() preserves left-to-right expansion order.
     var idx = alts.ref.len();
     while idx > 0 {
@@ -195,11 +190,9 @@ where
         let alt = alts.ref.get(idx) match {
             a? => a,
             null => break,
-        };
+        }
         let alt_str = slice_or_empty(cur_str, alt.start, alt.end);
-        var combined = String<.A = A, .allocator = alloc>.with_capacity(
-            prefix.len() + alt_str.len() + suffix.len(),
-        )!;
+        var combined = String<.A = A, .allocator = alloc>.with_capacity(prefix.len() + alt_str.len() + suffix.len())!;
         combined.ref.push_str(prefix)!;
         combined.ref.push_str(alt_str)!;
         combined.ref.push_str(suffix)!;
@@ -207,9 +200,7 @@ where
     }
 }
 
-pub fn expand_braces_raw(
-    pattern: str,
-) -> ![AllocErr, GlobErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+pub fn expand_braces_raw(pattern: str) -> ![AllocErr, GlobErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -224,7 +215,7 @@ where
         let cur = queue.ref.pop() match {
             c? => c,
             null => break,
-        };
+        }
         let span_opt = find_first_outer_brace(cur.ref.as_str())!;
         span_opt match {
             null => {
@@ -241,9 +232,7 @@ where
     out
 }
 
-pub fn expand_braces(
-    pattern: str,
-) -> !DecideAllocErr(allocator) !GlobErr Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
+pub fn expand_braces(pattern: str) -> !DecideAllocErr(allocator) !GlobErr Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

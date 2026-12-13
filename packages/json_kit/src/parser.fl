@@ -1,5 +1,4 @@
 use errors.JsonErr;
-use fast_num.str_raw_addr;
 use scanner.decode_hex4_digit;
 use simd;
 use std.mem.{AllocErr, Allocator}

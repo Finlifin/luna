@@ -3,7 +3,7 @@
     chunked bulk string emission.
 -}
 use builtin.fmt.ByteWriter;
-use scan_simd.{find_byte_from, find_csv_special, str_raw_addr}
+use scan_simd.{find_byte_from, find_csv_special}
 use std.prelude.*;
 
 pub fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
@@ -11,7 +11,7 @@ pub fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
     if len == 0usize {
         return false;
     }
-    let base = str_raw_addr(text);
+    let base = text.ptr();
     unsafe { find_csv_special(base, 0usize, len, delimiter, quote_char) < len }
 }
 
@@ -23,7 +23,7 @@ pub enum QuoteMode {
 -- Both directions can emit a run and its first quote in one bulk write.
 pub fn write_quote_runs(text: str, quote_char: u8, mode: QuoteMode, out: *W) -> !W.Err void where W :- ByteWriter {
     let len = text.len();
-    let base = str_raw_addr(text);
+    let base = text.ptr();
     var pos = 0usize;
     while pos < len {
         let hit = unsafe { find_byte_from(base, pos, len, quote_char) }

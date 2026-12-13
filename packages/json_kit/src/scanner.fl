@@ -317,10 +317,6 @@ impl JsonScanner {
         self.input.*
     }
 
-    pub fn base_addr(*self) -> usize {
-        unsafe { self.base.*.addr() }
-    }
-
     pub fn base_ptr(*self) -> &self.source() *u8 {
         self.base.*
     }

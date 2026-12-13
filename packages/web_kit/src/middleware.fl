@@ -9,7 +9,6 @@
     without threading context structs through every function signature.
 -}
 use builtin.atomics.atomic_fetch_add;
-use builtin.mem.raw_ptr;
 use std.prelude.*;
 
 ^attrs.effects.direct_passing
@@ -34,56 +33,48 @@ pub struct MetricsSink {
 
 impl MetricsSink {
     pub fn new() -> Self {
-        MetricsSink {
-            total_requests: 0u64,
-            total_ok: 0u64,
-            total_bytes: 0u64,
-        }
+        MetricsSink { total_requests: 0u64, total_ok: 0u64, total_bytes: 0u64 }
     }
 
     pub fn record(*self, status: u16, bytes: usize) {
-        let _ = unsafe { atomic_fetch_add(self.total_requests, 1u64, 3u8) };
+        let _ = unsafe { atomic_fetch_add(self.total_requests, 1u64, 3u8) }
         if status >= 200u16 and status < 300u16 {
-            let _ = unsafe { atomic_fetch_add(self.total_ok, 1u64, 3u8) };
+            let _ = unsafe { atomic_fetch_add(self.total_ok, 1u64, 3u8) }
         }
-        let _ = unsafe { atomic_fetch_add(self.total_bytes, bytes.as(u64), 3u8) };
+        let _ = unsafe { atomic_fetch_add(self.total_bytes, bytes.as(u64), 3u8) }
     }
 
-    pub fn total_requests(*self) -> u64 { self.total_requests.* }
-    pub fn total_ok(*self) -> u64 { self.total_ok.* }
-    pub fn total_bytes(*self) -> u64 { self.total_bytes.* }
+    pub fn total_requests(*self) -> u64 {
+        self.total_requests.*
+    }
+
+    pub fn total_ok(*self) -> u64 {
+        self.total_ok.*
+    }
+
+    pub fn total_bytes(*self) -> u64 {
+        self.total_bytes.*
+    }
 }
 
-pub fn with_trace(tid: u64, body: %c fn() -> #TraceOps R) -> R
-where
-    R,
-    c: Type.vars.Closure,
-{
+pub fn with_trace(tid: u64, body: %c fn() -> #TraceOps R) -> R where R, c: Type.vars.Closure {
     body()# {
         TraceOps.trace_id() => tid,
     }
 }
 
-pub fn with_auth(principal: str, body: %c fn() -> #AuthOps R) -> R
-where
-    R,
-    c: Type.vars.Closure,
-{
+pub fn with_auth(principal: str, body: %c fn() -> #AuthOps R) -> R where R, c: Type.vars.Closure {
     body()# {
         AuthOps.current_principal() => principal,
     }
 }
 
-pub fn with_metrics(sink_addr: usize, body: %c fn() -> #MetricsOps R) -> R
-where
-    R,
-    c: Type.vars.Closure,
-{
+pub fn with_metrics(sink: ?*MetricsSink, body: %c fn() -> #MetricsOps R) -> R where R, c: Type.vars.Closure {
     body()# {
         MetricsOps.record_request(status, bytes) => {
-            if sink_addr != 0usize {
-                let s = unsafe { raw_ptr(MetricsSink, sink_addr) };
-                s.record(status, bytes);
+            sink match {
+                s? => s.record(status, bytes),
+                null => {},
             }
         },
     }

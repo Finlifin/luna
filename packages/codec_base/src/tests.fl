@@ -413,7 +413,7 @@ test encoding_wire_protocol_and_arena_allocator {
 test codec_custom_allocator_and_writer_exhaustion {
     let layout = Layout.new(8u64, 8u64).unwrap();
     var backing = Array<u64, 1>.from_repeat(0u64);
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), layout) }
     var fixed = FixedBufferAllocator.from_raw_block(block);
     let payload = Array<u8, 16>.from_repeat(0u8);
     let input = payload.ref.as_slice();

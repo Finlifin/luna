@@ -16,7 +16,10 @@ where
     quote alloc: lift *A,
 {
     while limbs.len() > 0usize {
-        let last = limbs.get(limbs.len().wrapping_sub(1usize)) match { v? => v, null => break };
+        let last = limbs.get(limbs.len().wrapping_sub(1usize)) match {
+            v? => v,
+            null => break,
+        }
         if last != 0u32 {
             break;
         }
@@ -24,10 +27,7 @@ where
     }
 }
 
-pub fn cmp_limbs(
-    a: *Vec<u32, .A = A, .allocator = alloc>,
-    b: *Vec<u32, .A = A, .allocator = alloc>,
-) -> Order
+pub fn cmp_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> Order
 where
     A: Type,
     requires A :- Allocator,
@@ -35,23 +35,34 @@ where
 {
     let la = a.len();
     let lb = b.len();
-    if la < lb { return Order.less; }
-    if la > lb { return Order.greater; }
+    if la < lb {
+        return Order.less;
+    }
+    if la > lb {
+        return Order.greater;
+    }
     var i = la;
     while i > 0usize {
         i = i.wrapping_sub(1usize);
-        let va = a.get(i) match { v? => v, null => 0u32 };
-        let vb = b.get(i) match { v? => v, null => 0u32 };
-        if va < vb { return Order.less; }
-        if va > vb { return Order.greater; }
+        let va = a.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
+        let vb = b.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
+        if va < vb {
+            return Order.less;
+        }
+        if va > vb {
+            return Order.greater;
+        }
     }
     Order.equal
 }
 
-pub fn add_limbs(
-    a: *Vec<u32, .A = A, .allocator = alloc>,
-    b: *Vec<u32, .A = A, .allocator = alloc>,
-) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+pub fn add_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -59,13 +70,19 @@ where
 {
     let la = a.len();
     let lb = b.len();
-    let max_len = if la > lb { la } else { lb };
+    let max_len = if la > lb { la } else { lb }
     var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(max_len.wrapping_add(1usize))!;
     var carry = false;
     var i: usize = 0usize;
     while i < max_len {
-        let va = a.get(i) match { v? => v, null => 0u32 };
-        let vb = b.get(i) match { v? => v, null => 0u32 };
+        let va = a.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
+        let vb = b.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
         let (sum, next_carry) = va.carrying_add(vb, carry);
         out.ref.push(sum)!;
         carry = next_carry;
@@ -93,8 +110,14 @@ where
     var borrow = false;
     var i: usize = 0usize;
     while i < la {
-        let va = a.get(i) match { v? => v, null => 0u32 };
-        let vb = b.get(i) match { v? => v, null => 0u32 };
+        let va = a.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
+        let vb = b.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
         let (diff, next_borrow) = va.borrowing_sub(vb, borrow);
         out.ref.push(diff)!;
         borrow = next_borrow;
@@ -105,10 +128,7 @@ where
 }
 
 -- Raw-pointer schoolbook multiplication using `u64` fused multiply-accumulate.
-pub fn mul_limbs(
-    a: *Vec<u32, .A = A, .allocator = alloc>,
-    b: *Vec<u32, .A = A, .allocator = alloc>,
-) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
+pub fn mul_limbs(a: *Vec<u32, .A = A, .allocator = alloc>, b: *Vec<u32, .A = A, .allocator = alloc>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -130,30 +150,35 @@ where
     let sa = a.as_slice();
     let sb = b.as_slice();
     let so = out.ref.as_slice();
-    let pa = sa.ref.as_addr();
-    let pb = sb.ref.as_addr();
-    let po = so.ref.as_addr();
+    let pa = sa.ref.as_ptr();
+    let pb = sb.ref.as_ptr();
+    let po = so.ref.as_ptr();
+    let limb_stride = raw_mem.stride_of(u32);
 
     var i: usize = 0usize;
     while i < la {
-        let ai = unsafe { raw_mem.raw_read(u32, pa.wrapping_add(i.wrapping_shl(2u32))) }.as(u64);
+        let ai = unsafe { raw_mem.read(pa.padding_add(i * limb_stride)) }.as(u64);
         var carry: u64 = 0u64;
         var j: usize = 0usize;
         while j < lb {
-            let bj = unsafe { raw_mem.raw_read(u32, pb.wrapping_add(j.wrapping_shl(2u32))) }.as(u64);
-            let out_off = i.wrapping_add(j).wrapping_shl(2u32);
-            let cur = unsafe { raw_mem.raw_read(u32, po.wrapping_add(out_off)) }.as(u64);
+            let bj = unsafe { raw_mem.read(pb.padding_add(j * limb_stride)) }.as(u64);
+            let out_slot = unsafe { po.padding_add(i.wrapping_add(j) * limb_stride) }
+            let cur = unsafe { raw_mem.read(out_slot) }.as(u64);
             let acc = cur.wrapping_add(ai.wrapping_mul(bj)).wrapping_add(carry);
-            unsafe { raw_mem.raw_write(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
+            unsafe {
+                raw_mem.write(out_slot, acc'bitvec[0..32].as(u32));
+            }
             carry = acc.wrapping_shr(32u32);
             j = j.wrapping_add(1usize);
         }
         var k = i.wrapping_add(lb);
         while carry != 0u64 and k < total {
-            let out_off = k.wrapping_shl(2u32);
-            let cur = unsafe { raw_mem.raw_read(u32, po.wrapping_add(out_off)) }.as(u64);
+            let out_slot = unsafe { po.padding_add(k * limb_stride) }
+            let cur = unsafe { raw_mem.read(out_slot) }.as(u64);
             let acc = cur.wrapping_add(carry);
-            unsafe { raw_mem.raw_write(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
+            unsafe {
+                raw_mem.write(out_slot, acc'bitvec[0..32].as(u32));
+            }
             carry = acc.wrapping_shr(32u32);
             k = k.wrapping_add(1usize);
         }
@@ -163,11 +188,7 @@ where
     out
 }
 
-pub fn mul_add_u32_in_place(
-    limbs: *Vec<u32, .A = A, .allocator = alloc>,
-    m: u32,
-    addend: u32,
-) -> !AllocErr void
+pub fn mul_add_u32_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, m: u32, addend: u32) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -178,13 +199,16 @@ where
     let m64: u64 = m.as(u64);
     if n > 0usize {
         let sl = limbs.as_slice();
-        let base = sl.ref.as_addr();
+        let base = sl.ref.as_ptr();
+        let limb_stride = raw_mem.stride_of(u32);
         var i: usize = 0usize;
         while i < n {
-            let off = i.wrapping_shl(2u32);
-            let v = unsafe { raw_mem.raw_read(u32, base.wrapping_add(off)) }.as(u64);
+            let slot = unsafe { base.padding_add(i * limb_stride) }
+            let v = unsafe { raw_mem.read(slot) }.as(u64);
             let acc = v.wrapping_mul(m64).wrapping_add(carry);
-            unsafe { raw_mem.raw_write(base.wrapping_add(off), acc'bitvec[0..32].as(u32)); }
+            unsafe {
+                raw_mem.write(slot, acc'bitvec[0..32].as(u32));
+            }
             carry = acc.wrapping_shr(32u32);
             i = i.wrapping_add(1usize);
         }
@@ -225,7 +249,10 @@ where
         if d64 == 0 {
             return error NumericErr.DivisionByZero;
         }
-        let limb = a.get(i) match { v? => v, null => 0u32 };
+        let limb = a.get(i) match {
+            v? => v,
+            null => 0u32,
+        }
         let cur: u64 = rem.wrapping_shl(32u32).wrapping_add(limb.as(u64));
         let qi: u64 = cur / d64;
         rem = cur % d64;
@@ -235,10 +262,7 @@ where
     (q, rem'bitvec[0..32].as(u32))
 }
 
-pub fn shl1_add_bit_in_place(
-    limbs: *Vec<u32, .A = A, .allocator = alloc>,
-    bit: u32,
-) -> !AllocErr void
+pub fn shl1_add_bit_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit: u32) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -248,7 +272,10 @@ where
     let n = limbs.len();
     var i: usize = 0usize;
     while i < n {
-        let v = limbs.get(i) match { x? => x, null => 0u32 };
+        let v = limbs.get(i) match {
+            x? => x,
+            null => 0u32,
+        }
         let next_carry: u32 = v.wrapping_shr(31u32);
         let shifted: u32 = (v.wrapping_shl(1u32)'bitvec or carry'bitvec).as(u32);
         let _ = limbs.set(i, shifted);
@@ -260,10 +287,7 @@ where
     }
 }
 
-pub fn set_bit_in_place(
-    limbs: *Vec<u32, .A = A, .allocator = alloc>,
-    bit_index: usize,
-) -> !AllocErr void
+pub fn set_bit_in_place(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit_index: usize) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -274,15 +298,15 @@ where
     while limbs.len() <= word_idx {
         limbs.push(0u32)!;
     }
-    let cur = limbs.get(word_idx) match { v? => v, null => 0u32 };
+    let cur = limbs.get(word_idx) match {
+        v? => v,
+        null => 0u32,
+    }
     let mask: u32 = 1u32.wrapping_shl(bit_off);
     let _ = limbs.set(word_idx, (cur'bitvec or mask'bitvec).as(u32));
 }
 
-pub fn get_bit_at(
-    limbs: *Vec<u32, .A = A, .allocator = alloc>,
-    bit_index: usize,
-) -> u32
+pub fn get_bit_at(limbs: *Vec<u32, .A = A, .allocator = alloc>, bit_index: usize) -> u32
 where
     A: Type,
     requires A :- Allocator,
@@ -290,7 +314,10 @@ where
 {
     let word_idx = bit_index.wrapping_shr(5u32);
     let bit_off: u32 = bit_index'bitvec[0..5].as(u32);
-    let word = limbs.get(word_idx) match { v? => v, null => 0u32 };
+    let word = limbs.get(word_idx) match {
+        v? => v,
+        null => 0u32,
+    };
     (word.wrapping_shr(bit_off)'bitvec and 1u32'bitvec).as(u32)
 }
 
@@ -304,7 +331,10 @@ where
     if n == 0usize {
         return 0usize;
     }
-    let top = limbs.get(n.wrapping_sub(1usize)) match { v? => v, null => 0u32 };
+    let top = limbs.get(n.wrapping_sub(1usize)) match {
+        v? => v,
+        null => 0u32,
+    }
     n.wrapping_sub(1usize).wrapping_mul(32usize).wrapping_add((32u32 - top.leading_zeros()).as(usize))
 }
 
@@ -330,7 +360,10 @@ where
         .greater => {},
     }
     if b.len() == 1usize {
-        let d = b.get(0usize) match { v? => v, null => 0u32 };
+        let d = b.get(0usize) match {
+            v? => v,
+            null => 0u32,
+        }
         let (q, rem_u32) = div_rem_limbs_u32(a, d)!;
         var r = Vec<u32, .A = A, .allocator = alloc>.new();
         if rem_u32 != 0u32 {
@@ -346,7 +379,10 @@ where
     while bi > 0usize {
         bi = bi.wrapping_sub(1usize);
         shl1_add_bit_in_place(r.ref, get_bit_at(a, bi))!;
-        let ge = cmp_limbs(r.ref, b) match { .less => false, _ => true };
+        let ge = cmp_limbs(r.ref, b) match {
+            .less => false,
+            _ => true,
+        }
         if ge {
             r = sub_limbs_ge(r.ref, b)!;
             set_bit_in_place(q.ref, bi)!;

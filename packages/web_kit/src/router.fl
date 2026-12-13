@@ -4,8 +4,7 @@
     first-child/next-sibling indices so lookup performs 0 heap allocations and
     returns zero-copy `:param` / `*wildcard` spans directly into the request path.
 -}
-use builtin.math.{bit_and, bit_or};
-use builtin.mem.raw_read;
+use builtin.math.{bit_and, bit_or}
 use http_wire.Method;
 use std.collections.Vec;
 use std.prelude.*;
@@ -65,17 +64,30 @@ pub struct RouteMatch {
 derive Clone, Copy for RouteMatch;
 
 impl RouteMatch {
-    pub pure fn handler_id(self) -> usize { self.handler_id }
-    pub pure fn param_count(self) -> usize { self.param_count }
+    pub pure fn handler_id(self) -> usize {
+        self.handler_id
+    }
+
+    pub pure fn param_count(self) -> usize {
+        self.param_count
+    }
 
     pub fn param_str(*self, path: str, idx: usize) -> &path str {
         if idx >= self.param_count.* {
             return "";
         }
-        if idx == 0usize { return self.p0.*.slice_of(path); }
-        if idx == 1usize { return self.p1.*.slice_of(path); }
-        if idx == 2usize { return self.p2.*.slice_of(path); }
-        if idx == 3usize { return self.p3.*.slice_of(path); }
+        if idx == 0usize {
+            return self.p0.*.slice_of(path);
+        }
+        if idx == 1usize {
+            return self.p1.*.slice_of(path);
+        }
+        if idx == 2usize {
+            return self.p2.*.slice_of(path);
+        }
+        if idx == 3usize {
+            return self.p3.*.slice_of(path);
+        }
         ""
     }
 }
@@ -87,6 +99,7 @@ struct RadixNode {
     is_wildcard: bool,
     first_child: usize,
     next_sibling: usize,
+
     -- Per-method handler table (GET=0, POST=1, PUT=2, DELETE=3, OTHER=4)
     handlers: Array<usize, 5>,
 }
@@ -105,15 +118,15 @@ fn empty_handlers() -> Array<usize, 5> {
     [NO_HANDLER, NO_HANDLER, NO_HANDLER, NO_HANDLER, NO_HANDLER]
 }
 
-fn bytes_equal_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
+unsafe fn bytes_equal_raw(a: *u8, b: *u8, len: usize) -> bool {
     var i: usize = 0usize;
     while i < len {
-        let ba = unsafe { raw_read(u8, a_addr.wrapping_add(i)) };
-        let bb = unsafe { raw_read(u8, b_addr.wrapping_add(i)) };
+        let ba = a.read_padding(i, u8);
+        let bb = b.read_padding(i, u8);
         if ba != bb {
             return false;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     true
 }
@@ -121,30 +134,31 @@ fn bytes_equal_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
 fn next_segment(path: str, pos: usize) -> Tuple<usize, usize, usize> {
     let n = path.len();
     var p = pos;
-    let base = unsafe { path.ptr().addr() };
-    while p < n and unsafe { raw_read(u8, base.wrapping_add(p)) } == 47u8 {
-        p = p.wrapping_add(1usize);
+    let base = path.ptr();
+    while p < n and unsafe { base.read_padding(p, u8) } == 47u8 {
+        p += 1usize;
     }
     let start = p;
     while p < n {
-        let b = unsafe { raw_read(u8, base.wrapping_add(p)) };
-        if b == 47u8 or b == 63u8 { -- '/' or '?'
+        let b = unsafe { base.read_padding(p, u8) }
+        if b == 47u8 or b == 63u8 {
+            -- '/' or '?'
             break;
         }
-        p = p.wrapping_add(1usize);
+        p += 1usize;
     }
     (start, p, p)
 }
 
 fn strip_query_end(path: str) -> usize {
     let n = path.len();
-    let base = unsafe { path.ptr().addr() };
+    let base = path.ptr();
     var i: usize = 0usize;
     while i < n {
-        if unsafe { raw_read(u8, base.wrapping_add(i)) } == 63u8 {
+        if unsafe { base.read_padding(i, u8) } == 63u8 {
             return i;
         }
-        i = i.wrapping_add(1usize);
+        i += 1usize;
     }
     n
 }
@@ -157,40 +171,35 @@ pub struct RadixRouter {
 impl RadixRouter {
     pub fn new() -> Self {
         var nodes = Vec<RadixNode>.new();
-        nodes.push(RadixNode {
-            seg_start: 0usize,
-            seg_len: 0usize,
-            is_param: false,
-            is_wildcard: false,
-            first_child: NO_NODE,
-            next_sibling: NO_NODE,
-            handlers: empty_handlers(),
-        })! { _ => builtin.control.runtime_abort() };
-        RadixRouter {
-            nodes: nodes,
-            seg_buf: Vec<u8>.new(),
+        nodes
+            .push(
+                RadixNode {
+                    seg_start: 0usize,
+                    seg_len: 0usize,
+                    is_param: false,
+                    is_wildcard: false,
+                    first_child: NO_NODE,
+                    next_sibling: NO_NODE,
+                    handlers: empty_handlers(),
+                },
+            )! {
+            _ => builtin.control.runtime_abort(),
         }
+        RadixRouter { nodes: nodes, seg_buf: Vec<u8>.new() }
     }
 
-    fn alloc_segment(*self, src_addr: usize, len: usize) -> usize {
+    fn alloc_segment(*self, src: *u8, len: usize) -> usize {
         let start = self.seg_buf.len();
-        var i: usize = 0usize;
-        while i < len {
-            let b = unsafe { raw_read(u8, src_addr.wrapping_add(i)) };
-            self.seg_buf.push(b)! { _ => builtin.control.runtime_abort() };
-            i = i.wrapping_add(1usize);
+        if len > 0usize {
+            let sl = unsafe { builtin.Slice<u8>.from_raw_parts(src.addr(), len) }
+            self.seg_buf.extend_from_slice(sl)! {
+                _ => builtin.control.runtime_abort(),
+            };
         }
         start
     }
 
-    fn find_or_insert_child(
-        *self,
-        parent: usize,
-        seg_addr: usize,
-        seg_len: usize,
-        is_param: bool,
-        is_wildcard: bool,
-    ) -> usize {
+    fn find_or_insert_child(*self, parent: usize, seg: *u8, seg_len: usize, is_param: bool, is_wildcard: bool) -> usize {
         var cur = self.nodes[parent].first_child.*;
         while cur != NO_NODE {
             let matched = if is_wildcard {
@@ -201,39 +210,37 @@ impl RadixRouter {
                 not self.nodes[cur].is_param.*
                     and not self.nodes[cur].is_wildcard.*
                     and self.nodes[cur].seg_len.* == seg_len
-                    and bytes_equal_raw(
-                        unsafe { self.seg_buf.as_ptr().addr() }.wrapping_add(self.nodes[cur].seg_start.*),
-                        seg_addr,
-                        seg_len,
-                    )
-            };
+                    and unsafe { bytes_equal_raw(self.seg_buf.as_ptr().padding_add(self.nodes[cur].seg_start.*), seg, seg_len) }
+            }
             if matched {
                 return cur;
             }
             cur = self.nodes[cur].next_sibling.*;
         }
-        let s_start = if is_param or is_wildcard {
-            0usize
-        } else {
-            self.alloc_segment(seg_addr, seg_len)
-        };
+        let s_start = if is_param or is_wildcard { 0usize } else { self.alloc_segment(seg, seg_len) }
         let new_id = self.nodes.len();
         let old_first = self.nodes[parent].first_child.*;
-        self.nodes.push(RadixNode {
-            seg_start: s_start,
-            seg_len: seg_len,
-            is_param: is_param,
-            is_wildcard: is_wildcard,
-            first_child: NO_NODE,
-            next_sibling: old_first,
-            handlers: empty_handlers(),
-        })! { _ => builtin.control.runtime_abort() };
+        self
+            .nodes
+            .push(
+                RadixNode {
+                    seg_start: s_start,
+                    seg_len: seg_len,
+                    is_param: is_param,
+                    is_wildcard: is_wildcard,
+                    first_child: NO_NODE,
+                    next_sibling: old_first,
+                    handlers: empty_handlers(),
+                },
+            )! {
+            _ => builtin.control.runtime_abort(),
+        }
         self.nodes[parent].first_child.* = new_id;
         new_id
     }
 
     pub fn add_route(*self, method: Method, pattern: str, handler_id: usize) {
-        let base = unsafe { pattern.ptr().addr() };
+        let base = pattern.ptr();
         let end = strip_query_end(pattern);
         var node: usize = 0usize;
         var pos: usize = 0usize;
@@ -243,10 +250,10 @@ impl RadixRouter {
             if s >= e {
                 break;
             }
-            let first_b = unsafe { raw_read(u8, base.wrapping_add(s)) };
+            let first_b = unsafe { base.read_padding(s, u8) }
             let is_param = first_b == 58u8;    -- ':'
             let is_wild = first_b == 42u8;     -- '*'
-            node = self.find_or_insert_child(node, base.wrapping_add(s), e - s, is_param, is_wild);
+            node = self.find_or_insert_child(node, unsafe { base.padding_add(s) }, e - s, is_param, is_wild);
             if is_wild {
                 break;
             }
@@ -256,7 +263,7 @@ impl RadixRouter {
     }
 
     pub fn match_path(*self, method: Method, path: str) -> ?RouteMatch {
-        let base = unsafe { path.ptr().addr() };
+        let base = path.ptr();
         let end = strip_query_end(path);
         var node: usize = 0usize;
         var pos: usize = 0usize;
@@ -273,7 +280,7 @@ impl RadixRouter {
                 break;
             }
             let slen = e - s;
-            let saddr = base.wrapping_add(s);
+            let sptr = unsafe { base.padding_add(s) }
 
             -- Priority order: static exact match > `:param` > `*wildcard`.
             var exact_id = NO_NODE;
@@ -286,8 +293,8 @@ impl RadixRouter {
                 } else if self.nodes[cur].is_param.* {
                     param_id = cur;
                 } else if self.nodes[cur].seg_len.* == slen {
-                    let seg_addr = unsafe { self.seg_buf.as_ptr().addr() }.wrapping_add(self.nodes[cur].seg_start.*);
-                    if bytes_equal_raw(seg_addr, saddr, slen) {
+                    let seg_ptr = unsafe { self.seg_buf.as_ptr().padding_add(self.nodes[cur].seg_start.*) }
+                    if unsafe { bytes_equal_raw(seg_ptr, sptr, slen) } {
                         exact_id = cur;
                         break;
                     }
@@ -298,20 +305,34 @@ impl RadixRouter {
             if exact_id != NO_NODE {
                 node = exact_id;
             } else if param_id != NO_NODE {
-                let sp = ParamSpan { start: s, end: e };
-                if pcount == 0usize { p0 = sp; }
-                else if pcount == 1usize { p1 = sp; }
-                else if pcount == 2usize { p2 = sp; }
-                else if pcount == 3usize { p3 = sp; }
-                if pcount < 4usize { pcount += 1usize; }
+                let sp = ParamSpan { start: s, end: e }
+                if pcount == 0usize {
+                    p0 = sp;
+                } else if pcount == 1usize {
+                    p1 = sp;
+                } else if pcount == 2usize {
+                    p2 = sp;
+                } else if pcount == 3usize {
+                    p3 = sp;
+                }
+                if pcount < 4usize {
+                    pcount += 1usize;
+                }
                 node = param_id;
             } else if wild_id != NO_NODE {
-                let sp = ParamSpan { start: s, end: end };
-                if pcount == 0usize { p0 = sp; }
-                else if pcount == 1usize { p1 = sp; }
-                else if pcount == 2usize { p2 = sp; }
-                else if pcount == 3usize { p3 = sp; }
-                if pcount < 4usize { pcount += 1usize; }
+                let sp = ParamSpan { start: s, end: end }
+                if pcount == 0usize {
+                    p0 = sp;
+                } else if pcount == 1usize {
+                    p1 = sp;
+                } else if pcount == 2usize {
+                    p2 = sp;
+                } else if pcount == 3usize {
+                    p3 = sp;
+                }
+                if pcount < 4usize {
+                    pcount += 1usize;
+                }
                 node = wild_id;
                 break;
             } else {
@@ -323,13 +344,6 @@ impl RadixRouter {
         if h == NO_HANDLER {
             return null;
         }
-        RouteMatch {
-            handler_id: h,
-            param_count: pcount,
-            p0: p0,
-            p1: p1,
-            p2: p2,
-            p3: p3,
-        }
+        RouteMatch { handler_id: h, param_count: pcount, p0: p0, p1: p1, p2: p2, p3: p3 }
     }
 }

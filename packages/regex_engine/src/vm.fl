@@ -160,9 +160,7 @@ fn next_prefix(text: str, pos: usize, prefix: Slice<u8>) -> ?usize {
     return pos while prefix.len() == 0;
 
     -- The SIMD scanner borrows both nonempty buffers for their exact lengths.
-    let address = unsafe { builtin.mem.ptr_addr(text.ptr()) }
-    let needle = unsafe { builtin.mem.ptr_addr(prefix.ptr()) }
-    find_literal_simd(address, text.len(), pos, needle, prefix.len())
+    find_literal_simd(text.ptr(), text.len(), pos, prefix.ptr(), prefix.len())
 }
 
 pub fn pike_search_raw(

@@ -87,10 +87,10 @@ impl DeltaReader {
         return error CompressErr.CorruptStream while self.pos.* != self.input.len();
     }
 
-    unsafe fn write_le(*self, dst: usize) -> !CompressErr void {
+    unsafe fn write_le(*self, dst: *u8) -> !CompressErr void {
         for i in 0usize..self.count.* {
             let value = self.next_value()!;
-            builtin.mem.raw_write_unaligned(dst.wrapping_add(i * 8usize), value'bitvec.as(u64));
+            dst.write_padding(i * 8usize, value'bitvec.as(u64), .aligned = false);
         }
         self.finish()
     }
@@ -107,13 +107,13 @@ where
     push_varint_u64(count.as(u64), out.ref)!;
     return out while count == 0usize;
 
-    let base = values.ref.as_addr();
-    var prev = unsafe { builtin.mem.raw_read(i64, base) }
+    let base = values.ref.as_ptr();
+    var prev = unsafe { base.read_ptr() }
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 
     var i: usize = 1usize;
     while i < count {
-        let cur = unsafe { builtin.mem.raw_read(i64, base.wrapping_add(i.wrapping_shl(3u32))) }
+        let cur = unsafe { base.read_padding(i.wrapping_shl(3u32), i64) }
         push_varint_u64(zigzag_encode(cur.wrapping_sub(prev)), out.ref)!;
         prev = cur;
         i = i.wrapping_add(1usize);
@@ -134,13 +134,13 @@ where
     push_varint_u64(count.as(u64), out.ref)!;
     return out while count == 0usize;
 
-    let in_addr = input.ref.as_addr();
-    var prev = unsafe { raw_read_u64_le(in_addr, 0usize) }'bitvec.as(i64);
+    let in_ptr = input.ref.as_ptr();
+    var prev = unsafe { raw_read_u64_le(in_ptr, 0usize) }'bitvec.as(i64);
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 
     var i: usize = 1usize;
     while i < count {
-        let cur = unsafe { raw_read_u64_le(in_addr, i.wrapping_shl(3u32)) }'bitvec.as(i64);
+        let cur = unsafe { raw_read_u64_le(in_ptr, i.wrapping_shl(3u32)) }'bitvec.as(i64);
         push_varint_u64(zigzag_encode(cur.wrapping_sub(prev)), out.ref)!;
         prev = cur;
         i = i.wrapping_add(1usize);
@@ -225,7 +225,7 @@ where
     let total = reader.count.checked_mul(8usize).ok_or(CompressErr.BufferTooSmall)!;
     var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(total)!;
     unsafe {
-        reader.ref.write_le(out.ref.as_addr())!;
+        reader.ref.write_le(out.ref.as_ptr())!;
         out.ref.set_len(total);
     }
     out
@@ -236,7 +236,7 @@ impl Decompress<.delta_varint> for DeltaVarintCodec {
         var reader = DeltaReader.new(input, self.max_elements.*)!;
         return error CompressErr.BufferTooSmall while reader.count > output.len() / 8usize;
         unsafe {
-            reader.ref.write_le(output.ref.as_addr())!;
+            reader.ref.write_le(output.ref.as_ptr())!;
         }
         let written = reader.count * 8usize;
         (input.len(), written, CompressStatus.finished)
