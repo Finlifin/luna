@@ -1,0 +1,46 @@
+use args.ArgSpan;
+use cli.CliErr;
+use std.prelude.*;
+
+const DASH: u8 = 0x2Du8;
+
+enum ArgTokenKind {
+    double_dash,
+    long_opt,
+    short_opt,
+    word,
+}
+
+derive Copy, Clone, Eq for ArgTokenKind;
+
+impl ArgTokenKind {
+    fn classify(token: Slice<u8>, after_double_dash: bool) -> Self {
+        return Self.word while after_double_dash or token.len() < 2usize;
+        return Self.word while token[0usize].* != DASH;
+        return Self.short_opt while token[1usize].* != DASH;
+        if token.len() == 2usize { Self.double_dash } else { Self.long_opt }
+    }
+}
+
+fn token_bytes(bytes: Slice<u8>, span: ?ArgSpan) -> &bytes !CliErr Slice<u8> {
+    let bounds? = span else { return error CliErr.InvalidValue; }
+    bytes.ref.slice(bounds.start, bounds.end).ok_or(CliErr.InvalidValue)
+}
+
+test cli_token_boundary_and_terminator {
+    let text: Array<u8, 3usize> = [DASH, DASH, 0x76u8];
+    let bytes = text.ref.as_slice();
+    assumes token_bytes(bytes, null) matches error .InvalidValue;
+    assumes token_bytes(bytes, ArgSpan { start: 2usize, end: 1usize }) matches error .InvalidValue;
+    assumes token_bytes(bytes, ArgSpan { start: 0usize, end: 4usize }) matches error .InvalidValue;
+    let dash = token_bytes(bytes, ArgSpan { start: 0usize, end: 1usize }).unwrap();
+    let stop = token_bytes(bytes, ArgSpan { start: 0usize, end: 2usize }).unwrap();
+    let short = token_bytes(bytes, ArgSpan { start: 1usize, end: 3usize }).unwrap();
+    assumes ArgTokenKind.classify(Slice<u8>.empty(), false) matches .word;
+    assumes ArgTokenKind.classify(dash, false) matches .word;
+    assumes ArgTokenKind.classify(stop, false) matches .double_dash;
+    assumes ArgTokenKind.classify(short, false) matches .short_opt;
+    assumes ArgTokenKind.classify(bytes, false) matches .long_opt;
+    assumes ArgTokenKind.classify(stop, true) matches .word;
+    assumes ArgTokenKind.classify(bytes, true) matches .word;
+}

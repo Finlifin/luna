@@ -3,7 +3,6 @@
     parser, typed `ArgValue` decoders, and aligned `--help` renderer built
     atop `lang.flurry.cli`.
 -}
-
 use args;
 use help;
 use matched;
@@ -11,7 +10,12 @@ use parse_cmd;
 use parse_flags;
 use schema;
 use tests;
+use token;
 
+pub use args.{ArgSpan, ArgvList}
+pub use help.{render_help, render_help_string}
+pub use matched.{ArgBinding, CommandMatch, ParsedMatches}
+pub use parse_cmd.{parse_argv, parse_cmdline, try_parse_argv, try_parse_cmdline}
 pub use schema.{
     ArgSpec,
     CliBool,
@@ -24,8 +28,4 @@ pub use schema.{
     parse_bool_strict,
     parse_i64_strict,
     parse_u64_strict,
-};
-pub use args.{ArgSpan, ArgvList};
-pub use matched.{ArgBinding, CommandMatch, ParsedMatches};
-pub use parse_cmd.{parse_argv, parse_cmdline};
-pub use help.{render_help, render_help_string};
+}
