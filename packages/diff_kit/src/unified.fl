@@ -203,19 +203,25 @@ where
         new_s,
     )!;
 
-    -- If final line is equal in content but differs in trailing newline, split into delete + insert.
-    let ops_len0 = ops.ref.len();
-    if ops_len0 > 0 and old_nl != new_nl {
-        let last_op = ops.ref.get(ops_len0 - 1) match { v? => v, null => EditOp.delete(0) };
-        last_op match {
-            .equal(oi, ni) => {
-                if oi + 1 == old_cnt and ni + 1 == new_cnt {
-                    let _ = ops.ref.pop();
-                    ops.ref.push(EditOp.delete(oi))!;
-                    ops.ref.push(EditOp.insert(ni))!;
+    {-
+        Myers compares line contents without LF. An equal line can also
+        become terminal when following lines are deleted, or stop being
+        terminal on insertion. Compare terminators at both matched indices.
+    -}
+    if not old_nl or not new_nl {
+        for i in 0usize..ops.len() {
+            if ops[i].* is .equal(oi, ni) do {
+                let left = oi + 1usize == old_cnt and not old_nl;
+                let right = ni + 1usize == new_cnt and not new_nl;
+                if left != right {
+                    ops[i].* = EditOp.delete(oi);
+                    let inserted = ops.insert(i + 1usize, EditOp.insert(ni))!;
+                    assumes inserted;
+
+                    -- At least one side is exhausted, so no later equal is possible.
+                    break;
                 }
-            },
-            _ => {},
+            }
         }
     }
 
