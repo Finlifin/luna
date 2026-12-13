@@ -1,17 +1,22 @@
+use datetime.{Calendar, CivilDate, CivilTime, ComptimeCalendar, DateTimeErr, Weekday}
 use std.prelude.*;
-use datetime.{Calendar, CivilDate, CivilTime, ComptimeCalendar, DateTimeErr, Weekday};
 
 {-
     Proleptic Gregorian calendar engine powered by Howard Hinnant's O(1)
-    branchless `days_from_civil` and `civil_from_days` algorithms, plus
+    `days_from_civil` and `civil_from_days` algorithms, plus
     ordinal day-of-year and ISO-8601 week-date conversions.
 -}
-
 pub const NANOS_PER_SECOND: i128 = 1000000000i128;
 pub const SECONDS_PER_MINUTE: i64 = 60i64;
 pub const SECONDS_PER_HOUR: i64 = 3600i64;
 pub const SECONDS_PER_DAY: i64 = 86400i64;
 pub const NANOS_PER_DAY: i128 = 86400000000000i128;
+
+-- First and last Unix days representable by CivilDate's i32 year.
+const FIRST_DAY: i64 = -784353015833i64;
+const LAST_DAY: i64 = 784351576776i64;
+const DAYS_PER_ERA: i64 = 146097i64;
+const UNIX_EPOCH_OFFSET: i64 = 719468i64;
 
 pub struct GregorianCalendar {}
 
@@ -23,17 +28,11 @@ pub struct IsoWeek {
 }
 
 impl IsoWeek {
-    pub pure fn new(year: i32, week: u8) -> Self {
-        IsoWeek { year: year, week: week }
-    }
+    pub pure fn new(year: i32, week: u8) -> Self = IsoWeek { year: year, week: week }
 
-    pub pure fn year(self) -> i32 {
-        self.year
-    }
+    pub pure fn year(self) -> i32 = self.year;
 
-    pub pure fn week(self) -> u8 {
-        self.week
-    }
+    pub pure fn week(self) -> u8 = self.week;
 }
 
 derive Copy, Clone, Eq, Debug for IsoWeek;
@@ -43,65 +42,43 @@ pub pure fn is_leap_year_gregorian(year: i32) -> bool {
 }
 
 pub pure fn days_in_month_gregorian(year: i32, month: u8) -> !DateTimeErr u8 {
-    if month < 1u8 or month > 12u8 {
-        return error DateTimeErr.InvalidDate;
+    month match {
+        2u8 => if is_leap_year_gregorian(year) { 29u8 } else { 28u8 },
+        4u8 or 6u8 or 9u8 or 11u8 => 30u8,
+        1u8 or 3u8 or 5u8 or 7u8 or 8u8 or 10u8 or 12u8 => 31u8,
+        _ => return error DateTimeErr.InvalidDate,
     }
-    if month == 2u8 {
-        return if is_leap_year_gregorian(year) { 29u8 } else { 28u8 };
-    }
-    -- Branchless Gregorian month-length formula: 31 for {1,3,5,7,8,10,12}, 30 for {4,6,9,11}.
-    let flip: u8 = if month >= 8u8 { 1u8 } else { 0u8 };
-    30u8 + ((month + flip) % 2)
 }
 
 pub pure fn is_valid_civil_date(date: CivilDate) -> bool {
     let dim = days_in_month_gregorian(date.year(), date.month())! {
         _ => return false,
-    };
+    }
     date.day() >= 1u8 and date.day() <= dim
 }
 
 pub pure fn is_valid_civil_time(time: CivilTime) -> bool {
-    time.hour() <= 23u8
-        and time.minute() <= 59u8
-        and time.second() <= 59u8
-        and time.nanosecond() < 1000000000u32
+    time.hour() <= 23u8 and time.minute() <= 59u8 and time.second() <= 59u8 and time.nanosecond() < 1000000000u32
 }
 
 pub pure fn make_civil_date(year: i32, month: u8, day: u8) -> !DateTimeErr CivilDate {
-    let date = CivilDate { year: year, month: month, day: day };
-    if not is_valid_civil_date(date) {
-        return error DateTimeErr.InvalidDate;
-    }
+    let date = CivilDate { year: year, month: month, day: day }
+    return error DateTimeErr.InvalidDate while not is_valid_civil_date(date);
     date
 }
 
-pub pure fn make_civil_time(
-    hour: u8,
-    minute: u8,
-    second: u8,
-    .nanosecond: u32 = 0u32,
-) -> !DateTimeErr CivilTime {
-    let time = CivilTime {
-        hour: hour,
-        minute: minute,
-        second: second,
-        nanosecond: nanosecond,
-    };
-    if not is_valid_civil_time(time) {
-        return error DateTimeErr.InvalidTime;
-    }
+pub pure fn make_civil_time(hour: u8, minute: u8, second: u8, .nanosecond: u32 = 0u32) -> !DateTimeErr CivilTime {
+    let time = CivilTime { hour: hour, minute: minute, second: second, nanosecond: nanosecond }
+    return error DateTimeErr.InvalidTime while not is_valid_civil_time(time);
     time
 }
 
 {-
     Howard Hinnant's O(1) civil-to-days algorithm relative to 1970-01-01 (day 0).
-    Supports arbitrarily distant negative (pre-1970 / BCE) and positive dates.
+    March starts each computational year, with the leap day at its end.
 -}
 pub pure fn days_from_civil(date: CivilDate) -> !DateTimeErr i64 {
-    if not is_valid_civil_date(date) {
-        return error DateTimeErr.InvalidDate;
-    }
+    return error DateTimeErr.InvalidDate while not is_valid_civil_date(date);
     let y0: i64 = date.year().as(i64);
     let m: i64 = date.month().as(i64);
     let d: i64 = date.day().as(i64);
@@ -111,7 +88,7 @@ pub pure fn days_from_civil(date: CivilDate) -> !DateTimeErr i64 {
     let mp: i64 = m + (if m > 2 { -3 } else { 9 });
     let doy: i64 = (153 * mp + 2) / 5 + d - 1;
     let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    era * DAYS_PER_ERA + doe - UNIX_EPOCH_OFFSET
 }
 
 {-
@@ -119,60 +96,36 @@ pub pure fn days_from_civil(date: CivilDate) -> !DateTimeErr i64 {
     back into a proleptic Gregorian `CivilDate`.
 -}
 pub pure fn civil_from_days(epoch_days: i64) -> !DateTimeErr CivilDate {
-    -- Guard against i64 overflow when shifting by 719468 and dividing into eras.
-    if epoch_days < -784353015833 or epoch_days > 784351576777 {
-        return error DateTimeErr.Overflow;
-    }
-    let z: i64 = epoch_days + 719468;
-    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe: i64 = z - era * 146097;
-    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    return error DateTimeErr.Overflow while epoch_days < FIRST_DAY or epoch_days > LAST_DAY;
+    let z: i64 = epoch_days + UNIX_EPOCH_OFFSET;
+    let era: i64 = (if z >= 0 { z } else { z - (DAYS_PER_ERA - 1) }) / DAYS_PER_ERA;
+    let doe: i64 = z - era * DAYS_PER_ERA;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / (DAYS_PER_ERA - 1)) / 365;
     let y: i64 = yoe + era * 400;
     let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp: i64 = (5 * doy + 2) / 153;
     let d: i64 = doy - (153 * mp + 2) / 5 + 1;
     let m: i64 = mp + (if mp < 10 { 3 } else { -9 });
     let year_i64: i64 = y + (if m <= 2 { 1 } else { 0 });
-    if year_i64 < -2147483648 or year_i64 > 2147483647 {
-        return error DateTimeErr.Overflow;
-    }
-    CivilDate {
-        year: year_i64'bitvec[0..32].as(i32),
-        month: m'bitvec[0..8].as(u8),
-        day: d'bitvec[0..8].as(u8),
-    }
+    CivilDate { year: year_i64.as(i32), month: m.as(u8), day: d.as(u8) }
 }
 
 {- Maps days since Unix epoch (1970-01-01 = Thursday) to `Weekday`. -}
 pub pure fn weekday_from_epoch_days(epoch_days: i64) -> Weekday {
-    let raw = (epoch_days % 7 + 10) % 7;
-    if raw == 0i64 { return Weekday.monday; }
-    if raw == 1i64 { return Weekday.tuesday; }
-    if raw == 2i64 { return Weekday.wednesday; }
-    if raw == 3i64 { return Weekday.thursday; }
-    if raw == 4i64 { return Weekday.friday; }
-    if raw == 5i64 { return Weekday.saturday; }
-    Weekday.sunday
+    ((epoch_days % 7 + 10) % 7) match {
+        0i64 => Weekday.monday,
+        1i64 => Weekday.tuesday,
+        2i64 => Weekday.wednesday,
+        3i64 => Weekday.thursday,
+        4i64 => Weekday.friday,
+        5i64 => Weekday.saturday,
+        _ => Weekday.sunday,
+    }
 }
 
 pub pure fn weekday_of_date(date: CivilDate) -> !DateTimeErr Weekday {
     let days = days_from_civil(date)!;
     weekday_from_epoch_days(days)
-}
-
-pure fn month_cumulative_days(month: u8) -> u16 {
-    if month == 1u8 { return 0u16; }
-    if month == 2u8 { return 31u16; }
-    if month == 3u8 { return 59u16; }
-    if month == 4u8 { return 90u16; }
-    if month == 5u8 { return 120u16; }
-    if month == 6u8 { return 151u16; }
-    if month == 7u8 { return 181u16; }
-    if month == 8u8 { return 212u16; }
-    if month == 9u8 { return 243u16; }
-    if month == 10u8 { return 273u16; }
-    if month == 11u8 { return 304u16; }
-    334u16
 }
 
 pub pure fn days_in_year(year: i32) -> u16 {
@@ -181,22 +134,20 @@ pub pure fn days_in_year(year: i32) -> u16 {
 
 {- Returns the 1-based ordinal day within the year (`1..=365` or `1..=366`). -}
 pub pure fn ordinal_day(date: CivilDate) -> !DateTimeErr u16 {
-    if not is_valid_civil_date(date) {
-        return error DateTimeErr.InvalidDate;
-    }
-    let leap_extra: u16 = if date.month() > 2u8 and is_leap_year_gregorian(date.year()) {
-        1u16
-    } else {
-        0u16
-    };
-    month_cumulative_days(date.month()) + leap_extra + date.day().as(u16)
+    return error DateTimeErr.InvalidDate while not is_valid_civil_date(date);
+    let day = date.day().as(u16);
+    let month = date.month().as(u16);
+    return day while month == 1u16;
+    return 31u16 + day while month == 2u16;
+
+    -- March through December use the same five-month cycles as days_from_civil.
+    let jan_feb = if is_leap_year_gregorian(date.year()) { 60u16 } else { 59u16 }
+    jan_feb + (153u16 * (month - 3u16) + 2u16) / 5u16 + day
 }
 
 pub pure fn date_from_ordinal(year: i32, ordinal: u16) -> !DateTimeErr CivilDate {
     let max_days = days_in_year(year);
-    if ordinal < 1u16 or ordinal > max_days {
-        return error DateTimeErr.InvalidDate;
-    }
+    return error DateTimeErr.InvalidDate while ordinal < 1u16 or ordinal > max_days;
     let jan1_days = days_from_civil(CivilDate { year: year, month: 1u8, day: 1u8 })!;
     civil_from_days(jan1_days + (ordinal - 1u16).as(i64))
 }
@@ -206,13 +157,13 @@ pub pure fn date_from_ordinal(year: i32, ordinal: u16) -> !DateTimeErr CivilDate
     A year has 53 ISO weeks iff Jan 1 is Thursday, or (leap year and Jan 1 is Wednesday).
 -}
 pub pure fn iso_weeks_in_year(year: i32) -> !DateTimeErr u8 {
-    let jan1 = CivilDate { year: year, month: 1u8, day: 1u8 };
+    let jan1 = CivilDate { year: year, month: 1u8, day: 1u8 }
     let wd = weekday_of_date(jan1)!;
     let is_long = wd match {
         .thursday => true,
         .wednesday => is_leap_year_gregorian(year),
         _ => false,
-    };
+    }
     if is_long { 53u8 } else { 52u8 }
 }
 
@@ -224,93 +175,42 @@ pub pure fn iso_week(date: CivilDate) -> !DateTimeErr IsoWeek {
     let raw_week: i32 = (doy.as(i32) - dow + 10) / 7;
     let year = date.year();
     if raw_week < 1i32 {
-        let prev_year = year - 1i32;
+        let prev_year? = year.checked_sub(1i32) else { return error DateTimeErr.Overflow; }
         let prev_weeks = iso_weeks_in_year(prev_year)!;
-        return IsoWeek { year: prev_year, week: prev_weeks };
+        return IsoWeek.new(prev_year, prev_weeks);
     }
     let this_weeks = iso_weeks_in_year(year)!;
     if raw_week > this_weeks.as(i32) {
-        return IsoWeek { year: year + 1i32, week: 1u8 };
+        let next_year? = year.checked_add(1i32) else { return error DateTimeErr.Overflow; }
+        return IsoWeek.new(next_year, 1u8);
     }
-    IsoWeek { year: year, week: raw_week'bitvec[0..8].as(u8) }
+    IsoWeek.new(year, raw_week.as(u8))
 }
 
 impl GregorianCalendar {
-    pub pure fn new() -> Self {
-        GregorianCalendar {}
-    }
+    pub pure fn new() -> Self = GregorianCalendar {}
 
-    pub fn is_leap_year(*self, year: i32) -> bool {
-        let _ = self;
-        is_leap_year_gregorian(year)
-    }
+    pub fn ordinal_day(*self, date: CivilDate) -> !DateTimeErr u16 = calendar.ordinal_day(date);
 
-    pub fn days_in_month(*self, year: i32, month: u8) -> !DateTimeErr u8 {
-        let _ = self;
-        days_in_month_gregorian(year, month)
-    }
-
-    pub fn to_epoch_days(*self, date: CivilDate) -> !DateTimeErr i64 {
-        let _ = self;
-        days_from_civil(date)
-    }
-
-    pub fn from_epoch_days(*self, epoch_days: i64) -> !DateTimeErr CivilDate {
-        let _ = self;
-        civil_from_days(epoch_days)
-    }
-
-    pub fn weekday_of(*self, date: CivilDate) -> !DateTimeErr Weekday {
-        let _ = self;
-        weekday_of_date(date)
-    }
-
-    pub fn ordinal_day(*self, date: CivilDate) -> !DateTimeErr u16 {
-        let _ = self;
-        calendar.ordinal_day(date)
-    }
-
-    pub fn iso_week(*self, date: CivilDate) -> !DateTimeErr IsoWeek {
-        let _ = self;
-        calendar.iso_week(date)
-    }
+    pub fn iso_week(*self, date: CivilDate) -> !DateTimeErr IsoWeek = calendar.iso_week(date);
 
     pub fn add_days(*self, date: CivilDate, delta_days: i64) -> !DateTimeErr CivilDate {
-        let _ = self;
         let days = days_from_civil(date)!;
-        let shifted = days.checked_add(delta_days) match {
-            v? => v,
-            null => return error DateTimeErr.Overflow,
-        };
+        let shifted? = days.checked_add(delta_days) else { return error DateTimeErr.Overflow; }
         civil_from_days(shifted)
     }
 }
 
 impl Calendar<.gregorian> for GregorianCalendar {
-    fn to_epoch_days(*self, date: CivilDate) -> !DateTimeErr i64 {
-        let _ = self;
-        days_from_civil(date)
-    }
+    fn to_epoch_days(*self, date: CivilDate) -> !DateTimeErr i64 = days_from_civil(date);
 
-    fn from_epoch_days(*self, epoch_days: i64) -> !DateTimeErr CivilDate {
-        let _ = self;
-        civil_from_days(epoch_days)
-    }
+    fn from_epoch_days(*self, epoch_days: i64) -> !DateTimeErr CivilDate = civil_from_days(epoch_days);
 
-    fn days_in_month(*self, year: i32, month: u8) -> !DateTimeErr u8 {
-        let _ = self;
-        days_in_month_gregorian(year, month)
-    }
+    fn days_in_month(*self, year: i32, month: u8) -> !DateTimeErr u8 = days_in_month_gregorian(year, month);
 
-    fn is_leap_year(*self, year: i32) -> bool {
-        let _ = self;
-        is_leap_year_gregorian(year)
-    }
+    fn is_leap_year(*self, year: i32) -> bool = is_leap_year_gregorian(year);
 
-    fn weekday_of(*self, date: CivilDate) -> !DateTimeErr Weekday {
-        let _ = self;
-        weekday_of_date(date)
-    }
+    fn weekday_of(*self, date: CivilDate) -> !DateTimeErr Weekday = weekday_of_date(date);
 }
 
 pure comptime fn ct_is_leap_year(year: i32) -> bool {
@@ -318,20 +218,17 @@ pure comptime fn ct_is_leap_year(year: i32) -> bool {
 }
 
 pure comptime fn ct_days_in_month(year: i32, month: u8) -> !DateTimeErr u8 {
-    if month < 1 or month > 12 {
-        return error DateTimeErr.InvalidDate;
+    month match {
+        2u8 => if ct_is_leap_year(year) { 29u8 } else { 28u8 },
+        4u8 or 6u8 or 9u8 or 11u8 => 30u8,
+        1u8 or 3u8 or 5u8 or 7u8 or 8u8 or 10u8 or 12u8 => 31u8,
+        _ => return error DateTimeErr.InvalidDate,
     }
-    if month == 2 {
-        return if ct_is_leap_year(year) { 29 } else { 28 };
-    }
-    30 + ((month + month / 8) % 2)
 }
 
 pure comptime fn ct_days_from_civil(date: CivilDate) -> !DateTimeErr i64 {
     let dim = ct_days_in_month(date.year, date.month)!;
-    if date.day < 1 or date.day > dim {
-        return error DateTimeErr.InvalidDate;
-    }
+    return error DateTimeErr.InvalidDate while date.day < 1 or date.day > dim;
     let y0: i64 = date.year.as(i64);
     let m: i64 = date.month.as(i64);
     let d: i64 = date.day.as(i64);
@@ -341,68 +238,68 @@ pure comptime fn ct_days_from_civil(date: CivilDate) -> !DateTimeErr i64 {
     let mp: i64 = m + (if m > 2 { -3 } else { 9 });
     let doy: i64 = (153 * mp + 2) / 5 + d - 1;
     let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    era * DAYS_PER_ERA + doe - UNIX_EPOCH_OFFSET
 }
 
 pure comptime fn ct_civil_from_days(epoch_days: i64) -> !DateTimeErr CivilDate {
-    if epoch_days < -784353015833 or epoch_days > 784351576777 {
-        return error DateTimeErr.Overflow;
-    }
-    let z: i64 = epoch_days + 719468;
-    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe: i64 = z - era * 146097;
-    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    return error DateTimeErr.Overflow while epoch_days < FIRST_DAY or epoch_days > LAST_DAY;
+    let z: i64 = epoch_days + UNIX_EPOCH_OFFSET;
+    let era: i64 = (if z >= 0 { z } else { z - (DAYS_PER_ERA - 1) }) / DAYS_PER_ERA;
+    let doe: i64 = z - era * DAYS_PER_ERA;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / (DAYS_PER_ERA - 1)) / 365;
     let y: i64 = yoe + era * 400;
     let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp: i64 = (5 * doy + 2) / 153;
     let d: i64 = doy - (153 * mp + 2) / 5 + 1;
     let m: i64 = mp + (if mp < 10 { 3 } else { -9 });
     let year_i64: i64 = y + (if m <= 2 { 1 } else { 0 });
-    if year_i64 < -2147483648 or year_i64 > 2147483647 {
-        return error DateTimeErr.Overflow;
-    }
-    CivilDate {
-        year: year_i64'bitvec[0..32].as(i32),
-        month: m'bitvec[0..8].as(u8),
-        day: d'bitvec[0..8].as(u8),
-    }
+    CivilDate { year: year_i64.as(i32), month: m.as(u8), day: d.as(u8) }
 }
 
 pure comptime fn ct_weekday_of(date: CivilDate) -> !DateTimeErr Weekday {
     let days = ct_days_from_civil(date)!;
-    let raw = (days % 7 + 10) % 7;
-    if raw == 0i64 { return Weekday.monday; }
-    if raw == 1i64 { return Weekday.tuesday; }
-    if raw == 2i64 { return Weekday.wednesday; }
-    if raw == 3i64 { return Weekday.thursday; }
-    if raw == 4i64 { return Weekday.friday; }
-    if raw == 5i64 { return Weekday.saturday; }
-    Weekday.sunday
+    ((days % 7 + 10) % 7) match {
+        0i64 => Weekday.monday,
+        1i64 => Weekday.tuesday,
+        2i64 => Weekday.wednesday,
+        3i64 => Weekday.thursday,
+        4i64 => Weekday.friday,
+        5i64 => Weekday.saturday,
+        _ => Weekday.sunday,
+    }
 }
 
 comptime impl ComptimeCalendar<.gregorian> for GregorianCalendar {
-    comptime fn to_epoch_days(self, date: CivilDate) -> !DateTimeErr i64 {
-        let _ = self;
-        ct_days_from_civil(date)
-    }
+    comptime fn to_epoch_days(self, date: CivilDate) -> !DateTimeErr i64 = ct_days_from_civil(date);
 
-    comptime fn from_epoch_days(self, epoch_days: i64) -> !DateTimeErr CivilDate {
-        let _ = self;
-        ct_civil_from_days(epoch_days)
-    }
+    comptime fn from_epoch_days(self, epoch_days: i64) -> !DateTimeErr CivilDate = ct_civil_from_days(epoch_days);
 
-    comptime fn days_in_month(self, year: i32, month: u8) -> !DateTimeErr u8 {
-        let _ = self;
-        ct_days_in_month(year, month)
-    }
+    comptime fn days_in_month(self, year: i32, month: u8) -> !DateTimeErr u8 = ct_days_in_month(year, month);
 
-    comptime fn is_leap_year(self, year: i32) -> bool {
-        let _ = self;
-        ct_is_leap_year(year)
-    }
+    comptime fn is_leap_year(self, year: i32) -> bool = ct_is_leap_year(year);
 
-    comptime fn weekday_of(self, date: CivilDate) -> !DateTimeErr Weekday {
-        let _ = self;
-        ct_weekday_of(date)
+    comptime fn weekday_of(self, date: CivilDate) -> !DateTimeErr Weekday = ct_weekday_of(date);
+}
+
+test gregorian_ordinal_roundtrip {
+    for year in 1999i32..2001i32 {
+        for ordinal in 1u16..=days_in_year(year) {
+            let date = date_from_ordinal(year, ordinal).unwrap();
+            assumes ordinal_day(date).unwrap() == ordinal;
+        }
     }
+}
+
+test gregorian_civil_range_and_iso_rollover {
+    let first = CivilDate { year: i32.MIN, month: 1u8, day: 1u8 }
+    let last = CivilDate { year: i32.MAX, month: 12u8, day: 31u8 }
+    let cal = GregorianCalendar.new();
+    assumes civil_from_days(days_from_civil(first).unwrap()).unwrap() == first;
+    assumes civil_from_days(days_from_civil(last).unwrap()).unwrap() == last;
+    assumes cal.ref.add_days(first, -1i64) matches error .Overflow;
+    assumes cal.ref.add_days(last, 1i64) matches error .Overflow;
+    assumes cal.ref.add_days(last, i64.MAX) matches error .Overflow;
+    assumes iso_week(last) matches error .Overflow;
+    assumes days_in_month_gregorian(2000i32, 0u8) matches error .InvalidDate;
+    assumes days_in_month_gregorian(2000i32, 13u8) matches error .InvalidDate;
 }
