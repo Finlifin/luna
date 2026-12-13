@@ -4084,6 +4084,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     && canon_name == "stack_pool_exit"
                     && inputs.len() == 1
                 {
+                    if let Some(IirInstView::Local(local)) = ctx.unit.inst_view(inputs[0]) {
+                        self.emit_osdc_clear_drop_live(ctx, local, None);
+                    }
                     let prev_pool = self.emit_inst(ctx, inputs[0])?;
                     let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                     let exec_ctx = ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty));
@@ -8254,6 +8257,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Option<(LocalIdx, Option<u32>, Option<LocalIdx>, RawOsdcDropKind)> {
         let view = unit.inst_view(inst)?;
         match view {
+            IirInstView::Intrinsic { family, inputs, .. }
+                if family == DeclId(0x4249_4C54) && inputs.len() == 1 =>
+            {
+                let IirInstView::Local(local) = unit.inst_view(inputs[0])? else {
+                    return None;
+                };
+                unit.locals
+                    .get(local.index())?
+                    .flags
+                    .contains(body_ir::LocalFlags::STACK_POOL_GUARD)
+                    .then_some((local, None, None, RawOsdcDropKind::RestoreStackPool))
+            }
             IirInstView::DropCall {
                 local,
                 drop_glue_idx,
@@ -8629,6 +8644,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
 
             let kind = match raw.kind {
+                RawOsdcDropKind::RestoreStackPool => OsdcDropKind::RestoreStackPool,
                 RawOsdcDropKind::DropCall { drop_glue_idx } => {
                     let env_sources =
                         build_env_sources(drop_glue_idx, Some(raw.local), &mut intern_frame_local);
@@ -8816,7 +8832,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.sink.position_at_end(entry);
         let frame_ptr = self.sink.fn_param(f, 0);
         let live_state = self.sink.fn_param(f, 1);
-        let _root_ctx = self.sink.fn_param(f, 2);
+        let root_ctx = self.sink.fn_param(f, 2);
 
         // Iterate in reverse creation order -> strict LIFO destruction!
         for item in thunk.items.iter().rev() {
@@ -8879,6 +8895,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let slot_ptr = self.sink.build_load(ptr_ty, slot_gep, "osdc_slot_ptr");
 
             match &item.kind {
+                OsdcDropKind::RestoreStackPool => {
+                    let prev = self.sink.build_load(ptr_ty, slot_ptr, "osdc_prev_pool");
+                    let swap =
+                        self.declare_runtime_fn("flurry_cont_swap_pool", &[ptr_ty, ptr_ty], ptr_ty);
+                    self.sink
+                        .build_call(swap, &[root_ctx, prev], ptr_ty, "osdc_restored_pool");
+                }
                 OsdcDropKind::DropCall {
                     drop_glue_idx,
                     env_sources,
@@ -9511,6 +9534,7 @@ enum OsdcEnvSource {
 
 #[derive(Clone, Debug)]
 enum RawOsdcDropKind {
+    RestoreStackPool,
     DropCall {
         drop_glue_idx: u32,
     },
@@ -9534,6 +9558,7 @@ struct RawOsdcDropEntry {
 
 #[derive(Clone, Debug)]
 enum OsdcDropKind {
+    RestoreStackPool,
     DropCall {
         drop_glue_idx: u32,
         env_sources: Vec<OsdcEnvSource>,

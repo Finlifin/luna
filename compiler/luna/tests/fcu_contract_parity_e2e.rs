@@ -319,6 +319,41 @@ fn build_and_run_ok(tag: &str, source: &str) -> Output {
     out
 }
 
+#[test]
+fn foreign_abi_rejects_effect_evidence_before_erasure() {
+    assert_rejects_semantic(
+        "foreign_effect_row",
+        r#"
+effect sample() -> i32;
+^attrs.abi(.c)
+pub fn exported() -> #sample i32 { sample()# }
+fn main() -> i32 { exported()# { sample() => 13i32, } }
+"#,
+        &["requires an empty effect row"],
+    );
+    assert_rejects_semantic(
+        "foreign_effect_type",
+        r#"
+effect sample() -> i32;
+pub fn install(f: ^attrs.abi(.c) fn() -> #sample i32) {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["requires an empty effect row"],
+    );
+    build_and_run_ok(
+        "foreign_handled_row",
+        r#"
+effect sample() -> i32;
+fn inner() -> #sample i32 { sample()# }
+^attrs.abi(.c)
+pub fn exported(x: i32) -> i32 {
+    inner()# { sample() => x, }
+}
+fn main() -> i32 { exported(13i32) - 13i32 }
+"#,
+    );
+}
+
 /// Create a two-package workspace (`base` + `app` depending on `base` and `std`)
 /// and return the path to `app/` for `check_path_fcu`.
 fn make_two_package_case(tag: &str, base_lib: &str, app_main: &str) -> (TempCase, PathBuf) {

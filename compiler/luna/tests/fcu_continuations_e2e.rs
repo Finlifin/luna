@@ -2037,3 +2037,67 @@ pub fn main() -> i32 {
 
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}
+
+#[test]
+fn pool_guard_restores_before_drop_on_local_and_nonlocal_exit() {
+    use luna::fcu_driver::emit_artifact_path_fcu;
+    use luna::host::fcu_codegen::SingleModuleArtifact;
+    let proj = TempFcuProject::new(
+        "pool-guard",
+        r#"
+use std.runtime.BoundedStackPool;
+
+fn main() -> i32 {
+    var pool = BoundedStackPool<65536>.new(1)! { _ => return 1i32 };
+    let n = (if true {
+        return 7i32;
+    } else { 0i32 }).use(pool);
+    n
+}
+"#,
+    );
+    let options = || FcuBuildOptions {
+        opt_level: OptimizationLevel::O0,
+        lto_mode: LtoMode::None,
+        jobs: 1,
+        verify_modules: true,
+        ..FcuBuildOptions::default()
+    };
+    let ir = String::from_utf8(
+        emit_artifact_path_fcu(
+            &proj.entry_file(),
+            &TempFcuProject::sysroot(),
+            &proj.cache_dir,
+            options(),
+            SingleModuleArtifact::LlvmIr,
+        )
+        .expect("valid pool cleanup IR"),
+    )
+    .unwrap();
+    let body = ir
+        .split_once("sp_prev = call ptr @flurry_cont_swap_pool")
+        .expect("install pool")
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let early = body
+        .split_once("ret i32 7")
+        .expect("early exit")
+        .0
+        .rsplit("\n\n")
+        .next()
+        .unwrap();
+    let restore = early
+        .find("call ptr @flurry_cont_swap_pool")
+        .expect("restore on return");
+    let drop = early.find("drop_glue").expect("drop pool");
+    assert!(restore < drop, "{early}");
+    assert_eq!(
+        body.matches("call ptr @flurry_cont_swap_pool").count(),
+        2,
+        "{body}"
+    );
+    proj.build("pool_exit", options());
+    assert_exit_code(&proj.run("pool_exit"), 7, "early return");
+}

@@ -8052,7 +8052,6 @@ fn elaborate_handler_application_expr(
                 elab.body
                     .emit_function_instance(rel_bridge_fn, pool_arg_slice, ptr_u8_ty, range);
             let enter_sym = elab.intern_sym("stack_pool_enter");
-            let exit_sym = elab.intern_sym("stack_pool_exit");
             let prev_pool_e = elab.body.emit_intrinsic(
                 DeclId(0x4249_4C54),
                 enter_sym.0,
@@ -8063,7 +8062,9 @@ fn elaborate_handler_application_expr(
             );
             let prev_loc = elab.alloc_local(
                 ptr_u8_ty,
-                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                LocalSlotFlags::IMMUTABLE
+                    | LocalSlotFlags::SYNTHETIC
+                    | LocalSlotFlags::STACK_POOL_GUARD,
                 u32::MAX,
                 OptSymId::NONE,
             );
@@ -8074,40 +8075,11 @@ fn elaborate_handler_application_expr(
                 range,
             );
             let (comp_e, comp_ty) = elaborate_expr(exec, elab, file, comp_expr, expected)?;
-            let prev_val = elab.body.emit_local(prev_loc, ptr_u8_ty, range);
-            let exit_e = elab.body.emit_intrinsic(
-                DeclId(0x4249_4C54),
-                exit_sym.0,
-                None,
-                &[prev_val],
-                TypeRef::from_closed(TermId::VOID),
-                range,
-            );
-            if comp_ty.core == TermId::VOID || comp_ty.core == TermId::NEVER {
-                let unit_e = elab
-                    .body
-                    .emit_unit(TypeRef::from_closed(TermId::VOID), range);
-                let blk = elab.body.emit_block(
-                    &[p_let, prev_let, comp_e, exit_e],
-                    unit_e,
-                    comp_ty,
-                    range,
-                );
-                return Ok((blk, comp_ty));
-            }
-            let res_loc = elab.alloc_local(
-                comp_ty,
-                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-                u32::MAX,
-                OptSymId::NONE,
-            );
-            let res_let =
-                elab.body
-                    .emit_let(res_loc, comp_e, TypeRef::from_closed(TermId::VOID), range);
-            let res_val = elab.body.emit_local(res_loc, comp_ty, range);
-            let blk =
-                elab.body
-                    .emit_block(&[p_let, prev_let, res_let, exit_e], res_val, comp_ty, range);
+            // The guard owns restoration, including on non-local exits. Keep
+            // the computation as the block result so it runs before cleanup.
+            let blk = elab
+                .body
+                .emit_block(&[p_let, prev_let], comp_e, comp_ty, range);
             return Ok((blk, comp_ty));
         }
     }

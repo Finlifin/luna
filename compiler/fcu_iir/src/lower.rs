@@ -1695,6 +1695,26 @@ impl<'a> UnitLowerer<'a> {
         span: SourceRange,
     ) -> (IirId, OptTermId, Option<u32>) {
         match site.action {
+            CleanupActionKind::RestoreStackPool => {
+                let prev = self.unit.push_inst(
+                    IirOp::Local,
+                    site.local.0 as u64,
+                    TypeRef::from_closed(TermId::TY_PTR_U8),
+                    span,
+                );
+                let sym = self.fcu.pool.intern_sym(self.tid, "stack_pool_exit");
+                let extra = self.unit.extra.len() as u32;
+                self.unit
+                    .extra
+                    .extend_from_slice(&[0x4249_4C54, sym.0, TermId::VOID.0, 1, prev.0]);
+                let restore = self.unit.push_inst(
+                    IirOp::Intrinsic,
+                    pack_flags24(0, 0, extra),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (restore, OptTermId::NONE, None)
+            }
             CleanupActionKind::DropTraitObject => {
                 let iface = DeclId(site.payload);
                 let drop_id = self.unit.push_inst(
@@ -1886,6 +1906,7 @@ impl<'a> UnitLowerer<'a> {
                         | CleanupActionKind::ConditionalDrop
                         | CleanupActionKind::DropPartialField
                         | CleanupActionKind::ScopeExitDrop
+                        | CleanupActionKind::RestoreStackPool
                         | CleanupActionKind::Release
                         | CleanupActionKind::DropTraitObject
                         | CleanupActionKind::SwitchVariant
