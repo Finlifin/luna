@@ -1,32 +1,27 @@
-use std.prelude.*;
 use builtin.fmt.ByteWriter;
+use schema.{CommandNode, CommandSpec, OwnedArgSpec}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
 use std.string.String;
-use args.{ok_alloc, some_alloc, str_raw_addr};
-use schema.{CommandNode, CommandSpec, OwnedArgSpec};
 
 {-
     Aligned auto-help and usage documentation renderer for `CommandSpec`.
-    Streams via bulk `write_raw_bytes` and splits each help section into a
-    focused helper (max indent <= 4).
 -}
-
 const SPACES_64: str = "                                                                ";
 
 fn write_spaces(count: usize, out: *W) -> !W.Err void where W :- ByteWriter {
-    let base = str_raw_addr(SPACES_64);
     var rem = count;
-    while rem > 0usize {
-        let chunk = if rem > 64usize { 64usize } else { rem };
-        unsafe { out.write_raw_bytes(base, chunk)!; }
-        rem = rem.wrapping_sub(chunk);
+    while rem >= SPACES_64.len() {
+        out.write_str(SPACES_64)!;
+        rem -= SPACES_64.len();
+    }
+    if rem > 0usize {
+        out.write_str(SPACES_64.slice(0u64, rem.as(u64)).unwrap())!;
     }
 }
 
-fn option_signature_width(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
-) -> usize
+fn option_signature_width(arg: *OwnedArgSpec<.A = A, .allocator = alloc>) -> usize
 where
     A: Type,
     requires A :- Allocator,
@@ -34,22 +29,19 @@ where
 {
     var w: usize = 0usize;
     if arg.short_name.* matches _? {
-        w = w.wrapping_add(if arg.has_long.* { 4usize } else { 2usize });
+        w += if arg.has_long.* { 4usize } else { 2usize }
     }
     if arg.has_long.* {
-        w = w.wrapping_add(2usize).wrapping_add(arg.long_name.len());
+        w = w + 2usize + arg.long_name.len();
     }
     if arg.takes_value.* {
-        let vlen = if arg.value_name.len() > 0usize { arg.value_name.len() } else { 5usize };
-        w = w.wrapping_add(3usize).wrapping_add(vlen);
+        let vlen = if arg.value_name.len() > 0usize { arg.value_name.len() } else { 5usize }
+        w = w + 3usize + vlen;
     }
     w
 }
 
-fn write_option_signature(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
-    out: *W,
-) -> !W.Err void
+fn write_option_signature(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, out: *W) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,
@@ -72,7 +64,7 @@ where
     }
     if arg.takes_value.* {
         out.write_str(" <")!;
-        let vn = if arg.value_name.len() > 0usize { arg.value_name.as_str() } else { "VALUE" };
+        let vn = if arg.value_name.len() > 0usize { arg.value_name.as_str() } else { "VALUE" }
         out.write_str(vn)!;
         out.write_byte(62u8)!;
     }
@@ -114,24 +106,20 @@ where
 {
     var chain = Vec<usize, .A = A, .allocator = alloc>.new();
     var cur: ?usize = node_idx;
-    while true {
-        let idx = cur match { v? => v, null => break };
-        chain.ref.push(idx)!;
-        cur = cmd_spec.nodes.with_ref(idx, |n| n.parent_idx.*) match { opt? => opt, null => null };
+    while cur is idx? do {
+        let node? = cmd_spec.nodes.get_ref(idx) else { return error AllocErr.InvalidLayout; }
+        return error AllocErr.InvalidLayout while chain.ref.len() >= cmd_spec.nodes.len();
+        chain.ref.try_push(idx)!;
+        cur = node.parent_idx.*;
     }
-    var i = chain.ref.len();
     var first = true;
-    while i > 0usize {
-        i = i.wrapping_sub(1usize);
-        let idx = chain.ref.get(i) match { v? => v, null => break };
+    while chain.ref.pop() is idx? do {
+        let node? = cmd_spec.nodes.get_ref(idx) else { return error AllocErr.InvalidLayout; }
         if not first {
             out.write_byte(32u8)!;
         }
         first = false;
-        let err = cmd_spec.nodes.with_ref(idx, |n| {
-            out.write_str(n.name.as_str()) match { _! => ok_alloc(), error e => e }
-        }) match { opt? => opt, null => null };
-        err match { e? => return error e, null => {} }
+        out.write_str(node.name.as_str())!;
     }
 }
 
@@ -159,21 +147,20 @@ where
     var opt_max_w: usize = 13usize;
     var pos_max_w: usize = 4usize;
 
-    var ai: usize = 0usize;
-    while ai < arg_count {
-        let is_pos = node.args.with_ref(ai, |a| a.is_positional()) match { v? => v, null => false };
-        if is_pos {
-            pos_count = pos_count.wrapping_add(1usize);
-            let w = node.args.with_ref(ai, |a| a.value_name.len().wrapping_add(2usize)) match {
-                v? => v,
-                null => 0usize,
-            };
-            if w > pos_max_w { pos_max_w = w; }
+    for i in 0usize..arg_count {
+        let arg? = node.args.get_ref(i) else { builtin.control.runtime_abort(); }
+        if arg.is_positional() {
+            pos_count += 1usize;
+            let width = arg.value_name.len() + 2usize;
+            if width > pos_max_w {
+                pos_max_w = width;
+            }
         } else {
-            let w = node.args.with_ref(ai, |a| option_signature_width(a)) match { v? => v, null => 0usize };
-            if w > opt_max_w { opt_max_w = w; }
+            let width = option_signature_width(arg);
+            if width > opt_max_w {
+                opt_max_w = width;
+            }
         }
-        ai = ai.wrapping_add(1usize);
     }
 
     HelpLayoutMetrics {
@@ -188,34 +175,7 @@ where
     }
 }
 
-fn measure_help_layout(
-    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
-    node_idx: usize,
-) -> HelpLayoutMetrics
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    cmd_spec.nodes.with_ref(node_idx, |node| measure_node_layout(node)) match {
-        m? => m,
-        null => HelpLayoutMetrics {
-            has_about: false,
-            has_version: false,
-            arg_count: 0usize,
-            child_count: 0usize,
-            sub_required: false,
-            pos_count: 0usize,
-            opt_max_w: 13usize,
-            pos_max_w: 4usize,
-        },
-    }
-}
-
-fn write_usage_positional(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+fn write_usage_positional(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -232,11 +192,7 @@ where
     out.write_str(if arg.required.* { ">" } else { "]" })
 }
 
-fn write_positional_row(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
-    pos_max_w: usize,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+fn write_positional_row(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, pos_max_w: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -245,8 +201,8 @@ where
     if not arg.is_positional() {
         return;
     }
-    let sig_w = arg.value_name.len().wrapping_add(2usize);
-    let pad = if pos_max_w >= sig_w { pos_max_w.wrapping_sub(sig_w).wrapping_add(2usize) } else { 2usize };
+    let sig_w = arg.value_name.len() + 2usize;
+    let pad = if pos_max_w >= sig_w { pos_max_w - sig_w + 2usize } else { 2usize }
     out.write_str("  <")!;
     out.write_str(arg.value_name.as_str())!;
     out.write_byte(62u8)!;
@@ -255,11 +211,7 @@ where
     write_arg_annotations(arg, false, out)
 }
 
-fn write_option_row(
-    arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
-    opt_max_w: usize,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+fn write_option_row(arg: *OwnedArgSpec<.A = A, .allocator = alloc>, opt_max_w: usize, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -269,7 +221,7 @@ where
         return;
     }
     let sig_w = option_signature_width(arg);
-    let pad = if opt_max_w >= sig_w { opt_max_w.wrapping_sub(sig_w).wrapping_add(2usize) } else { 2usize };
+    let pad = if opt_max_w >= sig_w { opt_max_w - sig_w + 2usize } else { 2usize }
     out.write_str("  ")!;
     write_option_signature(arg, out)!;
     write_spaces(pad, out)!;
@@ -290,34 +242,22 @@ where
 {
     out.write_str("\nCommands:\n")!;
     var cmd_max_w: usize = 4usize;
-    var ci: usize = 0usize;
-    while ci < child_count {
-        let cidx = cmd_spec.nodes.with_ref(node_idx, |n| n.children.get(ci)) match {
-            opt? => opt match { v? => v, null => break },
-            null => break,
-        };
-        let cw = cmd_spec.nodes.with_ref(cidx, |c| c.name.len()) match { v? => v, null => 0usize };
-        if cw > cmd_max_w { cmd_max_w = cw; }
-        ci = ci.wrapping_add(1usize);
+    let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
+    for i in 0usize..child_count {
+        let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
+        let child? = cmd_spec.nodes.get_ref(idx) else { return error AllocErr.InvalidLayout; }
+        if child.name.len() > cmd_max_w {
+            cmd_max_w = child.name.len();
+        }
     }
-
-    var sj: usize = 0usize;
-    while sj < child_count {
-        let cidx = cmd_spec.nodes.with_ref(node_idx, |n| n.children.get(sj)) match {
-            opt? => opt match { v? => v, null => break },
-            null => break,
-        };
-        let err = cmd_spec.nodes.with_ref(cidx, |c| {
-            let cw = c.name.len();
-            let pad = if cmd_max_w >= cw { cmd_max_w.wrapping_sub(cw).wrapping_add(2usize) } else { 2usize };
-            out.write_str("  ") match { _! => {}, error e => return some_alloc(e) }
-            out.write_str(c.name.as_str()) match { _! => {}, error e => return some_alloc(e) }
-            write_spaces(pad, out) match { _! => {}, error e => return some_alloc(e) }
-            out.write_str(c.about.as_str()) match { _! => {}, error e => return some_alloc(e) }
-            out.write_byte(10u8) match { _! => ok_alloc(), error e => some_alloc(e) }
-        }) match { opt? => opt, null => ok_alloc() };
-        err match { e? => return error e, null => {} }
-        sj = sj.wrapping_add(1usize);
+    for i in 0usize..child_count {
+        let idx? = node.children.get(i) else { return error AllocErr.InvalidLayout; }
+        let child? = cmd_spec.nodes.get_ref(idx) else { return error AllocErr.InvalidLayout; }
+        out.write_str("  ")!;
+        out.write_str(child.name.as_str())!;
+        write_spaces(cmd_max_w - child.name.len() + 2usize, out)!;
+        out.write_str(child.about.as_str())!;
+        out.write_byte(10u8)!;
     }
 }
 
@@ -331,88 +271,47 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let m = measure_help_layout(cmd_spec, node_idx);
-
-    -- Header: `<name> <version>` + optional description
+    let node? = cmd_spec.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
+    let m = measure_node_layout(node);
     write_command_path_buf(cmd_spec, node_idx, out)!;
     if m.has_version {
         out.write_byte(32u8)!;
-        let err = cmd_spec.nodes.with_ref(node_idx, |n| {
-            out.write_str(n.version.as_str()) match { _! => ok_alloc(), error e => e }
-        }) match { opt? => opt, null => null };
-        err match { e? => return error e, null => {} }
+        out.write_str(node.version.as_str())!;
     }
     out.write_byte(10u8)!;
-
     if m.has_about {
-        let err = cmd_spec.nodes.with_ref(node_idx, |n| {
-            out.write_str(n.about.as_str()) match { _! => ok_alloc(), error e => e }
-        }) match { opt? => opt, null => null };
-        err match { e? => return error e, null => {} }
+        out.write_str(node.about.as_str())!;
         out.write_byte(10u8)!;
     }
-    out.write_byte(10u8)!;
-
-    -- Usage line
-    out.write_str("Usage: ")!;
+    out.write_str("\nUsage: ")!;
     write_command_path_buf(cmd_spec, node_idx, out)!;
     out.write_str(" [OPTIONS]")!;
-
-    if m.pos_count > 0usize {
-        var ai: usize = 0usize;
-        while ai < m.arg_count {
-            let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-                node.args.with_ref(ai, |a| write_usage_positional(a, out) match { _! => ok_alloc(), error e => e }) match {
-                    opt? => opt,
-                    null => null,
-                }
-            }) match { opt? => opt, null => null };
-            err match { e? => return error e, null => {} }
-            ai = ai.wrapping_add(1usize);
-        }
+    for i in 0usize..m.arg_count {
+        let arg? = node.args.get_ref(i) else { return error AllocErr.InvalidLayout; }
+        write_usage_positional(arg, out)!;
     }
-
     if m.child_count > 0usize {
         out.write_str(if m.sub_required { " <COMMAND>" } else { " [COMMAND]" })!;
     }
     out.write_byte(10u8)!;
-
-    -- Arguments section
     if m.pos_count > 0usize {
         out.write_str("\nArguments:\n")!;
-        var ai: usize = 0usize;
-        while ai < m.arg_count {
-            let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-                node.args.with_ref(ai, |a| write_positional_row(a, m.pos_max_w, out) match { _! => ok_alloc(), error e => e }) match {
-                    opt? => opt,
-                    null => null,
-                }
-            }) match { opt? => opt, null => null };
-            err match { e? => return error e, null => {} }
-            ai = ai.wrapping_add(1usize);
+        for i in 0usize..m.arg_count {
+            let arg? = node.args.get_ref(i) else { return error AllocErr.InvalidLayout; }
+            write_positional_row(arg, m.pos_max_w, out)!;
         }
     }
-
-    -- Options section
     out.write_str("\nOptions:\n")!;
-    var oi: usize = 0usize;
-    while oi < m.arg_count {
-        let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-            node.args.with_ref(oi, |a| write_option_row(a, m.opt_max_w, out) match { _! => ok_alloc(), error e => e }) match {
-                opt? => opt,
-                null => null,
-            }
-        }) match { opt? => opt, null => null };
-        err match { e? => return error e, null => {} }
-        oi = oi.wrapping_add(1usize);
+    for i in 0usize..m.arg_count {
+        let arg? = node.args.get_ref(i) else { return error AllocErr.InvalidLayout; }
+        write_option_row(arg, m.opt_max_w, out)!;
     }
-
     out.write_str("  -h, --help")!;
-    write_spaces(m.opt_max_w.wrapping_sub(10usize).wrapping_add(2usize), out)!;
+    write_spaces(m.opt_max_w - 10usize + 2usize, out)!;
     out.write_str("Print help\n")!;
     if m.has_version {
         out.write_str("  -V, --version")!;
-        write_spaces(m.opt_max_w.wrapping_sub(13usize).wrapping_add(2usize), out)!;
+        write_spaces(m.opt_max_w - 13usize + 2usize, out)!;
         out.write_str("Print version\n")!;
     }
 
@@ -421,28 +320,15 @@ where
     }
 }
 
-pub fn render_help(
-    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
-    out: *W,
-    .node_idx: usize = 0usize,
-) -> ![AllocErr, W.Err] void
+pub fn render_help(cmd_spec: *CommandSpec<.A = A, .allocator = alloc>, out: *W, .node_idx: usize = 0usize) -> ![AllocErr, W.Err] void
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
 {
-    var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
-    render_help_into_vec(cmd_spec, buf.ref, node_idx)!;
-    let len = buf.ref.len();
-    if len == 0usize {
-        return;
-    }
-    let slice = buf.ref.as_slice();
-    unsafe {
-        let src = builtin.mem.ptr_addr(slice.as_ptr());
-        out.write_raw_bytes(src, len)
-    }
+    let text = render_help_string(cmd_spec, .node_idx = node_idx)!;
+    out.write_str(text.ref.as_str())
 }
 
 pub fn render_help_string(
@@ -457,6 +343,6 @@ where
     var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
     render_help_into_vec(cmd_spec, buf.ref, node_idx)!;
     String<.A = A, .allocator = alloc>.from_utf8(buf)! {
-        _ => String<.A = A, .allocator = alloc>.new(),
+        _ => builtin.control.runtime_abort(),
     }
 }

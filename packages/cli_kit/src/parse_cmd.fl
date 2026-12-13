@@ -1,7 +1,7 @@
 use args.{ArgvList, string_from_bytes}
 use cli.CliErr;
 use matched.{CommandMatch, ParsedMatches}
-use parse_flags.{clone_node_name, finalize_level, find_positional_arg, handle_long_option, handle_short_cluster, record_arg_occurrence_bytes}
+use parse_flags;
 use schema.CommandSpec;
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, is_default_allocator}
@@ -35,7 +35,8 @@ where
     requires VA :- Allocator,
     quote valloc: lift *VA,
 {
-    let root_name = clone_node_name(cmd_spec, 0usize)!;
+    let root? = cmd_spec.nodes.get_ref(0usize) else { return error CliErr.InvalidValue; }
+    let root_name = root.name.try_clone()!;
     var levels = Vec<CommandMatch<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
     var cur_node: usize = 0usize;
     var cur_match = CommandMatch<.A = A, .allocator = alloc>.new_owned(0usize, root_name);
@@ -43,7 +44,8 @@ where
     var cur_pos_count: usize = 0usize;
 
     let raw_buf = argv.storage_bytes();
-    let argc = argv.len();
+    let spans = argv.spans.as_slice();
+    let argc = spans.len();
     var idx: usize = 0usize;
     while idx < argc {
         let tok = token_bytes(raw_buf, argv.span_at(idx))!;
@@ -52,8 +54,8 @@ where
             .double_dash => {
                 after_double_dash = true;
             },
-            .long_opt => handle_long_option(cmd_spec, cur_node, tok, argv, raw_buf, idx.ref, argc, cur_match.ref)!,
-            .short_opt => handle_short_cluster(cmd_spec, cur_node, tok, argv, raw_buf, idx.ref, argc, cur_match.ref)!,
+            .long_opt => cmd_spec.handle_long_option(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref)!,
+            .short_opt => cmd_spec.handle_short_cluster(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref)!,
             .word => {},
         }
 
@@ -63,7 +65,7 @@ where
 
         let child = if after_double_dash { null } else { cmd_spec.find_subcommand_bytes(cur_node, tok) }
         if child is child_idx? do {
-            finalize_level(cmd_spec, cur_node, cur_match.ref)!;
+            cmd_spec.finalize_level(cur_node, cur_match.ref)!;
             levels.ref.try_push(cur_match)!;
             let name = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
             cur_node = child_idx;
@@ -74,15 +76,15 @@ where
 
         let value = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
         cur_match.ref.positionals.try_push(value)!;
-        if find_positional_arg(cmd_spec, cur_node, cur_pos_count) is meta? do {
-            record_arg_occurrence_bytes(cmd_spec, cur_node, meta, tok, cur_match.ref)!;
+        if cmd_spec.find_positional_arg(cur_node, cur_pos_count) is meta? do {
+            cmd_spec.record_arg_occurrence_bytes(cur_node, meta, tok, cur_match.ref)!;
         }
         cur_pos_count += 1usize;
     }
 
     let node? = cmd_spec.nodes.get_ref(cur_node) else { return error CliErr.InvalidValue; }
     return error CliErr.MissingSubcommand while node.subcommand_required.*;
-    finalize_level(cmd_spec, cur_node, cur_match.ref)!;
+    cmd_spec.finalize_level(cur_node, cur_match.ref)!;
     levels.ref.try_push(cur_match)!;
     ParsedMatches<.A = A, .allocator = alloc> { levels: levels }
 }
@@ -99,7 +101,7 @@ where
     requires VA :- Allocator,
     quote valloc: lift *VA,
 {
-    deliver_parse<alloc>(try_parse_argv(cmd_spec, argv))
+    deliver_parse<alloc>(try_parse_argv<A, alloc, VA, valloc>(cmd_spec, argv))
 }
 
 {-
@@ -116,7 +118,7 @@ where
     quote alloc: lift *A,
 {
     let argv = ArgvList<.A = A, .allocator = alloc>.from_cmdline(cmdline)!;
-    try_parse_argv(cmd_spec, argv.ref)
+    try_parse_argv<A, alloc, A, alloc>(cmd_spec, argv.ref)
 }
 
 pub fn parse_cmdline(
@@ -128,5 +130,5 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    deliver_parse<alloc>(try_parse_cmdline(cmd_spec, cmdline))
+    deliver_parse<alloc>(try_parse_cmdline<A, alloc>(cmd_spec, cmdline))
 }

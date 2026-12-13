@@ -2,7 +2,7 @@ use args.ArgvList;
 use cli.{ArgDescriptor, ArgValue, CliErr}
 use help.render_help_string;
 use parse_cmd.{parse_argv, parse_cmdline}
-use schema.{ArgSpec, CliBool, CliI64, CliU64, CommandSpec}
+use schema.{ArgSpec, CliBool, CliI64, CliU64, CommandSpec, parse_i64_strict, parse_u64_strict}
 use std.mem.{AllocErr, ArenaAllocator}
 use std.prelude.*;
 
@@ -368,4 +368,38 @@ test cli_terminator_suppresses_subcommand_dispatch {
     assumes parsed.ref.active_positional_equals(1usize, "run");
     assumes parsed.ref.active_positional_equals(2usize, "--help");
     assumes parsed.ref.active_positional_equals(3usize, "--");
+}
+
+test cli_checked_numbers_and_command_indices {
+    assumes parse_i64_strict("-9223372036854775808").unwrap() == -9223372036854775807i64 - 1i64;
+    assumes parse_u64_strict("18446744073709551615").unwrap() == 18446744073709551615u64;
+    assumes parse_i64_strict("+9223372036854775808") matches error .InvalidValue;
+    assumes parse_i64_strict("-9223372036854775809") matches error .InvalidValue;
+    assumes parse_u64_strict("18446744073709551616") matches error .InvalidValue;
+    assumes parse_u64_strict("+1") matches error .InvalidValue;
+    assumes parse_i64_strict("-") matches error .InvalidValue;
+    let cmd = CommandSpec.new("tool").unwrap();
+    assumes cmd.ref.add_subcommand("lost", .parent_idx = 1usize) matches error .InvalidLayout;
+    assumes cmd.ref.add_arg_to(1usize, ArgSpec.flag("bad", .short = 'b')) matches error .InvalidLayout;
+    assumes cmd.ref.node_count() == 1usize;
+    assumes cmd.ref.add_subcommand("ok").unwrap() == 1usize;
+    assumes render_help_string(cmd.ref, .node_idx = 1usize).unwrap().ref.contains("Usage: tool ok");
+}
+
+test cli_quoted_utf8_and_distinct_argument_allocator {
+    let cmd = CommandSpec.new("tool").unwrap();
+    let arena = ArenaAllocator.new();
+    let args = ArgvList<.A = ArenaAllocator, .allocator = arena.ref>.from_cmdline("'' '中文 字符' a\\ b ab\"cd\"")! {
+        _ => {
+            assumes false;
+            return;
+        },
+    }
+    let parsed = parse_argv(cmd.ref, args.ref).unwrap();
+    assumes parsed.ref.active_positionals_len() == 4usize;
+    assumes parsed.ref.active_positional_equals(0usize, "");
+    assumes parsed.ref.active_positional_equals(1usize, "中文 字符");
+    assumes parsed.ref.active_positional_equals(2usize, "a b");
+    assumes parsed.ref.active_positional_equals(3usize, "abcd");
+    assumes parse_cmdline(cmd.ref, "'unfinished") matches error .InvalidValue;
 }
