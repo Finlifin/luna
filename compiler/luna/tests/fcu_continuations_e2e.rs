@@ -881,5 +881,193 @@ pub fn main() -> i32 {
     assert_exit_code(&proj.run("inline_eff_ev_o3"), 0, "inline_eff_ev -O3");
 }
 
+/// (h) Zero-TLS hard ABI gate for `EffectAbi::Capturing`, nested handler re-binding
+/// across escaped continuations, `Direct`/`DirectPassing` inside capturing bodies,
+/// synchronous `.use(pool)` (`BoundedStackPool`), and implicit abort `Drop` unwinding.
+/// Verifies at both `-O0` and `-O3` that the compiled native ELF binary contains ZERO
+/// TLS sections (`.tdata`/`.tbss`), ZERO `TLS` symbols, and ZERO legacy effect/runtime TLS names.
+#[test]
+fn capturing_continuations_and_stack_pool_zero_tls_e2e() {
+    let source = r#"
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+
+^attrs.effects.direct_passing
+effect scale_dp() -> u32;
+
+effect add_bias(v: u32) -> u32;
+
+effect yield_val(v: u32, catch k: builtin.Continuation) -> u32;
+
+struct DropCounter {
+    ptr: *u32,
+}
+
+impl Drop for DropCounter {
+    fn drop(*self) {
+        self.ptr.*.* = self.ptr.*.* + 1u32;
+    }
+}
+
+enum Step {
+    done(u32),
+    paused(u32, builtin.Continuation),
+}
+
+fn addr_of(p: *T) -> usize where T {
+    unsafe { builtin.mem.ptr_addr(p) }
+}
+
+fn worker(drops_ptr: *u32) -> #[scale_dp, add_bias, yield_val] Step {
+    let _g = DropCounter { ptr: drops_ptr };
+    let a = yield_val(10u32)#;
+    let b = yield_val(20u32)#;
+    let s = scale_dp()#;
+    Step.done(add_bias(a + b)# * s)
+}
+
+fn resume_under_new_handler(k: builtin.Continuation, arg_val: u32) -> #[scale_dp, add_bias, yield_val] Step {
+    var arg = arg_val;
+    var out = Step.done(0u32);
+    let _ = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) };
+    out
+}
+
+pub fn main() -> i32 {
+    var drops: u32 = 0u32;
+    var pool = BoundedStackPool<65536usize>.new(4usize)! { _ => abort() };
+
+    -- 1. Escape on first yield under outer handlers (scale=2, bias=+1),
+    --    then resume under NEW outer handlers (scale=3, bias=+5)!
+    let s1 = (worker(drops.ref)# {
+        scale_dp() => 2u32,
+        add_bias(x) => x + 1u32,
+        yield_val(v, k) => Step.paused(v, k),
+    }).use(pool.ref);
+
+    let ok1 = s1 match {
+        Step.paused(v1, k1) => {
+            let s2 = (resume_under_new_handler(k1, 4u32)# {
+                scale_dp() => 3u32,
+                add_bias(x) => x + 5u32,
+                yield_val(v, k) => Step.paused(v, k),
+            }).use(pool.ref);
+            s2 match {
+                Step.paused(v2, k2) => {
+                    let s3 = (resume_under_new_handler(k2, 6u32)# {
+                        scale_dp() => 3u32,
+                        add_bias(x) => x + 5u32,
+                        yield_val(v, k) => Step.paused(v, k),
+                    }).use(pool.ref);
+                    s3 match {
+                        -- (4 + 6 + 5) * 3 = 45
+                        Step.done(total) => v1 == 10u32 and v2 == 20u32 and total == 45u32,
+                        Step.paused(_, rem) => {
+                            unsafe { rem.abort_raw(); }
+                            false
+                        },
+                    }
+                },
+                Step.done(_) => false,
+            }
+        },
+        Step.done(_) => false,
+    };
+
+    -- 2. Abort mid-continuation and verify RAII DropCounter runs cleanly (drops == 2).
+    let s_ab = (worker(drops.ref)# {
+        scale_dp() => 1u32,
+        add_bias(x) => x,
+        yield_val(_v, _k) => Step.done(99u32),
+    }).use(pool.ref);
+    let ok2 = s_ab match {
+        Step.done(v) => v == 99u32,
+        Step.paused(_, rem) => {
+            unsafe { rem.abort_raw(); }
+            false
+        },
+    };
+
+    if ok1 and ok2 and drops == 2u32 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+
+    let proj = TempFcuProject::new("cap_zero_tls", source);
+    for (name, opt) in [
+        ("cap_zero_tls_o0", OptimizationLevel::O0),
+        ("cap_zero_tls_o3", OptimizationLevel::O3),
+    ] {
+        let rep = proj.build(
+            name,
+            FcuBuildOptions {
+                opt_level: opt,
+                lto_mode: LtoMode::None,
+                jobs: 1,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        );
+        assert!(
+            rep.codegen.find_by_cgu_name("flurry_cont_rt").is_some(),
+            "{name}: capturing program must link flurry_cont_rt"
+        );
+        assert_exit_code(&proj.run(name), 0, name);
+
+        let bin_bytes = fs::read(&rep.output_path).expect("read built binary");
+        let bin_text = String::from_utf8_lossy(&bin_bytes);
+        for forbidden in [
+            "_FL_eff_fn_",
+            "_FL_eff_env_",
+            "__flurry_direct_abort_flag",
+            "flurry_active_cont",
+            "flurry_abort_pending",
+            "flurry_c_frame_depth",
+            "flurry_stack_pool_head",
+            "flurry_stack_pool_count",
+            "flurry_default_task",
+        ] {
+            assert!(
+                !bin_text.contains(forbidden),
+                "{name}: Zero-TLS effect/continuation ABI must NOT emit `{forbidden}`"
+            );
+        }
+
+        // On Linux with `readelf`, assert zero `.tdata`/`.tbss` sections and zero `TLS` symbols.
+        if let Ok(sec_out) = Command::new("readelf")
+            .args(["-S"])
+            .arg(&rep.output_path)
+            .output()
+            && sec_out.status.success()
+        {
+            let sec_txt = String::from_utf8_lossy(&sec_out.stdout);
+            assert!(
+                !sec_txt.contains(".tdata") && !sec_txt.contains(".tbss"),
+                "{name}: Zero-TLS binary must not contain .tdata/.tbss sections:\n{sec_txt}"
+            );
+        }
+        if let Ok(sym_out) = Command::new("readelf")
+            .args(["-Ws"])
+            .arg(&rep.output_path)
+            .output()
+            && sym_out.status.success()
+        {
+            let sym_txt = String::from_utf8_lossy(&sym_out.stdout);
+            let tls_lines: Vec<&str> = sym_txt
+                .lines()
+                .filter(|line| line.split_whitespace().any(|tok| tok == "TLS"))
+                .collect();
+            assert!(
+                tls_lines.is_empty(),
+                "{name}: Zero-TLS binary must not contain any ELF TLS symbols, found:\n{}",
+                tls_lines.join("\n")
+            );
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_path_import(_: &Path) {}

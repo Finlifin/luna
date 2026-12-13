@@ -1489,6 +1489,9 @@ pub struct IirUnit {
     /// Concrete `effect_row` for each entry in `callees` (populated after monomorphization
     /// for Evidence Passing ABI; defaults to `TermId::EMPTY_ROW` when empty/unpopulated).
     pub callee_effect_rows: Vec<TermId>,
+    /// Whether each entry in `callees` receives the trailing hidden Zero-TLS execution
+    /// context `ptr %ctx` parameter (`unit_takes_exec_ctx`).
+    pub callee_takes_exec_ctx: Vec<bool>,
     pub drop_glues: Vec<DropGlueRoot>,
     pub vtables: Vec<DynVtableKey>,
     pub nominals: Vec<TermId>,
@@ -1597,7 +1600,11 @@ impl IirUnit {
     /// `DirectPassing` effect handlers so zero-overhead effects never link or touch
     /// the pooled-stack runtime.
     pub fn uses_capturing_continuations(&self, fcu: &Fcu) -> bool {
-        if self.behavior.has_non_direct_effect() || self.effect_row_may_capture(fcu) {
+        if self.behavior.has_non_direct_effect()
+            || self.effect_row_may_capture(fcu)
+            || unit_takes_exec_ctx(fcu, self)
+            || self.callee_takes_exec_ctx.iter().any(|&b| b)
+        {
             return true;
         }
         for i in 0..self.ops.len() {
@@ -1607,7 +1614,7 @@ impl IirUnit {
             match op {
                 IirOp::EffectRequest => {
                     if let Some(IirInstView::EffectRequest {
-                        abi: EffectAbi::Capturing,
+                        abi: EffectAbi::Capturing | EffectAbi::Async,
                         ..
                     }) = self.inst_view(IirId(i as u32))
                     {
@@ -1618,7 +1625,10 @@ impl IirUnit {
                     if let Some(IirInstView::EffectHandle { handlers, .. }) =
                         self.inst_view(IirId(i as u32))
                     {
-                        if handlers.iter().any(|h| h.abi == EffectAbi::Capturing) {
+                        if handlers
+                            .iter()
+                            .any(|h| matches!(h.abi, EffectAbi::Capturing | EffectAbi::Async))
+                        {
                             return true;
                         }
                     }
@@ -3170,4 +3180,145 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
     }
     slots.sort_by_key(|s| (s.op_decl.0, s.op_args_hash));
     slots
+}
+
+/// Returns `true` iff `ty` (directly or through by-value struct/enum/tuple/optional/error fields)
+/// carries a `builtin.Continuation`.
+pub fn type_carries_continuation(fcu: &Fcu, ty: TermId) -> bool {
+    fn inner(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
+            semantic_pool::TermData::Tuple(elems) => {
+                elems.into_iter().any(|e| inner(fcu, e, depth + 1))
+            }
+            semantic_pool::TermData::Optional(v) => inner(fcu, v, depth + 1),
+            semantic_pool::TermData::ErrorResult { result, .. } => inner(fcu, result, depth + 1),
+            semantic_pool::TermData::Nominal { decl, args } => {
+                if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                    let arg_vec: Vec<TermId> = args.into_iter().collect();
+                    let subst = |ft: TermId| -> TermId {
+                        if arg_vec.is_empty() {
+                            ft
+                        } else if let semantic_pool::TermData::Bound { index, .. } =
+                            fcu.pool.view(ft)
+                        {
+                            arg_vec.get(index as usize).copied().unwrap_or(ft)
+                        } else {
+                            ft
+                        }
+                    };
+                    let fwords = fcu.pool.extra_slice(hdr.fields);
+                    for pair in fwords.chunks_exact(2) {
+                        if inner(fcu, subst(TermId(pair[1])), depth + 1) {
+                            return true;
+                        }
+                    }
+                    let vwords = fcu.pool.extra_slice(hdr.variants);
+                    if let Some(&vcount) = vwords.first() {
+                        let mut pos = 1usize;
+                        for _ in 0..(vcount as usize) {
+                            if pos + 3 > vwords.len() {
+                                break;
+                            }
+                            let fcount = vwords[pos + 2] as usize;
+                            pos += 3;
+                            for fi in 0..fcount {
+                                if pos + fi * 2 + 1 < vwords.len()
+                                    && inner(
+                                        fcu,
+                                        subst(TermId(vwords[pos + fi * 2 + 1])),
+                                        depth + 1,
+                                    )
+                                {
+                                    return true;
+                                }
+                            }
+                            pos += fcount * 2;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    inner(fcu, ty, 0)
+}
+
+/// Returns `true` iff `effect_row` contains any `Capturing` or `Async` effect operation.
+pub fn effect_row_needs_exec_ctx(fcu: &Fcu, effect_row: TermId) -> bool {
+    if effect_row == TermId::EMPTY_ROW {
+        return false;
+    }
+    let mut cur = effect_row;
+    for _ in 0..8 {
+        match fcu.pool.view(cur) {
+            semantic_pool::TermData::Computation { effects, result } => {
+                for op in effects {
+                    if matches!(
+                        effect_decl_abi(fcu, op.decl),
+                        EffectAbi::Capturing | EffectAbi::Async
+                    ) {
+                        return true;
+                    }
+                }
+                cur = result;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Canonical signature-only predicate for whether a `FlurryFast` [`IirUnit`] receives
+/// the trailing hidden Zero-TLS execution context parameter `ptr %ctx`.
+pub fn unit_takes_exec_ctx(fcu: &Fcu, unit: &IirUnit) -> bool {
+    unit.link_attrs.abi == CallConv::FlurryFast
+        && (effect_row_needs_exec_ctx(fcu, unit.effect_row)
+            || unit
+                .params
+                .iter()
+                .any(|p| type_carries_continuation(fcu, p.ty.core)))
+}
+
+/// Canonical signature-only predicate for whether an indirect callable (`fn` / `%c fn`)
+/// receives the trailing hidden Zero-TLS execution context parameter `ptr %ctx`.
+pub fn callable_type_takes_exec_ctx(fcu: &Fcu, callee_ty: TermId, eff_row: TermId) -> bool {
+    if matches!(
+        fcu.pool.view(callee_ty),
+        semantic_pool::TermData::AbiFunction { abi, .. }
+            if CallConv::from_abi_kind(abi) != CallConv::FlurryFast
+    ) {
+        return false;
+    }
+    if effect_row_needs_exec_ctx(fcu, eff_row) {
+        return true;
+    }
+    let mut cur = callee_ty;
+    for _ in 0..8 {
+        match fcu.pool.view(cur) {
+            semantic_pool::TermData::Function { params, .. } => {
+                return params
+                    .into_iter()
+                    .filter(|p| p.sort == semantic_pool::Sort::Runtime)
+                    .any(|p| type_carries_continuation(fcu, p.ty));
+            }
+            semantic_pool::TermData::Closure {
+                signature: inner, ..
+            }
+            | semantic_pool::TermData::ContextualClosure {
+                signature: inner, ..
+            }
+            | semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::AbiFunction { inner, .. }
+            | semantic_pool::TermData::NormalFormFunction { inner, .. } => cur = inner,
+            _ => break,
+        }
+    }
+    false
 }

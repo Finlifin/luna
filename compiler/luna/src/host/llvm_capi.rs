@@ -7,12 +7,40 @@
 use super::{ArtifactKind, OptimizationLevel, TargetLayout, validate_artifact_bytes};
 
 #[cfg(unix)]
+pub(crate) fn init_llvm_cli_opts_once(
+    parse_cli_opts: unsafe extern "C" fn(
+        std::ffi::c_int,
+        *const *const std::ffi::c_char,
+        *const std::ffi::c_char,
+    ),
+) {
+    static CLI_OPTS_ONCE: std::sync::Once = std::sync::Once::new();
+    CLI_OPTS_ONCE.call_once(|| {
+        let argv = [c"luna".as_ptr(), c"-fast-isel=0".as_ptr()];
+        unsafe {
+            parse_cli_opts(
+                argv.len() as std::ffi::c_int,
+                argv.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+    });
+}
+
+#[cfg(unix)]
+pub(crate) fn with_llvm_target_init_lock<R>(f: impl FnOnce() -> R) -> R {
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+#[cfg(unix)]
 mod imp {
     use super::*;
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_uint, c_void};
     use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock, RwLock};
 
     #[cfg(target_os = "macos")]
@@ -403,25 +431,28 @@ mod imp {
             dispose_error_message: sym!(c"LLVMDisposeErrorMessage"),
         };
 
-        if !initialize_all_targets(handle) {
+        if !with_llvm_target_init_lock(|| {
+            if !initialize_all_targets(handle) {
+                return false;
+            }
+            // Disable FastISel globally for -O0: `LLVMSetTargetMachineFastISel(tm, 0)`
+            // alone is overridden by `TargetPassConfig` at `CodeGenOptLevel::None`
+            // unless the `-fast-isel=0` `cl::opt` is explicitly set (matching
+            // `llc -fast-isel=0` in the CLI path; O1/O2/O3 never use FastISel).
+            if let Some(parse_cli_opts) = unsafe {
+                resolve_symbol::<unsafe extern "C" fn(c_int, *const *const c_char, *const c_char)>(
+                    handle,
+                    c"LLVMParseCommandLineOptions",
+                )
+            } {
+                init_llvm_cli_opts_once(parse_cli_opts);
+            }
+            true
+        }) {
             // Never dlclose after partially initializing LLVM global state, or
             // if initialization failed cleanly before touching anything we still
             // avoid closing a loaded LLVM shared object because of ManagedStatic.
             return None;
-        }
-
-        // Disable FastISel globally for -O0: `LLVMSetTargetMachineFastISel(tm, 0)`
-        // alone is overridden by `TargetPassConfig` at `CodeGenOptLevel::None`
-        // unless the `-fast-isel=0` `cl::opt` is explicitly set (matching
-        // `llc -fast-isel=0` in the CLI path; O1/O2/O3 never use FastISel).
-        if let Some(parse_cli_opts) = unsafe {
-            resolve_symbol::<unsafe extern "C" fn(c_int, *const *const c_char, *const c_char)>(
-                handle,
-                c"LLVMParseCommandLineOptions",
-            )
-        } {
-            let argv = [c"luna".as_ptr(), c"-fast-isel=0".as_ptr()];
-            unsafe { parse_cli_opts(argv.len() as c_int, argv.as_ptr(), null()) };
         }
 
         let multithreaded = unsafe { (sym.is_multithreaded)() } != 0;

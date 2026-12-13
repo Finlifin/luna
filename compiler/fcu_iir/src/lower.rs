@@ -208,6 +208,7 @@ impl<'a> UnitLowerer<'a> {
             root: IirId::NONE,
             callees: Vec::new(),
             callee_effect_rows: Vec::new(),
+            callee_takes_exec_ctx: Vec::new(),
             drop_glues: Vec::new(),
             vtables: Vec::new(),
             nominals: Vec::new(),

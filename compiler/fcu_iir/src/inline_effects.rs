@@ -58,7 +58,7 @@ fn mono_lookup_key(fcu: &Fcu, key: MonoKey) -> MonoLookupKey {
 /// Populate `unit.callee_effect_rows` for every unit in `units` so `IirToLlvmEmitter`
 /// can pass Evidence Passing ABI parameters at `CallDirect` sites without cross-CGU lookups.
 pub fn populate_callee_effect_rows(fcu: &Fcu, units: &mut [IirUnit]) {
-    let mut mono_to_row: FxHashMap<MonoLookupKey, TermId> =
+    let mut mono_to_info: FxHashMap<MonoLookupKey, (TermId, bool)> =
         FxHashMap::with_capacity_and_hasher(units.len(), Default::default());
     for u in units.iter() {
         let row = if u.link_attrs.abi == crate::CallConv::FlurryFast {
@@ -66,21 +66,24 @@ pub fn populate_callee_effect_rows(fcu: &Fcu, units: &mut [IirUnit]) {
         } else {
             TermId::EMPTY_ROW
         };
-        mono_to_row
+        let takes_ctx = crate::unit::unit_takes_exec_ctx(fcu, u);
+        mono_to_info
             .entry(mono_lookup_key(fcu, u.key))
-            .or_insert(row);
+            .or_insert((row, takes_ctx));
     }
     for u in units.iter_mut() {
-        u.callee_effect_rows = u
-            .callees
-            .iter()
-            .map(|&k| {
-                mono_to_row
-                    .get(&mono_lookup_key(fcu, k))
-                    .copied()
-                    .unwrap_or(TermId::EMPTY_ROW)
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(u.callees.len());
+        let mut ctxs = Vec::with_capacity(u.callees.len());
+        for &k in &u.callees {
+            let (row, takes_ctx) = mono_to_info
+                .get(&mono_lookup_key(fcu, k))
+                .copied()
+                .unwrap_or((TermId::EMPTY_ROW, false));
+            rows.push(row);
+            ctxs.push(takes_ctx);
+        }
+        u.callee_effect_rows = rows;
+        u.callee_takes_exec_ctx = ctxs;
     }
 }
 

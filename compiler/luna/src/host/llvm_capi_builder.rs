@@ -153,15 +153,17 @@ impl CguSymbolResolver {
                 Vec::new()
             };
             let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
-            let mut param_tys =
-                Vec::with_capacity(u.params.len() + u.env_params.len() + ev_param_count);
+            let takes_ctx = usize::from(fcu_iir::unit_takes_exec_ctx(fcu, u));
+            let mut param_tys = Vec::with_capacity(
+                u.params.len() + u.env_params.len() + ev_param_count + takes_ctx,
+            );
             for p in &u.params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
             }
             for ep in &u.env_params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
             }
-            for _ in 0..ev_param_count {
+            for _ in 0..(ev_param_count + takes_ctx) {
                 param_tys.push(ResolvedLlvmType::Ptr);
             }
             let ret_ty = ResolvedLlvmType::from_term(fcu, u.return_ty.core);
@@ -345,7 +347,7 @@ mod imp {
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulonglong, c_void};
     use std::process::Command;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock, RwLock};
 
     #[cfg(target_os = "macos")]
@@ -1369,19 +1371,22 @@ mod imp {
             dispose_error_message: sym!(c"LLVMDisposeErrorMessage"),
         };
 
-        if !initialize_all_targets(handle) {
+        if !crate::host::tools::llvm_capi::with_llvm_target_init_lock(|| {
+            if !initialize_all_targets(handle) {
+                return false;
+            }
+            // Disable FastISel at -O0 globally (matching `llvm_capi.rs` and `llc -fast-isel=0`).
+            if let Some(parse_cli_opts) = unsafe {
+                resolve_symbol::<unsafe extern "C" fn(c_int, *const *const c_char, *const c_char)>(
+                    handle,
+                    c"LLVMParseCommandLineOptions",
+                )
+            } {
+                crate::host::tools::llvm_capi::init_llvm_cli_opts_once(parse_cli_opts);
+            }
+            true
+        }) {
             return None;
-        }
-
-        // Disable FastISel at -O0 globally (matching `llvm_capi.rs` and `llc -fast-isel=0`).
-        if let Some(parse_cli_opts) = unsafe {
-            resolve_symbol::<unsafe extern "C" fn(c_int, *const *const c_char, *const c_char)>(
-                handle,
-                c"LLVMParseCommandLineOptions",
-            )
-        } {
-            let argv = [c"luna".as_ptr(), c"-fast-isel=0".as_ptr()];
-            unsafe { parse_cli_opts(argv.len() as c_int, argv.as_ptr(), null()) };
         }
 
         let multithreaded = unsafe { (sym.is_multithreaded)() } != 0;

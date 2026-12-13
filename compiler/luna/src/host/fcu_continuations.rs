@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 2;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 3;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -414,18 +414,15 @@ struct RuntimeTypes {
     task_ty: LlvmTypeId,
     pool_ty: LlvmTypeId,
     pair_ty: LlvmTypeId,
+    ctx_ty: LlvmTypeId,
+    ev_ty: LlvmTypeId,
     cont_ty: LlvmTypeId,
 }
 
+/// ZERO TLS globals: only two read-only platform constants!
 struct RuntimeGlobals {
     mmap_anon_flags: LlvmValId,
     stack_guard_bytes: LlvmValId,
-    active_cont: LlvmValId,
-    c_frame_depth: LlvmValId,
-    abort_pending: LlvmValId,
-    stack_pool_head: LlvmValId,
-    stack_pool_count: LlvmValId,
-    default_task: LlvmValId,
 }
 
 struct RuntimeExterns {
@@ -443,19 +440,29 @@ struct RuntimeFns {
     task_cancel: LlvmFnId,
     task_poll: LlvmFnId,
     task_pool: LlvmFnId,
-    current_task: LlvmFnId,
+    ctx_init: LlvmFnId,
+    ctx_destroy: LlvmFnId,
+    ctx_root: LlvmFnId,
+    ev_push: LlvmFnId,
+    ev_pop: LlvmFnId,
+    ev_lookup: LlvmFnId,
+    ev_set_disabled: LlvmFnId,
     swap_pool: LlvmFnId,
     is_aborting: LlvmFnId,
+    set_direct_abort: LlvmFnId,
+    is_direct_aborting: LlvmFnId,
     c_frame_enter: LlvmFnId,
     c_frame_exit: LlvmFnId,
     init_frame: LlvmFnId,
+    stack_acquire_ctx: LlvmFnId,
     stack_acquire: LlvmFnId,
+    stack_release_ctx: LlvmFnId,
     stack_release: LlvmFnId,
+    rebind_cont: LlvmFnId,
     cont_entry: LlvmFnId,
     owns_handler: LlvmFnId,
     cont_suspend: LlvmFnId,
     cont_free: LlvmFnId,
-    sync_task: LlvmFnId,
     dispatch_loop: LlvmFnId,
     cap_run_sized: LlvmFnId,
     cap_run_with_handlers: LlvmFnId,
@@ -467,7 +474,41 @@ struct RuntimeFns {
     origin_thread_id: LlvmFnId,
 }
 
-// `%flurry.cont` field indices (24 fields total).
+// `%flurry.ctx` field indices (11 fields, Zero-TLS execution context).
+const C_ROOT: u32 = 0;
+
+const C_ACTIVE_CONT: u32 = 1;
+
+const C_EV_HEAD: u32 = 2;
+
+const C_STACK_POOL: u32 = 3;
+
+const C_FREE_STACKS: u32 = 4;
+
+const C_FREE_COUNT: u32 = 5;
+
+const C_C_FRAME_DEPTH: u32 = 6;
+
+const C_ABORT_PENDING: u32 = 7;
+
+const C_DIRECT_ABORT: u32 = 8;
+
+const C_STATE_FLAGS: u32 = 9;
+
+const C_DROP_HEAD: u32 = 10;
+
+// `%flurry.ev` field indices (5 fields, stack-allocated evidence chain node).
+const E_PREV: u32 = 0;
+
+const E_OP_KEY: u32 = 1;
+
+const E_FN_PTR: u32 = 2;
+
+const E_ENV_PTR: u32 = 3;
+
+const E_DISABLED: u32 = 4;
+
+// `%flurry.cont` field indices (27 fields total).
 const F_SAVED_SP: u32 = 0;
 
 const F_STACK_BASE: u32 = 1;
@@ -506,7 +547,7 @@ const F_START_C_DEPTH: u32 = 17;
 
 const F_ORIGIN_TID: u32 = 18;
 
-const F_INNER_TASK: u32 = 19;
+const F_INNER_CTX: u32 = 19;
 
 const F_PARENT: u32 = 20;
 
@@ -515,6 +556,12 @@ const F_OWN_HANDLERS: u32 = 21;
 const F_OWN_COUNT: u32 = 22;
 
 const F_RESUME_ACTIVE: u32 = 23;
+
+const F_EV_TAIL: u32 = 24;
+
+const F_SAVED_EV_HEAD: u32 = 25;
+
+const F_ORIGIN_ROOT: u32 = 26;
 
 // Continuation status values.
 const STATUS_RUNNING: u64 = 0;
@@ -558,43 +605,69 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             fields: vec![ptr_ty, ptr_ty],
             packed: false,
         });
+        let ctx_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, // 0: root
+                ptr_ty, // 1: active_cont
+                ptr_ty, // 2: ev_head
+                ptr_ty, // 3: stack_pool
+                ptr_ty, // 4: free_stacks
+                i64_ty, // 5: free_count
+                i64_ty, // 6: c_frame_depth
+                i8_ty,  // 7: abort_pending
+                i8_ty,  // 8: direct_abort
+                i32_ty, // 9: state_flags
+                ptr_ty, // 10: drop_head
+            ],
+            packed: false,
+        });
+        let ev_ty = sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![
+                ptr_ty, // 0: prev
+                i64_ty, // 1: op_key
+                ptr_ty, // 2: fn_ptr
+                ptr_ty, // 3: env_ptr
+                i8_ty,  // 4: disabled
+            ],
+            packed: false,
+        });
         let cont_ty = sink.define_type(LlvmTypeDesc::Struct {
             fields: vec![
-                ptr_ty,  // 0: saved_sp
-                ptr_ty,  // 1: stack_base
-                i64_ty,  // 2: stack_bytes
-                ptr_ty,  // 3: caller_sp
-                ptr_ty,  // 4: pool
-                i32_ty,  // 5: status
-                ptr_ty,  // 6: handler_fn
-                ptr_ty,  // 7: handler_env
-                ptr_ty,  // 8: args_ptr
-                ptr_ty,  // 9: y_ptr
-                i64_ty,  // 10: y_bytes
-                ptr_ty,  // 11: b_storage
-                i64_ty,  // 12: b_bytes
-                ptr_ty,  // 13: ctrl
-                ptr_ty,  // 14: entry_fn
-                ptr_ty,  // 15: entry_env
-                i8_ty,   // 16: crossed_c
-                i64_ty,  // 17: start_c_depth
-                i64_ty,  // 18: origin_tid
-                task_ty, // 19: inner_task
-                ptr_ty,  // 20: parent
-                ptr_ty,  // 21: own_handlers
-                i64_ty,  // 22: own_count
-                ptr_ty,  // 23: resume_active
+                ptr_ty, // 0: saved_sp
+                ptr_ty, // 1: stack_base
+                i64_ty, // 2: stack_bytes
+                ptr_ty, // 3: caller_sp
+                ptr_ty, // 4: pool
+                i32_ty, // 5: status
+                ptr_ty, // 6: handler_fn
+                ptr_ty, // 7: handler_env
+                ptr_ty, // 8: args_ptr
+                ptr_ty, // 9: y_ptr
+                i64_ty, // 10: y_bytes
+                ptr_ty, // 11: b_storage
+                i64_ty, // 12: b_bytes
+                ptr_ty, // 13: ctrl
+                ptr_ty, // 14: entry_fn
+                ptr_ty, // 15: entry_env
+                i8_ty,  // 16: crossed_c
+                i64_ty, // 17: start_c_depth
+                i64_ty, // 18: origin_tid
+                ctx_ty, // 19: inner_ctx
+                ptr_ty, // 20: parent
+                ptr_ty, // 21: own_handlers
+                i64_ty, // 22: own_count
+                ptr_ty, // 23: resume_active
+                ptr_ty, // 24: ev_tail
+                ptr_ty, // 25: saved_ev_head
+                ptr_ty, // 26: origin_root
             ],
             packed: false,
         });
 
         let flags_c = sink.const_int(i32_ty, spec.mmap_anon_flags, false);
         let guard_c = sink.const_int(i64_ty, spec.guard_bytes, false);
-        let null_ptr = sink.const_null(ptr_ty);
-        let zero_i64 = sink.const_int(i64_ty, 0, false);
-        let zero_i8 = sink.const_int(i8_ty, 0, false);
-        let zero_task = sink.const_null(task_ty);
 
+        // ZERO TLS globals: only read-only target constants!
         let g = RuntimeGlobals {
             mmap_anon_flags: sink.define_internal_const_global(
                 "flurry_mmap_anon_flags",
@@ -605,28 +678,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 "flurry_stack_guard_bytes",
                 i64_ty,
                 guard_c,
-            ),
-            active_cont: sink.define_tls_global_with_init("flurry_active_cont", ptr_ty, null_ptr),
-            c_frame_depth: sink.define_tls_global_with_init(
-                "flurry_c_frame_depth",
-                i64_ty,
-                zero_i64,
-            ),
-            abort_pending: sink.define_tls_global_with_init("flurry_abort_pending", i8_ty, zero_i8),
-            stack_pool_head: sink.define_tls_global_with_init(
-                "flurry_stack_pool_head",
-                ptr_ty,
-                null_ptr,
-            ),
-            stack_pool_count: sink.define_tls_global_with_init(
-                "flurry_stack_pool_count",
-                i64_ty,
-                zero_i64,
-            ),
-            default_task: sink.define_tls_global_with_init(
-                "flurry_default_task",
-                task_ty,
-                zero_task,
             ),
         };
 
@@ -660,21 +711,70 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             ),
         };
 
-        // Pre-define all runtime functions so cross-calls work cleanly in any order.
+        // Pre-define all Zero-TLS runtime functions so cross-calls work cleanly in any order.
         let fns = RuntimeFns {
             task_init: sink.define_fn("flurry_task_init", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
             task_cancel: sink.define_fn("flurry_task_cancel", CallConv::C, &[ptr_ty], void_ty),
             task_poll: sink.define_fn("flurry_task_poll", CallConv::C, &[ptr_ty], ptr_ty),
             task_pool: sink.define_fn("flurry_task_pool", CallConv::C, &[ptr_ty], ptr_ty),
-            current_task: sink.define_fn("flurry_cont_current_task", CallConv::C, &[], ptr_ty),
-            swap_pool: sink.define_fn("flurry_cont_swap_pool", CallConv::C, &[ptr_ty], ptr_ty),
-            is_aborting: sink.define_fn("flurry_cont_is_aborting", CallConv::C, &[], i1_ty),
-            c_frame_enter: sink.define_fn("flurry_c_frame_enter", CallConv::C, &[], i64_ty),
-            c_frame_exit: sink.define_fn("flurry_c_frame_exit", CallConv::C, &[i64_ty], void_ty),
+            ctx_init: sink.define_fn("flurry_ctx_init", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
+            ctx_destroy: sink.define_fn("flurry_ctx_destroy", CallConv::C, &[ptr_ty], void_ty),
+            ctx_root: sink.define_fn("flurry_ctx_root", CallConv::C, &[ptr_ty], ptr_ty),
+            ev_push: sink.define_fn(
+                "flurry_ev_push",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, i64_ty, ptr_ty, ptr_ty],
+                void_ty,
+            ),
+            ev_pop: sink.define_fn("flurry_ev_pop", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
+            ev_lookup: sink.define_fn(
+                "flurry_ev_lookup",
+                CallConv::C,
+                &[ptr_ty, i64_ty, ptr_ty],
+                ptr_ty,
+            ),
+            ev_set_disabled: sink.define_fn(
+                "flurry_ev_set_disabled",
+                CallConv::C,
+                &[ptr_ty, i8_ty],
+                i8_ty,
+            ),
+            swap_pool: sink.define_fn(
+                "flurry_cont_swap_pool",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
+                ptr_ty,
+            ),
+            is_aborting: sink.define_fn("flurry_cont_is_aborting", CallConv::C, &[ptr_ty], i1_ty),
+            set_direct_abort: sink.define_fn(
+                "flurry_ctx_set_direct_abort",
+                CallConv::C,
+                &[ptr_ty, i8_ty],
+                void_ty,
+            ),
+            is_direct_aborting: sink.define_fn(
+                "flurry_ctx_is_direct_aborting",
+                CallConv::C,
+                &[ptr_ty],
+                i1_ty,
+            ),
+            c_frame_enter: sink.define_fn("flurry_c_frame_enter", CallConv::C, &[ptr_ty], i64_ty),
+            c_frame_exit: sink.define_fn(
+                "flurry_c_frame_exit",
+                CallConv::C,
+                &[ptr_ty, i64_ty],
+                void_ty,
+            ),
             init_frame: sink.define_fn(
                 "flurry_cont_init_frame",
                 CallConv::C,
                 &[ptr_ty, i64_ty, ptr_ty],
+                ptr_ty,
+            ),
+            stack_acquire_ctx: sink.define_fn(
+                "flurry_stack_acquire_ctx",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, i64_ty, ptr_ty],
                 ptr_ty,
             ),
             stack_acquire: sink.define_fn(
@@ -683,10 +783,22 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 &[ptr_ty, i64_ty, ptr_ty],
                 ptr_ty,
             ),
+            stack_release_ctx: sink.define_fn(
+                "flurry_stack_release_ctx",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty, i64_ty],
+                void_ty,
+            ),
             stack_release: sink.define_fn(
                 "flurry_stack_release",
                 CallConv::C,
                 &[ptr_ty, ptr_ty, i64_ty],
+                void_ty,
+            ),
+            rebind_cont: sink.define_fn(
+                "flurry_cont_rebind_root",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
                 void_ty,
             ),
             cont_entry: sink.define_fn("flurry_cont_entry", CallConv::C, &[ptr_ty], void_ty),
@@ -699,16 +811,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             cont_suspend: sink.define_fn(
                 "flurry_cont_suspend",
                 CallConv::C,
-                &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty],
+                &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty],
                 i8_ty,
             ),
-            cont_free: sink.define_fn("flurry_cont_free", CallConv::C, &[ptr_ty], void_ty),
-            sync_task: sink.define_fn(
-                "flurry_cont_sync_task",
-                CallConv::C,
-                &[ptr_ty, ptr_ty],
-                void_ty,
-            ),
+            cont_free: sink.define_fn("flurry_cont_free", CallConv::C, &[ptr_ty, ptr_ty], void_ty),
             dispatch_loop: sink.define_fn(
                 "flurry_cont_dispatch_loop",
                 CallConv::C,
@@ -776,6 +882,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 task_ty,
                 pool_ty,
                 pair_ty,
+                ctx_ty,
+                ev_ty,
                 cont_ty,
             },
             g,
@@ -789,11 +897,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.emit_init_frame();
         self.emit_stack_acquire();
         self.emit_stack_release();
+        self.emit_rebind_cont();
         self.emit_cont_entry();
         self.emit_owns_handler();
         self.emit_cont_suspend();
         self.emit_cont_free();
-        self.emit_sync_task();
         self.emit_dispatch_loop();
         self.emit_cap_run_sized();
         self.emit_cap_run_wrappers();
@@ -807,24 +915,20 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_struct_gep(self.t.cont_ty, cont, field, name)
     }
 
+    fn ctx_field(&mut self, ctx: LlvmValId, field: u32, name: &str) -> LlvmValId {
+        self.sink.build_struct_gep(self.t.ctx_ty, ctx, field, name)
+    }
+
+    fn ev_field(&mut self, ev: LlvmValId, field: u32, name: &str) -> LlvmValId {
+        self.sink.build_struct_gep(self.t.ev_ty, ev, field, name)
+    }
+
     fn failure_ctrl_ptr(&mut self) -> LlvmValId {
         let one = self.sink.const_int(self.t.i64_ty, 1, false);
         self.sink.build_int_to_ptr(one, self.t.ptr_ty, "fail_ctrl")
     }
 
-    fn resolve_effective_task(&mut self, caller_task: LlvmValId) -> LlvmValId {
-        let null_p = self.sink.const_null(self.t.ptr_ty);
-        let has_caller = self
-            .sink
-            .build_icmp(LlvmCmpPred::Ne, caller_task, null_p, "has_ctask");
-        let cur = self
-            .sink
-            .build_call(self.fns.current_task, &[], self.t.ptr_ty, "cur_task");
-        self.sink
-            .build_select(has_caller, caller_task, cur, "eff_task")
-    }
-
-    // ── 1. Task & C-Frame Helpers ────────────────────────────────────────────
+    // ── 1. Zero-TLS Context, Evidence & Task Helpers ─────────────────────────
 
     fn emit_task_helpers(&mut self) {
         // flurry_task_init(ptr %task, ptr %pool)
@@ -885,73 +989,367 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.position_at_end(null_bb);
             self.sink.build_ret(null_p);
         }
-        // flurry_cont_current_task() -> ptr
+        // flurry_ctx_init(ptr %ctx, ptr %opt_pool)
         {
-            let f = self.fns.current_task;
-            let entry = self.sink.append_block(f, "entry");
-            let active_bb = self.sink.append_block(f, "from_active");
-            let def_bb = self.sink.append_block(f, "from_default");
-            self.sink.position_at_end(entry);
-            let active =
-                self.sink
-                    .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "active");
+            let f = self.fns.ctx_init;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let ctx = self.sink.fn_param(f, 0);
+            let opt_pool = self.sink.fn_param(f, 1);
             let null_p = self.sink.const_null(self.t.ptr_ty);
-            let has = self.sink.build_icmp(LlvmCmpPred::Ne, active, null_p, "has");
-            self.sink.build_cond_br(has, active_bb, def_bb);
-            self.sink.position_at_end(active_bb);
-            let inner = self.cont_field(active, F_INNER_TASK, "inner_task");
-            self.sink.build_ret(inner);
-            self.sink.position_at_end(def_bb);
-            self.sink.build_ret(self.g.default_task);
+            let z64 = self.sink.const_int(self.t.i64_ty, 0, false);
+            let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
+            let z8 = self.sink.const_int(self.t.i8_ty, 0, false);
+            let p0 = self.ctx_field(ctx, C_ROOT, "c_root");
+            self.sink.build_store_aligned(ctx, p0, 8);
+            let p1 = self.ctx_field(ctx, C_ACTIVE_CONT, "c_act");
+            self.sink.build_store_aligned(null_p, p1, 8);
+            let p2 = self.ctx_field(ctx, C_EV_HEAD, "c_ev");
+            self.sink.build_store_aligned(null_p, p2, 8);
+            let p3 = self.ctx_field(ctx, C_STACK_POOL, "c_pool");
+            self.sink.build_store_aligned(opt_pool, p3, 8);
+            let p4 = self.ctx_field(ctx, C_FREE_STACKS, "c_free");
+            self.sink.build_store_aligned(null_p, p4, 8);
+            let p5 = self.ctx_field(ctx, C_FREE_COUNT, "c_fcnt");
+            self.sink.build_store_aligned(z64, p5, 8);
+            let p6 = self.ctx_field(ctx, C_C_FRAME_DEPTH, "c_cd");
+            self.sink.build_store_aligned(z64, p6, 8);
+            let p7 = self.ctx_field(ctx, C_ABORT_PENDING, "c_ab");
+            self.sink.build_store_aligned(z8, p7, 1);
+            let p8 = self.ctx_field(ctx, C_DIRECT_ABORT, "c_dab");
+            self.sink.build_store_aligned(z8, p8, 1);
+            let p9 = self.ctx_field(ctx, C_STATE_FLAGS, "c_sf");
+            self.sink.build_store_aligned(z32, p9, 4);
+            let p10 = self.ctx_field(ctx, C_DROP_HEAD, "c_dh");
+            self.sink.build_store_aligned(null_p, p10, 8);
+            self.sink.build_ret_void();
         }
-        // flurry_cont_swap_pool(ptr %new_pool) -> ptr (returns previous pool vtable ptr)
+        // flurry_ctx_destroy(ptr %ctx): munmaps any default cached stacks owned by a root ctx.
+        {
+            let f = self.fns.ctx_destroy;
+            let entry = self.sink.append_block(f, "entry");
+            let loop_bb = self.sink.append_block(f, "drain_loop");
+            let unmap_bb = self.sink.append_block(f, "unmap_one");
+            let done_bb = self.sink.append_block(f, "done");
+            let ctx = self.sink.fn_param(f, 0);
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let ctx_nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(ctx_nn, loop_bb, done_bb);
+
+            self.sink.position_at_end(loop_bb);
+            let head_p = self.ctx_field(ctx, C_FREE_STACKS, "fh_p");
+            let head = self.sink.build_load_aligned(self.t.ptr_ty, head_p, 8, "fh");
+            let has_node = self.sink.build_icmp(LlvmCmpPred::Ne, head, null_p, "has");
+            self.sink.build_cond_br(has_node, unmap_bb, done_bb);
+
+            self.sink.position_at_end(unmap_bb);
+            let next = self.sink.build_load_aligned(self.t.ptr_ty, head, 8, "next");
+            self.sink.build_store_aligned(next, head_p, 8);
+            let guard =
+                self.sink
+                    .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+            let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
+            let neg_guard = self
+                .sink
+                .build_int_binop(IntegerOp::Subtract, zero64, guard, "ng");
+            let raw = self.sink.build_gep(self.t.i8_ty, head, &[neg_guard], "raw");
+            let std_sz = self
+                .sink
+                .const_int(self.t.i64_ty, DEFAULT_STACK_BYTES, false);
+            let total = self
+                .sink
+                .build_int_binop(IntegerOp::Add, std_sz, guard, "tot");
+            let _ = self
+                .sink
+                .build_call(self.ext.munmap_fn, &[raw, total], self.t.i32_ty, "u");
+            self.sink.build_br(loop_bb);
+
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_ctx_root(ptr %ctx) -> ptr
+        {
+            let f = self.fns.ctx_root;
+            let entry = self.sink.append_block(f, "entry");
+            let load_bb = self.sink.append_block(f, "load_root");
+            let null_bb = self.sink.append_block(f, "ret_null");
+            let ctx = self.sink.fn_param(f, 0);
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, load_bb, null_bb);
+            self.sink.position_at_end(load_bb);
+            let rp = self.ctx_field(ctx, C_ROOT, "rp");
+            let root = self.sink.build_load_aligned(self.t.ptr_ty, rp, 8, "root");
+            self.sink.build_ret(root);
+            self.sink.position_at_end(null_bb);
+            self.sink.build_ret(null_p);
+        }
+        // flurry_ev_push(ptr %ctx, ptr %entry, i64 %op_key, ptr %fn_ptr, ptr %env_ptr)
+        {
+            let f = self.fns.ev_push;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let ctx = self.sink.fn_param(f, 0);
+            let ev = self.sink.fn_param(f, 1);
+            let op_key = self.sink.fn_param(f, 2);
+            let fn_ptr = self.sink.fn_param(f, 3);
+            let env_ptr = self.sink.fn_param(f, 4);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+            let old_head = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, head_p, 8, "old_head");
+            let p0 = self.ev_field(ev, E_PREV, "ep0");
+            self.sink.build_store_aligned(old_head, p0, 8);
+            let p1 = self.ev_field(ev, E_OP_KEY, "ep1");
+            self.sink.build_store_aligned(op_key, p1, 8);
+            let p2 = self.ev_field(ev, E_FN_PTR, "ep2");
+            self.sink.build_store_aligned(fn_ptr, p2, 8);
+            let p3 = self.ev_field(ev, E_ENV_PTR, "ep3");
+            self.sink.build_store_aligned(env_ptr, p3, 8);
+            let z8 = self.sink.const_int(self.t.i8_ty, 0, false);
+            let p4 = self.ev_field(ev, E_DISABLED, "ep4");
+            self.sink.build_store_aligned(z8, p4, 1);
+            self.sink.build_store_aligned(ev, head_p, 8);
+            self.sink.build_ret_void();
+        }
+        // flurry_ev_pop(ptr %ctx, ptr %entry)
+        {
+            let f = self.fns.ev_pop;
+            let entry = self.sink.append_block(f, "entry");
+            let pop_bb = self.sink.append_block(f, "do_pop");
+            let done_bb = self.sink.append_block(f, "done");
+            let ctx = self.sink.fn_param(f, 0);
+            let ev = self.sink.fn_param(f, 1);
+            self.sink.position_at_end(entry);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+            let cur_head = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, head_p, 8, "cur_head");
+            let is_top = self
+                .sink
+                .build_icmp(LlvmCmpPred::Eq, cur_head, ev, "is_top");
+            self.sink.build_cond_br(is_top, pop_bb, done_bb);
+            self.sink.position_at_end(pop_bb);
+            let prev_p = self.ev_field(ev, E_PREV, "prev_p");
+            let prev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, prev_p, 8, "prev");
+            self.sink.build_store_aligned(prev, head_p, 8);
+            self.sink.build_br(done_bb);
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_ev_lookup(ptr %ctx, i64 %op_key, ptr %out_fn_ptr) -> ptr (env_ptr)
+        {
+            let f = self.fns.ev_lookup;
+            let entry = self.sink.append_block(f, "entry");
+            let loop_bb = self.sink.append_block(f, "loop");
+            let check_bb = self.sink.append_block(f, "check");
+            let step_bb = self.sink.append_block(f, "step");
+            let found_bb = self.sink.append_block(f, "found");
+            let store_fn_bb = self.sink.append_block(f, "store_fn");
+            let ret_env_bb = self.sink.append_block(f, "ret_env");
+            let miss_bb = self.sink.append_block(f, "miss");
+
+            let ctx = self.sink.fn_param(f, 0);
+            let op_key = self.sink.fn_param(f, 1);
+            let out_fn_ptr = self.sink.fn_param(f, 2);
+
+            self.sink.position_at_end(entry);
+            let cur_slot = self.sink.build_alloca(self.t.ptr_ty, "ev_cur_slot");
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+            let head = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, head_p, 8, "ev_head");
+            self.sink.build_store_aligned(head, cur_slot, 8);
+            self.sink.build_br(loop_bb);
+
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            self.sink.position_at_end(loop_bb);
+            let cur = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "cur");
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, cur, null_p, "nn");
+            self.sink.build_cond_br(nn, check_bb, miss_bb);
+
+            self.sink.position_at_end(check_bb);
+            let dis_p = self.ev_field(cur, E_DISABLED, "dis_p");
+            let dis = self.sink.build_load_aligned(self.t.i8_ty, dis_p, 1, "dis");
+            let z8 = self.sink.const_int(self.t.i8_ty, 0, false);
+            let enabled = self.sink.build_icmp(LlvmCmpPred::Eq, dis, z8, "en");
+            let key_p = self.ev_field(cur, E_OP_KEY, "key_p");
+            let k = self.sink.build_load_aligned(self.t.i64_ty, key_p, 8, "k");
+            let key_eq = self.sink.build_icmp(LlvmCmpPred::Eq, k, op_key, "keq");
+            let hit = self.sink.build_and(enabled, key_eq, "hit");
+            self.sink.build_cond_br(hit, found_bb, step_bb);
+
+            self.sink.position_at_end(step_bb);
+            let prev_p = self.ev_field(cur, E_PREV, "prev_p");
+            let prev = self
+                .sink
+                .build_load_aligned(self.t.ptr_ty, prev_p, 8, "prev");
+            self.sink.build_store_aligned(prev, cur_slot, 8);
+            self.sink.build_br(loop_bb);
+
+            self.sink.position_at_end(found_bb);
+            let want_fn = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, out_fn_ptr, null_p, "want_fn");
+            self.sink.build_cond_br(want_fn, store_fn_bb, ret_env_bb);
+
+            self.sink.position_at_end(store_fn_bb);
+            let fn_p = self.ev_field(cur, E_FN_PTR, "fn_p");
+            let fv = self.sink.build_load_aligned(self.t.ptr_ty, fn_p, 8, "fv");
+            self.sink.build_store_aligned(fv, out_fn_ptr, 8);
+            self.sink.build_br(ret_env_bb);
+
+            self.sink.position_at_end(ret_env_bb);
+            let env_p = self.ev_field(cur, E_ENV_PTR, "env_p");
+            let env = self.sink.build_load_aligned(self.t.ptr_ty, env_p, 8, "env");
+            self.sink.build_ret(env);
+
+            self.sink.position_at_end(miss_bb);
+            self.sink.build_trap();
+            self.sink.build_unreachable();
+        }
+        // flurry_ev_set_disabled(ptr %entry, i8 %val) -> i8 (old value)
+        {
+            let f = self.fns.ev_set_disabled;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let ev = self.sink.fn_param(f, 0);
+            let val = self.sink.fn_param(f, 1);
+            let dis_p = self.ev_field(ev, E_DISABLED, "dis_p");
+            let old = self.sink.build_load_aligned(self.t.i8_ty, dis_p, 1, "old");
+            self.sink.build_store_aligned(val, dis_p, 1);
+            self.sink.build_ret(old);
+        }
+        // flurry_cont_swap_pool(ptr %ctx, ptr %new_pool) -> ptr (previous pool vtable)
         {
             let f = self.fns.swap_pool;
             let bb = self.sink.append_block(f, "entry");
             self.sink.position_at_end(bb);
-            let new_pool = self.sink.fn_param(f, 0);
-            let task = self
+            let ctx = self.sink.fn_param(f, 0);
+            let new_pool = self.sink.fn_param(f, 1);
+            let root = self
                 .sink
-                .build_call(self.fns.current_task, &[], self.t.ptr_ty, "task");
-            let owner = self.sink.build_struct_gep(self.t.task_ty, task, 1, "owner");
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let owner = self.ctx_field(root, C_STACK_POOL, "pool_p");
             let prev = self
                 .sink
                 .build_load_aligned(self.t.ptr_ty, owner, 8, "prev_pool");
             self.sink.build_store_aligned(new_pool, owner, 8);
             self.sink.build_ret(prev);
         }
-        // flurry_cont_is_aborting() -> i1
+        // flurry_cont_is_aborting(ptr %ctx) -> i1
         {
             let f = self.fns.is_aborting;
-            let bb = self.sink.append_block(f, "entry");
-            self.sink.position_at_end(bb);
-            let flag =
-                self.sink
-                    .build_load_aligned(self.t.i8_ty, self.g.abort_pending, 1, "ab_flag");
+            let entry = self.sink.append_block(f, "entry");
+            let load_bb = self.sink.append_block(f, "load_ab");
+            let null_bb = self.sink.append_block(f, "ret_false");
+            let ctx = self.sink.fn_param(f, 0);
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, load_bb, null_bb);
+            self.sink.position_at_end(load_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let ab_p = self.ctx_field(root, C_ABORT_PENDING, "ab_p");
+            let flag = self.sink.build_load_aligned(self.t.i8_ty, ab_p, 1, "ab");
             let zero = self.sink.const_int(self.t.i8_ty, 0, false);
             let res = self.sink.build_icmp(LlvmCmpPred::Ne, flag, zero, "is_ab");
             self.sink.build_ret(res);
+            self.sink.position_at_end(null_bb);
+            let f0 = self.sink.const_int(self.t.i1_ty, 0, false);
+            self.sink.build_ret(f0);
         }
-        // flurry_c_frame_enter() -> i64
+        // flurry_ctx_set_direct_abort(ptr %ctx, i8 %val)
+        {
+            let f = self.fns.set_direct_abort;
+            let entry = self.sink.append_block(f, "entry");
+            let store_bb = self.sink.append_block(f, "store_dab");
+            let done_bb = self.sink.append_block(f, "done");
+            let ctx = self.sink.fn_param(f, 0);
+            let val = self.sink.fn_param(f, 1);
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, store_bb, done_bb);
+            self.sink.position_at_end(store_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let dab_p = self.ctx_field(root, C_DIRECT_ABORT, "dab_p");
+            self.sink.build_store_aligned(val, dab_p, 1);
+            self.sink.build_br(done_bb);
+            self.sink.position_at_end(done_bb);
+            self.sink.build_ret_void();
+        }
+        // flurry_ctx_is_direct_aborting(ptr %ctx) -> i1
+        {
+            let f = self.fns.is_direct_aborting;
+            let entry = self.sink.append_block(f, "entry");
+            let load_bb = self.sink.append_block(f, "load_dab");
+            let null_bb = self.sink.append_block(f, "ret_false");
+            let ctx = self.sink.fn_param(f, 0);
+            self.sink.position_at_end(entry);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let nn = self.sink.build_icmp(LlvmCmpPred::Ne, ctx, null_p, "nn");
+            self.sink.build_cond_br(nn, load_bb, null_bb);
+            self.sink.position_at_end(load_bb);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let dab_p = self.ctx_field(root, C_DIRECT_ABORT, "dab_p");
+            let flag = self.sink.build_load_aligned(self.t.i8_ty, dab_p, 1, "dab");
+            let zero = self.sink.const_int(self.t.i8_ty, 0, false);
+            let res = self.sink.build_icmp(LlvmCmpPred::Ne, flag, zero, "is_dab");
+            self.sink.build_ret(res);
+            self.sink.position_at_end(null_bb);
+            let f0 = self.sink.const_int(self.t.i1_ty, 0, false);
+            self.sink.build_ret(f0);
+        }
+        // flurry_c_frame_enter(ptr %ctx) -> i64
         {
             let f = self.fns.c_frame_enter;
             let bb = self.sink.append_block(f, "entry");
             self.sink.position_at_end(bb);
-            let d0 = self
+            let ctx = self.sink.fn_param(f, 0);
+            let root = self
                 .sink
-                .build_load_aligned(self.t.i64_ty, self.g.c_frame_depth, 8, "d0");
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
+            let d0 = self.sink.build_load_aligned(self.t.i64_ty, cd_p, 8, "d0");
             let one = self.sink.const_int(self.t.i64_ty, 1, false);
             let d1 = self.sink.build_int_binop(IntegerOp::Add, d0, one, "d1");
-            self.sink.build_store_aligned(d1, self.g.c_frame_depth, 8);
+            self.sink.build_store_aligned(d1, cd_p, 8);
             self.sink.build_ret(d0);
         }
-        // flurry_c_frame_exit(i64 %prev)
+        // flurry_c_frame_exit(ptr %ctx, i64 %prev)
         {
             let f = self.fns.c_frame_exit;
             let bb = self.sink.append_block(f, "entry");
             self.sink.position_at_end(bb);
-            let prev = self.sink.fn_param(f, 0);
-            self.sink.build_store_aligned(prev, self.g.c_frame_depth, 8);
+            let ctx = self.sink.fn_param(f, 0);
+            let prev = self.sink.fn_param(f, 1);
+            let root = self
+                .sink
+                .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
+            let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
+            self.sink.build_store_aligned(prev, cd_p, 8);
             self.sink.build_ret_void();
         }
     }
@@ -1040,11 +1438,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     // ── 3. Pooled Stack Acquire & Release (`mmap` + `mprotect` Guard Pages) ──
 
     fn emit_stack_acquire(&mut self) {
-        let f = self.fns.stack_acquire;
+        // flurry_stack_acquire(ptr %pool, i64 %req_bytes, ptr %out_bytes) -> ptr
+        {
+            let f = self.fns.stack_acquire;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let pool = self.sink.fn_param(f, 0);
+            let req = self.sink.fn_param(f, 1);
+            let out = self.sink.fn_param(f, 2);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let res = self.sink.build_call(
+                self.fns.stack_acquire_ctx,
+                &[null_p, pool, req, out],
+                self.t.ptr_ty,
+                "res",
+            );
+            self.sink.build_ret(res);
+        }
+
+        // flurry_stack_acquire_ctx(ptr %root_ctx, ptr %pool, i64 %req_bytes, ptr %out_bytes) -> ptr
+        let f = self.fns.stack_acquire_ctx;
         let entry = self.sink.append_block(f, "entry");
         let custom_bb = self.sink.append_block(f, "custom_pool");
         let default_bb = self.sink.append_block(f, "default_pool");
-        let try_tls_bb = self.sink.append_block(f, "try_tls");
+        let try_cache_bb = self.sink.append_block(f, "try_cache");
         let pop_bb = self.sink.append_block(f, "pop");
         let alloc_bb = self.sink.append_block(f, "alloc");
         let protect_bb = self.sink.append_block(f, "protect_guard");
@@ -1052,9 +1469,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let done_bb = self.sink.append_block(f, "done");
         let oom_bb = self.sink.append_block(f, "oom");
 
-        let pool = self.sink.fn_param(f, 0);
-        let req_bytes = self.sink.fn_param(f, 1);
-        let out_bytes = self.sink.fn_param(f, 2);
+        let root_ctx = self.sink.fn_param(f, 0);
+        let pool = self.sink.fn_param(f, 1);
+        let req_bytes = self.sink.fn_param(f, 2);
+        let out_bytes = self.sink.fn_param(f, 3);
 
         self.sink.position_at_end(entry);
         let null_p = self.sink.const_null(self.t.ptr_ty);
@@ -1070,10 +1488,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.ptr_ty, acq_p, 8, "acq_fn");
         let ctx_p = self.sink.build_struct_gep(self.t.pool_ty, pool, 2, "ctx_p");
-        let ctx = self.sink.build_load_aligned(self.t.ptr_ty, ctx_p, 8, "ctx");
+        let pctx = self.sink.build_load_aligned(self.t.ptr_ty, ctx_p, 8, "ctx");
         let custom_mem = self.sink.build_indirect_call(
             acq_fn,
-            &[ctx, req_bytes, out_bytes],
+            &[pctx, req_bytes, out_bytes],
             self.t.ptr_ty,
             "custom_mem",
         );
@@ -1092,13 +1510,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let is_std = self
             .sink
             .build_icmp(LlvmCmpPred::Eq, size, std_sz, "is_std");
-        self.sink.build_cond_br(is_std, try_tls_bb, alloc_bb);
+        let has_ctx = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, root_ctx, null_p, "has_ctx");
+        let can_pop = self.sink.build_and(is_std, has_ctx, "can_pop");
+        self.sink.build_cond_br(can_pop, try_cache_bb, alloc_bb);
 
-        // TLS cache pop
-        self.sink.position_at_end(try_tls_bb);
+        // Per-ExecCtx cache pop (ZERO TLS!)
+        self.sink.position_at_end(try_cache_bb);
+        let head_p = self.ctx_field(root_ctx, C_FREE_STACKS, "fh_p");
         let head = self
             .sink
-            .build_load_aligned(self.t.ptr_ty, self.g.stack_pool_head, 8, "head");
+            .build_load_aligned(self.t.ptr_ty, head_p, 8, "head");
         let has_cached = self
             .sink
             .build_icmp(LlvmCmpPred::Ne, head, null_p, "has_cached");
@@ -1106,17 +1529,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         self.sink.position_at_end(pop_bb);
         let next = self.sink.build_load_aligned(self.t.ptr_ty, head, 8, "next");
-        self.sink
-            .build_store_aligned(next, self.g.stack_pool_head, 8);
-        let cnt = self
-            .sink
-            .build_load_aligned(self.t.i64_ty, self.g.stack_pool_count, 8, "cnt");
+        self.sink.build_store_aligned(next, head_p, 8);
+        let cnt_p = self.ctx_field(root_ctx, C_FREE_COUNT, "fc_p");
+        let cnt = self.sink.build_load_aligned(self.t.i64_ty, cnt_p, 8, "cnt");
         let one64 = self.sink.const_int(self.t.i64_ty, 1, false);
         let dec = self
             .sink
             .build_int_binop(IntegerOp::Subtract, cnt, one64, "dec");
-        self.sink
-            .build_store_aligned(dec, self.g.stack_pool_count, 8);
+        self.sink.build_store_aligned(dec, cnt_p, 8);
         self.sink.build_store_aligned(std_sz, out_bytes, 8);
         self.sink.build_ret(head);
 
@@ -1183,18 +1603,39 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     }
 
     fn emit_stack_release(&mut self) {
-        let f = self.fns.stack_release;
+        // flurry_stack_release(ptr %pool, ptr %base, i64 %bytes)
+        {
+            let f = self.fns.stack_release;
+            let bb = self.sink.append_block(f, "entry");
+            self.sink.position_at_end(bb);
+            let pool = self.sink.fn_param(f, 0);
+            let base = self.sink.fn_param(f, 1);
+            let bytes = self.sink.fn_param(f, 2);
+            let null_p = self.sink.const_null(self.t.ptr_ty);
+            let _ = self.sink.build_call(
+                self.fns.stack_release_ctx,
+                &[null_p, pool, base, bytes],
+                self.t.void_ty,
+                "",
+            );
+            self.sink.build_ret_void();
+        }
+
+        // flurry_stack_release_ctx(ptr %root_ctx, ptr %pool, ptr %base, i64 %bytes)
+        let f = self.fns.stack_release_ctx;
         let entry = self.sink.append_block(f, "entry");
         let dispatch_bb = self.sink.append_block(f, "dispatch");
         let custom_bb = self.sink.append_block(f, "custom_release");
+        let check_ctx_bb = self.sink.append_block(f, "check_ctx");
         let check_cap_bb = self.sink.append_block(f, "check_cap");
         let push_bb = self.sink.append_block(f, "push");
         let unmap_bb = self.sink.append_block(f, "unmap_slot");
         let ret_bb = self.sink.append_block(f, "ret_void");
 
-        let pool = self.sink.fn_param(f, 0);
-        let base = self.sink.fn_param(f, 1);
-        let bytes = self.sink.fn_param(f, 2);
+        let root_ctx = self.sink.fn_param(f, 0);
+        let pool = self.sink.fn_param(f, 1);
+        let base = self.sink.fn_param(f, 2);
+        let bytes = self.sink.fn_param(f, 3);
 
         self.sink.position_at_end(entry);
         let null_p = self.sink.const_null(self.t.ptr_ty);
@@ -1207,7 +1648,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let has_custom = self
             .sink
             .build_icmp(LlvmCmpPred::Ne, pool, null_p, "has_custom");
-        self.sink.build_cond_br(has_custom, custom_bb, check_cap_bb);
+        self.sink.build_cond_br(has_custom, custom_bb, check_ctx_bb);
 
         self.sink.position_at_end(custom_bb);
         let rel_p = self.sink.build_struct_gep(self.t.pool_ty, pool, 1, "rel_p");
@@ -1215,42 +1656,46 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.ptr_ty, rel_p, 8, "rel_fn");
         let ctx_p = self.sink.build_struct_gep(self.t.pool_ty, pool, 2, "ctx_p");
-        let ctx = self.sink.build_load_aligned(self.t.ptr_ty, ctx_p, 8, "ctx");
+        let pctx = self.sink.build_load_aligned(self.t.ptr_ty, ctx_p, 8, "ctx");
         let _ = self
             .sink
-            .build_indirect_call(rel_fn, &[ctx, base, bytes], self.t.void_ty, "");
+            .build_indirect_call(rel_fn, &[pctx, base, bytes], self.t.void_ty, "");
         self.sink.build_ret_void();
 
-        self.sink.position_at_end(check_cap_bb);
+        self.sink.position_at_end(check_ctx_bb);
         let std_sz = self
             .sink
             .const_int(self.t.i64_ty, DEFAULT_STACK_BYTES, false);
         let is_std = self
             .sink
             .build_icmp(LlvmCmpPred::Eq, bytes, std_sz, "is_std");
-        let cnt = self
+        let has_ctx = self
             .sink
-            .build_load_aligned(self.t.i64_ty, self.g.stack_pool_count, 8, "cnt");
+            .build_icmp(LlvmCmpPred::Ne, root_ctx, null_p, "has_ctx");
+        let can_check = self.sink.build_and(is_std, has_ctx, "can_check");
+        self.sink.build_cond_br(can_check, check_cap_bb, unmap_bb);
+
+        self.sink.position_at_end(check_cap_bb);
+        let cnt_p = self.ctx_field(root_ctx, C_FREE_COUNT, "fc_p");
+        let cnt = self.sink.build_load_aligned(self.t.i64_ty, cnt_p, 8, "cnt");
         let cap = self
             .sink
             .const_int(self.t.i64_ty, TLS_POOL_MAX_CACHED, false);
         let under_cap = self
             .sink
             .build_icmp(LlvmCmpPred::Ult, cnt, cap, "under_cap");
-        let can_cache = self.sink.build_and(is_std, under_cap, "can_cache");
-        self.sink.build_cond_br(can_cache, push_bb, unmap_bb);
+        self.sink.build_cond_br(under_cap, push_bb, unmap_bb);
 
         self.sink.position_at_end(push_bb);
+        let head_p = self.ctx_field(root_ctx, C_FREE_STACKS, "fh_p");
         let head = self
             .sink
-            .build_load_aligned(self.t.ptr_ty, self.g.stack_pool_head, 8, "head");
+            .build_load_aligned(self.t.ptr_ty, head_p, 8, "head");
         self.sink.build_store_aligned(head, base, 8);
-        self.sink
-            .build_store_aligned(base, self.g.stack_pool_head, 8);
+        self.sink.build_store_aligned(base, head_p, 8);
         let one64 = self.sink.const_int(self.t.i64_ty, 1, false);
         let inc = self.sink.build_int_binop(IntegerOp::Add, cnt, one64, "inc");
-        self.sink
-            .build_store_aligned(inc, self.g.stack_pool_count, 8);
+        self.sink.build_store_aligned(inc, cnt_p, 8);
         self.sink.build_ret_void();
 
         self.sink.position_at_end(unmap_bb);
@@ -1271,6 +1716,118 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
 
         self.sink.position_at_end(ret_bb);
+        self.sink.build_ret_void();
+    }
+
+    // ── 3b. Rebind Suspended Continuation Chain to Active Root ExecCtx & Splice Saved Evidence ──
+
+    fn emit_rebind_cont(&mut self) {
+        // flurry_cont_rebind_root(ptr %cont, ptr %root)
+        let f = self.fns.rebind_cont;
+        let entry = self.sink.append_block(f, "entry");
+        let walk_bb = self.sink.append_block(f, "walk_cont");
+        let walk_body_bb = self.sink.append_block(f, "walk_body");
+        let check_ev_bb = self.sink.append_block(f, "check_ev");
+        let splice_loop_bb = self.sink.append_block(f, "splice_loop");
+        let splice_step_bb = self.sink.append_block(f, "splice_step");
+        let splice_link_bb = self.sink.append_block(f, "splice_link");
+        let done_bb = self.sink.append_block(f, "done");
+
+        let cont = self.sink.fn_param(f, 0);
+        let root = self.sink.fn_param(f, 1);
+
+        self.sink.position_at_end(entry);
+        let null_p = self.sink.const_null(self.t.ptr_ty);
+        let c_slot = self.sink.build_alloca(self.t.ptr_ty, "c_slot");
+        let p_slot = self.sink.build_alloca(self.t.ptr_ty, "p_slot");
+        let old_tail_p = self.cont_field(cont, F_EV_TAIL, "old_tail_p");
+        let old_tail = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, old_tail_p, 8, "old_tail");
+        let saved_ev_p = self.cont_field(cont, F_SAVED_EV_HEAD, "saved_ev_p");
+        let saved_ev = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, saved_ev_p, 8, "saved_ev");
+        let root_ev_p = self.ctx_field(root, C_EV_HEAD, "root_ev_p");
+        let new_outer = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, root_ev_p, 8, "new_outer");
+
+        let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
+        let ra = self.sink.build_load_aligned(self.t.ptr_ty, ra_p, 8, "ra");
+        let has_ra = self.sink.build_icmp(LlvmCmpPred::Ne, ra, null_p, "has_ra");
+        let start_c = self.sink.build_select(has_ra, ra, cont, "start_c");
+        self.sink.build_store_aligned(start_c, c_slot, 8);
+        self.sink.build_br(walk_bb);
+
+        self.sink.position_at_end(walk_bb);
+        let cur_c = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, c_slot, 8, "cur_c");
+        let c_nn = self.sink.build_icmp(LlvmCmpPred::Ne, cur_c, null_p, "c_nn");
+        self.sink.build_cond_br(c_nn, walk_body_bb, check_ev_bb);
+
+        self.sink.position_at_end(walk_body_bb);
+        let inner_ctx = self.cont_field(cur_c, F_INNER_CTX, "inner_ctx");
+        let ic_root_p = self.ctx_field(inner_ctx, C_ROOT, "ic_root_p");
+        self.sink.build_store_aligned(root, ic_root_p, 8);
+        let cet_p = self.cont_field(cur_c, F_EV_TAIL, "cet_p");
+        let cet = self.sink.build_load_aligned(self.t.ptr_ty, cet_p, 8, "cet");
+        let cet_eq = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, cet, old_tail, "cet_eq");
+        let cet_new = self.sink.build_select(cet_eq, new_outer, cet, "cet_new");
+        self.sink.build_store_aligned(cet_new, cet_p, 8);
+        let cse_p = self.cont_field(cur_c, F_SAVED_EV_HEAD, "cse_p");
+        let cse = self.sink.build_load_aligned(self.t.ptr_ty, cse_p, 8, "cse");
+        let cse_eq = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, cse, old_tail, "cse_eq");
+        let cse_new = self.sink.build_select(cse_eq, new_outer, cse, "cse_new");
+        self.sink.build_store_aligned(cse_new, cse_p, 8);
+        let at_cont = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, cur_c, cont, "at_cont");
+        let par_p = self.cont_field(cur_c, F_PARENT, "par_p");
+        let par = self.sink.build_load_aligned(self.t.ptr_ty, par_p, 8, "par");
+        let next_c = self.sink.build_select(at_cont, null_p, par, "next_c");
+        self.sink.build_store_aligned(next_c, c_slot, 8);
+        self.sink.build_br(walk_bb);
+
+        self.sink.position_at_end(check_ev_bb);
+        let ev_diff = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, saved_ev, old_tail, "ev_diff");
+        let ev_nn = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, saved_ev, null_p, "ev_nn");
+        let need_splice = self.sink.build_and(ev_diff, ev_nn, "need_splice");
+        self.sink.build_store_aligned(saved_ev, p_slot, 8);
+        self.sink
+            .build_cond_br(need_splice, splice_loop_bb, done_bb);
+
+        self.sink.position_at_end(splice_loop_bb);
+        let p = self.sink.build_load_aligned(self.t.ptr_ty, p_slot, 8, "p");
+        let pp_p = self.ev_field(p, E_PREV, "pp_p");
+        let pp = self.sink.build_load_aligned(self.t.ptr_ty, pp_p, 8, "pp");
+        let pp_null = self.sink.build_icmp(LlvmCmpPred::Eq, pp, null_p, "pp_null");
+        let pp_tail = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, pp, old_tail, "pp_tail");
+        let pp_stop = self.sink.build_or(pp_null, pp_tail, "pp_stop");
+        self.sink
+            .build_cond_br(pp_stop, splice_link_bb, splice_step_bb);
+
+        self.sink.position_at_end(splice_step_bb);
+        self.sink.build_store_aligned(pp, p_slot, 8);
+        self.sink.build_br(splice_loop_bb);
+
+        self.sink.position_at_end(splice_link_bb);
+        self.sink.build_store_aligned(new_outer, pp_p, 8);
+        self.sink.build_store_aligned(saved_ev, root_ev_p, 8);
+        self.sink.build_br(done_bb);
+
+        self.sink.position_at_end(done_bb);
         self.sink.build_ret_void();
     }
 
@@ -1296,14 +1853,20 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let entry_env = self.sink.build_load_aligned(self.t.ptr_ty, ee_p, 8, "ee");
         let bs_p = self.cont_field(cont, F_B_STORAGE, "bs_p");
         let b_storage = self.sink.build_load_aligned(self.t.ptr_ty, bs_p, 8, "bs");
-        let task_p = self.cont_field(cont, F_INNER_TASK, "task_p");
+        let inner_ctx = self.cont_field(cont, F_INNER_CTX, "inner_ctx");
 
         let ctrl = self.sink.build_indirect_call(
             entry_fn,
-            &[entry_env, b_storage, task_p],
+            &[entry_env, b_storage, inner_ctx],
             self.t.ptr_ty,
             "ctrl",
         );
+
+        let root_p = self.ctx_field(inner_ctx, C_ROOT, "root_p");
+        let root = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, root_p, 8, "root");
+        let ab_p = self.ctx_field(root, C_ABORT_PENDING, "ab_p");
 
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         let cur_status = self
@@ -1316,25 +1879,21 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink
             .build_cond_br(is_self_abort, self_abort_bb, check_anc_abort_bb);
 
-        // This continuation itself was the abort target: clear TLS abort flag and return to flurry_cont_abort.
         self.sink.position_at_end(self_abort_bb);
         let zero8 = self.sink.const_int(self.t.i8_ty, 0, false);
-        self.sink
-            .build_store_aligned(zero8, self.g.abort_pending, 1);
+        self.sink.build_store_aligned(zero8, ab_p, 1);
         self.sink.build_br(finish_bb);
 
-        // Check if an ANCESTOR continuation is aborting through us.
         self.sink.position_at_end(check_anc_abort_bb);
-        let ab_flag =
-            self.sink
-                .build_load_aligned(self.t.i8_ty, self.g.abort_pending, 1, "ab_flag");
+        let ab_flag = self
+            .sink
+            .build_load_aligned(self.t.i8_ty, ab_p, 1, "ab_flag");
         let is_anc_abort = self
             .sink
             .build_icmp(LlvmCmpPred::Ne, ab_flag, zero8, "is_anc_ab");
         self.sink
             .build_cond_br(is_anc_abort, anc_abort_bb, check_ctrl_bb);
 
-        // Ancestor abort: mark this nested boundary aborted with ctrl=1 while KEEPING abort_pending=1!
         self.sink.position_at_end(anc_abort_bb);
         self.sink.build_store_aligned(st_abort, status_p, 4);
         let ctrl_p_anc = self.cont_field(cont, F_CTRL, "ctrl_p_anc");
@@ -1342,7 +1901,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_store_aligned(fail_ctrl, ctrl_p_anc, 8);
         self.sink.build_br(finish_bb);
 
-        // Normal completion vs unwind/panic
         self.sink.position_at_end(check_ctrl_bb);
         let null_p = self.sink.const_null(self.t.ptr_ty);
         let ok = self.sink.build_icmp(LlvmCmpPred::Eq, ctrl, null_p, "ok");
@@ -1369,7 +1927,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let parent = self
             .sink
             .build_load_aligned(self.t.ptr_ty, parent_p, 8, "parent");
-        self.sink.build_store_aligned(parent, self.g.active_cont, 8);
+        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+        self.sink.build_store_aligned(parent, act_p, 8);
+        let ev_tail_p = self.cont_field(cont, F_EV_TAIL, "ev_tail_p");
+        let ev_tail = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, ev_tail_p, 8, "ev_tail");
+        let ev_head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+        self.sink.build_store_aligned(ev_tail, ev_head_p, 8);
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let caller_sp = self.sink.build_load_aligned(self.t.ptr_ty, csp_p, 8, "csp");
@@ -1445,6 +2010,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     }
 
     fn emit_cont_suspend(&mut self) {
+        // flurry_cont_suspend(ptr %ctx, ptr %hdl_fn, ptr %hdl_env, ptr %args, ptr %y_ptr, i64 %y_bytes) -> i8
         let f = self.fns.cont_suspend;
         let entry = self.sink.append_block(f, "entry");
         let no_cont_bb = self.sink.append_block(f, "no_cont");
@@ -1456,17 +2022,22 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let mark_c_bb = self.sink.append_block(f, "mark_c");
         let store_bb = self.sink.append_block(f, "store_fields");
 
-        let handler_fn = self.sink.fn_param(f, 0);
-        let handler_env = self.sink.fn_param(f, 1);
-        let args_ptr = self.sink.fn_param(f, 2);
-        let y_ptr = self.sink.fn_param(f, 3);
-        let y_bytes = self.sink.fn_param(f, 4);
+        let caller_ctx = self.sink.fn_param(f, 0);
+        let handler_fn = self.sink.fn_param(f, 1);
+        let handler_env = self.sink.fn_param(f, 2);
+        let args_ptr = self.sink.fn_param(f, 3);
+        let y_ptr = self.sink.fn_param(f, 4);
+        let y_bytes = self.sink.fn_param(f, 5);
 
         self.sink.position_at_end(entry);
         let cur_slot = self.sink.build_alloca(self.t.ptr_ty, "cur_slot");
+        let root = self
+            .sink
+            .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "root");
+        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
         let active = self
             .sink
-            .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "active");
+            .build_load_aligned(self.t.ptr_ty, act_p, 8, "active");
         let null_p = self.sink.const_null(self.t.ptr_ty);
         let has_active = self
             .sink
@@ -1516,9 +2087,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let cont = self
             .sink
             .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "cont");
+        let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
         let cur_c = self
             .sink
-            .build_load_aligned(self.t.i64_ty, self.g.c_frame_depth, 8, "cur_c");
+            .build_load_aligned(self.t.i64_ty, cd_p, 8, "cur_c");
         let start_c_p = self.cont_field(cont, F_START_C_DEPTH, "start_c_p");
         let start_c = self
             .sink
@@ -1550,11 +2122,23 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_store_aligned(y_bytes, yb_p, 8);
         let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
         self.sink.build_store_aligned(active, ra_p, 8);
+        // Detach inner evidence sub-chain `[root->ev_head .. cont->ev_tail)` cleanly!
+        let ev_head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+        let cur_ev = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, ev_head_p, 8, "cur_ev");
+        let saved_ev_p = self.cont_field(cont, F_SAVED_EV_HEAD, "saved_ev_p");
+        self.sink.build_store_aligned(cur_ev, saved_ev_p, 8);
+        let ev_tail_p = self.cont_field(cont, F_EV_TAIL, "ev_tail_p");
+        let ev_tail = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, ev_tail_p, 8, "ev_tail");
+        self.sink.build_store_aligned(ev_tail, ev_head_p, 8);
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         let parent = self
             .sink
             .build_load_aligned(self.t.ptr_ty, parent_p, 8, "parent");
-        self.sink.build_store_aligned(parent, self.g.active_cont, 8);
+        self.sink.build_store_aligned(parent, act_p, 8);
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let caller_sp = self.sink.build_load_aligned(self.t.ptr_ty, csp_p, 8, "csp");
@@ -1565,6 +2149,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             "sw",
         );
 
+        // Resumed! Re-resolve `root` from `caller_ctx` because we may have resumed on a NEW root ctx!
+        let new_root =
+            self.sink
+                .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "new_root");
         let new_status = self
             .sink
             .build_load_aligned(self.t.i32_ty, status_p, 4, "new_st");
@@ -1572,27 +2160,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let st_is_ab = self
             .sink
             .build_icmp(LlvmCmpPred::Eq, new_status, st_abort, "st_ab");
-        let ab_flag =
-            self.sink
-                .build_load_aligned(self.t.i8_ty, self.g.abort_pending, 1, "ab_flag");
-        let zero8 = self.sink.const_int(self.t.i8_ty, 0, false);
-        let tls_is_ab = self
+        let new_ab_p = self.ctx_field(new_root, C_ABORT_PENDING, "new_ab_p");
+        let ab_flag = self
             .sink
-            .build_icmp(LlvmCmpPred::Ne, ab_flag, zero8, "tls_ab");
-        let aborting = self.sink.build_or(st_is_ab, tls_is_ab, "aborting");
+            .build_load_aligned(self.t.i8_ty, new_ab_p, 1, "ab_flag");
+        let zero8 = self.sink.const_int(self.t.i8_ty, 0, false);
+        let ctx_is_ab = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, ab_flag, zero8, "ctx_ab");
+        let aborting = self.sink.build_or(st_is_ab, ctx_is_ab, "aborting");
         let res = self.sink.build_select(aborting, one8, zero8, "res");
         self.sink.build_ret(res);
     }
 
-    // ── 5. Free, Task Sync & Dispatch Loop ───────────────────────────────────
+    // ── 5. Free & Dispatch Loop (Zero TLS) ───────────────────────────────────
 
     fn emit_cont_free(&mut self) {
+        // flurry_cont_free(ptr %cont, ptr %root_ctx)
         let f = self.fns.cont_free;
         let entry = self.sink.append_block(f, "entry");
         let free_b_bb = self.sink.append_block(f, "free_b");
         let free_cont_bb = self.sink.append_block(f, "free_cont");
 
         let cont = self.sink.fn_param(f, 0);
+        let root_ctx = self.sink.fn_param(f, 1);
 
         self.sink.position_at_end(entry);
         let base_p = self.cont_field(cont, F_STACK_BASE, "base_p");
@@ -1608,8 +2199,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.ptr_ty, pool_p, 8, "pool");
         let _ = self.sink.build_call(
-            self.fns.stack_release,
-            &[pool, base, bytes],
+            self.fns.stack_release_ctx,
+            &[root_ctx, pool, base, bytes],
             self.t.void_ty,
             "",
         );
@@ -1634,44 +2225,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
     }
 
-    fn emit_sync_task(&mut self) {
-        let f = self.fns.sync_task;
-        let entry = self.sink.append_block(f, "entry");
-        let check_bb = self.sink.append_block(f, "check_cancel");
-        let prop_bb = self.sink.append_block(f, "propagate");
-        let done_bb = self.sink.append_block(f, "done");
-
-        let cont = self.sink.fn_param(f, 0);
-        let caller_task = self.sink.fn_param(f, 1);
-
-        self.sink.position_at_end(entry);
-        let null_p = self.sink.const_null(self.t.ptr_ty);
-        let has_caller = self
-            .sink
-            .build_icmp(LlvmCmpPred::Ne, caller_task, null_p, "has_caller");
-        self.sink.build_cond_br(has_caller, check_bb, done_bb);
-
-        self.sink.position_at_end(check_bb);
-        let polled =
-            self.sink
-                .build_call(self.fns.task_poll, &[caller_task], self.t.ptr_ty, "polled");
-        let cancelled = self
-            .sink
-            .build_icmp(LlvmCmpPred::Ne, polled, null_p, "cancelled");
-        self.sink.build_cond_br(cancelled, prop_bb, done_bb);
-
-        self.sink.position_at_end(prop_bb);
-        let inner_task = self.cont_field(cont, F_INNER_TASK, "inner_task");
-        let _ = self
-            .sink
-            .build_call(self.fns.task_cancel, &[inner_task], self.t.void_ty, "");
-        self.sink.build_br(done_bb);
-
-        self.sink.position_at_end(done_bb);
-        self.sink.build_ret_void();
-    }
-
     fn emit_dispatch_loop(&mut self) {
+        // flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %root_ctx) -> ptr
         let f = self.fns.dispatch_loop;
         let entry = self.sink.append_block(f, "entry");
         let loop_bb = self.sink.append_block(f, "loop_head");
@@ -1687,10 +2242,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         let cont = self.sink.fn_param(f, 0);
         let out_b_ptr = self.sink.fn_param(f, 1);
-        let caller_task = self.sink.fn_param(f, 2);
+        let root_ctx = self.sink.fn_param(f, 2);
 
         self.sink.position_at_end(entry);
-        // Allocate `resumed_slot` ONCE in entry block (O(1) stack across arbitrary yield counts).
         let resumed_slot = self.sink.build_alloca(self.t.i8_ty, "resumed_slot");
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         self.sink.build_br(loop_bb);
@@ -1719,7 +2273,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         let h_ctrl = self.sink.build_indirect_call(
             hf,
-            &[he, ap, cont, rp, out_b_ptr, resumed_slot, caller_task],
+            &[he, ap, cont, rp, out_b_ptr, resumed_slot, root_ctx],
             self.t.ptr_ty,
             "h_ctrl",
         );
@@ -1747,18 +2301,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_store_aligned(st_run, status_p, 4);
         let _ = self
             .sink
-            .build_call(self.fns.sync_task, &[cont, caller_task], self.t.void_ty, "");
-        let prev_active =
-            self.sink
-                .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "prev_act");
+            .build_call(self.fns.rebind_cont, &[cont, root_ctx], self.t.void_ty, "");
+        let act_p = self.ctx_field(root_ctx, C_ACTIVE_CONT, "act_p");
+        let prev_active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, act_p, 8, "prev_act");
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         self.sink.build_store_aligned(prev_active, parent_p, 8);
         let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
         let ra = self.sink.build_load_aligned(self.t.ptr_ty, ra_p, 8, "ra");
         let has_ra = self.sink.build_icmp(LlvmCmpPred::Ne, ra, null_p, "has_ra");
         let next_active = self.sink.build_select(has_ra, ra, cont, "next_active");
-        self.sink
-            .build_store_aligned(next_active, self.g.active_cont, 8);
+        self.sink.build_store_aligned(next_active, act_p, 8);
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         let sp = self.sink.build_load_aligned(self.t.ptr_ty, sp_p, 8, "sp");
@@ -1771,7 +2325,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(loop_bb);
 
         self.sink.position_at_end(arm_done_bb);
-        // Arm did not tail-resume: handler owns `cont` (aborted, non-tail resumed, or escaped it).
         self.sink.build_ret(h_ctrl);
 
         self.sink.position_at_end(finished_bb);
@@ -1808,11 +2361,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.position_at_end(cleanup_bb);
         let _ = self
             .sink
-            .build_call(self.fns.cont_free, &[cont], self.t.void_ty, "");
+            .build_call(self.fns.cont_free, &[cont, root_ctx], self.t.void_ty, "");
         self.sink.build_ret(ctrl);
     }
 
-    // ── 6. Boundary Runner (`flurry_cap_run_*`) ──────────────────────────────
+    // ── 6. Boundary Runner (`flurry_cap_run_*`, Zero TLS) ────────────────────
 
     fn emit_cap_run_sized(&mut self) {
         let f = self.fns.cap_run_sized;
@@ -1832,7 +2385,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let b_bytes = self.sink.fn_param(f, 3);
         let own_handlers = self.sink.fn_param(f, 4);
         let own_count = self.sink.fn_param(f, 5);
-        let caller_task = self.sink.fn_param(f, 6);
+        let caller_ctx = self.sink.fn_param(f, 6);
         let requested_stack_bytes = self.sink.fn_param(f, 7);
 
         self.sink.position_at_end(entry);
@@ -1853,15 +2406,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret(fail0);
 
         self.sink.position_at_end(init_bb);
-        let eff_task = self.resolve_effective_task(caller_task);
+        let root = self
+            .sink
+            .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "root");
+        let pool_field_p = self.ctx_field(root, C_STACK_POOL, "pool_fp");
         let pool = self
             .sink
-            .build_call(self.fns.task_pool, &[eff_task], self.t.ptr_ty, "pool");
+            .build_load_aligned(self.t.ptr_ty, pool_field_p, 8, "pool");
         let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
         self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
         let base = self.sink.build_call(
-            self.fns.stack_acquire,
-            &[pool, requested_stack_bytes, actual_bytes_slot],
+            self.fns.stack_acquire_ctx,
+            &[root, pool, requested_stack_bytes, actual_bytes_slot],
             self.t.ptr_ty,
             "base",
         );
@@ -1897,8 +2453,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "oom_b");
         let _ = self.sink.build_call(
-            self.fns.stack_release,
-            &[pool, base, oom_bytes],
+            self.fns.stack_release_ctx,
+            &[root, pool, base, oom_bytes],
             self.t.void_ty,
             "",
         );
@@ -1951,35 +2507,44 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let cf_p = self.cont_field(cont, F_CROSSED_C, "cf_p");
         let zero8 = self.sink.const_int(self.t.i8_ty, 0, false);
         self.sink.build_store_aligned(zero8, cf_p, 1);
-        let c_depth =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, self.g.c_frame_depth, 8, "c_depth");
+        let cd_field_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_fp");
+        let c_depth = self
+            .sink
+            .build_load_aligned(self.t.i64_ty, cd_field_p, 8, "c_depth");
         let cd_p = self.cont_field(cont, F_START_C_DEPTH, "cd_p");
         self.sink.build_store_aligned(c_depth, cd_p, 8);
-        let tid_i = self
-            .sink
-            .build_ptr_to_int(self.g.c_frame_depth, self.t.i64_ty, "tid_i");
+        let tid_i = self.sink.build_ptr_to_int(root, self.t.i64_ty, "tid_i");
         let tid_p = self.cont_field(cont, F_ORIGIN_TID, "tid_p");
         self.sink.build_store_aligned(tid_i, tid_p, 8);
-        let inner_task = self.cont_field(cont, F_INNER_TASK, "inner_task");
+        let inner_ctx = self.cont_field(cont, F_INNER_CTX, "inner_ctx");
         let _ = self
             .sink
-            .build_call(self.fns.task_init, &[inner_task, pool], self.t.void_ty, "");
-        let _ = self
+            .build_call(self.fns.ctx_init, &[inner_ctx, pool], self.t.void_ty, "");
+        let ic_root_p = self.ctx_field(inner_ctx, C_ROOT, "ic_root_p");
+        self.sink.build_store_aligned(root, ic_root_p, 8);
+        let or_p = self.cont_field(cont, F_ORIGIN_ROOT, "or_p");
+        self.sink.build_store_aligned(root, or_p, 8);
+        let ev_head_p = self.ctx_field(root, C_EV_HEAD, "ev_head_p");
+        let cur_ev = self
             .sink
-            .build_call(self.fns.sync_task, &[cont, eff_task], self.t.void_ty, "");
+            .build_load_aligned(self.t.ptr_ty, ev_head_p, 8, "cur_ev");
+        let ev_tail_p = self.cont_field(cont, F_EV_TAIL, "ev_tail_p");
+        self.sink.build_store_aligned(cur_ev, ev_tail_p, 8);
+        let saved_ev_p = self.cont_field(cont, F_SAVED_EV_HEAD, "saved_ev_p");
+        self.sink.build_store_aligned(cur_ev, saved_ev_p, 8);
         let oh_p = self.cont_field(cont, F_OWN_HANDLERS, "oh_p");
         self.sink.build_store_aligned(own_handlers, oh_p, 8);
         let oc_p = self.cont_field(cont, F_OWN_COUNT, "oc_p");
         self.sink.build_store_aligned(own_count, oc_p, 8);
         let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
         self.sink.build_store_aligned(cont, ra_p, 8);
-        let prev_active =
-            self.sink
-                .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "prev_act");
+        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+        let prev_active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, act_p, 8, "prev_act");
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         self.sink.build_store_aligned(prev_active, parent_p, 8);
-        self.sink.build_store_aligned(cont, self.g.active_cont, 8);
+        self.sink.build_store_aligned(cont, act_p, 8);
 
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let _ = self.sink.build_call(
@@ -1990,7 +2555,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         );
         let ctrl = self.sink.build_call(
             self.fns.dispatch_loop,
-            &[cont, out_b_ptr, eff_task],
+            &[cont, out_b_ptr, root],
             self.t.ptr_ty,
             "ctrl",
         );
@@ -1998,7 +2563,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     }
 
     fn emit_cap_run_wrappers(&mut self) {
-        // flurry_cap_run_with_handlers -> active pool default stack size (`0` => 256 KiB for default TLS pool, or custom pool's `slot_capacity_bytes`)
+        // flurry_cap_run_with_handlers -> active pool default stack size
         {
             let f = self.fns.cap_run_with_handlers;
             let bb = self.sink.append_block(f, "entry");
@@ -2042,7 +2607,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             );
             self.sink.build_ret(ctrl);
         }
-        // flurry_cap_run -> no own_handlers table (catch-all raw boundary)
+        // flurry_cap_run(entry_fn, entry_env, out_b, b_bytes, legacy_task):
+        // Stack-allocates a local Zero-TLS `%flurry.ctx` initialized with `legacy_task.pool`!
         {
             let f = self.fns.cap_run;
             let bb = self.sink.append_block(f, "entry");
@@ -2051,20 +2617,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let p1 = self.sink.fn_param(f, 1);
             let p2 = self.sink.fn_param(f, 2);
             let p3 = self.sink.fn_param(f, 3);
-            let p4 = self.sink.fn_param(f, 4);
+            let legacy_task = self.sink.fn_param(f, 4);
+            let local_ctx = self.sink.build_alloca(self.t.ctx_ty, "local_ctx");
+            let pool =
+                self.sink
+                    .build_call(self.fns.task_pool, &[legacy_task], self.t.ptr_ty, "pool");
+            let _ = self
+                .sink
+                .build_call(self.fns.ctx_init, &[local_ctx, pool], self.t.void_ty, "");
             let null_p = self.sink.const_null(self.t.ptr_ty);
             let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
             let ctrl = self.sink.build_call(
                 self.fns.cap_run_with_handlers,
-                &[p0, p1, p2, p3, null_p, zero64, p4],
+                &[p0, p1, p2, p3, null_p, zero64, local_ctx],
                 self.t.ptr_ty,
                 "ctrl",
             );
+            let _ = self
+                .sink
+                .build_call(self.fns.ctx_destroy, &[local_ctx], self.t.void_ty, "");
             self.sink.build_ret(ctrl);
         }
     }
 
-    // ── 7. Explicit One-Shot Resume & Abort ──────────────────────────────────
+    // ── 7. Explicit One-Shot Resume & Abort (Zero TLS) ───────────────────────
 
     fn emit_resume_raw(&mut self) {
         let f = self.fns.resume_raw;
@@ -2075,13 +2651,21 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let do_copy_y_bb = self.sink.append_block(f, "do_copy_y");
         let memcpy_y_bb = self.sink.append_block(f, "memcpy_y");
         let switch_in_bb = self.sink.append_block(f, "switch_in");
+        let init_fb_bb = self.sink.append_block(f, "init_fb");
+        let resolve_ctx_bb = self.sink.append_block(f, "resolve_ctx");
+        let run_resume_bb = self.sink.append_block(f, "run_resume");
+        let destroy_fb_bb = self.sink.append_block(f, "destroy_fb");
+        let ret_bb = self.sink.append_block(f, "ret");
 
         let cont = self.sink.fn_param(f, 0);
         let arg_addr = self.sink.fn_param(f, 1);
         let out_addr = self.sink.fn_param(f, 2);
-        let caller_task = self.sink.fn_param(f, 3);
+        let caller_ctx = self.sink.fn_param(f, 3);
 
         self.sink.position_at_end(entry);
+        let fb_ctx = self.sink.build_alloca(self.t.ctx_ty, "fb_ctx");
+        let root_slot = self.sink.build_alloca(self.t.ptr_ty, "root_slot");
+        let ctrl_slot = self.sink.build_alloca(self.t.i64_ty, "ctrl_slot");
         let null_p = self.sink.const_null(self.t.ptr_ty);
         let nn = self.sink.build_icmp(LlvmCmpPred::Ne, cont, null_p, "nn");
         self.sink.build_cond_br(nn, check_status_bb, bad_bb);
@@ -2128,23 +2712,45 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(switch_in_bb);
 
         self.sink.position_at_end(switch_in_bb);
-        let eff_task = self.resolve_effective_task(caller_task);
+        let has_ctx = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, caller_ctx, null_p, "has_ctx");
+        self.sink.build_cond_br(has_ctx, resolve_ctx_bb, init_fb_bb);
+
+        self.sink.position_at_end(init_fb_bb);
+        let _ = self
+            .sink
+            .build_call(self.fns.ctx_init, &[fb_ctx, null_p], self.t.void_ty, "");
+        self.sink.build_store_aligned(fb_ctx, root_slot, 8);
+        self.sink.build_br(run_resume_bb);
+
+        self.sink.position_at_end(resolve_ctx_bb);
+        let resolved_root =
+            self.sink
+                .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "root");
+        self.sink.build_store_aligned(resolved_root, root_slot, 8);
+        self.sink.build_br(run_resume_bb);
+
+        self.sink.position_at_end(run_resume_bb);
+        let root = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, root_slot, 8, "root");
         let st_run = self.sink.const_int(self.t.i32_ty, STATUS_RUNNING, false);
         self.sink.build_store_aligned(st_run, status_p, 4);
         let _ = self
             .sink
-            .build_call(self.fns.sync_task, &[cont, eff_task], self.t.void_ty, "");
-        let prev_active =
-            self.sink
-                .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "prev_act");
+            .build_call(self.fns.rebind_cont, &[cont, root], self.t.void_ty, "");
+        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+        let prev_active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, act_p, 8, "prev_act");
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         self.sink.build_store_aligned(prev_active, parent_p, 8);
         let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
         let ra = self.sink.build_load_aligned(self.t.ptr_ty, ra_p, 8, "ra");
         let has_ra = self.sink.build_icmp(LlvmCmpPred::Ne, ra, null_p, "has_ra");
         let next_active = self.sink.build_select(has_ra, ra, cont, "next_active");
-        self.sink
-            .build_store_aligned(next_active, self.g.active_cont, 8);
+        self.sink.build_store_aligned(next_active, act_p, 8);
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         let sp = self.sink.build_load_aligned(self.t.ptr_ty, sp_p, 8, "sp");
@@ -2159,12 +2765,25 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_int_to_ptr(out_addr, self.t.ptr_ty, "out_ptr");
         let ctrl = self.sink.build_call(
             self.fns.dispatch_loop,
-            &[cont, out_ptr, eff_task],
+            &[cont, out_ptr, root],
             self.t.ptr_ty,
             "ctrl",
         );
         let ctrl_i = self.sink.build_ptr_to_int(ctrl, self.t.i64_ty, "ctrl_i");
-        self.sink.build_ret(ctrl_i);
+        self.sink.build_store_aligned(ctrl_i, ctrl_slot, 8);
+        self.sink.build_cond_br(has_ctx, ret_bb, destroy_fb_bb);
+
+        self.sink.position_at_end(destroy_fb_bb);
+        let _ = self
+            .sink
+            .build_call(self.fns.ctx_destroy, &[fb_ctx], self.t.void_ty, "");
+        self.sink.build_br(ret_bb);
+
+        self.sink.position_at_end(ret_bb);
+        let ret_v = self
+            .sink
+            .build_load_aligned(self.t.i64_ty, ctrl_slot, 8, "ret_v");
+        self.sink.build_ret(ret_v);
     }
 
     fn emit_abort(&mut self) {
@@ -2173,13 +2792,19 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let check_status_bb = self.sink.append_block(f, "check_status");
         let check_c_bb = self.sink.append_block(f, "check_c");
         let bad_bb = self.sink.append_block(f, "bad");
+        let abort_ctx_bb = self.sink.append_block(f, "abort_ctx");
+        let init_fb_bb = self.sink.append_block(f, "init_fb");
+        let resolve_ctx_bb = self.sink.append_block(f, "resolve_ctx");
         let abort_switch_bb = self.sink.append_block(f, "abort_switch");
+        let destroy_fb_bb = self.sink.append_block(f, "destroy_fb");
         let done_bb = self.sink.append_block(f, "done");
 
         let cont = self.sink.fn_param(f, 0);
-        let caller_task = self.sink.fn_param(f, 1);
+        let caller_ctx = self.sink.fn_param(f, 1);
 
         self.sink.position_at_end(entry);
+        let fb_ctx = self.sink.build_alloca(self.t.ctx_ty, "fb_ctx");
+        let root_slot = self.sink.build_alloca(self.t.ptr_ty, "root_slot");
         let null_p = self.sink.const_null(self.t.ptr_ty);
         let is_null = self
             .sink
@@ -2202,32 +2827,55 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let cf = self.sink.build_load_aligned(self.t.i8_ty, cf_p, 1, "cf");
         let zero8 = self.sink.const_int(self.t.i8_ty, 0, false);
         let crosses = self.sink.build_icmp(LlvmCmpPred::Ne, cf, zero8, "crosses");
-        self.sink.build_cond_br(crosses, bad_bb, abort_switch_bb);
+        self.sink.build_cond_br(crosses, bad_bb, abort_ctx_bb);
 
         self.sink.position_at_end(bad_bb);
         self.sink.build_trap();
         self.sink.build_unreachable();
 
+        self.sink.position_at_end(abort_ctx_bb);
+        let has_ctx = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, caller_ctx, null_p, "has_ctx");
+        self.sink.build_cond_br(has_ctx, resolve_ctx_bb, init_fb_bb);
+
+        self.sink.position_at_end(init_fb_bb);
+        let _ = self
+            .sink
+            .build_call(self.fns.ctx_init, &[fb_ctx, null_p], self.t.void_ty, "");
+        self.sink.build_store_aligned(fb_ctx, root_slot, 8);
+        self.sink.build_br(abort_switch_bb);
+
+        self.sink.position_at_end(resolve_ctx_bb);
+        let resolved_root =
+            self.sink
+                .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "root");
+        self.sink.build_store_aligned(resolved_root, root_slot, 8);
+        self.sink.build_br(abort_switch_bb);
+
         self.sink.position_at_end(abort_switch_bb);
-        let eff_task = self.resolve_effective_task(caller_task);
+        let root = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, root_slot, 8, "root");
         let st_abort = self.sink.const_int(self.t.i32_ty, STATUS_ABORTING, false);
         self.sink.build_store_aligned(st_abort, status_p, 4);
         let one8 = self.sink.const_int(self.t.i8_ty, 1, false);
-        self.sink.build_store_aligned(one8, self.g.abort_pending, 1);
+        let ab_p = self.ctx_field(root, C_ABORT_PENDING, "ab_p");
+        self.sink.build_store_aligned(one8, ab_p, 1);
         let _ = self
             .sink
-            .build_call(self.fns.sync_task, &[cont, eff_task], self.t.void_ty, "");
-        let prev_active =
-            self.sink
-                .build_load_aligned(self.t.ptr_ty, self.g.active_cont, 8, "prev_act");
+            .build_call(self.fns.rebind_cont, &[cont, root], self.t.void_ty, "");
+        let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
+        let prev_active = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, act_p, 8, "prev_act");
         let parent_p = self.cont_field(cont, F_PARENT, "parent_p");
         self.sink.build_store_aligned(prev_active, parent_p, 8);
         let ra_p = self.cont_field(cont, F_RESUME_ACTIVE, "ra_p");
         let ra = self.sink.build_load_aligned(self.t.ptr_ty, ra_p, 8, "ra");
         let has_ra = self.sink.build_icmp(LlvmCmpPred::Ne, ra, null_p, "has_ra");
         let next_active = self.sink.build_select(has_ra, ra, cont, "next_active");
-        self.sink
-            .build_store_aligned(next_active, self.g.active_cont, 8);
+        self.sink.build_store_aligned(next_active, act_p, 8);
         let csp_p = self.cont_field(cont, F_CALLER_SP, "csp_p");
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         let sp = self.sink.build_load_aligned(self.t.ptr_ty, sp_p, 8, "sp");
@@ -2237,12 +2885,16 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.t.ptr_ty,
             "sw",
         );
-        // Belt-and-suspenders: clear abort_pending if not already cleared by flurry_cont_entry.
-        self.sink
-            .build_store_aligned(zero8, self.g.abort_pending, 1);
+        self.sink.build_store_aligned(zero8, ab_p, 1);
         let _ = self
             .sink
-            .build_call(self.fns.cont_free, &[cont], self.t.void_ty, "");
+            .build_call(self.fns.cont_free, &[cont, root], self.t.void_ty, "");
+        self.sink.build_cond_br(has_ctx, done_bb, destroy_fb_bb);
+
+        self.sink.position_at_end(destroy_fb_bb);
+        let _ = self
+            .sink
+            .build_call(self.fns.ctx_destroy, &[fb_ctx], self.t.void_ty, "");
         self.sink.build_br(done_bb);
 
         self.sink.position_at_end(done_bb);
@@ -2344,12 +2996,23 @@ mod tests {
             "flurry_task_cancel",
             "flurry_task_poll",
             "flurry_task_pool",
-            "flurry_cont_current_task",
+            "flurry_ctx_init",
+            "flurry_ctx_destroy",
+            "flurry_ctx_root",
+            "flurry_ev_push",
+            "flurry_ev_pop",
+            "flurry_ev_lookup",
+            "flurry_ev_set_disabled",
             "flurry_cont_swap_pool",
             "flurry_cont_is_aborting",
+            "flurry_ctx_set_direct_abort",
+            "flurry_ctx_is_direct_aborting",
             "flurry_cont_init_frame",
+            "flurry_stack_acquire_ctx",
             "flurry_stack_acquire",
+            "flurry_stack_release_ctx",
             "flurry_stack_release",
+            "flurry_cont_rebind_root",
             "flurry_cont_entry",
             "flurry_cont_owns_handler",
             "flurry_cont_suspend",

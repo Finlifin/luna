@@ -49,10 +49,11 @@ pub use unit::{
     IirEffectHandler, IirEnvParam, IirId, IirInst, IirInstView, IirLocalMeta, IirMatchArm, IirOp,
     IirParam, IirUnit, InlineHint, LoweredCleanupSite, ParamContractsSummary, PointerParamAttrs,
     RawIirOp, RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan, ScalarCmpOp, SummaryCleanupPlan,
-    SummaryCleanupSite, collect_evidence_slots, convert_bit_selection, decode_callsite_behaviors,
-    decode_cleanup_plan, decode_cleanup_sites, decode_iir_bit_selections, decode_param_contracts,
-    effect_decl_abi, encode_callsite_behaviors, encode_cleanup_plan, encode_cleanup_sites,
-    encode_flow_elisions, encode_iir_bit_selections, encode_param_contracts, evidence_key,
-    hash_effect_op_args, is_flow_check_elided,
+    SummaryCleanupSite, callable_type_takes_exec_ctx, collect_evidence_slots,
+    convert_bit_selection, decode_callsite_behaviors, decode_cleanup_plan, decode_cleanup_sites,
+    decode_iir_bit_selections, decode_param_contracts, effect_decl_abi, effect_row_needs_exec_ctx,
+    encode_callsite_behaviors, encode_cleanup_plan, encode_cleanup_sites, encode_flow_elisions,
+    encode_iir_bit_selections, encode_param_contracts, evidence_key, hash_effect_op_args,
+    is_flow_check_elided, type_carries_continuation, unit_takes_exec_ctx,
 };
 pub use verify::{IirVerifyError, verify_iir_unit, verify_iir_unit_and_emit};
