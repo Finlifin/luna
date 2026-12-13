@@ -1,0 +1,10 @@
+use canvas;
+use glyphs;
+use layout;
+use report;
+use style;
+use tests;
+
+pub use model.{CharSet, Code, Config, IndexType, Kind, Label, LabelAttach, Location, Report}
+pub use source_map.{FileId, SourceMap, SourceSpan}
+pub use style.{Color, ColorGenerator, ColorMode, Paint, Stream}

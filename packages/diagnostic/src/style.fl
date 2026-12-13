@@ -1,0 +1,184 @@
+use builtin.fmt.{ByteWriter, Display}
+use std.prelude.*;
+
+pub enum Stream {
+    stderr,
+    stdout,
+}
+
+pub enum ColorMode {
+    auto,
+    always,
+    never,
+}
+
+derive Clone, Copy, Eq, Debug for Stream;
+derive Clone, Copy, Eq, Debug for ColorMode;
+
+mod terminal {
+    ^attrs.abi(.c)
+    pub fn isatty(fd: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub fn _isatty(fd: i32) -> i32;
+}
+
+impl Stream {
+    pub fn is_terminal(self) -> bool {
+        let fd: i32 = if self == .stdout { 1 } else { 2 }
+        inline if build.target.is_windows() {
+            terminal._isatty(fd) != 0
+        } else {
+            inline if build.target.is_unix() { terminal.isatty(fd) != 0 } else { false }
+        }
+    }
+}
+
+-- A missing or inaccessible variable supplies its documented default.
+fn env_is(name: str, value: str, fallback: bool) -> bool {
+    std.env.env_var(name) match {
+        s! => s.equals_str(value),
+        error _ => fallback,
+    }
+}
+
+impl ColorMode {
+    pub fn enabled(self, stream: Stream) -> bool {
+        return false while self == .never;
+        return true while self == .always;
+        return true while not env_is("CLICOLOR_FORCE", "0", true);
+        return false while not stream.is_terminal();
+        return false while not env_is("NO_COLOR", "", true) or env_is("CLICOLOR", "0", false);
+        not env_is("TERM", "dumb", not build.target.is_windows())
+    }
+}
+
+pub enum Color {
+    plain,
+    primary,
+    black,
+    red,
+    green,
+    yellow,
+    blue,
+    magenta,
+    cyan,
+    white,
+    bright_black,
+    bright_red,
+    bright_green,
+    bright_yellow,
+    bright_blue,
+    bright_magenta,
+    bright_cyan,
+    bright_white,
+    fixed(u8),
+    rgb(u8, u8, u8),
+}
+
+derive Clone, Copy, Eq, Debug for Color;
+
+impl Color {
+    fn begin(self, out: *W, background: bool) -> !W.Err void where W :- ByteWriter {
+        return while self == .plain;
+        out.write_str("\x{1b}[")!;
+        let code: u8 = self match {
+            .primary => 39,
+            .black => 30,
+            .red => 31,
+            .green => 32,
+            .yellow => 33,
+            .blue => 34,
+            .magenta => 35,
+            .cyan => 36,
+            .white => 37,
+            .bright_black => 90,
+            .bright_red => 91,
+            .bright_green => 92,
+            .bright_yellow => 93,
+            .bright_blue => 94,
+            .bright_magenta => 95,
+            .bright_cyan => 96,
+            .bright_white => 97,
+            .fixed(_) => 38,
+            .rgb(_, _, _) => 38,
+            .plain => 0,
+        }
+        let ansi = if background { code + 10u8 } else { code }
+        ansi.as(Display).fmt(out)!;
+        self match {
+            .fixed(value) => {
+                out.write_str(";5;")!;
+                value.as(Display).fmt(out)!;
+            },
+            .rgb(r, g, b) => {
+                out.write_str(";2;")!;
+                r.as(Display).fmt(out)!;
+                out.write_str(";")!;
+                g.as(Display).fmt(out)!;
+                out.write_str(";")!;
+                b.as(Display).fmt(out)!;
+            },
+            _ => {},
+        }
+        out.write_str("m")
+    }
+
+    fn finish(self, out: *W) -> !W.Err void where W :- ByteWriter {
+        if self != .plain {
+            out.write_str("\x{1b}[0m")!;
+        }
+    }
+}
+
+pub struct Paint {
+    text: str,
+    fg: Color = Color.plain,
+    bg: Color = Color.plain,
+    mode: ColorMode = ColorMode.auto,
+    stream: Stream = Stream.stderr,
+}
+
+impl Display for Paint {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        return output.write_str(self.text.*) while not self.mode.*.enabled(self.stream.*);
+        self.fg.*.begin(output, false)!;
+        self.bg.*.begin(output, true)!;
+        output.write_str(self.text.*)!;
+        if self.fg.* != .plain or self.bg.* != .plain {
+            output.write_str("\x{1b}[0m")!;
+        }
+    }
+}
+
+pub struct ColorGenerator {
+    state: Array<u16, 3>,
+    brightness: f32,
+}
+
+impl ColorGenerator {
+    pub fn new(.state: Array<u16, 3> = [30000u16, 15000u16, 35000u16], .min_brightness: f32 = 0.5f32) -> Self {
+        let floor = when {
+            min_brightness >= 1.0f32 => 1.0f32,
+            min_brightness > 0.0f32 => min_brightness,
+            else => 0.0f32,
+        }
+        ColorGenerator { state: state, brightness: floor }
+    }
+
+    -- Ariadne's three phase increments and xterm 6x6x6 color cube.
+    pub fn next(*self) -> Color {
+        let floor = self.brightness.*;
+        var index = 0.0f32;
+        var scale = 5.0f32;
+        for step in 0usize..3usize {
+            let i = 2usize - step;
+            let delta = (40503usize * (i * 4usize + 1130usize)).as(u16);
+            self.state[i].* +%= delta;
+            let unit = self.state[i].*.as(f32) / 65535.0f32;
+            index += (unit * (1.0f32 - floor) + floor) * scale;
+            scale *= 6.0f32;
+        }
+        Color.fixed(16u8 + index.as(u8))
+    }
+}

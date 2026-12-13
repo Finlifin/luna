@@ -1,0 +1,185 @@
+use layout.{Frame, Mark, Row}
+use model.{CharSet, Config}
+use std.prelude.*;
+use style.Color;
+
+struct Glyphs {
+    horizontal: char,
+    vertical: char,
+    cross: char,
+    gap: char,
+    up: char,
+    right: char,
+    open: char,
+    close: char,
+    bottom: char,
+    corner: char,
+    branch: char,
+    anchor: char,
+    underline: char,
+}
+
+derive Clone, Copy for Glyphs;
+
+impl Glyphs {
+    fn new(set: CharSet) -> Self {
+        set match {
+            .unicode =>
+                Glyphs {
+                    horizontal: '─',
+                    vertical: '│',
+                    cross: '┼',
+                    gap: '┆',
+                    up: '▲',
+                    right: '▶',
+                    open: '╭',
+                    close: '╯',
+                    bottom: '┴',
+                    corner: '╰',
+                    branch: '├',
+                    anchor: '┬',
+                    underline: '─',
+                },
+            .ascii =>
+                Glyphs {
+                    horizontal: '-',
+                    vertical: '|',
+                    cross: '+',
+                    gap: ':',
+                    up: '^',
+                    right: '>',
+                    open: ',',
+                    close: '\'',
+                    bottom: '^',
+                    corner: '\x{60}',
+                    branch: '|',
+                    anchor: '|',
+                    underline: '^',
+                },
+        }
+    }
+}
+
+struct Cell {
+    head: char,
+    tail: char,
+    ink: Color,
+    tail_ink: Color,
+}
+
+impl Cell {
+    fn new(head: char, tail: char, ink: Color) -> Self {
+        Cell { head: head, tail: tail, ink: ink, tail_ink: ink }
+    }
+
+    fn blank() -> Self = Self.new(' ', ' ', .plain);
+}
+
+enum Pass {
+    source_line,
+    folded,
+    stem(usize),
+    arrow(usize),
+}
+
+derive Clone, Copy for Pass;
+
+-- An active rail runs to the right across later lanes. Each lane consumes just
+-- one or two columns, irrespective of the nesting depth or number of crossings.
+struct Rails {
+    route: ?Mark,
+    pointer: ?Mark,
+}
+
+impl Rails {
+    fn new() -> Self = Rails { route: null, pointer: null }
+
+    fn step(*self, frame: *Frame, pass: Pass, lane: usize, glyphs: Glyphs, cfg: Config) -> Cell {
+        let limit = lane == frame.lanes.*;
+        var vertical: ?Mark = null;
+        var corner: ?Mark = null;
+        let idx = frame.index.*;
+        if not limit {
+            let mark = frame.marks.get(lane).unwrap();
+
+            -- An opening exactly at the next line break already reserves its rail.
+            if (idx >= mark.first or mark.start == frame.line.char_end.*) and idx <= mark.last {
+                let start = mark.first == idx;
+                let end = mark.last == idx;
+                if (pass matches .source_line or .folded) and frame.is_margin(mark) {
+                    self.pointer.* = mark;
+                } else if not start and (not end or (pass matches .source_line or .folded)) {
+                    vertical = mark;
+                } else {
+                    let row = frame.row_of(mark.ordinal);
+                    pass match {
+                        .stem(r) or .arrow(r) => {
+                            if r == row and (pass matches .arrow(_)) and not (frame.is_margin(mark) and start) {
+                                corner = mark;
+                                self.route.* = mark;
+                            } else if (start and r >= row and frame.is_margin(mark)) or (start and r > row) or (end and r <= row) {
+                                vertical = mark;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        let h = glyphs.horizontal;
+        if corner is mark? do {
+            let ch = if mark.first == idx { glyphs.open } else { glyphs.corner }
+            return Cell.new(ch, h, mark.color);
+        }
+        if self.route.* is mark? do {
+            let ch = if vertical.is_some() and not cfg.cross_gap { glyphs.cross } else { h }
+            return Cell.new(ch, h, mark.color);
+        }
+        if vertical is mark? do {
+            let ch = if pass matches .folded { glyphs.gap } else { glyphs.vertical }
+            return Cell { head: ch, tail: ' ', ink: mark.color, tail_ink: .plain }
+        }
+        if self.pointer.* is mark? do {
+            return Cell.new(glyphs.right, ' ', mark.color) while limit;
+            return Cell.new(h, h, mark.color) while frame.marks.get(lane).unwrap().ordinal != mark.ordinal;
+            return Cell.new(if mark.first == idx { glyphs.open } else { glyphs.branch }, h, mark.color);
+        }
+        Cell.blank()
+    }
+}
+
+impl Glyphs {
+    fn stem(*self, frame: *Frame, row: usize, col: usize, cfg: Config) -> Cell {
+        let under: ?Mark = if row == 0usize and cfg.underlines { frame.highlight(col, true) } else { null }
+        if frame.vertical(col, row) is v? do {
+            return Cell.new(self.anchor.*, self.underline.*, v.color) while under.is_some();
+            return Cell.new(self.up.*, ' ', v.color) while v.multi() and row == 0usize and cfg.multiline_arrows;
+            return Cell.new(self.vertical.*, ' ', v.color);
+        }
+        if under is u? do {
+            return Cell.new(self.underline.*, self.underline.*, u.color);
+        }
+        Cell.blank()
+    }
+
+    fn arrow(*self, frame: *Frame, row: usize, col: usize, item: Row, cfg: Config) -> Cell {
+        let ink = item.mark.color;
+        let h = self.horizontal.*;
+        if col == item.column and not frame.is_margin(item.mark) {
+            let turn = when {
+                not item.mark.multi() => self.corner.*,
+                item.text => self.bottom.*,
+                else => self.close.*,
+            }
+            return Cell.new(turn, h, ink);
+        }
+        let across = if item.mark.multi() { col <= item.column or item.text } else { col > item.column }
+        if frame.vertical(col, row) is v? do {
+            return Cell.new(self.cross.*, ' ', ink) while across and not cfg.cross_gap;
+            return Cell.new(h, h, ink) while across;
+            let ch = if v.multi() and row == 0usize and cfg.compact { self.up.* } else { self.vertical.* }
+            return Cell { head: ch, tail: ' ', ink: v.color, tail_ink: ink }
+        }
+        if across { Cell.new(h, h, ink) } else { Cell.blank() }
+    }
+}

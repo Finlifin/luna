@@ -1,0 +1,286 @@
+use model.{Config, IndexType, Label, LabelAttach, Report}
+use source_map.{FileId, Line, SourceMap}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use style.Color;
+
+-- Scalar coordinates are shared by styling, line folding and arrow routing.
+-- Only the ordinal is needed to recover a label's borrowed message.
+struct Mark {
+    ordinal: usize,
+    group: usize,
+    file: FileId,
+    start: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+    message: bool,
+    color: Color,
+    order: i32,
+    priority: i32,
+}
+
+derive Clone, Copy for Mark;
+
+impl Mark {
+    fn len(self) -> usize = self.end - self.start;
+    fn multi(self) -> bool = self.first != self.last;
+    fn lane(self) -> bool = self.multi() and self.message;
+    fn contains(self, offset: usize) -> bool = self.start <= offset and offset < self.end;
+
+    fn anchor(self, attach: LabelAttach) -> usize {
+        return self.start while self.start == self.end;
+        attach match {
+            .start => self.start,
+            .middle => self.start + self.len() / 2usize,
+            .end => self.end - 1usize,
+        }
+    }
+
+    fn outranks(self, other: Self) -> bool {
+        self.priority > other.priority or (self.priority == other.priority and self.len() < other.len())
+    }
+
+    fn compare(self, other: Self) -> Order {
+        return self.group.cmp(other.group.ref) while self.group != other.group;
+        if self.lane() != other.lane() {
+            return if self.lane() { .less } else { .greater }
+        }
+        if self.multi() != other.multi() {
+            return if self.multi() { .less } else { .greater }
+        }
+        if self.multi() {
+            let a = self.len();
+            let b = other.len();
+            return b.cmp(a.ref);
+        }
+        .equal
+    }
+}
+
+fn scalar_offset(sources: *SourceMap<.A = A, .allocator = alloc>, file: FileId, offset: usize, units: IndexType) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if units == .byte { sources.byte_to_char(file, offset) } else { offset }
+}
+
+fn normalize(sources: *SourceMap<.A = A, .allocator = alloc>, label: Label, ordinal: usize, units: IndexType, previous: Slice<Mark>) -> ?Mark
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while label.start > label.end;
+    let start? = scalar_offset(sources, label.file, label.start, units) else { return null; }
+    let end? = scalar_offset(sources, label.file, label.end, units) else { return null; }
+    let first? = sources.line_index(label.file, start) else { return null; }
+    let final_offset = if end > start { end - 1usize } else { start }
+    let last? = sources.line_index(label.file, final_offset) else { return null; }
+    let count? = sources.char_count(label.file) else { return null; }
+    return null while end > count;
+    var group = ordinal;
+    for i in 0usize..previous.len() {
+        let mark = previous.get(i).unwrap();
+        if mark.file == label.file {
+            group = mark.group;
+            break;
+        }
+    }
+    Mark {
+        ordinal: ordinal,
+        group: group,
+        file: label.file,
+        start: start,
+        end: end,
+        first: first,
+        last: last,
+        message: label.message.is_some(),
+        color: label.color,
+        order: label.order,
+        priority: label.priority,
+    }
+}
+
+struct Row {
+    mark: Mark,
+    column: usize,
+    text: bool,
+}
+
+derive Clone, Copy for Row;
+
+impl Row {
+    fn compare(self, other: Self) -> Order {
+        return self.mark.order.cmp(other.mark.order.ref) while self.mark.order != other.mark.order;
+        return self.column.cmp(other.column.ref) while self.column != other.column;
+        other.mark.start.cmp(self.mark.start.ref)
+    }
+}
+
+fn digits(n: usize) -> usize {
+    var rest = n;
+    var width = 1usize;
+    while rest >= 10usize {
+        rest /= 10usize;
+        width += 1usize;
+    }
+    width
+}
+
+-- One scratch row per valid input. Reuse the same bounded storage on every line.
+struct Plan
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    marks: Vec<Mark, .A = A, .allocator = alloc>,
+    rows: Vec<Row, .A = A, .allocator = alloc>,
+    width: usize,
+}
+
+impl Plan<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn prepare(report: *Report, sources: *SourceMap<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        var marks = Vec<Mark, .A = A, .allocator = alloc>.new();
+        var rows = Vec<Row, .A = A, .allocator = alloc>.new();
+        var width = 1usize;
+        for i in 0usize..report.labels.len() {
+            let label = report.labels.get(i).unwrap();
+            let mark? = normalize(sources, label, i, report.config.index_type.*, marks.as_slice()) else { continue; }
+            let full_width = digits(mark.last + 1usize);
+            if full_width > width {
+                width = full_width;
+            }
+            marks.try_push(mark)!;
+            rows.try_push(Row { mark: mark, column: 0usize, text: false })!;
+        }
+        marks.as_slice().sort_by(|a, b| a.*.compare(b.*));
+        Plan<A, alloc> { marks: marks, rows: rows, width: width }
+    }
+}
+
+struct Frame {
+    marks: Slice<Mark>,
+    lanes: usize,
+    rows: Slice<Row>,
+    margin: ?usize,
+    line: Line,
+    index: usize,
+    arrow_len: usize,
+}
+
+impl Frame {
+    fn layout(marks: Slice<Mark>, scratch: Slice<Row>, line: Line, index: usize, cfg: Config) -> &(marks, scratch) Self {
+        var margin: ?usize = null;
+        var left = 0usize;
+        var latest = 0usize;
+        var lanes = 0usize;
+        for i in 0usize..marks.len() {
+            let mark = marks.get(i).unwrap();
+            break while not mark.lane();
+            lanes += 1usize;
+            continue while mark.first != index and mark.last != index;
+            let pos = if mark.first == index { mark.start } else { mark.end - 1usize }
+            if margin.is_none() or pos < left or (pos == left and mark.start > latest) {
+                margin = mark.ordinal;
+                left = pos;
+                latest = mark.start;
+            }
+        }
+
+        var n = 0usize;
+        var extent = 0usize;
+        for i in 0usize..marks.len() {
+            let mark = marks.get(i).unwrap();
+            if mark.multi() {
+                continue while mark.first != index and mark.last != index;
+                continue while not mark.message or (mark.first == index and margin.contains(mark.ordinal));
+            } else {
+                -- Insertion points on a shared boundary belong to both visible lines.
+                continue while mark.start < line.char_start or mark.end > line.char_end;
+            }
+            let pos = when {
+                not mark.multi() => mark.anchor(cfg.label_attach),
+                mark.first == index => mark.start,
+                else => mark.end - 1usize,
+            }
+            let end = if mark.multi() { line.char_end } else { mark.end }
+            if extent < end - line.char_start {
+                extent = end - line.char_start;
+            }
+            let slot = scratch.get_ref(n).unwrap();
+            slot.* = Row { mark: mark, column: pos - line.char_start, text: not mark.multi() or mark.last == index }
+            n += 1usize;
+        }
+        let rows = scratch.slice(0usize, n).unwrap();
+        rows.sort_by(|a, b| a.*.compare(b.*));
+        Frame {
+            marks: marks,
+            lanes: lanes,
+            rows: rows,
+            margin: margin,
+            line: line,
+            index: index,
+            arrow_len: extent + (if cfg.compact { 1usize } else { 2usize }),
+        }
+    }
+
+    fn is_margin(*self, mark: Mark) -> bool = self.margin.*.contains(mark.ordinal);
+
+    fn covered(*self) -> bool {
+        for i in 0usize..self.marks.len() {
+            let mark = self.marks.get(i).unwrap();
+            break while not mark.multi();
+            return true while mark.contains(self.line.char_start.*);
+        }
+        false
+    }
+
+    fn row_of(*self, ordinal: usize) -> usize {
+        for i in 0usize..self.rows.len() {
+            return i while self.rows.get(i).unwrap().mark.ordinal == ordinal;
+        }
+        0usize
+    }
+
+    fn vertical(*self, col: usize, row: usize) -> ?Mark {
+        for i in row..self.rows.len() {
+            let candidate = self.rows.get(i).unwrap();
+            if candidate.column == col and candidate.mark.message and not self.is_margin(candidate.mark) {
+                return candidate.mark;
+            }
+        }
+        null
+    }
+
+    fn highlight(*self, col: usize, underline: bool) -> ?Mark {
+        let offset = self.line.char_start.* + col;
+        var best: ?Mark = null;
+        if not underline {
+            for i in 0usize..self.marks.len() {
+                let mark = self.marks.get(i).unwrap();
+                break while not mark.multi();
+                continue while not mark.contains(offset);
+                if best.is_none() or mark.outranks(best.unwrap()) or (self.is_margin(mark) and not best.unwrap().outranks(mark)) {
+                    best = mark;
+                }
+            }
+        }
+        for i in 0usize..self.rows.len() {
+            let mark = self.rows.get(i).unwrap().mark;
+            continue while mark.multi() or not mark.contains(offset);
+            if best.is_none() or mark.outranks(best.unwrap()) {
+                best = mark;
+            }
+        }
+        best
+    }
+}

@@ -1,0 +1,261 @@
+use builtin.fmt.{ByteWriter, Display}
+use glyphs.{Cell, Glyphs, Pass, Rails}
+use layout.{Frame, digits}
+use model.{Code, Config, Kind, Report}
+use source_map.scalar_width;
+use std.prelude.*;
+use style.{Color, Stream}
+
+struct Canvas where W :- ByteWriter {
+    out: *W,
+    cfg: Config,
+    glyphs: Glyphs,
+    color: bool,
+    width: usize,
+}
+
+fn column_width(ch: char, col: usize, tab_width: usize) -> usize {
+    if ch == '\t' {
+        return 1usize while tab_width == 0usize;
+        return tab_width - col % tab_width;
+    }
+    if ch.is_whitespace() { 1usize } else { scalar_width(ch) }
+}
+
+impl Canvas<W> where W :- ByteWriter {
+    fn new(out: *W, cfg: Config, stream: Stream, width: usize) -> &out Self {
+        Canvas<W> { out: out, cfg: cfg, glyphs: Glyphs.new(cfg.char_set), color: cfg.color.enabled(stream), width: width }
+    }
+
+    fn ink(*self, color: Color) -> Color = if self.color.* and self.cfg.palette.* { color } else { .plain }
+
+    fn ch(*self, value: char, color: Color) -> !W.Err void {
+        let out = self.out.*;
+        let ink = self.ink(color);
+        ink.begin(out, false)!;
+        out.write_char(value)!;
+        ink.finish(out)
+    }
+
+    fn spaces(*self, n: usize) -> !W.Err void {
+        for i in 0usize..n {
+            self.out.*.write_str(" ")!;
+        }
+    }
+
+    fn cell(*self, pair: Cell, width: usize) -> !W.Err void {
+        return while width == 0usize;
+        self.ch(pair.head, pair.ink)!;
+        for i in 1usize..width {
+            self.ch(pair.tail, pair.tail_ink)!;
+        }
+    }
+
+    fn head(*self, report: *Report) -> !W.Err void {
+        let out = self.out.*;
+        let kind = report.kind.*;
+        let color: Color = kind match {
+            .failure => .red,
+            .warning => .yellow,
+            .advice => .fixed(147u8),
+            .custom(_, custom) => custom,
+        }
+
+        -- An explicit custom title color is independent of the built-in palette.
+        let ink = if self.color.* and (kind matches .custom(_, _)) { color } else { self.ink(color) }
+        ink.begin(out, false)!;
+        if report.code.* is code? do {
+            out.write_str("[")!;
+            code match {
+                .number(n) => {
+                    if n < 10usize {
+                        out.write_str("0")!;
+                    }
+                    n.as(Display).fmt(out)!;
+                },
+                .text(t) => out.write_str(t)!,
+            }
+            out.write_str("] ")!;
+        }
+        let name = kind match {
+            .failure => "Error",
+            .warning => "Warning",
+            .advice => "Advice",
+            .custom(t, _) => t,
+        }
+        out.write_str(name)!;
+        out.write_str(":")!;
+        ink.finish(out)!;
+        out.write_str(" ")!;
+        out.write_str(report.message.*)!;
+        out.write_str("\n")
+    }
+
+    fn separator(*self) -> !W.Err void {
+        self.spaces(self.width.* + 2usize)!;
+        self.ch(self.glyphs.vertical.*, .fixed(246u8))!;
+        self.out.*.write_str("\n")
+    }
+
+    fn section(*self, first: bool, name: str, line: ?usize, column: usize) -> !W.Err void {
+        let out = self.out.*;
+        let glyphs = self.glyphs.*;
+        let ink = Color.fixed(246u8);
+        self.spaces(self.width.* + 2usize)!;
+        self.ch(if first { glyphs.open } else { glyphs.branch }, ink)!;
+        self.ch(glyphs.horizontal, ink)!;
+        self.ch('[', ink)!;
+        out.write_str(" ")!;
+        out.write_str(if name.is_empty() { "<unknown>" } else { name })!;
+        out.write_str(":")!;
+        if line is n? do {
+            n.as(Display).fmt(out)!;
+            out.write_str(":")!;
+            column.as(Display).fmt(out)!;
+        } else {
+            out.write_str("?:?")!;
+        }
+        out.write_str(" ")!;
+        self.ch(']', ink)!;
+        out.write_str("\n")!;
+        if not self.cfg.compact.* {
+            self.separator()!;
+        }
+    }
+
+    fn tail(*self) -> !W.Err void {
+        return while self.cfg.compact.*;
+        let out = self.out.*;
+        let ink = self.ink(.fixed(246u8));
+        ink.begin(out, false)!;
+        for i in 0usize..(self.width.* + 2usize) {
+            out.write_char(self.glyphs.horizontal.*)!;
+        }
+        out.write_char(self.glyphs.close.*)!;
+        ink.finish(out)!;
+        out.write_str("\n")
+    }
+
+    fn prefix(*self, line: ?usize, folded: bool) -> !W.Err void {
+        let out = self.out.*;
+        let ink = self.ink(if line.is_some() { .fixed(246u8) } else { .fixed(240u8) });
+        out.write_str(" ")!;
+        ink.begin(out, false)!;
+        if line is n? do {
+            self.spaces(self.width.* - digits(n))!;
+            n.as(Display).fmt(out)!;
+            out.write_str(" ")!;
+        } else {
+            self.spaces(self.width.* + 1usize)!;
+        }
+        out.write_char(if folded { self.glyphs.gap.* } else { self.glyphs.vertical.* })!;
+        ink.finish(out)!;
+        if not self.cfg.compact.* {
+            out.write_str(" ")!;
+        }
+    }
+
+    fn margin(*self, frame: *Frame, pass: Pass, number: ?usize) -> !W.Err void {
+        self.prefix(number, pass matches .folded)!;
+        return while frame.lanes.* == 0usize;
+        var rails = Rails.new();
+        for i in 0usize..=frame.lanes.* {
+            let pair = rails.step(frame, pass, i, self.glyphs.*, self.cfg.*);
+            self.cell(pair, if self.cfg.compact.* { 1usize } else { 2usize })!;
+        }
+    }
+
+    fn source_line(*self, frame: *Frame, number: usize, text: str) -> !W.Err void {
+        self.margin(frame, .source_line, number)!;
+        var col = 0usize;
+        for value in text.chars() {
+            let ink = frame.highlight(col, false) match {
+                mark? => mark.color,
+                null => Color.fixed(249u8),
+            }
+            if value.is_whitespace() {
+                let width = column_width(value, col, self.cfg.tab_width.*);
+                for i in 0usize..width {
+                    self.ch(' ', ink)!;
+                }
+            } else {
+                self.ch(value, ink)!;
+            }
+            col += 1usize;
+        }
+        self.out.*.write_str("\n")
+    }
+
+    fn connector(*self, frame: *Frame, text: str, row: usize, arrow: bool) -> !W.Err void {
+        let pass = if arrow { Pass.arrow(row) } else { Pass.stem(row) }
+        self.margin(frame, pass, null)!;
+        let cfg = self.cfg.*;
+        let item = frame.rows.get(row).unwrap();
+        var chars = text.chars();
+        for col in 0usize..frame.arrow_len.* {
+            let width = chars.next() match {
+                ch? => column_width(ch, col, cfg.tab_width),
+                null => 1usize,
+            }
+            let pair = if arrow { self.glyphs.arrow(frame, row, col, item, cfg) } else { self.glyphs.stem(frame, row, col, cfg) }
+            self.cell(pair, width)!;
+        }
+    }
+
+    fn messages(*self, frame: *Frame, text: str, report: *Report) -> !W.Err void {
+        let out = self.out.*;
+        for row in 0usize..frame.rows.len() {
+            let item = frame.rows.get(row).unwrap();
+            let msg? = report.labels.get(item.mark.ordinal).unwrap().message else { continue; }
+            if not self.cfg.compact.* {
+                self.connector(frame, text, row, false)!;
+                out.write_str("\n")!;
+            }
+            self.connector(frame, text, row, true)!;
+            if item.text {
+                out.write_str(" ")!;
+                out.write_str(msg)!;
+            }
+            out.write_str("\n")!;
+        }
+    }
+
+    fn annotation_prefix(*self, lanes: usize) -> !W.Err void {
+        self.prefix(null, false)!;
+        return while lanes == 0usize;
+        self.spaces((lanes + 1usize) * (if self.cfg.compact.* { 1usize } else { 2usize }))
+    }
+
+    fn annotations(*self, lanes: usize, title: str, entries: Slice<str>) -> !W.Err void {
+        let out = self.out.*;
+        let ink = self.ink(.fixed(115u8));
+        for i in 0usize..entries.len() {
+            if not self.cfg.compact.* {
+                self.annotation_prefix(lanes)!;
+                out.write_str("\n")!;
+            }
+            let n = i + 1usize;
+            var pad = title.len() + 2usize;
+            var first = true;
+            for line in entries.get(i).unwrap().lines() {
+                self.annotation_prefix(lanes)!;
+                if first {
+                    ink.begin(out, false)!;
+                    out.write_str(title)!;
+                    if entries.len() > 1usize {
+                        out.write_str(" ")!;
+                        n.as(Display).fmt(out)!;
+                        pad += digits(n) + 1usize;
+                    }
+                    ink.finish(out)!;
+                    out.write_str(": ")!;
+                    first = false;
+                } else {
+                    self.spaces(pad)!;
+                }
+                out.write_str(line)!;
+                out.write_str("\n")!;
+            }
+        }
+    }
+}

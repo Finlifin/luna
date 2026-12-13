@@ -1,0 +1,156 @@
+use source_map.{FileId, SourceMap, SourceSpan}
+use std.mem.Allocator;
+use std.prelude.*;
+use style.{Color, ColorMode}
+
+pub enum CharSet {
+    unicode,
+    ascii,
+}
+
+pub enum LabelAttach {
+    start,
+    middle,
+    end,
+}
+
+pub enum IndexType {
+    scalar,
+    byte,
+}
+
+derive Clone, Copy, Eq, Debug for CharSet;
+derive Clone, Copy, Eq, Debug for LabelAttach;
+derive Clone, Copy, Eq, Debug for IndexType;
+
+pub struct Config {
+    cross_gap: bool,
+    label_attach: LabelAttach,
+    compact: bool,
+    underlines: bool,
+    multiline_arrows: bool,
+    color: ColorMode,
+    palette: bool,
+    tab_width: usize,
+    char_set: CharSet,
+    index_type: IndexType,
+}
+
+impl Config {
+    pub pure fn new(
+        .cross_gap: bool = true,
+        .label_attach: LabelAttach = LabelAttach.middle,
+        .compact: bool = false,
+        .underlines: bool = true,
+        .multiline_arrows: bool = true,
+        .color: ColorMode = ColorMode.auto,
+        .palette: bool = true,
+        .tab_width: usize = 4usize,
+        .char_set: CharSet = CharSet.unicode,
+        .index_type: IndexType = IndexType.scalar,
+    ) -> Self {
+        Config {
+            cross_gap: cross_gap,
+            label_attach: label_attach,
+            compact: compact,
+            underlines: underlines,
+            multiline_arrows: multiline_arrows,
+            color: color,
+            palette: palette,
+            tab_width: tab_width,
+            char_set: char_set,
+            index_type: index_type,
+        }
+    }
+}
+
+derive Clone, Copy, Eq, Debug for Config;
+
+pub enum Kind {
+    failure,
+    warning,
+    advice,
+    custom(str, Color),
+}
+
+pub enum Code {
+    number(usize),
+    text(str),
+}
+
+derive Clone, Copy, Eq, Debug for Kind;
+derive Clone, Copy, Eq, Debug for Code;
+
+pub struct Location {
+    file: FileId,
+    offset: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Location;
+
+-- Offsets are half-open and follow Config.index_type, including empty insertion points.
+pub struct Label {
+    file: FileId,
+    start: usize,
+    end: usize,
+    message: ?str = null,
+    color: Color = Color.plain,
+    order: i32 = 0i32,
+    priority: i32 = 0i32,
+}
+
+derive Clone, Copy, Eq, Debug for Label;
+
+impl Label {
+    -- SourceSpan always indexes bytes. Select IndexType.byte when rendering it.
+    pub fn from_span(
+        span: SourceSpan,
+        .message: ?str = null,
+        .color: Color = Color.plain,
+        .order: i32 = 0i32,
+        .priority: i32 = 0i32,
+    ) -> &message Self {
+        Label { file: span.file, start: span.start, end: span.end, message: message, color: color, order: order, priority: priority }
+    }
+
+    pub fn inclusive(
+        file: FileId,
+        start: usize,
+        last: usize,
+        .message: ?str = null,
+        .color: Color = Color.plain,
+        .order: i32 = 0i32,
+        .priority: i32 = 0i32,
+    ) -> &message ?Self {
+        return null while last < start;
+        let end? = last.checked_add(1usize) else { return null; }
+        Label { file: file, start: start, end: end, message: message, color: color, order: order, priority: priority }
+    }
+
+    pub fn is_valid(self, sources: *SourceMap<.A = A, .allocator = alloc>, units: IndexType) -> bool
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        return false while self.start > self.end;
+        if units == .byte {
+            sources.get(SourceSpan { file: self.file, start: self.start, end: self.end }).is_some()
+        } else {
+            let limit? = sources.char_count(self.file) else { return false; }
+            self.end <= limit
+        }
+    }
+}
+
+-- All text and slices are borrowed. Rendering never mutates the caller's label order.
+pub struct Report {
+    kind: Kind = Kind.failure,
+    code: ?Code = null,
+    message: str = "",
+    primary: ?Location = null,
+    labels: Slice<Label> = Slice<Label>.empty(),
+    help: Slice<str> = Slice<str>.empty(),
+    notes: Slice<str> = Slice<str>.empty(),
+    config: Config,
+}

@@ -1,0 +1,295 @@
+use builtin.fmt.{ByteWriter, Display}
+use model.{Code, Config, Kind, Label, Location, Report}
+use source_map.{FileId, SourceMap}
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use style.{Color, ColorGenerator, ColorMode, Paint, Stream}
+
+fn fail() -> NoReturn = builtin.control.runtime_abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+fn snapshot(actual: *String<>, expected: str) {
+    return while actual.equals_str(expected);
+    std.io.stderr().write_string(actual)! {
+        _ => fail(),
+    }
+    fail()
+}
+
+test color_output {
+    var out = String<>.new();
+    let text = Paint { text: "hot", fg: .red, bg: Color.rgb(0, 3, 255), mode: .always }
+    text.as(Display).fmt(out.ref)! {
+        _ => fail(),
+    }
+    snapshot(out.ref, "\x{1b}[31m\x{1b}[48;2;0;3;255mhot\x{1b}[0m");
+    var colors = ColorGenerator.new();
+    expect(colors.next() == Color.fixed(201));
+    expect(colors.next() == Color.fixed(155));
+    expect(colors.next() == Color.fixed(187));
+    var bright = ColorGenerator.new(.min_brightness = 2.0f32);
+    expect(bright.next() == Color.fixed(231));
+    expect(not ColorMode.never.enabled(Stream.stderr));
+    expect(ColorMode.always.enabled(Stream.stdout));
+}
+
+test header_only {
+    let sources = SourceMap<>.new();
+    let report = Report { kind: .custom("Lint", .bright_green), code: .number(3usize), message: "dead code", config: Config.new(.color = .always) }
+    let output = report.render(sources.ref);
+    snapshot(output.ref, "\x{1b}[92m[03] Lint:\x{1b}[0m dead code\n");
+    let cfg = Config.new();
+    expect(cfg.tab_width == 4usize and cfg.cross_gap and cfg.label_attach == .middle);
+    expect(cfg.underlines and cfg.multiline_arrows and not cfg.compact);
+}
+
+test render_ascii {
+    var sources = SourceMap<>.new();
+    let file = sources.add("a.fl", "apple == orange;");
+    let labels =
+        [Label { file: file, start: 9usize, end: 15usize, message: "orange" }, Label { file: file, start: 0usize, end: 5usize, message: "apple" }];
+    let report = Report {
+        message: "type",
+        labels: labels.as_slice(),
+        primary: Location { file: file, offset: 0usize },
+        config: Config.new(.color = .never, .char_set = .ascii),
+    }
+    let output = report.render(sources.ref);
+    snapshot(
+        output.ref,
+        "Error: type\n   ,-[ a.fl:1:1 ]\n   |\n 1 | apple == orange;\n   | ^^|^^    ^^^|^^  \n   |   \x{60}-------------- apple\n   |             |    \n   |             \x{60}---- orange\n---'\n",
+    );
+    expect(labels[0].start.* == 9usize);
+}
+
+test crossing_labels_and_priority {
+    var map = SourceMap<>.new();
+    let id = map.add("file", "abcd");
+    let labels =
+        [
+            Label { file: id, start: 0usize, end: 4usize, message: "outer", priority: 3i32, color: .red, order: -1i32 },
+            Label { file: id, start: 0usize, end: 2usize, message: "inner", color: .blue },
+            Label { file: id, start: 3usize, end: 4usize, message: "end", color: .cyan },
+        ];
+    var report = Report { labels: labels.as_slice(), message: "bad", kind: .warning, config: Config.new(.color = .never, .cross_gap = false) }
+    let plain = report.render(map.ref);
+    snapshot(
+        plain.ref,
+        "Warning: bad\n   ╭─[ file:1:1 ]\n   │\n 1 │ abcd\n   │ ─┬┬┬  \n   │  │╰┼── outer\n   │  │ │  \n   │  ╰─┼── inner\n   │    │  \n   │    ╰── end\n───╯\n",
+    );
+    report.config = Config.new(.color = .always, .cross_gap = false);
+    let colored = report.render(map.ref);
+    expect(colored.contains("\x{1b}[31ma\x{1b}[0m"));
+    expect(not colored.contains("\x{1b}[34ma\x{1b}[0m"));
+}
+
+test multiline_and_annotations {
+    var map = SourceMap<>.new();
+    let id = map.add("", "apple\n==\norange");
+    let labels = [Label { file: id, start: 0usize, end: 15usize, message: "comparison" }];
+    let helps = ["try this", "or\r\nthat"];
+    let notes = ["context\nhere"];
+    let report = Report {
+        labels: labels.as_slice(),
+        help: helps.as_slice(),
+        notes: notes.as_slice(),
+        config: Config.new(.color = .never, .char_set = .ascii),
+    }
+    let output = report.render(map.ref);
+    snapshot(
+        output.ref,
+        "Error: \n   ,-[ <unknown>:1:1 ]\n   |\n 1 | ,-> apple\n   : :   \n 3 | |-> orange\n   | |           \n   | \x{60}----------- comparison\n   |     \n   |     Help 1: try this\n   |     \n   |     Help 2: or\n   |             that\n   |     \n   |     Note: context\n   |           here\n---'\n",
+    );
+}
+
+test mixed_files_byte_offsets {
+    var map = SourceMap<>.new();
+    let id = map.add("a.fl", "\t中文a\n");
+    let other = map.add("b.fl", "test");
+    let labels =
+        [
+            Label { file: id, start: 4usize, end: 7usize, message: "wide" },
+            Label { file: other, start: 0usize, end: 4usize, message: "use" },
+            Label { file: id, start: 7usize, end: 8usize, message: "end" },
+        ];
+    let report = Report {
+        kind: .advice,
+        message: "tip",
+        labels: labels.as_slice(),
+        primary: Location { file: id, offset: 4usize },
+        config: Config.new(.color = .never, .compact = true, .index_type = .byte, .label_attach = .start),
+    }
+    let output = report.render(map.ref);
+    snapshot(
+        output.ref,
+        "Advice: tip\n   ╭─[ a.fl:1:3 ]\n 1 │    中文a\n   │      ╰─── wide\n   │        ╰─ end\n   ├─[ b.fl:1:1 ]\n 1 │test\n   │╰──── use\n",
+    );
+}
+
+test empty_source {
+    var map = SourceMap<>.new();
+    let id = map.add("empty", "");
+    let labels = [Label { file: id, start: 0usize, end: 0usize, message: "missing" }];
+    let report = Report { kind: .failure, message: "end", labels: labels.as_slice(), code: Code.text("E104"), config: Config.new(.color = .never) }
+    let output = report.render(map.ref);
+    snapshot(output.ref, "[E104] Error: end\n   ╭─[ empty:1:1 ]\n   │\n 1 │ \n   │ │ \n   │ ╰─ missing\n───╯\n");
+}
+
+struct RejectErr {}
+
+struct RejectWriter {
+    calls: usize,
+}
+
+impl ByteWriter for RejectWriter {
+    assoc Err: Type = RejectErr;
+
+    fn write_byte(*self, byte: u8) -> !RejectErr void {
+        self.calls.* += 1usize;
+        error RejectErr {}
+    }
+}
+
+test write_to_custom_sink {
+    var map = SourceMap<>.new();
+    let id = map.add("a", "x");
+    let labels = [Label { file: id, start: 0usize, end: 1usize }];
+    let report = Report { labels: labels.as_slice(), config: Config.new(.color = .never) }
+    var writer = RejectWriter { calls: 0usize }
+    let failed = report.write(map.ref, writer.ref) match {
+        error _ => true,
+        _! => false,
+    }
+    expect(failed and writer.calls == 1usize);
+    var output = String<>.new();
+    report.write(map.ref, output.ref)! {
+        _ => fail(),
+    }
+    snapshot(output.ref, "Error: \n   ╭─[ a:1:1 ]\n   │\n 1 │ x\n───╯\n");
+}
+
+test fixed_allocator {
+    var bytes = Array<u64, 1024>.from_repeat(0u64);
+    let layout? = Layout.new(8192u64, 8u64) else { fail() }
+
+    -- The aligned array stays live and is accessed exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        let id = map.add("a", "xyz")! {
+            _ => fail(),
+        }
+        let one = Label { file: id, start: 0usize, end: 1usize, message: "ok" }
+        let labels = [one];
+        var report = Report { config: Config.new(.color = .never), labels: labels.as_slice() }
+        let small = report.render(map.ref)! {
+            _ => fail(),
+        }
+        expect(small.contains("ok"));
+        var writer = RejectWriter { calls: 0usize }
+        let rejected = report.write(map.ref, writer.ref) match {
+            error RejectErr {} => true,
+            _ => false,
+        }
+        expect(rejected and writer.calls == 1usize);
+        var many = Vec<Label>.new();
+        for i in 0usize..128usize {
+            many.push(one);
+        }
+        report.labels = many.as_slice();
+        let failed = report.render(map.ref) match {
+            error AllocErr.OutOfMemory => true,
+            _ => false,
+        }
+        expect(failed);
+        let exhausted = report.write(map.ref, writer.ref) match {
+            error AllocErr.OutOfMemory => true,
+            _ => false,
+        }
+        expect(exhausted and writer.calls == 1usize);
+    }
+    expect(fba.live_allocations() == 0usize);
+}
+
+test spans_and_recovery {
+    var map = SourceMap<>.new();
+    let file = map.add("file", "水");
+    let invalid = Label { file: file, start: 1usize, end: 2usize, message: "bad" }
+    expect(not invalid.is_valid(map.ref, .byte));
+    expect(not invalid.is_valid(map.ref, .scalar));
+    expect(Label.inclusive(file, 0usize, usize.MAX).is_none());
+    let valid? = Label.inclusive(file, 0usize, 2usize, .message = "ok") else { fail() }
+    expect(valid.is_valid(map.ref, .byte));
+    let other = Label.from_span(source_map.SourceSpan { file: file, start: 0usize, end: 3usize }, .message = "ok");
+    expect(valid == other);
+    let labels =
+        [
+            invalid,
+            valid,
+            Label { file: file, start: 2usize, end: 0usize, message: "reversed" },
+            Label { file: FileId { raw: 1024u32 }, start: 0usize, end: 1usize, message: "unknown" },
+        ];
+    let report = Report { labels: labels.as_slice(), config: Config.new(.index_type = .byte, .color = .never) }
+    let output = report.render(map.ref);
+    expect(output.contains("ok"));
+    expect(not output.contains("bad") and not output.contains("reversed") and not output.contains("unknown"));
+}
+
+test reserved_rail_and_color_padding {
+    var map = SourceMap<>.new();
+    let id = map.add("file", "a\nb\nc");
+    let labels =
+        [
+            Label { file: id, start: 0usize, end: 5usize, message: "outer", color: .green },
+            Label { file: id, start: 2usize, end: 5usize, message: "inner", color: .red },
+        ];
+    var report = Report { labels: labels.as_slice(), config: Config.new(.color = .never) }
+    let plain = report.render(map.ref);
+    expect(plain.contains(" 1 │ ╭─│ ▶ a\n"));
+    report.config = Config.new(.color = .always);
+    let colored = report.render(map.ref);
+    expect(colored.contains("\x{1b}[31m│\x{1b}[0m \x{1b}[32m▶"));
+}
+
+test shared_boundary_and_eof {
+    var map = SourceMap<>.new();
+    let id = map.add("file", "\n\n\n");
+    let labels = [Label { file: id, start: 0usize, end: 3usize, message: "range" }, Label { file: id, start: 2usize, end: 2usize, message: "point" }];
+    let report = Report { labels: labels.as_slice(), config: Config.new(.color = .never) }
+    let output = report.render(map.ref);
+    expect(output.contains(" 2 │ │   \n   │ │    │ \n   │ │    ╰─ point\n 3 │ ├─▶ \n   │ │   │  \n   │ │   ╰── point\n"));
+    let anchor = [Label { file: id, start: 3usize, end: 3usize, message: "insert" }];
+    let eof = Report { labels: anchor.as_slice(), config: Config.new(.color = .never) }
+    let last = eof.render(map.ref);
+    expect(last.contains("file:3:2") and last.contains("╰─ insert"));
+}
+
+test display_offset_and_end_attachment {
+    var map = SourceMap<>.new();
+    let file = map.add("frag", "foo");
+    expect(map.set_display_offset(file, 120usize));
+    let labels = [Label { file: file, start: 0usize, end: 3usize, message: "here" }];
+    let report = Report { labels: labels.as_slice(), config: Config.new(.color = .never, .underlines = false, .label_attach = .end) }
+    let output = report.render(map.ref);
+    snapshot(output.ref, "Error: \n   ╭─[ frag:121:1 ]\n   │\n 1 │ foo\n   │   │  \n   │   ╰── here\n───╯\n");
+}
+
+test every_ascii_byte_range {
+    var map = SourceMap<>.new();
+    let input = "apple\np\n\nempty\n";
+    let id = map.add("frag", input);
+    for start in 0usize..=input.len() {
+        for end in start..=input.len() {
+            let labels = [Label { file: id, start: start, end: end, message: "L" }];
+            let report = Report { labels: labels.as_slice(), config: Config.new(.index_type = .byte, .color = .never) }
+            let output = report.render(map.ref);
+            expect(output.contains(" L\n"));
+        }
+    }
+}

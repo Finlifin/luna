@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "diagnostic",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Multi-source terminal diagnostics with Unicode spans, overlapping labels and streaming output",
+    dependencies: { source_map: { path: "../source_map" }, std: { namespace: "lang.flurry" } },
+}
