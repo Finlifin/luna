@@ -1,0 +1,178 @@
+use std.io.IoErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+pub enum Backing {
+    memory,
+    disk,
+}
+
+pub enum VfsErr {
+    InvalidPath,
+    Missing,
+    InvalidUtf8,
+}
+
+derive Clone, Copy, Eq, Debug for Backing;
+derive Clone, Copy, Eq, Debug for VfsErr;
+
+fn check_path(path: str) -> !VfsErr void {
+    return error VfsErr.InvalidPath while path.is_empty() or path.contains("\x{0}");
+}
+
+struct Entry where A :- Allocator, quote alloc: lift *A {
+    path: String<.A = A, .allocator = alloc>,
+    data: Vec<u8, .A = A, .allocator = alloc>,
+    hidden: bool,
+}
+
+-- An owned snapshot never consults a mutable filesystem after capture.
+pub struct Snapshot
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    files: Vec<Entry<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn empty() -> Self = Self { files: Vec<Entry<A, alloc>, .A = A, .allocator = alloc>.new() }
+    pub fn len(*self) -> usize = self.files.len();
+    pub fn is_empty(*self) -> bool = self.files.is_empty();
+
+    spec fn storage(*self, count: usize) -> MemoryView {
+        if count == 0usize {
+            empty_view()
+        } else {
+            union_view(self.storage(count - 1usize), self.files[count - 1usize].path.buffer(), self.files[count - 1usize].data.buffer())
+        }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.storage(self.files.length());
+
+    pub fn path(*self, index: usize) -> &self.buffer() ?str {
+        let file? = self.files.get_ref(index) else { return null; }
+        file.path.as_str()
+    }
+
+    fn find(*self, path: str) -> ?usize {
+        for i in 0usize..self.files.len() {
+            return i while self.files[i].path.equals_str(path);
+        }
+        null
+    }
+
+    fn store(*self, path: str, data: Vec<u8, .A = A, .allocator = alloc>, hidden: bool) -> !AllocErr void {
+        if self.find(path) is i? do {
+            self.files[i].data.* = data;
+            self.files[i].hidden.* = hidden;
+            return;
+        }
+        let name = String<.A = A, .allocator = alloc>.from_str(path)!;
+        self.files.try_push(Entry<A, alloc> { path: name, data: data, hidden: hidden })
+    }
+
+    fn locate(*self, path: str) -> !VfsErr usize {
+        check_path(path)!;
+        let i? = self.find(path) else { return error VfsErr.Missing; }
+        return error VfsErr.Missing while self.files[i].hidden.*;
+        i
+    }
+
+    pub fn text(*self, path: str) -> &self.buffer() !VfsErr str {
+        let i = self.locate(path)!;
+        let bytes = self.files[i].data.as_slice();
+        builtin.text.validate_utf8(bytes)! {
+            _ => return error VfsErr.InvalidUtf8,
+        }
+        return "" while bytes.is_empty();
+
+        -- The validated, immutable byte allocation is owned by the snapshot.
+        unsafe { builtin.mem.borrow_str<u8>(bytes.as_ptr(), bytes.as_addr(), bytes.len()) }
+    }
+
+    pub fn read(*self, path: str) -> !DecideAllocErr(alloc) !VfsErr Vec<u8, .A = A, .allocator = alloc> {
+        let i = self.locate(path)!;
+        deliver_alloc<alloc>(self.files[i].data.try_clone())!
+    }
+}
+
+pub struct Vfs
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    backing: Backing,
+    overlay: Snapshot<.A = A, .allocator = allocator>,
+}
+
+impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(.backing: Backing = .disk) -> Self = Self { backing: backing, overlay: Snapshot<.A = A, .allocator = alloc>.empty() }
+
+    pub fn try_set(*self, path: str, bytes: Slice<u8>) -> ![AllocErr, VfsErr] void {
+        check_path(path)!;
+        var data = Vec<u8, .A = A, .allocator = alloc>.new();
+        data.extend_from_slice(bytes)!;
+        self.overlay.store(path, data, false)!
+    }
+
+    pub fn set(*self, path: str, bytes: Slice<u8>) -> !DecideAllocErr(alloc) !VfsErr void {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.try_set(path, bytes)! {
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_set(path, bytes)
+        }
+    }
+
+    pub fn set_text(*self, path: str, text: str) -> !DecideAllocErr(alloc) !VfsErr void {
+        check_path(path)!;
+        let data = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(text))!;
+        deliver_alloc<alloc>(self.overlay.store(path, data.into_bytes(), false))!
+    }
+
+    -- A whiteout hides the disk file as well. Clearing it exposes the current backing.
+    pub fn hide(*self, path: str) -> !DecideAllocErr(alloc) !VfsErr void {
+        check_path(path)!;
+        let empty = Vec<u8, .A = A, .allocator = alloc>.new();
+        deliver_alloc<alloc>(self.overlay.store(path, empty, true))!
+    }
+
+    pub fn clear_overlay(*self, path: str) -> bool {
+        let index? = self.overlay.find(path) else { return false; }
+        let removed = self.overlay.files.remove(index);
+        true
+    }
+
+    pub fn read(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, VfsErr] Vec<u8, .A = A, .allocator = alloc> {
+        check_path(path)!;
+        if self.overlay.find(path) is i? do {
+            return error VfsErr.Missing while self.overlay.files[i].hidden.*;
+            return deliver_alloc<alloc>(self.overlay.files[i].data.try_clone())!;
+        }
+        return error VfsErr.Missing while self.backing.* == .memory;
+        std.fs.read_str<.A = A, .allocator = alloc>(path)!
+    }
+
+    pub fn read_text(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, VfsErr] String<.A = A, .allocator = alloc> {
+        let bytes = self.read(path)!;
+        String<.A = A, .allocator = alloc>.from_utf8(bytes)! {
+            _ => return error VfsErr.InvalidUtf8,
+        }
+    }
+
+    pub fn snapshot(*self, paths: Slice<str>) -> !DecideAllocErr(alloc) ![IoErr, VfsErr] Snapshot<.A = A, .allocator = alloc> {
+        var result = Snapshot<.A = A, .allocator = alloc>.empty();
+        for i in 0usize..paths.len() {
+            let path = paths[i].*;
+            continue while result.find(path) != null;
+            let bytes = self.read(path)!;
+            deliver_alloc<alloc>(result.store(path, bytes, false))!;
+        }
+        result
+    }
+}

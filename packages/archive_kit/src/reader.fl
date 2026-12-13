@@ -1,0 +1,184 @@
+use binary_kit.Cursor;
+use std.prelude.*;
+
+pub enum ArchiveErr {
+    Magic,
+    Header,
+    Size,
+    Truncated,
+    Index,
+    Name,
+    Overflow,
+    Capacity,
+}
+
+derive Clone, Copy, Eq, Debug for ArchiveErr;
+
+const MAGIC: str = "!<arch>\n";
+
+fn range(data: Slice<u8>, start: usize, len: usize) -> &data !ArchiveErr Slice<u8> {
+    let end? = start.checked_add(len) else { return error ArchiveErr.Overflow; }
+    let bytes? = data.slice(start, end) else { return error ArchiveErr.Truncated; }
+    bytes
+}
+
+fn equals(data: Slice<u8>, text: str) -> bool {
+    return false while text.len() != data.len();
+    for i in 0usize..data.len() {
+        return false while data.get(i).unwrap_or(0u8) != text.byte(i.as(u64)).unwrap_or(0u8);
+    }
+    true
+}
+
+fn decimal(field: Slice<u8>) -> !ArchiveErr usize {
+    var value = 0usize;
+    var done = false;
+    for i in 0usize..field.len() {
+        let byte? = field.get(i) else { return error ArchiveErr.Truncated; }
+        if byte == 32u8 and i > 0usize {
+            done = true;
+            continue;
+        }
+        return error ArchiveErr.Size while done or byte < 48u8 or byte > 57u8;
+        let scaled? = value.checked_mul(10usize) else { return error ArchiveErr.Overflow; }
+        let next? = scaled.checked_add((byte - 48u8).as(usize)) else { return error ArchiveErr.Overflow; }
+        value = next;
+    }
+    value
+}
+
+pub struct Archive {
+    input: Slice<u8>,
+    first: usize,
+    names: Slice<u8>,
+    index: Slice<u8>,
+}
+
+derive Clone, Copy for Archive;
+
+impl AsCell for Archive {
+    spec fn as_cell(self) -> builtin.MemoryView = self.input;
+}
+
+pub struct Member {
+    name: Slice<u8>,
+    data: Slice<u8>,
+    offset: usize,
+    next: usize,
+}
+
+derive Clone, Copy for Member;
+
+impl AsCell for Member {
+    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.name, self.data);
+}
+
+impl Member {
+    pub fn named(self, text: str) -> bool = equals(self.name, text);
+    pub fn name(self) -> &self Slice<u8> = self.name;
+    pub fn bytes(self) -> &self Slice<u8> = self.data;
+    pub fn offset(self) -> usize = self.offset;
+    pub fn next_offset(self) -> usize = self.next;
+}
+
+fn header(input: Slice<u8>, pos: usize) -> &input !ArchiveErr Member {
+    let raw = range(input, pos, 60usize)!;
+    return error ArchiveErr.Header while not equals(range(raw, 58usize, 2usize)!, "`\n");
+    let size = decimal(range(raw, 48usize, 10usize)!)!;
+    let data = range(input, pos + 60usize, size)!;
+    var end = pos + 60usize + size;
+    if size % 2usize == 1usize {
+        return error ArchiveErr.Truncated while not (input.get(end) matches 10u8?);
+        end += 1usize;
+    }
+    var width = 16usize;
+    while width > 0usize and raw.get(width - 1usize) matches 32u8? {
+        width -= 1usize;
+    }
+    return error ArchiveErr.Name while width == 0usize;
+    Member { name: range(raw, 0usize, width)!, data: data, offset: pos, next: end }
+}
+
+impl Archive {
+    pub fn parse(input: Slice<u8>) -> &input !ArchiveErr Self {
+        return error ArchiveErr.Magic while not equals(range(input, 0usize, 8usize)!, MAGIC);
+        var first = 8usize;
+        var index = Slice<u8>.empty();
+        var names = Slice<u8>.empty();
+        while first < input.len() {
+            let member = header(input, first)!;
+            if member.named("/") {
+                return error ArchiveErr.Index while not index.is_empty() or member.data.len() < 4usize;
+                index = member.data;
+            } else if member.named("//") {
+                names = member.data;
+            } else {
+                break;
+            }
+            first = member.next;
+        }
+        Archive { input: input, first: first, index: index, names: names }
+    }
+
+    pub fn first_offset(self) -> usize = self.first;
+
+    pub fn member_at(self, offset: usize) -> &self !ArchiveErr ?Member {
+        return null while offset == self.input.len();
+        return error ArchiveErr.Index while offset < self.first or offset % 2usize != 0usize;
+        let entry = header(self.input, offset)!;
+        let n = entry.name.len();
+        var label = entry.name;
+        if label.get(0usize) matches 47u8? {
+            return error ArchiveErr.Name while n < 2usize;
+            let start = decimal(range(label, 1usize, n - 1usize)!)!;
+            var end = start;
+            while end < self.names.len() and not (self.names.get(end) matches 10u8?) {
+                end += 1usize;
+            }
+            return error ArchiveErr.Name while end >= self.names.len() or end <= start or not (self.names.get(end - 1usize) matches 47u8?);
+            label = range(self.names, start, end - start - 1usize)!;
+        } else if label.get(n - 1usize) matches 47u8? {
+            label = range(label, 0usize, n - 1usize)!;
+        }
+        return error ArchiveErr.Name while label.is_empty();
+        Member { name: label, data: entry.data, offset: offset, next: entry.next }
+    }
+
+    pub fn find(self, name: str) -> &self !ArchiveErr ?Member {
+        var pos = self.first;
+        while pos < self.input.len() {
+            let member? = self.member_at(pos)! else { return null; }
+            return member while member.named(name);
+            pos = member.next;
+        }
+        null
+    }
+
+    -- The GNU 32-bit index stores big-endian member offsets followed by C strings.
+    pub fn lookup(self, symbol: str) -> &self !ArchiveErr ?Member {
+        return null while self.index.is_empty();
+        let cursor = Cursor.new(self.index, .endian = .big);
+        let count = cursor.read(4usize)! {
+            _ => return error ArchiveErr.Index,
+        }
+        return error ArchiveErr.Index while count > (cursor.remaining() / 4usize).as(u64);
+        var pos = 4usize + count.as(usize) * 4usize;
+        for i in 0usize..count.as(usize) {
+            let start = pos;
+            while pos < self.index.len() and not (self.index.get(pos) matches 0u8?) {
+                pos += 1usize;
+            }
+            return error ArchiveErr.Index while pos == self.index.len();
+            let name = range(self.index, start, pos - start)!;
+            if equals(name, symbol) {
+                let offset = cursor.read_at(4usize + i * 4usize, 4usize)! {
+                    _ => return error ArchiveErr.Index,
+                }
+                let found? = self.member_at(offset.as(usize))! else { return error ArchiveErr.Index; }
+                return found;
+            }
+            pos += 1usize;
+        }
+        null
+    }
+}

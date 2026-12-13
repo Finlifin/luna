@@ -1,0 +1,67 @@
+use reader.{Archive, ArchiveErr}
+use std.prelude.*;
+use writer.{Entry, write_into}
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test indexed_members {
+    let a = [3u8, 5u8, 7u8];
+    let b = [10u8, 11u8];
+    let exports = ["total", "sum"];
+    let tail = ["adjust"];
+    let entries = [Entry.new("a.o", a.as_slice(), exports.as_slice()), Entry.new("b.o", b.as_slice(), tail.as_slice())];
+    let data = Array<u8, 300>.from_repeat(0u8);
+    let size = write_into(data.as_slice(), entries.as_slice())! {
+        _ => fail(),
+    }
+    let bytes = data.as_slice();
+    let all? = bytes.slice(0usize, size) else { fail() }
+    let ar = Archive.parse(all)! {
+        _ => fail(),
+    }
+    let first? = ar.find("a.o")! {
+        _ => fail(),
+    } else {
+        fail()
+    }
+    expect(first.bytes().len() == 3usize);
+    let second? = ar.lookup("adjust")! {
+        _ => fail(),
+    } else {
+        fail()
+    }
+    expect(second.named("b.o"));
+    expect(second.offset() == first.next_offset());
+    expect(second.bytes().get(1usize) matches 11u8?);
+    expect(ar.lookup("missing") matches null!);
+    let tiny = Array<u8, 8>.from_repeat(42u8);
+    expect(write_into(tiny.as_slice(), entries.as_slice()) matches error ArchiveErr.Capacity);
+    expect(tiny.as_slice().get(0usize) matches 42u8?);
+    expect(Archive.parse(tiny.as_slice()) matches error ArchiveErr.Magic);
+}
+
+test exact_length_and_padding {
+    let out = Array<u8, 70>.from_repeat(0u8);
+    let bytes = out.as_slice();
+    let content = [1u8];
+    let no_exports = Slice<str>.empty();
+    let entries = [Entry.new("one.o", content.as_slice(), no_exports)];
+    expect(write_into(bytes, entries.as_slice()) matches 70usize!);
+    let ar = Archive.parse(bytes)! {
+        _ => fail(),
+    }
+    expect(ar.lookup("missing") matches null!);
+    let short? = bytes.slice(0usize, 69usize) else { fail() }
+    expect(Archive.parse(short) matches error ArchiveErr.Truncated);
+    let pos? = bytes.get_ref(56usize) else { fail() }
+    pos.* = 97u8;
+    expect(Archive.parse(bytes) matches error ArchiveErr.Size);
+    let bad = [Entry.new("bad/name.o", content.as_slice(), no_exports)];
+    expect(write_into(bytes, bad.as_slice()) matches error ArchiveErr.Name);
+}
