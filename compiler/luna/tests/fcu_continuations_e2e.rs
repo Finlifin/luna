@@ -614,89 +614,119 @@ fn runtime_cgu_guard_page_and_custom_pool_oom_native() {
     );
 
     // 2. Custom stack pool returning null (OOM) MUST return failure sentinel `inttoptr 1` (no trap!).
-    let oom_out = build_and_run("oom_test", &|sink| {
-        let void_ty = sink.define_type(LlvmTypeDesc::Void);
-        let ptr_ty = sink.define_type(LlvmTypeDesc::Ptr);
-        let i8_ty = sink.define_type(LlvmTypeDesc::Int(8));
-        let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
-        let i64_ty = sink.define_type(LlvmTypeDesc::Int(64));
-        let task_ty = sink.define_type(LlvmTypeDesc::Struct {
-            fields: vec![i8_ty, ptr_ty],
-            packed: false,
+    for (name, capacity) in [
+        ("oom_test", None),
+        ("short_slot", Some(1)),
+        ("overflow_slot", Some(u64::MAX)),
+    ] {
+        let oom_out = build_and_run(name, &|sink| {
+            let void_ty = sink.define_type(LlvmTypeDesc::Void);
+            let ptr_ty = sink.define_type(LlvmTypeDesc::Ptr);
+            let i8_ty = sink.define_type(LlvmTypeDesc::Int(8));
+            let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+            let i64_ty = sink.define_type(LlvmTypeDesc::Int(64));
+            let task_ty = sink.define_type(LlvmTypeDesc::Struct {
+                fields: vec![i8_ty, ptr_ty],
+                packed: false,
+            });
+            let pool_ty = sink.define_type(LlvmTypeDesc::Struct {
+                fields: vec![ptr_ty, ptr_ty, ptr_ty],
+                packed: false,
+            });
+
+            let task_init = sink.declare_external_fn(
+                "flurry_task_init",
+                CallConv::C,
+                &[ptr_ty, ptr_ty],
+                void_ty,
+            );
+            let cap_run = sink.declare_external_fn(
+                "flurry_cap_run",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, ptr_ty, i64_ty, ptr_ty],
+                ptr_ty,
+            );
+
+            let oom_acq = sink.define_fn(
+                "oom_acquire",
+                CallConv::C,
+                &[ptr_ty, i64_ty, ptr_ty],
+                ptr_ty,
+            );
+            let oa_bb = sink.append_block(oom_acq, "entry");
+            sink.position_at_end(oa_bb);
+            let null_p = sink.const_null(ptr_ty);
+            if let Some(capacity) = capacity {
+                let out_size = sink.fn_param(oom_acq, 2);
+                let size = sink.const_int(i64_ty, capacity, false);
+                sink.build_store(size, out_size);
+                let base = sink.fn_param(oom_acq, 0);
+                sink.build_ret(base);
+            } else {
+                sink.build_ret(null_p);
+            }
+
+            let dummy_rel = sink.define_fn(
+                "dummy_release",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, i64_ty],
+                void_ty,
+            );
+            let dr_bb = sink.append_block(dummy_rel, "entry");
+            sink.position_at_end(dr_bb);
+            let ctx = sink.fn_param(dummy_rel, 0);
+            let before = sink.build_load(i32_ty, ctx, "before");
+            let inc = sink.const_int(i32_ty, 1, false);
+            let count = sink.build_int_binop(body_ir::IntegerOp::Add, before, inc, "count");
+            sink.build_store(count, ctx);
+            sink.build_ret_void();
+
+            let dummy_body =
+                sink.define_fn("dummy_body", CallConv::C, &[ptr_ty, ptr_ty, ptr_ty], ptr_ty);
+            let db_bb = sink.append_block(dummy_body, "entry");
+            sink.position_at_end(db_bb);
+            sink.build_ret(null_p);
+
+            let main_fn = sink.define_fn("main", CallConv::C, &[], i32_ty);
+            let entry = sink.append_block(main_fn, "entry");
+            sink.position_at_end(entry);
+            let vt = sink.build_alloca(pool_ty, "vt");
+            let f0 = sink.build_struct_gep(pool_ty, vt, 0, "f0");
+            let acq_ptr = sink.fn_ptr_val(oom_acq);
+            sink.build_store(acq_ptr, f0);
+            let f1 = sink.build_struct_gep(pool_ty, vt, 1, "f1");
+            let rel_ptr = sink.fn_ptr_val(dummy_rel);
+            sink.build_store(rel_ptr, f1);
+            let f2 = sink.build_struct_gep(pool_ty, vt, 2, "f2");
+            let releases = sink.build_alloca(i32_ty, "releases");
+            let zero = sink.const_int(i32_ty, 0, false);
+            sink.build_store(zero, releases);
+            sink.build_store(releases, f2);
+
+            let task = sink.build_alloca(task_ty, "task");
+            let _ = sink.build_call(task_init, &[task, vt], void_ty, "");
+            let body_ptr = sink.fn_ptr_val(dummy_body);
+            let zero64 = sink.const_int(i64_ty, 0, false);
+            let ctrl = sink.build_call(
+                cap_run,
+                &[body_ptr, null_p, null_p, zero64, task],
+                ptr_ty,
+                "ctrl",
+            );
+            let ctrl_i = sink.build_ptr_to_int(ctrl, i64_ty, "ctrl_i");
+            let one64 = sink.const_int(i64_ty, 1, false);
+            let is_oom = sink.build_icmp(LlvmCmpPred::Eq, ctrl_i, one64, "is_oom");
+            let z0 = sink.const_int(i32_ty, 0, false);
+            let z1 = sink.const_int(i32_ty, 1, false);
+            let expected = if capacity.is_some() { z1 } else { z0 };
+            let actual = sink.build_load(i32_ty, releases, "actual");
+            let once = sink.build_icmp(LlvmCmpPred::Eq, actual, expected, "released");
+            let ok = sink.build_and(is_oom, once, "ok");
+            let code = sink.build_select(ok, z0, z1, "code");
+            sink.build_ret(code);
         });
-        let pool_ty = sink.define_type(LlvmTypeDesc::Struct {
-            fields: vec![ptr_ty, ptr_ty, ptr_ty],
-            packed: false,
-        });
-
-        let task_init =
-            sink.declare_external_fn("flurry_task_init", CallConv::C, &[ptr_ty, ptr_ty], void_ty);
-        let cap_run = sink.declare_external_fn(
-            "flurry_cap_run",
-            CallConv::C,
-            &[ptr_ty, ptr_ty, ptr_ty, i64_ty, ptr_ty],
-            ptr_ty,
-        );
-
-        let oom_acq = sink.define_fn(
-            "oom_acquire",
-            CallConv::C,
-            &[ptr_ty, i64_ty, ptr_ty],
-            ptr_ty,
-        );
-        let oa_bb = sink.append_block(oom_acq, "entry");
-        sink.position_at_end(oa_bb);
-        let null_p = sink.const_null(ptr_ty);
-        sink.build_ret(null_p);
-
-        let dummy_rel = sink.define_fn(
-            "dummy_release",
-            CallConv::C,
-            &[ptr_ty, ptr_ty, i64_ty],
-            void_ty,
-        );
-        let dr_bb = sink.append_block(dummy_rel, "entry");
-        sink.position_at_end(dr_bb);
-        sink.build_ret_void();
-
-        let dummy_body =
-            sink.define_fn("dummy_body", CallConv::C, &[ptr_ty, ptr_ty, ptr_ty], ptr_ty);
-        let db_bb = sink.append_block(dummy_body, "entry");
-        sink.position_at_end(db_bb);
-        sink.build_ret(null_p);
-
-        let main_fn = sink.define_fn("main", CallConv::C, &[], i32_ty);
-        let entry = sink.append_block(main_fn, "entry");
-        sink.position_at_end(entry);
-        let vt = sink.build_alloca(pool_ty, "vt");
-        let f0 = sink.build_struct_gep(pool_ty, vt, 0, "f0");
-        let acq_ptr = sink.fn_ptr_val(oom_acq);
-        sink.build_store(acq_ptr, f0);
-        let f1 = sink.build_struct_gep(pool_ty, vt, 1, "f1");
-        let rel_ptr = sink.fn_ptr_val(dummy_rel);
-        sink.build_store(rel_ptr, f1);
-        let f2 = sink.build_struct_gep(pool_ty, vt, 2, "f2");
-        sink.build_store(null_p, f2);
-
-        let task = sink.build_alloca(task_ty, "task");
-        let _ = sink.build_call(task_init, &[task, vt], void_ty, "");
-        let body_ptr = sink.fn_ptr_val(dummy_body);
-        let zero64 = sink.const_int(i64_ty, 0, false);
-        let ctrl = sink.build_call(
-            cap_run,
-            &[body_ptr, null_p, null_p, zero64, task],
-            ptr_ty,
-            "ctrl",
-        );
-        let ctrl_i = sink.build_ptr_to_int(ctrl, i64_ty, "ctrl_i");
-        let one64 = sink.const_int(i64_ty, 1, false);
-        let is_oom = sink.build_icmp(LlvmCmpPred::Eq, ctrl_i, one64, "is_oom");
-        let z0 = sink.const_int(i32_ty, 0, false);
-        let z1 = sink.const_int(i32_ty, 1, false);
-        let code = sink.build_select(is_oom, z0, z1, "code");
-        sink.build_ret(code);
-    });
-    assert_exit_code(&oom_out, 0, "custom pool OOM failure sentinel");
+        assert_exit_code(&oom_out, 0, name);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
