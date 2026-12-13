@@ -869,7 +869,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     _ => IntegerOp::WrappingDivideTrunc,
                 };
                 let target = self.host.target_data();
-                let mut dom = IntDomain::from_u8(sub);
+                let mut dom = IntDomain::inline_domain(sub).unwrap_or_else(|| {
+                    IntDomain::from_type_term(
+                        self.host.pool(),
+                        body.ty(bc.source_map[inst_pc]).core,
+                    )
+                });
                 if dom == IntDomain::BigInt && int_op.is_wrapping() {
                     if let Some(d) = self.resolve_active_int_domain() {
                         dom = d;
@@ -890,7 +895,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             bc_op::INT_NEG => {
                 let v = self.materialize_val(regs[src1])?;
                 let target = self.host.target_data();
-                let dom = IntDomain::from_u8(sub);
+                let dom = IntDomain::inline_domain(sub).unwrap_or_else(|| {
+                    IntDomain::from_type_term(
+                        self.host.pool(),
+                        body.ty(bc.source_map[inst_pc]).core,
+                    )
+                });
                 regs[dst] = eval_int_neg_val(
                     &mut self.arena,
                     self.host.pool(),

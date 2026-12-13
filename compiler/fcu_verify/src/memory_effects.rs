@@ -5894,6 +5894,7 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
             | Primitive::U32
             | Primitive::U64
             | Primitive::U128
+            | Primitive::SizedInt { .. }
             | Primitive::Isize
             | Primitive::Usize
             | Primitive::F16
@@ -6682,6 +6683,7 @@ fn format_type_short_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> String {
             Primitive::U32 => "u32".into(),
             Primitive::U64 => "u64".into(),
             Primitive::U128 => "u128".into(),
+            Primitive::SizedInt { .. } => p.sexpr_name().into_owned(),
             Primitive::Isize => "isize".into(),
             Primitive::Usize => "usize".into(),
             Primitive::F16 => "f16".into(),

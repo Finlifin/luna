@@ -609,3 +609,67 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn fixed_width_integers_preserve_bits_and_check_bounds() {
+    let work = fresh_temp_dir("fixed_width");
+    let sysroot = sysroot_dir();
+    let cache = work.join("cache");
+    let out = work.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let source = work.join("width.fl");
+    fs::write(
+        &source,
+        r#"use std.prelude.*;
+
+^attrs.packed.bit
+struct RangeBits {
+    start: u34,
+    len: u30,
+}
+
+fn start(r: RangeBits) -> u64 = r.start.as(u64);
+fn length(r: RangeBits) -> u64 = r.len.as(u64);
+fn widen(x: i7) -> i64 = x.as(i64);
+fn wide(x: u83) -> u128 = x.as(u128);
+fn twice(x: u34) -> u34 = x + x;
+pure comptime fn wrapped(x: u7) -> u7 = x +% 1u7;
+const ZERO: u7 = wrapped(127u7);
+
+test widths {
+    asserts Type.size_of(RangeBits) == 8usize;
+    let s = 17_179_869_183u64;
+    let l = 1_073_741_823u64;
+    asserts start(RangeBits { start: s.as(u34), len: 7u30 }) == s;
+    asserts length(RangeBits { start: 19u34, len: l.as(u30) }) == l;
+    let packed = RangeBits { start: 9u34, len: 1u30 }
+    asserts packed'bitvec.as(u64) == 17_179_869_193u64;
+    asserts widen(-64i7) == -64i64;
+    asserts wide(18446744073709551617u83) == 18446744073709551617u128;
+    asserts twice(4u34) == 8u34;
+    asserts ZERO == 0u7;
+}
+"#,
+    )
+    .unwrap();
+    let report =
+        test_path_fcu(&source, &sysroot, &cache, &out, FcuBuildOptions::default()).unwrap();
+    assert_eq!((report.passed_tests, report.failed_tests), (1, 0));
+
+    let bad = work.join("bad_width.fl");
+    fs::write(
+        &bad,
+        r#"use std.prelude.*;
+fn too_large() -> u30 = 1073741824u30;
+fn too_small() -> i7 = -65i7;
+fn distinct() -> u30 = 2u34;
+"#,
+    )
+    .unwrap();
+    let report = luna::fcu_driver::check_path_fcu(&bad, &sysroot, &cache, 1).unwrap();
+    let messages = report.diagnostics.join("\n");
+    for expected in ["1073741824", "-65", "expected `u30`, found `u34`"] {
+        assert!(messages.contains(expected), "{messages}");
+    }
+    let _ = fs::remove_dir_all(&work);
+}

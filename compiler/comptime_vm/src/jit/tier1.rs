@@ -412,8 +412,8 @@ pub(crate) fn emit_baseline_inst(
 
         // ── Integer Arithmetic (57-bit signed & unsigned fast paths) ────────
         bc_op::INT_ADD | bc_op::INT_SUB | bc_op::INT_MUL | bc_op::INT_DIV | bc_op::INT_REM => {
-            let dom = IntDomain::from_u8(decode_sub(word));
-            if is_signed_small_domain(dom) {
+            let dom = IntDomain::inline_domain(decode_sub(word));
+            if dom.is_some_and(is_signed_small_domain) {
                 let slow_lbl = asm.new_label();
                 let done_lbl = asm.new_label();
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, reg_disp(src1));
@@ -488,7 +488,7 @@ pub(crate) fn emit_baseline_inst(
                 asm.bind(slow_lbl);
                 emit_exit(asm, JitExitKind::InterpretAt, pc as u32, None, epilogue_lbl);
                 asm.bind(done_lbl);
-            } else if let Some(utag) = unsigned_small_tag(dom)
+            } else if let Some(utag) = dom.and_then(unsigned_small_tag)
                 && matches!(op, bc_op::INT_ADD | bc_op::INT_SUB | bc_op::INT_MUL)
             {
                 let slow_lbl = asm.new_label();
@@ -536,8 +536,8 @@ pub(crate) fn emit_baseline_inst(
         }
 
         bc_op::INT_NEG => {
-            let dom = IntDomain::from_u8(decode_sub(word));
-            if is_signed_small_domain(dom) {
+            let dom = IntDomain::inline_domain(decode_sub(word));
+            if dom.is_some_and(is_signed_small_domain) {
                 let slow_lbl = asm.new_label();
                 let done_lbl = asm.new_label();
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, reg_disp(src1));

@@ -1461,12 +1461,12 @@ impl<'a> BcCompiler<'a> {
             // ── E. Scalar arithmetic, comparisons, logic & bit vectors ───────
             ExprView::IntNeg(inner) => {
                 let src = self.compile_expr(inner, dst)?;
-                let dom = IntDomain::from_type_term(self.pool, ty) as u8;
+                let dom = IntDomain::from_type_term(self.pool, ty).bytecode_sub();
                 self.emit_r(bc_op::INT_NEG, dst, src, 0, dom, expr);
             }
             ExprView::IntBinary { op, left, right } => {
                 let (lr, rr) = self.compile_pair(left, right, dst, expr)?;
-                let dom = IntDomain::from_type_term(self.pool, ty) as u8;
+                let dom = IntDomain::from_type_term(self.pool, ty).bytecode_sub();
                 let bc = match op {
                     IntegerOp::Add => bc_op::INT_ADD,
                     IntegerOp::Subtract => bc_op::INT_SUB,

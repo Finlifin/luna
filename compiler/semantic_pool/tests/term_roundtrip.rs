@@ -1010,3 +1010,34 @@ fn oversized_extra_and_string_payloads_roundtrip() {
         panic!("expected ValTuple");
     }
 }
+
+#[test]
+fn machine_integer_widths_are_distinct_and_preserve_legacy_ids() {
+    let pool = SemanticPool::new();
+    let mut seen = std::collections::HashSet::new();
+    for signed in [false, true] {
+        for width in 1..=128 {
+            let p = Primitive::fixed_integer(signed, width).unwrap();
+            let term = pool.intern_term(ThreadId::MAIN, &TermKey::Primitive(p));
+            assert!(seen.insert(term));
+            assert_eq!(pool.view(term), TermData::Primitive(p));
+            assert_eq!(p.fixed_integer_layout(), Some((signed, width.into())));
+            assert_eq!(Primitive::from_fixed_id(p.fixed_id().unwrap()), Some(p));
+            assert_eq!(
+                p.sexpr_name(),
+                format!("{}{width}", if signed { 'i' } else { 'u' })
+            );
+            assert_eq!(
+                p.preinterned_term_id().is_some(),
+                matches!(width, 8 | 16 | 32 | 64 | 128)
+            );
+            let bits = pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Primitive(Primitive::BitVec(width.into())),
+            );
+            assert_ne!(bits, term);
+        }
+        assert!(Primitive::fixed_integer(signed, 0).is_none());
+        assert!(Primitive::fixed_integer(signed, 129).is_none());
+    }
+}

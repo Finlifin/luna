@@ -707,6 +707,7 @@ pub fn is_unsigned_term(fcu: &Fcu, term: TermId) -> bool {
                 | Primitive::U32
                 | Primitive::U64
                 | Primitive::U128
+                | Primitive::SizedInt { signed: false, .. }
                 | Primitive::Usize
                 | Primitive::BitVec(_)
         )
@@ -777,6 +778,7 @@ fn lower_term_with_subst(
             Primitive::I32 | Primitive::U32 => PhysicalLlvmType::Int(32),
             Primitive::I64 | Primitive::U64 => PhysicalLlvmType::Int(64),
             Primitive::I128 | Primitive::U128 => PhysicalLlvmType::Int(128),
+            Primitive::SizedInt { width, .. } => PhysicalLlvmType::Int(width.into()),
             Primitive::Isize | Primitive::Usize => PhysicalLlvmType::Int(ptr_bits),
             Primitive::F16 => PhysicalLlvmType::Float16,
             Primitive::Bf16 => PhysicalLlvmType::BFloat16,
@@ -1237,6 +1239,7 @@ fn term_bit_packed_width(fcu: &Fcu, term: TermId, depth: u32) -> Option<u32> {
         TermData::Primitive(Primitive::I64 | Primitive::U64 | Primitive::F64) => Some(64),
         TermData::Primitive(Primitive::I128 | Primitive::U128) => Some(128),
         TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+        TermData::Primitive(Primitive::SizedInt { width, .. }) => Some(width.into()),
         TermData::Nominal { decl, args } => {
             let arg_vec: Vec<TermId> = args.into_iter().collect();
             let hdr = fcu.decls.nominals.get(decl.0)?;
@@ -2616,14 +2619,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             TermData::ValBool(b) => Some(self.sink.const_int(target_ty, b as u64, false)),
             TermData::ValChar(c) => Some(self.sink.const_int(target_ty, c as u64, false)),
             TermData::ValInt(bi) => {
-                let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
-                let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
-                let mag = lo | (hi << 32);
-                let bits = if bi.negative {
-                    (-(mag as i128)) as u64
-                } else {
-                    mag
-                };
+                let mag = bi.limbs.iter().rev().fold(0u128, |acc, &limb| {
+                    (acc << 32) | u128::from(limb)
+                });
+                let bits = if bi.negative { mag.wrapping_neg() } else { mag };
                 match phys {
                     PhysicalLlvmType::Float16
                     | PhysicalLlvmType::BFloat16
@@ -2636,7 +2635,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         };
                         Some(self.sink.const_float(target_ty, f.to_bits()))
                     }
-                    _ => Some(self.sink.const_int(target_ty, bits, bi.negative)),
+                    PhysicalLlvmType::Int(w) => Some(self.const_int_u128(target_ty, *w, bits)),
+                    _ => Some(self.sink.const_int(target_ty, bits as u64, bi.negative)),
                 }
             }
             TermData::ValFloat16(bits) => Some(self.sink.const_float(target_ty, bits as u64)),
@@ -6606,11 +6606,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let hi_v = self.sink.const_int(i64_ty, hi64, false);
                     let lo_v = self.sink.const_int(i64_ty, lo64, false);
                     let combined = self.sink.build_bit_concat(hi_v, lo_v, "i128_c");
-                    if bi.negative {
-                        Ok(self.sink.build_int_neg(combined, "i128_neg"))
+                    let signed = if bi.negative {
+                        self.sink.build_int_neg(combined, "i128_neg")
                     } else {
-                        Ok(combined)
-                    }
+                        combined
+                    };
+                    Ok(self.sink.build_conv_signedness(
+                        UnaryConvOp::PrimitiveConvert,
+                        signed,
+                        !bi.negative,
+                        expected_ty,
+                        !bi.negative,
+                        "int_const",
+                    ))
                 }
             }
             TermData::ValFloat32(bits) => Ok(self.sink.const_float(expected_ty, bits as u64)),
@@ -7230,14 +7238,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     scrut_val
                 };
-                let lit_val = if matches!(
-                    self.fcu.pool.view(eff_ty_term),
-                    TermData::Primitive(Primitive::I128 | Primitive::U128)
-                ) {
-                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                    let hi_v = self.sink.const_int(i64_ty, (val_u128 >> 64) as u64, false);
-                    let lo_v = self.sink.const_int(i64_ty, val_u128 as u64, false);
-                    self.sink.build_bit_concat(hi_v, lo_v, "pat_i128")
+                let lit_val = if let TermData::Primitive(p) = self.fcu.pool.view(eff_ty_term)
+                    && let Some((_, width)) = p.fixed_integer_layout()
+                {
+                    self.const_int_u128(scrut_ty, width, val_u128)
                 } else {
                     self.sink.const_int(scrut_ty, val_u128 as u64, negative)
                 };

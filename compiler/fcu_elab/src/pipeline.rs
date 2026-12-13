@@ -696,6 +696,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                                         | Primitive::U32
                                         | Primitive::U64
                                         | Primitive::U128
+                                        | Primitive::SizedInt { .. }
                                         | Primitive::Usize
                                         | Primitive::Integer
                                 )

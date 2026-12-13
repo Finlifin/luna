@@ -781,6 +781,7 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
                     | Primitive::U32
                     | Primitive::U64
                     | Primitive::U128
+                    | Primitive::SizedInt { .. }
                     | Primitive::Usize
             )
         ),
@@ -792,6 +793,7 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
                     | Primitive::I32
                     | Primitive::I64
                     | Primitive::I128
+                    | Primitive::SizedInt { signed: true, .. }
                     | Primitive::Isize
             )
         ),
@@ -803,6 +805,7 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
                     | Primitive::U32
                     | Primitive::U64
                     | Primitive::U128
+                    | Primitive::SizedInt { signed: false, .. }
                     | Primitive::Usize
             )
         ),

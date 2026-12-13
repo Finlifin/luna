@@ -745,6 +745,9 @@ fn layout_with_niche_at(
                 needs_bool_widen: false,
             }),
         }),
+        TermData::Primitive(Primitive::SizedInt { width, .. }) => {
+            Ok(no_niche(integer_layout(width.into())?))
+        }
         TermData::Primitive(Primitive::I8 | Primitive::U8) => {
             Ok(no_niche(TypeLayout { size: 1, align: 1 }))
         }
@@ -1182,6 +1185,7 @@ fn bit_width_at(
         TermData::Primitive(Primitive::Void) => Ok(0),
         TermData::Primitive(Primitive::Bool) => Ok(1),
         TermData::Primitive(Primitive::Char) => Ok(32),
+        TermData::Primitive(Primitive::SizedInt { width, .. }) => Ok(width.into()),
         TermData::Primitive(Primitive::I8 | Primitive::U8) => Ok(8),
         TermData::Primitive(Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16) => {
             Ok(16)
@@ -1294,6 +1298,7 @@ fn bit_packed_struct_layout_at(
     for (index, &field_ty) in fields.iter().enumerate() {
         let (width, restricted) = match world.pool().view(field_ty) {
             TermData::Primitive(Primitive::Bool) => (1u32, false),
+            TermData::Primitive(Primitive::SizedInt { width, .. }) => (width.into(), false),
             TermData::Primitive(Primitive::I8 | Primitive::U8) => (8, false),
             TermData::Primitive(
                 Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16,

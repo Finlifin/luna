@@ -26,50 +26,61 @@ use crate::arena::{ArenaObj, ComptimeArena};
 use crate::error::{VmBudget, VmError, VmResult};
 use crate::value::{ArenaObjKind, ComptimeVal, NarrowKind};
 
-/// Numeric domain encoded into `ComptimeBc` Format-R `sub[6:0]` bits so Tier 1 and Tier 2 JIT
-/// know the exact integer arithmetic semantics from the single 32-bit instruction word without
-/// consulting `SemanticPool`.
-#[repr(u8)]
+/// Common integer domains fit in Format-R's sub field. Other machine widths
+/// use the source expression's type and are evaluated by the checked VM path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntDomain {
-    BigInt = 0,
-    I8 = 1,
-    I16 = 2,
-    I32 = 3,
-    I64 = 4,
-    I128 = 5,
-    Isize = 6,
-    U8 = 7,
-    U16 = 8,
-    U32 = 9,
-    U64 = 10,
-    U128 = 11,
-    Usize = 12,
+    BigInt,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+    Sized { signed: bool, width: u8 },
 }
 
 impl IntDomain {
-    #[inline(always)]
-    pub const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::I8,
-            2 => Self::I16,
-            3 => Self::I32,
-            4 => Self::I64,
-            5 => Self::I128,
-            6 => Self::Isize,
-            7 => Self::U8,
-            8 => Self::U16,
-            9 => Self::U32,
-            10 => Self::U64,
-            11 => Self::U128,
-            12 => Self::Usize,
-            _ => Self::BigInt,
-        }
+    const INLINE: [Self; 13] = [
+        Self::BigInt,
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+        Self::I128,
+        Self::Isize,
+        Self::U8,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+        Self::U128,
+        Self::Usize,
+    ];
+
+    pub fn bytecode_sub(self) -> u8 {
+        Self::INLINE
+            .iter()
+            .position(|d| *d == self)
+            .unwrap_or(Self::INLINE.len()) as u8
+    }
+
+    #[inline]
+    pub fn inline_domain(raw: u8) -> Option<Self> {
+        Self::INLINE.get(raw as usize).copied()
     }
 
     #[inline]
     pub fn from_type_term(pool: &SemanticPool, ty: TermId) -> Self {
         match pool.view(ty) {
+            TermData::Primitive(Primitive::SizedInt { signed, width }) => {
+                Self::Sized { signed, width }
+            }
             TermData::Primitive(Primitive::I8) => Self::I8,
             TermData::Primitive(Primitive::I16) => Self::I16,
             TermData::Primitive(Primitive::I32) => Self::I32,
@@ -94,6 +105,7 @@ impl IntDomain {
     ) -> Option<(bool, u32, bool)> {
         match self {
             Self::BigInt => None,
+            Self::Sized { signed, width } => Some((signed, width.into(), false)),
             Self::I8 => Some((true, 8, false)),
             Self::I16 => Some((true, 16, false)),
             Self::I32 => Some((true, 32, false)),

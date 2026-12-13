@@ -333,7 +333,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             }
             TermData::Primitive(p) => {
                 let mut d = CanonicalDigest::new(b"prim");
-                d.str(p.sexpr_name());
+                d.str(&p.sexpr_name());
                 if matches!(
                     p,
                     Primitive::Isize | Primitive::Usize | Primitive::Str | Primitive::Symbol

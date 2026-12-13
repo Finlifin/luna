@@ -16,7 +16,7 @@
 use crate::handles::{DeclId, GlobalRuntimeId, RawTag, Sort, SymId, TermId};
 use smallvec::SmallVec;
 
-/// Primitive built-in types (30 fixed primitives + arbitrary-width `BitVec(w)`).
+/// Primitive built-in types (30 pre-interned primitives plus width-dependent types).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Primitive {
     Type,
@@ -50,10 +50,34 @@ pub enum Primitive {
     F32,
     F64,
     BitVec(u32),
+    /// Nonstandard machine widths. Use `fixed_integer` to canonicalize standard widths.
+    SizedInt {
+        signed: bool,
+        width: u8,
+    },
 }
 
 impl Primitive {
-    /// Convert a fixed primitive ID (`0..=29`) to `Primitive`.
+    /// Machine integer domains have the same bounds as comptime_runtime::MachineInteger.
+    pub const fn fixed_integer(signed: bool, width: u8) -> Option<Self> {
+        Some(match (signed, width) {
+            (true, 8) => Self::I8,
+            (true, 16) => Self::I16,
+            (true, 32) => Self::I32,
+            (true, 64) => Self::I64,
+            (true, 128) => Self::I128,
+            (false, 8) => Self::U8,
+            (false, 16) => Self::U16,
+            (false, 32) => Self::U32,
+            (false, 64) => Self::U64,
+            (false, 128) => Self::U128,
+            (_, 1..=128) => Self::SizedInt { signed, width },
+            _ => return None,
+        })
+    }
+
+    /// Primitive IDs also serve as trait lookup keys. Only 0..=29 are TermIds.
+    const INT_BASE: u32 = 32;
     #[inline]
     pub const fn from_fixed_id(id: u32) -> Option<Self> {
         match id {
@@ -87,11 +111,18 @@ impl Primitive {
             27 => Some(Self::Bf16),
             28 => Some(Self::F32),
             29 => Some(Self::F64),
+            id if id >= Self::INT_BASE && id < Self::INT_BASE + 256 => {
+                let n = id - Self::INT_BASE;
+                match Self::fixed_integer(n & 1 != 0, (n / 2 + 1) as u8) {
+                    Some(p @ Self::SizedInt { .. }) => Some(p),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
-    /// Fixed ID (`0..=29`) for non-`BitVec` primitives.
+    /// Stable ID for non-`BitVec` primitives.
     #[inline]
     pub const fn fixed_id(self) -> Option<u32> {
         match self {
@@ -125,6 +156,9 @@ impl Primitive {
             Self::Bf16 => Some(27),
             Self::F32 => Some(28),
             Self::F64 => Some(29),
+            Self::SizedInt { signed, width } => {
+                Some(Self::INT_BASE + 2 * (width as u32 - 1) + signed as u32)
+            }
             Self::BitVec(_) => None,
         }
     }
@@ -138,7 +172,7 @@ impl Primitive {
             Self::BitVec(16) => Some(TermId::BV16),
             Self::BitVec(32) => Some(TermId::BV32),
             Self::BitVec(64) => Some(TermId::BV64),
-            Self::BitVec(_) => None,
+            Self::BitVec(_) | Self::SizedInt { .. } => None,
             other => match other.fixed_id() {
                 Some(id) => Some(TermId(id)),
                 None => None,
@@ -160,6 +194,7 @@ impl Primitive {
             Self::U32 => Some((false, 32)),
             Self::U64 => Some((false, 64)),
             Self::U128 => Some((false, 128)),
+            Self::SizedInt { signed, width } => Some((signed, width as u32)),
             _ => None,
         }
     }
@@ -181,8 +216,11 @@ impl Primitive {
 
     /// Canonical S-expression name of a fixed primitive.
     #[inline]
-    pub const fn sexpr_name(self) -> &'static str {
-        match self {
+    pub fn sexpr_name(self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self {
+            Self::SizedInt { signed, width } => {
+                return format!("{}{width}", if signed { 'i' } else { 'u' }).into();
+            }
             Self::Type => "type",
             Self::Object => "object",
             Self::Bool => "bool",
@@ -214,7 +252,7 @@ impl Primitive {
             Self::F32 => "f32",
             Self::F64 => "f64",
             Self::BitVec(_) => "bitvec",
-        }
+        })
     }
 }
 

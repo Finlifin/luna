@@ -1314,11 +1314,20 @@ impl SemanticPool {
                 if let Some(id) = p.preinterned_term_id() {
                     return id;
                 }
-                let Primitive::BitVec(w) = p else {
-                    unreachable!();
+                let (tag, data) = match p {
+                    Primitive::BitVec(w) => (RawTag::PRIMITIVE_BIT_VEC, w),
+                    Primitive::SizedInt { signed, width } => {
+                        let prim =
+                            Primitive::fixed_integer(signed, width).expect("valid integer width");
+                        if let Some(id) = prim.preinterned_term_id() {
+                            return id;
+                        }
+                        (RawTag::PRIMITIVE, prim.fixed_id().unwrap())
+                    }
+                    _ => unreachable!(),
                 };
-                let hash = self.hash_inline_term(RawTag::PRIMITIVE_BIT_VEC, w);
-                return self.intern_encoded(tid, RawTag::PRIMITIVE_BIT_VEC, w, &[], hash);
+                let hash = self.hash_inline_term(tag, data);
+                return self.intern_encoded(tid, tag, data, &[], hash);
             }
             TermKey::DomainMarker(m) => return m.preinterned_term_id(),
             TermKey::ValUnit => return TermId::VAL_UNIT,

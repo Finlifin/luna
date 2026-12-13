@@ -266,6 +266,17 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                 Primitive::I32 => check_signed(i32::MIN as i128, i32::MAX as i128),
                 Primitive::I64 => check_signed(i64::MIN as i128, i64::MAX as i128),
                 Primitive::I128 => check_signed(i128::MIN, i128::MAX),
+                Primitive::SizedInt {
+                    signed: true,
+                    width,
+                } => {
+                    let max = i128::MAX >> (128 - width);
+                    check_signed(!max, max)
+                }
+                Primitive::SizedInt {
+                    signed: false,
+                    width,
+                } => check_unsigned(u128::MAX >> (128 - width)),
                 Primitive::Isize => {
                     if ptr_bits <= 32 {
                         check_signed(i32::MIN as i128, i32::MAX as i128)
@@ -343,6 +354,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                 | Primitive::U32
                 | Primitive::U64
                 | Primitive::U128
+                | Primitive::SizedInt { .. }
                 | Primitive::Usize
                 | Primitive::Integer
                 | Primitive::BitVec(_) => decode_int_for_prim(prim, val),
@@ -1015,6 +1027,7 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                         | Primitive::U32
                         | Primitive::U64
                         | Primitive::U128
+                        | Primitive::SizedInt { .. }
                         | Primitive::Usize
                         | Primitive::Integer
                 )

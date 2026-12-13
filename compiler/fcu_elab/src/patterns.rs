@@ -1122,6 +1122,7 @@ pub fn elaborate_pattern(
                         | Primitive::U32
                         | Primitive::U64
                         | Primitive::U128
+                        | Primitive::SizedInt { .. }
                         | Primitive::Usize
                         | Primitive::Integer
                         | Primitive::Char
@@ -1516,6 +1517,7 @@ pub fn elaborate_pattern(
                                 Primitive::U64 | Primitive::I64 | Primitive::F64,
                             ) => 64,
                             TermData::Primitive(Primitive::U128 | Primitive::I128) => 128,
+                            TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
                             _ => bit_pos,
                         };
                         let end = bit_pos;
@@ -2173,6 +2175,11 @@ fn term_to_type_desc(
     match elab.pool().view(ty) {
         TermData::Primitive(Primitive::Bool) => TypeDesc::Bool,
         TermData::Primitive(Primitive::Char) => TypeDesc::Char,
+        TermData::Primitive(Primitive::SizedInt { signed, width }) => TypeDesc::Int(if signed {
+            IntType::SignedBits(width)
+        } else {
+            IntType::UnsignedBits(width)
+        }),
         TermData::Primitive(Primitive::I8) => TypeDesc::Int(IntType::SignedBits(8)),
         TermData::Primitive(Primitive::I16) => TypeDesc::Int(IntType::SignedBits(16)),
         TermData::Primitive(Primitive::I32) => TypeDesc::Int(IntType::SignedBits(32)),

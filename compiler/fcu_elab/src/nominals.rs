@@ -254,6 +254,14 @@ pub fn elaborate_nominal_header(
                     TermData::Primitive(Primitive::I64) => {
                         Some((64, i64::MIN as i128, i64::MAX as i128))
                     }
+                    TermData::Primitive(Primitive::SizedInt { signed, width }) => {
+                        let max = if signed {
+                            i128::MAX >> (128 - width)
+                        } else {
+                            i128::MAX >> (127 - width)
+                        };
+                        Some((width.into(), if signed { !max } else { 0 }, max))
+                    }
                     TermData::Primitive(Primitive::BitVec(w)) => {
                         let max = if w >= 127 {
                             i128::MAX
@@ -451,6 +459,10 @@ pub fn elaborate_nominal_header(
                                         let fty = eval_type_expr(exec, pt, &file, *ty_e, &scope)?;
                                         let fw = match pt.fcu.pool.view(fty) {
                                             TermData::Primitive(Primitive::BitVec(w)) => w,
+                                            TermData::Primitive(Primitive::SizedInt {
+                                                width,
+                                                ..
+                                            }) => width.into(),
                                             TermData::Primitive(Primitive::Bool) => 1,
                                             TermData::Primitive(Primitive::U8 | Primitive::I8) => 8,
                                             TermData::Primitive(

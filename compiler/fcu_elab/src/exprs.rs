@@ -434,6 +434,7 @@ fn elaborate_expr_guarded(
                         | Primitive::U32
                         | Primitive::U64
                         | Primitive::U128
+                        | Primitive::SizedInt { .. }
                         | Primitive::Usize
                 );
                 let prim_is_float = matches!(
@@ -1331,6 +1332,7 @@ fn elaborate_expr_guarded(
                                     | Primitive::U32
                                     | Primitive::U64
                                     | Primitive::U128
+                                    | Primitive::SizedInt { .. }
                                     | Primitive::Usize
                             )
                         {
@@ -2710,6 +2712,7 @@ fn elaborate_expr_guarded(
                         | Primitive::Usize,
                     ) => Some(64),
                     TermData::Primitive(Primitive::I128 | Primitive::U128) => Some(128),
+                    TermData::Primitive(Primitive::SizedInt { width, .. }) => Some(width.into()),
                     TermData::Primitive(Primitive::BitVec(w)) => Some(w),
                     TermData::Nominal { decl, args } => {
                         let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
@@ -3323,6 +3326,7 @@ fn elaborate_int_literal(
     range: SourceRange,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let (digits, suffix_ty) = split_numeric_suffix(raw);
+    let suffix_ty = suffix_ty.map(|p| elab.pool().intern_term(elab.tid(), &TermKey::Primitive(p)));
     let ty = suffix_ty
         .map(TypeRef::from_closed)
         .or_else(|| {
@@ -3384,77 +3388,26 @@ fn elaborate_int_literal(
         raw.to_string()
     };
 
-    match elab.pool().view(ty.core) {
-        TermData::Primitive(
-            prim @ (Primitive::U8
-            | Primitive::U16
-            | Primitive::U32
-            | Primitive::U64
-            | Primitive::U128
-            | Primitive::Usize),
-        ) => {
-            let max_u128 = match prim {
-                Primitive::U8 => u8::MAX as u128,
-                Primitive::U16 => u16::MAX as u128,
-                Primitive::U32 => u32::MAX as u128,
-                Primitive::U64 => u64::MAX as u128,
-                Primitive::U128 => u128::MAX,
-                Primitive::Usize => {
-                    if ptr_bits >= 128 {
-                        u128::MAX
-                    } else {
-                        (1u128 << ptr_bits) - 1
-                    }
-                }
-                _ => unreachable!(),
-            };
-            if neg || mag_opt.is_none_or(|m| m > max_u128) {
-                let diag = elab.emit_error(
-                    SourceSpan::new(range.start, range.end),
-                    Some(2238),
-                    format!(
-                        "integer literal `{display_lit}` is out of range for target integer type"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
+    if let TermData::Primitive(prim) = elab.pool().view(ty.core)
+        && let Some((signed, bits)) = match prim {
+            Primitive::Usize => Some((false, ptr_bits)),
+            Primitive::Isize => Some((true, ptr_bits)),
+            _ => prim.fixed_integer_layout(),
         }
-        TermData::Primitive(
-            prim @ (Primitive::I8
-            | Primitive::I16
-            | Primitive::I32
-            | Primitive::I64
-            | Primitive::I128
-            | Primitive::Isize),
-        ) => {
-            let bits: u32 = match prim {
-                Primitive::I8 => 8,
-                Primitive::I16 => 16,
-                Primitive::I32 => 32,
-                Primitive::I64 => 64,
-                Primitive::I128 => 128,
-                Primitive::Isize => ptr_bits,
-                _ => unreachable!(),
-            };
-            let max_pos: u128 = (1u128 << (bits - 1)) - 1;
-            let max_neg_mag: u128 = 1u128 << (bits - 1);
-            let overflow = if neg {
-                mag_opt.is_none_or(|m| m > max_neg_mag)
-            } else {
-                mag_opt.is_none_or(|m| m > max_pos)
-            };
-            if overflow {
-                let diag = elab.emit_error(
-                    SourceSpan::new(range.start, range.end),
-                    Some(2238),
-                    format!(
-                        "integer literal `{display_lit}` is out of range for target integer type"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
+    {
+        let max = if signed {
+            (1u128 << (bits - 1)) - u128::from(!neg)
+        } else {
+            u128::MAX >> (128 - bits)
+        };
+        if (neg && !signed) || mag_opt.is_none_or(|m| m > max) {
+            let diag = elab.emit_error(
+                SourceSpan::new(range.start, range.end),
+                Some(2238),
+                format!("integer literal `{display_lit}` is out of range for target integer type"),
+            );
+            return Err(ElabError::Failed(diag));
         }
-        _ => {}
     }
 
     if is_unsigned_int_type(elab.pool(), ty.core)
@@ -8573,6 +8526,7 @@ fn elaborate_index_expr(
                         | Primitive::U32
                         | Primitive::U64
                         | Primitive::U128
+                        | Primitive::SizedInt { .. }
                         | Primitive::Usize
                         | Primitive::Integer
                 )
@@ -17027,6 +16981,7 @@ fn elaborate_decl_ref(
                                     | Primitive::U32
                                     | Primitive::U64
                                     | Primitive::U128
+                                    | Primitive::SizedInt { .. }
                                     | Primitive::Usize
                             )
                         ) {
@@ -17929,12 +17884,8 @@ fn is_valid_as_cast(fcu: &fcu::Fcu, src: TermId, dst: TermId, in_unsafe: bool) -
     }
     let fixed_width_of = |t: TermId| -> Option<u32> {
         match pool.view(t) {
-            TermData::Primitive(Primitive::I8 | Primitive::U8) => Some(8),
-            TermData::Primitive(Primitive::I16 | Primitive::U16) => Some(16),
-            TermData::Primitive(Primitive::I32 | Primitive::U32) => Some(32),
-            TermData::Primitive(Primitive::I64 | Primitive::U64) => Some(64),
-            TermData::Primitive(Primitive::I128 | Primitive::U128) => Some(128),
-            TermData::Primitive(Primitive::BitVec(w)) => Some(w as u32),
+            TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+            TermData::Primitive(p) => p.fixed_integer_layout().map(|(_, width)| width),
             _ => None,
         }
     };
@@ -17999,6 +17950,7 @@ fn bit_packed_struct_has_restricted_domain(fcu: &fcu::Fcu, ty: TermId, depth: u3
             | Primitive::U32
             | Primitive::U64
             | Primitive::U128
+            | Primitive::SizedInt { .. }
             | Primitive::Usize
             | Primitive::F16
             | Primitive::Bf16
@@ -18794,23 +18746,8 @@ fn is_unresolved_binop_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bo
 }
 
 fn is_fixed_width_int_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bool {
-    matches!(
-        pool.view(t),
-        TermData::Primitive(
-            Primitive::I8
-                | Primitive::I16
-                | Primitive::I32
-                | Primitive::I64
-                | Primitive::I128
-                | Primitive::Isize
-                | Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::U128
-                | Primitive::Usize
-        )
-    )
+    matches!(pool.view(t), TermData::Primitive(p)
+        if p.fixed_integer_layout().is_some() || matches!(p, Primitive::Usize | Primitive::Isize))
 }
 
 fn is_ptc_refined_numeric_prim(elab: &mut UnitElab<'_, '_, '_>, ty: TermId) -> bool {
@@ -19879,7 +19816,9 @@ fn peek_concrete_value_type(
         OwnedExprKind::Lit(OwnedLit::Char(_)) => Some(TermId::CHAR),
         OwnedExprKind::Lit(OwnedLit::String(_)) => Some(TermId::STR),
         OwnedExprKind::Lit(OwnedLit::Symbol(_)) => Some(TermId::SYMBOL),
-        OwnedExprKind::Lit(OwnedLit::Integer(raw)) => split_numeric_suffix(raw).1,
+        OwnedExprKind::Lit(OwnedLit::Integer(raw)) => split_numeric_suffix(raw)
+            .1
+            .map(|p| elab.pool().intern_term(elab.tid(), &TermKey::Primitive(p))),
         OwnedExprKind::Lit(OwnedLit::Float(raw)) => split_float_suffix(raw).1,
         OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
             let loc = elab.locals.lookup_hir(*hid).or_else(|| {
@@ -24124,38 +24063,12 @@ fn extract_callable_sig(
 }
 
 fn is_integer_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
-    matches!(
-        pool.view(ty),
-        TermData::Primitive(
-            Primitive::Integer
-                | Primitive::I8
-                | Primitive::I16
-                | Primitive::I32
-                | Primitive::I64
-                | Primitive::I128
-                | Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::U128
-                | Primitive::Isize
-                | Primitive::Usize
-        )
-    )
+    ty == TermId::INTEGER || is_fixed_width_int_term(pool, ty)
 }
 
 fn is_unsigned_int_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
-    matches!(
-        pool.view(ty),
-        TermData::Primitive(
-            Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::U128
-                | Primitive::Usize
-        )
-    )
+    matches!(pool.view(ty), TermData::Primitive(p)
+        if p == Primitive::Usize || matches!(p.fixed_integer_layout(), Some((false, _))))
 }
 
 fn is_float_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
@@ -24618,24 +24531,18 @@ fn replace_term_in_pool(
     }
 }
 
-fn split_numeric_suffix(s: &str) -> (&str, Option<TermId>) {
-    for (suf, tid) in [
-        ("i128", TermId::I128),
-        ("u128", TermId::U128),
-        ("isize", TermId::ISIZE),
-        ("usize", TermId::USIZE),
-        ("i64", TermId::I64),
-        ("u64", TermId::U64),
-        ("i32", TermId::I32),
-        ("u32", TermId::U32),
-        ("i16", TermId::I16),
-        ("u16", TermId::U16),
-        ("i8", TermId::I8),
-        ("u8", TermId::U8),
-    ] {
-        if let Some(prefix) = s.strip_suffix(suf) {
-            return (prefix, Some(tid));
-        }
+fn split_numeric_suffix(s: &str) -> (&str, Option<Primitive>) {
+    if let Some(prefix) = s.strip_suffix("usize") {
+        return (prefix, Some(Primitive::Usize));
+    }
+    if let Some(prefix) = s.strip_suffix("isize") {
+        return (prefix, Some(Primitive::Isize));
+    }
+    if let Some(pos) = s.rfind(['i', 'u'])
+        && let Some(p) = crate::ingest::builtin_name_to_primitive(&s[pos..])
+        && p.fixed_integer_layout().is_some()
+    {
+        return (&s[..pos], Some(p));
     }
     (s, None)
 }
@@ -25272,6 +25179,7 @@ fn check_nf_arg_against_domain(
                 | Primitive::U32
                 | Primitive::U64
                 | Primitive::U128
+                | Primitive::SizedInt { .. }
                 | Primitive::Usize
                 | Primitive::Integer
         )

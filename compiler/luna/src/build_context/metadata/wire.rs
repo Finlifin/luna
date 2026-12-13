@@ -195,7 +195,10 @@ impl Writer {
         match term {
             T::Primitive(p) => {
                 self.byte(0)?;
-                if let P::BitVec(width) = p {
+                if let P::SizedInt { .. } = p {
+                    self.byte(254)?;
+                    self.number(p.fixed_id().unwrap() as u64)?;
+                } else if let P::BitVec(width) = p {
                     self.byte(255)?;
                     self.number(*width as u64)?;
                 } else {
@@ -583,7 +586,11 @@ impl<'a> Reader<'a> {
         Ok(match self.byte()? {
             0 => {
                 let tag = self.byte()?;
-                T::Primitive(if tag == 255 {
+                T::Primitive(if tag == 254 {
+                    P::from_fixed_id(self.index()?)
+                        .filter(|p| matches!(p, P::SizedInt { .. }))
+                        .ok_or_else(|| failure("invalid integer primitive"))?
+                } else if tag == 255 {
                     P::BitVec(self.index()?)
                 } else {
                     *PRIMITIVES

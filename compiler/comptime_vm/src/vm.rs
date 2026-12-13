@@ -4154,6 +4154,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             Some(Primitive::I64) => (64u32, true),
             Some(Primitive::U128) => (128u32, false),
             Some(Primitive::I128) => (128u32, true),
+            Some(Primitive::SizedInt { signed, width }) => (width.into(), signed),
             Some(Primitive::Usize) => (ptr_bits, false),
             Some(Primitive::Isize) => (ptr_bits, true),
             _ => (64u32, false),
@@ -6046,6 +6047,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         | semantic_pool::Primitive::U32
                                         | semantic_pool::Primitive::U64
                                         | semantic_pool::Primitive::U128
+                                        | semantic_pool::Primitive::SizedInt { .. }
                                         | semantic_pool::Primitive::Usize
                                         | semantic_pool::Primitive::I8
                                         | semantic_pool::Primitive::I16
@@ -6110,6 +6112,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                                             | semantic_pool::Primitive::U32
                                                             | semantic_pool::Primitive::U64
                                                             | semantic_pool::Primitive::U128
+                                                            | semantic_pool::Primitive::SizedInt { .. }
                                                             | semantic_pool::Primitive::Usize
                                                             | semantic_pool::Primitive::I8
                                                             | semantic_pool::Primitive::I16
@@ -7130,6 +7133,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::Primitive(Primitive::I64 | Primitive::U64) => 64,
                     TermData::Primitive(Primitive::I128 | Primitive::U128) => 128,
                     TermData::Primitive(Primitive::BitVec(bw)) => bw,
+                    TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
                     _ => return Ok(None),
                 };
                 let mut mag = 0u128;
@@ -7794,6 +7798,7 @@ fn emit_term_into_builder(
                             | Primitive::I32
                             | Primitive::I64
                             | Primitive::I128
+                            | Primitive::SizedInt { signed: true, .. }
                             | Primitive::Isize
                     )
                 );

@@ -219,11 +219,11 @@ fn preview(fcu: &Fcu, args: &[TermId], v: &mut View) {
                             Primitive::Isize => v.push("j"),
                             Primitive::Str => v.push("s"),
                             Primitive::F16 | Primitive::F32 | Primitive::F64 => {
-                                v.push(p.sexpr_name());
+                                v.push(&p.sexpr_name());
                                 v.push("_");
                             }
                             _ if p.fixed_integer_layout().is_some() => {
-                                v.push(p.sexpr_name());
+                                v.push(&p.sexpr_name());
                                 v.push("_");
                             }
                             _ => v.push("x"),

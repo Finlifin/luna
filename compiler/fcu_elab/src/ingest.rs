@@ -1571,16 +1571,12 @@ pub fn builtin_name_to_primitive(name: &str) -> Option<semantic_pool::Primitive>
         "Continuation" => P::Continuation,
         "MemoryView" => P::MemoryView,
         "MemoryEffect" => P::MemoryEffect,
-        "i8" => P::I8,
-        "i16" => P::I16,
-        "i32" => P::I32,
-        "i64" => P::I64,
-        "i128" => P::I128,
-        "u8" => P::U8,
-        "u16" => P::U16,
-        "u32" => P::U32,
-        "u64" => P::U64,
-        "u128" => P::U128,
+        _ if name.starts_with(['i', 'u'])
+            && !name[1..].starts_with('0')
+            && name[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            return P::fixed_integer(name.starts_with('i'), name[1..].parse().ok()?);
+        }
         "isize" => P::Isize,
         "usize" => P::Usize,
         "f16" => P::F16,

@@ -517,7 +517,7 @@ fn analyze_loop_candidate(
             | bc_op::INT_DIV
             | bc_op::INT_REM
             | bc_op::INT_NEG => {
-                let dom = IntDomain::from_u8(decode_sub(word));
+                let dom = IntDomain::inline_domain(decode_sub(word))?;
                 if !is_signed_small_domain(dom) {
                     return None;
                 }

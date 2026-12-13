@@ -2882,6 +2882,7 @@ pub(crate) fn validate_term_matches_domain(
             | Primitive::U32
             | Primitive::U64
             | Primitive::U128
+            | Primitive::SizedInt { .. }
             | Primitive::Usize
             | Primitive::Integer,
         ) => !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_)),

@@ -191,6 +191,7 @@ const TTAG_CLOSURE_CTX_VAL: u8 = 49;
 const TTAG_REFINED_TRAIT: u8 = 50;
 
 const TTAG_ABI_FN: u8 = 51;
+const TTAG_SIZED_INT: u8 = 52;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -276,6 +277,9 @@ impl<'a> TermFlimgEncoder<'a> {
         } else {
             match self.fcu.pool.view(term) {
                 TermData::Primitive(Primitive::BitVec(w)) => self.push_node(TTAG_BITVEC, w),
+                TermData::Primitive(p @ Primitive::SizedInt { .. }) => {
+                    self.push_node(TTAG_SIZED_INT, p.fixed_id().unwrap())
+                }
                 TermData::Primitive(p) => {
                     let id = p.preinterned_term_id().unwrap_or(TermId::ANY_TYPE).0;
                     self.push_node(TTAG_PREINTERNED, id)
@@ -778,6 +782,12 @@ fn decode_flimg_term_table(
         let d = data[i];
         let term = match tag {
             TTAG_PREINTERNED => TermId(d),
+            TTAG_SIZED_INT => {
+                let Some(p @ Primitive::SizedInt { .. }) = Primitive::from_fixed_id(d) else {
+                    return Err(FlimgError::CorruptSection("invalid integer primitive"));
+                };
+                pool.intern_term(ThreadId::MAIN, &TermKey::Primitive(p))
+            }
             TTAG_BITVEC => {
                 pool.intern_term(ThreadId::MAIN, &TermKey::Primitive(Primitive::BitVec(d)))
             }

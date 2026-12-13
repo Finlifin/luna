@@ -36,6 +36,7 @@ pub fn format_primitive(p: Primitive) -> String {
         Primitive::U32 => "u32".into(),
         Primitive::U64 => "u64".into(),
         Primitive::U128 => "u128".into(),
+        Primitive::SizedInt { .. } => p.sexpr_name().into_owned(),
         Primitive::Isize => "isize".into(),
         Primitive::Usize => "usize".into(),
         Primitive::F16 => "f16".into(),
