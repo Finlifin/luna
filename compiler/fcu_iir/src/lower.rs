@@ -330,7 +330,7 @@ struct UnitLowerer<'a> {
 
     // Lowering state
     expr_map: FxHashMap<ExprId, IirId>,
-    drop_flags: FxHashMap<u32, LocalIdx>,
+    drop_flags: FxHashMap<(u32, Option<u32>), LocalIdx>,
     dispatch_hasher: Sha256,
     unsafe_depth: u32,
     pending_stmt_temp_drops: Vec<(LocalIdx, TypeRef)>,
@@ -2046,8 +2046,9 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
-    fn get_or_alloc_drop_flag(&mut self, local: LocalIdx) -> LocalIdx {
-        if let Some(&flag_loc) = self.drop_flags.get(&local.0) {
+    fn get_or_alloc_drop_flag(&mut self, local: LocalIdx, field_index: Option<u32>) -> LocalIdx {
+        let key = (local.0, field_index);
+        if let Some(&flag_loc) = self.drop_flags.get(&key) {
             return flag_loc;
         }
         let is_param = self.unit.params.iter().any(|p| p.local == local);
@@ -2058,7 +2059,7 @@ impl<'a> UnitLowerer<'a> {
             flags: LocalFlags::MUTABLE,
             scope_depth: if is_param { u16::MAX } else { 0 },
         });
-        self.drop_flags.insert(local.0, idx);
+        self.drop_flags.insert(key, idx);
         idx
     }
 
@@ -2099,7 +2100,7 @@ impl<'a> UnitLowerer<'a> {
                 (drop_id, OptTermId::NONE, None)
             }
             CleanupActionKind::SetDropFlag => {
-                let flag_loc = self.get_or_alloc_drop_flag(site.local);
+                let flag_loc = self.get_or_alloc_drop_flag(site.local, site.field_index);
                 let lit_true = self.unit.push_inst(
                     IirOp::LitBool,
                     1,
@@ -2115,7 +2116,7 @@ impl<'a> UnitLowerer<'a> {
                 (set_id, OptTermId::NONE, None)
             }
             CleanupActionKind::ClearDropFlag => {
-                let flag_loc = self.get_or_alloc_drop_flag(site.local);
+                let flag_loc = self.get_or_alloc_drop_flag(site.local, site.field_index);
                 let lit_false = self.unit.push_inst(
                     IirOp::LitBool,
                     0,
@@ -2141,24 +2142,73 @@ impl<'a> UnitLowerer<'a> {
                     );
                     return (nop, OptTermId::NONE, None);
                 }
-                let drop_env_shape = self.infer_env_shape_for_type(
+                let local_tr = self
+                    .unit
+                    .locals
+                    .get(site.local.index())
+                    .map_or(TypeRef::from_closed(drop_ty), |l| l.ty);
+                let (drop_id, glue_idx) = if let Some(field_idx) = site.field_index {
+                    // Issue 0026 (D26-A): per-field conditional drop (`DropCallPtr` on field
+                    // guarded by per-field dynamic drop flag).
+                    let drop_env_shape =
+                        if max_runtime_hole_index(&self.fcu.pool, drop_ty, 0).is_some() {
+                            self.infer_env_shape_for_type(TypeRef::new(drop_ty, local_tr.env))
+                        } else {
+                            RuntimeEnvShapeId::EMPTY
+                        };
+                    let glue_idx =
+                        self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
+                    let local_ptr_ty = self
+                        .fcu
+                        .pool
+                        .intern_term(self.tid, &TermKey::Pointer(local_tr.core));
+                    let field_ptr_ty = self
+                        .fcu
+                        .pool
+                        .intern_term(self.tid, &TermKey::Pointer(drop_ty));
+                    let loc_val =
+                        self.unit
+                            .push_inst(IirOp::Local, site.local.0 as u64, local_tr, span);
+                    let loc_addr = self.unit.push_inst(
+                        IirOp::AddressOf,
+                        loc_val.0 as u64,
+                        TypeRef::new(local_ptr_ty, local_tr.env),
+                        span,
+                    );
+                    let fptr = self.unit.push_inst(
+                        IirOp::PtrAnonField,
+                        pack2(loc_addr.0, field_idx),
+                        TypeRef::from_closed(field_ptr_ty),
+                        span,
+                    );
+                    let extra_idx = self.unit.extra.len() as u32;
                     self.unit
-                        .locals
-                        .get(site.local.index())
-                        .map_or(TypeRef::from_closed(drop_ty), |l| l.ty),
-                );
-                let glue_idx = self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
-                let extra_idx = self.unit.extra.len() as u32;
-                self.unit
-                    .extra
-                    .extend_from_slice(&[site.local.0, drop_ty.0, glue_idx]);
-                let drop_id = self.unit.push_inst(
-                    IirOp::DropCall,
-                    pack_sub(site.action as u8, extra_idx),
-                    TypeRef::from_closed(TermId::VOID),
-                    span,
-                );
-                if let Some(&flag_loc) = self.drop_flags.get(&site.local.0) {
+                        .extra
+                        .extend_from_slice(&[fptr.0, drop_ty.0, glue_idx]);
+                    let drop_id = self.unit.push_inst(
+                        IirOp::DropCallPtr,
+                        pack_sub(site.action as u8, extra_idx),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    (drop_id, glue_idx)
+                } else {
+                    let drop_env_shape = self.infer_env_shape_for_type(local_tr);
+                    let glue_idx =
+                        self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit
+                        .extra
+                        .extend_from_slice(&[site.local.0, drop_ty.0, glue_idx]);
+                    let drop_id = self.unit.push_inst(
+                        IirOp::DropCall,
+                        pack_sub(site.action as u8, extra_idx),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    (drop_id, glue_idx)
+                };
+                if let Some(&flag_loc) = self.drop_flags.get(&(site.local.0, site.field_index)) {
                     let cond = self.unit.push_inst(
                         IirOp::Local,
                         flag_loc.0 as u64,
@@ -2930,7 +2980,11 @@ impl<'a> UnitLowerer<'a> {
             if let Some(sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
                 let has_field_drop = sites.iter().any(|s| {
                     s.local == place.root
-                        && s.action == CleanupActionKind::DropPartialField
+                        && matches!(
+                            s.action,
+                            CleanupActionKind::DropPartialField
+                                | CleanupActionKind::ConditionalDrop
+                        )
                         && s.field_index.is_some()
                 });
                 if has_field_drop {
@@ -2942,19 +2996,28 @@ impl<'a> UnitLowerer<'a> {
                     let mut pre_records: SmallVec<
                         [(IirId, CleanupActionKind, LocalIdx, OptTermId, Option<u32>); 2],
                     > = SmallVec::new();
+                    let mut post_sites: SmallVec<[SummaryCleanupSite; 2]> = SmallVec::new();
                     let place_fields: SmallVec<[u32; 4]> =
                         place.fields().map(|f| f.index).collect();
                     for site in sites {
                         if site.local == place.root
-                            && site.action == CleanupActionKind::DropPartialField
+                            && matches!(
+                                site.action,
+                                CleanupActionKind::DropPartialField
+                                    | CleanupActionKind::ConditionalDrop
+                            )
                         {
-                            let (inst_id, drop_ty, glue_idx) = if place_fields.len() > 1 {
+                            let (inst_id, drop_ty, glue_idx) = if place_fields.len() > 1
+                                && site.action == CleanupActionKind::DropPartialField
+                            {
                                 self.lower_nested_partial_field_drop_inst(site, &place_fields, span)
                             } else {
                                 self.lower_cleanup_site_inst(site, span)
                             };
                             pre_insts.push(inst_id);
                             pre_records.push((inst_id, site.action, site.local, drop_ty, glue_idx));
+                        } else {
+                            post_sites.push(site);
                         }
                     }
                     let pre_extra = self.unit.extra.len() as u32;
@@ -2988,8 +3051,13 @@ impl<'a> UnitLowerer<'a> {
                         assign_ty,
                         span,
                     );
-                    self.expr_map.insert(expr_id, assign_id);
-                    return Ok(assign_id);
+                    let final_iir = if !post_sites.is_empty() {
+                        self.wrap_cleanup_scope(assign_id, assign_ty, &post_sites, span)
+                    } else {
+                        assign_id
+                    };
+                    self.expr_map.insert(expr_id, final_iir);
+                    return Ok(final_iir);
                 }
             }
         }

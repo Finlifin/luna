@@ -820,13 +820,30 @@ pub fn elaborate_nominal_header(
 
     pt.fcu.decls.nominals.publish(decl.0, header);
 
-    // Evaluate definition-level and member-level Flurry attributes (`^serialization.attrs.*`, etc.)
-    // into `meta.Object` (`ValRecord`) snapshots on `ComptimeServices` so `T'attribute`,
-    // `struct_field_attributes(T)`, and `enum_variant_attributes(T)` fold accurately at comptime!
+    // Evaluate definition-level and member-level Flurry attributes (`^serialization.attrs.*`,
+    // `^attrs.mem.volatile`, etc.) into `meta.Object` (`ValRecord`) snapshots on `ComptimeServices`
+    // so `T'attribute`, `struct_field_attributes(T)`, `enum_variant_attributes(T)`, and backend
+    // volatile lowering all observe authoritative evaluated attribute values!
+    let mut decl_is_volatile = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
+    let mut volatile_fields: Vec<u32> = Vec::new();
+    let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+    let is_builtin_pkg = pt
+        .fcu
+        .protocols
+        .builtin_implementation_packages
+        .contains(&file.pkg);
+
     if let Some(attrs) = file.item_attrs.get(&item_idx) {
         if !attrs.is_empty() {
             crate::sigs::validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
             let obj = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)?;
+            if attr_object_has_true_bool(&pt.fcu.pool, obj, "__flurry_volatile") {
+                decl_is_volatile = true;
+            }
             exec.comptime_services.register_decl_attr_object(decl, obj);
         }
     }
@@ -834,13 +851,23 @@ pub fn elaborate_nominal_header(
         OwnedItemKind::Struct(s) => {
             let mut objs = Vec::with_capacity(s.fields.len());
             let mut any_nonempty = false;
-            for f in &s.fields {
+            for (fi, f) in s.fields.iter().enumerate() {
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, f.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
-                        objs.push(eval_attr_list_to_object(
-                            exec, pt, &file, None, attrs, &scope,
-                        )?);
+                        validate_member_volatile_attrs(
+                            pt.fcu,
+                            AnalUnit::nominal_header(decl),
+                            file_id,
+                            &file,
+                            attrs,
+                            is_builtin_pkg,
+                        )?;
+                        let fobj = eval_attr_list_to_object(exec, pt, &file, None, attrs, &scope)?;
+                        if attr_object_has_true_bool(&pt.fcu.pool, fobj, "__flurry_volatile") {
+                            volatile_fields.push(fi as u32);
+                        }
+                        objs.push(fobj);
                         continue;
                     }
                 }
@@ -874,8 +901,35 @@ pub fn elaborate_nominal_header(
         _ => {}
     }
 
+    // Reject combining `^attrs.mem.volatile` (on struct/newtype or any field) with `^attrs.packed.*`
+    // (`library/attrs/README.md` & `issues/0054`).
+    if (decl_is_volatile || !volatile_fields.is_empty()) && packed_mode != PackedMode::None {
+        let diag = pt.fcu.diags.emit(
+            AnalUnit::nominal_header(decl),
+            file_id,
+            item.span,
+            Severity::Error,
+            Some(2107),
+            format!(
+                "cannot combine `attrs.mem.volatile` with `attrs.packed` on `{}`",
+                item.name
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    if decl_is_volatile {
+        pt.fcu.decls.nominal_volatile.publish(decl.0, true);
+    }
+    if !volatile_fields.is_empty() {
+        let vf_slice = pt.fcu.pool.alloc_extra(pt.tid, &volatile_fields);
+        pt.fcu
+            .decls
+            .nominal_volatile_fields
+            .publish(decl.0, vf_slice);
+    }
+
     // Record `NominalHeader` fingerprint in `DepGraph` for Early Cutoff.
-    let fp = fingerprint_nominal_header(&pt.fcu.pool, &header);
+    let fp = fingerprint_nominal_header(&pt.fcu.pool, &header, decl_is_volatile, &volatile_fields);
     pt.fcu
         .deps
         .set_fingerprint(Dependee::NominalHeader(decl), fp);
@@ -1045,6 +1099,67 @@ pub fn elaborate_nominal_layout(
     if hdr.packed_mode == PackedMode::Bit as u8 && hdr.kind == DeclKind::Struct {
         let fields = decode_nominal_fields(&world.pt.fcu.pool, hdr.fields);
         let field_tys: SmallVec<[TermId; 8]> = fields.iter().map(|f| f.ty).collect();
+        // Issue 0040 Defect C (`docs/type/user-defined-types/structs.md#L70-L73`):
+        // `^attrs.packed.bit` requires bit-POD fields and strictly forbids `Linear` or `Drop`
+        // types (including `newtype` wrappers over primitive integers).
+        fn ensure_linear_buckets_for_term(
+            world: &mut FcuLayoutWorld<'_, '_, '_>,
+            ty: TermId,
+            depth: usize,
+        ) {
+            if depth > 12 {
+                return;
+            }
+            if let TermData::Nominal { decl, args } = world.pt.fcu.pool.view(ty) {
+                if let Some(lin_tr) = world.pt.fcu.protocols.linear_trait {
+                    let _ = world.pt.ensure_impl_bucket(
+                        lin_tr,
+                        fcu::TypeHeadKey::nominal(decl),
+                        world.exec,
+                    );
+                }
+                if let Ok(nh) = world.pt.ensure_nominal_header(decl, world.exec).copied() {
+                    let fields = decode_nominal_fields(&world.pt.fcu.pool, nh.fields);
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    for f in fields {
+                        let fty = if arg_vec.is_empty() {
+                            f.ty
+                        } else {
+                            subst_term(&world.pt.fcu.pool, world.pt.tid, f.ty, 0, &arg_vec)
+                        };
+                        ensure_linear_buckets_for_term(world, fty, depth + 1);
+                    }
+                }
+            }
+        }
+        for &ft in &field_tys {
+            ensure_linear_buckets_for_term(&mut world, ft, 0);
+            let is_lin = crate::sigs::is_type_linear(world.pt.fcu, ft, 0);
+            let is_drop = matches!(
+                semantic_pool::compute_needs_drop(&mut world, ft, &mut fuel),
+                Ok(true)
+            );
+            if is_lin || is_drop {
+                let file = world
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map_or(fcu::FileId(0), |m| m.file);
+                let kind_str = if is_lin { "`Linear`" } else { "`Drop`" };
+                let diag = world.pt.fcu.diags.emit(
+                    AnalUnit::nominal_layout(decl),
+                    file,
+                    fcu::SourceSpan::DUMMY,
+                    Severity::Error,
+                    Some(2101),
+                    format!(
+                        "invalid bit-packed struct layout: field carries {kind_str} resource obligation and is not bit-POD"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
         match bit_packed_struct_layout(&mut world, &field_tys, &mut fuel) {
             Ok(bp) => {
                 for f in &bp.fields {
@@ -1176,6 +1291,24 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
 
     fn drop_trait(&mut self) -> Option<DeclId> {
         self.pt.fcu.protocols.drop_trait
+    }
+
+    fn nominal_implements_drop(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        let Some(drop_tr) = self.pt.fcu.protocols.drop_trait else {
+            return Ok(Some(false));
+        };
+        let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) else {
+            return Ok(Some(false));
+        };
+        let bucket = self
+            .pt
+            .ensure_impl_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl), self.exec)
+            .unwrap_or_default();
+        Ok(Some(!bucket.is_empty()))
     }
 
     fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
@@ -1359,7 +1492,7 @@ fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) 
     }
 }
 
-fn eval_attr_list_to_object(
+pub(crate) fn eval_attr_list_to_object(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &crate::hir_repr::OwnedFileHir,
@@ -1483,16 +1616,83 @@ fn is_comptime_only_term(pool: &SemanticPool, ty: TermId) -> bool {
     }
 }
 
-fn fingerprint_nominal_header(pool: &SemanticPool, hdr: &NominalHeaderData) -> u128 {
+pub(crate) fn attr_object_has_true_bool(pool: &SemanticPool, obj: TermId, key: &str) -> bool {
+    if let TermData::ValRecord(entries) = pool.view(obj) {
+        for (k, v) in entries {
+            if pool.sym_str(k) == key && matches!(pool.view(v), TermData::ValBool(true)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_member_volatile_attrs(
+    fcu: &fcu::Fcu,
+    unit: AnalUnit,
+    file_id: fcu::FileId,
+    file: &crate::hir_repr::OwnedFileHir,
+    attrs: &[crate::hir_repr::OwnedAttr],
+    is_builtin_pkg: bool,
+) -> ElabResult<()> {
+    use crate::hir_repr::{OwnedExprKind, OwnedObjectEntry};
+    if is_builtin_pkg {
+        return Ok(());
+    }
+    for attr in attrs {
+        if let Some(ref k) = attr.config_key {
+            if matches!(k.as_str(), "__flurry_volatile" | "volatile") {
+                let diag = fcu.diags.emit(
+                    unit,
+                    file_id,
+                    attr.span,
+                    Severity::Error,
+                    Some(2107),
+                    "`__flurry_volatile` cannot be attached as a configuration key; use `^attrs.mem.volatile` or `^attrs.volatile`".to_string(),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+        if let OwnedExprKind::Object(entries) = &file.expr(attr.value).kind {
+            for ent in entries {
+                if let OwnedObjectEntry::Property(k, _, _) = ent
+                    && k == "__flurry_volatile"
+                {
+                    let diag = fcu.diags.emit(
+                        unit,
+                        file_id,
+                        attr.span,
+                        Severity::Error,
+                        Some(2107),
+                        "bare `__flurry_volatile` key is forbidden; use `^attrs.mem.volatile` or `^attrs.volatile`".to_string(),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint_nominal_header(
+    pool: &SemanticPool,
+    hdr: &NominalHeaderData,
+    is_volatile: bool,
+    volatile_fields: &[u32],
+) -> u128 {
     let mut h = flurry_hash::Sha256::new();
-    h.update(b"fcu-nominal-hdr-v1:");
+    h.update(b"fcu-nominal-hdr-v2:");
     h.update(&[
         hdr.kind as u8,
         hdr.packed_mode,
         hdr.is_sized as u8,
         hdr.is_comptime_only as u8,
+        is_volatile as u8,
     ]);
     h.update(&hdr.align_override.to_le_bytes());
+    for &fi in volatile_fields {
+        h.update(&fi.to_le_bytes());
+    }
     for &w in pool.extra_slice(hdr.fields) {
         h.update(&w.to_le_bytes());
     }

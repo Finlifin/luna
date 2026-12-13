@@ -204,11 +204,13 @@ pub fn elaborate_and_check_fcu_with_executor(
     verify_trait_impls_and_coherence(fcu, exec, roots);
     drive_wave(body_wave);
 
-    // A factory can publish a method after package roots have been collected.
-    // Drive verification even for uncalled methods, just like source functions.
-    // Snapshot between waves: a generated body can itself publish more methods.
+    // A factory can publish a method after package roots have been collected, and calls to
+    // open / comptime-parameterized runtime functions can specialize `OpenInstance` bodies
+    // whose deferred parameter types (e.g. `x: defer Pick(b)` resolving to a `Linear` type)
+    // must be verified with full affine/linear and purity checks.
     let mut roots_scheduled = roots.len();
     let mut scheduled = rustc_hash::FxHashSet::default();
+    let mut scheduled_instances = rustc_hash::FxHashSet::default();
     while !roots.is_empty() {
         let mut methods: Vec<_> = fcu
             .decls
@@ -218,20 +220,49 @@ pub fn elaborate_and_check_fcu_with_executor(
             .copied()
             .filter(|d| scheduled.insert(*d) && fcu.decls.verify_summaries.get(d.0).is_none())
             .collect();
-        if methods.is_empty() {
+        let mut instances: Vec<fcu::OpenInstanceId> = Vec::new();
+        let inst_count = fcu.open_instances.len();
+        for raw in 0..inst_count {
+            let inst_id = fcu::OpenInstanceId(raw);
+            if scheduled_instances.contains(&inst_id) {
+                continue;
+            }
+            let Some(key) = fcu.open_instances.key(inst_id) else {
+                continue;
+            };
+            if key.ordinary_inputs.is_empty() {
+                continue;
+            }
+            let is_local_pkg = fcu
+                .decls
+                .meta(key.owner)
+                .is_some_and(|m| fcu.packages.mounted_flimg(m.pkg).is_none());
+            if !is_local_pkg {
+                continue;
+            }
+            if exec
+                .open_instance_body(inst_id)
+                .is_some_and(|h| h.is_live())
+            {
+                scheduled_instances.insert(inst_id);
+                instances.push(inst_id);
+            }
+        }
+        if methods.is_empty() && instances.is_empty() {
             break;
         }
         methods.sort_unstable_by_key(|d| d.0);
-        roots_scheduled += methods.len();
-        drive_wave(
-            methods
-                .into_iter()
-                .map(|decl| {
-                    let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
-                    WeightedUnit::new(unit, estimate_unit_weight(fcu, unit))
-                })
-                .collect(),
-        );
+        roots_scheduled += methods.len() + instances.len();
+        let mut wave: Vec<WeightedUnit> = Vec::with_capacity(methods.len() + instances.len());
+        for decl in methods {
+            let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+            wave.push(WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)));
+        }
+        for inst_id in instances {
+            let unit = AnalUnit::fn_verify(VerifyKey::Instance(inst_id));
+            wave.push(WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)));
+        }
+        drive_wave(wave);
     }
 
     let diagnostics = fcu.diags.sorted_diagnostics();

@@ -196,9 +196,8 @@ impl CalleeOracle for SccOracle<'_> {
             // Public / CaseDef / TraitMethod / cross-module: strictly interface signature ONLY!
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            let mut view = CalleeContractView::from_interface_signature(
-                pt.fcu, meta, sig, contract,
-            );
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
             view.refine_callable_multi_from_published(pt.fcu, callee);
             return Ok(view);
         }
@@ -340,7 +339,9 @@ pub fn run_scc_kleene_fixpoint(
         let contract = provider.resolve_contract(pt, decl);
         let sig = provider.resolve_decl_sig(pt, decl);
         let file = meta.map_or(FileId(0), |m| m.file);
-        let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE));
+        let declared_purity = sig.and_then(|s| s.attrs.declared_purity_tier());
+        let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
+            || declared_purity.is_some_and(|t| (t as u8) >= (PurityTier::P4 as u8));
         let body_ref = BodyIr::as_ref(body);
         let (boundary, safety, is_spec) = resolve_body_contract_header(body_ref, meta, contract);
         let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));

@@ -2621,3 +2621,123 @@ fn issue_0043a_capturing_tail_resume_emits_arm_cleanup_site() {
         resume_e.0, arm_drops[0].expr_id
     );
 }
+
+#[test]
+fn issue_0057_continuation_not_copy_and_emits_drop_glue() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::default();
+
+    let opt_cont = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(TermId::CONTINUATION));
+    let tup_cont = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Tuple(&[TermId::CONTINUATION, TermId::I32]),
+    );
+    let err_cont = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ErrorResult {
+            errors: &[TermId::I32],
+            result: TermId::CONTINUATION,
+        },
+    );
+    let (_, hold_k_ty) = alloc_nominal_struct_with_fields(&fcu, "HoldK", &[("k", opt_cont)]);
+
+    // Issue 0057: `Primitive::Continuation` and all composites containing it are non-Copy and
+    // require drop glue (so `cont_drop_abort` runs when an unconsumed continuation leaves scope).
+    assert!(!fcu_verify::default_is_copy_type(
+        &fcu,
+        TermId::CONTINUATION
+    ));
+    assert!(!fcu_verify::default_is_copy_type(&fcu, opt_cont));
+    assert!(!fcu_verify::default_is_copy_type(&fcu, tup_cont));
+    assert!(!fcu_verify::default_is_copy_type(&fcu, err_cont));
+    assert!(!fcu_verify::default_is_copy_type(&fcu, hold_k_ty));
+
+    assert!(fcu_verify::default_needs_drop_type(
+        &fcu,
+        TermId::CONTINUATION
+    ));
+    assert!(fcu_verify::default_needs_drop_type(&fcu, opt_cont));
+    assert!(fcu_verify::default_needs_drop_type(&fcu, tup_cont));
+    assert!(fcu_verify::default_needs_drop_type(&fcu, err_cont));
+    assert!(fcu_verify::default_needs_drop_type(&fcu, hold_k_ty));
+
+    // Sub-case A: copying `?Continuation` twice in safe code must fail with `E7402`.
+    let bad_copy_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "copy_opt_cont",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b_bad = new_builder(bad_copy_decl, ContractBoundary::Private);
+    let p_opt = b_bad.push_param(tr(opt_cont), OptSymId::NONE, false);
+    let l_k1 = b_bad.push_local(LocalMeta::new(
+        tr(opt_cont),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_k2 = b_bad.push_local(LocalMeta::new(
+        tr(opt_cont),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let r1 = b_bad.emit_local(p_opt, tr(opt_cont), SPAN);
+    let s1 = b_bad.emit_let(l_k1, r1, tr(TermId::UNIT), SPAN);
+    let r2 = b_bad.emit_local(p_opt, tr(opt_cont), SPAN);
+    let s2 = b_bad.emit_let(l_k2, r2, tr(TermId::UNIT), SPAN);
+    let unit_val = b_bad.emit_unit(tr(TermId::UNIT), SPAN);
+    let blk_bad = b_bad.emit_block(&[s1, s2], unit_val, tr(TermId::UNIT), SPAN);
+    attach_body(&fcu, bad_copy_decl, b_bad.finish(blk_bad));
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_copy_decl), &provider)
+        .expect_err("copying `?Continuation` twice must fail with E7402");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::DOUBLE_MOVE)
+    );
+
+    // Sub-case B: an unmoved `saved: ?Continuation` leaving scope must emit `ScopeExitDrop`
+    // and register `opt_cont` in `drop_glue_roots`.
+    let drop_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "drop_opt_cont",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b_drop = new_builder(drop_decl, ContractBoundary::Private);
+    let p_saved = b_drop.push_param(tr(opt_cont), OptSymId::NONE, false);
+    let l_local = b_drop.push_local(LocalMeta::new(
+        tr(opt_cont),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let mv = b_drop.emit_local(p_saved, tr(opt_cont), SPAN);
+    let st = b_drop.emit_let(l_local, mv, tr(TermId::UNIT), SPAN);
+    let ret = b_drop.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let blk_drop = b_drop.emit_block(&[st], ret, tr(TermId::I32), SPAN);
+    attach_body(&fcu, drop_decl, b_drop.finish(blk_drop));
+
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(drop_decl), &provider)
+        .expect("single move of `?Continuation` followed by scope exit drop must verify");
+    let sum = fcu.summaries.get(sid).unwrap();
+    let plan = decode_cleanup_plan(fcu.summaries.extra_slice(sum.cleanup_sites));
+    assert!(
+        plan.sites
+            .iter()
+            .any(|s| s.local == l_local && s.action == CleanupAction::ScopeExitDrop),
+        "expected ScopeExitDrop for unmoved `?Continuation` local, got: {:?}",
+        plan.sites
+    );
+    assert!(
+        plan.drop_glue_roots.contains(&opt_cont),
+        "expected `?Continuation` in drop_glue_roots, got: {:?}",
+        plan.drop_glue_roots
+    );
+}

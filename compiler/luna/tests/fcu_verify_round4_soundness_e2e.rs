@@ -1,0 +1,610 @@
+//! End-to-end soundness regression tests for Round 4 fixes:
+//! - Issue 0050: Multi-hop (`>= 2`) pointer indirection & `Connect` transitive `local_deps` closure (`E7302`/`E7306`)
+//! - Issue 0026: Conditional partial move per-field dynamic drop flags (`D26-A`) and partial-init `!` error-path `Drop` cleanup (`D26-B`)
+//! - Issue 0040 (Defects B & C): `Linear` generic `fn() -> T` (`E2237`), `Any` parameter (`E2237`), and `^attrs.packed.bit` `Linear`/`Drop` rejection (`E2101`)
+//! - Issue 0057: `Primitive::Continuation` non-`Copy` (`E7402`) and drop-requiring classification
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::OptimizationLevel;
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "luna-fcu-r4-sound-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn check_case(dir: &PathBuf, name: &str, src: &str) -> (usize, String) {
+    let sysroot = repo_root().join("library");
+    let cache_dir = dir.join("cache");
+    let path = dir.join(format!("{name}.fl"));
+    fs::write(&path, src).unwrap();
+    let rep = check_path_fcu(&path, &sysroot, &cache_dir, 2).unwrap();
+    (rep.error_count, rep.diagnostics.join("\n"))
+}
+
+fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: OptimizationLevel) -> i32 {
+    let sysroot = repo_root().join("library");
+    let cache_dir = dir.join("cache");
+    let path = dir.join(format!("{name}.fl"));
+    let bin = dir.join(format!("{name}_{opt_level:?}_bin"));
+    fs::write(&path, src).unwrap();
+    let opts = FcuBuildOptions {
+        jobs: 2,
+        opt_level,
+        ..Default::default()
+    };
+    build_path_fcu(&path, &sysroot, &cache_dir, &bin, opts)
+        .unwrap_or_else(|e| panic!("expected `{name}` ({opt_level:?}) to build cleanly, got: {e}"));
+    let out = Command::new(&bin).output().unwrap();
+    out.status.code().unwrap_or(-1)
+}
+
+#[test]
+fn issue_0050_multihop_pointer_and_connect_soundness() {
+    let dir = fresh_temp_dir("issue0050");
+
+    // d01: direct 3-hop write `p2.*.* = local.ref` (no helper) -> E7302.
+    let d01 = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    var p1: **Boxed = slot.ref;
+    var p2: ***Boxed = p1.ref;
+    do {
+        let local = Boxed { v: 42 };
+        p2.*.* = local.ref;
+    };
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d01", d01);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "d01 direct 3-hop write must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // d06c: direct struct-wrapped 3-hop write `hp.pp.*.* = local.ref` -> E7302.
+    let d06c = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+struct Holder { pp: **Boxed }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    var h = Holder { pp: slot.ref };
+    var hp: *Holder = h.ref;
+    do {
+        let local = Boxed { v: 42 };
+        hp.pp.*.* = local.ref;
+    };
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d06c", d06c);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "d06c struct 3-hop write must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // w2b_22a: 3-hop Connect helper `stash_deep(p1.ref, local.ref)` -> E7302.
+    let w2b_22a = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn stash_deep(out: ***Boxed, p: *Boxed) { out.*.* = p; }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    var p1: **Boxed = slot.ref;
+    do {
+        let local = Boxed { v: 42 };
+        stash_deep(p1.ref, local.ref);
+    };
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "w2b_22a", w2b_22a);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "w2b_22a 3-hop Connect helper must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // d06b: struct Connect helper `stash_h(h.ref, local.ref)` -> E7302.
+    let d06b = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+struct Holder { pp: **Boxed }
+fn stash_h(hp: *Holder, p: *Boxed) { hp.pp.*.* = p; }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    var h = Holder { pp: slot.ref };
+    do {
+        let local = Boxed { v: 42 };
+        stash_h(h.ref, local.ref);
+    };
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d06b", d06b);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "d06b struct Connect helper must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // d26: cross-function direct 3-hop escape into param `slot: **Boxed` -> E7306.
+    let d26 = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn leak_direct(slot: **Boxed) {
+    var p1: **Boxed = slot;
+    var p2: ***Boxed = p1.ref;
+    let local = Boxed { v: 42 };
+    p2.*.* = local.ref;
+}
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    leak_direct(slot.ref);
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d26", d26);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "d26 cross-fn direct 3-hop escape must fail with E7306, got errs={errs}: {diags}"
+    );
+
+    // d07: cross-function 3-hop Connect escape into param `slot: **Boxed` -> E7306.
+    let d07 = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn stash_deep(out: ***Boxed, p: *Boxed) { out.*.* = p; }
+fn leak_into(slot: **Boxed) {
+    var p1: **Boxed = slot;
+    let local = Boxed { v: 42 };
+    stash_deep(p1.ref, local.ref);
+}
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    leak_into(slot.ref);
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d07", d07);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "d07 cross-fn 3-hop Connect escape must fail with E7306, got errs={errs}: {diags}"
+    );
+
+    // d03: direct 3-hop read of dead inner_slot & local -> E7302.
+    let d03 = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var dslot: *Boxed = dummy.ref;
+    var p1: **Boxed = dslot.ref;
+    var p2: ***Boxed = p1.ref;
+    do {
+        let local = Boxed { v: 42 };
+        var inner_slot: *Boxed = local.ref;
+        p1 = inner_slot.ref;
+    };
+    let loaded: *Boxed = p2.*.*;
+    loaded.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "d03", d03);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "d03 direct 3-hop dead-slot read must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // 4-hop write `p3.*.*.* = local.ref` -> E7302.
+    let hop4 = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var slot: *Boxed = dummy.ref;
+    var p1: **Boxed = slot.ref;
+    var p2: ***Boxed = p1.ref;
+    var p3: ****Boxed = p2.ref;
+    do {
+        let local = Boxed { v: 42 };
+        p3.*.*.* = local.ref;
+    };
+    slot.v.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "hop4", hop4);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "4-hop write must fail with E7302, got errs={errs}: {diags}"
+    );
+
+    // Cyclic self-referential pointer graph terminates cleanly with no infinite loop.
+    let cyclic_ok = r#"struct Node { v: i32, next: ?*Node }
+fn link(dst: *Node, src: *Node) { dst.next.* = src; }
+fn main() -> i32 {
+    var a = Node { v: 42, next: null };
+    link(a.ref, a.ref);
+    a.next match {
+        p? => p.v.*,
+        null => 0,
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "cyclic_ok", cyclic_ok, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "cyclic_ok", cyclic_ok, OptimizationLevel::O2),
+        42
+    );
+
+    // Valid positive control: 3-hop write to outer-alive object succeeds at O0 & O2.
+    let valid_3hop = r#"struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) { self.v.* = 99; } }
+fn main() -> i32 {
+    var dummy = Boxed { v: 1 };
+    var alive = Boxed { v: 42 };
+    var slot: *Boxed = dummy.ref;
+    var p1: **Boxed = slot.ref;
+    var p2: ***Boxed = p1.ref;
+    do {
+        p2.*.* = alive.ref;
+    };
+    slot.v.*
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "valid_3hop", valid_3hop, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "valid_3hop", valid_3hop, OptimizationLevel::O2),
+        42
+    );
+}
+
+#[test]
+fn issue_0026_conditional_partial_move_and_partial_init_drops() {
+    let dir = fresh_temp_dir("issue0026");
+
+    // D26-A: conditional partial move `if flag { eat(p.a); }` on both `false` (21) and `true` (12).
+    let d26_a = r#"struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + self.id.*; }
+}
+struct Pair { a: Trace, b: Trace }
+fn eat(t: Trace) { let _ = t.id; }
+
+fn run(flag: bool) -> i32 {
+    var log = 0i32;
+    do {
+        let p = Pair {
+            a: Trace { id: 1i32, log: log.ref },
+            b: Trace { id: 2i32, log: log.ref },
+        };
+        if flag { eat(p.a); }
+    };
+    log
+}
+fn main() -> i32 {
+    let r_false = run(false);
+    let r_true = run(true);
+    if r_false == 21 and r_true == 12 { 42 } else { r_false }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "d26_a", d26_a, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "d26_a", d26_a, OptimizationLevel::O2),
+        42
+    );
+
+    // D26-A symmetric branches: `if flag { eat(p.a); } else { eat(p.b); }` -> true=12, false=21.
+    let d26_a_sym = r#"struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + self.id.*; }
+}
+struct Pair { a: Trace, b: Trace }
+fn eat(t: Trace) { let _ = t.id; }
+
+fn run(flag: bool) -> i32 {
+    var log = 0i32;
+    do {
+        let p = Pair {
+            a: Trace { id: 1i32, log: log.ref },
+            b: Trace { id: 2i32, log: log.ref },
+        };
+        if flag { eat(p.a); } else { eat(p.b); }
+    };
+    log
+}
+fn main() -> i32 {
+    let r_true = run(true);
+    let r_false = run(false);
+    if r_true == 12 and r_false == 21 { 42 } else { r_true * 100 + r_false }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "d26_a_sym", d26_a_sym, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "d26_a_sym", d26_a_sym, OptimizationLevel::O2),
+        42
+    );
+
+    // D26-B: call arg, struct literal (with custom Drop NOT run), tuple literal, array literal,
+    // and 3-arg LIFO partial-init `!` error cleanup + success path no double-drop.
+    let d26_b = r#"struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + self.id.*; }
+}
+struct Bundle { first: Trace, second: Trace, log: *i32 }
+impl Drop for Bundle {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + 9i32; }
+}
+enum E { Fail }
+fn mk(id: i32, log: *i32, fail: bool) -> !E Trace {
+    if fail { error E.Fail } else { Trace { id: id, log: log } }
+}
+fn take2(a: Trace, b: Trace) -> i32 { a.id + b.id }
+fn take3(a: Trace, b: Trace, c: Trace) -> i32 { a.id + b.id + c.id }
+
+fn call_fail(log: *i32) -> !E i32 {
+    take2(mk(1i32, log, false)!, mk(2i32, log, true)!)
+}
+fn call_fail3(log: *i32) -> !E i32 {
+    take3(mk(1i32, log, false)!, mk(2i32, log, false)!, mk(3i32, log, true)!)
+}
+fn call_ok(log: *i32) -> !E i32 {
+    take2(mk(1i32, log, false)!, mk(2i32, log, false)!)
+}
+fn struct_fail(log: *i32) -> !E i32 {
+    let b = Bundle { first: mk(1i32, log, false)!, second: mk(2i32, log, true)!, log: log };
+    b.first.id
+}
+fn tuple_fail(log: *i32) -> !E i32 {
+    let t = (mk(1i32, log, false)!, mk(2i32, log, true)!);
+    let (first, _) = t;
+    first.id
+}
+fn array_fail(log: *i32) -> !E i32 {
+    let a = [mk(1i32, log, false)!, mk(2i32, log, true)!];
+    a[0].id.*
+}
+
+fn main() -> i32 {
+    var l_call = 0i32;
+    let _ = call_fail(l_call.ref)! { .Fail => 0i32 };
+    var l_call3 = 0i32;
+    let _ = call_fail3(l_call3.ref)! { .Fail => 0i32 };
+    var l_ok = 0i32;
+    let _ = call_ok(l_ok.ref)! { .Fail => 0i32 };
+    var l_struct = 0i32;
+    let _ = struct_fail(l_struct.ref)! { .Fail => 0i32 };
+    var l_tuple = 0i32;
+    let _ = tuple_fail(l_tuple.ref)! { .Fail => 0i32 };
+    var l_arr = 0i32;
+    let _ = array_fail(l_arr.ref)! { .Fail => 0i32 };
+
+    if l_call == 1
+        and l_call3 == 21
+        and l_ok == 21
+        and l_struct == 1
+        and l_tuple == 1
+        and l_arr == 1
+    {
+        42
+    } else {
+        l_call * 10000 + l_struct * 1000 + l_tuple * 100 + l_arr * 10 + l_ok
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "d26_b", d26_b, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "d26_b", d26_b, OptimizationLevel::O2),
+        42
+    );
+}
+
+#[test]
+fn issue_0040_bc_linear_fn_any_and_bitpacked_soundness() {
+    let dir = fresh_temp_dir("issue0040bc");
+
+    // f3_2d: generic `fn call_and_drop(f: fn() -> T) where T` called with `make_tok` -> E2237.
+    let f3_2d = r#"struct Tok { id: i32 }
+impl Linear for Tok {}
+fn make_tok() -> Tok { Tok { id: 9 } }
+fn call_and_drop(f: fn() -> T) -> i32 where T { let _ = f(); 42 }
+fn main() -> i32 {
+    call_and_drop(make_tok)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "f3_2d", f3_2d);
+    assert!(
+        errs > 0 && diags.contains("E2237"),
+        "f3_2d must reject fn() -> Linear into affine generic T with E2237, got errs={errs}: {diags}"
+    );
+
+    // f3_2e: `fn sink_any(x: Any)` called with `Tok` -> E2237.
+    let f3_2e = r#"struct Tok { id: i32 }
+impl Linear for Tok {}
+fn sink_any(x: Any) -> i32 { 42 }
+fn main() -> i32 {
+    sink_any(Tok { id: 7 })
+}
+"#;
+    let (errs, diags) = check_case(&dir, "f3_2e", f3_2e);
+    assert!(
+        errs > 0 && diags.contains("E2237"),
+        "f3_2e must reject Linear argument to Any parameter with E2237, got errs={errs}: {diags}"
+    );
+
+    // f3_2g: closure `|x: Any| -> i32 { 42 }` called with `Tok` -> rejected at closure def (`E2268`,
+    // Issue 0056) or at call site (`E2237`, Issue 0040B).
+    let f3_2g = r#"struct Tok { id: i32 }
+impl Linear for Tok {}
+fn main() -> i32 {
+    let f = |x: Any| -> i32 { 42 };
+    f(Tok { id: 7 })
+}
+"#;
+    let (errs, diags) = check_case(&dir, "f3_2g", f3_2g);
+    assert!(
+        errs > 0 && (diags.contains("E2268") || diags.contains("E2237")),
+        "f3_2g must reject Linear/Any closure with E2268 or E2237, got errs={errs}: {diags}"
+    );
+
+    // f3_2f: `^attrs.packed.bit` containing `Linear` newtype -> E2101.
+    let f3_2f = r#"newtype LinU8 = u8;
+impl Linear for LinU8 {}
+^attrs.packed.bit
+struct BadLin { x: LinU8 }
+fn main() -> i32 {
+    let b = BadLin { x: LinU8(7u8) };
+    let bv = b'bitvec;
+    bv.as(u8).as(i32)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "f3_2f", f3_2f);
+    assert!(
+        errs > 0 && diags.contains("E2101"),
+        "f3_2f must reject Linear newtype in ^attrs.packed.bit with E2101, got errs={errs}: {diags}"
+    );
+
+    // Drop newtype inside `^attrs.packed.bit` -> E2101.
+    let bad_drop_bp = r#"newtype DropU8 = u8;
+impl Drop for DropU8 { fn drop(*self) {} }
+^attrs.packed.bit
+struct BadDrop { x: DropU8 }
+fn main() -> i32 {
+    let b = BadDrop { x: DropU8(7u8) };
+    let bv = b'bitvec;
+    bv.as(u8).as(i32)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_drop_bp", bad_drop_bp);
+    assert!(
+        errs > 0 && diags.contains("E2101"),
+        "Drop newtype in ^attrs.packed.bit must fail with E2101, got errs={errs}: {diags}"
+    );
+
+    // Positive control: POD newtype inside `^attrs.packed.bit` works cleanly at O0 & O2.
+    let good_pod_bp = r#"newtype PodU8 = u8;
+^attrs.packed.bit
+struct GoodPod { x: PodU8 }
+fn main() -> i32 {
+    let b = GoodPod { x: PodU8(42u8) };
+    let bv = b'bitvec;
+    bv.as(u8).as(i32)
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "good_pod_bp", good_pod_bp, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "good_pod_bp", good_pod_bp, OptimizationLevel::O2),
+        42
+    );
+}
+
+#[test]
+fn issue_0057_opt_continuation_not_copy_rejection() {
+    let dir = fresh_temp_dir("issue_0057_opt_cont");
+
+    // w3f_43_opt_cont_copy_duplicate_bypass: copying `?builtin.Continuation` twice in safe code
+    // must be rejected with E7402.
+    let w3f_opt = r#"effect suspend(catch k: builtin.Continuation) -> i32;
+fn worker() -> #[suspend] i32 { suspend()# }
+fn main() -> i32 {
+    var k1: ?builtin.Continuation = null;
+    var k2: ?builtin.Continuation = null;
+    let _ = worker()# {
+        suspend(k) => {
+            let opt: ?builtin.Continuation = k;
+            k1 = opt;
+            k2 = opt;
+            0
+        },
+    };
+    42
+}
+"#;
+    let (errs, diags) = check_case(&dir, "w3f_opt_cont", w3f_opt);
+    assert!(
+        errs > 0 && diags.contains("E7402"),
+        "w3f_opt_cont must reject copying `?builtin.Continuation` with E7402, got errs={errs}: {diags}"
+    );
+
+    // Tuple wrapping `builtin.Continuation` must also be non-Copy (E7402).
+    let tup_cont = r#"effect suspend(catch k: builtin.Continuation) -> i32;
+fn worker() -> #[suspend] i32 { suspend()# }
+fn main() -> i32 {
+    let _ = worker()# {
+        suspend(k) => {
+            let pair = (k, 1);
+            let a = pair;
+            let b = pair;
+            let (_, n1) = a;
+            let (_, n2) = b;
+            n1 + n2
+        },
+    };
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "tup_cont", tup_cont);
+    assert!(
+        errs > 0 && diags.contains("E7402"),
+        "Tuple containing `builtin.Continuation` must reject double move with E7402, got errs={errs}: {diags}"
+    );
+
+    // Error-qualified `!SimpleErr builtin.Continuation` must also be non-Copy (E7402).
+    let err_cont = r#"struct SimpleErr {}
+effect suspend(catch k: builtin.Continuation) -> i32;
+fn worker() -> #[suspend] i32 { suspend()# }
+fn main() -> i32 {
+    let _ = worker()# {
+        suspend(k) => {
+            let res: !SimpleErr builtin.Continuation = k;
+            let a = res;
+            let b = res;
+            0
+        },
+    };
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "err_cont", err_cont);
+    assert!(
+        errs > 0 && diags.contains("E7402"),
+        "Error-qualified `builtin.Continuation` must reject double move with E7402, got errs={errs}: {diags}"
+    );
+}

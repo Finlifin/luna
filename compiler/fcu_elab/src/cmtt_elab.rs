@@ -184,6 +184,9 @@ pub fn elaborate_code_quote(
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
         if outer_idx < bridge_runtime_local_limit
+            && elab
+                .locals
+                .is_local_in_active_scope(LocalIdx(outer_idx as u32))
             && !has_ct_or_code
             && slot.ty.core != TermId::ANY_TYPE
             && slot.ty.core != TermId::TYPE
@@ -202,21 +205,32 @@ pub fn elaborate_code_quote(
         frag_locals.hir_to_local = elab.locals.hir_to_local.clone();
     }
 
-    // Swap `elab.body`, `elab.locals`, and `elab.expr_code_handles` temporarily with the
-    // synchronized fragment builder & table!
+    // Swap `elab.body`, `elab.locals`, `elab.expr_code_handles`, `elab.control`,
+    // `elab.uninit_locals`, and `elab.active_quote_hole` temporarily with isolated fragment state!
     let prev_modal = elab.modal;
     let prev_in_comptime_block = elab.in_comptime_block;
+    let prev_in_const_local_init = elab.in_const_local_init;
+    let prev_quote_hole = elab.active_quote_hole.replace(None);
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
+    let mut frag_control = Vec::new();
+    let mut frag_uninit = rustc_hash::FxHashSet::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
+    elab.in_const_local_init = false;
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
+    std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, code_result_exp);
+    std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.active_quote_hole = prev_quote_hole;
+    elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
@@ -227,6 +241,10 @@ pub fn elaborate_code_quote(
         raw_result_ty
     };
     let frag_ir = frag_builder.finish(frag_root);
+    let referenced_locals = collect_fragment_referenced_locals(&frag_ir);
+    port_entries.retain(|entry| {
+        entry.default_caller_local.is_none() || referenced_locals.contains(&entry.fragment_local)
+    });
 
     let fragment = BodyFragment {
         result_ty,
@@ -376,6 +394,8 @@ pub fn elaborate_code_splice(
         }
     }
 
+    elab.record_quote_hole(span, "explicit splice `~<...>`")?;
+
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
 
     // Validate splice context bindings against `CodeExpr { context, .. }`:
@@ -479,28 +499,38 @@ pub fn elaborate_code_splice(
                     {
                         continue;
                     }
-                    let def_ok = port.default_caller_local.to_option().is_some_and(|dl| {
-                        elab.locals
-                            .get(dl)
-                            .is_some_and(|s| s.name == OptSymId::some(port.name))
-                    });
-                    if !def_ok {
-                        if let Some(cur_loc) = elab.locals.lookup_name(port.name) {
-                            effective_bindings.push(PortBinding {
-                                port: port.name,
-                                local: cur_loc,
-                            });
-                        } else if port.default_caller_local.is_none() {
+                    if let Some(dl) = port.default_caller_local.to_option() {
+                        let still_live = elab.locals.is_local_in_active_scope(dl)
+                            && elab
+                                .locals
+                                .get(dl)
+                                .is_some_and(|s| s.name == OptSymId::some(port.name));
+                        if !still_live {
                             let port_name = elab.pool().sym_str(port.name).to_string();
                             let diag = elab.emit_error(
                                 span,
-                                Some(2402),
+                                Some(2403),
                                 format!(
-                                    "CMTT splice failed: missing required splice port binding for `{port_name}`"
+                                    "CMTT scope extrusion: quoted code references local `{port_name}` whose lexical scope has already ended"
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
                         }
+                    } else if let Some(cur_loc) = elab.locals.lookup_name(port.name) {
+                        effective_bindings.push(PortBinding {
+                            port: port.name,
+                            local: cur_loc,
+                        });
+                    } else {
+                        let port_name = elab.pool().sym_str(port.name).to_string();
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2402),
+                            format!(
+                                "CMTT splice failed: missing required splice port binding for `{port_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
                     }
                 }
                 match splice_body_fragment(&mut elab.body, &frag, &effective_bindings, range) {
@@ -626,18 +656,29 @@ pub fn elaborate_code_pattern_quote(
 
     let prev_modal = elab.modal;
     let prev_in_comptime_block = elab.in_comptime_block;
+    let prev_in_const_local_init = elab.in_const_local_init;
+    let prev_quote_hole = elab.active_quote_hole.replace(None);
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
+    let mut frag_control = Vec::new();
+    let mut frag_uninit = rustc_hash::FxHashSet::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
+    elab.in_const_local_init = false;
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
+    std::mem::swap(&mut elab.control, &mut frag_control);
+    std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
     let pat_res =
         crate::patterns::elaborate_pattern(exec, elab, file, quoted_pat, subject_ty, false);
+    std::mem::swap(&mut elab.uninit_locals, &mut frag_uninit);
+    std::mem::swap(&mut elab.control, &mut frag_control);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.active_quote_hole = prev_quote_hole;
+    elab.in_const_local_init = prev_in_const_local_init;
     elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
@@ -883,4 +924,42 @@ pub fn bind_local_code_handle(
     handle: comptime_vm::CodeHandleId,
 ) {
     elab.locals.extra_mut(local).code_handle = Some(handle);
+}
+
+fn collect_fragment_referenced_locals(ir: &body_ir::BodyIr) -> rustc_hash::FxHashSet<LocalIdx> {
+    let mut used = rustc_hash::FxHashSet::default();
+    let r = ir.as_ref();
+    for idx in 0..r.node_count() {
+        match r.expr_view(ExprId(idx as u32)) {
+            body_ir::ExprView::Local(l) => {
+                used.insert(l);
+            }
+            body_ir::ExprView::AssignLocal { root, .. } => {
+                used.insert(root);
+            }
+            body_ir::ExprView::AssignPlace { place, .. } => {
+                used.insert(place.root);
+            }
+            body_ir::ExprView::QuoteExpr { ports, .. }
+            | body_ir::ExprView::SpliceExpr { ports, .. } => {
+                for pb in ports.iter() {
+                    used.insert(pb.local);
+                }
+            }
+            body_ir::ExprView::PublishLocalDef { captures, .. } => {
+                for (loc, _) in captures.iter() {
+                    used.insert(loc);
+                }
+            }
+            _ => {}
+        }
+    }
+    for frag in &ir.quote_fragments {
+        for port in frag.ports.iter() {
+            if let Some(dl) = port.default_caller_local.to_option() {
+                used.insert(dl);
+            }
+        }
+    }
+    used
 }

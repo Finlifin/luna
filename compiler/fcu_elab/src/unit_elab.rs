@@ -174,6 +174,13 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// Maps elaborated `QuoteExpr` / `ComptimeBlock` `ExprId`s in the active `body` to their
     /// concrete CMTT `CodeHandleId` in `code_store` so `let`/`var`/`=`/`~<...>` propagate fragments.
     pub expr_code_handles: rustc_hash::FxHashMap<ExprId, comptime_vm::CodeHandleId>,
+    /// Active CMTT quote single-hole tracker: `Some(None)` while inside a quote with 0 holes so
+    /// far, `Some(Some(first_span))` after the first explicit `~<...>` splice or implicit
+    /// `quote fn` insertion point, and `None` outside any quote.
+    pub active_quote_hole: Option<Option<SourceSpan>>,
+    /// Locals initialized with `undefined` that have not yet been definitely assigned along all
+    /// control-flow paths reaching the current program point.
+    pub uninit_locals: rustc_hash::FxHashSet<LocalIdx>,
     /// True while inside `elaborate_comptime_block_expr` (a `comptime { ... }` block inside a
     /// runtime function where `inline for` unrolling tracks sequential `var` updates).
     pub in_comptime_block: bool,
@@ -183,6 +190,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub comptime_block_runtime_local_limit: Option<usize>,
     /// True while inside `try_eval_const_local_init` to prevent recursive const-eval probes.
     pub in_const_eval_probe: bool,
+    /// True while elaborating the initializer expression of a local `const` binding
+    /// (such as staged `const code: < |- Any > = do { var acc = '(...); ... };`).
+    pub in_const_local_init: bool,
     /// True while `try_eval_const_local_init` is probing a `const` local inside a runtime function.
     pub in_runtime_const_probe: bool,
     /// True while elaborating an unreduced symbolic branch/loop fallback (`inline if` / `inline for`
@@ -269,9 +279,12 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             runtime_atoms: Vec::new(),
             code_store: CodeStore::new(),
             expr_code_handles: rustc_hash::FxHashMap::default(),
+            active_quote_hole: None,
+            uninit_locals: rustc_hash::FxHashSet::default(),
             in_comptime_block: false,
             comptime_block_runtime_local_limit: None,
             in_const_eval_probe: false,
+            in_const_local_init: false,
             in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
             or_pat_bindings: None,
@@ -315,6 +328,49 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
     #[inline]
     pub fn fresh_meta(&mut self, sort: Sort, reserved: bool) -> MetaId {
         self.inf.fresh_meta(sort, reserved)
+    }
+
+    /// Record an explicit splice or implicit `quote fn` insertion point inside an active CMTT
+    /// quote, enforcing the single-hole rule (`<= 1` code insertion point per quote).
+    pub fn record_quote_hole(&mut self, span: SourceSpan, kind: &str) -> ElabResult<()> {
+        if !self.modal.contains(UnitModalFlags::IN_QUOTE) || self.undo.in_speculative_probe() {
+            return Ok(());
+        }
+        if let Some(slot) = &mut self.active_quote_hole {
+            if slot.is_some() {
+                let diag = self.emit_error(
+                    span,
+                    Some(2401),
+                    format!(
+                        "CMTT quote may contain at most one code insertion point (second hole via {kind})"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            *slot = Some(span);
+        }
+        Ok(())
+    }
+
+    /// Reject reads/borrows/moves of locals declared with `undefined` before definite assignment.
+    pub fn check_local_initialized(&mut self, local: LocalIdx, span: SourceSpan) -> ElabResult<()> {
+        if self.undo.in_speculative_probe() || !self.uninit_locals.contains(&local) {
+            return Ok(());
+        }
+        let name = self
+            .locals
+            .get(local)
+            .and_then(|s| s.name.get())
+            .map(|sym| self.pool().sym_str(sym).to_string())
+            .unwrap_or_else(|| format!("local_{}", local.0));
+        let diag = self.emit_error(
+            span,
+            Some(2269),
+            format!(
+                "use of uninitialized variable `{name}` (initialized with `undefined` and not definitely assigned before use)"
+            ),
+        );
+        Err(ElabError::Failed(diag))
     }
 
     /// Allocate a dense local in BOTH `UnitElab::locals` and `BodyIrBuilder::locals` keeping

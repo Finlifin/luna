@@ -116,8 +116,10 @@ impl CalleeContractView {
             .map(|c| c.safety_level)
             .or_else(|| sig.map(|s| s.safety_level))
             .unwrap_or(SafetyLevel::Safe);
+        let declared_purity = sig.and_then(|s| s.attrs.declared_purity_tier());
         let is_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
-            || sig.is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME));
+            || sig.is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME))
+            || declared_purity.is_some_and(|t| (t as u8) >= (PurityTier::P4 as u8));
         let is_comptime = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME))
             || sig.is_some_and(|s| is_comptime_fn_signature(fcu, s.sig));
         let is_unsafe = safety_level == SafetyLevel::Unsafe
@@ -147,6 +149,11 @@ impl CalleeContractView {
                 .with(VerifyFlags::IS_PURE)
                 .with(VerifyFlags::NO_SYNC)
                 .with(VerifyFlags::NO_FREE);
+        }
+        if declared_purity == Some(PurityTier::P5) {
+            flags = flags
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND);
         }
         if is_unsafe {
             flags = flags.with(VerifyFlags::IS_UNSAFE);
@@ -256,13 +263,18 @@ impl CalleeContractView {
         }
 
         let (purity_tier, memory_effect) = if is_pure {
-            // `pure fn` promises P4: no `system()`, no global mutation.
+            // `pure fn` / `^attrs.purity.p4` promises P4; `^attrs.purity.p5` promises P5.
             let mem = if has_ptr_param {
                 MemoryEffect::ArgMemRead
             } else {
                 MemoryEffect::None
             };
-            (PurityTier::P4, mem)
+            let tier = if declared_purity == Some(PurityTier::P5) {
+                PurityTier::P5
+            } else {
+                PurityTier::P4
+            };
+            (tier, mem)
         } else if sig_declares_system {
             footprint.push(FootprintEntry {
                 kind: FootprintKind::System,
@@ -726,6 +738,7 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => false,
         TermData::Primitive(_)
         | TermData::Pointer(_)
         | TermData::Function { .. }

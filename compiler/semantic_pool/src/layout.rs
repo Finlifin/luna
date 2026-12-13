@@ -1370,6 +1370,13 @@ fn bit_packed_struct_layout_at(
                 if visiting.contains(&field_ty) {
                     return Err(BitPackedError::Layout(LayoutError::Cycle(field_ty)));
                 }
+                if world.nominal_implements_drop(field_ty, fuel)? == Some(true) {
+                    return Err(BitPackedError::UnsupportedField {
+                        field_index: index,
+                        ty: field_ty,
+                        reason: "types implementing `Drop` are not allowed in bit-packed structs",
+                    });
+                }
                 let Some(def) = world.nominal_layout(field_ty, fuel)? else {
                     return Err(BitPackedError::Layout(LayoutError::Unresolved(field_ty)));
                 };

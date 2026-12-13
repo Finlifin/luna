@@ -251,6 +251,15 @@ pub fn eval_int_binary_val(
                     !is_eq
                 }));
             }
+        } else if matches!(
+            op,
+            IntegerOp::Less | IntegerOp::LessEqual | IntegerOp::Greater | IntegerOp::GreaterEqual
+        ) {
+            let l_is_int = is_integer_val(arena, pool, left);
+            let r_is_int = is_integer_val(arena, pool, right);
+            if !l_is_int || !r_is_int {
+                return eval_scalar_cmp_val(arena, pool, budget, op, left, right);
+            }
         }
         let l = arena.read_integer(pool, left)?;
         let r = arena.read_integer(pool, right)?;

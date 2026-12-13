@@ -201,6 +201,43 @@ fn collect_value_type_params(
                 collect_value_type_params(fcu, a, depth + 1, out);
             }
         }
+        TermData::ComptimeCall {
+            type_args, args, ..
+        } => {
+            for a in type_args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+            for a in args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+        }
+        TermData::AssociatedType { subject, args, .. } => {
+            collect_value_type_params(fcu, subject, depth + 1, out);
+            for a in args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+        }
+        TermData::AssociatedTypeCall {
+            subject,
+            args,
+            call_args,
+            ..
+        } => {
+            collect_value_type_params(fcu, subject, depth + 1, out);
+            for a in args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+            for a in call_args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+        }
+        TermData::FieldType { subject, .. } | TermData::VariantFieldType { subject, .. } => {
+            collect_value_type_params(fcu, subject, depth + 1, out);
+        }
+        TermData::TupleAppend { tuple, element } => {
+            collect_value_type_params(fcu, tuple, depth + 1, out);
+            collect_value_type_params(fcu, element, depth + 1, out);
+        }
         // Do NOT descend into `TermData::Pointer(_)` in return position: returning `*T` / `?*T`
         // creates a storage borrow that must be explicitly declared via `&self.buffer()`.
         _ => {}
@@ -254,6 +291,43 @@ fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], dept
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
             .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1)),
+        TermData::ComptimeCall {
+            type_args, args, ..
+        } => {
+            type_args
+                .into_iter()
+                .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+                || args
+                    .into_iter()
+                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+        }
+        TermData::AssociatedType { subject, args, .. } => {
+            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
+                || args
+                    .into_iter()
+                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+        }
+        TermData::AssociatedTypeCall {
+            subject,
+            args,
+            call_args,
+            ..
+        } => {
+            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
+                || args
+                    .into_iter()
+                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+                || call_args
+                    .into_iter()
+                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+        }
+        TermData::FieldType { subject, .. } | TermData::VariantFieldType { subject, .. } => {
+            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
+        }
+        TermData::TupleAppend { tuple, element } => {
+            term_contains_any_tparam(fcu, tuple, tparams, depth + 1)
+                || term_contains_any_tparam(fcu, element, tparams, depth + 1)
+        }
         _ => false,
     }
 }
@@ -1058,6 +1132,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         edges
+    }
+
+    /// Issue 0050: expand the transitive closure of target resource nodes reachable from `seeds`
+    /// through `state.local_deps` (with cycle protection via `visited`), stopping at non-view
+    /// locals so `Connect(src, dst)` relocation updates every transitively reachable local slot
+    /// and catches escapes into transitively reachable external `Param`/`GlobalStatic`/`RootRegion`
+    /// targets across arbitrary pointer indirection depths.
+    fn expand_transitive_connect_targets(
+        &self,
+        state: &TwoGraphState,
+        seeds: &[ViewDep],
+    ) -> SmallVec<[ResourceNodeId; 8]> {
+        let mut out: SmallVec<[ResourceNodeId; 8]> = SmallVec::new();
+        let mut visited: SmallVec<[ResourceNodeId; 16]> = SmallVec::new();
+        let mut worklist: SmallVec<[ResourceNodeId; 16]> = seeds.iter().map(|d| d.node).collect();
+        while let Some(nid) = worklist.pop() {
+            if visited.contains(&nid) {
+                continue;
+            }
+            visited.push(nid);
+            out.push(nid);
+            if let Some(node) = state.nodes.get(nid.0 as usize)
+                && let ResourceOrigin::Local(loc) = node.origin
+            {
+                let loc_ty = self
+                    .body
+                    .locals
+                    .get(loc.index())
+                    .map_or(TermId::VOID, |m| m.ty.core);
+                if (type_may_carry_view(self.pt.fcu, loc_ty)
+                    || type_may_contain_closure(self.pt.fcu, loc_ty, 0))
+                    && let Some(slot_deps) = state.local_deps.get(loc.index())
+                {
+                    for inner in slot_deps {
+                        if !visited.contains(&inner.node) {
+                            worklist.push(inner.node);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn record_comp_deps(&mut self, deps: &[ViewDep]) {
@@ -2908,7 +3024,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::ReadPtr(pointer) => {
-                let mut ptr_deps = self.eval_expr(state, pointer);
+                let ptr_deps = self.eval_expr(state, pointer);
                 if ptr_deps.is_empty() {
                     // Pointer provenance is unknown (e.g., extracted from a by-value aggregate
                     // or reconstructed from an address): conservatively record `ReadOnly` so
@@ -2955,16 +3071,41 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     }
                 }
-                // Reading a scalar value detaches provenance; reading a pointer/view value
-                // preserves target deps AND marks them `indirect_deref = true` because any
-                // subsequent dereference of the loaded pointer accesses memory outside LLVM's
-                // direct `argmem` parameter region (Issue 0032).
+                // Reading a scalar value detaches provenance; reading a pointer/view/closure-
+                // carrying value unwraps one hop through `state.local_deps[loc]` (Issue 0050)
+                // AND marks all loaded deps `indirect_deref = true` because any subsequent
+                // dereference accesses memory outside LLVM's direct `argmem` parameter region
+                // (Issue 0032).
                 let res_ty = self.body.ty(expr).core;
-                if type_is_pointer(self.pt.fcu, res_ty) || res_ty == TermId::STR {
-                    for dep in &mut ptr_deps {
-                        dep.indirect_deref = true;
+                if type_may_carry_view(self.pt.fcu, res_ty)
+                    || type_may_contain_closure(self.pt.fcu, res_ty, 0)
+                {
+                    let mut loaded_deps = DepSet::new();
+                    for dep in &ptr_deps {
+                        let expanded_local =
+                            state
+                                .nodes
+                                .get(dep.node.0 as usize)
+                                .and_then(|n| match n.origin {
+                                    ResourceOrigin::Local(loc) => state
+                                        .local_deps
+                                        .get(loc.index())
+                                        .filter(|sd| !sd.is_empty()),
+                                    _ => None,
+                                });
+                        if let Some(slot_deps) = expanded_local {
+                            for inner in slot_deps {
+                                let mut propagated = inner.clone();
+                                propagated.indirect_deref = true;
+                                insert_dep(&mut loaded_deps, propagated);
+                            }
+                        } else {
+                            let mut propagated = dep.clone();
+                            propagated.indirect_deref = true;
+                            insert_dep(&mut loaded_deps, propagated);
+                        }
                     }
-                    ptr_deps
+                    loaded_deps
                 } else {
                     DepSet::new()
                 }
@@ -5177,18 +5318,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             match fp.field_or_target {
                                 Projection::ConnectTarget(dst_slot) => {
                                     if let Some(dst_deps) = arg_deps.get(dst_slot as usize) {
-                                        for ddep in dst_deps {
+                                        // Issue 0050: expand transitive closure over `state.local_deps`
+                                        // (with cycle protection) so multi-hop `Connect` helpers such
+                                        // as `stash_deep(p1.ref, local.ref)` and `stash_h(h.ref, local.ref)`
+                                        // propagate `src_deps` to all transitively reachable local slots
+                                        // and catch escapes into transitively reachable external targets.
+                                        let expanded_targets =
+                                            self.expand_transitive_connect_targets(state, dst_deps);
+                                        for dst_nid in expanded_targets {
                                             let Some(dnode_origin) = state
                                                 .nodes
-                                                .get(ddep.node.0 as usize)
+                                                .get(dst_nid.0 as usize)
                                                 .map(|n| n.origin)
                                             else {
                                                 continue;
                                             };
                                             match dnode_origin {
                                                 ResourceOrigin::Local(dst_loc) => {
-                                                    if let Some(slot_deps) =
-                                                        state.local_deps.get_mut(dst_loc.index())
+                                                    let dst_ty = self
+                                                        .body
+                                                        .locals
+                                                        .get(dst_loc.index())
+                                                        .map_or(TermId::VOID, |m| m.ty.core);
+                                                    if (type_may_carry_view(self.pt.fcu, dst_ty)
+                                                        || type_may_contain_closure(
+                                                            self.pt.fcu,
+                                                            dst_ty,
+                                                            0,
+                                                        ))
+                                                        && let Some(slot_deps) = state
+                                                            .local_deps
+                                                            .get_mut(dst_loc.index())
                                                     {
                                                         union_deps(slot_deps, src_deps);
                                                     }

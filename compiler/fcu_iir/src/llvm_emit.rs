@@ -636,6 +636,14 @@ pub trait LlvmBuilderSink {
         self.build_store(val, ptr);
     }
 
+    fn build_load_volatile(&mut self, ty: LlvmTypeId, ptr: LlvmValId, name: &str) -> LlvmValId {
+        self.build_load(ty, ptr, name)
+    }
+
+    fn build_store_volatile(&mut self, val: LlvmValId, ptr: LlvmValId) {
+        self.build_store(val, ptr);
+    }
+
     /// Compute the exact ABI byte size of `ty` as an `i64` via `ptrtoint(gep ty, null, 1)`.
     fn build_sizeof(&mut self, ty: LlvmTypeId, name: &str) -> LlvmValId {
         let ptr_ty = self.define_type(LlvmTypeDesc::Ptr);
@@ -2938,6 +2946,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
         let may_trap =
             returns_never || !b.no_trap_or_unwind() || self.unit_may_trap_at_llvm_emit(unit);
+        let has_volatile = self.unit_accesses_volatile(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
         // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
         self.sink.add_fn_attr(func, LlvmFnAttr::NoUnwind);
@@ -2953,10 +2962,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if b.no_free() && !uses_cap {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoFree);
         }
-        if b.no_sync() && !uses_cap {
+        // Volatile / MMIO accesses are PurityTier::P0 (`docs/resource-management/runtime-purity.md`):
+        // forbid `nosync` and `memory(none|read|argmem: ...)` so LLVM O2 never eliminates or merges them.
+        if b.no_sync() && !uses_cap && !has_volatile {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoSync);
         }
-        if !uses_cap && !may_trap {
+        if !uses_cap && !may_trap && !has_volatile {
             self.sink.add_fn_attr(
                 func,
                 LlvmFnAttr::Memory(LlvmMemoryAttr::from_memory_effect(b.memory_effect)),
@@ -2973,8 +2984,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn attach_certified_param_attrs(&mut self, func: LlvmFnId, unit: &IirUnit) {
+        let unit_volatile = self.unit_accesses_volatile(unit);
         for (i, p) in unit.params.iter().enumerate() {
             let idx = i as u32;
+            let param_volatile = unit_volatile
+                || match self.fcu.pool.view(p.ty.core) {
+                    TermData::Pointer(inner) => self.term_contains_volatile(inner, 0),
+                    _ => self.term_contains_volatile(p.ty.core, 0),
+                };
             let is_separated = unit
                 .separated_params
                 .iter()
@@ -2982,10 +2999,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             if is_separated || p.ptr_attrs.contains(PointerParamAttrs::NOALIAS) {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::NoAlias);
             }
-            if p.ptr_attrs.contains(PointerParamAttrs::READONLY) {
+            if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::READONLY) {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::ReadOnly);
             }
-            if p.ptr_attrs.contains(PointerParamAttrs::WRITEONLY) {
+            if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::WRITEONLY) {
                 self.sink
                     .add_param_attr(func, idx, LlvmParamAttr::WriteOnly);
             }
@@ -3781,9 +3798,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.sink.build_store(null_p, cr.unconsumed_k_slot);
                 }
                 let slot = ctx.local_slots[l.index()];
-                Ok(self
-                    .sink
-                    .build_load(inst_ty, slot, &format!("load_{}", l.0)))
+                if self.term_contains_volatile(inst_ty_term, 0) {
+                    Ok(self
+                        .sink
+                        .build_load_volatile(inst_ty, slot, &format!("vload_{}", l.0)))
+                } else {
+                    Ok(self
+                        .sink
+                        .build_load(inst_ty, slot, &format!("load_{}", l.0)))
+                }
             }
             IirInstView::FnRef { callee_idx } => {
                 let sym = format!("callee_{callee_idx}");
@@ -3840,7 +3863,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let v = self.emit_inst(ctx, value)?;
                 if !ctx.terminated {
-                    self.sink.build_store(v, ctx.local_slots[binding.index()]);
+                    let loc_term = ctx.unit.locals[binding.index()].ty.core;
+                    if ctx.unit.op(id) == Some(crate::IirOp::AssignLocal)
+                        && self.term_contains_volatile(loc_term, 0)
+                    {
+                        self.sink
+                            .build_store_volatile(v, ctx.local_slots[binding.index()]);
+                    } else {
+                        self.sink.build_store(v, ctx.local_slots[binding.index()]);
+                    }
                     if ctx.unit.op(id) == Some(crate::IirOp::Let) {
                         self.sink.debug_binding(
                             self.fcu,
@@ -3916,9 +3947,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let val_term = ctx.unit.tys[value.index()].core;
                 let mut ptr = ctx.local_slots[root.index()];
                 let mut cur_term = ctx.unit.locals[root.index()].ty.core;
+                let mut is_volatile_store = self.term_contains_volatile(cur_term, 0);
                 let fields_vec: Vec<_> = fields.into_iter().collect();
                 for (step_idx, fld) in fields_vec.iter().enumerate() {
                     if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
+                        if self
+                            .fcu
+                            .decls
+                            .is_field_volatile(&self.fcu.pool, decl, fld.index)
+                        {
+                            is_volatile_store = true;
+                        }
                         let arg_vec: Vec<TermId> = args.into_iter().collect();
                         if let Some((outer_bits, mut specs)) =
                             bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
@@ -3986,9 +4025,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
                     if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
                         cur_term = next_t;
+                        if self.term_contains_volatile(cur_term, 0) {
+                            is_volatile_store = true;
+                        }
                     }
                 }
-                self.sink.build_store(v, ptr);
+                if is_volatile_store {
+                    self.sink.build_store_volatile(v, ptr);
+                } else {
+                    self.sink.build_store(v, ptr);
+                }
                 Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::If {
@@ -5188,8 +5234,34 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             IirInstView::Field { value, index, .. } | IirInstView::AnonField { value, index } => {
-                let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
+                // Direct field read on a local holding a volatile struct/newtype or volatile field:
+                // GEP directly into the local's slot and issue `load volatile` instead of loading
+                // the enclosing aggregate non-volatily (`issues/0054`).
+                if let Some(IirInstView::Local(l)) = ctx.unit.inst_view(value)
+                    && let TermData::Nominal { decl, .. } = self.fcu.pool.view(val_term)
+                    && self
+                        .fcu
+                        .decls
+                        .is_field_volatile(&self.fcu.pool, decl, index)
+                {
+                    let slot = ctx.local_slots[l.index()];
+                    let is_newtype = self
+                        .fcu
+                        .decls
+                        .nominals
+                        .get(decl.0)
+                        .is_some_and(|h| h.kind == DeclKind::Newtype);
+                    let fld_ptr = if is_newtype {
+                        slot
+                    } else {
+                        let struct_ty = self.lower_type(val_term);
+                        self.sink
+                            .build_struct_gep(struct_ty, slot, index, "vfld_gep")
+                    };
+                    return Ok(self.sink.build_load_volatile(inst_ty, fld_ptr, "vfld_load"));
+                }
+                let v = self.emit_inst(ctx, value)?;
                 if index == 0
                     && let TermData::ErrorResult { errors, .. } = self.fcu.pool.view(val_term)
                     && !errors.is_empty()
@@ -5950,7 +6022,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             },
             IirInstView::ReadPtr(e) => {
                 let ptr = self.emit_inst(ctx, e)?;
-                if self.is_packed_byte_ptr(ctx.unit, e) {
+                if self.is_volatile_ptr(ctx.unit, e) {
+                    Ok(self.sink.build_load_volatile(inst_ty, ptr, "volatile_load"))
+                } else if self.is_packed_byte_ptr(ctx.unit, e) {
                     Ok(self.sink.build_load_aligned(inst_ty, ptr, 1, "packed_load"))
                 } else {
                     Ok(self.sink.build_load(inst_ty, ptr, "ptr_load"))
@@ -5983,7 +6057,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
-                if self.is_packed_byte_ptr(ctx.unit, pointer) {
+                if self.is_volatile_ptr(ctx.unit, pointer) {
+                    self.sink.build_store_volatile(val, ptr);
+                } else if self.is_packed_byte_ptr(ctx.unit, pointer) {
                     self.sink.build_store_aligned(val, ptr, 1);
                 } else {
                     self.sink.build_store(val, ptr);
@@ -9072,6 +9148,240 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         fid
     }
 
+    /// Returns `true` if `ty` is a volatile nominal (`^attrs.mem.volatile` struct/newtype)
+    /// or transitively contains a volatile field/member.
+    fn term_contains_volatile(&self, ty: TermId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match self.fcu.pool.view(ty) {
+            TermData::Nominal { decl, args } => {
+                if self.fcu.decls.has_any_volatile_field(&self.fcu.pool, decl) {
+                    return true;
+                }
+                if let Some(hdr) = self.fcu.decls.nominals.get(decl.0)
+                    && matches!(
+                        hdr.kind,
+                        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+                    )
+                {
+                    let arg_vec: Vec<TermId> = args.into_iter().collect();
+                    let words = self.fcu.pool.extra_slice(hdr.fields);
+                    for chunk in words.chunks_exact(2) {
+                        let raw_ft = TermId(chunk[1]);
+                        let ft = match self.fcu.pool.view(raw_ft) {
+                            TermData::Bound { index, .. } => {
+                                arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                            }
+                            _ => raw_ft,
+                        };
+                        if ft != ty && self.term_contains_volatile(ft, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            TermData::Optional(inner) => self.term_contains_volatile(inner, depth + 1),
+            TermData::Tuple(elems) => elems
+                .into_iter()
+                .any(|e| self.term_contains_volatile(e, depth + 1)),
+            TermData::NormalForm { args, .. } => args
+                .into_iter()
+                .any(|a| self.term_contains_volatile(a, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `ptr_inst` addresses a volatile `static`, a volatile `struct`/`newtype`,
+    /// or a volatile struct field (directly or through nested `PtrField`/`AddressOf` projections).
+    fn is_volatile_ptr(&self, unit: &IirUnit, ptr_inst: IirId) -> bool {
+        let mut cur = ptr_inst;
+        for _ in 0..16 {
+            let ptr_ty = unit.tys[cur.index()].core;
+            if let TermData::Pointer(pointee) = self.fcu.pool.view(ptr_ty)
+                && self.term_contains_volatile(pointee, 0)
+            {
+                return true;
+            }
+            match unit.inst_view(cur) {
+                Some(IirInstView::StaticAddr(decl)) => {
+                    return self.fcu.decls.is_static_volatile(decl);
+                }
+                Some(IirInstView::PtrField {
+                    pointer,
+                    decl,
+                    index,
+                }) => {
+                    if let Some(d) = decl.get()
+                        && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                    {
+                        return true;
+                    }
+                    let pt = unit.tys[pointer.index()].core;
+                    let inner = match self.fcu.pool.view(pt) {
+                        TermData::Pointer(t) => t,
+                        _ => pt,
+                    };
+                    if let TermData::Nominal { decl: d, .. } = self.fcu.pool.view(inner)
+                        && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                    {
+                        return true;
+                    }
+                    cur = pointer;
+                }
+                Some(IirInstView::PtrAnonField { pointer, .. }) => {
+                    cur = pointer;
+                }
+                Some(IirInstView::AddressOf(inner)) => {
+                    let inner_ty = unit.tys[inner.index()].core;
+                    if self.term_contains_volatile(inner_ty, 0) {
+                        return true;
+                    }
+                    if let Some(IirInstView::Field { value, decl, index }) = unit.inst_view(inner) {
+                        if let Some(d) = decl.get()
+                            && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                        {
+                            return true;
+                        }
+                        let vty = unit.tys[value.index()].core;
+                        if let TermData::Nominal { decl: d, .. } = self.fcu.pool.view(vty)
+                            && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Recursively checks whether a callee `BodyIr` directly or transitively accesses any
+    /// volatile static, volatile nominal/field, or `volatile_read`/`volatile_write` intrinsic.
+    fn body_accesses_volatile(&self, decl: DeclId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let body_handle = self.fcu.decls.bodies.get(decl.0);
+        let Some(body) = self.fcu.body_store.get(body_handle) else {
+            return false;
+        };
+        for loc in &body.locals {
+            let core = match self.fcu.pool.view(loc.ty.core) {
+                TermData::Pointer(inner) => inner,
+                _ => loc.ty.core,
+            };
+            if self.term_contains_volatile(core, 0) {
+                return true;
+            }
+        }
+        for i in 0..body.ops.len() {
+            let eid = body_ir::ExprId(i as u32);
+            match body.expr_view(eid) {
+                body_ir::ExprView::StaticAddress(d) if self.fcu.decls.is_static_volatile(d) => {
+                    return true;
+                }
+                body_ir::ExprView::PtrField {
+                    declaration, index, ..
+                }
+                | body_ir::ExprView::Field {
+                    declaration, index, ..
+                } => {
+                    if let Some(d) = declaration.get()
+                        && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                    {
+                        return true;
+                    }
+                }
+                body_ir::ExprView::Intrinsic { variant, .. } => {
+                    let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                    let op_short = canon.rsplit('.').next().unwrap_or(canon);
+                    if matches!(op_short, "volatile_read" | "volatile_write") {
+                        return true;
+                    }
+                }
+                body_ir::ExprView::Function(callee_d) => {
+                    if callee_d != decl && self.body_accesses_volatile(callee_d, depth + 1) {
+                        return true;
+                    }
+                }
+                body_ir::ExprView::ComptimeValue(tr) => {
+                    if let TermData::ValFunction { decl: callee_d, .. } =
+                        self.fcu.pool.view(tr.core)
+                        && callee_d != decl
+                        && self.body_accesses_volatile(callee_d, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `unit` accesses any volatile storage directly or through a direct callee,
+    /// requiring P0 purity gating (no `nosync`, no `memory(none|read|argmem: ...)`, no
+    /// `readonly`/`writeonly` param attrs) at LLVM emission.
+    fn unit_accesses_volatile(&self, unit: &IirUnit) -> bool {
+        for p in &unit.params {
+            let core = match self.fcu.pool.view(p.ty.core) {
+                TermData::Pointer(inner) => inner,
+                _ => p.ty.core,
+            };
+            if self.term_contains_volatile(core, 0) {
+                return true;
+            }
+        }
+        for loc in &unit.locals {
+            let core = match self.fcu.pool.view(loc.ty.core) {
+                TermData::Pointer(inner) => inner,
+                _ => loc.ty.core,
+            };
+            if self.term_contains_volatile(core, 0) {
+                return true;
+            }
+        }
+        for raw_idx in 0..unit.ops.len() {
+            let id = IirId(raw_idx as u32);
+            match unit.inst_view(id) {
+                Some(IirInstView::StaticAddr(d)) if self.fcu.decls.is_static_volatile(d) => {
+                    return true;
+                }
+                Some(IirInstView::ReadPtr(p)) | Some(IirInstView::WritePtr { pointer: p, .. })
+                    if self.is_volatile_ptr(unit, p) =>
+                {
+                    return true;
+                }
+                Some(IirInstView::PtrField { decl, index, .. })
+                | Some(IirInstView::Field { decl, index, .. }) => {
+                    if let Some(d) = decl.get()
+                        && self.fcu.decls.is_field_volatile(&self.fcu.pool, d, index)
+                    {
+                        return true;
+                    }
+                }
+                Some(IirInstView::Intrinsic { variant, .. }) => {
+                    let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                    let op_short = canon.rsplit('.').next().unwrap_or(canon);
+                    if matches!(op_short, "volatile_read" | "volatile_write") {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for callee in &unit.callees {
+            if self.body_accesses_volatile(callee.decl, 0) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns `true` if `ptr_inst` projects a field pointer inside a `^attrs.packed.byte`
     /// struct (directly or through nested `PtrField` / `PtrAnonField` projections), so loads
     /// and stores through it must use `align 1`.
@@ -10938,6 +11248,14 @@ pub enum RecordedOp {
         ptr: LlvmValId,
         align: u32,
     },
+    LoadVolatile {
+        ty: LlvmTypeId,
+        ptr: LlvmValId,
+    },
+    StoreVolatile {
+        val: LlvmValId,
+        ptr: LlvmValId,
+    },
     StructGep {
         field_idx: u32,
     },
@@ -11219,6 +11537,15 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 
     fn build_store_aligned(&mut self, val: LlvmValId, ptr: LlvmValId, align: u32) {
         self.push_op(RecordedOp::StoreAligned { val, ptr, align });
+    }
+
+    fn build_load_volatile(&mut self, ty: LlvmTypeId, ptr: LlvmValId, _name: &str) -> LlvmValId {
+        self.push_op(RecordedOp::LoadVolatile { ty, ptr });
+        self.fresh_val()
+    }
+
+    fn build_store_volatile(&mut self, val: LlvmValId, ptr: LlvmValId) {
+        self.push_op(RecordedOp::StoreVolatile { val, ptr });
     }
 
     fn build_struct_gep(

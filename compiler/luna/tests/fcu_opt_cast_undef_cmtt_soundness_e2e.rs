@@ -1,0 +1,812 @@
+//! End-to-end regression tests for Round 4 soundness fixes:
+//! - Issue 0052: Optional-wrapped `.as(...)` safe pointer forgery (`(?usize).as(?*i32)`,
+//!   `(??usize).as(??*i32)`, `(?*A).as(?*B)`, `(?*f32).as(?*u32)`) and `BitVec` narrowing
+//!   `.as(...)` enforcement per `docs/program-synthesis/bitvec-algebra.md`.
+//! - Issue 0053: Safe `undefined` rejection for `let`, bare value positions, `const`/comptime,
+//!   `Drop`/`Linear` types, and uninitialized variable reads (including partial-branch init),
+//!   while preserving safe definite-assignment `var x: Pod = undefined;` at O0 and O2.
+//! - Issue 0055: CMTT quote `break`/`continue` isolation (clean `E2212` instead of ICE panic),
+//!   single-hole rule counting both explicit `~<...>` and implicit `quote fn` calls (`E2401`),
+//!   and sealing runtime stage escapes (`let`/`var`/`Any`/call arg/return -> `E2268`).
+//! - Issue 0056: Indirect call path (`|x: Any| -> Any`, `|x| x`, `fn(Any) -> Any`, higher-order
+//!   `fn apply(f: fn(Any) -> Any, ...)`) cannot bypass Issue 0039 to transmute types, forge
+//!   pointers, skip `Drop`, or erase `Linear` obligations.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_r4_soundness_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+        cache
+    })
+}
+
+fn temp_case_dir(name: &str) -> PathBuf {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "luna_fcu_r4_case_{}_{}_{}",
+        std::process::id(),
+        n,
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create case dir");
+    dir
+}
+
+fn check_source(name: &str, src: &str) -> (usize, String) {
+    let dir = temp_case_dir(name);
+    let src_path = dir.join("main.fl");
+    fs::write(&src_path, src).expect("write source");
+    let report = check_path_fcu(&src_path, &sysroot_dir(), shared_cache_dir(), 2)
+        .expect("check_path_fcu should not panic");
+    (report.error_count, report.diagnostics.join("\n"))
+}
+
+fn assert_check_rejects(name: &str, src: &str, expected_substrings: &[&str]) {
+    let (err_count, diags) = check_source(name, src);
+    assert!(
+        err_count > 0,
+        "case `{name}` was expected to be rejected at check stage, but succeeded!\nsource:\n{src}"
+    );
+    for forbidden in ["TermId(", "DeclId(", "Primitive(", "Rigid {"] {
+        assert!(
+            !diags.contains(forbidden),
+            "case `{name}` diagnostic leaked internal representation `{forbidden}`:\n{diags}"
+        );
+    }
+    for sub in expected_substrings {
+        assert!(
+            diags.contains(sub),
+            "case `{name}` diagnostics missing `{sub}`:\n{diags}"
+        );
+    }
+}
+
+fn build_and_run_opt(name: &str, src: &str, opt: OptimizationLevel) -> i32 {
+    let tag = match opt {
+        OptimizationLevel::O0 => "o0",
+        OptimizationLevel::O2 => "o2",
+        _ => "ox",
+    };
+    let dir = temp_case_dir(&format!("{name}_{tag}"));
+    let src_path = dir.join("main.fl");
+    let bin_path = dir.join("app_bin");
+    fs::write(&src_path, src).expect("write source");
+    let opts = FcuBuildOptions {
+        opt_level: opt,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        ..FcuBuildOptions::default()
+    };
+    let _report = build_path_fcu(
+        &src_path,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &bin_path,
+        opts,
+    )
+    .unwrap_or_else(|e| panic!("case `{name}` ({tag}) failed to build: {e}"));
+    let out = Command::new(&bin_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run `{name}` ({tag}): {e}"));
+    out.status.code().unwrap_or(-1)
+}
+
+// =============================================================================
+// Issue 0052: Optional-wrapped `.as(...)` pointer forgery + BitVec narrowing
+// =============================================================================
+
+#[test]
+fn issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe() {
+    // 1. `(?usize).as(?*i32)` in safe code must fail with E2263.
+    assert_check_rejects(
+        "i52_opt_usize_to_opt_ptr",
+        r#"
+pub fn main() -> i32 {
+    let a: ?usize = 0x1000usize;
+    let p: ?*i32 = a.as(?*i32);
+    if p is q? do { q.* } else { 0i32 }
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+
+    // 2. `(??usize).as(??*i32)` doubly-nested optional bypass must fail with E2263.
+    assert_check_rejects(
+        "i52_double_opt_usize_to_ptr",
+        r#"
+pub fn main() -> i32 {
+    let a: ??usize = 0x1000usize;
+    let p: ??*i32 = a.as(??*i32);
+    if p is _? do { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+
+    // 3. `(?*i32).as(?*u64)` heterogeneous pointer transmute must fail with E2263.
+    assert_check_rejects(
+        "i52_opt_ptr_a_to_opt_ptr_b",
+        r#"
+pub fn main() -> i32 {
+    var x: i32 = 42i32;
+    let p: ?*i32 = x.ref;
+    let q: ?*u64 = p.as(?*u64);
+    if q is r? do { r.*.as(i32) } else { 0i32 }
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+
+    // 4. `(?*f32).as(?*u32)` float-to-int pointer aliasing must fail with E2263.
+    assert_check_rejects(
+        "i52_opt_ptr_f32_to_u32",
+        r#"
+pub fn main() -> i32 {
+    var f: f32 = 1.5f32;
+    let p: ?*f32 = f.ref;
+    let q: ?*u32 = p.as(?*u32);
+    if q is r? do { r.*.as(i32) } else { 0i32 }
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+
+    // 5. `(?*i32).as(?usize)` pointer-to-int via optional must also require unsafe (E2263).
+    assert_check_rejects(
+        "i52_opt_ptr_to_opt_usize",
+        r#"
+pub fn main() -> i32 {
+    var x: i32 = 7i32;
+    let p: ?*i32 = x.ref;
+    let addr: ?usize = p.as(?usize);
+    if addr is a? do { a.as(i32) } else { 0i32 }
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+}
+
+#[test]
+fn issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected() {
+    // 1. `BitVec<8>.as(BitVec<4>)` narrowing must be rejected with E2269.
+    assert_check_rejects(
+        "i52_bv8_to_bv4",
+        r#"
+pub fn main() -> i32 {
+    let x: u8 = 0xABu8;
+    let bv8: BitVec<8> = x'bitvec;
+    let bv4: BitVec<4> = bv8.as(BitVec<4>);
+    bv4.as(u8).as(i32)
+}
+"#,
+        &["E2269"],
+    );
+
+    // 2. `BitVec<16>.as(u8)` narrowing to unsigned int must be rejected with E2269.
+    assert_check_rejects(
+        "i52_bv16_to_u8",
+        r#"
+pub fn main() -> i32 {
+    let x: u16 = 0x1234u16;
+    let bv16: BitVec<16> = x'bitvec;
+    let y: u8 = bv16.as(u8);
+    y.as(i32)
+}
+"#,
+        &["E2269"],
+    );
+
+    // 3. `u32.as(BitVec<8>)` narrowing unsigned int to BitVec must be rejected with E2269.
+    assert_check_rejects(
+        "i52_u32_to_bv8",
+        r#"
+pub fn main() -> i32 {
+    let x: u32 = 0x12345678u32;
+    let bv8: BitVec<8> = x.as(BitVec<8>);
+    bv8.as(u8).as(i32)
+}
+"#,
+        &["E2269"],
+    );
+
+    // 4. `BitVec<16>.as(i32)` mismatched signed width must be rejected with E2269.
+    assert_check_rejects(
+        "i52_bv16_to_i32",
+        r#"
+pub fn main() -> i32 {
+    let x: u16 = 7u16;
+    let bv16: BitVec<16> = x'bitvec;
+    bv16.as(i32)
+}
+"#,
+        &["E2269"],
+    );
+
+    // 5. `i16.as(BitVec<32>)` mismatched signed-to-BitVec width must be rejected with E2269.
+    assert_check_rejects(
+        "i52_i16_to_bv32",
+        r#"
+pub fn main() -> i32 {
+    let x: i16 = -1i16;
+    let bv32: BitVec<32> = x.as(BitVec<32>);
+    bv32.as(i32)
+}
+"#,
+        &["E2269"],
+    );
+}
+
+#[test]
+fn issue_0052_valid_bitvec_widening_and_unsafe_opt_ptr_casts_o0_o2() {
+    let src = r#"
+pub fn main() -> i32 {
+    -- Valid lossless BitVec widening & exact-width signed/float reinterpretations
+    let b8: BitVec<8> = (42u8).as(BitVec<8>);
+    let b16: BitVec<16> = b8.as(BitVec<16>);
+    let u: u32 = b16.as(u32);
+
+    let s32: BitVec<32> = (-10i32).as(BitVec<32>);
+    let back: i32 = s32.as(i32);
+
+    -- Valid unsafe optional pointer roundtrip
+    var cell: i32 = 10i32;
+    let p: ?*i32 = cell.ref;
+    let read_back: i32 = unsafe {
+        let addr: ?usize = p.as(?usize);
+        let p2: ?*i32 = addr.as(?*i32);
+        if p2 is q? do { q.* } else { 0i32 }
+    };
+
+    -- 42 + (-10) + 10 = 42
+    u.as(i32) + back + read_back
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("i52_valid_casts", src, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_opt("i52_valid_casts", src, OptimizationLevel::O2),
+        42
+    );
+}
+
+// =============================================================================
+// Issue 0053: Safe `undefined` forgery & uninitialized read prevention
+// =============================================================================
+
+#[test]
+fn issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read() {
+    // 1. `let p: *i32 = undefined;` immutable binding rejected (E2263).
+    assert_check_rejects(
+        "i53_let_ptr_undef",
+        r#"
+pub fn main() -> i32 {
+    let p: *i32 = undefined;
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+
+    // 2. `let b: Boxed = undefined;` Drop struct in `let` rejected (E2263).
+    assert_check_rejects(
+        "i53_let_drop_undef",
+        r#"
+struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) {} }
+
+pub fn main() -> i32 {
+    let b: Boxed = undefined;
+    b.v
+}
+"#,
+        &["E2263"],
+    );
+
+    // 3. `var b: Boxed = undefined;` Drop struct in `var` rejected (E2269, avoids uninit Drop UB).
+    assert_check_rejects(
+        "i53_var_drop_undef",
+        r#"
+struct Boxed { v: i32 }
+impl Drop for Boxed { fn drop(*self) {} }
+
+pub fn main() -> i32 {
+    var b: Boxed = undefined;
+    b = Boxed { v: 1i32 };
+    b.v
+}
+"#,
+        &["E2269", "Drop"],
+    );
+
+    // 4. `var v: Vec<i32> = undefined; v.push(42i32);` stdlib Drop container rejected (E2269).
+    assert_check_rejects(
+        "i53_var_vec_undef",
+        r#"
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var v: Vec<i32> = undefined;
+    v.push(42i32);
+    0i32
+}
+"#,
+        &["E2269"],
+    );
+
+    // 5. `var s: Secret = undefined;` Linear struct rejected (E2269).
+    assert_check_rejects(
+        "i53_var_linear_undef",
+        r#"
+struct Secret { v: i32 }
+impl Linear for Secret {}
+
+pub fn main() -> i32 {
+    var s: Secret = undefined;
+    s = Secret { v: 7i32 };
+    let Secret { v } = s;
+    v
+}
+"#,
+        &["E2269", "Linear"],
+    );
+
+    // 6. `const X: i32 = undefined;` rejected at comptime/const (E2503).
+    assert_check_rejects(
+        "i53_const_undef",
+        r#"
+const X: i32 = undefined;
+
+pub fn main() -> i32 {
+    X
+}
+"#,
+        &["E2503"],
+    );
+
+    // 7. Bare expression `return undefined;` in safe code rejected (E2263).
+    assert_check_rejects(
+        "i53_return_undef",
+        r#"
+fn forge() -> *i32 {
+    return undefined;
+}
+
+pub fn main() -> i32 {
+    let p = forge();
+    p.*
+}
+"#,
+        &["E2263"],
+    );
+
+    // 8. Reading uninitialized `var p: *i32 = undefined;` before assignment rejected (E2269).
+    assert_check_rejects(
+        "i53_read_uninit_var",
+        r#"
+pub fn main() -> i32 {
+    var p: *i32 = undefined;
+    p.*
+}
+"#,
+        &["E2269", "uninitialized"],
+    );
+
+    // 9. Partial-branch initialization (`if cond { x = 1; }` without `else`) rejected (E2269).
+    assert_check_rejects(
+        "i53_partial_branch_uninit",
+        r#"
+fn f(cond: bool) -> i32 {
+    var x: i32 = undefined;
+    if cond {
+        x = 1i32;
+    }
+    x
+}
+
+pub fn main() -> i32 {
+    f(true)
+}
+"#,
+        &["E2269", "uninitialized"],
+    );
+
+    // 10. Self-referential initialization `x = x + 1` reads uninitialized `x` first (E2269).
+    assert_check_rejects(
+        "i53_self_assign_uninit",
+        r#"
+pub fn main() -> i32 {
+    var x: i32 = undefined;
+    x = x + 1i32;
+    x
+}
+"#,
+        &["E2269", "uninitialized"],
+    );
+}
+
+#[test]
+fn issue_0053_safe_definite_assignment_undefined_o0_o2() {
+    let src = r#"
+fn choose(cond: bool) -> i32 {
+    var x: i32 = undefined;
+    if cond {
+        x = 30i32;
+    } else {
+        x = 10i32;
+    }
+    var y: i32 = undefined;
+    y = 12i32;
+    x + y
+}
+
+pub fn main() -> i32 {
+    choose(true)
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("i53_definite_assign", src, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_opt("i53_definite_assign", src, OptimizationLevel::O2),
+        42
+    );
+}
+
+// =============================================================================
+// Issue 0055: CMTT quote `break` ICE, single-hole `quote fn`, stage escape
+// =============================================================================
+
+#[test]
+fn issue_0055_quote_rogue_break_reports_diagnostic_without_ice() {
+    // Repro A: `'(do { break; 1 })` must emit a clean diagnostic (E2212) instead of panicking.
+    assert_check_rejects(
+        "i55_quote_rogue_break",
+        r#"
+pure comptime fn rogue_break() -> < |- i32 > {
+    '(do { break; 1i32 })
+}
+
+pub fn main() -> i32 {
+    var x: i32 = 0i32;
+    while x < 1i32 {
+        const c = rogue_break();
+        x = ~<c>;
+    }
+    x
+}
+"#,
+        &["E2212", "break"],
+    );
+}
+
+#[test]
+fn issue_0055_single_hole_rule_counts_implicit_quote_fn_calls() {
+    // Repro B1: two implicit `quote fn` calls inside one quote -> E2401.
+    assert_check_rejects(
+        "i55_two_implicit_quote_fns",
+        r#"
+quote fn q1() -> i32 { 20i32 }
+quote fn q2() -> i32 { 22i32 }
+
+pure comptime fn two_implicit() -> < |- i32 > {
+    '(q1() + q2())
+}
+
+pub fn main() -> i32 {
+    const c = two_implicit();
+    ~<c>
+}
+"#,
+        &["E2401", "at most one"],
+    );
+
+    // Repro B2: one implicit `quote fn` + one explicit `~<x>` -> E2401.
+    assert_check_rejects(
+        "i55_implicit_then_explicit_hole",
+        r#"
+quote fn q1() -> i32 { 20i32 }
+
+pure comptime fn mixed_holes(x: < |- i32 >) -> < |- i32 > {
+    '(q1() + ~<x>)
+}
+
+pub fn main() -> i32 {
+    const c = mixed_holes('(22i32));
+    ~<c>
+}
+"#,
+        &["E2401", "at most one"],
+    );
+
+    // Repro B3: one explicit `~<x>` + one implicit `quote fn` -> E2401.
+    assert_check_rejects(
+        "i55_explicit_then_implicit_hole",
+        r#"
+quote fn q1() -> i32 { 20i32 }
+
+pure comptime fn mixed_holes_rev(x: < |- i32 >) -> < |- i32 > {
+    '(~<x> + q1())
+}
+
+pub fn main() -> i32 {
+    const c = mixed_holes_rev('(22i32));
+    ~<c>
+}
+"#,
+        &["E2401", "at most one"],
+    );
+}
+
+#[test]
+fn issue_0055_runtime_code_value_stage_escapes_rejected() {
+    // Repro C1: `let q: < |- i32 > = '(42);` in runtime function -> E2268.
+    assert_check_rejects(
+        "i55_runtime_let_code",
+        r#"
+pub fn main() -> i32 {
+    let q: < |- i32 > = '(42i32);
+    0i32
+}
+"#,
+        &["E2268"],
+    );
+
+    // Repro C2: `let q: Any = get_code();` in runtime function -> E2268.
+    assert_check_rejects(
+        "i55_runtime_let_any_code",
+        r#"
+pure comptime fn get_code() -> < |- i32 > { '(42i32) }
+
+fn leak_any() -> Any {
+    let q: Any = get_code();
+    q
+}
+
+pub fn main() -> i32 {
+    let _x: Any = leak_any();
+    0i32
+}
+"#,
+        &["E2268"],
+    );
+
+    // Repro C3: `var q: Any = get_code();` in runtime function -> E2268.
+    assert_check_rejects(
+        "i55_runtime_var_any_code",
+        r#"
+pure comptime fn get_code() -> < |- i32 > { '(42i32) }
+
+pub fn main() -> i32 {
+    var q: Any = get_code();
+    0i32
+}
+"#,
+        &["E2268"],
+    );
+
+    // Repro C4: passing code value to runtime `Any` parameter `hold(get_code())` -> E2268.
+    assert_check_rejects(
+        "i55_runtime_call_arg_code",
+        r#"
+pure comptime fn get_code() -> < |- i32 > { '(42i32) }
+
+fn hold(x: Any) -> i32 { 0i32 }
+
+pub fn main() -> i32 {
+    hold(get_code())
+}
+"#,
+        &["E2268"],
+    );
+
+    // Repro C5: returning code value directly from runtime `-> Any` function -> E2268.
+    assert_check_rejects(
+        "i55_runtime_return_any_code",
+        r#"
+pure comptime fn get_code() -> < |- i32 > { '(42i32) }
+
+fn leak_direct() -> Any {
+    get_code()
+}
+
+pub fn main() -> i32 {
+    let _x: Any = leak_direct();
+    0i32
+}
+"#,
+        &["E2268"],
+    );
+}
+
+#[test]
+fn issue_0055_single_hole_quote_fn_positive_o0_o2() {
+    let src = r#"
+quote fn q1() -> i32 { 20i32 }
+
+pure comptime fn one_implicit() -> < |- i32 > {
+    '(q1() + 22i32)
+}
+
+pub fn main() -> i32 {
+    const c = one_implicit();
+    ~<c>
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("i55_single_hole_pos", src, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_opt("i55_single_hole_pos", src, OptimizationLevel::O2),
+        42
+    );
+}
+
+// =============================================================================
+// Issue 0056: Indirect call path (`|x: Any| -> Any` & `fn(Any) -> Any`) bypass
+// =============================================================================
+
+#[test]
+fn issue_0056_indirect_any_closure_and_fnptr_transmute_rejected() {
+    // 1. Closure `|x: Any| -> Any { x }` forging `*i32` from `usize` -> E2268.
+    assert_check_rejects(
+        "i56_closure_any_forge_ptr",
+        r#"
+pub fn main() -> i32 {
+    let f = |x: Any| -> Any { x };
+    let p: *i32 = f(0x1234usize);
+    p.*
+}
+"#,
+        &["E2268"],
+    );
+
+    // 2. Unannotated closure `|x| x` forging `*i32` from `usize` -> E2268.
+    assert_check_rejects(
+        "i56_unannotated_closure_forge_ptr",
+        r#"
+pub fn main() -> i32 {
+    let f = |x| x;
+    let p: *i32 = f(0x1234usize);
+    p.*
+}
+"#,
+        &["E2268"],
+    );
+
+    // 3. Function pointer decay `let f: fn(Any) -> Any = pass_any;` -> E2268.
+    assert_check_rejects(
+        "i56_fnptr_any_transmute",
+        r#"
+fn pass_any(x: Any) -> Any { x }
+
+pub fn main() -> i32 {
+    let f: fn(Any) -> Any = pass_any;
+    let p: *i32 = f(0x1234usize);
+    p.*
+}
+"#,
+        &["E2268"],
+    );
+
+    // 4. Higher-order runtime function `fn apply(f: fn(Any) -> Any, ...)` -> E2268.
+    assert_check_rejects(
+        "i56_higher_order_fnptr_any",
+        r#"
+fn apply(f: fn(Any) -> Any, x: usize) -> *i32 {
+    f(x)
+}
+
+pub fn main() -> i32 {
+    0i32
+}
+"#,
+        &["E2268"],
+    );
+
+    // 5. Closure struct punning `A { usize } -> B { *i32 }` -> E2268.
+    assert_check_rejects(
+        "i56_closure_any_struct_pun",
+        r#"
+struct A { x: usize }
+struct B { p: *i32 }
+
+pub fn main() -> i32 {
+    let f = |x: Any| -> Any { x };
+    let b: B = f(A { x: 0x1234usize });
+    b.p.*
+}
+"#,
+        &["E2268"],
+    );
+
+    // 6. Closure skipping `Drop` via `Any` -> E2268.
+    assert_check_rejects(
+        "i56_closure_any_skip_drop",
+        r#"
+struct Bomb { p: *i32 }
+impl Drop for Bomb { fn drop(*self) { self.p.* = 1i32; } }
+
+pub fn main() -> i32 {
+    var dropped: i32 = 0i32;
+    let f = |x: Any| -> Any { x };
+    let _raw: usize = f(Bomb { p: dropped.ref });
+    dropped
+}
+"#,
+        &["E2268"],
+    );
+
+    // 7. Closure erasing `Linear` via `Any` -> E2268.
+    assert_check_rejects(
+        "i56_closure_any_linear_erase",
+        r#"
+struct Tok { v: i32 }
+impl Linear for Tok {}
+
+pub fn main() -> i32 {
+    let f = |x: Any| -> Any { x };
+    let n: i32 = f(Tok { v: 42i32 });
+    n
+}
+"#,
+        &["E2268"],
+    );
+}
+
+#[test]
+fn issue_0056_concrete_closure_and_fnptr_positive_o0_o2() {
+    let src = r#"
+fn add_ten(x: i32) -> i32 { x + 10i32 }
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+pub fn main() -> i32 {
+    let fp: fn(i32) -> i32 = add_ten;
+    let cl = |x: i32| -> i32 { x + 2i32 };
+    apply(fp, cl(30i32))
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("i56_concrete_closure_fnptr", src, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_opt("i56_concrete_closure_fnptr", src, OptimizationLevel::O2),
+        42
+    );
+}

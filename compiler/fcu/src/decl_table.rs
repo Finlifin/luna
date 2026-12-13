@@ -414,6 +414,35 @@ bitflags! {
         const DEPRECATED      = 1 << 10;
         const TEST            = 1 << 11;
         const DERIVE_STRATEGY = 1 << 12;
+        const PURITY_P0       = 1 << 13;
+        const PURITY_P1       = 1 << 14;
+        const PURITY_P2       = 1 << 15;
+        const PURITY_P3       = 1 << 16;
+        const PURITY_P4       = 1 << 17;
+        const PURITY_P5       = 1 << 18;
+    }
+}
+
+impl DeclAttrBits {
+    /// Returns the strictest explicit `^attrs.purity.{p0..p5}` tier declared on this item, if any.
+    #[inline]
+    pub const fn declared_purity_tier(self) -> Option<crate::summary::PurityTier> {
+        use crate::summary::PurityTier;
+        if self.contains(Self::PURITY_P5) {
+            Some(PurityTier::P5)
+        } else if self.contains(Self::PURITY_P4) {
+            Some(PurityTier::P4)
+        } else if self.contains(Self::PURITY_P3) {
+            Some(PurityTier::P3)
+        } else if self.contains(Self::PURITY_P2) {
+            Some(PurityTier::P2)
+        } else if self.contains(Self::PURITY_P1) {
+            Some(PurityTier::P1)
+        } else if self.contains(Self::PURITY_P0) {
+            Some(PurityTier::P0)
+        } else {
+            None
+        }
     }
 }
 
@@ -695,6 +724,10 @@ pub struct DenseDeclTable {
     pub meta: ChunkedOnceSlab<DeclMeta>,
     pub sigs: ChunkedOnceSlab<DeclSigData>,
     pub nominals: ChunkedOnceSlab<NominalHeaderData>,
+    /// True for nominal `struct`/`newtype` declarations carrying `^attrs.mem.volatile` (`__flurry_volatile: true`).
+    pub nominal_volatile: ChunkedOnceSlab<bool>,
+    /// Field indices (`ExtraSlice` of `u32`) on a `struct` carrying field-level `^attrs.mem.volatile`.
+    pub nominal_volatile_fields: ChunkedOnceSlab<ExtraSlice>,
     pub layouts: ChunkedOnceSlab<NominalLayoutData>,
     pub traits: ChunkedOnceSlab<TraitHeaderData>,
     pub impls: ChunkedOnceSlab<ImplHeaderData>,
@@ -723,6 +756,8 @@ impl DenseDeclTable {
             meta: ChunkedOnceSlab::new(),
             sigs: ChunkedOnceSlab::new(),
             nominals: ChunkedOnceSlab::new(),
+            nominal_volatile: ChunkedOnceSlab::new(),
+            nominal_volatile_fields: ChunkedOnceSlab::new(),
             layouts: ChunkedOnceSlab::new(),
             traits: ChunkedOnceSlab::new(),
             impls: ChunkedOnceSlab::new(),
@@ -744,6 +779,50 @@ impl DenseDeclTable {
     #[inline]
     pub fn decl_count(&self) -> u32 {
         self.next_decl.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `decl` is a `struct`/`newtype` marked `^attrs.mem.volatile`.
+    #[inline]
+    pub fn is_nominal_volatile(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE))
+            || self.nominal_volatile.get(decl.0).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` if field `field_idx` of nominal `decl` is volatile (either via the
+    /// enclosing nominal's `^attrs.mem.volatile` or a field-level `^attrs.mem.volatile`).
+    #[inline]
+    pub fn is_field_volatile(
+        &self,
+        pool: &semantic_pool::SemanticPool,
+        decl: DeclId,
+        field_idx: u32,
+    ) -> bool {
+        if self.is_nominal_volatile(decl) {
+            return true;
+        }
+        self.nominal_volatile_fields
+            .get(decl.0)
+            .is_some_and(|sl| pool.extra_slice(*sl).contains(&field_idx))
+    }
+
+    /// Returns `true` if nominal `decl` itself or any of its direct fields is volatile.
+    #[inline]
+    pub fn has_any_volatile_field(&self, pool: &semantic_pool::SemanticPool, decl: DeclId) -> bool {
+        if self.is_nominal_volatile(decl) {
+            return true;
+        }
+        self.nominal_volatile_fields
+            .get(decl.0)
+            .is_some_and(|sl| !pool.extra_slice(*sl).is_empty())
+    }
+
+    /// Returns `true` if `static` declaration `decl` is marked `^attrs.mem.volatile`.
+    #[inline]
+    pub fn is_static_volatile(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE))
+            || self.statics.get(decl.0).is_some_and(|s| s.volatile)
     }
 
     /// Deterministically pre-allocate a static source declaration in canonical order

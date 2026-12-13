@@ -133,8 +133,9 @@ pub fn elaborate_decl_sig(
     };
 
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
-    let attrs = parse_item_attrs(&file, item_idx);
+    let mut attrs = parse_item_attrs(&file, item_idx);
     validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
+    attrs |= eval_item_purity_attrs(exec, pt, &file, item_idx);
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -6953,6 +6954,15 @@ pub(crate) fn validate_item_attrs(
                     format!("unknown reserved attribute key `{k}`"),
                 ));
             }
+            if !is_builtin_pkg && matches!(k.as_str(), "__flurry_volatile" | "volatile") {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "`__flurry_volatile` cannot be attached as a configuration key; use `^attrs.mem.volatile` or `^attrs.volatile`",
+                ));
+            }
         }
         if let OwnedExprKind::Object(entries) = &file.expr(attr.value).kind {
             for ent in entries {
@@ -6965,6 +6975,15 @@ pub(crate) fn validate_item_attrs(
                             file.file_id,
                             attr.span,
                             format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if !is_builtin_pkg && k == "__flurry_volatile" {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "bare `__flurry_volatile` key is forbidden; use `^attrs.mem.volatile` or `^attrs.volatile`",
                         ));
                     }
                     if k == "__flurry_packed_mode" && !matches!(item.kind, OwnedItemKind::Struct(_))
@@ -7233,6 +7252,58 @@ pub fn parse_item_attrs(file: &OwnedFileHir, item_idx: u32) -> DeclAttrBits {
         }
         if s.contains("test") {
             bits |= DeclAttrBits::TEST;
+        }
+        if s.contains("purity.p5") {
+            bits |= DeclAttrBits::PURITY_P5;
+        } else if s.contains("purity.p4") {
+            bits |= DeclAttrBits::PURITY_P4;
+        } else if s.contains("purity.p3") {
+            bits |= DeclAttrBits::PURITY_P3;
+        } else if s.contains("purity.p2") {
+            bits |= DeclAttrBits::PURITY_P2;
+        } else if s.contains("purity.p1") {
+            bits |= DeclAttrBits::PURITY_P1;
+        } else if s.contains("purity.p0") {
+            bits |= DeclAttrBits::PURITY_P0;
+        }
+    }
+    bits
+}
+
+fn eval_item_purity_attrs(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    item_idx: u32,
+) -> DeclAttrBits {
+    let mut bits = DeclAttrBits::empty();
+    let Some(attrs) = file.item_attrs.get(&item_idx) else {
+        return bits;
+    };
+    let scope = TypeEvalScope::new();
+    for attr in attrs {
+        if attr.config_key.is_some() {
+            continue;
+        }
+        let Ok(val_term) = eval_type_expr(exec, pt, file, attr.value, &scope) else {
+            continue;
+        };
+        if let TermData::ValRecord(entries) = pt.fcu.pool.view(val_term) {
+            for (ksym, vterm) in entries {
+                if pt.fcu.pool.sym_str(ksym) == "__flurry_purity"
+                    && let TermData::ValSymbol(psym) = pt.fcu.pool.view(vterm)
+                {
+                    match pt.fcu.pool.sym_str(psym) {
+                        "p0" => bits |= DeclAttrBits::PURITY_P0,
+                        "p1" => bits |= DeclAttrBits::PURITY_P1,
+                        "p2" => bits |= DeclAttrBits::PURITY_P2,
+                        "p3" => bits |= DeclAttrBits::PURITY_P3,
+                        "p4" => bits |= DeclAttrBits::PURITY_P4,
+                        "p5" => bits |= DeclAttrBits::PURITY_P5,
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     bits

@@ -2376,7 +2376,7 @@ impl BodyIrBuilder {
             if l.is_none() {
                 LocalIdx::NONE
             } else {
-                local_map[l.index()]
+                local_map.get(l.index()).copied().unwrap_or(LocalIdx::NONE)
             }
         };
         let map_plan = |m: MatchPlanIdx| -> MatchPlanIdx {

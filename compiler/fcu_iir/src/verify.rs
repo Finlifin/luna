@@ -28,11 +28,12 @@ use std::fmt;
 
 use body_ir::{EffectAbi, IntrinsicSigKind, LocalIdx, PatView};
 use fcu::{
-    AnalUnit, DeclId, DiagId, Fcu, FileId, GlobalRuntimeId, RuntimeEnvId, SafetyLevel, Severity,
-    Sort, SourceSpan, TermId, TypeRef, VerifyKey, write_escaped_sexpr_str,
+    AnalUnit, DeclId, DeclKind, DiagId, Fcu, FileId, GlobalRuntimeId, RuntimeEnvId, SafetyLevel,
+    Severity, Sort, SourceSpan, TermId, TypeRef, VerifyKey, write_escaped_sexpr_str,
 };
 use rustc_hash::FxHashSet;
-use semantic_pool::{RuntimeAtomKind, SemanticPool, TermData};
+use semantic_pool::{Primitive, RuntimeAtomKind, SemanticPool, TermData};
+use smallvec::SmallVec;
 
 use crate::unit::{EnvDeliverySource, IirId, IirInstView, IirUnit};
 
@@ -356,6 +357,7 @@ impl<'a> VerifyCtx<'a> {
         self.check_term("error_row", u.error_row, 0);
         self.check_term("effect_row", u.effect_row, 0);
         self.check_error_and_effect_rows();
+        self.check_foreign_abi_contract();
 
         // 3. Locals & match plans.
         for (i, loc) in u.locals.iter().enumerate() {
@@ -494,6 +496,170 @@ impl<'a> VerifyCtx<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn check_foreign_abi_contract(&mut self) {
+        let abi = self.unit.link_attrs.abi;
+        let is_foreign = matches!(
+            abi,
+            crate::unit::CallConv::C
+                | crate::unit::CallConv::System
+                | crate::unit::CallConv::Stdcall
+                | crate::unit::CallConv::Win64
+                | crate::unit::CallConv::Sysv64
+        );
+        if !is_foreign {
+            return;
+        }
+        if self.effect_row_is_non_empty(self.unit.effect_row) {
+            self.errors
+                .push(IirVerifyError::ErrorEffectAbiContamination {
+                    location: "unit.effect_row".to_string(),
+                    detail: "foreign C ABI function must have an empty algebraic effect row"
+                        .to_string(),
+                });
+        }
+        if !self.unit.env_params.is_empty() {
+            self.errors
+                .push(IirVerifyError::ErrorEffectAbiContamination {
+                    location: "unit.env_params".to_string(),
+                    detail:
+                        "foreign C ABI function cannot carry hidden `quote` runtime environments"
+                            .to_string(),
+                });
+        }
+        for (i, p) in self.unit.params.iter().enumerate() {
+            if !self.is_valid_foreign_c_abi_type(p.ty.core, false, 0) {
+                self.errors
+                    .push(IirVerifyError::ErrorEffectAbiContamination {
+                        location: format!("param[{i}]"),
+                        detail: "parameter type is not a supported concrete C ABI representation"
+                            .to_string(),
+                    });
+            }
+        }
+        if !self.is_valid_foreign_c_abi_type(self.unit.return_ty.core, true, 0) {
+            self.errors
+                .push(IirVerifyError::ErrorEffectAbiContamination {
+                    location: "return_ty".to_string(),
+                    detail: "return type is not a supported concrete C ABI representation"
+                        .to_string(),
+                });
+        }
+    }
+
+    fn effect_row_is_non_empty(&self, mut row: TermId) -> bool {
+        for _ in 0..8 {
+            if row == TermId::EMPTY_ROW || row == TermId(0) {
+                return false;
+            }
+            match self.fcu.pool.view(row) {
+                TermData::Computation { effects, result } => {
+                    if !effects.is_empty() {
+                        return true;
+                    }
+                    row = result;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_valid_foreign_c_abi_type(&self, raw_ty: TermId, is_return: bool, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let ty = match self.fcu.pool.view(raw_ty) {
+            TermData::ErrorResult { errors, result } if errors.is_empty() => result,
+            TermData::Computation { effects, result } if effects.is_empty() => result,
+            _ => raw_ty,
+        };
+        match self.fcu.pool.view(ty) {
+            TermData::Primitive(p) => match p {
+                Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::Usize
+                | Primitive::F32
+                | Primitive::F64
+                | Primitive::Bool => true,
+                Primitive::Void | Primitive::Unit | Primitive::Never => is_return,
+                _ => false,
+            },
+            TermData::Pointer(_) | TermData::AbiFunction { .. } => true,
+            TermData::Optional(inner) => {
+                self.fcu.has_option_case_impl(inner)
+                    && self.is_c_pointer_like_type(inner, depth + 1)
+            }
+            TermData::Nominal { decl, args } => {
+                let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
+                    return false;
+                };
+                if hdr.packed_mode == semantic_pool::PackedMode::Bit as u8 {
+                    return false;
+                }
+                match hdr.kind {
+                    DeclKind::Newtype | DeclKind::Struct | DeclKind::SyntheticStruct => {
+                        let words = self.fcu.pool.extra_slice(hdr.fields);
+                        if words.len() != 2 {
+                            return false;
+                        }
+                        let raw_ft = TermId(words[1]);
+                        let ft = match self.fcu.pool.view(raw_ft) {
+                            TermData::Bound { index, .. } => {
+                                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                                arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                            }
+                            _ => raw_ft,
+                        };
+                        self.is_valid_foreign_c_abi_type(ft, false, depth + 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_c_pointer_like_type(&self, ty: TermId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match self.fcu.pool.view(ty) {
+            TermData::Pointer(_) | TermData::AbiFunction { .. } => true,
+            TermData::Nominal { decl, args } => {
+                let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
+                    return false;
+                };
+                if !matches!(
+                    hdr.kind,
+                    DeclKind::Newtype | DeclKind::Struct | DeclKind::SyntheticStruct
+                ) {
+                    return false;
+                }
+                let words = self.fcu.pool.extra_slice(hdr.fields);
+                if words.len() != 2 {
+                    return false;
+                }
+                let raw_ft = TermId(words[1]);
+                let ft = match self.fcu.pool.view(raw_ft) {
+                    TermData::Bound { index, .. } => {
+                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                    }
+                    _ => raw_ft,
+                };
+                self.is_c_pointer_like_type(ft, depth + 1)
+            }
+            _ => false,
         }
     }
 

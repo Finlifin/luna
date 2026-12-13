@@ -712,11 +712,28 @@ impl FcuElabExecutor {
             TermId::ANY_TYPE
         };
 
-        let volatile = pt
+        let mut volatile = pt
             .fcu
             .decls
             .meta(decl)
             .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
+        let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
+        if let Some(attrs) = file.item_attrs.get(&item_idx)
+            && !attrs.is_empty()
+        {
+            crate::sigs::validate_item_attrs(self, pt, &file, decl, item_idx, &item)?;
+            let obj = crate::nominals::eval_attr_list_to_object(
+                self,
+                pt,
+                &file,
+                Some(decl),
+                attrs,
+                &scope,
+            )?;
+            if crate::nominals::attr_object_has_true_bool(&pt.fcu.pool, obj, "__flurry_volatile") {
+                volatile = true;
+            }
+        }
         pt.fcu.decls.statics.publish(
             decl.0,
             StaticData {

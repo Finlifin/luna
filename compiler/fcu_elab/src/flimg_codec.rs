@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// v27 adds sized integers and binds runtime arguments in requires clauses.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496e; // "FCU_FLIn"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496f; // "FCU_FLIn"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -1977,6 +1977,8 @@ struct RawNominalRec {
     type_params: Vec<RawParamDecl>,
     fields: Vec<(u32, u32)>,
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
+    is_volatile: bool,
+    volatile_fields: Vec<u32>,
 }
 
 struct RawLayoutRec {
@@ -2186,6 +2188,8 @@ fn decode_semantic_meta_blob(
                 type_params,
                 fields,
                 variants,
+                is_volatile: r.get_u8()? != 0,
+                volatile_fields: r.get_u32_vec()?,
             })
         } else {
             None
@@ -2734,6 +2738,14 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                         meta_blob.put_u32(encoder.encode_term(vf.ty, 0));
                     }
                 }
+                meta_blob.put_u8(fcu.decls.is_nominal_volatile(decl) as u8);
+                let vfields = fcu
+                    .decls
+                    .nominal_volatile_fields
+                    .get(decl.0)
+                    .copied()
+                    .unwrap_or(ExtraSlice::EMPTY);
+                meta_blob.put_raw_u32_slice(&fcu.pool, vfields);
             }
             if let Some(l) = layout_opt {
                 meta_blob.put_u64(l.size_bytes);
@@ -3340,6 +3352,15 @@ pub fn mount_upstream_flimg(
                         nf_result_ty,
                     },
                 );
+                if n.is_volatile {
+                    fcu.decls.nominal_volatile.publish(decl_id.0, true);
+                }
+                if !n.volatile_fields.is_empty() {
+                    let vf_slice = fcu.pool.alloc_extra(ThreadId::MAIN, &n.volatile_fields);
+                    fcu.decls
+                        .nominal_volatile_fields
+                        .publish(decl_id.0, vf_slice);
+                }
             }
             if let Some(l) = &rec.layout {
                 let field_offsets = if l.field_offsets.is_empty() {

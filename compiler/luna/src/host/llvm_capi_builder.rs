@@ -3567,6 +3567,47 @@ mod imp {
             }
         }
 
+        fn build_load_volatile(&mut self, ty: LlvmTypeId, ptr: LlvmValId, name: &str) -> LlvmValId {
+            if self.is_void_type(ty) {
+                return self.const_null(ty);
+            }
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let llvm_ty = self.get_value_type(ty);
+            let ptr_val = self.get_val(ptr);
+            let c_name = Self::to_cstring(name);
+            let loaded = unsafe {
+                let inst = (sym.build_load2)(active.builder, llvm_ty, ptr_val, c_name.as_ptr());
+                (sym.set_volatile)(inst, 1);
+                inst
+            };
+            self.push_val(loaded)
+        }
+
+        fn build_store_volatile(&mut self, val: LlvmValId, ptr: LlvmValId) {
+            let Some(active) = &self.active else { return };
+            let raw_val = self.get_val(val);
+            let ptr_val = self.get_val(ptr);
+            if raw_val.is_null() || ptr_val.is_null() {
+                return;
+            }
+            let sym = &self.engine.sym;
+            if unsafe { (sym.get_type_kind)((sym.type_of)(raw_val)) } == LLVM_VOID_TYPE_KIND {
+                return;
+            }
+            let coerced = if let Some(&slot_ty) = self.alloca_elem_types.get(&ptr_val) {
+                self.coerce_value_to_type(raw_val, slot_ty)
+            } else {
+                raw_val
+            };
+            unsafe {
+                let inst = (sym.build_store)(active.builder, coerced, ptr_val);
+                (sym.set_volatile)(inst, 1);
+            }
+        }
+
         fn supports_direct_effect_dispatch(&self) -> bool {
             true
         }

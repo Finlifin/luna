@@ -6,8 +6,8 @@ use body_ir::{
     BodyFlags, BodyIrRef, ExprId, ExprView, IntegerOp, LocalIdx, PredicateKind, PredicateRole,
 };
 use fcu::{
-    AnalUnit, ContractBoundary, DeclSigData, DiagId, FileId, MemoryEffect, PerThread, PurityTier,
-    SafetyLevel, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags,
+    AnalUnit, ContractBoundary, DeclFlags, DeclSigData, DiagId, FileId, MemoryEffect, PerThread,
+    PurityTier, SafetyLevel, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
@@ -193,10 +193,13 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     unit: AnalUnit,
     file: FileId,
     body: BodyIrRef<'a>,
+    provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
     has_loop_decreases: bool,
+    has_self_recursion: bool,
+    has_volatile_access: bool,
     saw_unsafe_scope: bool,
     clears_no_trap: bool,
     has_unproven_assume: Option<ExprId>,
@@ -244,6 +247,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
     fn emit_error(&mut self, expr: ExprId, code: u32, msg: impl Into<String>) -> DiagId {
         self.emit_error_with_notes(expr, code, msg, Vec::new())
+    }
+
+    fn type_is_volatile(&self, mut ty: TermId) -> bool {
+        for _ in 0..8 {
+            match self.pt.fcu.pool.view(ty) {
+                TermData::Pointer(inner) => ty = inner,
+                TermData::Nominal { decl, .. } => {
+                    return self
+                        .provider
+                        .resolve_meta(self.pt.fcu, decl)
+                        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn check_volatile_expr(&mut self, expr: ExprId) {
+        if expr.is_some()
+            && expr.index() < self.body.node_count()
+            && self.type_is_volatile(self.body.ty(expr).core)
+        {
+            self.has_volatile_access = true;
+        }
     }
 
     fn tail_return_expr(&self, mut expr: ExprId) -> ExprId {
@@ -779,6 +807,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
+                if matches!(
+                    self.body.expr_view(callee),
+                    ExprView::Function(decl) if decl == self.body.header.decl
+                ) && self.body.contracts.decreases.is_empty()
+                {
+                    self.has_self_recursion = true;
+                }
                 self.walk_expr(env, callee);
                 let mut first_text = None;
                 for arg in arguments.iter() {
@@ -798,6 +833,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::CallSimple { callee, arguments } => {
+                if matches!(
+                    self.body.expr_view(callee),
+                    ExprView::Function(decl) if decl == self.body.header.decl
+                ) && self.body.contracts.decreases.is_empty()
+                {
+                    self.has_self_recursion = true;
+                }
                 self.walk_expr(env, callee);
                 let mut first_text = None;
                 for arg in arguments.iter() {
@@ -832,6 +874,35 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 None
             }
 
+            ExprView::StaticAddress(decl) => {
+                if self
+                    .pt
+                    .fcu
+                    .decls
+                    .statics
+                    .get(decl.0)
+                    .is_some_and(|st| st.volatile)
+                    || self
+                        .provider
+                        .resolve_meta(self.pt.fcu, decl)
+                        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE))
+                {
+                    self.has_volatile_access = true;
+                }
+                None
+            }
+
+            ExprView::ReadPtr(e)
+            | ExprView::PtrField { pointer: e, .. }
+            | ExprView::PtrAnonField { pointer: e, .. }
+            | ExprView::Field { value: e, .. }
+            | ExprView::AnonField { value: e, .. }
+            | ExprView::NamedField { value: e, .. } => {
+                self.check_volatile_expr(e);
+                self.check_volatile_expr(expr);
+                self.walk_expr(env, e)
+            }
+
             ExprView::Discard(e)
             | ExprView::OptionalPresent(e)
             | ExprView::ErrorConvert { value: e, .. }
@@ -843,17 +914,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::Not(e)
             | ExprView::UnaryConv { operand: e, .. }
             | ExprView::AddressOf(e)
-            | ExprView::ReadPtr(e)
-            | ExprView::PtrField { pointer: e, .. }
-            | ExprView::PtrAnonField { pointer: e, .. }
-            | ExprView::Field { value: e, .. }
-            | ExprView::AnonField { value: e, .. }
-            | ExprView::NamedField { value: e, .. }
             | ExprView::AssertReachability { value: e, .. }
             | ExprView::DynCast { value: e, .. } => self.walk_expr(env, e),
 
-            ExprView::WritePtr { pointer, value }
-            | ExprView::FloatBinary {
+            ExprView::WritePtr { pointer, value } => {
+                self.check_volatile_expr(pointer);
+                self.walk_expr(env, pointer);
+                self.walk_expr(env, value);
+                None
+            }
+
+            ExprView::FloatBinary {
                 left: pointer,
                 right: value,
                 ..
@@ -934,7 +1005,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 None
             }
 
-            ExprView::AssignPlace { value, .. } | ExprView::BitAssign { value, .. } => {
+            ExprView::AssignPlace { place, value } => {
+                if let Some(slot) = self.body.locals.get(place.root.index()) {
+                    if self.type_is_volatile(slot.ty.core) {
+                        self.has_volatile_access = true;
+                    }
+                }
+                self.walk_expr(env, value);
+                None
+            }
+
+            ExprView::BitAssign { value, .. } => {
                 self.walk_expr(env, value);
                 None
             }
@@ -1058,10 +1139,13 @@ pub fn verify_flow_and_certify_summary(
         unit,
         file,
         body,
+        provider,
         oracle,
         flow_elisions: FlowElisionBitset::new(),
         has_unbounded_loop: false,
         has_loop_decreases: false,
+        has_self_recursion: false,
+        has_volatile_access: false,
         saw_unsafe_scope: false,
         clears_no_trap: false,
         has_unproven_assume: None,
@@ -1150,6 +1234,7 @@ pub fn verify_flow_and_certify_summary(
     // 5. Certify `VerifyFlags` & `PurityTier`.
     let terminates = !in_cyclic_scc
         && !checker.has_unbounded_loop
+        && !checker.has_self_recursion
         && !mem.clears_terminates
         && !mem.has_dynamic_call
         && !affine.drop_clears_terminates;
@@ -1158,16 +1243,46 @@ pub fn verify_flow_and_certify_summary(
         && !mem.may_abort_oom
         && !affine.drop_clears_no_trap;
     let no_free = !mem.clears_no_free && !affine.drop_clears_no_free;
-    let no_sync = !mem.clears_no_sync && !affine.drop_clears_no_sync;
+    let no_sync =
+        !mem.clears_no_sync && !affine.drop_clears_no_sync && !checker.has_volatile_access;
 
     let mut purity_tier = mem.purity_tier;
+    if !no_sync || checker.has_volatile_access || effect_row != TermId::EMPTY_ROW {
+        purity_tier = PurityTier::P0;
+    }
     if !terminates && (purity_tier as u8) > (PurityTier::P4 as u8) {
-        // Soundness invariant (`04-downstream-no-package.md` §2.3): cyclic SCCs and
-        // non-terminating loops are capped at `P4` (never `P5`).
+        // Soundness invariant (`04-downstream-no-package.md` §2.3): cyclic SCCs,
+        // unbounded recursion, and non-terminating loops are capped at `P4` (never `P5`).
         purity_tier = PurityTier::P4;
     }
     if !no_trap && (purity_tier as u8) > (PurityTier::P4 as u8) {
         purity_tier = join_purity_tier(purity_tier, PurityTier::P4);
+    }
+
+    // 5b. Enforce declared `^attrs.purity.p0..p5` attribute tier (`docs/resource-management/runtime-purity.md`).
+    if let Some(req_tier) = decl_sig.and_then(|s| s.attrs.declared_purity_tier()) {
+        let tier_ok = (purity_tier as u8) >= (req_tier as u8)
+            && (req_tier != PurityTier::P5 || (terminates && no_trap));
+        if !tier_ok && mem.first_error.is_none() && checker.first_error.is_none() {
+            let reason = if checker.has_volatile_access || !no_sync {
+                "volatile or synchronization access lowers purity to P0"
+            } else if effect_row != TermId::EMPTY_ROW {
+                "unhandled algebraic effects lower purity to P0"
+            } else if req_tier == PurityTier::P5 && !terminates {
+                "P5 total purity requires proven termination (no unbounded loop or recursion)"
+            } else if req_tier == PurityTier::P5 && !no_trap {
+                "P5 total purity forbids potential traps (e.g., unproven division/remainder or bounds check)"
+            } else {
+                "body memory/call effects exceed declared purity tier"
+            };
+            checker.emit_error(
+                body.root,
+                diag_code::PURE_VIOLATION,
+                format!(
+                    "function declared `{req_tier:?}` purity (`^attrs.purity`) only achieves `{purity_tier:?}`: {reason}"
+                ),
+            );
+        }
     }
 
     let mut flags = VerifyFlags::EMPTY;

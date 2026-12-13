@@ -3721,10 +3721,11 @@ fn synthesize_drop_glue_unit(
                 _ => {}
             }
         }
-        TermData::Primitive(semantic_pool::Primitive::Continuation) => {
-            // Unconsumed `Continuation` drop glue: atomically load and zero `*self`, then invoke
-            // `flurry_cont_abort` via the internal `cont_drop_abort` intrinsic while keeping the
-            // standard `void(ptr)` drop-glue ABI (`issues/0043`, Defect B).
+        TermData::Primitive(semantic_pool::Primitive::Continuation) if stmts.is_empty() => {
+            // Fallback unconsumed `Continuation` drop glue when `impl Drop for Continuation`
+            // from sysroot is absent (e.g. minimal no-sysroot unit tests): atomically load and
+            // zero `*self`, then invoke `flurry_cont_abort` via `cont_drop_abort` while keeping
+            // the standard `void(ptr)` drop-glue ABI (`issues/0043`, Defect B).
             let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
             let op_sym = fcu.pool.intern_sym(pt.tid, "cont_drop_abort");
             let intr_extra = unit.extra.len() as u32;

@@ -232,6 +232,13 @@ pub fn elaborate_open_instance(
 
     let decl_inputs = pt.fcu.pool.term_slice(key.decl_inputs);
     let ordinary_input_words = pt.fcu.pool.extra_slice(key.ordinary_inputs);
+    let ordinary_inputs: SmallVec<[Option<TermId>; 8]> = pt
+        .fcu
+        .pool
+        .extra_slice(key.ordinary_inputs)
+        .iter()
+        .map(|&raw| fcu::OptTermId(raw).get())
+        .collect();
     let hole_domains = pt.fcu.pool.term_slice(key.hole_domains);
 
     let inf_bump = semantic_pool::BumpArena::new();
@@ -355,22 +362,35 @@ pub fn elaborate_open_instance(
                 if let Some(slot) = elab.locals.get_mut(loc) {
                     slot.flags |= crate::locals::LocalSlotFlags::COMPTIME;
                 }
-                let dep_rigid = elab.pool().intern_term(
-                    elab.tid(),
-                    &TermKey::Rigid {
-                        decl: DeclId(key.owner.0.wrapping_mul(1024).wrapping_add(512 + loc.0)),
-                        sort: if pty_subst == TermId::TYPE {
-                            semantic_pool::Sort::Type
-                        } else {
-                            semantic_pool::Sort::ComptimeValue
+                if let Some(concrete_val) = ordinary_inputs
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .filter(|&v| v != TermId::ANY_TYPE)
+                {
+                    elab.locals.extra_mut(loc).comptime_const_val = Some(concrete_val);
+                    elab.clause_scope
+                        .push((name_sym, None, concrete_val, pty_subst));
+                    dep_param_rigids.push(concrete_val);
+                    has_dep_rigid = true;
+                } else {
+                    let dep_rigid = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::Rigid {
+                            decl: DeclId(key.owner.0.wrapping_mul(1024).wrapping_add(512 + loc.0)),
+                            sort: if pty_subst == TermId::TYPE {
+                                semantic_pool::Sort::Type
+                            } else {
+                                semantic_pool::Sort::ComptimeValue
+                            },
                         },
-                    },
-                );
-                elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
-                elab.clause_scope
-                    .push((name_sym, None, dep_rigid, pty_subst));
-                dep_param_rigids.push(dep_rigid);
-                has_dep_rigid = true;
+                    );
+                    elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
+                    elab.clause_scope
+                        .push((name_sym, None, dep_rigid, pty_subst));
+                    dep_param_rigids.push(dep_rigid);
+                    has_dep_rigid = true;
+                }
             } else {
                 let keep_bound = elab.pool().intern_term(
                     elab.tid(),

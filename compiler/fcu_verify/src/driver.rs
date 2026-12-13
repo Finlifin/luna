@@ -508,7 +508,9 @@ pub(crate) fn verify_body_with_oracle(
     let contract = provider.resolve_contract(pt, decl);
     let file = meta.map_or(FileId(0), |m| m.file);
     let caller_module = meta.map_or(ModuleId(0), |m| m.module);
-    let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE));
+    let declared_purity = sig.and_then(|s| s.attrs.declared_purity_tier());
+    let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
+        || declared_purity.is_some_and(|t| (t as u8) >= (PurityTier::P4 as u8));
     let (boundary, safety_level, is_spec) = resolve_body_contract_header(body, meta, contract);
 
     // Comptime, NormalForm, and ghost `spec fn` functions do not execute as runtime code

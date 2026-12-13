@@ -295,11 +295,15 @@ pub fn ingest_packages_into(
                                     sysv64_abi_owners.insert(def_ow.def_id.raw());
                                 }
                             }
-                            if s.contains("volatile") {
+                            if s.contains("attrs.mem.volatile") || s.contains("attrs.volatile") {
                                 volatile_owners.insert(def_ow.def_id.raw());
                             }
                             if s.contains("direct_passing") {
                                 direct_passing_owners.insert(def_ow.def_id.raw());
+                            }
+                        } else if let hir::AttributeTarget::Member(_) = attr.target {
+                            if attr.expression.contains("volatile") {
+                                volatile_owners.insert(attr.lexical_owner.def_id.raw());
                             }
                         }
                     }

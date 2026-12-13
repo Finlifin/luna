@@ -194,6 +194,13 @@ impl LocalTable {
         None
     }
 
+    /// Returns `true` iff `idx` is still live in an active enclosing lexical scope
+    /// (preserving hygienic shadowing while rejecting locals from popped blocks).
+    #[inline]
+    pub fn is_local_in_active_scope(&self, idx: LocalIdx) -> bool {
+        self.name_scopes.iter().any(|&(_, loc, _)| loc == idx)
+    }
+
     /// Bump a local's `write_version` (on mutation, capture, or address-of) and return the
     /// previous slot snapshot for [`crate::undo::LocalUndoLog`].
     pub fn bump_write_version(&mut self, idx: LocalIdx) -> Option<LocalSlot> {

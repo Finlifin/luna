@@ -2002,3 +2002,403 @@ fn packed_byte_ptr_field_emits_align1_and_cont_drop_abort_keeps_void_ptr_abi() {
         "Continuation drop glue must call flurry_cont_abort(cont_p, exec_ctx)"
     );
 }
+
+#[test]
+fn issue_0054_volatile_struct_field_static_and_issue_0042_c_abi_verifier() {
+    use body_ir::{LocalFlags, LocalMeta};
+    use fcu::{DeclAttrBits, ExtraSlice, NominalHeaderData, SafetyLevel, StaticData};
+    use fcu_iir::{CallConv, LlvmParamAttr, verify_iir_unit};
+    use semantic_pool::{ParamSpec, Primitive, Sort, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let sp = SourceRange::DUMMY;
+
+    // ── Part A (Issue 0054): Field-level volatile + volatile static ──
+    let mixed_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Struct,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "MixedReg"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let norm_sym = fcu.pool.intern_sym(tid, "normal");
+    let mmio_sym = fcu.pool.intern_sym(tid, "mmio");
+    let mixed_fields = fcu
+        .pool
+        .alloc_extra(tid, &[norm_sym.0, TermId::I32.0, mmio_sym.0, TermId::I32.0]);
+    fcu.decls.nominals.publish(
+        mixed_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: mixed_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let vf_slice = fcu.pool.alloc_extra(tid, &[1u32]);
+    fcu.decls
+        .nominal_volatile_fields
+        .publish(mixed_decl.0, vf_slice);
+
+    let mixed_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: mixed_decl,
+            args: &[],
+        },
+    );
+    let mixed_ptr_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(mixed_ty));
+    let i32_ptr_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::I32));
+
+    let rw_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "touch_mixed"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let rw_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: mixed_ptr_ty,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::I32,
+        },
+    );
+    fcu.decls.sigs.publish(
+        rw_decl.0,
+        DeclSigData {
+            sig: rw_sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+    let mut b_rw = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        rw_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    b_rw.header.param_count = 1;
+    let p_loc = b_rw.push_local(LocalMeta::new(
+        TypeRef::from_closed(mixed_ptr_ty),
+        OptSymId::NONE,
+        LocalFlags::PARAM,
+        0,
+    ));
+    let p0 = b_rw.emit_local(p_loc, TypeRef::from_closed(mixed_ptr_ty), sp);
+    let pf_norm = b_rw.emit_ptr_field(
+        p0,
+        OptDeclId::some(mixed_decl),
+        0,
+        TypeRef::from_closed(i32_ptr_ty),
+        sp,
+    );
+    let c1 = b_rw.emit_lit_i64(1, TypeRef::from_closed(TermId::I32), sp);
+    let wr_norm = b_rw.emit_write_ptr(pf_norm, c1, TypeRef::from_closed(TermId::VOID), sp);
+
+    let p1 = b_rw.emit_local(p_loc, TypeRef::from_closed(mixed_ptr_ty), sp);
+    let pf_mmio_w = b_rw.emit_ptr_field(
+        p1,
+        OptDeclId::some(mixed_decl),
+        1,
+        TypeRef::from_closed(i32_ptr_ty),
+        sp,
+    );
+    let c2 = b_rw.emit_lit_i64(2, TypeRef::from_closed(TermId::I32), sp);
+    let wr_mmio = b_rw.emit_write_ptr(pf_mmio_w, c2, TypeRef::from_closed(TermId::VOID), sp);
+
+    let p2 = b_rw.emit_local(p_loc, TypeRef::from_closed(mixed_ptr_ty), sp);
+    let pf_mmio_r = b_rw.emit_ptr_field(
+        p2,
+        OptDeclId::some(mixed_decl),
+        1,
+        TypeRef::from_closed(i32_ptr_ty),
+        sp,
+    );
+    let rd_mmio = b_rw.emit_read_ptr(pf_mmio_r, TypeRef::from_closed(TermId::I32), sp);
+    let root_rw = b_rw.emit_block(
+        &[wr_norm, wr_mmio],
+        rd_mmio,
+        TypeRef::from_closed(TermId::I32),
+        sp,
+    );
+
+    let mut pt = fcu.per_thread(tid);
+    let u_rw = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(rw_decl),
+        b_rw.finish(root_rw).as_ref(),
+        &publish_pure_summary(&fcu),
+    )
+    .expect("lower volatile mixed");
+    let mut sink_rw = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_rw)
+        .emit_unit(&u_rw, "x86_64-unknown-linux-gnu")
+        .expect("emit volatile mixed");
+    let rec_rw = sink_rw
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_rw.symbol)
+        .expect("touch_mixed recorded");
+    let ops_rw: Vec<&RecordedOp> = rec_rw
+        .blocks
+        .iter()
+        .flat_map(|(_, _, ops)| ops.iter())
+        .collect();
+    assert!(
+        ops_rw
+            .iter()
+            .any(|op| matches!(op, RecordedOp::StoreVolatile { .. })),
+        "volatile field write must emit StoreVolatile; ops={ops_rw:?}"
+    );
+    assert!(
+        ops_rw
+            .iter()
+            .any(|op| matches!(op, RecordedOp::LoadVolatile { .. })),
+        "volatile field read must emit LoadVolatile; ops={ops_rw:?}"
+    );
+    assert!(
+        !rec_rw.fn_attrs.contains(&LlvmFnAttr::NoSync),
+        "volatile unit must NOT carry nosync; attrs={:?}",
+        rec_rw.fn_attrs
+    );
+    assert!(
+        !rec_rw
+            .fn_attrs
+            .iter()
+            .any(|a| matches!(a, LlvmFnAttr::Memory(_))),
+        "volatile unit must NOT carry memory(...) attr; attrs={:?}",
+        rec_rw.fn_attrs
+    );
+    assert!(
+        !rec_rw
+            .param_attrs
+            .iter()
+            .any(|(_, a)| matches!(a, LlvmParamAttr::ReadOnly | LlvmParamAttr::WriteOnly)),
+        "volatile pointer param must NOT carry readonly/writeonly; param_attrs={:?}",
+        rec_rw.param_attrs
+    );
+
+    let st_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Static,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::VOLATILE,
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "MMIO_REG"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.decls.statics.publish(
+        st_decl.0,
+        StaticData {
+            ty: TermId::I32,
+            init: TermId::VAL_UNIT,
+            is_mut: false,
+            volatile: true,
+        },
+    );
+    let st_rd_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "read_mmio_static"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let st_rd_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+    fcu.decls.sigs.publish(
+        st_rd_decl.0,
+        DeclSigData {
+            sig: st_rd_sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Unsafe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+    let mut b_st = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        st_rd_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Unsafe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let sa = b_st.emit_static_address(st_decl, TypeRef::from_closed(i32_ptr_ty), sp);
+    let ld_st = b_st.emit_read_ptr(sa, TypeRef::from_closed(TermId::I32), sp);
+    let mut st_summary = publish_pure_summary(&fcu);
+    st_summary.safety_level = SafetyLevel::Unsafe as u8;
+    let u_st = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(st_rd_decl),
+        b_st.finish(ld_st).as_ref(),
+        &st_summary,
+    )
+    .expect("lower volatile static read");
+    let mut sink_st = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_st)
+        .emit_unit(&u_st, "x86_64-unknown-linux-gnu")
+        .expect("emit volatile static read");
+    let rec_st = sink_st
+        .functions
+        .iter()
+        .find(|f| f.symbol == u_st.symbol)
+        .expect("read_mmio_static recorded");
+    assert!(
+        rec_st
+            .blocks
+            .iter()
+            .flat_map(|(_, _, ops)| ops.iter())
+            .any(|op| matches!(op, RecordedOp::LoadVolatile { .. })),
+        "volatile static read must emit LoadVolatile"
+    );
+    assert!(
+        !rec_st.fn_attrs.contains(&LlvmFnAttr::NoSync),
+        "volatile static reader must omit nosync"
+    );
+
+    // ── Part B (Issue 0042): Backend C ABI verifier rejects unclassified aggregates & Flurry types ──
+    let big_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Struct,
+        boundary: fcu::ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(tid, "Big24"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    let fa = fcu.pool.intern_sym(tid, "a");
+    let fb = fcu.pool.intern_sym(tid, "b");
+    let fc = fcu.pool.intern_sym(tid, "c");
+    let big_fields = fcu.pool.alloc_extra(
+        tid,
+        &[
+            fa.0,
+            TermId::I64.0,
+            fb.0,
+            TermId::I64.0,
+            fc.0,
+            TermId::I64.0,
+        ],
+    );
+    fcu.decls.nominals.publish(
+        big_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: big_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let big_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: big_decl,
+            args: &[],
+        },
+    );
+
+    let mut bad_c_unit = u_st.clone();
+    bad_c_unit.link_attrs.abi = CallConv::C;
+    bad_c_unit.return_ty = TypeRef::from_closed(big_ty);
+    let bad_c_errs = verify_iir_unit(&fcu, &bad_c_unit)
+        .expect_err("CallConv::C returning unclassified 24-byte struct Big24 must be rejected");
+    assert!(
+        bad_c_errs.iter().any(|e| matches!(
+            e,
+            fcu_iir::IirVerifyError::ErrorEffectAbiContamination { .. }
+        )),
+        "expected ErrorEffectAbiContamination for Big24, got {bad_c_errs:?}"
+    );
+
+    let opt_i32 = fcu.pool.intern_term(tid, &TermKey::Optional(TermId::I32));
+    let mut bad_opt_unit = u_st.clone();
+    bad_opt_unit.link_attrs.abi = CallConv::C;
+    bad_opt_unit.return_ty = TypeRef::from_closed(opt_i32);
+    let bad_opt_errs = verify_iir_unit(&fcu, &bad_opt_unit)
+        .expect_err("CallConv::C returning non-niche ?i32 must be rejected");
+    assert!(
+        bad_opt_errs.iter().any(|e| matches!(
+            e,
+            fcu_iir::IirVerifyError::ErrorEffectAbiContamination { .. }
+        )),
+        "expected ErrorEffectAbiContamination for ?i32, got {bad_opt_errs:?}"
+    );
+
+    let bv4 = fcu
+        .pool
+        .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(4)));
+    let mut bad_bv_unit = u_st.clone();
+    bad_bv_unit.link_attrs.abi = CallConv::C;
+    bad_bv_unit.return_ty = TypeRef::from_closed(bv4);
+    let bad_bv_errs = verify_iir_unit(&fcu, &bad_bv_unit)
+        .expect_err("CallConv::C returning BitVec<4> must be rejected");
+    assert!(
+        bad_bv_errs.iter().any(|e| matches!(
+            e,
+            fcu_iir::IirVerifyError::ErrorEffectAbiContamination { .. }
+        )),
+        "expected ErrorEffectAbiContamination for BitVec<4>, got {bad_bv_errs:?}"
+    );
+
+    let mut ok_c_unit = u_st.clone();
+    ok_c_unit.link_attrs.abi = CallConv::C;
+    verify_iir_unit(&fcu, &ok_c_unit)
+        .expect("CallConv::C returning i32 with empty env/effects must pass verify_iir_unit");
+}
