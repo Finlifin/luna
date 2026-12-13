@@ -66,7 +66,8 @@ description: >-
   ```
 - **前置守卫优先 `return expr while cond;` / `break while cond;`**，避免单句 `if { return ...; }` 与多余临时变量。
 - **多分支优先 `match`（善用范围 `32u8..=126u8`、`or` 模式与前导点 `.variant`）或 `when { ... }`**，杜绝连续 10 个 `if raw == N { return ...; }` 阶梯。
-- **简单值三元优先 `cond.select(a, b)`**；单表达式小方法可用表达体 `pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;`。
+- **简单值三元优先 `cond.select(a, b)`**（注意当前 `bool.select` 在 `builtin` 中尚未标 `pure`，`pure fn` 内仍用 `if/else`）；单表达式小方法可用表达体 `pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;`。
+- **固定大小数组初始化用 `Array<T, N>.from_repeat(val)` / `from_fn` / `try_from_fn`**，不要手写 32/64 个重复的 `[0u8, 0u8, ...]`。
 - **善用 `?T` / `!E T` 内置方法**：`.unwrap_or(...)`、`.unwrap_or_else(...)`、`.is_some()`、`.map(...)`、`.and_then(...)`、`.ok_or(...)`、`.contains_err(...)`，不手写 `match { _? => true, null => false }`。
 - **错误处理优先 `!`、`! { ... }` 与可复用 `.use(adaptor)!`**：
   - 局部转换：`let v = parse(s)! { _ as e => return error e.into_app_err(), };`
@@ -133,12 +134,13 @@ description: >-
 # 2. 原生 LLVM 测试执行（验证真实运行行为，含自定义分配器与边界拒绝/错误路径）
 ./target/release/luna test path/to/pkg --sysroot library
 
-# 3. 格式化检查（遵循仓库 flurryfmt.fl）
+# 3. 格式化与格式检查（遵循仓库 flurryfmt.fl）
+./target/release/luna fmt path/to/pkg
 ./target/release/luna fmt --check path/to/pkg
 
-# 4. 可选：资源可达性与文本区域诊断 / IR 核查
-./target/release/luna analyze resources path/to/file.fl --sysroot library
-./target/release/luna dump path/to/file.fl --emit iir --entry target_fn --sysroot library
+# 4. 可选：构建/运行目标或查看 AST/HIR/LLVM/汇编（注：纯 FCU 架构已退役旧 `analyze`/`dump --emit iir`）
+./target/release/luna build path/to/pkg --sysroot library
+./target/release/luna dump path/to/file.fl --emit ast --sysroot library
 ```
 
 涉及构建 `luna` 编译器本身时，统一走 `python3 -B development/cargo.py` 或 `python3 -B development/check.py`（严禁裸跑并行 `cargo`）。

@@ -78,6 +78,28 @@ where
 - 当 `Id<allocator> == Id<DefaultAllocator.default>`：`![] !CodecErr R` 归约为 `!CodecErr R`（默认分配器 OOM 中止，调用方零 `AllocErr` 噪声）。
 - 当传入自定义 `ArenaAllocator` / `FixedBufferAllocator` / `static` 分配器：`![AllocErr] !CodecErr R` 归约为 `![AllocErr, CodecErr] R`，调用方可精确捕获或用 `.use(oom_handler)` 恢复。
 
+推荐在包的 `errors.fl` 中沉淀一个通用的 `deliver_domain_alloc` 辅助函数（源自 `packages/yaml_kit/src/errors.fl`），让所有带领域错误的公开入口一行复用，彻底消除重复的 `inline if Id<allocator>` 分支：
+
+```flurry
+pub fn deliver_domain_alloc(
+    comptime D: Type,
+    result: ![AllocErr, D] T,
+) -> !DecideAllocErr(allocator) !D T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+```
+
 ### 1.4 跨分配器与缓冲区复用（`*_into`）
 
 ```flurry

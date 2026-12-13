@@ -99,16 +99,24 @@
 5. **Normal-form 头不展开**：`pure comptime fn Id<T> -> Type { T }` 保持 `Id<u32> != u32`；需要求值展开为目标类型时用圆括号 `pure comptime fn Id(T: Type) -> Type { T }`。
 6. **Trait 约束语法**：写 `where T :- A + B` 或 `where T, requires T :- A + B`；否定约束只放 `requires not (T :- C)`。严禁 `where T requires A`。
 7. **指针字段投影与目标引导读取**：`p.field` 原始类型为 `*Field`；存在明确值目标类型且 `Field :- Copy` 时自动读取，无目标上下文时保持 `*Field`（显式读值写 `p.field.*`）。
-8. **Comptime 无指针**：`comptime fn` / `pure comptime trait` 的 `self` 使用值引用语义，禁止 `*self`、`.ref`、`.*`。
+8. **Comptime 无指针与列表/控制流差异**：`comptime fn` / `pure comptime trait` 的 `self` 使用值引用语义，禁止 `*self`、`.ref`、`.*`；`meta.List` 追加元素用 `.append(x)`（非 `.push(x)`）；`pure comptime fn` 体内直接写普通 `if`，不写 `inline if`（`[E2231]`）。
+9. **模式位置四大常见坑**：
+   - 十六进制前缀（`0x0Au8`）在模式位会被解析为 `BitVec` 模式（匹配 `u8` 报 `[E2202]`），请改用 `== 0x0Au8`、十进制字面量或 `discrete_tag` 模式枚举。
+   - 具名 `const` / `Type.CONST` 写在模式位会**绑定新变量**而非做值相等匹配，请改用 `==` 比较。
+   - `matches` 不引入绑定变量（需绑定用 `match` 或 `let x? = ... else`），且与其他布尔式用 `and`/`or` 组合时须加括号：`(a matches true?) and (b matches true?)`（否则 `and` 会被当作顺序模式 `and ... is` 解析）。
+   - `do { ... }` 内的 `!` 错误传播直接返回到**外层函数**，而非退出 `do` 块本身。
+10. **仿射值的借用比较与嵌套字段访问**：`a == b` 会按值移动非 `Copy` 仿射对象（`[E7402]`），借用比较请写 `a.eq(b.ref)`；访问仿射结构体内部字段方法时用 `s.ref.field.method()` 避免部分移动（`[E7408]`）。
 
 ---
 
 ## 6. 当前编译器阶段性边界（写代码时留心）
 
 以下以当前 `dev` 基线实测为准（不得因此阉割内置包设计，但在编写应用/测试代码时应知悉）：
+- `bool.select` 在 `builtin` 中尚未标 `pure fn`，在 `pure fn` 体内调用会报 `[E7501]`（`pure fn` 内暂用 `if/else`）。
 - `BitVec<N>` 固有 `impl` 当前按常见 2 的幂位宽（`1..128`）显式展开，符号宽度 `impl BitVec<N> where N: Integer` 待完善。
 - 跨元素 `.dst true` 多字节模式枚举尚在推进中；UTF-8 等变长编码暂用单字节 `Utf8Byte` + 定宽 `Utf8Seq{2,3,4}` 组合（参见 `library/std/text/utf8.fl`）。
-- 抽象 trait `case some(...)` 成员尚未接通；`OptionCase` 当前通过 `option_case_is_some` + `unsafe fn option_case_null` 兑现。
-- `Send`/`Sync` 自动派生尚待接通，并发类型当前需显式 `impl Send`/`impl Sync`。
-- 禁止为裸 `*T` 写宽泛 trait `impl`（最浅层解引用优先规则会遮蔽所指类型的方法）。
-- 变参 `Tuple<.Es = Es>` 的统一 `Eq` 尚待推进；自定义多字段数据结构优先用具名 `struct` + `derive Eq, Debug`。
+- `discrete_tag` 分组变体（如 `ws.{ tab = 0x09, space = 0x20 }`）当前按组名 `.ws` 匹配（不支持 `.ws.tab`）；且避免在单个 `or` 模式中混写分组变体与载荷变体（拆成独立 arm）。
+- 函数默认参数值若直接写带字段默认值的结构体字面量（如 `.opts: YamlOptions = YamlOptions {}`）在部分路径上可能未触发字段默认初始化，建议显式调用 `YamlOptions.default_options()` 工厂函数。
+- 同一签名同时组合 `#effect` 与 `!DecideAllocErr(alloc)`（`DeferredErrorResult`）在安装 `# { ... }` 时可能触发 FCU-to-IIR 降码限制；必要时拆为默认分配器入口与 `*_alloc` 入口。
+- 对 `*?T` 直接做 `self match { v? => ... }` 可能生成非法 LLVM IR；请改用 `OptionalOps` 或显式拷贝/`take`+`replace`。
+- 泛型运行时依赖结构体跨 CGU 挂载 `impl use` 存在链接符号缺口时，先使用同包普通 `impl`；抽象 trait `case some(...)`、`Send`/`Sync` 自动派生、变参 `Tuple` 统一 `Eq` 均待完善，且禁止为裸 `*T` 写宽泛 trait `impl`。
