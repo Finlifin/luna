@@ -5,8 +5,9 @@
 use builtin.fmt.ByteWriter;
 use builtin.mem as raw_mem;
 use errors.CsvErr;
-use scan_simd.{find_byte_from, find_csv_special, find_quote_or_lf, str_raw_addr}
+use scan_simd.{find_csv_special, find_quote_or_lf, str_raw_addr}
 use std.prelude.*;
+use writer.{QuoteMode, write_quote_runs}
 
 pub struct CsvOptions {
     delimiter: u8,
@@ -18,28 +19,18 @@ pub struct CsvOptions {
 derive Clone, Copy, Eq, Debug for CsvOptions;
 
 impl CsvOptions {
-    pub pure fn new(
-        .delimiter: u8 = 44u8,
-        .quote_char: u8 = 34u8,
-        .has_header: bool = true,
-        .trim_whitespace: bool = false,
-    ) -> Self {
-        CsvOptions {
-            delimiter: delimiter,
-            quote_char: quote_char,
-            has_header: has_header,
-            trim_whitespace: trim_whitespace,
-        }
+    pub pure fn new(.delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .has_header: bool = true, .trim_whitespace: bool = false) -> Self {
+        CsvOptions { delimiter: delimiter, quote_char: quote_char, has_header: has_header, trim_whitespace: trim_whitespace }
     }
 
     pub pure fn tsv(.has_header: bool = true, .trim_whitespace: bool = false) -> Self {
-        CsvOptions {
-            delimiter: 9u8,
-            quote_char: 34u8,
-            has_header: has_header,
-            trim_whitespace: trim_whitespace,
-        }
+        CsvOptions { delimiter: 9u8, quote_char: 34u8, has_header: has_header, trim_whitespace: trim_whitespace }
     }
+}
+
+fn checked_text(input: str, start: u64, end: u64) -> &input ?str {
+    return null while not input.is_char_boundary(start) or not input.is_char_boundary(end);
+    input.slice(start, end)
 }
 
 pub struct CsvSpan {
@@ -60,6 +51,11 @@ impl CsvSpan {
 
     pub pure fn len(self) -> usize {
         self.len
+    }
+
+    pub fn slice_from(self, input: str) -> &input ?str {
+        let end = self.start.checked_add(self.len)?;
+        checked_text(input, self.start.as(u64), end.as(u64))
     }
 }
 
@@ -113,7 +109,7 @@ impl CsvRowEvent {
     }
 
     pub fn raw_slice(self, input: str) -> &input ?str {
-        input.slice(self.start_offset, self.end_offset)
+        checked_text(input, self.start_offset, self.end_offset)
     }
 }
 
@@ -159,45 +155,12 @@ impl CsvFieldEvent {
     }
 
     pub fn raw_slice(self, input: str) -> &input ?str {
-        input.slice(self.start_offset, self.end_offset)
+        checked_text(input, self.start_offset, self.end_offset)
     }
 
-    pub fn write_unescaped(
-        self,
-        input: str,
-        out: *W,
-        .quote_char: u8 = 34u8,
-    ) -> !W.Err void
-    where
-        W :- ByteWriter,
-    {
-        if not self.has_escaped_quote {
-            input.slice(self.start_offset, self.end_offset) match {
-                s? => return out.write_str(s),
-                null => return,
-            }
-        }
-        let base = str_raw_addr(input);
-        let end = self.end_offset.as(usize);
-        var pos = self.start_offset.as(usize);
-
-        while pos < end {
-            let hit = unsafe { find_byte_from(base, pos, end, quote_char) };
-            if hit > pos {
-                let run = input.slice(pos.as(u64), hit.as(u64)) match { s? => s, null => "" };
-                out.write_str(run)!;
-            }
-            if hit >= end {
-                break;
-            }
-            out.write_byte(quote_char)!;
-            let next = hit.wrapping_add(1usize);
-            if next < end and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next)) } == quote_char {
-                pos = hit.wrapping_add(2usize);
-            } else {
-                pos = next;
-            }
-        }
+    pub fn write_unescaped(self, input: str, out: *W, .quote_char: u8 = 34u8) -> !W.Err void where W :- ByteWriter {
+        let raw? = self.raw_slice(input) else { return; }
+        if self.has_escaped_quote { write_quote_runs(raw, quote_char, QuoteMode.unescape, out) } else { out.write_str(raw) }
     }
 }
 
@@ -245,10 +208,7 @@ pub struct CsvCursor {
     col: usize,
     in_row: bool,
     pending_row: ?CsvRowEvent,
-    delimiter: u8,
-    quote_char: u8,
-    has_header: bool,
-    trim_whitespace: bool,
+    options: CsvOptions,
 }
 
 impl AsCell for CsvCursor {
@@ -258,13 +218,15 @@ impl AsCell for CsvCursor {
 }
 
 impl CsvCursor {
-    pub fn new(
-        input: str,
-        .delimiter: u8 = 44u8,
-        .quote_char: u8 = 34u8,
-        .has_header: bool = true,
-        .trim_whitespace: bool = false,
-    ) -> &input Self {
+    pub fn new(input: str, .delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .has_header: bool = true, .trim_whitespace: bool = false) -> &input Self {
+        Self
+            .with_options(
+                input,
+                CsvOptions.new(.delimiter = delimiter, .quote_char = quote_char, .has_header = has_header, .trim_whitespace = trim_whitespace),
+            )
+    }
+
+    pub fn with_options(input: str, options: CsvOptions) -> &input Self {
         CsvCursor {
             input: input,
             base: str_raw_addr(input),
@@ -277,23 +239,14 @@ impl CsvCursor {
             col: 0usize,
             in_row: false,
             pending_row: null,
-            delimiter: delimiter,
-            quote_char: quote_char,
-            has_header: has_header,
-            trim_whitespace: trim_whitespace,
+            options: options,
         }
     }
 
-    fn scan_quoted(
-        *self,
-        open_pos: usize,
-        record_idx: usize,
-        col: usize,
-        is_header: bool,
-    ) -> !CsvErr Tuple<CsvFieldEvent, usize, usize> {
+    fn scan_quoted(*self, open_pos: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize, usize> {
         let base = self.base.*;
         let len = self.len.*;
-        let qch = self.quote_char.*;
+        let qch = self.options.quote_char.*;
         let quote_open_line = self.line.*;
         var line = quote_open_line;
         var pos = open_pos.wrapping_add(1usize);
@@ -301,16 +254,17 @@ impl CsvCursor {
         var has_escaped = false;
 
         while pos < len {
-            pos = unsafe { find_quote_or_lf(base, pos, len, qch) };
+            pos = unsafe { find_quote_or_lf(base, pos, len, qch) }
             if pos >= len {
                 break;
             }
-            let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
+            let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) }
             if b == 10u8 {
                 line = line.wrapping_add(1usize);
                 pos = pos.wrapping_add(1usize);
                 continue;
             }
+
             -- `b == qch`: doubled quote is escaped; single quote closes the field.
             let next = pos.wrapping_add(1usize);
             if next < len and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next)) } == qch {
@@ -320,8 +274,8 @@ impl CsvCursor {
             }
             let content_end = pos;
             pos = next;
-            if self.trim_whitespace.* {
-                pos = unsafe { skip_ws_raw(base, pos, len, self.delimiter.*) };
+            if self.options.trim_whitespace.* {
+                pos = unsafe { skip_ws_raw(base, pos, len, self.options.delimiter.*) }
             }
             let ev = CsvFieldEvent {
                 row_index: record_idx,
@@ -331,35 +285,29 @@ impl CsvCursor {
                 quoted: true,
                 has_escaped_quote: has_escaped,
                 is_header: is_header,
-            };
+            }
             return (ev, pos, line);
         }
 
         error CsvErr.UnclosedQuote(quote_open_line)
     }
 
-    fn scan_unquoted(
-        *self,
-        raw_start: usize,
-        record_idx: usize,
-        col: usize,
-        is_header: bool,
-    ) -> !CsvErr Tuple<CsvFieldEvent, usize> {
+    fn scan_unquoted(*self, raw_start: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize> {
         let base = self.base.*;
         let len = self.len.*;
-        let delim = self.delimiter.*;
-        let qch = self.quote_char.*;
-        let end_pos = unsafe { find_csv_special(base, raw_start, len, delim, qch) };
+        let delim = self.options.delimiter.*;
+        let qch = self.options.quote_char.*;
+        let end_pos = unsafe { find_csv_special(base, raw_start, len, delim, qch) }
 
         if end_pos < len and unsafe { raw_mem.raw_read(u8, base.wrapping_add(end_pos)) } == qch {
             return error CsvErr.InvalidQuote(self.line.*);
         }
 
-        let (fs, fe) = if self.trim_whitespace.* {
+        let (fs, fe) = if self.options.trim_whitespace.* {
             unsafe { trim_span_raw(base, raw_start, end_pos, delim) }
         } else {
             (raw_start, end_pos)
-        };
+        }
         let ev = CsvFieldEvent {
             row_index: record_idx,
             col_index: col,
@@ -372,51 +320,25 @@ impl CsvCursor {
         (ev, end_pos)
     }
 
-    fn finish_field_terminator(
-        *self,
-        pos: usize,
-        line: usize,
-        record_idx: usize,
-        next_col: usize,
-        is_header: bool,
-    ) -> !CsvErr void {
-        let base = self.base.*;
-        let len = self.len.*;
-        self.col.* = next_col;
-
-        if pos >= len {
-            self.pos.* = pos;
-            self.line.* = line;
-            self.pending_row.* = CsvRowEvent {
-                row_index: record_idx,
-                line_number: self.row_line.*,
-                start_offset: self.row_start.*.as(u64),
-                end_offset: pos.as(u64),
-                field_count: next_col,
-                is_header: is_header,
-            };
-            return;
-        }
-
-        let after = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
-        if after == self.delimiter.* {
-            self.pos.* = pos.wrapping_add(1usize);
-            self.line.* = line;
-            return;
-        }
-        if after != 10u8 and after != 13u8 {
-            return error CsvErr.InvalidQuote(line);
-        }
-
-        var next_pos = pos.wrapping_add(1usize);
-        if after == 13u8
-            and next_pos < len
-            and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next_pos)) } == 10u8
-        {
-            next_pos = next_pos.wrapping_add(1usize);
+    fn finish_field_terminator(*self, pos: usize, line: usize, record_idx: usize, next_col: usize, is_header: bool) -> !CsvErr void {
+        var next_pos = pos;
+        var next_line = line;
+        let terminator = self.input.byte(pos.as(u64));
+        let more_fields = terminator.contains(self.options.delimiter.*);
+        if terminator is byte? do {
+            next_pos = pos + 1usize;
+            if not more_fields {
+                return error CsvErr.InvalidQuote(line) while byte != 0x0Au8 and byte != 0x0Du8;
+                if byte == 0x0Du8 and self.input.byte(next_pos.as(u64)) matches 10u8? {
+                    next_pos = next_pos + 1usize;
+                }
+                next_line = line + 1usize;
+            }
         }
         self.pos.* = next_pos;
-        self.line.* = line.wrapping_add(1usize);
+        self.col.* = next_col;
+        self.line.* = next_line;
+        return while more_fields;
         self.pending_row.* = CsvRowEvent {
             row_index: record_idx,
             line_number: self.row_line.*,
@@ -424,19 +346,16 @@ impl CsvCursor {
             end_offset: pos.as(u64),
             field_count: next_col,
             is_header: is_header,
-        };
+        }
     }
 
     pub fn next_step(*self) -> !CsvErr CsvStep {
-        self.pending_row.* match {
-            ev? => {
-                self.pending_row.* = null;
-                self.in_row.* = false;
-                self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
-                self.col.* = 0usize;
-                return CsvStep.row(ev);
-            },
-            null => {},
+        if self.pending_row.* is ev? do {
+            self.pending_row.* = null;
+            self.in_row.* = false;
+            self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
+            self.col.* = 0usize;
+            return CsvStep.row(ev);
         }
 
         let len = self.len.*;
@@ -452,30 +371,25 @@ impl CsvCursor {
         }
 
         let record_idx = self.record_idx.*;
-        let is_header = self.has_header.* and record_idx == 0usize;
+        let is_header = self.options.has_header.* and record_idx == 0usize;
         let col = self.col.*;
         let raw_start = pos;
 
-        if self.trim_whitespace.* {
-            pos = unsafe { skip_ws_raw(self.base.*, pos, len, self.delimiter.*) };
+        if self.options.trim_whitespace.* {
+            pos = unsafe { skip_ws_raw(self.base.*, pos, len, self.options.delimiter.*) }
         }
-        let is_quoted = pos < len
-            and unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(pos)) } == self.quote_char.*;
+        let is_quoted = pos < len and unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(pos)) } == self.options.quote_char.*;
 
         let (field_ev, after_pos, next_line) = if is_quoted {
             self.scan_quoted(pos, record_idx, col, is_header)!
         } else {
             let (ev, end_pos) = self.scan_unquoted(raw_start, record_idx, col, is_header)!;
             (ev, end_pos, self.line.*)
-        };
+        }
 
-        self.finish_field_terminator(
-            after_pos,
-            next_line,
-            record_idx,
-            col.wrapping_add(1usize),
-            is_header,
-        )!;
+        return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(field_ev.start_offset())
+            or not self.input.is_char_boundary(field_ev.end_offset());
+        self.finish_field_terminator(after_pos, next_line, record_idx, col.wrapping_add(1usize), is_header)!;
         CsvStep.field(field_ev)
     }
 }
@@ -491,13 +405,7 @@ pub fn stream_csv(
     .has_header: bool = true,
     .trim_whitespace: bool = false,
 ) -> #on_row #on_field !CsvErr void {
-    var cursor = CsvCursor.new(
-        input,
-        .delimiter = delimiter,
-        .quote_char = quote_char,
-        .has_header = has_header,
-        .trim_whitespace = trim_whitespace,
-    );
+    var cursor = CsvCursor.new(input, .delimiter = delimiter, .quote_char = quote_char, .has_header = has_header, .trim_whitespace = trim_whitespace);
     while true {
         cursor.ref.next_step()! match {
             .field(ev) => on_field(ev)#,

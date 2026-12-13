@@ -15,6 +15,33 @@ pub fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
     unsafe { find_csv_special(base, 0usize, len, delimiter, quote_char) < len }
 }
 
+pub enum QuoteMode {
+    escape,
+    unescape,
+}
+
+-- Both directions can emit a run and its first quote in one bulk write.
+pub fn write_quote_runs(text: str, quote_char: u8, mode: QuoteMode, out: *W) -> !W.Err void where W :- ByteWriter {
+    let len = text.len();
+    let base = str_raw_addr(text);
+    var pos = 0usize;
+    while pos < len {
+        let hit = unsafe { find_byte_from(base, pos, len, quote_char) }
+        let end = if hit < len { hit + 1usize } else { len }
+        let run = text.slice(pos.as(u64), end.as(u64)).unwrap();
+        out.write_str(run)!;
+        pos = end;
+        break while hit == len;
+        mode match {
+            .escape => out.write_byte(quote_char)!,
+            .unescape =>
+                if text.byte(pos.as(u64)).contains(quote_char) {
+                    pos = pos + 1usize;
+                },
+        }
+    }
+}
+
 pub struct CsvWriter {
     delimiter: u8,
     quote_char: u8,
@@ -25,23 +52,11 @@ pub struct CsvWriter {
 derive Clone, Copy, Eq, Debug for CsvWriter;
 
 impl CsvWriter {
-    pub pure fn new(
-        .delimiter: u8 = 44u8,
-        .quote_char: u8 = 34u8,
-        .crlf: bool = false,
-    ) -> Self {
-        CsvWriter {
-            delimiter: delimiter,
-            quote_char: quote_char,
-            crlf: crlf,
-            at_row_start: true,
-        }
+    pub pure fn new(.delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .crlf: bool = false) -> Self {
+        CsvWriter { delimiter: delimiter, quote_char: quote_char, crlf: crlf, at_row_start: true }
     }
 
-    pub fn write_field(*self, text: str, out: *W) -> !W.Err void
-    where
-        W :- ByteWriter,
-    {
+    pub fn write_field(*self, text: str, out: *W) -> !W.Err void where W :- ByteWriter {
         if not self.at_row_start.* {
             out.write_byte(self.delimiter.*)!;
         }
@@ -54,29 +69,11 @@ impl CsvWriter {
         }
 
         out.write_byte(q)!;
-        let len = text.len();
-        let base = str_raw_addr(text);
-        var pos: usize = 0usize;
-        while pos < len {
-            let hit = unsafe { find_byte_from(base, pos, len, q) };
-            if hit > pos {
-                let run = text.slice(pos.as(u64), hit.as(u64)) match { s? => s, null => "" };
-                out.write_str(run)!;
-            }
-            if hit >= len {
-                break;
-            }
-            out.write_byte(q)!;
-            out.write_byte(q)!;
-            pos = hit.wrapping_add(1usize);
-        }
+        write_quote_runs(text, q, QuoteMode.escape, out)!;
         out.write_byte(q)
     }
 
-    pub fn end_record(*self, out: *W) -> !W.Err void
-    where
-        W :- ByteWriter,
-    {
+    pub fn end_record(*self, out: *W) -> !W.Err void where W :- ByteWriter {
         if self.crlf.* {
             out.write_byte(13u8)!;
         }
