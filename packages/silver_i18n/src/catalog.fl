@@ -5,9 +5,9 @@
     Templates are compiled ONCE upon registration into flat `MessagePart`
     instructions so formatting on hot UI frames performs zero template parsing.
 -}
-use locale.{I18nErr, LocaleTag, PluralCategory};
+use locale.{I18nErr, LocaleTag, PluralCategory}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
 {-
@@ -18,17 +18,7 @@ pub struct MessageKey {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, Debug for MessageKey;
-
-impl OptionCase for MessageKey {
-    fn option_case_is_some(*self) -> bool {
-        self.raw.* != 0u32
-    }
-
-    unsafe fn option_case_null() -> Self {
-        MessageKey { raw: 0u32 }
-    }
-}
+derive Clone, Copy, Eq, Debug, OptionCase for MessageKey;
 
 impl MessageKey {
     pub pure fn from_index(index: usize) -> Self {
@@ -52,16 +42,6 @@ pub enum FormatArg {
 
 derive Clone, Copy for FormatArg;
 
-fn push_ascii(out: *String, b: u8) -> !I18nErr void {
-    let ch = char.from_u32(b.as(u32)) match {
-        c? => c,
-        null => return error I18nErr.InvalidPlaceholder,
-    };
-    out.push_char(ch)! {
-        _ => return error I18nErr.OutOfMemory,
-    };
-}
-
 fn push_text(out: *String, s: str) -> !I18nErr void {
     out.push_str(s)! {
         _ => return error I18nErr.OutOfMemory,
@@ -74,59 +54,29 @@ fn owned_str(s: str) -> !I18nErr String {
     }
 }
 
-fn push_u64(out: *String, value: u64) -> !I18nErr void {
-    if value == 0u64 {
-        push_ascii(out, 48u8)!;
-        return;
-    }
-    var digits: Array<u8, 20> = [
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    ];
-    var len: usize = 0usize;
-    var n = value;
-    while n > 0u64 {
-        digits[len].* = 48u8 + (n % 10u64).as(u8);
-        n = n / 10u64;
-        len = len + 1usize;
-    }
-    var i = len;
-    while i > 0usize {
-        i = i - 1usize;
-        let d: u8 = digits[i].*;
-        push_ascii(out, d)!;
-    }
-}
-
-fn push_i64(out: *String, value: i64) -> !I18nErr void {
-    if value < 0i64 {
-        push_ascii(out, 45u8)!;
-        let mag = (0i64 - value).as(u64);
-        push_u64(out, mag)!;
-    } else {
-        push_u64(out, value.as(u64))!;
-    }
-}
-
 impl FormatArg {
     pub fn write_into(self, out: *String) -> !I18nErr void {
         self match {
             .text(s) => push_text(out, s)!,
-            .int(v) => push_i64(out, v)!,
-            .uint(v) => push_u64(out, v)!,
+            .int(
+                v,
+            ) =>
+                std.fmt.format_into(out, "{}", v)! {
+                    _ => return error I18nErr.OutOfMemory,
+                },
+            .uint(
+                v,
+            ) =>
+                std.fmt.format_into(out, "{}", v)! {
+                    _ => return error I18nErr.OutOfMemory,
+                },
         }
     }
 
     pub pure fn as_plural_count(self) -> u64 {
         self match {
             .uint(v) => v,
-            .int(v) => {
-                if v < 0i64 {
-                    (0i64 - v).as(u64)
-                } else {
-                    v.as(u64)
-                }
-            },
+            .int(v) => v.unsigned_abs(),
             .text(_) => 0u64,
         }
     }
@@ -158,13 +108,7 @@ impl PluralForms {
         let one_s = owned_str(one_form)!;
         let other_s = owned_str(other_form)!;
         PluralForms {
-            present: PluralFormFlags {
-                has_zero: false,
-                has_one: true,
-                has_two: false,
-                has_few: false,
-                has_many: false,
-            },
+            present: PluralFormFlags { has_zero: false, has_one: true, has_two: false, has_few: false, has_many: false },
             zero: String.new(),
             one: one_s,
             two: String.new(),
@@ -203,96 +147,41 @@ impl CompiledMessage {
         placeholders (with `{{` and `}}` escapes) into flat segments once.
     -}
     pub fn compile_template(pattern: str) -> !I18nErr Self {
-        let total = pattern.byte_length();
-        if total == 0u64 {
-            return error I18nErr.EmptyMessage;
-        }
+        return error I18nErr.EmptyMessage while pattern.is_empty();
         var parts = Vec<MessagePart>.new();
         var lit = String.new();
-        var i: u64 = 0u64;
-        while i < total {
-            let b = pattern.byte(i) match {
-                v? => v,
-                null => break,
-            };
-            if b == 123u8 {
-                let next_is_open = if i + 1u64 < total {
-                    pattern.byte(i + 1u64) match {
-                        nb? => nb == 123u8,
-                        null => false,
+        var it = pattern.chars();
+        while it.next() is ch? do {
+            if ch == '{' or ch == '}' {
+                let digit? = it.next() else {
+                    return error I18nErr.UnclosedBrace while ch == '}';
+                    return error I18nErr.InvalidPlaceholder;
+                }
+                if digit != ch {
+                    return error I18nErr.UnclosedBrace while ch == '}';
+                    return error I18nErr.InvalidPlaceholder while not digit.is_ascii_digit();
+                    var idx = (digit.as_u32() - '0'.as_u32()).as(usize);
+                    while true {
+                        let d? = it.next() else { return error I18nErr.UnclosedBrace; }
+                        break while d == '}';
+                        return error I18nErr.UnclosedBrace while not d.is_ascii_digit();
+                        let base? = idx.checked_mul(10) else { return error I18nErr.InvalidPlaceholder; }
+                        let value? = base.checked_add((d.as_u32() - '0'.as_u32()).as(usize)) else { return error I18nErr.InvalidPlaceholder; }
+                        idx = value;
                     }
-                } else {
-                    false
-                };
-                if next_is_open {
-                    push_ascii(lit.ref, 123u8)!;
-                    i = i + 2u64;
-                } else {
-                    if lit.len() > 0usize {
+                    if lit.len() > 0 {
                         parts.push(MessagePart.literal(lit));
                         lit = String.new();
                     }
-                    i = i + 1u64;
-                    var idx: usize = 0usize;
-                    var saw_digit = false;
-                    while i < total {
-                        let db = pattern.byte(i) match {
-                            v? => v,
-                            null => break,
-                        };
-                        if db >= 48u8 and db <= 57u8 {
-                            saw_digit = true;
-                            idx = idx * 10usize + (db - 48u8).as(usize);
-                            i = i + 1u64;
-                        } else {
-                            break;
-                        }
-                    }
-                    if not saw_digit {
-                        return error I18nErr.InvalidPlaceholder;
-                    }
-                    let closed = if i < total {
-                        pattern.byte(i) match {
-                            cb? => cb == 125u8,
-                            null => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if not closed {
-                        return error I18nErr.UnclosedBrace;
-                    }
                     parts.push(MessagePart.arg(idx));
-                    i = i + 1u64;
+                    continue;
                 }
-            } else if b == 125u8 {
-                let next_is_close = if i + 1u64 < total {
-                    pattern.byte(i + 1u64) match {
-                        nb? => nb == 125u8,
-                        null => false,
-                    }
-                } else {
-                    false
-                };
-                if next_is_close {
-                    push_ascii(lit.ref, 125u8)!;
-                    i = i + 2u64;
-                } else {
-                    return error I18nErr.UnclosedBrace;
-                }
-            } else {
-                let decoded = builtin.text.decode_utf8_char(pattern, i) match {
-                    pair? => pair,
-                    null => return error I18nErr.InvalidPlaceholder,
-                };
-                let (ch, next_i) = decoded;
-                lit.push_char(ch)! {
-                    _ => return error I18nErr.OutOfMemory,
-                };
-                i = next_i;
             }
+            lit.push_char(ch)! {
+                _ => return error I18nErr.OutOfMemory,
+            };
         }
-        if lit.len() > 0usize {
+        if lit.len() > 0 {
             parts.push(MessagePart.literal(lit));
         }
         CompiledMessage { parts: parts }
@@ -302,12 +191,7 @@ impl CompiledMessage {
         CompiledMessage { parts: parts }
     }
 
-    pub fn format_into(
-        *self,
-        locale: *LocaleTag,
-        args: Slice<FormatArg>,
-        out: *String,
-    ) -> !I18nErr void {
+    pub fn format_into(*self, locale: *LocaleTag, args: Slice<FormatArg>, out: *String) -> !I18nErr void {
         let count = self.parts.len();
         for i in 0usize..count {
             self.parts[i] match {
@@ -341,39 +225,29 @@ impl CompiledMessage {
 pub fn format_pseudolocalized(source: str) -> !I18nErr String {
     var out = String.new();
     push_text(out.ref, "[!!! ")!;
-    let total = source.byte_length();
-    var i: u64 = 0u64;
-    while i < total {
-        let decoded = builtin.text.decode_utf8_char(source, i) match {
-            pair? => pair,
-            null => break,
-        };
-        let (ch, next_i) = decoded;
-        if ch == 'a' {
-            push_text(out.ref, "å")!;
-        } else if ch == 'e' {
-            push_text(out.ref, "ë")!;
-        } else if ch == 'i' {
-            push_text(out.ref, "ï")!;
-        } else if ch == 'o' {
-            push_text(out.ref, "ø")!;
-        } else if ch == 'u' {
-            push_text(out.ref, "ü")!;
-        } else if ch == 'A' {
-            push_text(out.ref, "Å")!;
-        } else if ch == 'E' {
-            push_text(out.ref, "Ë")!;
-        } else {
-            out.push_char(ch)! {
-                _ => return error I18nErr.OutOfMemory,
-            };
+    var count = 0usize;
+    for ch in source.chars() {
+        let accented = ch match {
+            'a' => 'å',
+            'e' => 'ë',
+            'i' => 'ï',
+            'o' => 'ø',
+            'u' => 'ü',
+            'A' => 'Å',
+            'E' => 'Ë',
+            'I' => 'Ï',
+            'O' => 'Ø',
+            'U' => 'Ü',
+            _ => ch,
         }
-        i = next_i;
+        out.push_char(accented)! {
+            _ => return error I18nErr.OutOfMemory,
+        }
+        count += 1;
     }
-    let pad_count = (source.len() / 3usize) + 1usize;
-    push_ascii(out.ref, 32u8)!;
-    for _ in 0usize..pad_count {
-        push_ascii(out.ref, 126u8)!;
+    push_text(out.ref, " ")!;
+    for _ in 0usize..(count / 3 + 1) {
+        push_text(out.ref, "~")!;
     }
     push_text(out.ref, " !!!]")!;
     out
@@ -399,9 +273,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        MessageCatalog<.A = A, .allocator = alloc> {
-            entries: Vec<CompiledMessage, .A = A, .allocator = alloc>.new(),
-        }
+        MessageCatalog<.A = A, .allocator = alloc> { entries: Vec<CompiledMessage, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn len(*self) -> usize {
@@ -410,9 +282,7 @@ where
 
     pub fn register_template(*self, pattern: str) -> !DecideAllocErr(alloc) !I18nErr MessageKey {
         let compiled = CompiledMessage.compile_template(pattern)!;
-        let idx = self.entries.len();
-        self.entries.push(compiled)!;
-        MessageKey.from_index(idx)
+        self.register_compiled(compiled)!
     }
 
     pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey {
@@ -421,23 +291,13 @@ where
         MessageKey.from_index(idx)
     }
 
-    pub fn format(
-        *self,
-        key: MessageKey,
-        locale: *LocaleTag,
-        args: Slice<FormatArg>,
-        pseudolocalize: bool,
-    ) -> !I18nErr String {
+    pub fn format(*self, key: MessageKey, locale: *LocaleTag, args: Slice<FormatArg>, pseudolocalize: bool) -> !I18nErr String {
         let idx = key.index();
         if idx >= self.entries.len() {
             return error I18nErr.MissingMessage(key.raw_id());
         }
         var rendered = String.new();
         self.entries[idx].format_into(locale, args, rendered.ref)!;
-        if pseudolocalize {
-            format_pseudolocalized(rendered.as_str())
-        } else {
-            rendered
-        }
+        if pseudolocalize { format_pseudolocalized(rendered.as_str()) } else { rendered }
     }
 }

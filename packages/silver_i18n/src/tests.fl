@@ -1,29 +1,6 @@
-use catalog.{
-    CompiledMessage,
-    FormatArg,
-    MessageCatalog,
-    MessageKey,
-    MessagePart,
-    PluralForms,
-    format_pseudolocalized,
-};
-use context.{
-    LocaleCtx,
-    current_direction,
-    is_pseudolocalized,
-    is_rtl,
-    locale_ctx,
-    translate,
-};
-use locale.{
-    Direction,
-    I18nErr,
-    LocaleFlags,
-    LocaleTag,
-    PluralCategory,
-    mirror_x,
-    resolve_inline_span,
-};
+use catalog.{CompiledMessage, FormatArg, MessageCatalog, MessageKey, MessagePart, PluralForms, format_pseudolocalized}
+use context.{LocaleCtx, current_direction, is_pseudolocalized, is_rtl, locale_ctx, translate}
+use locale.{Direction, I18nErr, LocaleFlags, LocaleTag, PluralCategory, mirror_x, resolve_inline_span}
 use std.collections.Vec;
 use std.prelude.*;
 
@@ -34,14 +11,19 @@ fn check(cond: bool) {
 }
 
 fn check_near(a: f32, b: f32, eps: f32) {
-    let diff = if a >= b { a - b } else { b - a };
+    let diff = if a >= b { a - b } else { b - a }
     if diff > eps {
         builtin.control.runtime_abort();
     }
 }
 
 test silver_i18n_locale_parsing_flags_and_cldr_plurals {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
+    let en = LocaleTag.parse("en-US")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(en.direction() == Direction.ltr);
     check(not en.is_rtl());
     check(not en.uses_cjk_kinsoku());
@@ -49,7 +31,12 @@ test silver_i18n_locale_parsing_flags_and_cldr_plurals {
     check(en.plural_category(1u64) == PluralCategory.one);
     check(en.plural_category(5u64) == PluralCategory.other);
 
-    let ar = LocaleTag.parse("ar-EG")! { _ => { check(false); return; } };
+    let ar = LocaleTag.parse("ar-EG")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(ar.direction() == Direction.rtl);
     check(ar.is_rtl());
     check(ar.plural_category(0u64) == PluralCategory.zero);
@@ -59,17 +46,28 @@ test silver_i18n_locale_parsing_flags_and_cldr_plurals {
     check(ar.plural_category(25u64) == PluralCategory.many);
     check(ar.plural_category(101u64) == PluralCategory.other);
 
-    let zh = LocaleTag.parse("zh-Hans-CN")! { _ => { check(false); return; } };
+    let zh = LocaleTag.parse("zh-Hans-CN")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(zh.uses_cjk_kinsoku());
     check(zh.plural_category(1u64) == PluralCategory.other);
 
-    let ru = LocaleTag.parse("ru-RU")! { _ => { check(false); return; } };
+    let ru = LocaleTag.parse("ru-RU")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(ru.plural_category(21u64) == PluralCategory.one);
     check(ru.plural_category(22u64) == PluralCategory.few);
     check(ru.plural_category(11u64) == PluralCategory.many);
 
     -- Packed bitfield size check: LocaleFlags fits in 1 byte
     check(Type.size_of(LocaleFlags) == 1usize);
+
     -- Zero-niche OptionCase check: ?MessageKey fits in 4 bytes
     check(Type.size_of(?MessageKey) == 4usize);
 
@@ -78,7 +76,7 @@ test silver_i18n_locale_parsing_flags_and_cldr_plurals {
         _! => false,
         error I18nErr.InvalidLocaleTag => true,
         error _ => false,
-    };
+    }
     check(bad);
 }
 
@@ -97,7 +95,12 @@ test silver_i18n_rtl_mirroring_and_invariants {
 
 fn run_pseudo_check(k_files: MessageKey, args: Slice<FormatArg>) -> #[locale_ctx] usize {
     check(is_pseudolocalized()#);
-    let ps = translate(k_files, args)#! { _ => { check(false); return 0usize; } };
+    let ps = translate(k_files, args)#! {
+        _ => {
+            check(false);
+            return 0usize;
+        },
+    }
     ps.len()
 }
 
@@ -107,15 +110,30 @@ fn run_i18n_context_checks(k_greet: MessageKey, k_files: MessageKey) -> #[locale
     check(current_direction()# == Direction.ltr);
 
     let args1: Array<FormatArg, 1> = [FormatArg.text("Silver")];
-    let s1 = translate(k_greet, args1.as_slice())#! { _ => { check(false); return 0u32; } };
+    let s1 = translate(k_greet, args1.as_slice())#! {
+        _ => {
+            check(false);
+            return 0u32;
+        },
+    }
     check(s1.equals_str("Hello, Silver! {escaped}"));
 
     let one_arg: Array<FormatArg, 1> = [FormatArg.uint(1u64)];
-    let s_one = translate(k_files, one_arg.as_slice())#! { _ => { check(false); return 0u32; } };
+    let s_one = translate(k_files, one_arg.as_slice())#! {
+        _ => {
+            check(false);
+            return 0u32;
+        },
+    }
     check(s_one.equals_str("1 file"));
 
     let many_arg: Array<FormatArg, 1> = [FormatArg.uint(4u64)];
-    let s_many = translate(k_files, many_arg.as_slice())#! { _ => { check(false); return 0u32; } };
+    let s_many = translate(k_files, many_arg.as_slice())#! {
+        _ => {
+            check(false);
+            return 0u32;
+        },
+    }
     check(s_many.equals_str("4 files"));
 
     -- Zero-invasion nested pseudolocalization scope
@@ -123,113 +141,250 @@ fn run_i18n_context_checks(k_greet: MessageKey, k_files: MessageKey) -> #[locale
     let pseudo_ctx = base_ctx.with_flags(base_ctx.flags.with_pseudolocale());
     let pseudo_len = run_pseudo_check(k_files, many_arg.as_slice())# {
         locale_ctx() => pseudo_ctx,
-    };
+    }
     check(pseudo_len > s_many.len());
     1u32
 }
 
 test silver_i18n_compile_template_only {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
+    let en = LocaleTag.parse("en-US")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     let msg = CompiledMessage.compile_template("Hello, {0}! {{escaped}}")! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     let args1: Array<FormatArg, 1> = [FormatArg.text("Silver")];
     var out = String.new();
     msg.format_into(en.ref, args1.as_slice(), out.ref)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(out.equals_str("Hello, Silver! {escaped}"));
 }
 
 test silver_i18n_plural_forms_direct {
-    let forms = PluralForms.one_other("file", "files")! { _ => { check(false); return; } };
+    let forms = PluralForms.one_other("file", "files")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(forms.select(PluralCategory.one) == "file");
     check(forms.select(PluralCategory.other) == "files");
 }
 
 test silver_i18n_format_uint_direct {
     var num_out = String.new();
-    FormatArg.uint(1u64).write_into(num_out.ref)! { _ => { check(false); return; } };
+    FormatArg.uint(1u64).write_into(num_out.ref)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(num_out.equals_str("1"));
 }
 
 test silver_i18n_plural_parts_only {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
-    let forms = PluralForms.one_other("file", "files")! { _ => { check(false); return; } };
+    let en = LocaleTag.parse("en-US")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let forms = PluralForms.one_other("file", "files")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     var plural_parts = Vec<MessagePart>.new();
     plural_parts.push(MessagePart.arg(0usize));
-    let space = String.from_str(" ")! { _ => { check(false); return; } };
+    let space = String.from_str(" ")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     plural_parts.push(MessagePart.literal(space));
     plural_parts.push(MessagePart.plural(0usize, forms));
     let msg = CompiledMessage.from_parts(plural_parts);
     let one_arg: Array<FormatArg, 1> = [FormatArg.uint(1u64)];
     var out = String.new();
     msg.format_into(en.ref, one_arg.as_slice(), out.ref)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(out.equals_str("1 file"));
 }
 
 test silver_i18n_pseudo_only {
-    let p = format_pseudolocalized("Save")! { _ => { check(false); return; } };
+    let p = format_pseudolocalized("Save")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(p.len() > 10usize);
 }
 
 test silver_i18n_precompiled_catalog_and_plurals {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
+    let en = LocaleTag.parse("en-US")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     var catalog = MessageCatalog.new();
     let k_greet = catalog.register_template("Hello, {0}! {{escaped}}")! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
     var plural_parts = Vec<MessagePart>.new();
     plural_parts.push(MessagePart.arg(0usize));
-    let space = String.from_str(" ")! { _ => { check(false); return; } };
+    let space = String.from_str(" ")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     plural_parts.push(MessagePart.literal(space));
-    let forms = PluralForms.one_other("file", "files")! { _ => { check(false); return; } };
+    let forms = PluralForms.one_other("file", "files")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     plural_parts.push(MessagePart.plural(0usize, forms));
     let k_files = catalog.register_compiled(CompiledMessage.from_parts(plural_parts));
 
     let args1: Array<FormatArg, 1> = [FormatArg.text("Silver")];
     let s1 = catalog.format(k_greet, en.ref, args1.as_slice(), false)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(s1.equals_str("Hello, Silver! {escaped}"));
 
     let one_arg: Array<FormatArg, 1> = [FormatArg.uint(1u64)];
     let s_one = catalog.format(k_files, en.ref, one_arg.as_slice(), false)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(s_one.equals_str("1 file"));
 
     let many_arg: Array<FormatArg, 1> = [FormatArg.uint(4u64)];
     let s_many = catalog.format(k_files, en.ref, many_arg.as_slice(), false)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(s_many.equals_str("4 files"));
 
-    let p = format_pseudolocalized("Save")! { _ => { check(false); return; } };
+    let p = format_pseudolocalized("Save")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(p.len() > 10usize);
 }
 
 test silver_i18n_direct_passing_effect_and_pseudolocale {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
+    let en = LocaleTag.parse("en-US")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     var catalog = MessageCatalog.new();
     let k_greet = catalog.register_template("Hello, {0}! {{escaped}}")! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
     var plural_parts = Vec<MessagePart>.new();
     plural_parts.push(MessagePart.arg(0usize));
-    let space = String.from_str(" ")! { _ => { check(false); return; } };
+    let space = String.from_str(" ")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     plural_parts.push(MessagePart.literal(space));
-    let forms = PluralForms.one_other("file", "files")! { _ => { check(false); return; } };
+    let forms = PluralForms.one_other("file", "files")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     plural_parts.push(MessagePart.plural(0usize, forms));
     let k_files = catalog.register_compiled(CompiledMessage.from_parts(plural_parts));
 
     let ctx = LocaleCtx.new(en.ref, catalog.ref);
     let result = run_i18n_context_checks(k_greet, k_files)# {
         locale_ctx() => ctx,
-    };
+    }
     check(result == 1u32);
+}
+
+test silver_i18n_normalized_subtags_and_region_validation {
+    let locale = LocaleTag.parse("AZ_aRaB-ir")! {
+        _ => std.process.abort(),
+    }
+    check(locale.language() == "az" and locale.is_rtl());
+    check(locale.script().unwrap_or("") == "Arab");
+    check(locale.region().unwrap_or("") == "IR");
+    let es = LocaleTag.parse("es-419")! {
+        _ => std.process.abort(),
+    }
+    check(es.region().unwrap_or("") == "419");
+    check(LocaleTag.parse("en-") matches error .InvalidLocaleTag);
+    check(LocaleTag.parse("en--US") matches error .InvalidLocaleTag);
+    check(LocaleTag.parse("en-123-US") matches error .InvalidLocaleTag);
+    check(LocaleTag.parse("en-Latn-a1") matches error .InvalidLocaleTag);
+    check(LocaleTag.parse("en-USA") matches error .InvalidLocaleTag);
+}
+
+test silver_i18n_placeholder_boundaries_and_integer_limits {
+    var catalog = MessageCatalog.new();
+    check(catalog.register_template("{18446744073709551616}") matches error .InvalidPlaceholder);
+    check(catalog.register_template("{999999999999999999999}") matches error .InvalidPlaceholder);
+    check(catalog.register_template("{0") matches error .UnclosedBrace);
+    check(catalog.register_template("}") matches error .UnclosedBrace);
+    check(catalog.len() == 0);
+    let key = catalog.register_template("水{{{0}}} {1}")! {
+        _ => std.process.abort(),
+    }
+    let args = [FormatArg.int(i64.MIN), FormatArg.uint(u64.MAX)];
+    let en = LocaleTag.parse("en")! {
+        _ => std.process.abort(),
+    }
+    let text = catalog.format(key, en.ref, args.as_slice(), false)! {
+        _ => std.process.abort(),
+    }
+    check(text.equals_str("水{-9223372036854775808} 18446744073709551615"));
+    check(FormatArg.int(i64.MIN).as_plural_count() == 9223372036854775808u64);
+    let pseudo = format_pseudolocalized("水IOU")! {
+        _ => std.process.abort(),
+    }
+    check(pseudo.equals_str("[!!! 水ÏØÜ ~~ !!!]"));
 }
