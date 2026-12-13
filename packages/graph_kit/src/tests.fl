@@ -1,0 +1,204 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use builtin.iterator.emit_item;
+use collections_ext.{DirectedGraphView, EdgeDirection, GraphErr, GraphView}
+use storage.Graph;
+
+fn edge(g: *Graph<usize, usize>, a: usize, b: usize) {
+    let _ = g.add_edge(a, b, 42usize)! {
+        _ => std.process.abort(),
+    }
+}
+
+fn diamond() -> Graph<usize, usize> {
+    var g = Graph<usize, usize>.new();
+    for i in 0usize..7usize {
+        check(g.add_node(i) == i);
+    }
+    edge(g.ref, 0usize, 1usize);
+    edge(g.ref, 0usize, 2usize);
+    edge(g.ref, 1usize, 3usize);
+    edge(g.ref, 2usize, 3usize);
+    edge(g.ref, 3usize, 4usize);
+    edge(g.ref, 4usize, 5usize);
+    edge(g.ref, 6usize, 4usize);
+    g
+}
+
+test views {
+    var g = diamond();
+    check(g.node_count() == 7usize);
+    check(g.node_weight(2usize).unwrap().* == 2usize);
+    check(g.edge_weight(1usize).unwrap().* == 42usize);
+    check(g.in_degree(4usize) == 2usize);
+    var sum = 0usize;
+    let p = sum.ref;
+    g.directed_neighbors(3usize, EdgeDirection.incoming)# {
+        emit_item(pair) => {
+            let (id, node) = pair;
+            p.* += node + id;
+        },
+    }
+    check(sum == 8usize);
+    check(g.add_edge(1usize, 9usize, 0usize) matches error GraphErr.NodeNotFound);
+    let csr = g.csr();
+    edge(g.ref, 4usize, 3usize);
+    check(csr.arc_count() == 7usize);
+    check(csr.neighbor(0usize, 1usize).contains(2usize));
+    check(csr.degree(3usize, .reverse = true).contains(2usize));
+    check(csr.neighbor(1usize, 1usize).is_none());
+}
+
+test walks {
+    let g = diamond();
+    let cfg = g.csr();
+    let bfs = cfg.bfs(0usize)! {
+        _ => std.process.abort(),
+    }
+    let dfs = cfg.dfs(0usize)! {
+        _ => std.process.abort(),
+    }
+    let rpo = cfg.reverse_postorder(0usize)! {
+        _ => std.process.abort(),
+    }
+    check(bfs.len() == 6usize and bfs[2usize].* == 2usize);
+    check(dfs[2usize].* == 3usize);
+    check(rpo[0usize].* == 0usize and rpo[1usize].* == 2usize);
+    check(
+        cfg.reachable(0usize, 5usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        not cfg.reachable(0usize, 6usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(cfg.dfs(9usize) matches error GraphErr.NodeNotFound);
+    let topo = cfg.topological()! {
+        _ => std.process.abort(),
+    }
+    check(topo.len() == 7usize and topo.last().contains(5usize));
+}
+
+test dominance_and_loop {
+    var g = diamond();
+    edge(g.ref, 4usize, 3usize);
+    let cfg = g.csr();
+    let labels = cfg.scc();
+    check(labels[3usize].* == labels[4usize].*);
+    check(labels[0usize].* != labels[1usize].*);
+    check(cfg.topological() matches error GraphErr.CycleDetected);
+    let tree = cfg.dominators(0usize)! {
+        _ => std.process.abort(),
+    }
+    check(tree.immediate(3usize).contains(0usize));
+    check(tree.immediate(4usize).contains(3usize));
+    check(not tree.dominates(0usize, 6usize));
+    check(tree.frontier(1usize).unwrap().get(0usize).contains(3usize));
+    check(tree.frontier(3usize).unwrap().get(0usize).contains(3usize));
+    let post = cfg.post_dominators(5usize)! {
+        _ => std.process.abort(),
+    }
+    check(post.immediate(0usize).contains(3usize));
+    let body =
+        cfg.natural_loop(0usize, 3usize, 4usize)! {
+            _ => std.process.abort(),
+        }
+            .unwrap();
+    check(body.len() == 2usize and body.contains(4usize));
+    check(
+        cfg.natural_loop(0usize, 1usize, 3usize)! {
+            _ => std.process.abort(),
+        }
+            .is_none(),
+    );
+}
+
+test coloring_and_self_loop {
+    var g = Graph<usize, usize>.new(.directed = false);
+    for i in 0usize..3usize {
+        let _ = g.add_node(i);
+    }
+    edge(g.ref, 1usize, 0usize);
+    edge(g.ref, 0usize, 2usize);
+    edge(g.ref, 2usize, 1usize);
+    let cfg = g.csr();
+    check(cfg.arc_count() == 6usize);
+    let color = cfg.coloring()! {
+        _ => std.process.abort(),
+    }
+    check(color[2usize].* == 2usize);
+    edge(g.ref, 1usize, 1usize);
+    let after = g.csr();
+    check(after.arc_count() == 7usize);
+    check(after.coloring() matches error GraphErr.CycleDetected);
+}
+
+test oom {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var g = Graph<usize, usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        var i = 0usize;
+        while i < 100usize {
+            let _ = g.add_node(i)! {
+                AllocErr.OutOfMemory => break,
+                _ => std.process.abort(),
+            }
+            i += 1usize;
+        }
+        check(i == g.len() and i < 100usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test analysis_allocator {
+    let layout = Layout.new(8192, 8).unwrap();
+    var backing = Array<u64, 1024>.from_repeat(0u64);
+
+    -- The aligned backing store covers graph, snapshot and analysis lifetimes.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var g = Graph<u32, u32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        let a = g.add_node(4u32)! {
+            _ => std.process.abort(),
+        }
+        let b = g.add_node(5u32)! {
+            _ => std.process.abort(),
+        }
+        let _ = g.add_edge(a, b, 1u32)! {
+            _ => std.process.abort(),
+        }
+        let cfg = g.csr()! {
+            _ => std.process.abort(),
+        }
+        let tree = cfg.dominators(a)! {
+            _ => std.process.abort(),
+        }
+        check(tree.dominates(a, b));
+        let order = cfg.topological()! {
+            _ => std.process.abort(),
+        }
+        check(order.first().contains(a));
+        let guard = Vec<u8, .A = FixedBufferAllocator, .allocator = arena.ref>.with_capacity(arena.remaining())! {
+            _ => std.process.abort(),
+        }
+        check(cfg.coloring() matches error AllocErr.OutOfMemory);
+        check(guard.is_empty());
+        check(cfg.neighbor(a, 0usize).contains(b));
+    }
+    check(arena.live_allocations() == 0usize);
+}
