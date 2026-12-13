@@ -238,12 +238,16 @@ test fisher_yates_shuffle_and_weighted_sampling {
 fn simulate_dice_and_gaussian() -> #Random Tuple<u64, f64> {
     var dice_sum: u64 = 0u64;
     for i in 0usize..100usize {
-        let roll = random_bounded_u64(6).unwrap();
+        let roll = random_bounded_u64(6)! {
+            _ => std.process.abort(),
+        }
         dice_sum = dice_sum + roll + 1u64;
     }
     var g_sum: f64 = 0.0;
     for j in 0usize..500usize {
-        let x = random_normal(.mean = 5.0, .std_dev = 1.0).unwrap();
+        let x = random_normal(.mean = 5.0, .std_dev = 1.0)! {
+            _ => std.process.abort(),
+        }
         g_sum = g_sum + x;
     }
     (dice_sum, g_sum / 500.0)
@@ -312,4 +316,38 @@ test pcg_word_order_and_unit_interval_endpoints {
     check(u64_to_unit_f64(0u64) == 0.0f64);
     check(u64_to_unit_f64(2047u64) == 0.0f64);
     check(u64_to_unit_f64(u64.MAX) == 1.0f64 - 1.0f64 / 9007199254740992.0f64);
+}
+
+test chacha20_zero_key_and_word_boundary {
+    let seed = Array<u8, 32>.from_repeat(0u8);
+    var words = ChaCha20Drbg.from_seed_bytes(seed);
+    var pairs = ChaCha20Drbg.from_seed_bytes(seed);
+    check(pairs.next_u64() == 0x903DF1A0ADE0B876u64);
+    check(words.next_u32() == 0xADE0B876u32);
+    check(words.next_u32() == 0x903DF1A0u32);
+    for i in 2usize..15usize {
+        check(words.next_u32() == pairs.next_u32());
+    }
+    let lo = words.next_u32();
+    let hi = words.next_u32();
+    check(pairs.next_u64() == (hi'bitvec ++ lo'bitvec).as(u64));
+}
+
+test effect_rng_byte_and_shuffle_parity {
+    var rng = SplitMix64.from_seed(78u64);
+    var via_effect = rng;
+    let source = via_effect.ref;
+    var a = Array<u8, 17>.from_repeat(0u8);
+    var b = a;
+    rng.fill_bytes(a.as_slice());
+    random_fill_bytes(b.as_slice())# {
+        Random() => source.next_u64(),
+    }
+    check(a == b);
+    shuffle(rng.ref, a.as_slice());
+    random_shuffle(b.as_slice())# {
+        Random() => source.next_u64(),
+    }
+    check(a == b);
+    check(rng == via_effect);
 }

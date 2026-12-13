@@ -45,7 +45,10 @@ pub fn next_normal_pair(rng: *R) -> Tuple<f64, f64> where R :- RngCore {
     while u1 == 0.0 {
         u1 = next_f64(rng);
     }
-    let u2 = next_f64(rng);
+    box_muller(u1, next_f64(rng))
+}
+
+pure fn box_muller(u1: f64, u2: f64) -> Tuple<f64, f64> {
     let radius = math.sqrt(-2.0 * math.log(u1));
     let theta = f64_consts.TAU * u2;
     (radius * math.cos(theta), radius * math.sin(theta))

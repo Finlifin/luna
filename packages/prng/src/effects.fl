@@ -1,9 +1,8 @@
 use builtin.math;
-use builtin.math.consts.f64 as f64_consts;
-use builtin.mem as raw_mem;
-use distributions.u64_to_unit_f64;
+use distributions.{box_muller, u64_to_unit_f64}
 use errors.PrngErr;
 use std.prelude.*;
+use traits.write_word;
 
 {-
     Algebraic effect for injectable randomness (`effect Random`).
@@ -22,21 +21,9 @@ pub fn random_u32() -> #Random u32 {
 }
 
 pub fn random_fill_bytes(dest: Slice<u8>) -> #Random void {
-    let total = dest.len();
-    return while total == 0usize;
-    let base = dest.ref.as_addr();
-    var pos: usize = 0usize;
-    while pos.wrapping_add(8usize) <= total {
-        let word = Random()#;
-        unsafe { raw_mem.raw_write_unaligned(base.wrapping_add(pos), word); }
-        pos = pos.wrapping_add(8usize);
-    }
-    return while pos >= total;
-    var tail = Random()#;
-    while pos < total {
-        unsafe { raw_mem.raw_write(base.wrapping_add(pos), tail'bitvec[0..8].as(u8)); }
-        tail = tail.wrapping_shr(8u32);
-        pos = pos.wrapping_add(1usize);
+    var pos = 0usize;
+    while pos < dest.len() {
+        pos = write_word(dest, pos, Random()#);
     }
 }
 
@@ -66,40 +53,38 @@ pub fn random_f64() -> #Random f64 {
 }
 
 pub fn random_normal(.mean: f64 = 0.0, .std_dev: f64 = 1.0) -> #Random !PrngErr f64 {
-    let bad = not math.isfinite<f64>(mean) or not math.isfinite<f64>(std_dev) or std_dev < 0.0;
+    let bad = not math.isfinite(mean) or not math.isfinite(std_dev) or std_dev < 0.0;
     return error PrngErr.InvalidParameter while bad;
     return mean while std_dev == 0.0;
-    var u1 = random_f64();
-    while u1 <= 0.0 {
-        u1 = random_f64();
+
+    -- A zero 53-bit significand maps to log(0), so draw again before conversion.
+    var raw = Random()#;
+    while raw'bitvec[11..64].as(u64) == 0u64 {
+        raw = Random()#;
     }
-    let u2 = random_f64();
-    let radius = math.sqrt<f64>(-2.0 * math.log<f64>(u1));
-    let theta = f64_consts.TAU * u2;
-    mean + std_dev * radius * math.cos<f64>(theta)
+    let (z0, _) = box_muller(u64_to_unit_f64(raw), random_f64());
+    mean + std_dev * z0
 }
 
 pub fn random_bernoulli(p: f64) -> #Random !PrngErr bool {
-    return error PrngErr.InvalidParameter while not math.isfinite<f64>(p) or p < 0.0 or p > 1.0;
+    return error PrngErr.InvalidParameter while not math.isfinite(p) or p < 0.0 or p > 1.0;
     return false while p <= 0.0;
     return true while p >= 1.0;
     random_f64() < p
 }
 
 pub fn random_exponential(rate: f64) -> #Random !PrngErr f64 {
-    return error PrngErr.InvalidParameter while not math.isfinite<f64>(rate) or rate <= 0.0;
-    -math.log<f64>(1.0 - random_f64()) / rate
+    return error PrngErr.InvalidParameter while not math.isfinite(rate) or rate <= 0.0;
+    -math.log(1.0 - random_f64()) / rate
 }
 
 pub fn random_shuffle(slice: Slice<T>) -> #Random void where T {
-    let n = slice.len();
-    return while n <= 1usize;
-    var i = n - 1usize;
-    while i > 0usize {
-        let bound = u64.as(TryFrom<usize>).try_from(i + 1usize) ! { _ => 1u64 };
-        let j_u64 = random_bounded_u64(bound) ! { _ => 0u64 };
-        let j = usize.as(TryFrom<u64>).try_from(j_u64) ! { _ => 0usize };
-        let _ = slice.ref.swap(i, j);
-        i = i - 1usize;
+    var remaining = slice.len();
+    while remaining > 1usize {
+        let j = random_bounded_u64(remaining.as(u64))! {
+            _ => std.process.abort(),
+        }
+        remaining -= 1usize;
+        slice.swap(remaining, j.as(usize)).unwrap();
     }
 }
