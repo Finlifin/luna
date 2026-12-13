@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "dwarf_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "DWARF 4 compilation units, scalar type descriptions and source line programs.",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        binary_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../binary_kit" },
+        codec_base: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../codec_base" },
+    },
+}

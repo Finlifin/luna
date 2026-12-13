@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "automata",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Unicode character sets, epsilon-NFAs and minimized deterministic transition tables",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}
