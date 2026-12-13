@@ -52,7 +52,7 @@ fn trait_assembly_preserves_composite_super_traits_and_member_order() {
             )?;
             let supers = arena.alloc_expr(Expr {
                 hir_id: combined,
-                kind: ExprKind::Binary(BinOp::Add, left, right),
+                kind: ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), left, right),
                 span: DUMMY_SP,
             });
             nodes.register(Node::Expr(supers), fuel)?;
@@ -108,7 +108,7 @@ fn trait_assembly_preserves_composite_super_traits_and_member_order() {
         definition.clause_constraints[0].hir_id.local_id
     );
     let super_traits = definition.super_traits.unwrap();
-    let ExprKind::Binary(BinOp::Add, left, right) = &super_traits.kind else {
+    let ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), left, right) = &super_traits.kind else {
         unreachable!()
     };
     for value in [left, right] {

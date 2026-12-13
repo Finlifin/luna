@@ -4,7 +4,7 @@ use crate::{
     expressions::ExprOption,
     parser::{ParseResult, Parser},
 };
-use ast::{NodeBuilder, NodeIndex, NodeKind};
+use ast::{NodeBuilder, NodeIndex, NodeKind, OpPostfix};
 use lex::TokenKind as T;
 
 impl Parser<'_> {
@@ -16,47 +16,50 @@ impl Parser<'_> {
     }
 
     fn try_contextual_expr_type_inner(&mut self) -> ParseResult {
+        let opened_with_turnstile = self.peek_next_token().kind == T::SeparatedLt(OpPostfix::PIPE_MINUS);
         self.eat_tokens(1);
-        // Expression contexts start with `name:` or `|-`. Otherwise the
-        // first expression is the subject of a pattern interface.
-        if self.peek_next_token().kind != T::Pipe && !self.peek(&[T::Id, T::Colon]) {
-            return self.contextual_pattern_type();
-        }
         let mut bindings = Vec::new();
-        while self.peek_next_token().kind != T::Pipe {
-            let name = self.try_id()?;
-            if name == 0 {
-                return Err(ParseError::invalid_syntax(
-                    "Expected runtime binding or `|-` in contextual code type".into(),
-                    self.peek_next_token().kind,
-                    self.next_token_span(),
-                ));
+        if !opened_with_turnstile {
+            // Expression contexts start with `name:` or `|-`. Otherwise the
+            // first expression is the subject of a pattern interface.
+            if self.peek_next_token().kind != T::Pipe && !self.peek(&[T::Id, T::Colon]) {
+                return self.contextual_pattern_type();
             }
-            self.code_token(T::Colon)?;
-            let ty = self.try_expr_with_option(ExprOption {
-                stop_at_pipe: true,
-                ..Default::default()
-            })?;
-            if ty == 0 {
-                return Err(ParseError::invalid_syntax(
-                    "Expected runtime binding type".into(),
-                    self.peek_next_token().kind,
-                    self.next_token_span(),
-                ));
+            while self.peek_next_token().kind != T::Pipe {
+                let name = self.try_id()?;
+                if name == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "Expected runtime binding or `|-` in contextual code type".into(),
+                        self.peek_next_token().kind,
+                        self.next_token_span(),
+                    ));
+                }
+                self.code_token(T::Colon)?;
+                let ty = self.try_expr_with_option(ExprOption {
+                    stop_at_pipe: true,
+                    ..Default::default()
+                })?;
+                if ty == 0 {
+                    return Err(ParseError::invalid_syntax(
+                        "Expected runtime binding type".into(),
+                        self.peek_next_token().kind,
+                        self.next_token_span(),
+                    ));
+                }
+                bindings.push(
+                    NodeBuilder::new(NodeKind::CodeContextBinding, self.current_span())
+                        .add_single_child(name)
+                        .add_single_child(ty)
+                        .build(&mut self.ast),
+                );
+                if self.peek_next_token().kind != T::Pipe {
+                    self.code_token(T::Comma)?;
+                }
             }
-            bindings.push(
-                NodeBuilder::new(NodeKind::CodeContextBinding, self.current_span())
-                    .add_single_child(name)
-                    .add_single_child(ty)
-                    .build(&mut self.ast),
-            );
-            if self.peek_next_token().kind != T::Pipe {
-                self.code_token(T::Comma)?;
+            self.code_token(T::Pipe)?;
+            if !self.eat_token(T::Minus) {
+                self.code_token(T::SeparatedMinus(OpPostfix::EMPTY))?;
             }
-        }
-        self.code_token(T::Pipe)?;
-        if !self.eat_token(T::Minus) {
-            self.code_token(T::SeparatedMinus)?;
         }
         let result = self.try_expr_with_option(ExprOption {
             stop_at_pattern_gt: true,
@@ -70,7 +73,7 @@ impl Parser<'_> {
             ));
         }
         if !self.eat_token(T::Gt) {
-            self.code_token(T::SeparatedGt)?;
+            self.code_token(T::SeparatedGt(OpPostfix::EMPTY))?;
         }
         Ok(
             NodeBuilder::new(NodeKind::ContextualExprType, self.current_span())
@@ -92,10 +95,29 @@ impl Parser<'_> {
                 self.next_token_span(),
             ));
         }
-        if !self.eat_token(T::Minus) {
-            self.code_token(T::SeparatedMinus)?;
-        }
-        if self.eat_token(T::PipeGt) {
+        if let T::SeparatedMinus(p) = self.peek_next_token().kind
+            && p.as_str().starts_with("|>")
+            && p.as_str()[1..].bytes().all(|b| b == b'>')
+        {
+            if p == OpPostfix::PIPE_GT {
+                self.eat_tokens(1);
+            } else {
+                // Consume `-|>` and leave the remaining `>` characters for enclosing `< ... >`.
+                let idx = self.cursor + 1;
+                let tok = self.tokens[idx];
+                let remaining_gts = p.len() - 2;
+                let rest_kind = if remaining_gts == 1 {
+                    T::Gt
+                } else {
+                    let mut rest_bytes = [0u8; 4];
+                    for b in rest_bytes.iter_mut().take(remaining_gts - 1) {
+                        *b = b'>';
+                    }
+                    let rest_str = std::str::from_utf8(&rest_bytes[..remaining_gts - 1]).unwrap();
+                    T::SeparatedGt(OpPostfix::from_str(rest_str).unwrap())
+                };
+                self.tokens[idx] = lex::Token::new(rest_kind, tok.from + 3, tok.to);
+            }
             return Ok(
                 NodeBuilder::new(NodeKind::ContextualPatternType, self.current_span())
                     .add_single_child(subject)
@@ -103,9 +125,25 @@ impl Parser<'_> {
                     .build(&mut self.ast),
             );
         }
-        self.code_token(T::Pipe)?;
+        if !self.eat_token(T::SeparatedMinus(OpPostfix::PIPE)) {
+            if !self.eat_token(T::Minus) {
+                self.code_token(T::SeparatedMinus(OpPostfix::EMPTY))?;
+            }
+            if self.eat_token(T::PipeGt) {
+                return Ok(
+                    NodeBuilder::new(NodeKind::ContextualPatternType, self.current_span())
+                        .add_single_child(subject)
+                        .add_multiple_children(Vec::new())
+                        .build(&mut self.ast),
+                );
+            }
+            self.code_token(T::Pipe)?;
+        }
         let mut bindings = Vec::new();
-        while !matches!(self.peek_next_token().kind, T::Gt | T::SeparatedGt) {
+        while !matches!(
+            self.peek_next_token().kind,
+            T::Gt | T::SeparatedGt(OpPostfix::EMPTY)
+        ) {
             let name = self.try_id()?;
             if name == 0 {
                 return Err(ParseError::invalid_syntax(
@@ -132,12 +170,15 @@ impl Parser<'_> {
                     .add_single_child(ty)
                     .build(&mut self.ast),
             );
-            if !matches!(self.peek_next_token().kind, T::Gt | T::SeparatedGt) {
+            if !matches!(
+                self.peek_next_token().kind,
+                T::Gt | T::SeparatedGt(OpPostfix::EMPTY)
+            ) {
                 self.code_token(T::Comma)?;
             }
         }
         if !self.eat_token(T::Gt) {
-            self.code_token(T::SeparatedGt)?;
+            self.code_token(T::SeparatedGt(OpPostfix::EMPTY))?;
         }
         Ok(
             NodeBuilder::new(NodeKind::ContextualPatternType, self.current_span())
@@ -205,7 +246,10 @@ impl Parser<'_> {
     pub(crate) fn try_code_quote(&mut self) -> ParseResult {
         self.eat_tokens(1);
         let substitutions = self.code_substitutions()?;
-        if matches!(self.peek_next_token().kind, T::Lt | T::SeparatedLt) {
+        if matches!(
+            self.peek_next_token().kind,
+            T::Lt | T::SeparatedLt(OpPostfix::EMPTY)
+        ) {
             self.eat_tokens(1);
             self.angle_bracket_depth += 1;
             self.quote_holes.push(None);
@@ -221,7 +265,7 @@ impl Parser<'_> {
                 ));
             }
             if !self.eat_token(T::Gt) {
-                self.code_token(T::SeparatedGt)?;
+                self.code_token(T::SeparatedGt(OpPostfix::EMPTY))?;
             }
             return Ok(
                 NodeBuilder::new(NodeKind::QuotePattern, self.current_span())
@@ -272,7 +316,7 @@ impl Parser<'_> {
         }
         self.eat_tokens(1);
         let substitutions = self.code_substitutions()?;
-        if !self.eat_token(T::Lt) && !self.eat_token(T::SeparatedLt) {
+        if !self.eat_token(T::Lt) && !self.eat_token(T::SeparatedLt(OpPostfix::EMPTY)) {
             if substitutions.is_empty() && self.quote_holes.is_empty() {
                 let next_snip = self
                     .token_content(&self.peek_next_token())
@@ -314,7 +358,7 @@ impl Parser<'_> {
             )
             .with_secondary_label(open_lt_span, "splice `<` was opened here"));
         }
-        if !self.eat_token(T::Gt) && !self.eat_token(T::SeparatedGt) {
+        if !self.eat_token(T::Gt) && !self.eat_token(T::SeparatedGt(OpPostfix::EMPTY)) {
             return Err(ParseError::unexpected_token(
                 T::Gt,
                 self.peek_next_token().kind,

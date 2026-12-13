@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 4;
+pub const OWNED_FILE_HIR_VERSION: u32 = 5;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -589,27 +589,64 @@ pub enum OwnedLit {
     Symbol(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OwnedBinOp {
-    Concat,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
+    Add(hir::OpPostfix),
+    Sub(hir::OpPostfix),
+    Mul(hir::OpPostfix),
+    Div(hir::OpPostfix),
+    Rem(hir::OpPostfix),
+    Lt(hir::OpPostfix),
+    Gt(hir::OpPostfix),
     Eq,
     Ne,
-    Lt,
-    Gt,
     Le,
     Ge,
     And,
     Or,
     Implies,
-    WrappingAdd,
-    WrappingSub,
-    WrappingMul,
-    WrappingDiv,
+}
+
+impl OwnedBinOp {
+    #[inline]
+    pub fn display_str(self) -> String {
+        match self {
+            OwnedBinOp::Add(p) => format!("+{}", p.as_str()),
+            OwnedBinOp::Sub(p) => format!("-{}", p.as_str()),
+            OwnedBinOp::Mul(p) => format!("*{}", p.as_str()),
+            OwnedBinOp::Div(p) => format!("/{}", p.as_str()),
+            OwnedBinOp::Rem(p) => format!("%{}", p.as_str()),
+            OwnedBinOp::Lt(p) => format!("<{}", p.as_str()),
+            OwnedBinOp::Gt(p) => format!(">{}", p.as_str()),
+            OwnedBinOp::Eq => "==".to_string(),
+            OwnedBinOp::Ne => "!=".to_string(),
+            OwnedBinOp::Le => "<=".to_string(),
+            OwnedBinOp::Ge => ">=".to_string(),
+            OwnedBinOp::And => "and".to_string(),
+            OwnedBinOp::Or => "or".to_string(),
+            OwnedBinOp::Implies => "==>".to_string(),
+        }
+    }
+
+    #[inline]
+    pub const fn tag_and_postfix(self) -> (u8, u32) {
+        match self {
+            OwnedBinOp::Add(p) => (1, p.to_u32()),
+            OwnedBinOp::Sub(p) => (2, p.to_u32()),
+            OwnedBinOp::Mul(p) => (3, p.to_u32()),
+            OwnedBinOp::Div(p) => (4, p.to_u32()),
+            OwnedBinOp::Rem(p) => (5, p.to_u32()),
+            OwnedBinOp::Eq => (6, 0),
+            OwnedBinOp::Ne => (7, 0),
+            OwnedBinOp::Lt(p) => (8, p.to_u32()),
+            OwnedBinOp::Gt(p) => (9, p.to_u32()),
+            OwnedBinOp::Le => (10, 0),
+            OwnedBinOp::Ge => (11, 0),
+            OwnedBinOp::And => (12, 0),
+            OwnedBinOp::Or => (13, 0),
+            OwnedBinOp::Implies => (14, 0),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2033,25 +2070,20 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
 
 fn lower_binop(op: hir::BinOp) -> OwnedBinOp {
     match op {
-        hir::BinOp::Concat => OwnedBinOp::Concat,
-        hir::BinOp::Add => OwnedBinOp::Add,
-        hir::BinOp::Sub => OwnedBinOp::Sub,
-        hir::BinOp::Mul => OwnedBinOp::Mul,
-        hir::BinOp::Div => OwnedBinOp::Div,
-        hir::BinOp::Rem => OwnedBinOp::Rem,
+        hir::BinOp::Add(p) => OwnedBinOp::Add(p),
+        hir::BinOp::Sub(p) => OwnedBinOp::Sub(p),
+        hir::BinOp::Mul(p) => OwnedBinOp::Mul(p),
+        hir::BinOp::Div(p) => OwnedBinOp::Div(p),
+        hir::BinOp::Rem(p) => OwnedBinOp::Rem(p),
         hir::BinOp::Eq => OwnedBinOp::Eq,
         hir::BinOp::Ne => OwnedBinOp::Ne,
-        hir::BinOp::Lt => OwnedBinOp::Lt,
-        hir::BinOp::Gt => OwnedBinOp::Gt,
+        hir::BinOp::Lt(p) => OwnedBinOp::Lt(p),
+        hir::BinOp::Gt(p) => OwnedBinOp::Gt(p),
         hir::BinOp::Le => OwnedBinOp::Le,
         hir::BinOp::Ge => OwnedBinOp::Ge,
         hir::BinOp::And => OwnedBinOp::And,
         hir::BinOp::Or => OwnedBinOp::Or,
         hir::BinOp::Implies => OwnedBinOp::Implies,
-        hir::BinOp::WrappingAdd => OwnedBinOp::WrappingAdd,
-        hir::BinOp::WrappingSub => OwnedBinOp::WrappingSub,
-        hir::BinOp::WrappingMul => OwnedBinOp::WrappingMul,
-        hir::BinOp::WrappingDiv => OwnedBinOp::WrappingDiv,
     }
 }
 
@@ -2447,7 +2479,9 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
             }
         }
         OwnedExprKind::Binary(op, l, r) | OwnedExprKind::AssignOp(op, l, r) => {
-            h.update(&[14, *op as u8]);
+            let (tag, pf) = op.tag_and_postfix();
+            h.update(&[14, tag]);
+            h.update(&pf.to_le_bytes());
             w += hash_expr(h, file, *l);
             w += hash_expr(h, file, *r);
         }
@@ -4073,31 +4107,30 @@ fn dec_code_ctx(d: &mut Dec<'_>) -> Result<Vec<OwnedCodeCtxBinding>, String> {
     Ok(out)
 }
 
-fn enc_binop(op: OwnedBinOp) -> u8 {
-    op as u8
+fn enc_binop(e: &mut Enc, op: OwnedBinOp) {
+    let (tag, pf) = op.tag_and_postfix();
+    e.u8(tag);
+    e.u32(pf);
 }
 
-fn dec_binop(v: u8) -> Result<OwnedBinOp, String> {
+fn dec_binop(d: &mut Dec<'_>) -> Result<OwnedBinOp, String> {
+    let v = d.u8()?;
+    let pf = hir::OpPostfix::from_u32(d.u32()?);
     match v {
-        0 => Ok(OwnedBinOp::Concat),
-        1 => Ok(OwnedBinOp::Add),
-        2 => Ok(OwnedBinOp::Sub),
-        3 => Ok(OwnedBinOp::Mul),
-        4 => Ok(OwnedBinOp::Div),
-        5 => Ok(OwnedBinOp::Rem),
+        1 => Ok(OwnedBinOp::Add(pf)),
+        2 => Ok(OwnedBinOp::Sub(pf)),
+        3 => Ok(OwnedBinOp::Mul(pf)),
+        4 => Ok(OwnedBinOp::Div(pf)),
+        5 => Ok(OwnedBinOp::Rem(pf)),
         6 => Ok(OwnedBinOp::Eq),
         7 => Ok(OwnedBinOp::Ne),
-        8 => Ok(OwnedBinOp::Lt),
-        9 => Ok(OwnedBinOp::Gt),
+        8 => Ok(OwnedBinOp::Lt(pf)),
+        9 => Ok(OwnedBinOp::Gt(pf)),
         10 => Ok(OwnedBinOp::Le),
         11 => Ok(OwnedBinOp::Ge),
         12 => Ok(OwnedBinOp::And),
         13 => Ok(OwnedBinOp::Or),
         14 => Ok(OwnedBinOp::Implies),
-        15 => Ok(OwnedBinOp::WrappingAdd),
-        16 => Ok(OwnedBinOp::WrappingSub),
-        17 => Ok(OwnedBinOp::WrappingMul),
-        18 => Ok(OwnedBinOp::WrappingDiv),
         _ => Err(format!("invalid binop {v}")),
     }
 }
@@ -4211,7 +4244,7 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
         }
         OwnedExprKind::Binary(op, l, r) => {
             e.u8(17);
-            e.u8(enc_binop(*op));
+            enc_binop(e, *op);
             e.u32(l.0);
             e.u32(r.0);
         }
@@ -4293,7 +4326,7 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
         }
         OwnedExprKind::AssignOp(op, l, r) => {
             e.u8(31);
-            e.u8(enc_binop(*op));
+            enc_binop(e, *op);
             e.u32(l.0);
             e.u32(r.0);
         }
@@ -4715,7 +4748,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         15 => OwnedExprKind::NFApplication(OwnedExprId(d.u32()?), dec_args(d)?),
         16 => OwnedExprKind::Index(OwnedExprId(d.u32()?), dec_args(d)?),
         17 => OwnedExprKind::Binary(
-            dec_binop(d.u8()?)?,
+            dec_binop(d)?,
             OwnedExprId(d.u32()?),
             OwnedExprId(d.u32()?),
         ),
@@ -4765,7 +4798,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         29 => OwnedExprKind::Semi(OwnedExprId(d.u32()?)),
         30 => OwnedExprKind::Assign(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
         31 => OwnedExprKind::AssignOp(
-            dec_binop(d.u8()?)?,
+            dec_binop(d)?,
             OwnedExprId(d.u32()?),
             OwnedExprId(d.u32()?),
         ),

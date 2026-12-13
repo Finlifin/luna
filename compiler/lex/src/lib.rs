@@ -8,7 +8,7 @@ pub use error::{LexError, LexResult};
 pub use lexer::Lexer;
 use rustc_span::BytePos;
 pub use symbol::Symbol;
-pub use token::{Index, Token, TokenKind};
+pub use token::{Index, OpPostfix, Token, TokenKind};
 
 /// Lex `src` into tokens, an index-to-symbol map, and errors.
 ///

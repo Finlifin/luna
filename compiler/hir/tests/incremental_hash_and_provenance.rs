@@ -223,7 +223,7 @@ fn build_fn_package<'hir>(
     });
     let body_expr = arena.alloc_expr(Expr {
         hir_id: HirId::new(owner, ItemLocalId::new(14 + local_id_offset)),
-        kind: ExprKind::Binary(BinOp::Add, lhs, rhs),
+        kind: ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), lhs, rhs),
         span: span(60 + span_offset, 78 + span_offset),
     });
 

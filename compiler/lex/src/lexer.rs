@@ -1,5 +1,5 @@
 use super::error::{LexError, LexResult};
-use super::token::{Index, Token, TokenKind};
+use super::token::{Index, OpPostfix, Token, TokenKind};
 use rustc_span::BytePos;
 
 /// Check if a character can be the start of an identifier
@@ -182,90 +182,53 @@ impl<'a> Lexer<'a> {
             '\'' => self.recognize_quote_or_char_or_macro(start),
             '0'..='9' => self.recognize_number(start),
 
-            // Operators with potential combinations
+            // Separated binary operators (< > + - * / %) with optional 0..=4 char postfix
             '+' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '+')? {
+                    return Ok(tok);
+                }
                 match self.current_char() {
                     Some('=') => {
                         self.advance();
                         Ok(Token::new(TokenKind::PlusEq, start, self.cursor))
                     }
-                    Some('%') => {
-                        self.advance();
-                        if let Some('=') = self.current_char() {
-                            self.advance();
-                            Ok(Token::new(TokenKind::PlusPercentEq, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::PlusPercent, start, self.cursor))
-                        }
-                    }
-                    Some('+') => {
-                        self.advance();
-                        Ok(Token::new(TokenKind::PlusPlus, start, self.cursor))
-                    }
-                    _ => {
-                        if self.is_separated(start) {
-                            Ok(Token::new(TokenKind::SeparatedPlus, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::Plus, start, self.cursor))
-                        }
-                    }
+                    _ => Ok(Token::new(TokenKind::Plus, start, self.cursor)),
                 }
             }
 
             '-' => {
                 self.advance();
+                // `--` line comments always take precedence over separated ops.
+                if self.current_char() == Some('-') {
+                    self.skip_line_comment();
+                    return self.next_token();
+                }
+                if let Some(tok) = self.try_lex_separated_op(start, '-')? {
+                    return Ok(tok);
+                }
                 match self.current_char() {
                     Some('=') => {
                         self.advance();
                         Ok(Token::new(TokenKind::MinusEq, start, self.cursor))
                     }
-                    Some('%') => {
-                        self.advance();
-                        if let Some('=') = self.current_char() {
-                            self.advance();
-                            Ok(Token::new(TokenKind::MinusPercentEq, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::MinusPercent, start, self.cursor))
-                        }
-                    }
                     Some('>') => {
                         self.advance();
                         Ok(Token::new(TokenKind::Arrow, start, self.cursor))
                     }
-                    Some('-') => {
-                        // Line comment
-                        self.skip_line_comment();
-                        self.next_token() // Recursively get next token
-                    }
-                    _ => {
-                        if self.is_separated(start) {
-                            Ok(Token::new(TokenKind::SeparatedMinus, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::Minus, start, self.cursor))
-                        }
-                    }
+                    _ => Ok(Token::new(TokenKind::Minus, start, self.cursor)),
                 }
             }
 
             '*' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '*')? {
+                    return Ok(tok);
+                }
                 match self.current_char() {
                     Some('=') => {
                         self.advance();
                         Ok(Token::new(TokenKind::StarEq, start, self.cursor))
-                    }
-                    Some('%') if self.peek_char() != Some('{') => {
-                        self.advance();
-                        if let Some('=') = self.current_char() {
-                            self.advance();
-                            Ok(Token::new(TokenKind::StarPercentEq, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::StarPercent, start, self.cursor))
-                        }
-                    }
-                    _ if self.is_separated(start) => {
-                        Ok(Token::new(TokenKind::SeparatedStar, start, self.cursor))
                     }
                     _ => Ok(Token::new(TokenKind::Star, start, self.cursor)),
                 }
@@ -273,22 +236,13 @@ impl<'a> Lexer<'a> {
 
             '/' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '/')? {
+                    return Ok(tok);
+                }
                 match self.current_char() {
                     Some('=') => {
                         self.advance();
                         Ok(Token::new(TokenKind::SlashEq, start, self.cursor))
-                    }
-                    Some('%') => {
-                        self.advance();
-                        if let Some('=') = self.current_char() {
-                            self.advance();
-                            Ok(Token::new(TokenKind::SlashPercentEq, start, self.cursor))
-                        } else {
-                            Ok(Token::new(TokenKind::SlashPercent, start, self.cursor))
-                        }
-                    }
-                    _ if self.is_separated(start) => {
-                        Ok(Token::new(TokenKind::SeparatedSlash, start, self.cursor))
                     }
                     _ => Ok(Token::new(TokenKind::Slash, start, self.cursor)),
                 }
@@ -296,11 +250,12 @@ impl<'a> Lexer<'a> {
 
             '%' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '%')? {
+                    return Ok(tok);
+                }
                 if let Some('=') = self.current_char() {
                     self.advance();
                     Ok(Token::new(TokenKind::PercentEq, start, self.cursor))
-                } else if self.is_separated(start) {
-                    Ok(Token::new(TokenKind::SeparatedPercent, start, self.cursor))
                 } else {
                     Ok(Token::new(TokenKind::Percent, start, self.cursor))
                 }
@@ -348,11 +303,12 @@ impl<'a> Lexer<'a> {
 
             '<' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '<')? {
+                    return Ok(tok);
+                }
                 if let Some('=') = self.current_char() {
                     self.advance();
                     Ok(Token::new(TokenKind::LtEq, start, self.cursor))
-                } else if self.is_separated(start) {
-                    Ok(Token::new(TokenKind::SeparatedLt, start, self.cursor))
                 } else {
                     Ok(Token::new(TokenKind::Lt, start, self.cursor))
                 }
@@ -360,11 +316,12 @@ impl<'a> Lexer<'a> {
 
             '>' => {
                 self.advance();
+                if let Some(tok) = self.try_lex_separated_op(start, '>')? {
+                    return Ok(tok);
+                }
                 if let Some('=') = self.current_char() {
                     self.advance();
                     Ok(Token::new(TokenKind::GtEq, start, self.cursor))
-                } else if self.is_separated(start) {
-                    Ok(Token::new(TokenKind::SeparatedGt, start, self.cursor))
                 } else {
                     Ok(Token::new(TokenKind::Gt, start, self.cursor))
                 }
@@ -450,34 +407,97 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn is_separated(&self, start: Index) -> bool {
-        let has_space_before = if start > 0 {
-            // 正确处理UTF-8：从字节位置向前查找前一个字符
-            // 找到最后一个有效UTF-8字符的开始位置
-            let mut char_start = start;
-            while char_start > 0 {
-                char_start -= 1;
-                if self.src.is_char_boundary(char_start) {
-                    break;
-                }
+    fn has_space_before(&self, start: Index) -> bool {
+        if start == 0 {
+            return false;
+        }
+        let mut char_start = start;
+        while char_start > 0 {
+            char_start -= 1;
+            if self.src.is_char_boundary(char_start) {
+                break;
             }
-            if char_start < start {
-                self.src[char_start..start]
-                    .chars()
-                    .next()
-                    .map(|c| c.is_whitespace())
-                    .unwrap_or(false)
-            } else {
-                false
-            }
+        }
+        if char_start < start {
+            self.src[char_start..start]
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace())
+                .unwrap_or(false)
         } else {
             false
+        }
+    }
+
+    /// Try to lex a whitespace-separated binary operator (`< > + - * / %`) with
+    /// 0..=4 postfix characters drawn from `<>-+/*%^&!#.|`.
+    ///
+    /// Called immediately after consuming the leading `head` character at `start`.
+    /// Leaves the cursor unchanged and returns `Ok(None)` when not separated or
+    /// when reserved tokens (`->`, `--`) take precedence.
+    fn try_lex_separated_op(&mut self, start: Index, head: char) -> LexResult<Option<Token>> {
+        if !self.has_space_before(start) {
+            return Ok(None);
+        }
+
+        // Scan consecutive valid postfix characters without advancing yet.
+        let mut scan = self.remaining;
+        let mut postfix_len = 0usize;
+        while let Some(c) = scan.chars().next() {
+            if OpPostfix::is_postfix_char(c) {
+                postfix_len += 1;
+                scan = &scan[1..];
+            } else {
+                break;
+            }
+        }
+
+        // Must be followed by whitespace to qualify as a separated operator.
+        let has_space_after = scan.chars().next().is_some_and(|c| c.is_whitespace());
+        if !has_space_after {
+            return Ok(None);
+        }
+
+        if postfix_len > OpPostfix::MAX_LEN {
+            // Advance past the entire invalid operator so recovery starts after it.
+            let total_len = (1 + postfix_len) as u32;
+            for _ in 0..postfix_len {
+                self.advance();
+            }
+            return Err(LexError::InvalidOperatorPostfix {
+                start: start as u32,
+                len: total_len,
+                message: format!(
+                    "operator `{}` has {postfix_len} postfix characters (maximum is {})",
+                    &self.src[start..self.cursor],
+                    OpPostfix::MAX_LEN,
+                ),
+            });
+        }
+
+        let postfix_str = &self.remaining[..postfix_len];
+
+        // `->` always takes precedence as `TokenKind::Arrow`, never `SeparatedMinus(">")`.
+        if head == '-' && postfix_str == ">" {
+            return Ok(None);
+        }
+
+        let postfix = OpPostfix::from_str(postfix_str).expect("validated postfix chars and len");
+        for _ in 0..postfix_len {
+            self.advance();
+        }
+
+        let kind = match head {
+            '+' => TokenKind::SeparatedPlus(postfix),
+            '-' => TokenKind::SeparatedMinus(postfix),
+            '*' => TokenKind::SeparatedStar(postfix),
+            '/' => TokenKind::SeparatedSlash(postfix),
+            '%' => TokenKind::SeparatedPercent(postfix),
+            '<' => TokenKind::SeparatedLt(postfix),
+            '>' => TokenKind::SeparatedGt(postfix),
+            _ => unreachable!("invalid separated operator head"),
         };
-        let has_space_after = self
-            .current_char()
-            .map(|c| c.is_whitespace())
-            .unwrap_or(false);
-        has_space_before && has_space_after
+        Ok(Some(Token::new(kind, start, self.cursor)))
     }
 
     fn recognize_string(&mut self, start: Index) -> LexResult<Token> {
@@ -588,23 +608,15 @@ impl<'a> Lexer<'a> {
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
                     | TokenKind::PercentEq
-                    | TokenKind::PlusPercentEq
-                    | TokenKind::MinusPercentEq
-                    | TokenKind::StarPercentEq
-                    | TokenKind::SlashPercentEq
-                    | TokenKind::SeparatedPlus
-                    | TokenKind::SeparatedMinus
-                    | TokenKind::SeparatedStar
-                    | TokenKind::SeparatedSlash
-                    | TokenKind::SeparatedPercent
-                    | TokenKind::PlusPercent
-                    | TokenKind::MinusPercent
-                    | TokenKind::StarPercent
-                    | TokenKind::SlashPercent
+                    | TokenKind::SeparatedPlus(_)
+                    | TokenKind::SeparatedMinus(_)
+                    | TokenKind::SeparatedStar(_)
+                    | TokenKind::SeparatedSlash(_)
+                    | TokenKind::SeparatedPercent(_)
                     | TokenKind::EqEq
                     | TokenKind::BangEq
-                    | TokenKind::SeparatedLt
-                    | TokenKind::SeparatedGt
+                    | TokenKind::SeparatedLt(_)
+                    | TokenKind::SeparatedGt(_)
                     | TokenKind::LtEq
                     | TokenKind::GtEq
             )

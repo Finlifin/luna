@@ -13,6 +13,7 @@ pub const LEX_INVALID_NUMBER: u32 = LEX_ERROR_BASE + 6;
 pub const LEX_UNEXPECTED_CHAR: u32 = LEX_ERROR_BASE + 7;
 pub const LEX_EMPTY_CHAR: u32 = LEX_ERROR_BASE + 8;
 pub const LEX_INVALID_CHAR: u32 = LEX_ERROR_BASE + 9;
+pub const LEX_INVALID_OPERATOR_POSTFIX: u32 = LEX_ERROR_BASE + 10;
 
 /// Lexer error types
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,12 @@ pub enum LexError {
     EmptyChar { start: u32, message: String },
     /// Character literal containing more than one Unicode scalar
     InvalidChar { start: u32, message: String },
+    /// Separated binary operator with an invalid or overly long postfix (> 4 chars)
+    InvalidOperatorPostfix {
+        start: u32,
+        len: u32,
+        message: String,
+    },
 }
 
 impl LexError {
@@ -57,6 +64,7 @@ impl LexError {
             LexError::UnexpectedChar { message, .. } => message,
             LexError::EmptyChar { message, .. } => message,
             LexError::InvalidChar { message, .. } => message,
+            LexError::InvalidOperatorPostfix { message, .. } => message,
         }
     }
 
@@ -71,6 +79,7 @@ impl LexError {
             LexError::UnexpectedChar { position, .. } => *position,
             LexError::EmptyChar { start, .. } => *start,
             LexError::InvalidChar { start, .. } => *start,
+            LexError::InvalidOperatorPostfix { start, .. } => *start,
         }
     }
 
@@ -88,6 +97,7 @@ impl LexError {
             LexError::UnexpectedChar { char, .. } => start + char.len_utf8() as u32,
             LexError::UnterminatedComment { .. } => start + 2,
             LexError::UnterminatedMacro { .. } => start + 2,
+            LexError::InvalidOperatorPostfix { len, .. } => start + (*len).max(1),
         };
         Span::new(BytePos(base_pos.0 + start), BytePos(base_pos.0 + end))
     }
@@ -113,6 +123,7 @@ impl FlurryError for LexError {
             LexError::UnexpectedChar { .. } => LEX_UNEXPECTED_CHAR,
             LexError::EmptyChar { .. } => LEX_EMPTY_CHAR,
             LexError::InvalidChar { .. } => LEX_INVALID_CHAR,
+            LexError::InvalidOperatorPostfix { .. } => LEX_INVALID_OPERATOR_POSTFIX,
         }
     }
 
@@ -127,6 +138,7 @@ impl FlurryError for LexError {
             LexError::UnexpectedChar { .. } => "unexpected_char",
             LexError::EmptyChar { .. } => "empty_char",
             LexError::InvalidChar { .. } => "invalid_char",
+            LexError::InvalidOperatorPostfix { .. } => "invalid_operator_postfix",
         }
     }
 
@@ -282,6 +294,18 @@ impl FlurryError for LexError {
                     .with_primary_span(span)
                     .with_error_label(span, "this `'{` macro block was never closed".to_string())
                     .with_help("Add a matching `}` to close the `'{ ... }` block.".to_string())
+                    .emit(diag_ctx);
+            }
+            LexError::InvalidOperatorPostfix { message, .. } => {
+                diag_ctx
+                    .error(format!("invalid operator postfix: {message}"))
+                    .with_code(error_code)
+                    .with_primary_span(span)
+                    .with_error_label(span, "invalid operator postfix".to_string())
+                    .with_help(
+                        "Separated binary operators (`< > + - * / %`) accept at most 4 postfix characters from `<>-+/*%^&!#.|`."
+                            .to_string(),
+                    )
                     .emit(diag_ctx);
             }
         }

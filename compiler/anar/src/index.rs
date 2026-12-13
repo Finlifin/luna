@@ -3866,37 +3866,28 @@ fn classify_token(
         k if is_keyword_token(k) => Some((semantic_token_type::KEYWORD, 0)),
         TokenKind::Plus
         | TokenKind::PlusEq
-        | TokenKind::PlusPercent
-        | TokenKind::PlusPercentEq
-        | TokenKind::PlusPlus
-        | TokenKind::SeparatedPlus
+        | TokenKind::SeparatedPlus(_)
         | TokenKind::LtEq
-        | TokenKind::SeparatedLt
+        | TokenKind::SeparatedLt(_)
         | TokenKind::GtEq
-        | TokenKind::SeparatedGt
+        | TokenKind::SeparatedGt(_)
         | TokenKind::Bang
         | TokenKind::BangEq
         | TokenKind::Minus
         | TokenKind::Arrow
         | TokenKind::MinusEq
-        | TokenKind::MinusPercent
-        | TokenKind::MinusPercentEq
-        | TokenKind::SeparatedMinus
+        | TokenKind::SeparatedMinus(_)
         | TokenKind::ColonTilde
         | TokenKind::ColonMinus
         | TokenKind::Star
         | TokenKind::StarEq
-        | TokenKind::StarPercent
-        | TokenKind::StarPercentEq
-        | TokenKind::SeparatedStar
+        | TokenKind::SeparatedStar(_)
         | TokenKind::Slash
         | TokenKind::SlashEq
-        | TokenKind::SlashPercent
-        | TokenKind::SlashPercentEq
-        | TokenKind::SeparatedSlash
+        | TokenKind::SeparatedSlash(_)
         | TokenKind::Percent
         | TokenKind::PercentEq
-        | TokenKind::SeparatedPercent
+        | TokenKind::SeparatedPercent(_)
         | TokenKind::Eq
         | TokenKind::FatArrow
         | TokenKind::EqEq

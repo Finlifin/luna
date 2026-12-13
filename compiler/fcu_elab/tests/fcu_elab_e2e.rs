@@ -284,7 +284,7 @@ fn end_to_end_hir_generic_struct_trait_and_streaming_check_mode() {
             );
             let px = mk_expr(&arena, ow, 4, ExprKind::Projection(p1, id("x")));
             let py = mk_expr(&arena, ow, 5, ExprKind::Projection(p2, id("y")));
-            mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add, px, py))
+            mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), px, py))
         },
     );
     let impl_owner = pkg.alloc_owner_id();
@@ -452,8 +452,8 @@ fn end_to_end_hir_generic_struct_trait_and_streaming_check_mode() {
                     HirId::new(ow, ItemLocalId::new(2)),
                 ),
             );
-            let ab = mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add, a, b1));
-            mk_expr(&arena, ow, 7, ExprKind::Binary(BinOp::Add, ab, b2))
+            let ab = mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), a, b1));
+            mk_expr(&arena, ow, 7, ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), ab, b2))
         },
     );
 
@@ -1023,7 +1023,7 @@ fn direct_comptime_vm_const_and_normal_form_non_unfolding() {
         &arena,
         const_ow,
         4,
-        ExprKind::Binary(BinOp::Add, c_20, c_22),
+        ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), c_20, c_22),
     );
     let const_item = arena.alloc_item(Item {
         owner_id: const_ow,
@@ -1320,7 +1320,7 @@ fn match_plan_automata_and_cmtt_quote_splice() {
                     span: sp(3, 4),
                 }),
             );
-            let sum = mk_expr(&arena, ow, 4, ExprKind::Binary(BinOp::Add, l7, l5));
+            let sum = mk_expr(&arena, ow, 4, ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), l7, l5));
             mk_expr(&arena, ow, 5, ExprKind::CodeQuote(sum, Vec::new()))
         },
     );
@@ -1542,7 +1542,7 @@ fn threads_1_vs_threads_8_bit_identical_body_ir_summaries_and_diagnostics() {
                         guard: None,
                         otherwise: None,
                         ty: None,
-                        init: Some(mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add, n, k))),
+                        init: Some(mk_expr(&arena, ow, 6, ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), n, k))),
                         span: sp(4, 8),
                     });
                     let let_e = mk_expr(&arena, ow, 7, ExprKind::Let(let_decl));
@@ -1933,7 +1933,7 @@ fn dependent_default_parameter_references_earlier_param() {
         &arena,
         owner,
         15,
-        ExprKind::Binary(BinOp::Add, b_ref, d_ref),
+        ExprKind::Binary(BinOp::Add(hir::OpPostfix::EMPTY), b_ref, d_ref),
     );
     let body_id = BodyId::new(HirId::make_owner(owner));
     pkg.insert_body(

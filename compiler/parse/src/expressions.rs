@@ -113,22 +113,35 @@ impl Parser<'_> {
                             | TokenKind::Question
                             | TokenKind::Ampersand
                             | TokenKind::Percent
-                            | TokenKind::SeparatedPercent
-                            | TokenKind::SeparatedLt
+                            | TokenKind::SeparatedPercent(OpPostfix::EMPTY)
+                            | TokenKind::SeparatedLt(OpPostfix::EMPTY)
+                            | TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS)
                     ) || (token.kind == TokenKind::Lt && p.starts_contextual_code_type()))
                 {
                     break;
                 }
                 if option.stop_at_pattern_gt
-                    && matches!(token.kind, TokenKind::Gt | TokenKind::SeparatedGt)
+                    && matches!(
+                        token.kind,
+                        TokenKind::Gt | TokenKind::SeparatedGt(OpPostfix::EMPTY)
+                    )
                 {
                     break;
                 }
                 if option.stop_at_pattern_context
-                    && (p.peek(&[TokenKind::Minus, TokenKind::Pipe])
-                        || p.peek(&[TokenKind::SeparatedMinus, TokenKind::Pipe])
+                    && (matches!(
+                        token.kind,
+                        TokenKind::SeparatedMinus(p)
+                            if p == OpPostfix::PIPE
+                                || (p.as_str().starts_with("|>")
+                                    && p.as_str()[1..].bytes().all(|b| b == b'>'))
+                    ) || p.peek(&[TokenKind::Minus, TokenKind::Pipe])
+                        || p.peek(&[TokenKind::SeparatedMinus(OpPostfix::EMPTY), TokenKind::Pipe])
                         || p.peek(&[TokenKind::Minus, TokenKind::PipeGt])
-                        || p.peek(&[TokenKind::SeparatedMinus, TokenKind::PipeGt]))
+                        || p.peek(&[
+                            TokenKind::SeparatedMinus(OpPostfix::EMPTY),
+                            TokenKind::PipeGt,
+                        ]))
                 {
                     break;
                 }
@@ -207,7 +220,8 @@ impl Parser<'_> {
                             }
                         }
                         let op_span = p.next_token_span();
-                        let op_str = token.kind.lexme().trim();
+                        let op_str_owned = token.kind.display_lexeme();
+                        let op_str = op_str_owned.trim();
                         // 消耗操作符标记
                         p.eat_tokens(1);
 
@@ -243,14 +257,21 @@ impl Parser<'_> {
                             node => node,
                         };
 
-                        // 创建二元操作符节点
-                        current_left = NodeBuilder::new(
+                        // 创建二元操作符节点（带后缀的 separated op 在第 3 槽存储打包后的 OpPostfix）
+                        let mut builder = NodeBuilder::new(
                             op_info.node_kind,
                             rustc_span::Span::new(expression_start, p.current_span().hi()),
                         )
                         .add_single_child(current_left)
-                        .add_single_child(right)
-                        .build(&mut p.ast);
+                        .add_single_child(right);
+                        if op_info.node_kind.is_postfix_binary() {
+                            let postfix = token
+                                .kind
+                                .separated_op_postfix()
+                                .unwrap_or(OpPostfix::EMPTY);
+                            builder = builder.add_single_child(postfix.to_u32());
+                        }
+                        current_left = builder.build(&mut p.ast);
 
                         p.check_expr_parenthesization(current_left);
                     }
@@ -288,12 +309,19 @@ impl Parser<'_> {
                     TokenKind::Pipe => {
                         if matches!(
                             self.tokens.get(idx + 1).map(|t| t.kind),
-                            Some(TokenKind::Minus | TokenKind::SeparatedMinus)
+                            Some(TokenKind::Minus | TokenKind::SeparatedMinus(OpPostfix::EMPTY))
                         ) {
                             return true;
                         }
                     }
-                    TokenKind::Minus | TokenKind::SeparatedMinus => {
+                    TokenKind::SeparatedMinus(p)
+                        if p == OpPostfix::PIPE
+                            || (p.as_str().starts_with("|>")
+                                && p.as_str()[1..].bytes().all(|b| b == b'>')) =>
+                    {
+                        return true;
+                    }
+                    TokenKind::Minus | TokenKind::SeparatedMinus(OpPostfix::EMPTY) => {
                         if matches!(
                             self.tokens.get(idx + 1).map(|t| t.kind),
                             Some(TokenKind::Pipe | TokenKind::PipeGt)
@@ -301,7 +329,9 @@ impl Parser<'_> {
                             return true;
                         }
                     }
-                    TokenKind::Gt | TokenKind::SeparatedGt | TokenKind::PipeGt => return false,
+                    TokenKind::Gt | TokenKind::SeparatedGt(OpPostfix::EMPTY) | TokenKind::PipeGt => {
+                        return false;
+                    }
                     TokenKind::Semi | TokenKind::Eof => return false,
                     _ => {}
                 }
@@ -329,11 +359,27 @@ impl Parser<'_> {
                     brace_depth -= 1;
                 }
                 TokenKind::Lt => angle_depth += 1,
-                TokenKind::SeparatedLt if self.starts_contextual_code_type_at(idx, depth + 1) => {
+                TokenKind::SeparatedLt(OpPostfix::EMPTY)
+                    if self.starts_contextual_code_type_at(idx, depth + 1) =>
+                {
                     angle_depth += 1;
                 }
-                TokenKind::Gt | TokenKind::SeparatedGt | TokenKind::PipeGt => {
+                TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS) => {
+                    angle_depth += 1;
+                }
+                TokenKind::Gt | TokenKind::SeparatedGt(OpPostfix::EMPTY) | TokenKind::PipeGt => {
                     angle_depth = angle_depth.saturating_sub(1);
+                }
+                TokenKind::SeparatedMinus(p)
+                    if p.as_str().starts_with("|>")
+                        && p.as_str()[1..].bytes().all(|b| b == b'>') =>
+                {
+                    let gts = p.len() - 1;
+                    angle_depth = angle_depth.saturating_sub(gts);
+                }
+                TokenKind::SeparatedGt(p) if p.as_str().bytes().all(|b| b == b'>') => {
+                    let gts = 1 + p.len();
+                    angle_depth = angle_depth.saturating_sub(gts);
                 }
                 TokenKind::Eof => return false,
                 _ => {}
@@ -415,7 +461,11 @@ impl Parser<'_> {
                 TokenKind::If => p.try_if_statement(),
                 TokenKind::Quote => p.try_code_quote(),
                 TokenKind::Tilde => p.try_code_splice(),
-                TokenKind::Lt | TokenKind::SeparatedLt => p.try_contextual_expr_type(),
+                TokenKind::Lt
+                | TokenKind::SeparatedLt(OpPostfix::EMPTY)
+                | TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS) => {
+                    p.try_contextual_expr_type()
+                }
                 TokenKind::When => p.try_when_statement(),
                 TokenKind::LParen => p.try_unit_or_parenthesis_or_tuple(),
                 TokenKind::LBracket => p.try_list(),
@@ -436,10 +486,10 @@ impl Parser<'_> {
                 TokenKind::Hash => p.try_effect_qualified_type(option),
                 TokenKind::Bang => p.try_error_qualified_type(option),
                 TokenKind::Ampersand => p.try_reachability_type(option),
-                TokenKind::Percent | TokenKind::SeparatedPercent => {
+                TokenKind::Percent | TokenKind::SeparatedPercent(OpPostfix::EMPTY) => {
                     p.try_closure_qualified_type(option)
                 }
-                TokenKind::Minus | TokenKind::SeparatedMinus => {
+                TokenKind::Minus | TokenKind::SeparatedMinus(OpPostfix::EMPTY) => {
                     p.try_prefix_unary_expr(token.kind, NodeKind::Negative, 90, option)
                 }
                 TokenKind::Not => {
@@ -1408,7 +1458,10 @@ impl Parser<'_> {
     /// closure_qualified_type -> % (expr | { binding* }) expr
     fn try_closure_qualified_type(&mut self, option: ExprOption) -> ParseResult {
         let prefix = self.peek_next_token().kind;
-        if !matches!(prefix, TokenKind::Percent | TokenKind::SeparatedPercent) {
+        if !matches!(
+            prefix,
+            TokenKind::Percent | TokenKind::SeparatedPercent(OpPostfix::EMPTY)
+        ) {
             return Ok(0);
         }
         self.scoped_with_expected_prefix(&[prefix], |p| {

@@ -66,7 +66,6 @@ const BINDINGS: &str = "Compiler binding overrides:
   --range-full-type, --range-from-type, --range-to-type,
   --range-to-inclusive-type, --range-type, --range-inclusive-type,
   --range-end-type, --range-pattern-protocol, --stable-range-pattern-protocol,
-  --concat-protocol, --comptime-concat-protocol,
   --concat-pattern-protocol, --stable-concat-pattern-protocol,
   --map-pattern-protocol, --stable-map-pattern-protocol,
   --struct-pattern-protocol, --stable-struct-pattern-protocol,
@@ -78,14 +77,15 @@ const BINDINGS: &str = "Compiler binding overrides:
   --variadic-collector-protocol, --try-variadic-collector-protocol,
   --extended-variadic-collector-protocol,
   --add-protocol, --sub-protocol, --mul-protocol, --div-protocol,
-  --rem-protocol, --neg-protocol, --not-protocol,
+  --rem-protocol, --lt-protocol, --gt-protocol, --neg-protocol, --not-protocol,
   --add-assign-protocol, --sub-assign-protocol, --mul-assign-protocol,
   --div-assign-protocol, --rem-assign-protocol,
   --comptime-add-assign-protocol, --comptime-sub-assign-protocol,
   --comptime-mul-assign-protocol, --comptime-div-assign-protocol,
   --comptime-rem-assign-protocol
   --comptime-add-protocol, --comptime-sub-protocol, --comptime-mul-protocol,
-  --comptime-div-protocol, --comptime-rem-protocol, --comptime-neg-protocol,
+  --comptime-div-protocol, --comptime-rem-protocol, --comptime-lt-protocol,
+  --comptime-gt-protocol, --comptime-neg-protocol,
   --comptime-not-protocol <source-selector>
 Selectors use dotted source paths. Availability depends on the selected
 pipeline. Normal applications obtain bindings from --sysroot.

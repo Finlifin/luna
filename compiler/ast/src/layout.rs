@@ -38,7 +38,8 @@ impl NodeType {
             | DoubleWithMultiChildren
             | TypeDefChildren
             | TypeAliasChildren
-            | DeriveDefChildren => 3,
+            | DeriveDefChildren
+            | PostfixBinaryChildren => 3,
             QuadrupleChildren
             | TripleWithMultiChildren
             | TraitDefChildren
@@ -169,7 +170,10 @@ impl Ast {
             let node = index as NodeIndex;
             let lists = kind.node_type().list_slots();
             for (slot, &target) in self.get_children(node).iter().enumerate() {
-                if *kind == NodeKind::Id || (*kind == NodeKind::FnType && slot == 0) {
+                if *kind == NodeKind::Id
+                    || (*kind == NodeKind::FnType && slot == 0)
+                    || (kind.is_postfix_binary() && slot == 2)
+                {
                     continue;
                 }
                 if lists.contains(&slot) {
@@ -220,7 +224,7 @@ impl Ast {
         let lists = kind.node_type().list_slots();
         let mut out = Vec::new();
         for (slot, &target) in self.get_children(node).iter().enumerate() {
-            if kind == NodeKind::FnType && slot == 0 {
+            if (kind == NodeKind::FnType && slot == 0) || (kind.is_postfix_binary() && slot == 2) {
                 continue;
             }
             if lists.contains(&slot) {

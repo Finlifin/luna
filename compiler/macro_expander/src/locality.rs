@@ -364,7 +364,7 @@ impl MacroFingerprint {
             ) {
                 continue;
             }
-            def_hasher.update_u32(tok.kind as u32);
+            def_hasher.update_u64(tok.kind.hash_tag());
             let slice = def_source.get(tok.from..tok.to).unwrap_or("");
             def_hasher.update_str(slice);
         }

@@ -103,7 +103,7 @@ let y = $with_suffix 42u64;
         expanded
             .tokens
             .iter()
-            .any(|t| t.kind == TokenKind::SeparatedPlus)
+            .any(|t| t.kind == TokenKind::SeparatedPlus(lex::OpPostfix::EMPTY))
     );
 }
 

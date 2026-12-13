@@ -490,6 +490,23 @@ fn hash_subtree(ast: &Ast, node: NodeIndex, src: &str, hasher: &mut Sha256) {
                 hash_list_slot(ast, params_list, src, hasher);
             }
         }
+        NodeKind::PostfixAdd
+        | NodeKind::PostfixSub
+        | NodeKind::PostfixMul
+        | NodeKind::PostfixDiv
+        | NodeKind::PostfixRem
+        | NodeKind::PostfixLt
+        | NodeKind::PostfixGt => {
+            if let Some(&lhs) = children.first() {
+                hash_subtree(ast, lhs, src, hasher);
+            }
+            if let Some(&rhs) = children.get(1) {
+                hash_subtree(ast, rhs, src, hasher);
+            }
+            if let Some(&postfix_bits) = children.get(2) {
+                hasher.update_u32(postfix_bits);
+            }
+        }
         _ => {
             let list_slots = kind.node_type().list_slots();
             hasher.update_u64(children.len() as u64);

@@ -1053,7 +1053,7 @@ where
     quote a: lift *A,
 {}
 
-impl Concat<.Rhs = str> for String<.A = A, .allocator = a>
+impl Add<.Rhs = str, .postfix = "+"> for String<.A = A, .allocator = a>
 where
     A: Type,
     requires A :- Allocator,
@@ -1061,7 +1061,7 @@ where
 {
     assoc Output: Type = !DecideAllocErr(a) String<.A = A, .allocator = a>;
 
-    fn concat(self, rhs: str) -> !DecideAllocErr(a) String<.A = A, .allocator = a> {
+    fn add(self, rhs: str) -> !DecideAllocErr(a) String<.A = A, .allocator = a> {
         var out = self;
         inline if Id<a> == Id<DefaultAllocator.default> {
             deliver_alloc<a>(out.push_str(rhs));

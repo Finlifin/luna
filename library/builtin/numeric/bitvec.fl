@@ -10,6 +10,7 @@
     (`1, 2, 4, 8, 16, 32, 64, 128`) provide the complete inherent & trait API.
 -}
 use bindings;
+use control.runtime_panic;
 use mem.array.Array;
 use mem.raw;
 use numeric.comparison.Eq;
@@ -50,6 +51,7 @@ use protocols.iterator.{
     StepIterator,
     emit_item,
 };
+use protocols.ops.{Gt, Lt};
 use protocols.resources.{Clone, Copy};
 use range.Range;
 use types.tuple.Tuple;
@@ -1136,4 +1138,260 @@ impl BitVec<128> {
     {
         unsafe { raw.transmute(self, Array<E, N>) }
     }
+}
+
+-- ── BitVec Shift & Rotate Protocol Implementations ──────────────────────────
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<1> {
+    assoc Output: Type = BitVec<1>;
+    fn lt(self, rhs: u32) -> BitVec<1> {
+        if rhs >= 1u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<1> {
+    assoc Output: Type = BitVec<1>;
+    fn gt(self, rhs: u32) -> BitVec<1> {
+        if rhs >= 1u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<1> {
+    assoc Output: Type = BitVec<1>;
+    fn lt(self, _rhs: u32) -> BitVec<1> { self }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<1> {
+    assoc Output: Type = BitVec<1>;
+    fn gt(self, _rhs: u32) -> BitVec<1> { self }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    fn lt(self, rhs: u32) -> BitVec<2> {
+        if rhs >= 2u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            math_ext.wrapping_shl(self.as(u8), rhs)'bitvec[0..2]
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    fn gt(self, rhs: u32) -> BitVec<2> {
+        if rhs >= 2u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            math_ext.wrapping_shr(self.as(u8), rhs)'bitvec[0..2]
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    fn lt(self, rhs: u32) -> BitVec<2> {
+        let s: u32 = rhs % 2u32;
+        if s == 0u32 {
+            self
+        } else {
+            let v = self.as(u8);
+            math_ext.wrapping_shl(v, s)'bitvec[0..2] or math_ext.wrapping_shr(v, 2u32 - s)'bitvec[0..2]
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<2> {
+    assoc Output: Type = BitVec<2>;
+    fn gt(self, rhs: u32) -> BitVec<2> {
+        let s: u32 = rhs % 2u32;
+        if s == 0u32 {
+            self
+        } else {
+            let v = self.as(u8);
+            math_ext.wrapping_shr(v, s)'bitvec[0..2] or math_ext.wrapping_shl(v, 2u32 - s)'bitvec[0..2]
+        }
+    }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn lt(self, rhs: u32) -> BitVec<4> {
+        if rhs >= 4u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn gt(self, rhs: u32) -> BitVec<4> {
+        if rhs >= 4u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn lt(self, rhs: u32) -> BitVec<4> {
+        let s: u32 = rhs % 4u32;
+        if s == 0u32 { self } else { self.shl(s) or self.shr(4u32 - s) }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<4> {
+    assoc Output: Type = BitVec<4>;
+    fn gt(self, rhs: u32) -> BitVec<4> {
+        let s: u32 = rhs % 4u32;
+        if s == 0u32 { self } else { self.shr(s) or self.shl(4u32 - s) }
+    }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<8> {
+    assoc Output: Type = BitVec<8>;
+    fn lt(self, rhs: u32) -> BitVec<8> {
+        if rhs >= 8u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<8> {
+    assoc Output: Type = BitVec<8>;
+    fn gt(self, rhs: u32) -> BitVec<8> {
+        if rhs >= 8u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<8> {
+    assoc Output: Type = BitVec<8>;
+    fn lt(self, rhs: u32) -> BitVec<8> { self.rotl(rhs) }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<8> {
+    assoc Output: Type = BitVec<8>;
+    fn gt(self, rhs: u32) -> BitVec<8> { self.rotr(rhs) }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<16> {
+    assoc Output: Type = BitVec<16>;
+    fn lt(self, rhs: u32) -> BitVec<16> {
+        if rhs >= 16u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<16> {
+    assoc Output: Type = BitVec<16>;
+    fn gt(self, rhs: u32) -> BitVec<16> {
+        if rhs >= 16u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<16> {
+    assoc Output: Type = BitVec<16>;
+    fn lt(self, rhs: u32) -> BitVec<16> { self.rotl(rhs) }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<16> {
+    assoc Output: Type = BitVec<16>;
+    fn gt(self, rhs: u32) -> BitVec<16> { self.rotr(rhs) }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<32> {
+    assoc Output: Type = BitVec<32>;
+    fn lt(self, rhs: u32) -> BitVec<32> {
+        if rhs >= 32u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<32> {
+    assoc Output: Type = BitVec<32>;
+    fn gt(self, rhs: u32) -> BitVec<32> {
+        if rhs >= 32u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<32> {
+    assoc Output: Type = BitVec<32>;
+    fn lt(self, rhs: u32) -> BitVec<32> { self.rotl(rhs) }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<32> {
+    assoc Output: Type = BitVec<32>;
+    fn gt(self, rhs: u32) -> BitVec<32> { self.rotr(rhs) }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<64> {
+    assoc Output: Type = BitVec<64>;
+    fn lt(self, rhs: u32) -> BitVec<64> {
+        if rhs >= 64u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<64> {
+    assoc Output: Type = BitVec<64>;
+    fn gt(self, rhs: u32) -> BitVec<64> {
+        if rhs >= 64u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<64> {
+    assoc Output: Type = BitVec<64>;
+    fn lt(self, rhs: u32) -> BitVec<64> { self.rotl(rhs) }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<64> {
+    assoc Output: Type = BitVec<64>;
+    fn gt(self, rhs: u32) -> BitVec<64> { self.rotr(rhs) }
+}
+
+impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<128> {
+    assoc Output: Type = BitVec<128>;
+    fn lt(self, rhs: u32) -> BitVec<128> {
+        if rhs >= 128u32 {
+            runtime_panic("attempt to shift left with overflow")
+        } else {
+            self.shl(rhs)
+        }
+    }
+}
+impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<128> {
+    assoc Output: Type = BitVec<128>;
+    fn gt(self, rhs: u32) -> BitVec<128> {
+        if rhs >= 128u32 {
+            runtime_panic("attempt to shift right with overflow")
+        } else {
+            self.shr(rhs)
+        }
+    }
+}
+impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<128> {
+    assoc Output: Type = BitVec<128>;
+    fn lt(self, rhs: u32) -> BitVec<128> { self.rotl(rhs) }
+}
+impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<128> {
+    assoc Output: Type = BitVec<128>;
+    fn gt(self, rhs: u32) -> BitVec<128> { self.rotr(rhs) }
 }

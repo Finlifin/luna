@@ -39,7 +39,7 @@ pub use body::{Body, BodyParam};
 pub use clause::{
     ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind, OutcomeCase, OutcomeExpr,
 };
-pub use common::{BinOp, BindingMode, Ident, Lit, LitKind, Path, Symbol, UnOp};
+pub use common::{BinOp, BindingMode, Ident, Lit, LitKind, OpPostfix, Path, Symbol, UnOp};
 pub use decl::LetDecl;
 pub use expr::{Block, CondictionArm, Expr, ExprKind, FieldExpr};
 pub use hash::{BodyTransparency, HirItemHash, hash_item, hash_package_items};

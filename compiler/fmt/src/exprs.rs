@@ -452,11 +452,13 @@ impl<'a> Formatter<'a> {
             | NodeKind::Mul
             | NodeKind::Div
             | NodeKind::Mod
-            | NodeKind::WrappingAdd
-            | NodeKind::WrappingSub
-            | NodeKind::WrappingMul
-            | NodeKind::WrappingDiv
-            | NodeKind::AddAdd
+            | NodeKind::PostfixAdd
+            | NodeKind::PostfixSub
+            | NodeKind::PostfixMul
+            | NodeKind::PostfixDiv
+            | NodeKind::PostfixRem
+            | NodeKind::PostfixLt
+            | NodeKind::PostfixGt
             | NodeKind::BoolEq
             | NodeKind::BoolNotEq
             | NodeKind::BoolAnd
@@ -818,11 +820,7 @@ impl<'a> Formatter<'a> {
             | NodeKind::SubAssign
             | NodeKind::MulAssign
             | NodeKind::DivAssign
-            | NodeKind::RemAssign
-            | NodeKind::WrappingAddAssign
-            | NodeKind::WrappingSubAssign
-            | NodeKind::WrappingMulAssign
-            | NodeKind::WrappingDivAssign => {
+            | NodeKind::RemAssign => {
                 let op_str = match kind {
                     NodeKind::Assign => "=",
                     NodeKind::AddAssign => "+=",
@@ -830,10 +828,6 @@ impl<'a> Formatter<'a> {
                     NodeKind::MulAssign => "*=",
                     NodeKind::DivAssign => "/=",
                     NodeKind::RemAssign => "%=",
-                    NodeKind::WrappingAddAssign => "+%=",
-                    NodeKind::WrappingSubAssign => "-%=",
-                    NodeKind::WrappingMulAssign => "*%=",
-                    NodeKind::WrappingDivAssign => "/%=",
                     _ => unreachable!("unexpected assignment kind: {kind:?}"),
                 };
                 let lhs_slot = slot.child_slot_from(self.parsed, slot.first, ch[0]);
@@ -1397,7 +1391,7 @@ impl<'a> Formatter<'a> {
         let lhs_slot = inner.child_slot_from(self.parsed, inner.first, lhs);
         let op_tok_idx = lhs_slot.last + 1;
         let op_byte = self.parsed.sig_tokens.get(op_tok_idx).map_or(0, |t| t.from);
-        let op_str = self.binary_op_str(kind, op_byte);
+        let op_str = self.binary_op_str(node, kind, op_byte);
         let rhs_slot = inner.child_slot_from(self.parsed, op_tok_idx + 1, rhs);
         let lhs_hi = self
             .parsed
@@ -1435,40 +1429,42 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    fn binary_op_str(&self, kind: NodeKind, op_byte: usize) -> &'static str {
+    fn binary_op_str(&self, node: NodeIndex, kind: NodeKind, op_byte: usize) -> String {
         match kind {
-            NodeKind::Add => "+",
-            NodeKind::Sub => "-",
-            NodeKind::Mul => "*",
-            NodeKind::Div => "/",
-            NodeKind::Mod => "%",
-            NodeKind::WrappingAdd => "+%",
-            NodeKind::WrappingSub => "-%",
-            NodeKind::WrappingMul => "*%",
-            NodeKind::WrappingDiv => "/%",
-            NodeKind::AddAdd => "++",
-            NodeKind::BoolEq => "==",
-            NodeKind::BoolNotEq => "!=",
-            NodeKind::BoolAnd => "and",
-            NodeKind::BoolOr => "or",
-            NodeKind::BoolGt => ">",
-            NodeKind::BoolGtEq => ">=",
-            NodeKind::BoolLt => "<",
-            NodeKind::BoolLtEq => "<=",
-            NodeKind::BoolImplies => "==>",
-            NodeKind::BoolMatches => "matches",
-            NodeKind::Arrow => "->",
-            NodeKind::TypedWith => ":",
-            NodeKind::Subtype => "<:",
+            NodeKind::Add => "+".to_string(),
+            NodeKind::Sub => "-".to_string(),
+            NodeKind::Mul => "*".to_string(),
+            NodeKind::Div => "/".to_string(),
+            NodeKind::Mod => "%".to_string(),
+            NodeKind::PostfixAdd => format!("+{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixSub => format!("-{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixMul => format!("*{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixDiv => format!("/{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixRem => format!("%{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixLt => format!("<{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::PostfixGt => format!(">{}", self.parsed.ast.decode_op_postfix(node)),
+            NodeKind::BoolEq => "==".to_string(),
+            NodeKind::BoolNotEq => "!=".to_string(),
+            NodeKind::BoolAnd => "and".to_string(),
+            NodeKind::BoolOr => "or".to_string(),
+            NodeKind::BoolGt => ">".to_string(),
+            NodeKind::BoolGtEq => ">=".to_string(),
+            NodeKind::BoolLt => "<".to_string(),
+            NodeKind::BoolLtEq => "<=".to_string(),
+            NodeKind::BoolImplies => "==>".to_string(),
+            NodeKind::BoolMatches => "matches".to_string(),
+            NodeKind::Arrow => "->".to_string(),
+            NodeKind::TypedWith => ":".to_string(),
+            NodeKind::Subtype => "<:".to_string(),
             NodeKind::TraitBound => {
                 if self.parsed.bridge.subtype_offsets.contains(&op_byte) {
-                    "<:"
+                    "<:".to_string()
                 } else {
-                    ":-"
+                    ":-".to_string()
                 }
             }
-            NodeKind::Pipe => "|",
-            NodeKind::PipePrepend => "|>",
+            NodeKind::Pipe => "|".to_string(),
+            NodeKind::PipePrepend => "|>".to_string(),
             _ => unreachable!("unexpected binary operator kind: {kind:?}"),
         }
     }
@@ -1648,21 +1644,29 @@ impl<'a> Formatter<'a> {
         let res_ty = ch[0];
         let bindings = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
 
-        let mut pipe_tok = slot.first + 1;
-        for idx in (slot.first + 1)..slot.last {
-            if self.parsed.sig_tokens[idx].kind == TokenKind::Pipe
-                && matches!(
-                    self.parsed.sig_tokens[idx + 1].kind,
-                    TokenKind::Minus | TokenKind::SeparatedMinus
-                )
-            {
-                pipe_tok = idx;
-                break;
+        let res_start = if self.parsed.sig_tokens[slot.first].kind
+            == TokenKind::SeparatedLt(ast::OpPostfix::PIPE_MINUS)
+        {
+            slot.first + 1
+        } else {
+            let mut pipe_tok = slot.first + 1;
+            for idx in (slot.first + 1)..slot.last {
+                if self.parsed.sig_tokens[idx].kind == TokenKind::Pipe
+                    && matches!(
+                        self.parsed.sig_tokens[idx + 1].kind,
+                        TokenKind::Minus | TokenKind::SeparatedMinus(ast::OpPostfix::EMPTY)
+                    )
+                {
+                    pipe_tok = idx;
+                    break;
+                }
             }
-        }
+            pipe_tok + 2
+        };
+        let pipe_tok = res_start.saturating_sub(2);
         let res_slot = TokenSlot::new(
-            (pipe_tok + 2).min(slot.last),
-            slot.last.saturating_sub(1).max(pipe_tok + 2),
+            res_start.min(slot.last),
+            slot.last.saturating_sub(1).max(res_start),
         );
         let res_doc = self.format_expr(res_ty, res_slot);
 
@@ -1713,7 +1717,16 @@ impl<'a> Formatter<'a> {
         }
 
         let mut b_docs = Vec::with_capacity(bindings.len());
-        let mut cursor = (subj_slot.last + 3).min(slot.last);
+        let mut cursor = if self
+            .parsed
+            .sig_tokens
+            .get(subj_slot.last + 1)
+            .is_some_and(|t| t.kind == TokenKind::SeparatedMinus(ast::OpPostfix::PIPE))
+        {
+            (subj_slot.last + 2).min(slot.last)
+        } else {
+            (subj_slot.last + 3).min(slot.last)
+        };
         let b_bound = TokenSlot::new(cursor, slot.last.saturating_sub(1).max(cursor));
         for &b in bindings {
             let bs = b_bound.child_slot_from(self.parsed, cursor, b);
@@ -2809,13 +2822,14 @@ fn binary_prec(kind: NodeKind) -> i32 {
         | NodeKind::TraitBound
         | NodeKind::BoolMatches => 40,
         NodeKind::Arrow => 50,
-        NodeKind::Add | NodeKind::Sub | NodeKind::WrappingAdd | NodeKind::WrappingSub => 60,
+        NodeKind::PostfixLt | NodeKind::PostfixGt => 55,
+        NodeKind::Add | NodeKind::Sub | NodeKind::PostfixAdd | NodeKind::PostfixSub => 60,
         NodeKind::Mul
         | NodeKind::Div
         | NodeKind::Mod
-        | NodeKind::WrappingMul
-        | NodeKind::WrappingDiv
-        | NodeKind::AddAdd => 70,
+        | NodeKind::PostfixMul
+        | NodeKind::PostfixDiv
+        | NodeKind::PostfixRem => 70,
         NodeKind::Pipe => 80,
         _ => -1,
     }
@@ -2916,10 +2930,6 @@ fn requires_semi_in_single_line_block(kind: Option<NodeKind>) -> bool {
                 | NodeKind::MulAssign
                 | NodeKind::DivAssign
                 | NodeKind::RemAssign
-                | NodeKind::WrappingAddAssign
-                | NodeKind::WrappingSubAssign
-                | NodeKind::WrappingMulAssign
-                | NodeKind::WrappingDivAssign
                 | NodeKind::Asserts
                 | NodeKind::Assumes
                 | NodeKind::Axiom
