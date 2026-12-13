@@ -1,0 +1,62 @@
+use builtin.emit_item;
+use random_values.Seeded;
+use std.prelude.*;
+use testing.{Arbitrary, PropertyConfig, Shrink, TestErr}
+
+pub struct Failure where T {
+    seed: u64,
+    iteration: usize,
+    original: T,
+    minimal: T,
+    shrink_steps: usize,
+}
+
+pub fn check(comptime T: Type, property: %c fn(*T) -> bool, .config: PropertyConfig = PropertyConfig.DEFAULT) -> !TestErr ?Failure<T>
+where
+    .strategy: Symbol = .uniform,
+    requires T :- Clone + Arbitrary<strategy> + Shrink,
+    c: Type.vars.Closure,
+{
+    return error TestErr.InvalidConfig while config.iterations == 0usize;
+    let seed = config.seed.unwrap_or(0u64);
+    var rng = Seeded.new(seed);
+    for iteration in 0usize..config.iterations {
+        let sample = T.as(Arbitrary<strategy>).arbitrary(rng.ref, config.max_size_hint)!;
+        continue while property(sample.ref);
+        var budget = config.max_shrink_steps;
+        var best = T.as(Clone).clone(sample.ref);
+        while budget > 0usize {
+            var next: ?T = null;
+            var selected = false;
+            do {
+                let slot = next.ref;
+                let found = selected.ref;
+                let remaining = budget.ref;
+                best.shrink()# {
+                    emit_item(candidate) => {
+                        if not found.* and remaining.* > 0usize {
+                            remaining.* -= 1usize;
+                            if not property(candidate.ref) {
+                                slot.* = candidate;
+                                found.* = true;
+                            }
+                        }
+                    },
+                }
+            }
+            let smaller? = next else { break; }
+            best = smaller;
+        }
+        return Failure<T> { seed: seed, iteration: iteration, original: sample, minimal: best, shrink_steps: config.max_shrink_steps - budget }
+    }
+    null
+}
+
+pub fn config(
+    .iterations: usize = 100usize,
+    .max_shrink_steps: usize = 256usize,
+    .max_size_hint: usize = 64usize,
+    .seed: ?u64 = null,
+) -> PropertyConfig {
+    PropertyConfig { iterations: iterations, max_shrink_steps: max_shrink_steps, max_size_hint: max_size_hint, seed: seed }
+}
