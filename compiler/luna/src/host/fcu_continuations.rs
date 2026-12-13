@@ -28,7 +28,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 5;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 6;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -56,6 +56,7 @@ pub struct ContinuationTargetSpec {
     pub is_darwin: bool,
     pub is_darwin_or_bsd: bool,
     pub mmap_anon_flags: u64,
+    /// Nominal target page size for planning only. Generated code queries the running OS.
     pub guard_bytes: u64,
 }
 
@@ -420,13 +421,14 @@ struct RuntimeTypes {
     cont_ty: LlvmTypeId,
 }
 
-/// ZERO TLS globals: only two read-only platform constants!
+/// Read-only target constants. Page size is a runtime property.
 struct RuntimeGlobals {
     mmap_anon_flags: LlvmValId,
-    stack_guard_bytes: LlvmValId,
+
 }
 
 struct RuntimeExterns {
+    getpagesize_fn: LlvmFnId,
     malloc_fn: LlvmFnId,
     free_fn: LlvmFnId,
     mmap_fn: LlvmFnId,
@@ -710,7 +712,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         });
 
         let flags_c = sink.const_int(i32_ty, spec.mmap_anon_flags, false);
-        let guard_c = sink.const_int(i64_ty, spec.guard_bytes, false);
 
         // ZERO TLS globals: only read-only target constants!
         let g = RuntimeGlobals {
@@ -719,14 +720,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i32_ty,
                 flags_c,
             ),
-            stack_guard_bytes: sink.define_internal_const_global(
-                "flurry_stack_guard_bytes",
-                i64_ty,
-                guard_c,
-            ),
+
         };
 
         let ext = RuntimeExterns {
+            getpagesize_fn: sink.declare_external_fn("getpagesize", CallConv::C, &[], i32_ty),
             malloc_fn: sink.declare_external_fn("malloc", CallConv::C, &[i64_ty], ptr_ty),
             free_fn: sink.declare_external_fn("free", CallConv::C, &[ptr_ty], void_ty),
             mmap_fn: sink.declare_external_fn(
@@ -1122,9 +1120,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.position_at_end(unmap_bb);
             let next = self.sink.build_load_aligned(self.t.ptr_ty, head, 8, "next");
             self.sink.build_store_aligned(next, head_p, 8);
-            let guard =
-                self.sink
-                    .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+            let guard = self.stack_guard_bytes();
             let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
             let neg_guard = self
                 .sink
@@ -1758,6 +1754,49 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
     // ── 2. Target Initial Frame Layout ───────────────────────────────────────
 
+    fn stack_guard_bytes(&mut self) -> LlvmValId {
+        let page = self
+            .sink
+            .build_call(self.ext.getpagesize_fn, &[], self.t.i32_ty, "page_size");
+        self.sink.build_conv(
+            body_ir::UnaryConvOp::PrimitiveConvert,
+            page,
+            self.t.i64_ty,
+            "guard",
+        )
+    }
+
+    // Work in unsigned integers until both ends of the interval are checked.
+    // The saved image and the requested stack share the same aligned top.
+    fn stack_window(
+        &mut self,
+        base: LlvmValId,
+        bytes: LlvmValId,
+        required: LlvmValId,
+    ) -> (LlvmValId, LlvmValId) {
+        let addr = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
+        let end = self
+            .sink
+            .build_int_binop(IntegerOp::Add, addr, bytes, "end_i");
+        let mask = self.sink.const_int(self.t.i64_ty, (-16i64) as u64, true);
+        let top = self.sink.build_and(end, mask, "top_i");
+        let start_ok = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, top, addr, "in_range");
+        let usable = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, top, addr, "usable");
+        let size_ok = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, usable, required, "fits");
+        let null = self.sink.const_null(self.t.ptr_ty);
+        let nonnull = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, base, null, "has_slot");
+        let span_ok = self.sink.build_and(start_ok, size_ok, "span_ok");
+        (top, self.sink.build_and(nonnull, span_ok, "slot_ok"))
+    }
+
     fn emit_init_frame(&mut self) {
         let f = self.fns.init_frame;
         let bb = self.sink.append_block(f, "entry");
@@ -1766,10 +1805,19 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let bytes = self.sink.fn_param(f, 1);
         let entry_target = self.sink.fn_param(f, 2);
 
-        let end = self.sink.build_gep(self.t.i8_ty, base, &[bytes], "end");
-        let end_i = self.sink.build_ptr_to_int(end, self.t.i64_ty, "end_i");
-        let align_mask = self.sink.const_int(self.t.i64_ty, (-16i64) as u64, true);
-        let top_i = self.sink.build_and(end_i, align_mask, "top_i");
+        let frame_bytes = match self.spec.arch {
+            ContinuationTargetArch::X86_64 => 72,
+            ContinuationTargetArch::AArch64 => 176,
+        };
+        let frame_sz = self.sink.const_int(self.t.i64_ty, frame_bytes, false);
+        let (top_i, fits) = self.stack_window(base, bytes, frame_sz);
+        let write = self.sink.append_block(f, "write_frame");
+        let fail = self.sink.append_block(f, "invalid_slot");
+        self.sink.build_cond_br(fits, write, fail);
+        self.sink.position_at_end(fail);
+        let null = self.sink.const_null(self.t.ptr_ty);
+        self.sink.build_ret(null);
+        self.sink.position_at_end(write);
         let tramp_ptr = self.sink.fn_ptr_val(self.ext.ctx_trampoline_fn);
 
         match self.spec.arch {
@@ -1779,7 +1827,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 // [8..56): r15, r14, r13, r12=entry_target, rbx, rbp
                 // [56..64): ret addr = flurry_ctx_trampoline
                 // [64..72): dummy ret addr = null (maintains rsp % 16 == 8 on entry_target)
-                let frame_sz = self.sink.const_int(self.t.i64_ty, 72, false);
                 let sp_i = self
                     .sink
                     .build_int_binop(IntegerOp::Subtract, top_i, frame_sz, "sp_i");
@@ -1818,7 +1865,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             ContinuationTargetArch::AArch64 => {
                 // AAPCS64 frame: 176 bytes (16-byte aligned):
                 // [0]: x19 = entry_target, [88]: x30 = flurry_ctx_trampoline, [160]: fpcr = 0.
-                let frame_sz = self.sink.const_int(self.t.i64_ty, 176, false);
                 let sp_i = self
                     .sink
                     .build_int_binop(IntegerOp::Subtract, top_i, frame_sz, "sp_i");
@@ -1944,15 +1990,17 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         // Fresh mmap + mprotect(PROT_NONE) guard page
         self.sink.position_at_end(alloc_bb);
-        let guard =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+        let guard = self.stack_guard_bytes();
         let flags = self
             .sink
             .build_load_aligned(self.t.i32_ty, self.g.mmap_anon_flags, 4, "flags");
         let total = self
             .sink
             .build_int_binop(IntegerOp::Add, size, guard, "total");
+        let fits = self.sink.build_icmp(LlvmCmpPred::Ugt, total, size, "mapping_fits");
+        let mmap_bb = self.sink.append_block(f, "map_stack");
+        self.sink.build_cond_br(fits, mmap_bb, oom_bb);
+        self.sink.position_at_end(mmap_bb);
         let prot_rw = self.sink.const_int(self.t.i32_ty, 3, false);
         let neg_one32 = self.sink.const_int(self.t.i32_ty, (-1i32) as u64, true);
         let raw = self.sink.build_call(
@@ -2101,9 +2149,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret_void();
 
         self.sink.position_at_end(unmap_bb);
-        let guard =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, self.g.stack_guard_bytes, 8, "guard");
+        let guard = self.stack_guard_bytes();
         let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
         let neg_guard = self
             .sink
@@ -2442,8 +2488,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let check_owner_bb = self.sink.append_block(f, "check_owner");
         let step_parent_bb = self.sink.append_block(f, "step_parent");
         let save_bb = self.sink.append_block(f, "save");
-        let mark_c_bb = self.sink.append_block(f, "mark_c");
-        let store_bb = self.sink.append_block(f, "store_fields");
 
         let caller_ctx = self.sink.fn_param(f, 0);
         let handler_fn = self.sink.fn_param(f, 1);
@@ -2521,15 +2565,13 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let crossed = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, cur_c, start_c, "crossed");
-        self.sink.build_cond_br(crossed, mark_c_bb, store_bb);
-
-        self.sink.position_at_end(mark_c_bb);
+        // A resumed computation can leave C before suspending again. Only
+        // the current saved segment determines whether it may be abandoned.
         let cf_p = self.cont_field(cont, F_CROSSED_C, "cf_p");
         let one8 = self.sink.const_int(self.t.i8_ty, 1, false);
-        self.sink.build_store_aligned(one8, cf_p, 1);
-        self.sink.build_br(store_bb);
-
-        self.sink.position_at_end(store_bb);
+        let no_c = self.sink.const_int(self.t.i8_ty, 0, false);
+        let crossing = self.sink.build_select(crossed, one8, no_c, "saved_crossing");
+        self.sink.build_store_aligned(crossing, cf_p, 1);
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         let st_susp = self.sink.const_int(self.t.i32_ty, STATUS_SUSPENDED, false);
         self.sink.build_store_aligned(st_susp, status_p, 4);
@@ -2905,6 +2947,30 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret(fail1);
 
         self.sink.position_at_end(check_b_bb);
+        // A successful custom acquisition transfers ownership even if the
+        // descriptor is invalid. Return that slot through the original pool.
+        let actual_bytes =
+            self.sink
+                .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "actual_bytes");
+        let (_, enough) = self.stack_window(base, actual_bytes, requested_stack_bytes);
+        let frame_bb = self.sink.append_block(f, "init_frame");
+        let result_bb = self.sink.append_block(f, "check_result");
+        self.sink.build_cond_br(enough, frame_bb, oom_free_stack_bb);
+        self.sink.position_at_end(frame_bb);
+        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
+        let init_sp = self.sink.build_call(
+            self.fns.init_frame,
+            &[base, actual_bytes, cont_entry_ptr],
+            self.t.ptr_ty,
+            "init_sp",
+        );
+
+        let initialized = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, init_sp, null_p, "initialized");
+        self.sink
+            .build_cond_br(initialized, result_bb, oom_free_stack_bb);
+        self.sink.position_at_end(result_bb);
         let b_nz = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz");
@@ -2942,17 +3008,6 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let b_storage = self
             .sink
             .build_load_aligned(self.t.ptr_ty, b_storage_slot, 8, "b_storage");
-        let actual_bytes =
-            self.sink
-                .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "actual_bytes");
-        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
-        let init_sp = self.sink.build_call(
-            self.fns.init_frame,
-            &[base, actual_bytes, cont_entry_ptr],
-            self.t.ptr_ty,
-            "init_sp",
-        );
-
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         self.sink.build_store_aligned(init_sp, sp_p, 8);
         let base_p = self.cont_field(cont, F_STACK_BASE, "base_p");
