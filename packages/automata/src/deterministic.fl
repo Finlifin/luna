@@ -1,0 +1,117 @@
+use alphabet.{State, rank, scalar}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+pub struct Transition {
+    first: char,
+    last: char,
+    target: State,
+}
+
+derive Clone, Copy, Eq, Debug for Transition;
+
+-- The first row is the initial state. The table is total and row-major.
+pub struct Dfa
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bounds: Vec<u32, .A = A, .allocator = allocator>,
+    final_states: Vec<bool, .A = A, .allocator = allocator>,
+    table: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Dfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn empty(bounds: Vec<u32, .A = A, .allocator = alloc>) -> Self {
+        Self { bounds: bounds, final_states: Vec<bool, .A = A, .allocator = alloc>.new(), table: Vec<usize, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn start(*self) -> State = State { index: 0usize }
+    pub fn state_count(*self) -> usize = self.final_states.len();
+    pub fn column_count(*self) -> usize = self.bounds.len() - 1usize;
+    pub fn accepting(*self, state: State) -> ?bool = self.final_states.get(state.index);
+    fn target(*self, row: usize, column: usize) -> usize = self.table[row * self.column_count() + column].*;
+
+    pub fn transition(*self, state: State, column: usize) -> ?Transition {
+        return null while state.index >= self.state_count() or column >= self.column_count();
+        Transition {
+            first: scalar(self.bounds[column].*),
+            last: scalar(self.bounds[column + 1usize].* - 1u32),
+            target: State { index: self.target(state.index, column) },
+        }
+    }
+
+    pub fn step(*self, state: State, ch: char) -> ?State {
+        return null while state.index >= self.state_count();
+        let key = rank(ch);
+        var a = 0usize;
+        var b = self.column_count();
+        while b > a + 1usize {
+            let mid = a + (b - a) / 2usize;
+            if self.bounds[mid].* <= key {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        State { index: self.target(state.index, a) }
+    }
+
+    pub fn accepts(*self, input: str) -> bool {
+        var state = self.start();
+        var it = input.chars();
+        while it.next() is ch? do {
+            state = self.step(state, ch).unwrap();
+        }
+        self.accepting(state).unwrap()
+    }
+
+    fn equivalent(*self, i: usize, j: usize, groups: *Vec<usize, .A = A, .allocator = alloc>) -> bool {
+        return false while groups[i].* != groups[j].*;
+        for c in 0usize..self.column_count() {
+            return false while groups[self.target(i, c)].* != groups[self.target(j, c)].*;
+        }
+        true
+    }
+
+    -- Moore refinement. New groups are ordered by the first reachable member.
+    pub fn try_minimize(*self) -> !AllocErr Self {
+        var groups = Vec<usize, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.state_count() {
+            groups.try_push(if self.final_states[i].* { 1usize } else { 0usize })!;
+        }
+        var reps = Vec<usize, .A = A, .allocator = alloc>.new();
+        while true {
+            reps.clear();
+            var next = Vec<usize, .A = A, .allocator = alloc>.new();
+            var changed = false;
+            for i in 0usize..self.state_count() {
+                var j = 0usize;
+                while j < reps.len() and not self.equivalent(i, reps[j].*, groups.ref) {
+                    j += 1usize;
+                }
+                if j == reps.len() {
+                    reps.try_push(i)!;
+                }
+                next.try_push(j)!;
+                if j != groups[i].* {
+                    changed = true;
+                }
+            }
+            groups = next;
+            break while not changed;
+        }
+        var result = Self.empty(self.bounds.try_clone()!);
+        for g in 0usize..reps.len() {
+            let row = reps[g].*;
+            result.final_states.try_push(self.final_states[row].*)!;
+            for c in 0usize..self.column_count() {
+                result.table.try_push(groups[self.target(row, c)].*)!;
+            }
+        }
+        result
+    }
+
+    pub fn minimize(*self) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(self.try_minimize());
+}

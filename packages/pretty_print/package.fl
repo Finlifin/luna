@@ -1,0 +1,12 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "pretty_print",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Grouped, width-aware document layout and S-expression rendering",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        unicode_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../unicode_kit" },
+    },
+}

@@ -1,0 +1,69 @@
+use index_vec.{Idx, IndexVec}
+use plan.Allocation;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum RegErr {
+    EmptyInterval,
+    UnknownRegister,
+    PositionOverflow,
+    ScratchConflict,
+}
+
+derive Clone, Copy, Eq, Debug for RegErr;
+
+pub struct Interval {
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Interval;
+
+pub typealias VReg = Idx<Interval>;
+
+impl Interval {
+    pub pure fn new(start: usize, end: usize) -> !RegErr Self {
+        return error RegErr.EmptyInterval while end <= start;
+        Self { start: start, end: end }
+    }
+
+    pub pure fn start(self) -> usize = self.start;
+    pub pure fn end(self) -> usize = self.end;
+    pub pure fn overlaps(self, other: Self) -> bool = self.start < other.end and other.start < self.end;
+}
+
+pub struct Intervals
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: IndexVec<Interval, Interval, .A = A, .allocator = allocator>,
+}
+
+impl Intervals<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub pure fn new() -> Self = Self { rows: IndexVec<Interval, Interval, .A = A, .allocator = alloc>.new() }
+    pub fn len(*self) -> usize = self.rows.len();
+    pub fn get(*self, id: VReg) -> ?Interval = self.rows.get(id);
+    pub fn try_add(*self, span: Interval) -> !AllocErr VReg = self.rows.try_push(span);
+    pub fn add(*self, span: Interval) -> !DecideAllocErr(alloc) VReg = self.rows.push(span);
+
+    pub fn touch(*self, id: VReg, position: usize) -> !RegErr void {
+        let span? = self.rows.get_ref(id) else { return error RegErr.UnknownRegister; }
+        let end? = position.checked_add(1usize) else { return error RegErr.PositionOverflow; }
+        if position < span.start.* {
+            span.start.* = position;
+        }
+        if end > span.end.* {
+            span.end.* = end;
+        }
+    }
+
+    pub fn try_allocate(*self, registers: usize) -> !AllocErr Allocation<.A = A, .allocator = alloc> {
+        Allocation<.A = A, .allocator = alloc>.scan(self, registers)
+    }
+
+    pub fn allocate(*self, registers: usize) -> !DecideAllocErr(alloc) Allocation<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_allocate(registers))
+    }
+}

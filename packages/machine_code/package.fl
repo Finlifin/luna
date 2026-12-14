@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "machine_code",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "x86-64 integer instruction assembly, decoding and checked relative relocation.",
+    dependencies: { std: { namespace: "lang.flurry" }, binary_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../binary_kit" } },
+}

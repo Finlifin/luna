@@ -1,0 +1,17 @@
+use machine_code.Assembler;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let storage = Array<u8, 32>.from_repeat(0u8);
+    let out = Assembler.new(storage.as_slice());
+    out.assemble("mov rax, rdi\nadd rax, rsi\nret")! {
+        _ => return 1i32,
+    }
+    out.assemble("mov r9, rdi\nimul r9, rsi\nmov rax, r9\nret")! {
+        _ => return 2i32,
+    }
+    std.fs.write_slice("target/integer.bin", out.bytes())! {
+        _ => return 3i32,
+    }
+    0i32
+}

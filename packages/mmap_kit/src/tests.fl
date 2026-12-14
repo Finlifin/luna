@@ -1,0 +1,91 @@
+use mapping.{Access, MapErr, Mapping}
+use std.ffi.with_cstr;
+use std.fs.File;
+
+^attrs.abi(.c)
+fn memfd_create(name: *u8, flags: u32) -> i32;
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test anonymous_pages {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        expect(Mapping.anonymous(0usize) matches error MapErr.Empty);
+        let pages = Mapping.anonymous(4097usize)! {
+            _ => fail(),
+        }
+        expect(pages.view().get(4096usize) matches 0u8?);
+        let writable = pages.writable()! {
+            _ => fail(),
+        }
+        writable.fill(42u8);
+        let tail? = pages.view().slice(4096usize, 4097usize) else { fail() }
+        expect(tail.get(0usize) matches 42u8?);
+        expect(tail.get(1usize) matches null);
+        expect(pages.flush() matches error MapErr.NotShared);
+    }
+}
+
+test file_writeback {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        -- Private kernel file. The name only lives through memfd_create.
+        let fd = with_cstr("mmap-test", |p| unsafe { memfd_create(p, 0u32) })! {
+            _ => fail(),
+        }
+        if fd < 0i32 {
+            fail()
+        }
+
+        -- File takes the fresh descriptor once.
+        let file = unsafe { File.from_raw_fd(fd) }
+        file.set_len(8u64)! {
+            _ => fail(),
+        }
+
+        -- This test owns the only descriptor and never shrinks the file.
+        expect(unsafe { Mapping.file(file.ref, 0u64, 9usize) } matches error MapErr.OutsideFile);
+        expect(unsafe { Mapping.file(file.ref, 1u64, 1usize) } matches error MapErr.Unaligned);
+        do {
+            let shared = unsafe { Mapping.file(file.ref, 0u64, 8usize, .access = .shared_write) }! {
+                _ => fail(),
+            }
+            let data = shared.writable()! {
+                _ => fail(),
+            }
+            data.fill(75u8);
+            shared.flush()! {
+                _ => fail(),
+            };
+        }
+        let original = file.read_byte()! {
+            _ => fail(),
+        }
+        expect(original matches 75u8?);
+        do {
+            -- A private write must leave the descriptor contents alone.
+            let copy = unsafe { Mapping.file(file.ref, 0u64, 8usize, .access = .private_copy) }! {
+                _ => fail(),
+            }
+            let data = copy.writable()! {
+                _ => fail(),
+            }
+            data.fill(19u8);
+            expect(copy.view().get(0usize) matches 19u8?);
+            expect(copy.flush() matches error MapErr.NotShared);
+        }
+        let first = file.read_byte()! {
+            _ => fail(),
+        }
+        expect(first matches 75u8?);
+        let readonly = unsafe { Mapping.file(file.ref, 0u64, 8usize) }! {
+            _ => fail(),
+        }
+        expect(readonly.view().get(7usize) matches 75u8?);
+        expect(readonly.writable() matches error MapErr.ReadOnly);
+    }
+}

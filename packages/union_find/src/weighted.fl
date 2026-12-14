@@ -1,0 +1,81 @@
+use forest.UnionErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+struct PotentialNode {
+    parent: usize,
+    size: usize,
+
+    -- Potential of this node minus the potential of its parent.
+    offset: i128,
+}
+
+pub struct WeightedUnionFind
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<PotentialNode, .A = A, .allocator = allocator>,
+    groups: usize,
+}
+
+impl WeightedUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        var nodes = Vec<PotentialNode, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            nodes.try_push(PotentialNode { parent: i, size: 1usize, offset: 0i128 })!;
+        }
+        Self { nodes: nodes, groups: n }
+    }
+
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n));
+    pub fn len(*self) -> usize = self.nodes.len();
+    pub fn components(*self) -> usize = self.groups.*;
+
+    -- A simple path contains at most n - 1 signed 64-bit constraints.
+    -- Accumulate in i128 so reversing even i64.MIN is exact.
+    pub fn find(*self, i: usize) -> !UnionErr Tuple<usize, i128> {
+        return error UnionErr.UnknownElement while i >= self.len();
+        var cursor = i;
+        var sum = 0i128;
+        while self.nodes[cursor].parent.* != cursor {
+            let parent = self.nodes[cursor].parent.*;
+            self.nodes[cursor].offset.* += self.nodes[parent].offset.*;
+            self.nodes[cursor].parent.* = self.nodes[parent].parent.*;
+            sum += self.nodes[cursor].offset.*;
+            cursor = self.nodes[cursor].parent.*;
+        }
+        (cursor, sum)
+    }
+
+    pub fn difference(*self, a: usize, b: usize) -> !UnionErr ?i128 {
+        let (x, dx) = self.find(a)!;
+        let (y, dy) = self.find(b)!;
+        return null while x != y;
+        dy - dx
+    }
+
+    pub fn merge(*self, a: usize, b: usize, delta: i64) -> !UnionErr bool {
+        let (x, dx) = self.find(a)!;
+        let (y, dy) = self.find(b)!;
+        if x == y {
+            return error UnionErr.Contradiction while dy - dx != delta.as(i128);
+            return false;
+        }
+
+        -- p(y) - p(x) follows from p(b) - p(a) = delta.
+        let gap = delta.as(i128) + dx - dy;
+        if self.nodes[x].size.* >= self.nodes[y].size.* {
+            self.nodes[y].parent.* = x;
+            self.nodes[y].offset.* = gap;
+            self.nodes[x].size.* += self.nodes[y].size.*;
+        } else {
+            self.nodes[x].parent.* = y;
+            self.nodes[x].offset.* = -gap;
+            self.nodes[y].size.* += self.nodes[x].size.*;
+        }
+        self.groups.* -= 1usize;
+        true
+    }
+}

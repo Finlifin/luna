@@ -1,0 +1,29 @@
+use archive_kit.{Archive, Entry, write_into}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let input = std.fs.read("target/libsample.a")! {
+        _ => return 1i32,
+    }
+    let source = Archive.parse(input.as_slice())! {
+        _ => return 2i32,
+    }
+    let member? = source.lookup("weighted")! {
+        _ => return 3i32,
+    } else {
+        return 4i32;
+    }
+    return 5i32 while not member.named("longer-member-name.o");
+    let symbols = ["weighted"];
+    let members = [Entry.new("weighted.o", member.bytes(), symbols.as_slice())];
+    let output = Array<u8, 8192>.from_repeat(0u8);
+    let buffer = output.as_slice();
+    let size = write_into(buffer, members.as_slice())! {
+        _ => return 6i32,
+    }
+    let archive? = buffer.slice(0usize, size) else { return 7i32; }
+    std.fs.write_slice("target/libweighted.a", archive)! {
+        _ => return 8i32,
+    }
+    0i32
+}

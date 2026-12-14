@@ -1,0 +1,120 @@
+use assembler.Assembler;
+use std.prelude.*;
+use x86.{Branch, CodeErr, Instruction, Operation, Register}
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test integer_assembly {
+    let source = "mov rax, rdi\nadd rax, rsi\nret\nmov r9, rdi\nimul r9, rsi\nmov rax, r9\nret";
+    let buffer = Array<u8, 18>.from_repeat(0u8);
+    let assembler = Assembler.new(buffer.as_slice());
+    assembler.assemble(source)! {
+        _ => fail(),
+    }
+
+    -- Cross-checked by llvm-mc against tests/ordinary.s.
+    let reference =
+        [0x48u8, 0x89u8, 0xf8u8, 0x48u8, 1u8, 0xf0u8, 0xc3u8, 0x49u8, 0x89u8, 0xf9u8, 0x4cu8, 15u8, 0xafu8, 0xceu8, 0x4cu8, 0x89u8, 0xc8u8, 0xc3u8];
+    let bytes = assembler.bytes();
+    expect(bytes.eq(reference.as_slice().ref));
+    var pos = 0usize;
+    for line in source.lines() {
+        let input? = bytes.subslice_from(pos) else { fail() }
+        let instruction = Instruction.decode(input)! {
+            _ => fail(),
+        }
+        let expected = Instruction.parse(line)! {
+            _ => fail(),
+        }
+        expect(instruction.eq(expected.ref));
+        pos += instruction.size();
+    }
+    expect(pos == 18usize);
+    expect(assembler.emit(.ret) matches error CodeErr.Capacity);
+}
+
+test signed_relocation {
+    let buffer = Array<u8, 5>.from_repeat(0u8);
+    let out = Assembler.new(buffer.as_slice());
+    let patch = out.branch(.call)! {
+        _ => fail(),
+    }
+    expect(patch.offset() == 1usize);
+    expect(out.relocate(patch, 0u64, u64.MAX) matches error CodeErr.Range);
+    out.relocate(patch, 4112u64, 4096u64)! {
+        _ => fail(),
+    }
+    let decoded = Instruction.decode(out.bytes())! {
+        _ => fail(),
+    }
+    let expected = Instruction.parse("call -21")! {
+        _ => fail(),
+    }
+    expect(decoded.eq(expected.ref));
+    expect(patch.displacement(u64.MAX, 0u64) matches error CodeErr.Range);
+}
+
+test invalid_encoding {
+    let truncated = [0x48u8, 0x89u8];
+    expect(Instruction.decode(truncated.as_slice()) matches error CodeErr.Truncated);
+    let memory = [0x48u8, 0x89u8, 0u8];
+    expect(Instruction.decode(memory.as_slice()) matches error CodeErr.Operand);
+    expect(Instruction.parse("mov r16, rax") matches error CodeErr.Register);
+    expect(Instruction.parse("jmp 2147483648") matches error CodeErr.Range);
+}
+
+test register_roundtrips {
+    let pairs = [Operation.add, Operation.mov, Operation.sub, Operation.cmp, Operation.xor, Operation.imul];
+    let ops = pairs.as_slice();
+    let buffer = Array<u8, 4>.from_repeat(0u8);
+    for i in 0usize..ops.len() {
+        let op? = ops.get(i) else { fail() }
+        for a in 0usize..16usize {
+            let dst = Register.decode(a.as(u8))! {
+                _ => fail(),
+            }
+            for b in 0usize..16usize {
+                let src = Register.decode(b.as(u8))! {
+                    _ => fail(),
+                }
+                let instr = Instruction.binary { op: op, dst: dst, src: src }
+                let used = instr.encode(buffer.as_slice())! {
+                    _ => fail(),
+                }
+                expect(used == instr.size());
+                let roundtrip = Instruction.decode(buffer.as_slice())! {
+                    _ => fail(),
+                }
+                expect(roundtrip.eq(instr.ref));
+            }
+        }
+    }
+}
+
+test relocation_limits {
+    let buffer = Array<u8, 5>.from_repeat(0u8);
+    let out = Assembler.new(buffer.as_slice());
+    let fix = out.branch(.jump)! {
+        _ => fail(),
+    }
+    expect(
+        fix.displacement(0u64, 2147483652u64)! {
+            _ => fail(),
+        }
+            == i32.MAX,
+    );
+    expect(
+        fix.displacement(2147483643u64, 0u64)! {
+            _ => fail(),
+        }
+            == i32.MIN,
+    );
+    expect(fix.displacement(2147483644u64, 0u64) matches error CodeErr.Range);
+    expect(fix.displacement(0u64, 2147483653u64) matches error CodeErr.Range);
+}

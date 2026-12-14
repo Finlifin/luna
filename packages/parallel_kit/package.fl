@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "parallel_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Reusable OS workers, task groups, work stealing and cooperative cancellation",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

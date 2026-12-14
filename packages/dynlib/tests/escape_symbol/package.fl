@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.fixtures",
+    name: "escape_symbol",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: { dynlib: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../.." } },
+}

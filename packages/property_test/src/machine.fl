@@ -1,0 +1,118 @@
+use random_values.Seeded;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use testing.{Arbitrary, PropertyConfig, TestErr}
+
+pub trait Machine where Command {
+    fn initial() -> Self;
+    fn step(*self, command: *Command);
+    fn valid(*self) -> bool;
+}
+
+pub struct Trace
+where
+    Command,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    seed: u64,
+    iteration: usize,
+    shrink_steps: usize,
+    commands: Vec<Command, .A = A, .allocator = allocator>,
+}
+
+impl Trace<C, .A = A, .allocator = alloc> where C, A :- Allocator, quote alloc: lift *A {
+    fn new(seed: u64, iteration: usize) -> Self {
+        Self { seed: seed, iteration: iteration, shrink_steps: 0usize, commands: Vec<C, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.commands.len();
+    pub fn command(*self, i: usize) -> &self.commands.buffer() ?*C = self.commands.get_ref(i);
+
+    fn holds(*self, comptime M: Type, skip: ?usize) -> bool
+    where
+        requires M :- Machine<C>,
+    {
+        var model = M.as(Machine<C>).initial();
+        return false while not model.valid();
+        for i in 0usize..self.commands.len() {
+            continue while skip.contains(i);
+            model.step(self.commands[i]);
+            return false while not model.valid();
+        }
+        true
+    }
+
+    pub fn replay(*self, comptime M: Type) -> bool
+    where
+        requires M :- Machine<C>,
+    {
+        self.holds(M, null)
+    }
+
+    -- Delete one command at a time. Every trial starts from a fresh model.
+    fn minimize(*self, comptime M: Type, limit: usize)
+    where
+        requires M :- Machine<C>,
+    {
+        var i = 0usize;
+        while i < self.len() and self.shrink_steps.* < limit {
+            self.shrink_steps.* += 1usize;
+            if self.holds(M, i) {
+                i += 1usize;
+            } else {
+                let removed = self.commands.remove(i);
+                i = 0usize;
+            }
+        }
+    }
+
+    pub fn check(comptime M: Type, .config: PropertyConfig = PropertyConfig.DEFAULT, .steps: usize = 32usize) -> !DecideAllocErr(alloc) !TestErr ?Self
+    where
+        .strategy: Symbol = .uniform,
+        requires M :- Machine<C>,
+        requires C :- Arbitrary<strategy>,
+    {
+        return error TestErr.InvalidConfig while config.iterations == 0usize;
+        let seed = config.seed.unwrap_or(0u64);
+        var rng = Seeded.new(seed);
+        for iteration in 0usize..config.iterations {
+            var trace = Self.new(seed, iteration);
+            var model = M.as(Machine<C>).initial();
+            if not model.valid() {
+                let failure: ?Self = trace;
+                return failure;
+            }
+            for i in 0usize..steps {
+                let cmd = C.as(Arbitrary<strategy>).arbitrary(rng.ref, config.max_size_hint)!;
+                model.step(cmd.ref);
+                deliver_alloc<alloc>(trace.commands.try_push(cmd))!;
+                if not model.valid() {
+                    trace.minimize(M, config.max_shrink_steps);
+                    let failure: ?Self = trace;
+                    return failure;
+                }
+            }
+        }
+        let passed: ?Self = null;
+        passed
+    }
+}
+
+pub fn check_machine(
+    comptime M: Type,
+    comptime C: Type,
+    .config: PropertyConfig = PropertyConfig.DEFAULT,
+    .steps: usize = 32usize,
+) -> !DecideAllocErr(allocator) !TestErr ?Trace<C, .A = A, .allocator = allocator>
+where
+    .strategy: Symbol = .uniform,
+    requires M :- Machine<C>,
+    requires C :- Arbitrary<strategy>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    Trace<C, .A = A, .allocator = allocator>.check<.strategy = strategy>(M, .config = config, .steps = steps)
+}

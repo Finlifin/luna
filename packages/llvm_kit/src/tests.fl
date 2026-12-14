@@ -1,0 +1,135 @@
+use bindings.Llvm;
+use ir.{Context, Function, LlvmErr, Value}
+use std.prelude.*;
+use target.TargetMachine;
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+fn exercise() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+
+    -- The trusted system LLVM library provides the LLVM-C ABI.
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let module = ctx.module("arithmetic")!;
+    let word = ctx.integer(32u32)!;
+    let f = module.function("weighted", word, 2u32)!;
+    let entry = f.entry();
+    let b = entry.builder();
+    expect(module.verify() matches error LlvmErr.Malformed);
+    let x = f.parameter(0u32)!;
+    let y = f.parameter(1u32)!;
+    let scaled = b.mul(x, f.constant(3u64))!;
+    let sum = b.add(scaled, y)!;
+    b.ret(sum)!;
+    expect(b.ret(sum) matches error LlvmErr.Terminated);
+    module.verify()!;
+    let message = module.ir();
+    let ir = message.as_str()!;
+    expect(ir.contains("define i32 @weighted"));
+    expect(ir.contains("mul i32"));
+    expect(ir.contains("add i32"));
+    expect(ir.contains("ret i32"));
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let machine = TargetMachine.host(api.ref)!;
+        let object = machine.emit(module.ref)!;
+        let bytes = object.bytes();
+        expect(bytes.len() > 64usize);
+        expect(bytes.get(0usize) matches 127u8?);
+        expect(bytes.get(1usize) matches 69u8?);
+        expect(bytes.get(2usize) matches 76u8?);
+        expect(bytes.get(3usize) matches 70u8?);
+        expect(bytes.get(16usize) matches 1u8?);
+        expect(bytes.get(18usize) matches 62u8?);
+        module.verify()!;
+    }
+}
+
+test verified_integer_function {
+    exercise()! {
+        _ => fail(),
+    };
+}
+
+test reject_mismatched_owners {
+    let lib = Llvm.system_library()! {
+        _ => fail(),
+    }
+
+    -- Bind the LLVM-C ABI from the trusted system library.
+    let api = unsafe { Llvm.load(lib.ref) }! {
+        _ => fail(),
+    }
+    let a = Context.new(api.ref);
+    let b = Context.new(api.ref);
+    expect(a.integer(0u32) matches error LlvmErr.Width);
+    expect(a.module("a\0b") matches error LlvmErr.InvalidName);
+    let module = a.module("owners")! {
+        _ => fail(),
+    }
+    let foreign = b.integer(32u32)! {
+        _ => fail(),
+    }
+    expect(module.function("bad", foreign, 0u32) matches error LlvmErr.ContextMismatch);
+    let ty = a.integer(32u32)! {
+        _ => fail(),
+    }
+    let f = module.function("a", ty, 1u32)! {
+        _ => fail(),
+    }
+    expect(f.parameter(1u32) matches error LlvmErr.Parameter);
+    expect(module.function("a", ty, 1u32) matches error LlvmErr.Duplicate);
+    let g = module.function("b", ty, 0u32)! {
+        _ => fail(),
+    }
+    let builder = f.entry().builder();
+    expect(builder.ret(g.constant(1u64)) matches error LlvmErr.FunctionMismatch);
+}
+
+-- Destroy the builder before the caller consumes its instructions.
+fn arithmetic(f: Function, x: Value, y: Value) -> &x !LlvmErr Value {
+    let builder = f.entry().builder();
+    let product = builder.mul(x, y)!;
+    let sum = builder.add(product, x)!;
+    builder.sub(sum, y)
+}
+
+fn verify_lifetimes() -> !LlvmErr void {
+    let library = Llvm.system_library()!;
+
+    -- Resolve the LLVM-C interface from the trusted system installation.
+    let api = unsafe { Llvm.load(library.ref) }!;
+    let context = Context.new(api.ref);
+    let module = context.module("lifetime")!;
+    let ty = context.integer(32u32)!;
+    let f = module.function("arithmetic", ty, 2u32)!;
+    let x = f.parameter(0u32)!;
+    let y = f.parameter(1u32)!;
+    let result = arithmetic(f, x, y)!;
+    let other = context.module("other")!;
+    let g = other.function("arithmetic", ty, 2u32)!;
+    let foreign = g.parameter(0u32)!;
+    let finish = f.entry().builder();
+    expect(finish.add(foreign, result) matches error LlvmErr.FunctionMismatch);
+    expect(finish.mul(result, foreign) matches error LlvmErr.FunctionMismatch);
+    finish.ret(result)!;
+    module.verify()!;
+    let printed = module.ir();
+    let text = printed.as_str()!;
+    expect(text.contains("mul i32"));
+    expect(text.contains("add i32"));
+    expect(text.contains("sub i32"));
+    expect(text.contains("ret i32"));
+}
+
+test values_outlive_the_emitting_builder {
+    verify_lifetimes()! {
+        _ => fail(),
+    };
+}

@@ -1,0 +1,148 @@
+use jobs.{Control, GroupStats, PoolErr, Task}
+use std.prelude.*;
+use std.sync.{Condvar, Mutex, Send, Sync}
+
+-- The group is contiguous. A worker pops its own tail, while idle
+-- workers take a victim's head. The mutex only covers scheduling.
+struct Lane {
+    front: usize,
+    back: usize,
+}
+
+struct State where T :- Task {
+    lanes: Slice<Lane>,
+    jobs: Slice<?T>,
+    busy: bool,
+    closed: bool,
+    cancelled: bool,
+    pending: usize,
+    running: usize,
+    stolen: usize,
+}
+
+-- Only the submitting thread lends the two slices. Workers take ownership
+-- of individual Send jobs exactly once while holding the mutex.
+impl Send for State<T> where T :- Task {}
+
+impl State<T> where T :- Task {
+    fn start(*self, lanes: Slice<Lane>, jobs: Slice<?T>, cancelled: bool) -> !PoolErr void {
+        return error PoolErr.Closed while self.closed.*;
+        return error PoolErr.Busy while self.busy.*;
+        self.jobs.* = jobs;
+        self.lanes.* = lanes;
+        let n = jobs.len();
+        let width = self.lanes.len();
+        var offset = 0usize;
+        for i in 0usize..width {
+            let count = n / width + (i < n % width).select(1usize, 0usize);
+            self.lanes[i].* = Lane { front: offset, back: offset + count }
+            offset += count;
+        }
+        self.pending.* = n;
+        self.cancelled.* = cancelled;
+        self.running.* = 0usize;
+        self.stolen.* = 0usize;
+        self.busy.* = true;
+    }
+
+    fn claim_index(*self, worker: usize) -> usize {
+        let local = self.lanes[worker];
+        if local.front.* < local.back.* {
+            local.back.* -= 1usize;
+            return local.back.*;
+        }
+        for step in 1usize..self.lanes.len() {
+            let victim = self.lanes[(worker + step) % self.lanes.len()];
+            continue while victim.front.* == victim.back.*;
+            let index = victim.front.*;
+            victim.front.* += 1usize;
+            self.stolen.* += 1usize;
+            return index;
+        }
+
+        -- A pending job always belongs to exactly one nonempty range.
+        std.process.abort()
+    }
+
+    fn claim(*self, worker: usize) -> T {
+        let index = self.claim_index(worker);
+        let task = self.jobs[index].take().unwrap();
+        self.running.* += 1usize;
+        self.pending.* -= 1usize;
+        task
+    }
+
+    fn finished(*self) -> bool = self.running.* == 0usize and (self.pending.* == 0usize or self.cancelled.*);
+}
+
+struct Shared where T :- Task {
+    state: Mutex<State<T>>,
+    ready: Condvar,
+    done: Condvar,
+}
+
+impl Send for Shared<T> where T :- Task {}
+
+impl Sync for Shared<T> where T :- Task {}
+
+impl Shared<T> where T :- Task {
+    fn new() -> Self {
+        let state = State<T> {
+            lanes: Slice<Lane>.empty(),
+            jobs: Slice<?T>.empty(),
+            busy: false,
+            closed: false,
+            cancelled: false,
+            pending: 0usize,
+            running: 0usize,
+            stolen: 0usize,
+        }
+        Self { state: Mutex<State<T>>.new(state), ready: Condvar.new(), done: Condvar.new() }
+    }
+
+    fn serve(*self, worker: usize) {
+        while true {
+            let job = do {
+                let lock = self.ready.wait_while(self.state.lock(), |s| not s.closed.* and (s.pending.* == 0usize or s.cancelled.*));
+                let state = lock.as_ptr();
+                return while state.closed.*;
+                state.claim(worker)
+            }
+            let decision = job.run(worker);
+            let lock = self.state.lock();
+            let state = lock.as_ptr();
+            state.running.* -= 1usize;
+            if decision == Control.cancel {
+                state.cancelled.* = true;
+            }
+            if state.finished() {
+                self.done.notify_all();
+            }
+        }
+    }
+
+    -- The submitting stack owns both buffers until all claimed jobs have
+    -- returned. Erase the two views under the lock before releasing either
+    -- backing store or destroying any unclaimed jobs.
+    fn execute(*self, lanes: Slice<Lane>, jobs: Slice<?T>, cancelled: bool) -> !PoolErr GroupStats {
+        let total = jobs.len();
+        let guard = self.state.lock();
+        guard.as_ptr().start(lanes, jobs, cancelled)!;
+        self.ready.notify_all();
+        let lock = self.done.wait_while(guard, |s| not s.finished());
+        let state = lock.as_ptr();
+        let stats = GroupStats { completed: total - state.pending.*, skipped: state.pending.*, stolen: state.stolen.*, cancelled: state.cancelled.* }
+        state.pending.* = 0usize;
+        state.busy.* = false;
+        state.jobs.* = Slice<?T>.empty();
+        state.lanes.* = Slice<Lane>.empty();
+        stats
+    }
+
+    fn stop(*self) -> !PoolErr void {
+        let guard = self.state.lock();
+        return error PoolErr.Busy while guard.as_ptr().busy.*;
+        guard.as_ptr().closed.* = true;
+        self.ready.notify_all();
+    }
+}

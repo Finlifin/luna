@@ -1,0 +1,298 @@
+use bigint.BigInt;
+use fraction.BigRational;
+use numerics.{AbelianGroup, CommutativeRing, Field, Group, Monoid, NumericErr, OrderedField, Ring, Semigroup}
+use std.mem.{DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+{-
+    Exact arbitrary-ratio rational number (`Rational = num / den` in lowest
+    terms over `i128` with `den > 0` and `gcd(|num|, den) == 1`).
+
+    Implements the full Tier 2 `numerics` algebraic hierarchy:
+    `Semigroup`, `Monoid`, `Group`, `AbelianGroup`, `Ring`, `CommutativeRing`,
+    `Field`, and `OrderedField`.
+-}
+pub struct Rational {
+    num: i128,
+    den: i128,
+}
+
+derive Copy, Clone, Eq, Debug for Rational;
+
+pure fn abs_i128_to_u128(x: i128) -> u128 {
+    if x < 0 { 0u128.wrapping_sub(x'bitvec.as(u128)) } else { x'bitvec.as(u128) }
+}
+
+fn gcd_u128(a_in: u128, b_in: u128) -> u128 {
+    var a = a_in;
+    var b = b_in;
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn reduce_rational(num_in: i128, den_in: i128) -> !NumericErr Rational {
+    if den_in == 0 {
+        return error NumericErr.DivisionByZero;
+    }
+    if num_in == 0 {
+        return Rational { num: 0i128, den: 1i128 }
+    }
+    let sign_neg = num_in < 0 != (den_in < 0);
+    let abs_n = abs_i128_to_u128(num_in);
+    let abs_d = abs_i128_to_u128(den_in);
+    let g = gcd_u128(abs_n, abs_d);
+    if g == 0 {
+        return error NumericErr.DivisionByZero;
+    }
+    let rn_u = abs_n / g;
+    let rd_u = abs_d / g;
+    let rn = signed_magnitude(rn_u, sign_neg)!;
+    let rd = signed_magnitude(rd_u, false)!;
+    Rational { num: rn, den: rd }
+}
+
+fn signed_magnitude(magnitude: u128, negative: bool) -> !NumericErr i128 {
+    let limit = i128.MAX.as(u128);
+    if negative {
+        return error NumericErr.Overflow while magnitude > limit + 1u128;
+        return 0u128.wrapping_sub(magnitude)'bitvec.as(i128);
+    }
+    return error NumericErr.Overflow while magnitude > limit;
+    magnitude'bitvec.as(i128)
+}
+
+fn widen(n: i128) -> BigInt<> {
+    let bits = abs_i128_to_u128(n)'bitvec;
+    let words = [bits[0..32].as(u32), bits[32..64].as(u32), bits[64..96].as(u32), bits[96..128].as(u32)];
+    deliver_alloc<DefaultAllocator.default>(BigInt<>.from_words(words.as_slice(), .negative = n < 0i128))
+}
+
+fn narrow(n: *BigInt<>) -> !NumericErr i128 {
+    return error NumericErr.Overflow while n.limb_count() > 4usize;
+    let low = n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec;
+    let high = n.magnitude_word(3usize)'bitvec ++ n.magnitude_word(2usize)'bitvec;
+    signed_magnitude((high ++ low).as(u128), n.is_negative())
+}
+
+enum Binary {
+    add,
+    sub,
+    mul,
+    div,
+}
+
+derive Clone, Copy, Eq for Binary;
+
+impl Rational {
+    pub fn new(num: i128, den: i128) -> !NumericErr Self {
+        reduce_rational(num, den)
+    }
+
+    pub pure fn from_int(val: i128) -> Self {
+        Rational { num: val, den: 1i128 }
+    }
+
+    pub pure fn num(self) -> i128 {
+        self.num
+    }
+
+    pub pure fn den(self) -> i128 {
+        self.den
+    }
+
+    pub pure fn is_zero(self) -> bool {
+        self.num == 0
+    }
+
+    pub pure fn is_negative(self) -> bool {
+        self.num < 0
+    }
+
+    pub pure fn neg(self) -> Self {
+        Rational { num: -self.num, den: self.den }
+    }
+
+    pub pure fn abs(self) -> Self {
+        if self.num < 0 { Rational { num: -self.num, den: self.den } } else { self }
+    }
+
+    pub pure fn try_neg(self) -> !NumericErr Self {
+        return error NumericErr.Overflow while self.num == i128.MIN;
+        self.neg()
+    }
+
+    pub pure fn try_abs(self) -> !NumericErr Self {
+        if self.num < 0i128 { self.try_neg() } else { self }
+    }
+
+    -- When a cross-product cannot fit, switch to exact ratios. Narrow only
+    -- the normalized result, so cancellation precedes every range check.
+    fn exact(self, rhs: Self, op: Binary) -> !NumericErr Self {
+        let a = BigRational<>.new(widen(self.num), widen(self.den))!;
+        let b = BigRational<>.new(widen(rhs.num), widen(rhs.den))!;
+        let result = op match {
+            .add => a.add(b.ref)!,
+            .sub => a.sub(b.ref)!,
+            .mul => a.mul(b.ref)!,
+            .div => a.div(b.ref)!,
+        }
+        Self { num: narrow(result.numerator())!, den: narrow(result.denominator())! }
+    }
+
+    fn sum(self, rhs: Self, op: Binary) -> !NumericErr Self {
+        let a? = self.num.checked_mul(rhs.den) else { return self.exact(rhs, op); }
+        let b? = rhs.num.checked_mul(self.den) else { return self.exact(rhs, op); }
+        let d? = self.den.checked_mul(rhs.den) else { return self.exact(rhs, op); }
+        let value = if op == .add { a.checked_add(b) } else { a.checked_sub(b) }
+        let n? = value else { return self.exact(rhs, op); }
+        reduce_rational(n, d)
+    }
+
+    pub fn try_add(self, rhs: Self) -> !NumericErr Self = self.sum(rhs, .add);
+    pub fn try_sub(self, rhs: Self) -> !NumericErr Self = self.sum(rhs, .sub);
+
+    pub fn try_mul(self, rhs: Self) -> !NumericErr Self {
+        let n? = self.num.checked_mul(rhs.num) else { return self.exact(rhs, .mul); }
+        let d? = self.den.checked_mul(rhs.den) else { return self.exact(rhs, .mul); }
+        reduce_rational(n, d)
+    }
+
+    pub fn try_recip(self) -> !NumericErr Self {
+        if self.num == 0 {
+            return error NumericErr.DivisionByZero;
+        }
+        reduce_rational(self.den, self.num)
+    }
+
+    pub fn try_div(self, rhs: Self) -> !NumericErr Self {
+        return error NumericErr.DivisionByZero while rhs.is_zero();
+        let n? = self.num.checked_mul(rhs.den) else { return self.exact(rhs, .div); }
+        let d? = self.den.checked_mul(rhs.num) else { return self.exact(rhs, .div); }
+        reduce_rational(n, d)
+    }
+
+    pub fn to_f64(self) -> f64 {
+        self.num.as(f64) / self.den.as(f64)
+    }
+}
+
+impl Ord for Rational {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*;
+        let b = other.*;
+        if a.num == b.num and a.den == b.den {
+            return Order.equal;
+        }
+        if a.num < 0 and b.num >= 0 {
+            return Order.less;
+        }
+        if a.num >= 0 and b.num < 0 {
+            return Order.greater;
+        }
+
+        -- Successive reciprocal comparisons avoid overflowing cross-products.
+        var an = abs_i128_to_u128(a.num);
+        var ad = abs_i128_to_u128(a.den);
+        var bn = abs_i128_to_u128(b.num);
+        var bd = abs_i128_to_u128(b.den);
+        var reverse = a.num < 0;
+        while true {
+            let qa = an / ad;
+            let qb = bn / bd;
+            let ra = an % ad;
+            let rb = bn % bd;
+            if qa != qb or ra == 0u128 or rb == 0u128 {
+                return Order.equal while qa == qb and ra == rb;
+                let less = qa < qb or (qa == qb and ra == 0u128);
+                return if less != reverse { Order.less } else { Order.greater }
+            }
+            an = ad;
+            ad = ra;
+            bn = bd;
+            bd = rb;
+            reverse = not reverse;
+        }
+        Order.equal
+    }
+}
+
+fn unwrap_rational(res: !NumericErr Rational) -> Rational {
+    res match {
+        v! => v,
+        error _ => std.process.abort(),
+    }
+}
+
+impl Semigroup for Rational {
+    fn op_combine(*self, rhs: *Self) -> Self {
+        unwrap_rational(self.*.try_add(rhs.*))
+    }
+}
+
+impl Monoid for Rational {
+    fn identity() -> Self {
+        Rational.from_int(0i128)
+    }
+}
+
+impl Group for Rational {
+    fn inverse(*self) -> Self {
+        self.*.neg()
+    }
+}
+
+impl AbelianGroup for Rational {}
+
+impl Ring for Rational {
+    fn ring_sub(*self, rhs: *Self) -> Self = unwrap_rational(self.*.try_sub(rhs.*));
+
+    fn zero() -> Self {
+        Rational.from_int(0i128)
+    }
+
+    fn one() -> Self {
+        Rational.from_int(1i128)
+    }
+
+    fn ring_add(*self, rhs: *Self) -> Self {
+        unwrap_rational(self.*.try_add(rhs.*))
+    }
+
+    fn ring_neg(*self) -> Self {
+        self.*.neg()
+    }
+
+    fn ring_mul(*self, rhs: *Self) -> Self {
+        unwrap_rational(self.*.try_mul(rhs.*))
+    }
+}
+
+impl CommutativeRing for Rational {}
+
+impl Field for Rational {
+    fn field_div(*self, rhs: *Self) -> !NumericErr Self = self.*.try_div(rhs.*);
+
+    fn try_recip(*self) -> !NumericErr Self {
+        self.*.try_recip()
+    }
+}
+
+impl OrderedField for Rational {
+    fn field_abs(*self) -> Self {
+        self.*.abs()
+    }
+
+    fn field_signum(*self) -> Self {
+        if self.num.* < 0 {
+            Rational.from_int(-1i128)
+        } else if self.num.* > 0 {
+            Rational.from_int(1i128)
+        } else {
+            Rational.from_int(0i128)
+        }
+    }
+}

@@ -1,0 +1,135 @@
+use diff_kit.EditOp;
+use fixtures.{FileChange, Fixtures}
+use snapshots.{Rules, Snapshot, SnapshotErr}
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+
+test normalized_snapshot {
+    let rules = Rules.new(.newlines = true, .trim_trailing = true, .path_separators = true);
+    let same = Snapshot<>.compare("C:\\dir\\a\r\n水  \r", "C:/dir/a\n水\n", .rules = rules)! {
+        _ => fail(),
+    }
+    assumes same.matches_snapshot() and same.unified().is_empty();
+    let changed = Snapshot<>.compare("x\ny\n", "x\nz\n")! {
+        _ => fail(),
+    }
+    assumes not changed.matches_snapshot();
+    let patch = changed.unified();
+    assumes patch.as_str().contains("--- expected\n+++ actual\n") and patch.as_str().contains("-y\n+z\n");
+    assumes changed.edit(0usize).contains(EditOp.equal(0usize, 0usize));
+    assumes Snapshot<>.compare("a\nb", "", .max_lines = 1usize) matches error SnapshotErr.TooManyLines;
+}
+
+test exact_final_newline {
+    let diff = Snapshot<>.compare("x", "x\n")! {
+        _ => fail(),
+    }
+    assumes not diff.matches_snapshot() and diff.edit_count() == 2usize;
+    assumes diff.edit(0usize).contains(EditOp.delete(0usize));
+    assumes diff.edit(1usize).contains(EditOp.insert(0usize));
+    assumes diff.unified().as_str().contains("No newline");
+}
+
+fn fixture(name: str, implicit __file__: str) -> String<> {
+    let (src, file)? = __file__.rsplit_once("/") else { fail() }
+    var path = String<>.from_str(src)! {
+        _ => fail(),
+    }
+    path.push_str("/../fixtures/")! {
+        _ => fail(),
+    }
+    path.push_str(name)! {
+        _ => fail(),
+    }
+    path
+}
+
+test directory_changes {
+    let before = fixture("before");
+    let after = fixture("after");
+    let a = Fixtures<>.load(before.as_str())! {
+        _ => fail(),
+    }
+    let b = Fixtures<>.load(after.as_str())! {
+        _ => fail(),
+    }
+    assumes a.len() == 3usize and b.len() == 3usize;
+    let changes = a.changes(b.ref);
+    assumes changes.len() == 3usize;
+    assumes changes.get(0usize).contains(FileChange.changed(0usize, 0usize));
+    assumes changes.get(1usize).contains(FileChange.added(2usize));
+    assumes changes.get(2usize).contains(FileChange.removed(2usize));
+    let single = a.compare("change.snap", b.content(0usize).unwrap())! {
+        _ => fail(),
+    }
+    assumes single.unified().as_str().contains("-水\n+雪\n");
+    assumes b.compare("absent.snap", "x") matches error SnapshotErr.MissingFixture;
+    assumes Fixtures<>.load(before.as_str(), .max_files = 1usize) matches error SnapshotErr.TooManyFiles;
+    let file = fixture("after/new.snap");
+    let equal = Snapshot<>.from_file(file.as_str(), "added\n")! {
+        _ => fail(),
+    }
+    assumes equal.matches_snapshot();
+}
+
+test terminal_line_relocation_and_limits {
+    let moved = Snapshot<>.compare("a", "a\nb")! {
+        _ => fail(),
+    }
+    assumes moved.edit_count() == 3usize;
+    assumes moved.edit(0usize).contains(EditOp.delete(0usize)) and moved.edit(1usize).contains(EditOp.insert(0usize));
+    assumes moved.edit(2usize).contains(EditOp.insert(1usize));
+    let empty = Snapshot<>.compare("", "", .max_lines = 0usize)! {
+        _ => fail(),
+    }
+    assumes empty.matches_snapshot() and empty.edit_count() == 0usize;
+    assumes Snapshot<>.from_file("\x{0}", "input") matches error SnapshotErr.InvalidPath;
+    assumes Fixtures<>.load("") matches error SnapshotErr.InvalidPath;
+    let missing = fixture("not-there");
+    assumes Fixtures<>.load(missing.as_str()) matches error std.io.IoErr.Os(_);
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test edit_oom {
+    var bytes = Array<u64, 16>.from_repeat(0u64);
+    let layout? = Layout.new(128u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        assumes
+            Snapshot<.A = FixedBufferAllocator, .allocator = fba.ref>.compare("a\nb\nc\nd\n", "one\ntwo\nthree\n") matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}
+
+test custom_fixture_storage {
+    var arena = std.mem.ArenaAllocator.new();
+    let path = fixture("after");
+    let files = Fixtures<.A = std.mem.ArenaAllocator, .allocator = arena.ref>.load(path.as_str(), .suffix = ".txt")! {
+        _ => fail(),
+    }
+    assumes files.len() == 1usize and files.name(0usize).unwrap_or("") == "ignore.txt";
+    let changed = files.compare("ignore.txt", "different\n")! {
+        _ => fail(),
+    }
+    let patch = changed.unified()! {
+        _ => fail(),
+    }
+    assumes patch.as_str().contains("+different");
+}
+
+test apply_normalized_patch {
+    let rules = Rules.new(.newlines = true);
+    let result = Snapshot<>.compare("a\r\nb", "a", .rules = rules)! {
+        _ => fail(),
+    }
+    let patch = result.unified(.context = 1usize);
+    let restored = diff_kit.apply_patch(result.expected(), patch.as_str())! {
+        _ => fail(),
+    }
+    assumes restored.equals_str(result.actual());
+}

@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "rope",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Persistent balanced UTF-8 text with incremental byte and scalar edits",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

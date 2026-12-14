@@ -1,0 +1,95 @@
+use bytes.{ObjectErr, Table}
+use file.{Format, ObjectFile}
+
+pub struct Relocations {
+    rows: Table,
+    format: Format,
+    slots: usize,
+}
+
+derive Clone, Copy for Relocations;
+
+impl AsCell for Relocations {
+    spec fn as_cell(self) -> builtin.MemoryView = self.rows;
+}
+
+pub struct Relocation {
+    offset: u64,
+    kind: u32,
+    symbol: ?usize,
+    addend: ?i64,
+}
+
+derive Clone, Copy, Debug for Relocation;
+
+impl Relocation {
+    pub fn offset(self) -> u64 = self.offset;
+    pub fn kind(self) -> u32 = self.kind;
+    pub fn symbol_index(self) -> ?usize = self.symbol;
+    pub fn addend(self) -> ?i64 = self.addend;
+}
+
+impl ObjectFile {
+    pub fn relocations(self, index: usize) -> &self !ObjectErr Relocations {
+        let section = self.sections.row(index)!;
+        let rows = self.format match {
+            .elf64 => {
+                var table = self.input.table(0usize, 0usize, 24usize)!;
+                for i in 0usize..self.sections.count {
+                    let header = self.sections.row(i)!;
+                    let kind = header.size(4usize, 4usize)!;
+                    continue while kind != 4usize and kind != 9usize;
+                    continue while header.size(44usize, 4usize)! != index;
+                    let stride = if kind == 4usize { 24usize } else { 16usize }
+                    let size = header.size(32usize, 8usize)!;
+                    return error ObjectErr.InvalidTable while header.size(56usize, 8usize)! != stride or size % stride != 0usize;
+                    table = self.input.table(header.size(24usize, 8usize)!, size / stride, stride)!;
+                    break;
+                }
+                table
+            },
+            .coff => {
+                return error ObjectErr.Unsupported while builtin.math.bit_and(section.read(36usize, 4usize)!, 0x01000000u64) != 0u64;
+                self.input.table(section.size(24usize, 4usize)!, section.size(32usize, 2usize)!, 10usize)!
+            },
+            .mach64 => self.input.table(section.size(56usize, 4usize)!, section.size(60usize, 4usize)!, 8usize)!,
+        }
+        Relocations { rows: rows, format: self.format, slots: self.symbol_slots() }
+    }
+}
+
+impl Relocations {
+    pub fn len(self) -> usize = self.rows.count;
+
+    pub fn get(self, index: usize) -> !ObjectErr Relocation {
+        let row = self.rows.row(index)!;
+        var symbol: ?usize = null;
+        var addend: ?i64 = null;
+        let (offset, kind) = self.format match {
+            .elf64 => {
+                symbol = row.size(12usize, 4usize)!;
+                if self.rows.stride == 24usize {
+                    addend = row.read(16usize, 8usize)!'bitvec.as(i64);
+                }
+                (row.read(0usize, 8usize)!, row.read(8usize, 4usize)!.as(u32))
+            },
+            .coff => {
+                symbol = row.size(4usize, 4usize)!;
+                (row.read(0usize, 4usize)!, row.read(8usize, 2usize)!.as(u32))
+            },
+            .mach64 => {
+                let address = row.read(0usize, 4usize)!;
+                return error ObjectErr.Unsupported while address >= 0x80000000u64;
+                let info = row.read(4usize, 4usize)!;
+                if info'bitvec[27..28].as(u8) != 0u8 {
+                    symbol = row.size(4usize, 3usize)!;
+                }
+                (address, info'bitvec[28..32].as(u32))
+            },
+        }
+        if symbol is n? do {
+            return error ObjectErr.Index while n >= self.slots;
+        }
+        Relocation { offset: offset, kind: kind, symbol: symbol, addend: addend }
+    }
+}

@@ -1,0 +1,257 @@
+use bindings.{Handle, Llvm, MessagePtr}
+use std.ffi.with_cstr;
+use std.prelude.*;
+use text.Message;
+
+pub enum LlvmErr {
+    InvalidName,
+    Width,
+    ContextMismatch,
+    Duplicate,
+    Parameter,
+    FunctionMismatch,
+    Terminated,
+    Malformed,
+    Encoding,
+    Target,
+    Emit,
+    Unsupported,
+    Library,
+    Symbol,
+}
+
+derive Clone, Copy, Eq, Debug for LlvmErr;
+
+pub struct Context {
+    api: *Llvm,
+    raw: Handle,
+}
+
+impl Drop for Context {
+    fn drop(*self) {
+        -- All borrowed modules must have finished before the context.
+        unsafe { self.api.*.LLVMContextDispose.get()(self.raw.*) }
+    }
+}
+
+pub struct LlvmType {
+    context: *Context,
+    raw: Handle,
+}
+
+derive Clone, Copy for LlvmType;
+
+impl AsCell for LlvmType {
+    spec fn as_cell(self) -> builtin.MemoryView = self.context;
+}
+
+impl Context {
+    pub fn new(api: *Llvm) -> &api Self {
+        -- Creates a fresh, independently owned LLVM context.
+        Context { api: api, raw: unsafe { api.LLVMContextCreate.get()() } }
+    }
+
+    pub fn integer(*self, width: u32) -> &self !LlvmErr LlvmType {
+        return error LlvmErr.Width while width == 0u32 or width > 64u32;
+
+        -- This context owns the uniqued integer type.
+        let raw = unsafe { self.api.*.LLVMIntTypeInContext.get()(self.raw.*, width) }
+        LlvmType { context: self, raw: raw }
+    }
+
+    pub fn module(*self, name: str) -> &self !LlvmErr Module {
+        return error LlvmErr.InvalidName while name.is_empty();
+
+        -- LLVM copies the temporary module name during construction.
+        let raw = with_cstr(name, |p| unsafe { self.api.*.LLVMModuleCreateWithNameInContext.get()(p, self.raw.*) })! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        Module { raw: raw, context: self }
+    }
+}
+
+pub struct Module {
+    raw: Handle,
+    context: *Context,
+}
+
+impl Drop for Module {
+    fn drop(*self) {
+        -- A module owns all its functions, blocks and instructions.
+        unsafe { self.context.*.api.*.LLVMDisposeModule.get()(self.raw.*) }
+    }
+}
+
+impl Module {
+    pub fn verify(*self) -> !LlvmErr void {
+        var message: ?MessagePtr = null;
+
+        -- LLVMReturnStatusAction avoids process termination on malformed IR.
+        let status = unsafe { self.context.*.api.*.LLVMVerifyModule.get()(self.raw.*, 2i32, message.ref) }
+        Message.dispose(self.context.*.api.*, message);
+        return error LlvmErr.Malformed while status != 0i32;
+    }
+
+    pub fn ir(*self) -> &self.context.*.api.* Message {
+        -- Printing allocates a new independent message.
+        unsafe { Message.take(self.context.*.api.*, self.context.*.api.*.LLVMPrintModuleToString.get()(self.raw.*)) }
+    }
+
+    -- The integer signature uses the same type for each parameter and result.
+    pub fn function(*self, name: str, ty: LlvmType, arity: u32) -> &(self, ty) !LlvmErr Function {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
+        return error LlvmErr.InvalidName while name.is_empty();
+        return error LlvmErr.Parameter while arity > 32u32;
+        let params = Array<Handle, 32>.from_repeat(ty.raw);
+        let raw = with_cstr(
+            name,
+            |p| {
+                -- The parameter array covers the checked arity. LLVM copies the list and name.
+                unsafe {
+                    if self.context.*.api.*.LLVMGetNamedFunction.get()(self.raw.*, p).is_some() {
+                        let duplicate: ?Handle = null;
+                        return duplicate;
+                    }
+                    let sig = self.context.*.api.*.LLVMFunctionType.get()(ty.raw, params.as_mut_ptr(), arity, 0i32);
+                    let added: ?Handle = self.context.*.api.*.LLVMAddFunction.get()(self.raw.*, p, sig);
+                    added
+                }
+            },
+        )! {
+            _ => return error LlvmErr.InvalidName,
+        }
+        let handle? = raw else { return error LlvmErr.Duplicate; }
+        Function { module: self, raw: handle, arity: arity, ty: ty.raw }
+    }
+}
+
+pub struct Function {
+    module: *Module,
+    raw: Handle,
+    arity: u32,
+    ty: Handle,
+}
+
+pub struct BasicBlock {
+    module: *Module,
+    function: Handle,
+    raw: Handle,
+}
+
+pub struct Value {
+    module: *Module,
+    function: Handle,
+    raw: Handle,
+}
+
+derive Clone, Copy for Function;
+derive Clone, Copy for BasicBlock;
+derive Clone, Copy for Value;
+
+impl AsCell for Function {
+    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+}
+
+impl AsCell for BasicBlock {
+    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+}
+
+impl AsCell for Value {
+    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+}
+
+impl Function {
+    pub fn parameter(self, index: u32) -> &self !LlvmErr Value {
+        return error LlvmErr.Parameter while index >= self.arity;
+
+        -- The function was created with exactly arity parameters.
+        let raw = unsafe { self.module.context.*.api.*.LLVMGetParam.get()(self.raw, index) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
+    pub fn constant(self, bits: u64) -> &self Value {
+        -- LLVM truncates the supplied bit pattern to the function integer width.
+        let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(self.ty, bits, 0i32) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
+    pub fn entry(self) -> &self BasicBlock {
+        -- Reuse the sole entry block if the caller has already opened it.
+        let raw = unsafe {
+            self.module.context.*.api.*.LLVMGetFirstBasicBlock.get()(self.raw) match {
+                existing? => existing,
+                null => self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "entry\0".ptr()),
+            }
+        }
+        BasicBlock { module: self.module, function: self.raw, raw: raw }
+    }
+}
+
+pub struct Builder {
+    raw: Handle,
+    block: BasicBlock,
+}
+
+impl Drop for Builder {
+    fn drop(*self) {
+        -- Builder ownership is independent of the generated instructions.
+        unsafe { self.block.*.module.context.*.api.*.LLVMDisposeBuilder.get()(self.raw.*) }
+    }
+}
+
+impl BasicBlock {
+    pub fn builder(self) -> &self Builder {
+        -- Both handles come from this module and share one context.
+        let raw = unsafe {
+            let b = self.module.context.*.api.*.LLVMCreateBuilderInContext.get()(self.module.context.*.raw.*);
+            self.module.context.*.api.*.LLVMPositionBuilderAtEnd.get()(b, self.raw);
+            b
+        }
+        Builder { raw: raw, block: self }
+    }
+}
+
+enum Op {
+    add,
+    sub,
+    mul,
+}
+
+impl Builder {
+    fn check(*self, value: Value) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while self.block.*.module != value.module or self.block.*.function != value.function;
+
+        -- Query the actual block even if another builder has appended a return.
+        let closed = unsafe { self.block.*.module.context.*.api.*.LLVMGetBasicBlockTerminator.get()(self.block.*.raw) }
+        return error LlvmErr.Terminated while closed.is_some();
+    }
+
+    fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
+        self.check(lhs)!;
+        self.check(rhs)!;
+
+        -- Same function means equal integer type, one live context and one block.
+        let raw = unsafe {
+            op match {
+                .add => self.block.*.module.context.*.api.*.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .sub => self.block.*.module.context.*.api.*.LLVMBuildSub.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+                .mul => self.block.*.module.context.*.api.*.LLVMBuildMul.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
+            }
+        }
+
+        -- Both operands were checked against the insertion block. The new
+        -- value borrows their module and survives disposal of the builder.
+        Value { module: lhs.module, function: lhs.function, raw: raw }
+    }
+
+    pub fn add(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.add, lhs, rhs);
+    pub fn sub(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.sub, lhs, rhs);
+    pub fn mul(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.mul, lhs, rhs);
+
+    pub fn ret(*self, value: Value) -> !LlvmErr void {
+        self.check(value)!;
+
+        -- The function return and operand types match by construction.
+        let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildRet.get()(self.raw.*, value.raw) }
+    }
+}

@@ -1,0 +1,218 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use forest.{RollbackUnionFind, UnionErr, UnionFind}
+use rollback_kit.CheckpointErr;
+use weighted.WeightedUnionFind;
+
+test components_and_bounds {
+    var empty = UnionFind.new(0usize);
+    check(empty.find(0usize) matches error UnionErr.UnknownElement);
+    var sets = UnionFind.new(9usize);
+    for i in 1usize..8usize {
+        check(
+            sets.merge(i, i - 1usize)! {
+                _ => std.process.abort(),
+            },
+        );
+    }
+    check(
+        not sets.merge(0usize, 1usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.size(3usize)! {
+            _ => std.process.abort(),
+        }
+            == 8usize,
+    );
+    check(sets.components() == 2usize);
+    check(
+        not sets.connected(8usize, 0usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(sets.merge(0usize, 9usize) matches error UnionErr.UnknownElement);
+    check(sets.components() == 2usize);
+}
+
+test potentials {
+    var sets = WeightedUnionFind.new(5usize);
+    check(
+        sets.merge(1usize, 2usize, -10i64)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.merge(0usize, 1usize, 4i64)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.merge(3usize, 4usize, 9i64)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.difference(2usize, 3usize)! {
+            _ => std.process.abort(),
+        }
+            .is_none(),
+    );
+    check(
+        sets.merge(2usize, 3usize, 7i64)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.difference(0usize, 4usize)! {
+            _ => std.process.abort(),
+        }
+            .contains(10i128),
+    );
+    check(
+        sets.difference(4usize, 0usize)! {
+            _ => std.process.abort(),
+        }
+            .contains(-10i128),
+    );
+    check(
+        not sets.merge(0usize, 4usize, 10i64)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(sets.merge(0usize, 4usize, 11i64) matches error UnionErr.Contradiction);
+    check(
+        sets.difference(0usize, 4usize)! {
+            _ => std.process.abort(),
+        }
+            .contains(10i128),
+    );
+    check(sets.components() == 1usize);
+}
+
+test wide_path {
+    var sets = WeightedUnionFind.new(3usize);
+    check(
+        sets.merge(0usize, 1usize, i64.MIN)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.merge(1usize, 2usize, i64.MIN)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.difference(2usize, 0usize)! {
+            _ => std.process.abort(),
+        }
+            .contains(18446744073709551616i128),
+    );
+}
+
+test nested_unions {
+    var sets = RollbackUnionFind.new(5usize);
+    check(
+        sets.merge(3usize, 4usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    sets.checkpoint();
+    check(
+        sets.merge(0usize, 1usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    sets.checkpoint();
+    check(
+        sets.merge(1usize, 4usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.connected(4usize, 0usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    sets.commit()! {
+        _ => std.process.abort(),
+    }
+    check(
+        sets.size(4usize)! {
+            _ => std.process.abort(),
+        }
+            == 4usize,
+    );
+    sets.rollback()! {
+        _ => std.process.abort(),
+    }
+    check(sets.components() == 4usize);
+    check(
+        sets.connected(3usize, 4usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        not sets.connected(0usize, 1usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        not sets.connected(4usize, 0usize)! {
+            _ => std.process.abort(),
+        },
+    );
+    check(
+        sets.size(4usize)! {
+            _ => std.process.abort(),
+        }
+            == 2usize,
+    );
+    check(sets.rollback() matches error CheckpointErr.NoCheckpoint);
+}
+
+test failed_allocation {
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        check(UnionFind<.A = FixedBufferAllocator, .allocator = arena.ref>.new(100usize) matches error AllocErr.OutOfMemory);
+        var sets = RollbackUnionFind<.A = FixedBufferAllocator, .allocator = arena.ref>.new(6usize)! {
+            _ => std.process.abort(),
+        }
+        sets.checkpoint()! {
+            _ => std.process.abort(),
+        }
+        var n = 1usize;
+        while n < 128usize {
+            sets.checkpoint()! {
+                AllocErr.OutOfMemory => break,
+                _ => std.process.abort(),
+            }
+            n += 1usize;
+        }
+        check(n < 128usize and sets.depth() == n);
+        let guard = Vec<u8, .A = FixedBufferAllocator, .allocator = arena.ref>.with_capacity(arena.remaining())! {
+            _ => std.process.abort(),
+        }
+        check(sets.merge(0usize, 1usize) matches error AllocErr.OutOfMemory);
+        check(guard.is_empty());
+        check(sets.components() == 6usize);
+        sets.rollback()! {
+            _ => std.process.abort(),
+        }
+        check(sets.depth() == n - 1usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}

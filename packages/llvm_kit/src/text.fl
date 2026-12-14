@@ -1,0 +1,38 @@
+use bindings.{Llvm, MessagePtr}
+use ir.LlvmErr;
+use std.ffi.CStr;
+
+pub struct Message {
+    api: *Llvm,
+    ptr: MessagePtr,
+    text: CStr,
+}
+
+impl Drop for Message {
+    fn drop(*self) {
+        -- LLVM allocates messages with a matching disposer.
+        unsafe { self.api.*.LLVMDisposeMessage.get()(self.ptr.*) }
+    }
+}
+
+impl Message {
+    -- ptr must be a newly allocated, NUL-terminated LLVM message.
+    unsafe fn take(api: *Llvm, ptr: MessagePtr) -> &api Self {
+        Message { api: api, ptr: ptr, text: CStr.from_ptr(ptr.as_flurry_ptr()) }
+    }
+
+    fn dispose(api: *Llvm, message: ?MessagePtr) {
+        let ptr? = message else { return; }
+
+        -- A diagnostic is owned by the caller of the LLVM operation.
+        unsafe { api.LLVMDisposeMessage.get()(ptr) }
+    }
+
+    fn c_str(*self) -> &self std.ffi.c.ConstPtr<u8> = self.ptr.*.as_const();
+
+    pub fn as_str(*self) -> &self !LlvmErr str {
+        self.text.to_str()! {
+            _ => return error LlvmErr.Encoding,
+        }
+    }
+}

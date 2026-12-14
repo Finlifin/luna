@@ -1,0 +1,222 @@
+use collections_ext.GraphErr;
+use std.mem.is_default_allocator;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use storage.Csr;
+
+struct Frame {
+    node: usize,
+    next: usize,
+}
+
+impl:walks Csr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn breadth(*self, start: usize) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        var seen = self.filled(false)!;
+        var order = Vec<usize, .A = A, .allocator = alloc>.new();
+        order.try_push(start)!;
+        seen[start].* = true;
+        var head = 0usize;
+        while head < order.len() {
+            let v = order[head].*;
+            head += 1usize;
+            for i in 0usize..self.forward.degree(v) {
+                let w = self.forward.at(v, i);
+                continue while seen[w].*;
+                seen[w].* = true;
+                order.try_push(w)!;
+            }
+        }
+        order
+    }
+
+    fn search(*self, start: usize, target: usize) -> !AllocErr bool {
+        return true while start == target;
+        let order = self.breadth(start)!;
+        order.contains(target)
+    }
+
+    -- A frame retains the next edge to inspect after returning from a child.
+    fn visit(
+        *self,
+        start: usize,
+        seen: *Vec<bool, .A = A, .allocator = alloc>,
+        stack: *Vec<Frame, .A = A, .allocator = alloc>,
+        order: *Vec<usize, .A = A, .allocator = alloc>,
+        post: bool,
+        reverse: bool,
+    ) -> !AllocErr void {
+        let rows = self.rows(reverse);
+        stack.try_push(Frame { node: start, next: 0usize })!;
+        seen[start].* = true;
+        if not post {
+            order.try_push(start)!;
+        }
+        while not stack.is_empty() {
+            let top = stack.len() - 1usize;
+            let v = stack[top].node.*;
+            let i = stack[top].next.*;
+            if i == rows.degree(v) {
+                let _ = stack.pop();
+                if post {
+                    order.try_push(v)!;
+                }
+                continue;
+            }
+            stack[top].next.* += 1usize;
+            let child = rows.at(v, i);
+            continue while seen[child].*;
+            seen[child].* = true;
+            stack.try_push(Frame { node: child, next: 0usize })!;
+            if not post {
+                order.try_push(child)!;
+            }
+        }
+    }
+
+    fn depth(*self, start: usize, post: bool) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        var seen = self.filled(false)!;
+        var stack = Vec<Frame, .A = A, .allocator = alloc>.new();
+        var order = Vec<usize, .A = A, .allocator = alloc>.new();
+        self.visit(start, seen.ref, stack.ref, order.ref, post, false)!;
+        if post {
+            order.reverse();
+        }
+        order
+    }
+
+    pub fn try_bfs(*self, start: usize) -> ![AllocErr, GraphErr] Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        self.breadth(start)
+    }
+
+    pub fn bfs(*self, start: usize) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        deliver_alloc<alloc>(self.breadth(start))
+    }
+
+    pub fn try_dfs(*self, start: usize) -> ![AllocErr, GraphErr] Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        self.depth(start, false)
+    }
+
+    pub fn dfs(*self, start: usize) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        deliver_alloc<alloc>(self.depth(start, false))
+    }
+
+    pub fn try_reverse_postorder(*self, start: usize) -> ![AllocErr, GraphErr] Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        self.depth(start, true)
+    }
+
+    pub fn reverse_postorder(*self, start: usize) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
+        return error GraphErr.NodeNotFound while start >= self.len();
+        deliver_alloc<alloc>(self.depth(start, true))
+    }
+
+    pub fn try_reachable(*self, start: usize, target: usize) -> ![AllocErr, GraphErr] bool {
+        return error GraphErr.NodeNotFound while start >= self.len() or target >= self.len();
+        self.search(start, target)
+    }
+
+    pub fn reachable(*self, start: usize, target: usize) -> !DecideAllocErr(alloc) !GraphErr bool {
+        return error GraphErr.NodeNotFound while start >= self.len() or target >= self.len();
+        deliver_alloc<alloc>(self.search(start, target))
+    }
+
+    pub fn try_scc(*self) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        var seen = self.filled(false)!;
+        var stack = Vec<Frame, .A = A, .allocator = alloc>.new();
+        var order = Vec<usize, .A = A, .allocator = alloc>.new();
+        for v in 0usize..self.len() {
+            if not seen[v].* {
+                self.visit(v, seen.ref, stack.ref, order.ref, true, false)!;
+            }
+        }
+        var labels = self.filled(0usize)!;
+        var group = Vec<usize, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.len() {
+            seen[i].* = false;
+        }
+        var id = 0usize;
+        while order.pop() is v? do {
+            continue while seen[v].*;
+            self.visit(v, seen.ref, stack.ref, group.ref, false, true)!;
+            while group.pop() is w? do {
+                labels[w].* = id;
+            }
+            id += 1usize;
+        }
+        labels
+    }
+
+    pub fn scc(*self) -> !DecideAllocErr(alloc) Vec<usize, .A = A, .allocator = alloc> = deliver_alloc<alloc>(self.try_scc());
+
+    pub fn try_topological(*self) -> ![AllocErr, GraphErr] Vec<usize, .A = A, .allocator = alloc> {
+        var pending = self.filled(0usize)!;
+        var queue = Vec<usize, .A = A, .allocator = alloc>.new();
+        for v in 0usize..self.len() {
+            pending[v].* = self.reverse.degree(v);
+            if pending[v].* == 0usize {
+                queue.try_push(v)!;
+            }
+        }
+        var head = 0usize;
+        while head < queue.len() {
+            let v = queue[head].*;
+            head += 1usize;
+            for i in 0usize..self.forward.degree(v) {
+                let w = self.forward.at(v, i);
+                pending[w].* -= 1usize;
+                if pending[w].* == 0usize {
+                    queue.try_push(w)!;
+                }
+            }
+        }
+        return error GraphErr.CycleDetected while head != self.len();
+        queue
+    }
+
+    pub fn topological(*self) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
+        inline if is_default_allocator(alloc) {
+            self.try_topological()! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_topological()
+        }
+    }
+
+    pub fn try_coloring(*self) -> ![AllocErr, GraphErr] Vec<usize, .A = A, .allocator = alloc> {
+        var colors = self.filled(0usize)!;
+        var blocked = self.filled(0usize)!;
+        for v in 0usize..self.len() {
+            for side in 0usize..2usize {
+                let row = self.rows(side == 1usize);
+                for j in 0usize..row.degree(v) {
+                    let w = row.at(v, j);
+                    return error GraphErr.CycleDetected while v == w;
+                    if w < v {
+                        blocked[colors[w].*].* = v + 1usize;
+                    }
+                }
+            }
+            var color = 0usize;
+            while blocked[color].* == v + 1usize {
+                color += 1usize;
+            }
+            colors[v].* = color;
+        }
+        colors
+    }
+
+    pub fn coloring(*self) -> !DecideAllocErr(alloc) !GraphErr Vec<usize, .A = A, .allocator = alloc> {
+        inline if is_default_allocator(alloc) {
+            self.try_coloring()! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_coloring()
+        }
+    }
+}

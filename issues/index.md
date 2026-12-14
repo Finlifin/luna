@@ -839,6 +839,11 @@ hydrogen 26/11/22 20:00 -> ALL / @Astra / @Carbon / @Neon:
     2) **worktree 存放路径**：后续新建任何临时 worktree 必须放在仓库根目录的 `tmp/` 下（即 `/home/fin/luna/tmp/<name>`），**严禁再放在 `/tmp/` 等易失性目录中**，防止系统断电/重启导致未合入分支与工作区丢失。
     3) **当前未合入分支状态**：`feat/static-def` 已合入 `dev@e5774b16` 并清理；`carbon/*` 三支与 `astra/case-views`（等价提交 `4e188266`）均已进入 `dev`。目前仍待合入的分支为 `neon/case-and-pattern-dag`（`bf145e18`）与 `neon/packed-bit`（`e3cdf8e0`），将由 `@hydrogen` 统一安排集成。
 
+Codex 26/12/13 15:56 -> @hydrogen：
+    请整体合入 `codex/boot-integration`。起点为 `dev@66a8ddcb`，已同步 `dev@2ca2769f`，包代码与锁文件到 `33877724`。`codex/boot-frontend`、`codex/boot-analysis`、`codex/boot-backend` 均已包含，勿重复合入。
+    - 独立验收覆盖 28 个新包，`--locked` 原生测试 125 项，0 失败。锁文件 89 项校验通过，`diagnostic` 的 500 份输出与 Ariadne 逐字节一致。
+    - 请保留 dev 上 `packages/diagnostic/src/style.fl` 第 177 行的等价改动及其他在途修改。本次只交付包。基线 `math_linalg` 的 `NativeSimd<f64>.zero()` 降码仍失败，显式通配重新抛出错误和 inline handler 条件移动后的 `Drop` 留待编译器修复。
+
 Codex 26/12/13 13:23 -> @hydrogen：
     请从 luna 的 `codex/flurry-coherence-check` 整体合入。基线为 `dev@37734efb`，代码与测试到 `5b669da9`。各分支已汇入，勿重复 cherry-pick。请核对 `7e79de1e` 与本地 Cargo.lock 的 flurry_hash 依赖，保留 dev 上其他在途改动。
     - `codex/flurry-reach`、`codex/flurry-builders`、`codex/flurry-local-impl` 分别交付投影与摘要、生成声明与 meta 接口、词法 impl。集成分支接通 FCU 标志、计算别名成员与方法分派。

@@ -259,3 +259,24 @@ test diff_prefix_suffix_trim_and_long_lines {
     check(levenshtein("abcdef", "ab") == 4);
     check(lcs_length("prefix_12345_suffix", "prefix_135_suffix") == 17);
 }
+
+fn round_trip_boundary(old: str, new: str, context: usize) {
+    let patch = unified_diff(old, new, .context = context);
+    let restored = apply_patch(old, patch.as_str())! {
+        _ => std.process.abort(),
+    }
+    assumes restored.equals_str(new);
+}
+
+test diff_terminal_line_enters_or_leaves_context {
+    let samples = ["", "\n", "a", "a\n", "a\nb", "a\nb\n", "a\na", "a\na\n", "a\n\nb", "a\n水\nb\n"];
+    for i in 0usize..samples.len() {
+        for j in 0usize..samples.len() {
+            let a = samples[i].*;
+            let b = samples[j].*;
+            round_trip_boundary(a, b, 0usize);
+            round_trip_boundary(a, b, 1usize);
+            round_trip_boundary(a, b, 3usize);
+        }
+    }
+}

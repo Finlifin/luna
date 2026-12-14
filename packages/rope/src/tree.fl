@@ -1,0 +1,274 @@
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+pub enum EditErr {
+    InvalidRange,
+    NotBoundary,
+    TooLong,
+}
+
+derive Clone, Copy, Eq, Debug for EditErr;
+
+fn deliver(result: ![AllocErr, EditErr] T) -> !DecideAllocErr(allocator) !EditErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+struct Tree {
+    root: ?usize = null,
+    bytes: usize = 0usize,
+    scalars: usize = 0usize,
+    height: usize = 0usize,
+}
+
+derive Clone, Copy for Tree;
+
+enum Node {
+    leaf { source: usize, start: usize },
+    branch { left: Tree, right: Tree },
+}
+
+derive Clone, Copy for Node;
+
+fn count(text: str) -> usize {
+    var n = 0usize;
+    var it = text.chars();
+    while it.next() is ch? do {
+        n += 1usize;
+    }
+    n
+}
+
+pub struct Rope
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    sources: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    nodes: Vec<Node, .A = A, .allocator = allocator>,
+    tree: Tree,
+}
+
+impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            sources: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
+            tree: Tree {},
+        }
+    }
+
+    pub fn byte_len(*self) -> usize = self.tree.bytes.*;
+    pub fn char_len(*self) -> usize = self.tree.scalars.*;
+    pub fn height(*self) -> usize = self.tree.height.*;
+    pub fn is_empty(*self) -> bool = self.byte_len() == 0usize;
+
+    fn leaf(*self, source: usize, start: usize, size: usize) -> !AllocErr Tree {
+        let span = self.sources[source].as_str().slice(start.as(u64), (start + size).as(u64)).unwrap();
+        let id = self.nodes.len();
+        self.nodes.try_push(.leaf { source: source, start: start })!;
+        Tree { root: id, bytes: size, scalars: count(span), height: 1usize }
+    }
+
+    fn branch(*self, left: Tree, right: Tree) -> !AllocErr Tree {
+        return right while left.root == null;
+        return left while right.root == null;
+        let id = self.nodes.len();
+        let height = if left.height > right.height { left.height } else { right.height }
+        self.nodes.try_push(.branch { left: left, right: right })!;
+        Tree { root: id, bytes: left.bytes + right.bytes, scalars: left.scalars + right.scalars, height: height + 1usize }
+    }
+
+    fn children(*self, tree: Tree) -> Tuple<Tree, Tree> {
+        self.nodes[tree.root.unwrap()].* match {
+            .branch { left, right } => (left, right),
+            _ => std.process.abort(),
+        }
+    }
+
+    -- AVL single and double rotations copy only the affected spine.
+    fn balance(*self, left: Tree, right: Tree) -> !AllocErr Tree {
+        if left.height > right.height + 1usize {
+            let (a, b) = self.children(left);
+            if a.height >= b.height {
+                return self.branch(a, self.branch(b, right)!);
+            }
+            let (x, y) = self.children(b);
+            return self.branch(self.branch(a, x)!, self.branch(y, right)!);
+        }
+        if right.height > left.height + 1usize {
+            let (a, b) = self.children(right);
+            if b.height >= a.height {
+                return self.branch(self.branch(left, a)!, b);
+            }
+            let (x, y) = self.children(a);
+            return self.branch(self.branch(left, x)!, self.branch(y, b)!);
+        }
+        self.branch(left, right)
+    }
+
+    fn join(*self, left: Tree, right: Tree) -> !AllocErr Tree {
+        if left.height > right.height + 1usize {
+            let (a, b) = self.children(left);
+            return self.balance(a, self.join(b, right)!);
+        }
+        if right.height > left.height + 1usize {
+            let (a, b) = self.children(right);
+            return self.balance(self.join(left, a)!, b);
+        }
+        self.branch(left, right)
+    }
+
+    fn split(*self, tree: Tree, at: usize) -> !AllocErr Tuple<Tree, Tree> {
+        return (Tree {}, tree) while at == 0usize;
+        return (tree, Tree {}) while at == tree.bytes;
+        self.nodes[tree.root.unwrap()].* match {
+            .leaf { source, start } => (self.leaf(source, start, at)!, self.leaf(source, start + at, tree.bytes - at)!),
+            .branch { left, right } => {
+                if at <= left.bytes {
+                    let (a, b) = self.split(left, at)!;
+                    return (a, self.join(b, right)!);
+                }
+                let (a, b) = self.split(right, at - left.bytes)!;
+                (self.join(left, a)!, b)
+            },
+        }
+    }
+
+    fn build(*self, source: usize, lo: usize, hi: usize) -> !AllocErr Tree {
+        return self.leaf(source, lo, hi - lo) while hi - lo <= 1024usize;
+        let mid = self.sources[source].as_str().floor_char_boundary((lo + (hi - lo) / 2usize).as(u64)).as(usize);
+        self.join(self.build(source, lo, mid)!, self.build(source, mid, hi)!)
+    }
+
+    fn append_source(*self, text: str) -> !AllocErr Tree {
+        return Tree {} while text.is_empty();
+        let id = self.sources.len();
+        self.sources.try_push(String<.A = A, .allocator = alloc>.from_str(text)!)!;
+        self.build(id, 0usize, text.len())
+    }
+
+    pub fn try_from_str(text: str) -> !AllocErr Self {
+        var value = Self.new();
+        value.tree = value.append_source(text)!;
+        value
+    }
+
+    pub fn from_str(text: str) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_from_str(text));
+
+    fn translate(*self, tree: Tree, offset: usize, by_byte: bool) -> ?usize {
+        let limit = if by_byte { tree.bytes } else { tree.scalars }
+        return null while offset > limit;
+        if offset == limit {
+            return if by_byte { tree.scalars } else { tree.bytes }
+        }
+        self.nodes[tree.root.unwrap()].* match {
+            .branch { left, right } => {
+                let pivot = if by_byte { left.bytes } else { left.scalars }
+                return self.translate(left, offset, by_byte) while offset < pivot;
+                let n? = self.translate(right, offset - pivot, by_byte) else { return null; }
+                n + (if by_byte { left.scalars } else { left.bytes })
+            },
+            .leaf { source, start } => {
+                let text = self.sources[source].as_str();
+                if by_byte {
+                    return null while not text.is_char_boundary((start + offset).as(u64));
+                    let prefix? = text.slice(start.as(u64), (start + offset).as(u64)) else { return null; }
+                    return count(prefix);
+                }
+                var it = text.slice(start.as(u64), (start + tree.bytes).as(u64)).unwrap().chars();
+                var pos = 0usize;
+                for i in 0usize..offset {
+                    pos += it.next().unwrap().len_utf8();
+                }
+                pos
+            },
+        }
+    }
+
+    pub fn char_to_byte(*self, index: usize) -> ?usize = self.translate(self.tree.*, index, false);
+    pub fn byte_to_char(*self, offset: usize) -> ?usize = self.translate(self.tree.*, offset, true);
+
+    fn check(*self, lo: usize, hi: usize) -> !EditErr void {
+        return error EditErr.InvalidRange while lo > hi or hi > self.byte_len();
+        return error EditErr.NotBoundary while self.byte_to_char(lo) == null or self.byte_to_char(hi) == null;
+    }
+
+    fn edited(*self, lo: usize, hi: usize, text: str) -> !AllocErr Tree {
+        let (left, rest) = self.split(self.tree.*, lo)!;
+        let (removed, right) = self.split(rest, hi - lo)!;
+        let added = self.append_source(text)!;
+        self.join(self.join(left, added)!, right)
+    }
+
+    pub fn try_replace(*self, lo: usize, hi: usize, text: str) -> ![AllocErr, EditErr] void {
+        self.check(lo, hi)!;
+        return error EditErr.TooLong while text.len() > usize.MAX - (self.byte_len() - (hi - lo));
+        let nodes = self.nodes.len();
+        let sources = self.sources.len();
+        let next = self.edited(lo, hi, text)! {
+            _ as err => {
+                self.nodes.truncate(nodes);
+                self.sources.truncate(sources);
+                return error err;
+            },
+        }
+        self.tree.* = next;
+    }
+
+    pub fn replace(*self, lo: usize, hi: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void = deliver<alloc>(self.try_replace(lo, hi, text));
+    pub fn insert(*self, at: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void = self.replace(at, at, text);
+    pub fn delete(*self, lo: usize, hi: usize) -> !DecideAllocErr(alloc) !EditErr void = self.replace(lo, hi, "");
+
+    pub fn replace_chars(*self, lo: usize, hi: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void {
+        let start? = self.char_to_byte(lo) else { return error EditErr.InvalidRange; }
+        let end? = self.char_to_byte(hi) else { return error EditErr.InvalidRange; }
+        self.replace(start, end, text)
+    }
+
+    fn write(*self, tree: Tree, lo: usize, hi: usize, out: *String<.A = A, .allocator = alloc>) -> !AllocErr void {
+        return while lo == hi;
+        self.nodes[tree.root.unwrap()].* match {
+            .leaf { source, start } => {
+                let span = self.sources[source].as_str().slice((start + lo).as(u64), (start + hi).as(u64)).unwrap();
+                out.push_str(span)!;
+            },
+            .branch { left, right } => {
+                if lo < left.bytes {
+                    self.write(left, lo, if hi < left.bytes { hi } else { left.bytes }, out)!;
+                }
+                if hi > left.bytes {
+                    self.write(right, if lo > left.bytes { lo - left.bytes } else { 0usize }, hi - left.bytes, out)!;
+                }
+            },
+        }
+    }
+
+    fn copy(*self, lo: usize, hi: usize) -> !AllocErr String<.A = A, .allocator = alloc> {
+        var out = String<.A = A, .allocator = alloc>.new();
+        out.reserve(hi - lo)!;
+        self.write(self.tree.*, lo, hi, out.ref)!;
+        out
+    }
+
+    pub fn slice(*self, lo: usize, hi: usize) -> !DecideAllocErr(alloc) !EditErr String<.A = A, .allocator = alloc> {
+        self.check(lo, hi)!;
+        deliver_alloc<alloc>(self.copy(lo, hi))!
+    }
+
+    pub fn to_string(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.copy(0usize, self.byte_len()));
+
+    -- Reclaim old paths and source fragments in one transactional rebuild.
+    pub fn compact(*self) -> !DecideAllocErr(alloc) void {
+        let text = self.to_string()!;
+        let fresh = Self.from_str(text.as_str())!;
+        self.* = fresh;
+    }
+}
