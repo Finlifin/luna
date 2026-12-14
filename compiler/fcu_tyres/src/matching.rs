@@ -112,7 +112,10 @@ pub fn is_builtin_type_head(pool: &SemanticPool, term: TermId) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StructuralHead {
     Nominal(DeclId),
-    NormalForm { head: DeclId, sort: Sort },
+    NormalForm {
+        head: DeclId,
+        sort: Sort,
+    },
     TraitObject(DeclId),
     Tuple,
     Record(SmallVec<[SymId; 4]>),
@@ -123,7 +126,10 @@ pub enum StructuralHead {
     NormalFormFunction(Option<u32>),
     UnsafeFunction,
     PureFunction,
-    AbiFunction { abi: semantic_pool::AbiKind, variadic: bool },
+    AbiFunction {
+        abi: semantic_pool::AbiKind,
+        variadic: bool,
+    },
     Function(SmallVec<[Sort; 4]>),
     Closure,
     ContextualClosure,

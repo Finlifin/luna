@@ -542,8 +542,7 @@ pub fn expand_source_file_with_context(
         ));
     }
 
-    let mut materialized =
-        materialize_expanded(source_map, source_file, &final_tokens, provenance);
+    let mut materialized = materialize_expanded(source_map, source_file, &final_tokens, provenance);
     materialized.observed_inputs = observed_inputs;
     Ok((materialized, Vec::new()))
 }

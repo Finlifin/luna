@@ -1483,7 +1483,11 @@ pub const PACKAGE = {
     );
     let bad_src_path = bad_tmp.write("src/lib.fl", "pub fn ok() -> i32 { 1 }\n");
     let mut bad_analyzer = anar::WorkspaceAnalyzer::new(None);
-    bad_analyzer.open_document(&path_to_uri(&bad_src_path), 1, "pub fn ok() -> i32 { 1 }\n".into());
+    bad_analyzer.open_document(
+        &path_to_uri(&bad_src_path),
+        1,
+        "pub fn ok() -> i32 { 1 }\n".into(),
+    );
     let mf_diags = bad_analyzer.diagnostics_for(&bad_manifest);
     assert!(
         mf_diags.iter().any(|d| d.message.contains("tier")),
@@ -1533,7 +1537,10 @@ pub fn broken_macro() -> i32 {
     analyzer.change_document(
         &file_uri,
         2,
-        &[JsonValue::object([("text", JsonValue::from(bad_macro_src))])],
+        &[JsonValue::object([(
+            "text",
+            JsonValue::from(bad_macro_src),
+        )])],
     );
     let bad_diags = analyzer.diagnostics_for(&file_path);
     assert!(

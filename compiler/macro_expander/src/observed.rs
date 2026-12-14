@@ -44,9 +44,7 @@ impl ObservedMacroInputs {
     /// the current process environment and filesystem.
     pub fn validate_current(&self) -> bool {
         for (name, expected_digest) in &self.env_vars {
-            let actual_digest = std::env::var(name)
-                .ok()
-                .map(|v| sha256_bytes(v.as_bytes()));
+            let actual_digest = std::env::var(name).ok().map(|v| sha256_bytes(v.as_bytes()));
             if &actual_digest != expected_digest {
                 return false;
             }

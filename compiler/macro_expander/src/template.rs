@@ -540,7 +540,9 @@ fn expand_slice_with_construction(
                 TokenKind::Dot | TokenKind::Comma | TokenKind::At | TokenKind::As => {
                     use_can_end = false;
                 }
-                TokenKind::Id | TokenKind::Star | TokenKind::SeparatedStar(lex::OpPostfix::EMPTY) => {
+                TokenKind::Id
+                | TokenKind::Star
+                | TokenKind::SeparatedStar(lex::OpPostfix::EMPTY) => {
                     use_can_end = true;
                 }
                 _ => {}

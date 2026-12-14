@@ -151,8 +151,7 @@ fn flatten_physical_type(
             let mut unaligned = false;
             if *len <= 32 {
                 for i in 0..*len {
-                    let (_, _, u) =
-                        flatten_physical_type(elem, base_offset + i * elem_stride, out);
+                    let (_, _, u) = flatten_physical_type(elem, base_offset + i * elem_stride, out);
                     unaligned |= u;
                 }
             }
