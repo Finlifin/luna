@@ -2112,6 +2112,9 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::Application(callee, args) | OwnedExprKind::NFApplication(callee, args) => {
             let is_nf_app = matches!(expr.kind, OwnedExprKind::NFApplication(..));
+            if is_nf_app {
+                check_type_quote_paths(exec, elab, file, expr_id)?;
+            }
             elaborate_call_expr(exec, elab, file, *callee, args, expected, is_nf_app, span)
         }
         OwnedExprKind::Index(base, args) => {
@@ -10091,7 +10094,7 @@ fn elaborate_call_expr(
         for a in explicit_clause_hir {
             match a {
                 OwnedArg::Positional(ae) | OwnedArg::Implicit(ae) | OwnedArg::Expand(ae) => {
-                    collect_type_expr_runtime_args(exec, elab, file, *ae, &mut carried_env_hir, 0);
+                    collect_type_expr_runtime_args(exec, elab, file, *ae, &mut carried_env_hir);
                     if let Ok(t) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
                         explicit_clause_terms.push(t);
                         explicit_positional.push(*ae);
@@ -10374,7 +10377,6 @@ fn elaborate_call_expr(
                                     file,
                                     inner_ty_id,
                                     &mut method_carried_env_hir,
-                                    0,
                                 );
                             }
                             combined_named_clauses.extend_from_slice(&explicit_named_clauses);
@@ -10756,6 +10758,7 @@ fn elaborate_call_expr(
                                 && subject != TermId::ANY_TYPE
                                 && !crate::sigs::term_contains_any_marker(elab.pool(), subject, 0)
                             {
+                                check_type_quote_paths(exec, elab, file, ae)?;
                                 crate::sigs::validate_is_type_term(
                                     elab.pt, elab.file, arg_span, elab.unit, subject,
                                 )?;
@@ -11207,14 +11210,7 @@ fn elaborate_call_expr(
                 // those nested in generic arguments) before discarding its HIR.
                 let mut receiver_deps = SmallVec::new();
                 if term_contains_hole(elab.pool(), target_ty, 0) {
-                    collect_type_expr_runtime_args(
-                        exec,
-                        elab,
-                        file,
-                        *recv_id,
-                        &mut receiver_deps,
-                        0,
-                    );
+                    collect_type_expr_runtime_args(exec, elab, file, *recv_id, &mut receiver_deps);
                 }
                 receiver_deps.extend_from_slice(&carried_env_hir);
                 return finish_decl_call_with_positionals(
@@ -12185,38 +12181,9 @@ fn elaborate_call_expr(
                             },
                         );
                         let res_env = if term_contains_hole(elab.pool(), res_core, 0) {
-                            let mut atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                            let callee_hir_args: &[OwnedArg] = match &file.expr(callee_id).kind {
-                                OwnedExprKind::NFApplication(_, rargs)
-                                | OwnedExprKind::Application(_, rargs) => rargs.as_slice(),
-                                OwnedExprKind::Path { segments, .. } => {
-                                    segments.last().map_or(&[], |s| s.args.as_slice())
-                                }
-                                _ => &[],
-                            };
-                            for ra in callee_hir_args {
-                                let ae = match ra {
-                                    OwnedArg::Named(_, e)
-                                    | OwnedArg::Positional(e)
-                                    | OwnedArg::Implicit(e)
-                                    | OwnedArg::Expand(e)
-                                    | OwnedArg::PostLambda(e) => *e,
-                                };
-                                let target_e = match &file.expr(ae).kind {
-                                    OwnedExprKind::Ref(inner) => *inner,
-                                    _ => ae,
-                                };
-                                if let Some(loc) = lookup_local_from_expr(elab, file, target_e) {
-                                    let atom = elab
-                                        .locals
-                                        .extra(loc)
-                                        .and_then(|ex| ex.runtime_atom)
-                                        .unwrap_or_else(|| {
-                                            RuntimeAtom::local(elab.owner_decl.0, loc.0)
-                                        });
-                                    atoms.push(atom);
-                                }
-                            }
+                            let mut deps = SmallVec::new();
+                            collect_type_expr_runtime_args(exec, elab, file, callee_id, &mut deps);
+                            let atoms = local_runtime_atoms(elab, file, &deps)?;
                             if !atoms.is_empty() {
                                 elab.intern_runtime_env(&atoms)
                             } else if let Some((_, exp_env)) = peeled_expected_nom
@@ -13179,7 +13146,7 @@ fn finish_decl_call_with_positionals(
         clause_metas.push(elab.inf.meta_term(m));
     }
 
-    let carried_atoms = local_runtime_atoms(elab, file, carried_env_hir);
+    let carried_atoms = local_runtime_atoms(elab, file, carried_env_hir)?;
     let mut explicit_runtime_deps: SmallVec<[(usize, TypeRef, TypeRef, ExprId); 4]> =
         SmallVec::new();
     // Receiver type arguments precede the explicit clause list. Once the
@@ -13196,7 +13163,7 @@ fn finish_decl_call_with_positionals(
                     .is_some_and(|p| p.sort == Sort::Runtime)
             {
                 let (value, ty) = elaborate_expr(exec, elab, file, expr, None)?;
-                let dep = extract_runtime_identity_of_expr(elab, file, expr, value, ty);
+                let dep = extract_runtime_identity_of_expr(elab, file, expr, value, ty)?;
                 explicit_runtime_deps.push((ci, dep, ty, value));
                 dep
             } else {
@@ -13429,7 +13396,7 @@ fn finish_decl_call_with_positionals(
             let pd = type_param_decls[ci];
             if pd.sort == Sort::Runtime {
                 let (val_e, val_ty) = elaborate_expr(exec, elab, file, expr_id, None)?;
-                let dep_tr = extract_runtime_identity_of_expr(elab, file, expr_id, val_e, val_ty);
+                let dep_tr = extract_runtime_identity_of_expr(elab, file, expr_id, val_e, val_ty)?;
                 explicit_runtime_deps.push((ci, dep_tr, val_ty, val_e));
                 if let Some(&meta_id) = clause_metas.get(ci) {
                     let arg_inf = elab.inf.frozen(dep_tr);
@@ -14885,7 +14852,6 @@ fn finish_decl_call_with_positionals(
                                         &callee_file,
                                         param_ty_e,
                                         &mut var_carried_env,
-                                        0,
                                     );
                                 }
                                 let env_file: &OwnedFileHir = if var_carried_env.is_empty() {
@@ -16564,19 +16530,11 @@ fn finish_decl_call_with_positionals(
                 file,
                 arg_expr,
                 &mut effective_carried_env_hir,
-                0,
             );
         }
     }
     for &(_name, expr_id) in &named_args {
-        collect_type_expr_runtime_args(
-            exec,
-            elab,
-            file,
-            expr_id,
-            &mut effective_carried_env_hir,
-            0,
-        );
+        collect_type_expr_runtime_args(exec, elab, file, expr_id, &mut effective_carried_env_hir);
     }
     let mut final_ret = final_ret;
     let need_carried = self_subj_has_hole
@@ -16595,7 +16553,7 @@ fn finish_decl_call_with_positionals(
             let mut result_atoms = SmallVec::<[RuntimeAtom; 4]>::new();
             for &ce_id in &effective_carried_env_hir {
                 let (val_e, val_ty) = elaborate_expr(exec, elab, file, ce_id, None)?;
-                let dep_tr = extract_runtime_identity_of_expr(elab, file, ce_id, val_e, val_ty);
+                let dep_tr = extract_runtime_identity_of_expr(elab, file, ce_id, val_e, val_ty)?;
                 if !crate::open_fn::is_default_allocator_term(elab.pt.fcu, dep_tr.core) {
                     carried_exprs.push(val_e);
                     result_atoms.extend(elab.pool().env_atoms(dep_tr.env));
@@ -17818,108 +17776,115 @@ fn try_eval_runtime_comptime_call(
     }
 }
 
+/// Gather only declaration arguments whose domains are runtime dependencies.
+/// Keep the order of the declaration slots (also for named arguments), never
+/// confuse ordinary call arguments with quote clauses, and follow nested
+/// types without an arbitrary nesting cutoff.
 fn collect_type_expr_runtime_args(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
     out: &mut SmallVec<[OwnedExprId; 4]>,
-    depth: usize,
 ) {
-    if depth > 12 || expr_id.is_none() {
-        return;
-    }
-    match &file.expr(expr_id).kind {
-        OwnedExprKind::NFApplication(callee, args) | OwnedExprKind::Application(callee, args) => {
-            let tparams_opt = resolve_expr_to_decl(elab.pt, file, *callee)
-                .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
-                .map(|s| decode_param_decls(elab.pool(), s.type_params));
-            let mut pos_idx = 0usize;
-            for a in args {
-                if let OwnedArg::Named(n, ve) = a {
-                    let sym = elab.intern_sym(n);
-                    if tparams_opt.as_ref().is_some_and(|tps| {
-                        tps.iter().any(|pd| {
-                            pd.sort == Sort::Runtime
-                                && (pd.name == OptSymId::some(sym) || n == "allocator")
-                        })
-                    }) {
-                        out.push(*ve);
-                        continue;
-                    }
-                } else if let OwnedArg::Positional(ve) = a {
-                    let idx = pos_idx;
-                    pos_idx += 1;
-                    if tparams_opt
-                        .as_ref()
-                        .and_then(|tps| tps.get(idx))
-                        .is_some_and(|pd| pd.sort == Sort::Runtime)
-                    {
-                        out.push(*ve);
-                        continue;
+    use crate::hir_repr::OwnedTyParamKind;
+
+    let mut pending = SmallVec::<[(OwnedExprId, bool); 8]>::new();
+    pending.push((expr_id, false));
+    while let Some((expr, is_quote)) = pending.pop() {
+        if expr.is_none() {
+            continue;
+        }
+        if is_quote {
+            out.push(expr);
+            continue;
+        }
+        let (head, args) = match &file.expr(expr).kind {
+            OwnedExprKind::NFApplication(head, args) => (*head, args),
+            OwnedExprKind::Path { segments, .. } => {
+                let Some(segment) = segments.last().filter(|seg| !seg.args.is_empty()) else {
+                    continue;
+                };
+                (expr, &segment.args)
+            }
+            OwnedExprKind::Application(head, args) => {
+                for arg in args.iter().rev() {
+                    match arg {
+                        OwnedArg::Named(_, e)
+                        | OwnedArg::Positional(e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::Expand(e) => pending.push((*e, false)),
+                        OwnedArg::PostLambda(_) => {}
                     }
                 }
-                if let OwnedArg::Positional(e)
-                | OwnedArg::Named(_, e)
-                | OwnedArg::Implicit(e)
-                | OwnedArg::Expand(e) = a
-                {
-                    collect_type_expr_runtime_args(exec, elab, file, *e, out, depth + 1);
-                }
+                pending.push((*head, false));
+                continue;
             }
-        }
-        OwnedExprKind::Path { segments, res } => {
-            let tparams_opt = res
-                .and_then(|(p, i)| file.resolve_def(p, i))
-                .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
-                .map(|s| decode_param_decls(elab.pool(), s.type_params));
-            for seg in segments {
-                let mut pos_idx = 0usize;
-                for a in &seg.args {
-                    if let OwnedArg::Named(n, ve) = a {
-                        let sym = elab.intern_sym(n);
-                        if tparams_opt.as_ref().is_some_and(|tps| {
-                            tps.iter().any(|pd| {
-                                pd.sort == Sort::Runtime
-                                    && (pd.name == OptSymId::some(sym) || n == "allocator")
-                            })
-                        }) {
-                            out.push(*ve);
-                            continue;
-                        }
-                    } else if let OwnedArg::Positional(ve) = a {
-                        let idx = pos_idx;
-                        pos_idx += 1;
-                        if tparams_opt
-                            .as_ref()
-                            .and_then(|tps| tps.get(idx))
-                            .is_some_and(|pd| pd.sort == Sort::Runtime)
-                        {
-                            out.push(*ve);
-                            continue;
-                        }
-                    }
-                    if let OwnedArg::Positional(e)
-                    | OwnedArg::Named(_, e)
-                    | OwnedArg::Implicit(e)
-                    | OwnedArg::Expand(e) = a
-                    {
-                        collect_type_expr_runtime_args(exec, elab, file, *e, out, depth + 1);
+            OwnedExprKind::TyPtr(inner)
+            | OwnedExprKind::TyOptional(inner)
+            | OwnedExprKind::TyTraitObject(inner)
+            | OwnedExprKind::LiftType(inner)
+            | OwnedExprKind::ReachabilityQualifiedType { inner, .. }
+            | OwnedExprKind::Attributed(_, inner)
+            | OwnedExprKind::RefinedType { base: inner, .. }
+            | OwnedExprKind::Defer(inner) => {
+                pending.push((*inner, false));
+                continue;
+            }
+            OwnedExprKind::TyClosure(a, b)
+            | OwnedExprKind::TyFnArrow(a, b)
+            | OwnedExprKind::ErrorQualifiedType(a, b)
+            | OwnedExprKind::EffectQualifiedType(a, b) => {
+                pending.push((*b, false));
+                pending.push((*a, false));
+                continue;
+            }
+            OwnedExprKind::TyFn { params, .. } => {
+                for param in params.iter().rev() {
+                    match &param.kind {
+                        OwnedTyParamKind::PositionalDependencyCatched(_, ty)
+                        | OwnedTyParamKind::Positional(ty)
+                        | OwnedTyParamKind::Optional(_, ty, _)
+                        | OwnedTyParamKind::Variadic(_, ty) => pending.push((*ty, false)),
+                        _ => {}
                     }
                 }
+                continue;
             }
-        }
-        OwnedExprKind::TyPtr(inner)
-        | OwnedExprKind::TyOptional(inner)
-        | OwnedExprKind::LiftType(inner) => {
-            collect_type_expr_runtime_args(exec, elab, file, *inner, out, depth + 1);
-        }
-        OwnedExprKind::Tuple(items) => {
-            for &it in items {
-                collect_type_expr_runtime_args(exec, elab, file, it, out, depth + 1);
+            OwnedExprKind::Tuple(items) | OwnedExprKind::List(items) => {
+                pending.extend(items.iter().rev().map(|&item| (item, false)));
+                continue;
             }
+            _ => continue,
+        };
+        let params = resolve_expr_to_decl(elab.pt, file, head)
+            .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
+            .map(|s| decode_param_decls(elab.pool(), s.type_params))
+            .unwrap_or_default();
+        let mut positional = 0usize;
+        let mut slots = SmallVec::<[(usize, OwnedExprId); 4]>::new();
+        for arg in args {
+            let (index, value) = match arg {
+                OwnedArg::Named(name, value) => {
+                    let name = elab.intern_sym(name);
+                    let idx = params.iter().position(|pd| pd.name.get() == Some(name));
+                    (idx.unwrap_or(usize::MAX), *value)
+                }
+                OwnedArg::Positional(value) | OwnedArg::Implicit(value) => {
+                    let idx = positional;
+                    positional += 1;
+                    (idx, *value)
+                }
+                OwnedArg::Expand(value) => (usize::MAX, *value),
+                OwnedArg::PostLambda(_) => continue,
+            };
+            slots.push((index, value));
         }
-        _ => {}
+        slots.sort_by_key(|&(idx, _)| idx);
+        for (idx, value) in slots.into_iter().rev() {
+            let runtime = params.get(idx).is_some_and(|pd| pd.sort == Sort::Runtime);
+            pending.push((value, runtime));
+        }
     }
 }
 
@@ -26330,8 +26295,8 @@ fn eval_type_expr_to_type_ref(
     )?;
     let env = if term_contains_hole(elab.pool(), core, 0) {
         let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
-        collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-        let mut atoms = local_runtime_atoms(elab, file, &ce_hir);
+        collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir);
+        let mut atoms = local_runtime_atoms(elab, file, &ce_hir)?;
         if atoms.is_empty() {
             for li in 0..elab.locals.slots.len() {
                 let loc = LocalIdx(li as u32);
@@ -27087,47 +27052,130 @@ fn argument_identity(elab: &UnitElab<'_, '_, '_>, ir_expr: ExprId) -> Option<Typ
     }
 }
 
+/// A quote names a fixed environment, not a future read of a reassignable
+/// slot. Taking a slot's address fixes its location without reading its value.
+/// Check at the point that still knows the source path: a RuntimeAtom alone
+/// cannot distinguish the two operations.
+fn checked_quote_local(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+) -> ElabResult<Option<LocalIdx>> {
+    let mut path = arg;
+    loop {
+        match file.expr(path).kind {
+            OwnedExprKind::Ref(inner) => {
+                let OwnedExprKind::Deref(base) = file.expr(inner).kind else {
+                    break;
+                };
+                path = base;
+            }
+            OwnedExprKind::Deref(inner) => {
+                let OwnedExprKind::Ref(base) = file.expr(inner).kind else {
+                    break;
+                };
+                path = base;
+            }
+            _ => break,
+        }
+    }
+    let (target, by_address) = match file.expr(path).kind {
+        OwnedExprKind::Ref(inner) => (inner, true),
+        _ => (path, false),
+    };
+    let span = file.expr(arg).span;
+    let message = if let Some(loc) = lookup_local_from_expr(elab, file, target) {
+        let slot = &elab.locals.slots[loc.index()];
+        if by_address || !slot.is_mutable() || slot.is_comptime() {
+            elab.check_local_initialized(loc, span)?;
+            return Ok(Some(loc));
+        }
+        let name = slot
+            .name
+            .get()
+            .map(|s| elab.pool().sym_str(s))
+            .unwrap_or("value");
+        format!(
+            "runtime `quote` requires a stable path, but `{name}` is a mutable binding. Bind `let snap = {name};` and pass `snap`"
+        )
+    } else {
+        // Qualified global paths and forwarded clause parameters do not
+        // necessarily have a local slot. A field read through a local, even
+        // a `let`, needs independent stability evidence (bindings.md).
+        let mut base = target;
+        while let OwnedExprKind::Projection(inner, _) = file.expr(base).kind {
+            base = inner;
+        }
+        if lookup_local_from_expr(elab, file, base).is_none()
+            && matches!(
+                file.expr(base).kind,
+                OwnedExprKind::ResolvedDef { .. }
+                    | OwnedExprKind::ResolvedClauseParam(..)
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::Path { .. }
+            )
+        {
+            return Ok(None);
+        }
+        "runtime `quote` requires a stable path. Bind the argument to an immutable `let` first"
+            .to_owned()
+    };
+    if elab.undo.in_speculative_probe() {
+        return Err(ElabError::TransitiveFail);
+    }
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2202),
+        message,
+    )))
+}
+
+/// A type value used for reflection still has to be well-formed, even when
+/// the operation (e.g. a layout query) never materializes its environment.
+fn check_type_quote_paths(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    ty: OwnedExprId,
+) -> ElabResult<()> {
+    let mut deps = SmallVec::new();
+    collect_type_expr_runtime_args(exec, elab, file, ty, &mut deps);
+    for dep in deps {
+        checked_quote_local(elab, file, dep)?;
+    }
+    Ok(())
+}
+
 fn extract_runtime_identity_of_expr(
-    elab: &UnitElab<'_, '_, '_>,
+    elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
     ir_expr: ExprId,
     ty: TypeRef,
-) -> TypeRef {
-    if let Some(identity) = argument_identity(elab, ir_expr) {
-        return identity;
-    }
-    // Check if this is `&local` or `local` with a tracked `RuntimeAtom`!
-    let target_expr = match &file.expr(expr_id).kind {
-        OwnedExprKind::Ref(inner) => *inner,
-        _ => expr_id,
-    };
-    if let Some(loc) = lookup_local_from_expr(elab, file, target_expr) {
-        return local_identity(elab, loc);
-    }
-    ty
+) -> ElabResult<TypeRef> {
+    let loc = checked_quote_local(elab, file, expr_id)?;
+    Ok(argument_identity(elab, ir_expr)
+        .or_else(|| loc.map(|loc| local_identity(elab, loc)))
+        .unwrap_or(ty))
 }
 
 fn local_runtime_atoms(
-    elab: &UnitElab<'_, '_, '_>,
+    elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     args: &[OwnedExprId],
-) -> SmallVec<[RuntimeAtom; 4]> {
-    args.iter()
-        .filter_map(|&arg| {
-            let target = match file.expr(arg).kind {
-                OwnedExprKind::Ref(inner) => inner,
-                _ => arg,
-            };
-            let loc = lookup_local_from_expr(elab, file, target)?;
-            Some(
+) -> ElabResult<SmallVec<[RuntimeAtom; 4]>> {
+    let mut atoms = SmallVec::new();
+    for &arg in args {
+        if let Some(loc) = checked_quote_local(elab, file, arg)? {
+            atoms.push(
                 elab.locals
                     .extra(loc)
                     .and_then(|ex| ex.runtime_atom)
                     .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0)),
-            )
-        })
-        .collect()
+            );
+        }
+    }
+    Ok(atoms)
 }
 
 fn lookup_local_from_expr(
@@ -27137,10 +27185,16 @@ fn lookup_local_from_expr(
 ) -> Option<LocalIdx> {
     match &file.expr(expr_id).kind {
         OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
-            elab.locals.lookup_hir(*hid).or_else(|| {
-                let s = elab.intern_sym(name);
-                elab.locals.lookup_name(s)
-            })
+            let sym = elab.intern_sym(name);
+            elab.locals
+                .lookup_hir(*hid)
+                .filter(|&loc| {
+                    elab.locals.slots[loc.index()]
+                        .name
+                        .get()
+                        .is_none_or(|n| n == sym)
+                })
+                .or_else(|| elab.locals.lookup_name(sym))
         }
         OwnedExprKind::ResolvedClauseParam(name, _) => {
             let s = elab.intern_sym(name);
