@@ -1,15 +1,14 @@
 use builtin.emit_item;
-use builtin.fmt.{ByteWriter, Debug};
+use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
 use small_vec.SmallVec;
-use std.mem.{Allocator, DefaultAllocator, Id};
-use storage.{dealloc_heap_buffer, drop_range, slot_address};
+use std.mem.{Allocator, DefaultAllocator, Id, NonNull}
+use storage.{dangling_ptr, dealloc_heap_buffer, drop_range, slot_ptr}
 
 {-
     Standard protocol implementations (`Clone`, `Eq`, `Hash`, `Debug`, `Index`,
-    `IndexMut`, `IntoIterator` / `SmallVecIter`) for `SmallVec<T, N>`.
+    `IntoIterator` / `SmallVecIter`) for `SmallVec<T, N>`.
 -}
-
 impl:small_vec_clone Clone for SmallVec<T, N, .A = A, .allocator = alloc>
 where
     T :- Clone,
@@ -40,22 +39,14 @@ where
         if len == 0usize {
             return true;
         }
-        let base_a = self.as_addr();
-        let base_b = other.as_addr();
-        if base_a == base_b {
+        let base_a = self.as_ptr();
+        let base_b = other.as_ptr();
+        if unsafe { base_a.addr() == base_b.addr() } {
             return true;
         }
         var i: usize = 0usize;
         while i < len {
-            let slot_a = slot_address<T>(base_a, i);
-            let slot_b = slot_address<T>(base_b, i);
-            var left = unsafe { builtin.mem.raw_read(T, slot_a) };
-            var right = unsafe { builtin.mem.raw_read(T, slot_b) };
-            let same = left.ref.eq(right.ref);
-            unsafe {
-                builtin.mem.raw_write(slot_a, left);
-                builtin.mem.raw_write(slot_b, right);
-            }
+            let same = slot_ptr(self.as_ptr(), i).eq(slot_ptr(other.as_ptr(), i));
             if not same {
                 return false;
             }
@@ -73,21 +64,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
         let len = self.len();
         state.write_length_prefix(len);
         if len == 0usize {
             return;
         }
-        let base = self.as_addr();
         var i: usize = 0usize;
         while i < len {
-            let slot = slot_address<T>(base, i);
-            var item = unsafe { builtin.mem.raw_read(T, slot) };
-            item.ref.hash(state);
-            unsafe {
-                builtin.mem.raw_write(slot, item);
-            }
+            slot_ptr(self.as_ptr(), i).hash(state);
             i = i + 1usize;
         }
     }
@@ -104,14 +93,17 @@ where
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
         var first = true;
-        self.try_for_each_ref(|elem| {
-            if not first {
-                output.write_byte(44u8)!;
-                output.write_byte(32u8)!;
-            }
-            first = false;
-            elem.write_debug(output)
-        })!;
+        self
+            .try_for_each_ref(
+                |elem| {
+                    if not first {
+                        output.write_byte(44u8)!;
+                        output.write_byte(32u8)!;
+                    }
+                    first = false;
+                    elem.write_debug(output)
+                },
+            )!;
         output.write_byte(93u8)
     }
 }
@@ -129,22 +121,7 @@ where
     fn index(*self, idx: usize) -> *T {
         let len = self.len();
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(self.as_addr(), idx)) }
-    }
-}
-
-impl:small_vec_index_mut IndexMut<usize> for SmallVec<T, N, .A = A, .allocator = alloc>
-where
-    T,
-    N: usize,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn index_mut(*self, idx: usize) -> *T {
-        let len = self.len();
-        assumes idx < len;
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(self.as_addr(), idx)) }
+        slot_ptr(self.as_ptr(), idx)
     }
 }
 
@@ -159,7 +136,7 @@ where
     head: usize,
     raw_len: usize,
     raw_cap: usize,
-    heap_addr: usize,
+    heap: ?NonNull<u8>,
     inline_buf: MaybeUninit<Array<T, N>>,
 }
 
@@ -175,21 +152,24 @@ where
         let head = self.head.*;
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        let heap = self.heap_addr.*;
+        let heap = self.heap.*;
         self.head.* = len;
         self.raw_len.* = 0usize;
         self.raw_cap.* = N;
-        self.heap_addr.* = 0usize;
-        if heap != 0usize {
-            drop_range<T>(heap, head, len);
-            dealloc_heap_buffer<T, A>(alloc, heap, cap);
-            return;
+        self.heap.* = null;
+        heap match {
+            nn? => {
+                drop_range<T>(unsafe { nn.as_ptr().cast_ptr(T) }, head, len);
+                dealloc_heap_buffer<T, A>(alloc, nn, cap);
+                return;
+            },
+            null => {},
         }
         let base = if builtin.mem.size_of(T) == 0usize {
-            builtin.mem.align_of(T)
+            dangling_ptr(T)
         } else {
-            unsafe { builtin.mem.ptr_addr(self.inline_buf) }
-        };
+            unsafe { self.inline_buf.as_ptr().cast_ptr(T) }
+        }
         drop_range<T>(base, head, len);
     }
 }
@@ -207,18 +187,19 @@ where
     inline fn iterate(self) -> #emit_item<T> void {
         var iter = self;
         let len = iter.raw_len;
-        let heap = iter.heap_addr;
+        let heap = iter.heap;
         while iter.head < len {
             let idx = iter.head;
             iter.head = idx + 1usize;
             let base = if builtin.mem.size_of(T) == 0usize {
-                builtin.mem.align_of(T)
-            } else if heap != 0usize {
-                heap
+                dangling_ptr(T)
             } else {
-                unsafe { builtin.mem.ptr_addr(iter.inline_buf.ref) }
-            };
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, idx)) };
+                heap match {
+                    nn? => unsafe { nn.as_ptr().cast_ptr(T) },
+                    null => unsafe { iter.inline_buf.ref.as_ptr().cast_ptr(T) },
+                }
+            }
+            let elem = unsafe { builtin.mem.read(slot_ptr(base, idx)) }
             emit_item(elem)#;
         }
     }
@@ -238,19 +219,11 @@ where
         var this = self;
         let len = this.raw_len;
         let cap = this.raw_cap;
-        let heap = this.heap_addr;
-        let buf = unsafe {
-            builtin.mem.raw_read(MaybeUninit<Array<T, N>>, builtin.mem.ptr_addr(this.inline_buf.ref),)
-        };
+        let heap = this.heap;
+        let buf = unsafe { builtin.mem.read(this.inline_buf.ref) }
         this.raw_len = 0usize;
         this.raw_cap = N;
-        this.heap_addr = 0usize;
-        SmallVecIter<T, N, .A = A, .allocator = alloc> {
-            head: 0usize,
-            raw_len: len,
-            raw_cap: cap,
-            heap_addr: heap,
-            inline_buf: buf,
-        }
+        this.heap = null;
+        SmallVecIter<T, N, .A = A, .allocator = alloc> { head: 0usize, raw_len: len, raw_cap: cap, heap: heap, inline_buf: buf }
     }
 }

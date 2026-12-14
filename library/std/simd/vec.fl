@@ -1,7 +1,7 @@
 {-
     Typed generic SIMD vector `Simd<T, N>` with full Flurry protocol integration
     (`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`/`Not`/`*Assign`, `Index<usize>`,
-    `IndexMut<usize>`, masked & swizzle `SpaceApply`, `Debug`, `Hash`, `Default`),
+    masked & swizzle `SpaceApply`, `Debug`, `Hash`, `Default`),
     pointer & slice I/O, rich comparisons, reductions, shuffles, compaction, and
     compile-time target-width dispatch (`NativeSimd<T>`, `NativeMask<T>`).
 
@@ -1439,7 +1439,7 @@ impl RemAssign for Simd<T, N> where T :- Copy, N: usize {
 }
 
 -- ============================================================================
--- Direct Lane Indexing (`v[i].*`, `v[i].* = x`) via Index / IndexMut
+-- Direct Lane Indexing (`v[i].*`, `v[i].* = x`) via Index
 -- ============================================================================
 
 impl Index<usize> for Simd<T, N> where T, N: usize {
@@ -1451,12 +1451,6 @@ impl Index<usize> for Simd<T, N> where T, N: usize {
 
     fn index(*self, idx: usize) -> *T {
         self.data.index(idx)
-    }
-}
-
-impl IndexMut<usize> for Simd<T, N> where T, N: usize {
-    fn index_mut(*self, idx: usize) -> *T {
-        self.data.index_mut(idx)
     }
 }
 

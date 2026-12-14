@@ -3,11 +3,10 @@
     vector (`SmallVec<T, N>`) with overlapping inline/heap storage,
     runtime-dependent allocator support, and zero-`AllocErr` default delivery.
 -}
-
 pub use small_vec.SmallVec;
 pub use traits.SmallVecIter;
 
-use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock};
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, NonNull, RawBlock}
 use std.prelude.*;
 
 fn expect(cond: bool) {
@@ -22,23 +21,22 @@ struct ZeroSized {}
 
 struct DropCounter {
     id: u64,
-    counter_addr: usize,
+    counter: NonNull<usize>,
 }
 
 impl Drop for DropCounter {
     fn drop(*self) {
-        let addr = self.counter_addr.*;
-        if addr != 0usize {
-            let cur = unsafe { builtin.mem.raw_read(usize, addr) };
-            unsafe {
-                builtin.mem.raw_write(addr, cur + 1usize);
-            }
+        let ptr = unsafe { self.counter.*.as_ptr() }
+        let cur = unsafe { builtin.mem.read(ptr) }
+        unsafe {
+            builtin.mem.write(ptr, cur + 1usize);
         }
     }
 }
 
 test small_vec_compact_layout_and_inline_ops {
-    -- Verify inline stack capacity without heap spill
+    -- Verify inline stack capacity without heap spill and preserved compact layout size
+    expect(Type.size_of(SmallVec<u64, 4>) == 3usize * Type.size_of(usize) + 4usize * Type.size_of(u64));
     expect(SmallVec<u8, 16>.inline_capacity() == 16usize);
     expect(SmallVec<u64, 4>.inline_capacity() == 4usize);
 
@@ -126,27 +124,27 @@ test small_vec_spill_grow_and_shrink_back_inline {
 
 test small_vec_non_copy_strings_and_drop_safety {
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
+    let counter = unsafe { NonNull<usize>.new_unchecked(dropped.ref) };
 
     -- Inline drop test (no spill)
     do {
         var inline_sv = SmallVec<DropCounter, 4>.new();
-        inline_sv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
-        inline_sv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
-        inline_sv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        inline_sv.ref.push(DropCounter { id: 1u64, counter: counter });
+        inline_sv.ref.push(DropCounter { id: 2u64, counter: counter });
+        inline_sv.ref.push(DropCounter { id: 3u64, counter: counter });
         expect(not inline_sv.ref.is_spilled());
         expect(dropped == 0usize);
-    };
+    }
     expect(dropped == 3usize);
 
     -- Spill + truncate + pop + drop test
     dropped = 0usize;
     do {
         var spilled_sv = SmallVec<DropCounter, 2>.new();
-        spilled_sv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
-        spilled_sv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
-        spilled_sv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
-        spilled_sv.ref.push(DropCounter { id: 4u64, counter_addr: counter_addr });
+        spilled_sv.ref.push(DropCounter { id: 1u64, counter: counter });
+        spilled_sv.ref.push(DropCounter { id: 2u64, counter: counter });
+        spilled_sv.ref.push(DropCounter { id: 3u64, counter: counter });
+        spilled_sv.ref.push(DropCounter { id: 4u64, counter: counter });
         expect(spilled_sv.ref.is_spilled());
         spilled_sv.ref.truncate(2usize);
         expect(dropped == 2usize);
@@ -154,37 +152,73 @@ test small_vec_non_copy_strings_and_drop_safety {
             let popped = spilled_sv.ref.pop();
             expect(popped matches _?);
             expect(dropped == 2usize);
-        };
+        }
         expect(dropped == 3usize);
-    };
+    }
     expect(dropped == 4usize);
 
     -- Non-Copy String elements across inline -> spill -> eq -> shrink_to_fit
     var words = SmallVec<String, 2>.new();
-    words.ref.push(String.from_str("alpha")! { _ => fail() });
-    words.ref.push(String.from_str("beta")! { _ => fail() });
+    words
+        .ref
+        .push(
+            String.from_str("alpha")! {
+                _ => fail(),
+            },
+        );
+    words
+        .ref
+        .push(
+            String.from_str("beta")! {
+                _ => fail(),
+            },
+        );
     expect(not words.ref.is_spilled());
 
-    words.ref.push(String.from_str("gamma")! { _ => fail() });
+    words
+        .ref
+        .push(
+            String.from_str("gamma")! {
+                _ => fail(),
+            },
+        );
     expect(words.ref.is_spilled());
     expect(words.ref.len() == 3usize);
 
     var words2 = SmallVec<String, 2>.new();
-    words2.ref.push(String.from_str("alpha")! { _ => fail() });
-    words2.ref.push(String.from_str("beta")! { _ => fail() });
-    words2.ref.push(String.from_str("gamma")! { _ => fail() });
+    words2
+        .ref
+        .push(
+            String.from_str("alpha")! {
+                _ => fail(),
+            },
+        );
+    words2
+        .ref
+        .push(
+            String.from_str("beta")! {
+                _ => fail(),
+            },
+        );
+    words2
+        .ref
+        .push(
+            String.from_str("gamma")! {
+                _ => fail(),
+            },
+        );
     expect(words.ref.as(Eq).eq(words2.ref));
 
     let first_ok = words.ref.with_ref(0usize, |s| s.equals_str("alpha")) match {
         v? => v,
         null => false,
-    };
+    }
     expect(first_ok);
 
     let third = words.ref.pop() match {
         s? => s,
         null => fail(),
-    };
+    }
     expect(third.ref.equals_str("gamma"));
     words.ref.shrink_to_fit();
     expect(not words.ref.is_spilled());
@@ -237,15 +271,25 @@ test small_vec_arena_allocator_and_fixed_buffer_oom {
     -- ArenaAllocator: inline pushes do 0 bytes of arena allocation; spill allocates in arena!
     var arena = ArenaAllocator.new();
     var av = SmallVec<u64, 4, .A = ArenaAllocator, .allocator = arena.ref>.new();
-    av.ref.push(1u64)! { _ => fail() };
-    av.ref.push(2u64)! { _ => fail() };
-    av.ref.push(3u64)! { _ => fail() };
-    av.ref.push(4u64)! { _ => fail() };
+    av.ref.push(1u64)! {
+        _ => fail(),
+    }
+    av.ref.push(2u64)! {
+        _ => fail(),
+    }
+    av.ref.push(3u64)! {
+        _ => fail(),
+    }
+    av.ref.push(4u64)! {
+        _ => fail(),
+    }
     expect(not av.ref.is_spilled());
     expect(arena.ref.total_allocated() == 0usize);
 
     -- 5th push spills into ArenaAllocator
-    av.ref.push(5u64)! { _ => fail() };
+    av.ref.push(5u64)! {
+        _ => fail(),
+    }
     expect(av.ref.is_spilled());
     expect(arena.ref.total_allocated() > 0usize);
     expect(av.ref.get(0usize) matches 1u64?);
@@ -253,13 +297,21 @@ test small_vec_arena_allocator_and_fixed_buffer_oom {
 
     -- FixedBufferAllocator OOM test (returns AllocErr.OutOfMemory on spill)
     var backing: Array<u8, 16> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
-    let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
-    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr(backing.ref) }, raw_layout);
+    let raw_layout = Layout.new(16u64, 8u64) match {
+        l? => l,
+        null => fail(),
+    }
+    let block = unsafe { RawBlock.from_ptr(backing.ref.as_ptr(), raw_layout) }
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var fv = SmallVec<u64, 2, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
-    fv.ref.push(11u64)! { _ => fail() };
-    fv.ref.push(22u64)! { _ => fail() };
+    fv.ref.push(11u64)! {
+        _ => fail(),
+    }
+    fv.ref.push(22u64)! {
+        _ => fail(),
+    }
     expect(not fv.ref.is_spilled());
+
     -- 3rd push needs >= 4 * 8 = 32 bytes > 16 bytes -> OutOfMemory, vector stays intact!
     let oom_res = fv.ref.push(33u64);
     expect(oom_res.contains_err(AllocErr.OutOfMemory));
@@ -294,33 +346,33 @@ test small_vec_into_iter_and_into_vec {
 
     -- Early-break iterator Drop safety (both inline and spilled)
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
+    let counter = unsafe { NonNull<usize>.new_unchecked(dropped.ref) };
     do {
         var it_inline = SmallVec<DropCounter, 4>.new();
-        it_inline.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
-        it_inline.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
-        it_inline.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        it_inline.ref.push(DropCounter { id: 1u64, counter: counter });
+        it_inline.ref.push(DropCounter { id: 2u64, counter: counter });
+        it_inline.ref.push(DropCounter { id: 3u64, counter: counter });
         for item in it_inline {
             if item.id == 1u64 {
                 break;
             }
         }
-    };
+    }
     expect(dropped == 3usize);
 
     dropped = 0usize;
     do {
         var it_spilled = SmallVec<DropCounter, 1>.new();
-        it_spilled.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
-        it_spilled.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
-        it_spilled.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        it_spilled.ref.push(DropCounter { id: 1u64, counter: counter });
+        it_spilled.ref.push(DropCounter { id: 2u64, counter: counter });
+        it_spilled.ref.push(DropCounter { id: 3u64, counter: counter });
         expect(it_spilled.ref.is_spilled());
         for item in it_spilled {
             if item.id == 1u64 {
                 break;
             }
         }
-    };
+    }
     expect(dropped == 3usize);
 }
 
@@ -342,7 +394,7 @@ test small_vec_with_capacity_zero_inline_and_mut_ops {
     expect(z.ref.is_spilled());
     expect(z.ref.get(0usize) matches 42u64?);
 
-    -- swap, replace, swap_remove, Index / IndexMut
+    -- swap, replace, swap_remove, Index
     var v = SmallVec<i64, 4>.new();
     v.ref.push(10i64);
     v.ref.push(20i64);

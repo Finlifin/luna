@@ -1697,7 +1697,7 @@ where
     quote alloc: lift *A,
 {}
 
--- ── Index & IndexMut ─────────────────────────────────────────────────────────
+-- ── Index ────────────────────────────────────────────────────────────────────
 
 impl HashMap<K, V, .S = S, .A = A, .allocator = alloc>
 where
@@ -1740,30 +1740,6 @@ where
     }
 
     fn index(*self, idx: K) -> *V {
-        var needle = idx;
-        let target_hash = self.hash_key(needle.ref);
-        let found = self.value_address(needle.ref, target_hash);
-        retire_value(needle);
-        let addr = found match {
-            v? => v,
-            null => std.panic.panic("no entry found for key"),
-        };
-        unsafe { builtin.mem.raw_ptr(V, addr) }
-    }
-}
-
-impl IndexMut<K> for HashMap<K, V, .S = S, .A = A, .allocator = alloc>
-where
-    K :- Eq + Hash,
-    V,
-    S: Type,
-    requires S :- BuildHasher,
-    requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn index_mut(*self, idx: K) -> *V {
         var needle = idx;
         let target_hash = self.hash_key(needle.ref);
         let found = self.value_address(needle.ref, target_hash);

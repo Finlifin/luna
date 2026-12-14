@@ -1,24 +1,7 @@
 use builtin.mem.MaybeUninit;
-use std.collections.{Slice, Vec};
-use std.mem.{
-    AllocErr,
-    Allocator,
-    DecideAllocErr,
-    DefaultAllocator,
-    Layout,
-    RawBlock,
-    deliver_alloc,
-};
-use storage.{
-    buffer_layout,
-    compute_growth_cap,
-    dealloc_heap_buffer,
-    drop_range,
-    elem_stride_fast,
-    map_realloc_err,
-    retire_value,
-    slot_address,
-};
+use std.collections.{Slice, Vec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, deliver_alloc}
+use storage.{buffer_layout, compute_growth_cap, dangling_ptr, dealloc_heap_buffer, drop_range, map_realloc_err, retire_value, slot_ptr}
 
 {-
     `SmallVec<T, N, .A, quote .allocator>` stores up to `N` elements inline on
@@ -26,9 +9,9 @@ use storage.{
     when capacity exceeds `N`.
 
     Invariants:
-    - Inline state: `heap_addr == 0` and `raw_cap == N` (elements live in `inline_buf`).
-    - Spilled state: `heap_addr != 0` and `raw_cap > N` (elements live at `heap_addr`).
-    - ZST (`size_of(T) == 0`): never spills to heap (`heap_addr == 0`).
+    - Inline state: `heap == null` and `raw_cap == N` (elements live in `inline_buf`).
+    - Spilled state: `heap == ptr?` and `raw_cap > N` (elements live at `ptr`).
+    - ZST (`size_of(T) == 0`): never spills to heap (`heap == null`).
 -}
 pub struct SmallVec
 where
@@ -40,19 +23,11 @@ where
 {
     raw_len: usize,
     raw_cap: usize,
-    heap_addr: usize,
+    heap: ?NonNull<u8>,
     inline_buf: MaybeUninit<Array<T, N>>,
 }
 
-impl use traits.{
-    small_vec_clone,
-    small_vec_debug,
-    small_vec_eq,
-    small_vec_hash,
-    small_vec_index,
-    small_vec_index_mut,
-    small_vec_into_iter,
-};
+impl use traits.{small_vec_clone, small_vec_debug, small_vec_eq, small_vec_hash, small_vec_index, small_vec_into_iter}
 
 impl Drop for SmallVec<T, N, .A = A, .allocator = alloc>
 where
@@ -65,20 +40,23 @@ where
     fn drop(*self) {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
-        let heap = self.heap_addr.*;
+        let heap = self.heap.*;
         self.raw_len.* = 0usize;
         self.raw_cap.* = N;
-        self.heap_addr.* = 0usize;
-        if heap != 0usize {
-            drop_range<T>(heap, 0usize, len);
-            dealloc_heap_buffer<T, A>(alloc, heap, cap);
-            return;
+        self.heap.* = null;
+        heap match {
+            nn? => {
+                drop_range<T>(unsafe { nn.as_ptr().cast_ptr(T) }, 0usize, len);
+                dealloc_heap_buffer<T, A>(alloc, nn, cap);
+                return;
+            },
+            null => {},
         }
         let base = if builtin.mem.size_of(T) == 0usize {
-            builtin.mem.align_of(T)
+            dangling_ptr(T)
         } else {
-            unsafe { builtin.mem.ptr_addr(self.inline_buf) }
-        };
+            unsafe { self.inline_buf.as_ptr().cast_ptr(T) }
+        }
         drop_range<T>(base, 0usize, len);
     }
 }
@@ -92,12 +70,11 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        SmallVec<T, N, .A = A, .allocator = alloc> {
-            raw_len: 0usize,
-            raw_cap: N,
-            heap_addr: 0usize,
-            inline_buf: unsafe { MaybeUninit<Array<T, N>>.uninit() },
-        }
+        SmallVec<
+            T,
+            N,
+            .A = A,
+            .allocator = alloc> { raw_len: 0usize, raw_cap: N, heap: null, inline_buf: unsafe { MaybeUninit<Array<T, N>>.uninit() } }
     }
 
     pub pure fn inline_capacity() -> usize {
@@ -110,21 +87,21 @@ where
                 let _ = Layout.of(T) match {
                     found? => found,
                     null => return error AllocErr.InvalidLayout,
-                };
+                }
             }
             return Self.new();
         }
         let layout = buffer_layout<T>(capacity) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
-        };
-        let block = alloc.allocate(layout)!;
-        SmallVec<T, N, .A = A, .allocator = alloc> {
-            raw_len: 0usize,
-            raw_cap: capacity,
-            heap_addr: block.address(),
-            inline_buf: unsafe { MaybeUninit<Array<T, N>>.uninit() },
         }
+        let block = alloc.allocate(layout)!;
+        let ptr = unsafe { NonNull<u8>.new(block.ptr()) }
+        SmallVec<
+            T,
+            N,
+            .A = A,
+            .allocator = alloc> { raw_len: 0usize, raw_cap: capacity, heap: ptr, inline_buf: unsafe { MaybeUninit<Array<T, N>>.uninit() } }
     }
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
@@ -140,7 +117,7 @@ where
     }
 
     pub fn is_spilled(*self) -> bool {
-        self.heap_addr.* != 0usize
+        self.heap.*.is_some()
     }
 
     pub fn capacity(*self) -> usize {
@@ -150,28 +127,27 @@ where
         self.raw_cap.*
     }
 
-    pub fn as_addr(*self) -> usize {
+    pub fn as_ptr(*self) -> &self *T {
         if builtin.mem.size_of(T) == 0usize {
-            return builtin.mem.align_of(T);
+            return dangling_ptr(T);
         }
-        let heap = self.heap_addr.*;
-        if heap != 0usize {
-            return heap;
+        self.heap.* match {
+            nn? => unsafe { nn.as_ptr().cast_ptr(T) },
+            null => unsafe { self.inline_buf.as_ptr().cast_ptr(T) },
         }
-        unsafe { builtin.mem.ptr_addr(self.inline_buf) }
     }
 
     pub fn as_slice(*self) -> &self Slice<T> {
-        let addr = self.as_addr();
+        let ptr = self.as_ptr();
         let len = self.raw_len.*;
-        unsafe { Slice<T>.from_raw_parts(addr, len) }
+        unsafe { Slice<T>.from_raw_parts(ptr.addr(), len) }
     }
 
     pub fn get_ref(*self, index: usize) -> &self ?*T {
         if index >= self.raw_len.* {
             return null;
         }
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(self.as_addr(), index)) }
+        slot_ptr(self.as_ptr(), index)
     }
 
     pub fn first_ref(*self) -> &self ?*T {
@@ -191,48 +167,43 @@ where
             let _ = Layout.of(T) match {
                 found? => found,
                 null => return error AllocErr.InvalidLayout,
-            };
+            }
             return;
         }
         let cur_cap = self.raw_cap.*;
         if required <= cur_cap {
             return;
         }
-        let target_cap = if exact {
-            required
-        } else {
-            compute_growth_cap<T>(cur_cap, required, N)
-        };
+        let target_cap = if exact { required } else { compute_growth_cap<T>(cur_cap, required, N) }
         let new_layout = buffer_layout<T>(target_cap) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         let len = self.raw_len.*;
-        let old_heap = self.heap_addr.*;
-        if old_heap == 0usize {
+        let old_heap? = self.heap.* else {
             let block = alloc.allocate(new_layout)!;
-            let dst_addr = block.address();
+            let dst_ptr = unsafe { block.ptr() }
             if len > 0usize {
-                let src_addr = unsafe { builtin.mem.ptr_addr(self.inline_buf) };
-                let bytes = builtin.math.wrapping_mul(len, elem_stride_fast<T>());
+                let src_ptr = unsafe { self.inline_buf.as_ptr().cast_ptr(u8) }
+                let bytes = len * builtin.mem.stride_of(T);
                 unsafe {
-                    builtin.mem.copy_bytes_nonoverlapping(dst_addr, src_addr, bytes);
+                    builtin.mem.copy_nonoverlapping(src_ptr, dst_ptr, bytes);
                 }
             }
-            self.heap_addr.* = dst_addr;
+            self.heap.* = unsafe { NonNull<u8>.new(dst_ptr) }
             self.raw_cap.* = target_cap;
             return;
         }
         let old_layout = buffer_layout<T>(cur_cap) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
-        };
-        let old_block = RawBlock.from_raw_parts(old_heap, old_layout);
+        }
+        let old_block = unsafe { RawBlock.from_ptr(old_heap.as_ptr(), old_layout) }
         let new_block = unsafe { alloc.reallocate(old_block, new_layout) } match {
             blk! => blk,
             error reason => return error map_realloc_err(reason),
-        };
-        self.heap_addr.* = new_block.address();
+        }
+        self.heap.* = unsafe { NonNull<u8>.new(new_block.ptr()) }
         self.raw_cap.* = target_cap;
     }
 
@@ -241,7 +212,7 @@ where
         let required = builtin.mem.checked_add_usize(len, additional) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         self.spill_or_grow_raw(required, false)
     }
 
@@ -258,7 +229,7 @@ where
         let required = builtin.mem.checked_add_usize(len, additional) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         self.spill_or_grow_raw(required, true)
     }
 
@@ -267,21 +238,22 @@ where
     }
 
     fn shrink_to_fit_raw(*self) -> !AllocErr void {
-        let old_heap = self.heap_addr.*;
-        if builtin.mem.size_of(T) == 0usize or old_heap == 0usize {
+        if builtin.mem.size_of(T) == 0usize {
             return;
         }
+        let old_heap? = self.heap.* else { return; }
         let len = self.raw_len.*;
         let old_cap = self.raw_cap.*;
         if len <= N {
             if len > 0usize {
-                let dst_addr = unsafe { builtin.mem.ptr_addr(self.inline_buf) };
-                let bytes = builtin.math.wrapping_mul(len, elem_stride_fast<T>());
+                let src_ptr = unsafe { old_heap.as_ptr() }
+                let dst_ptr = unsafe { self.inline_buf.as_ptr().cast_ptr(u8) }
+                let bytes = len * builtin.mem.stride_of(T);
                 unsafe {
-                    builtin.mem.copy_bytes_nonoverlapping(dst_addr, old_heap, bytes);
+                    builtin.mem.copy_nonoverlapping(src_ptr, dst_ptr, bytes);
                 }
             }
-            self.heap_addr.* = 0usize;
+            self.heap.* = null;
             self.raw_cap.* = N;
             dealloc_heap_buffer<T, A>(alloc, old_heap, old_cap);
             return;
@@ -292,18 +264,16 @@ where
         let old_layout = buffer_layout<T>(old_cap) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         let new_layout = buffer_layout<T>(len) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
-        };
-        let new_block = unsafe {
-            alloc.reallocate(RawBlock.from_raw_parts(old_heap, old_layout), new_layout)
-        } match {
+        }
+        let new_block = unsafe { alloc.reallocate(RawBlock.from_ptr(old_heap.as_ptr(), old_layout), new_layout) } match {
             blk! => blk,
             error reason => return error map_realloc_err(reason),
-        };
-        self.heap_addr.* = new_block.address();
+        }
+        self.heap.* = unsafe { NonNull<u8>.new(new_block.ptr()) }
         self.raw_cap.* = len;
     }
 
@@ -319,7 +289,7 @@ where
                 retire_value(value);
                 return error AllocErr.InvalidLayout;
             },
-        };
+        }
         if builtin.mem.size_of(T) != 0usize and len >= self.raw_cap.* {
             self.spill_or_grow_raw(next_len, false) match {
                 _! => {},
@@ -329,9 +299,9 @@ where
                 },
             };
         }
-        let dst = slot_address<T>(self.as_addr(), len);
+        let dst = slot_ptr(self.as_ptr(), len);
         unsafe {
-            builtin.mem.raw_write(dst, value);
+            builtin.mem.write(dst, value);
         }
         self.raw_len.* = next_len;
     }
@@ -350,9 +320,9 @@ where
             return null;
         }
         let last = len - 1usize;
-        let base = self.as_addr();
+        let base = self.as_ptr();
         self.raw_len.* = last;
-        unsafe { builtin.mem.raw_read(T, slot_address<T>(base, last)) }
+        unsafe { builtin.mem.read(slot_ptr(base, last)) }
     }
 
     fn insert_raw(*self, index: usize, value: T) -> !AllocErr bool {
@@ -367,7 +337,7 @@ where
                 retire_value(value);
                 return error AllocErr.InvalidLayout;
             },
-        };
+        }
         if builtin.mem.size_of(T) != 0usize and len >= self.raw_cap.* {
             self.spill_or_grow_raw(next_len, false) match {
                 _! => {},
@@ -377,18 +347,18 @@ where
                 },
             };
         }
-        let base = self.as_addr();
+        let base = self.as_ptr();
         if builtin.mem.size_of(T) != 0usize and index < len {
             let tail_count = len - index;
-            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
-            let src = slot_address<T>(base, index);
-            let dst = slot_address<T>(base, index + 1usize);
+            let bytes = tail_count * builtin.mem.stride_of(T);
+            let src = slot_ptr(base, index);
+            let dst = slot_ptr(base, index + 1usize);
             unsafe {
-                builtin.mem.copy_bytes(dst, src, bytes);
+                builtin.mem.copy(src.cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
         unsafe {
-            builtin.mem.raw_write(slot_address<T>(base, index), value);
+            builtin.mem.write(slot_ptr(base, index), value);
         }
         self.raw_len.* = next_len;
         true
@@ -403,16 +373,16 @@ where
         if index >= len {
             return null;
         }
-        let base = self.as_addr();
-        let value = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, index)) };
+        let base = self.as_ptr();
+        let value = unsafe { builtin.mem.read(slot_ptr(base, index)) }
         let new_len = len - 1usize;
         if builtin.mem.size_of(T) != 0usize and index < new_len {
             let tail_count = new_len - index;
-            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
-            let dst = slot_address<T>(base, index);
-            let src = slot_address<T>(base, index + 1usize);
+            let bytes = tail_count * builtin.mem.stride_of(T);
+            let dst = slot_ptr(base, index);
+            let src = slot_ptr(base, index + 1usize);
             unsafe {
-                builtin.mem.copy_bytes(dst, src, bytes);
+                builtin.mem.copy(src.cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
         self.raw_len.* = new_len;
@@ -425,12 +395,12 @@ where
             return null;
         }
         let last = len - 1usize;
-        let base = self.as_addr();
-        let removed = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, index)) };
+        let base = self.as_ptr();
+        let removed = unsafe { builtin.mem.read(slot_ptr(base, index)) }
         if index != last and builtin.mem.size_of(T) != 0usize {
-            let tail = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, last)) };
+            let tail = unsafe { builtin.mem.read(slot_ptr(base, last)) }
             unsafe {
-                builtin.mem.raw_write(slot_address<T>(base, index), tail);
+                builtin.mem.write(slot_ptr(base, index), tail);
             }
         }
         self.raw_len.* = last;
@@ -445,14 +415,11 @@ where
         if a == b or builtin.mem.size_of(T) == 0usize {
             return true;
         }
-        let base = self.as_addr();
-        let addr_a = slot_address<T>(base, a);
-        let addr_b = slot_address<T>(base, b);
-        let va = unsafe { builtin.mem.raw_read(T, addr_a) };
-        let vb = unsafe { builtin.mem.raw_read(T, addr_b) };
+        let base = self.as_ptr();
+        let ptr_a = slot_ptr(base, a);
+        let ptr_b = slot_ptr(base, b);
         unsafe {
-            builtin.mem.raw_write(addr_a, vb);
-            builtin.mem.raw_write(addr_b, va);
+            builtin.mem.swap(ptr_a, ptr_b);
         }
         true
     }
@@ -462,12 +429,8 @@ where
             retire_value(value);
             return null;
         }
-        let slot = slot_address<T>(self.as_addr(), index);
-        let old = unsafe { builtin.mem.raw_read(T, slot) };
-        unsafe {
-            builtin.mem.raw_write(slot, value);
-        }
-        old
+        let slot = slot_ptr(self.as_ptr(), index);
+        unsafe { builtin.mem.replace(slot, value) }
     }
 
     pub fn set(*self, index: usize, value: T) -> bool {
@@ -475,11 +438,8 @@ where
             retire_value(value);
             return false;
         }
-        let slot = slot_address<T>(self.as_addr(), index);
-        let old = unsafe { builtin.mem.raw_read(T, slot) };
-        unsafe {
-            builtin.mem.raw_write(slot, value);
-        }
+        let slot = slot_ptr(self.as_ptr(), index);
+        let old = unsafe { builtin.mem.replace(slot, value) }
         retire_value(old);
         true
     }
@@ -489,7 +449,7 @@ where
         if new_len >= len {
             return;
         }
-        let base = self.as_addr();
+        let base = self.as_ptr();
         self.raw_len.* = new_len;
         drop_range<T>(base, new_len, len);
     }
@@ -499,7 +459,7 @@ where
         if len == 0usize {
             return;
         }
-        let base = self.as_addr();
+        let base = self.as_ptr();
         self.raw_len.* = 0usize;
         drop_range<T>(base, 0usize, len);
     }
@@ -511,68 +471,39 @@ where
         }
         var lo: usize = 0usize;
         var hi: usize = len - 1usize;
-        let base = self.as_addr();
+        let base = self.as_ptr();
         while lo < hi {
-            let addr_lo = slot_address<T>(base, lo);
-            let addr_hi = slot_address<T>(base, hi);
-            let left = unsafe { builtin.mem.raw_read(T, addr_lo) };
-            let right = unsafe { builtin.mem.raw_read(T, addr_hi) };
+            let ptr_lo = slot_ptr(base, lo);
+            let ptr_hi = slot_ptr(base, hi);
             unsafe {
-                builtin.mem.raw_write(addr_lo, right);
-                builtin.mem.raw_write(addr_hi, left);
+                builtin.mem.swap(ptr_lo, ptr_hi);
             }
             lo = lo + 1usize;
             hi = hi - 1usize;
         }
     }
 
-    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R where R, c: Type.vars.Closure {
         if index >= self.raw_len.* {
             return null;
         }
-        let addr = slot_address<T>(self.as_addr(), index);
-        var elem = unsafe { builtin.mem.raw_read(T, addr) };
-        let result = f(elem.ref);
-        unsafe {
-            builtin.mem.raw_write(addr, elem);
-        }
-        result
+        f(slot_ptr(self.as_ptr(), index))
     }
 
     pub fn for_each_ref(*self, f: %c fn(*T)) where c: Type.vars.Closure {
         let len = self.raw_len.*;
-        let base = self.as_addr();
         var i: usize = 0usize;
         while i < len {
-            let addr = slot_address<T>(base, i);
-            var elem = unsafe { builtin.mem.raw_read(T, addr) };
-            f(elem.ref);
-            unsafe {
-                builtin.mem.raw_write(addr, elem);
-            }
+            f(slot_ptr(self.as_ptr(), i));
             i = i + 1usize;
         }
     }
 
-    pub fn try_for_each_ref(
-        *self,
-        f: %c fn(*T) -> !E void,
-    ) -> !E void where E, c: Type.vars.Closure {
+    pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void where E, c: Type.vars.Closure {
         let len = self.raw_len.*;
-        let base = self.as_addr();
         var i: usize = 0usize;
         while i < len {
-            let addr = slot_address<T>(base, i);
-            var elem = unsafe { builtin.mem.raw_read(T, addr) };
-            let res = f(elem.ref);
-            unsafe {
-                builtin.mem.raw_write(addr, elem);
-            }
-            res!;
+            f(slot_ptr(self.as_ptr(), i))!;
             i = i + 1usize;
         }
     }
@@ -581,26 +512,28 @@ where
         var this = self;
         let len = this.raw_len;
         let cap = this.raw_cap;
-        let heap = this.heap_addr;
+        let heap = this.heap;
         var out = Vec<T, .A = A, .allocator = alloc>.with_capacity(len)!;
         let base = if builtin.mem.size_of(T) == 0usize {
-            builtin.mem.align_of(T)
-        } else if heap != 0usize {
-            heap
+            dangling_ptr(T)
         } else {
-            unsafe { builtin.mem.ptr_addr(this.inline_buf.ref) }
-        };
+            heap match {
+                nn? => unsafe { nn.as_ptr().cast_ptr(T) },
+                null => unsafe { this.inline_buf.ref.as_ptr().cast_ptr(T) },
+            }
+        }
         this.raw_len = 0usize;
         this.raw_cap = N;
-        this.heap_addr = 0usize;
+        this.heap = null;
         var i: usize = 0usize;
         while i < len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, i)) };
+            let elem = unsafe { builtin.mem.read(slot_ptr(base, i)) }
             out.ref.push(elem)!;
             i = i + 1usize;
         }
-        if heap != 0usize {
-            dealloc_heap_buffer<T, A>(alloc, heap, cap);
+        heap match {
+            nn? => dealloc_heap_buffer<T, A>(alloc, nn, cap),
+            null => {},
         }
         out
     }
@@ -622,7 +555,7 @@ where
         if index >= self.raw_len.* {
             return null;
         }
-        unsafe { builtin.mem.raw_read(T, slot_address<T>(self.as_addr(), index)) }
+        unsafe { builtin.mem.read(slot_ptr(self.as_ptr(), index)) }
     }
 
     pub fn first(*self) -> ?T {
@@ -646,15 +579,15 @@ where
         let next_len = builtin.mem.checked_add_usize(len, count) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         if builtin.mem.size_of(T) != 0usize and next_len > self.raw_cap.* {
             self.spill_or_grow_raw(next_len, false)!;
         }
         if builtin.mem.size_of(T) != 0usize {
-            let bytes = builtin.math.wrapping_mul(count, elem_stride_fast<T>());
-            let dst = slot_address<T>(self.as_addr(), len);
+            let bytes = count * builtin.mem.stride_of(T);
+            let dst = slot_ptr(self.as_ptr(), len);
             unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
+                builtin.mem.copy_nonoverlapping(src.ref.as_ptr().cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
         self.raw_len.* = next_len;
@@ -676,15 +609,9 @@ where
     pub fn try_clone_raw(*self) -> !AllocErr Self {
         let len = self.raw_len.*;
         var out = Self.with_capacity_raw(len)!;
-        let base = self.as_addr();
         var i: usize = 0usize;
         while i < len {
-            let slot = slot_address<T>(base, i);
-            var elem = unsafe { builtin.mem.raw_read(T, slot) };
-            let copied = elem.clone();
-            unsafe {
-                builtin.mem.raw_write(slot, elem);
-            }
+            let copied = T.as(Clone).clone(slot_ptr(self.as_ptr(), i));
             out.ref.push_raw(copied)!;
             i = i + 1usize;
         }

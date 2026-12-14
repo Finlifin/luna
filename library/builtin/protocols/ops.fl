@@ -78,10 +78,6 @@ pub trait Index where Idx {
     fn index(*self, idx: Idx) -> &Self.as(Index<Idx>).index_view(self) *Output;
 }
 
-pub trait IndexMut :- Index<Idx> where Idx {
-    fn index_mut(*self, idx: Idx) -> &Self.as(Index<Idx>).index_view(self) *Self.as(Index<Idx>).Output;
-}
-
 pub trait SpaceApply {
     assoc CollectTo: Type;
     assoc Target: Type;

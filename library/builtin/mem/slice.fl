@@ -21,7 +21,7 @@ use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
 use protocols.memory.{AsCell, ptr_from_addr, union_view}
-use protocols.ops.{Index, IndexMut, SpaceApply, VariadicCollector}
+use protocols.ops.{Index, SpaceApply, VariadicCollector}
 use protocols.patterns.{
     ConcatPatternView,
     ListPatternView,
@@ -1408,13 +1408,6 @@ impl Index<usize> for Slice<T> where T {
     }
 
     fn index(*self, idx: usize) -> &self.* *T {
-        assumes idx < self.len();
-        unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
-    }
-}
-
-impl IndexMut<usize> for Slice<T> where T {
-    fn index_mut(*self, idx: usize) -> &self.* *T {
         assumes idx < self.len();
         unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
     }
