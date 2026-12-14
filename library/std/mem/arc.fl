@@ -149,7 +149,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn clone(*self) -> Self {
+    fn clone(*self) -> Self
+    where
+        outcomes
+            builtin.read(self)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.pointee())
+                and system(),
+    {
         let addr = self.raw_addr.*;
         if addr != 0usize {
             let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) };

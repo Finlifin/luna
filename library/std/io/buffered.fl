@@ -87,7 +87,16 @@ where
         f(self.inner)
     }
 
-    pub fn refill(*self) -> !R.Err usize {
+    pub fn refill(*self) -> !R.Err usize
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -105,7 +114,10 @@ where
         clamped
     }
 
-    pub fn consume(*self, amt: usize) {
+    pub fn consume(*self, amt: usize)
+    where
+        outcomes modify(self) and kill(self.buffer()) and system(),
+    {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos >= filled {
@@ -133,7 +145,16 @@ where
     }
 
     {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
-    pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8> {
+    pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let avail = self.refill()!;
         if avail == 0 {
             return Slice<u8>.empty();
@@ -156,7 +177,16 @@ where
         unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
     }
 
-    pub fn read_byte(*self) -> !R.Err ?u8 {
+    pub fn read_byte(*self) -> !R.Err ?u8
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         -- Hot path: single comparison + raw byte load (avoids refill call on 99.98% of bytes)
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -185,6 +215,14 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, out, B.as(Allocator).alloc_state_view(b))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(out.buffer())
+                and kill(.heap)
+                and system(),
     {
         var total: usize = 0;
         while true {
@@ -231,6 +269,14 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, out, B.as(Allocator).alloc_state_view(b))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(out.buffer())
+                and kill(.heap)
+                and system(),
     {
         var tmp = Vec<u8, .A = B, .allocator = b>.new();
         let total = self.read_until(10, tmp.ref)!;

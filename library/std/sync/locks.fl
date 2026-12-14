@@ -597,7 +597,16 @@ where
         }
     }
 
-    pub fn take(*self) -> ?T {
+    pub fn take(*self) -> ?T
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.value)
+                and kill(.heap)
+                and system(),
+    {
         if self.state.load(AtomicOrdering.acquire) != 2 {
             return null;
         }
@@ -616,7 +625,7 @@ where
         }
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> ?R
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.value ?R
     where
         R: Type,
         c: Type.vars.Closure,

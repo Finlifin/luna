@@ -297,6 +297,22 @@ pub fn elaborate_nominal_header(
                     TermData::Primitive(Primitive::I64) => {
                         Some((64, i64::MIN as i128, i64::MAX as i128))
                     }
+                    TermData::Primitive(Primitive::Usize) => {
+                        let bw = pt.fcu.target_pointer_bits as u32;
+                        let max = if bw >= 127 {
+                            i128::MAX
+                        } else {
+                            (1i128 << bw) - 1
+                        };
+                        Some((bw, 0, max))
+                    }
+                    TermData::Primitive(Primitive::Isize) => {
+                        let bw = pt.fcu.target_pointer_bits as u32;
+                        let max = i128::MAX >> (128 - bw);
+                        Some((bw, !max, max))
+                    }
+                    TermData::Primitive(Primitive::U128) => Some((128, 0, i128::MAX)),
+                    TermData::Primitive(Primitive::I128) => Some((128, i128::MIN, i128::MAX)),
                     TermData::Primitive(Primitive::SizedInt { signed, width }) => {
                         let max = if signed {
                             i128::MAX >> (128 - width)
@@ -400,84 +416,94 @@ pub fn elaborate_nominal_header(
                                     return Err(ElabError::Failed(diag));
                                 }
                                 seen_symbols.push((sym_str, v.name.clone()));
+                            } else {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "explicit Symbol encoding for variant `{}` must evaluate to a `Symbol` constant",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
                             }
                         } else {
-                            let parsed_val: Option<i128> = match &file.expr(eff).kind {
-                                crate::hir_repr::OwnedExprKind::Lit(
-                                    crate::hir_repr::OwnedLit::Integer(s),
-                                ) => crate::patterns::parse_int_pattern_literal(s),
-                                crate::hir_repr::OwnedExprKind::Unary(
-                                    crate::hir_repr::OwnedUnOp::Neg,
-                                    inner_e,
-                                ) => {
-                                    let ie = match &file.expr(*inner_e).kind {
-                                        crate::hir_repr::OwnedExprKind::LiteralConversion {
-                                            literal,
-                                            ..
-                                        } => *literal,
-                                        _ => *inner_e,
-                                    };
-                                    if let crate::hir_repr::OwnedExprKind::Lit(
-                                        crate::hir_repr::OwnedLit::Integer(s),
-                                    ) = &file.expr(ie).kind
-                                    {
-                                        crate::patterns::parse_int_pattern_literal(s)
-                                            .map(|x| x.saturating_neg())
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
+                            let Some((bw, lo, hi)) = base_int_info else {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "explicit discriminant on enum variant `{}` requires `^attrs.layout.base_type(...)` or `^attrs.layout.width(...)`",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            };
+                            let (parsed_val, explicit_bv_width): (Option<i128>, Option<u32>) =
+                                extract_const_enum_int_val(exec, pt, &file, *cexpr, &scope);
+                            let Some(val) = parsed_val else {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "explicit value for variant `{}` must evaluate to an integer or `BitVec` constant",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            };
+                            if let Some(ebw) = explicit_bv_width
+                                && ebw > bw
+                            {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "explicit `BitVec` value for variant `{}` has width {ebw} bits, exceeding `.base_type` width {bw} bits",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
                             }
-                            .or_else(|| {
-                                let val_term = eval_type_expr(exec, pt, &file, eff, &scope)
-                                    .ok()
-                                    .or_else(|| {
-                                        (eff != *cexpr)
-                                            .then(|| {
-                                                eval_type_expr(exec, pt, &file, *cexpr, &scope).ok()
-                                            })
-                                            .flatten()
-                                    })?;
-                                term_to_enum_encoding_i128(&pt.fcu.pool, val_term)
+                            if val < lo || val > hi {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "explicit value `{val}` for variant `{}` is out of range for `.base_type` ({lo}..={hi})",
+                                        v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            let full_mask = if bw >= 128 {
+                                u128::MAX
+                            } else {
+                                (1u128 << bw) - 1
+                            };
+                            let masked = (val as u128) & full_mask;
+                            pattern_checks.push((bw, full_mask, masked, v.name.clone(), v.span));
+                            pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                bit_width: bw,
+                                fixed_mask: full_mask,
+                                fixed_value: masked,
+                                fields: Vec::new(),
                             });
-                            if let Some(val) = parsed_val {
-                                if let Some((bw, lo, hi)) = base_int_info {
-                                    if val < lo || val > hi {
-                                        let diag = pt.fcu.diags.emit(
-                                            AnalUnit::nominal_header(decl),
-                                            file_id,
-                                            v.span,
-                                            Severity::Error,
-                                            Some(2105),
-                                            format!(
-                                                "explicit value `{val}` for variant `{}` is out of range for `.base_type` ({lo}..={hi})",
-                                                v.name
-                                            ),
-                                        );
-                                        return Err(ElabError::Failed(diag));
-                                    }
-                                    let full_mask = if bw >= 128 {
-                                        u128::MAX
-                                    } else {
-                                        (1u128 << bw) - 1
-                                    };
-                                    let masked = (val as u128) & full_mask;
-                                    pattern_checks.push((
-                                        bw,
-                                        full_mask,
-                                        masked,
-                                        v.name.clone(),
-                                        v.span,
-                                    ));
-                                    pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
-                                        bit_width: bw,
-                                        fixed_mask: full_mask,
-                                        fixed_value: masked,
-                                        fields: Vec::new(),
-                                    });
-                                }
-                            }
                         }
                         (VariantShape::Unit, Vec::new())
                     }
@@ -763,6 +789,20 @@ pub fn elaborate_nominal_header(
                         return Err(ElabError::Failed(diag));
                     }
                 }
+            }
+            if !pattern_variant_specs.is_empty() && pattern_variant_specs.len() != variants.len() {
+                let diag = pt.fcu.diags.emit(
+                    AnalUnit::nominal_header(decl),
+                    file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(2105),
+                    format!(
+                        "enum `{}` mixes explicit/pattern encodings with unencoded variants; every variant must specify an encoding",
+                        item.name
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
             }
             if (has_pattern_variants || has_discrete_tag || !pattern_variant_specs.is_empty())
                 && !pattern_variant_specs.is_empty()
@@ -1494,6 +1534,104 @@ impl Drop for AttrEvalGuard {
             });
         }
     }
+}
+
+/// Compute the explicit bit width of a prefixed binary/octal/hex integer literal (e.g.
+/// `0b1010_0101` -> `Some(8)`, `0xA5` -> `Some(8)`). Returns `None` for decimal literals.
+pub(crate) fn bitvec_literal_bit_width(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (digits, bits_per_digit) = if let Some(rest) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        (rest, 1u32)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+    {
+        (rest, 3u32)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        (rest, 4u32)
+    } else {
+        return None;
+    };
+    let count = digits.chars().filter(|&c| c != '_').count() as u32;
+    (count > 0).then_some(count.saturating_mul(bits_per_digit))
+}
+
+fn extract_const_enum_int_val(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &crate::hir_repr::OwnedFileHir,
+    cexpr: crate::hir_repr::OwnedExprId,
+    scope: &TypeEvalScope,
+) -> (Option<i128>, Option<u32>) {
+    let eff = match &file.expr(cexpr).kind {
+        crate::hir_repr::OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+        _ => cexpr,
+    };
+    if let crate::hir_repr::OwnedExprKind::TakeBitVec(inner) = &file.expr(eff).kind {
+        let ie = match &file.expr(*inner).kind {
+            crate::hir_repr::OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+            _ => *inner,
+        };
+        if let crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(s)) =
+            &file.expr(ie).kind
+        {
+            return (
+                crate::patterns::parse_int_pattern_literal(s),
+                bitvec_literal_bit_width(s),
+            );
+        }
+        if let Ok(val_term) = eval_type_expr(exec, pt, file, ie, scope)
+            .or_else(|_| eval_type_expr(exec, pt, file, *inner, scope))
+        {
+            let bv_w = match pt.fcu.pool.view(val_term) {
+                TermData::ValBitVec(bv) => Some(bv.width),
+                _ => None,
+            };
+            return (term_to_enum_encoding_i128(&pt.fcu.pool, val_term), bv_w);
+        }
+        return (None, None);
+    }
+    let direct: Option<i128> = match &file.expr(eff).kind {
+        crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(s)) => {
+            crate::patterns::parse_int_pattern_literal(s)
+        }
+        crate::hir_repr::OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
+            let ie = match &file.expr(*inner_e).kind {
+                crate::hir_repr::OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                _ => *inner_e,
+            };
+            if let crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(s)) =
+                &file.expr(ie).kind
+            {
+                crate::patterns::parse_int_pattern_literal(s).map(|x| x.saturating_neg())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(v) = direct {
+        return (Some(v), None);
+    }
+    let val_term_opt = eval_type_expr(exec, pt, file, eff, scope).ok().or_else(|| {
+        (eff != cexpr)
+            .then(|| eval_type_expr(exec, pt, file, cexpr, scope).ok())
+            .flatten()
+    });
+    if let Some(val_term) = val_term_opt {
+        let bv_w = match pt.fcu.pool.view(val_term) {
+            TermData::ValBitVec(bv) => Some(bv.width),
+            _ => None,
+        };
+        return (term_to_enum_encoding_i128(&pt.fcu.pool, val_term), bv_w);
+    }
+    (None, None)
 }
 
 fn term_to_enum_encoding_i128(pool: &semantic_pool::SemanticPool, term: TermId) -> Option<i128> {

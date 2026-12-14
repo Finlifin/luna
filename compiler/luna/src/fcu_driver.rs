@@ -3162,13 +3162,42 @@ fn max_runtime_hole_in_term(
         TermData::Pointer(i) | TermData::Optional(i) | TermData::Lift(i) => {
             max_runtime_hole_in_term(pool, i, depth + 1)
         }
-        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. }
+        | TermData::Tuple(args)
+        | TermData::ValTuple(args)
+        | TermData::ClosureContextValue(args) => args
             .into_iter()
             .filter_map(|a| max_runtime_hole_in_term(pool, a, depth + 1))
             .max(),
-        TermData::Tuple(es) => es
+        TermData::RefinedTrait { base, args, .. } => std::iter::once(base)
+            .chain(args)
+            .filter_map(|a| max_runtime_hole_in_term(pool, a, depth + 1))
+            .max(),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
             .into_iter()
-            .filter_map(|e| max_runtime_hole_in_term(pool, e, depth + 1))
+            .filter_map(|(_, ft)| max_runtime_hole_in_term(pool, ft, depth + 1))
+            .max(),
+        TermData::Closure {
+            environment,
+            signature,
+        } => environment
+            .into_iter()
+            .chain(std::iter::once(signature))
+            .filter_map(|t| max_runtime_hole_in_term(pool, t, depth + 1))
+            .max(),
+        TermData::ContextualClosure { context, signature } => [context, signature]
+            .into_iter()
+            .filter_map(|t| max_runtime_hole_in_term(pool, t, depth + 1))
+            .max(),
+        TermData::ValNominal { ty, fields, .. } => std::iter::once(ty)
+            .chain(fields)
+            .filter_map(|t| max_runtime_hole_in_term(pool, t, depth + 1))
+            .max(),
+        TermData::ValListConcat { ty, parts } => std::iter::once(ty)
+            .chain(parts)
+            .filter_map(|t| max_runtime_hole_in_term(pool, t, depth + 1))
             .max(),
         TermData::ErrorResult { errors, result } => errors
             .into_iter()
@@ -3750,12 +3779,17 @@ fn synthesize_drop_glue_unit(
             for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
                 if term_needs_drop_shallow(fcu, ct) {
                     let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                    let cptr_env = if max_runtime_hole_in_term(&fcu.pool, ct, 0).is_some() {
+                        ptr_env
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    };
                     let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
                     // Slot 0 of closure struct is `fn_ptr`; captures start at slot 1.
                     let cptr = unit.push_inst(
                         IirOp::PtrAnonField,
                         body_ir::pack2(base_ptr.0, (ci + 1) as u32),
-                        TypeRef::from_closed(cptr_ty),
+                        TypeRef::new(cptr_ty, cptr_env),
                         SourceRange::DUMMY,
                     );
                     cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
@@ -3891,11 +3925,16 @@ fn synthesize_drop_glue_unit(
                 for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
                     if term_needs_drop_shallow(fcu, ct) {
                         let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                        let cptr_env = if max_runtime_hole_in_term(&fcu.pool, ct, 0).is_some() {
+                            ptr_env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
                         let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
                         let cptr = unit.push_inst(
                             IirOp::PtrAnonField,
                             body_ir::pack2(base_ptr.0, (ci + 1) as u32),
-                            TypeRef::from_closed(cptr_ty),
+                            TypeRef::new(cptr_ty, cptr_env),
                             SourceRange::DUMMY,
                         );
                         cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
@@ -4010,10 +4049,15 @@ fn synthesize_drop_glue_unit(
                         SourceRange::DUMMY,
                     );
                     let bptr2 = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let inner_env = if max_runtime_hole_in_term(&fcu.pool, inner, 0).is_some() {
+                        ptr_env
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    };
                     let pay = unit.push_inst(
                         IirOp::PtrAnonField,
                         body_ir::pack2(bptr2.0, 1),
-                        TypeRef::from_closed(inner_ptr_ty),
+                        TypeRef::new(inner_ptr_ty, inner_env),
                         SourceRange::DUMMY,
                     );
                     (tag, pay)
@@ -4066,10 +4110,15 @@ fn synthesize_drop_glue_unit(
                         }
                         let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
                         let bp = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let eptr_env = if max_runtime_hole_in_term(&fcu.pool, et, 0).is_some() {
+                            ptr_env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
                         let pay_ptr = unit.push_inst(
                             IirOp::PtrAnonField,
                             body_ir::pack2(bp.0, 1),
-                            TypeRef::from_closed(eptr_ty),
+                            TypeRef::new(eptr_ty, eptr_env),
                             SourceRange::DUMMY,
                         );
                         let then_br = push_drop_ptr(&mut unit, &mut extra_drops, pay_ptr, et);

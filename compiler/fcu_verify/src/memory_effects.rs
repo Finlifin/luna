@@ -1239,6 +1239,7 @@ struct MemoryVerifier<'a, 'fcu> {
     param_captured: Vec<bool>,
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
     scheduled_drops: FxHashSet<(ExprId, LocalIdx)>,
+    scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>>,
     /// Canonical memory-view protocol traits (`AsCell`, `MemoryView`, `AsRange`) cached for this pass.
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
@@ -1487,6 +1488,54 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             _ => {}
         }
         out
+    }
+
+    /// Issue 0127: enforce the Option (a) non-borrowing callable contract at every value-formation
+    /// / coercion boundary (struct/enum/tuple/array fields, optional/error wrappers, return values,
+    /// pointer/field stores, closure captures, and effect arguments), rejecting any callable whose
+    /// return value borrows a concrete pointer/view parameter (`E7304`).
+    fn check_no_borrowing_callable_escape(
+        &mut self,
+        state: &TwoGraphState,
+        val_expr: ExprId,
+        context: &str,
+    ) {
+        if val_expr.is_none() || val_expr.index() >= self.body.node_count() {
+            return;
+        }
+        let borrowed = self.callable_borrows_of_expr(state, val_expr);
+        if borrowed.is_empty() {
+            return;
+        }
+        let val_ty = self.body.ty(val_expr).core;
+        let Some(cb_param_tys) = extract_callable_param_tys(self.pt.fcu, val_ty) else {
+            return;
+        };
+        for cb_pi in borrowed {
+            let Some(&cb_pty) = cb_param_tys.get(cb_pi as usize) else {
+                continue;
+            };
+            if type_can_hold_concrete_pointer_or_view(
+                self.pt.fcu,
+                cb_pty,
+                0,
+                &self.view_protocol_traits,
+            ) && self.try_mark_reported(
+                diag_code::UNDECLARED_RETURN_REACHABILITY,
+                val_expr,
+                cb_pi,
+            ) {
+                self.emit_error_with_notes(
+                    val_expr,
+                    None,
+                    diag_code::UNDECLARED_RETURN_REACHABILITY,
+                    format!(
+                        "cannot store, return, or coerce callable borrowing parameter #{cb_pi} into {context}: unannotated callable value type does not preserve parameter return reachability"
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1809,6 +1858,63 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    /// Run dropck (`docs/resource-management/drop-elaboration.md`, Issue 0023, Issue 0125 Part 2)
+    /// for a single local being dropped at `site_expr`, verifying that stored pointers dereferenced
+    /// by `Drop.drop(*self)` AND every local `RuntimeAtom` referenced in `local`'s `TypeRef.env`
+    /// still target live storage (`E7302`).
+    fn check_dropck_for_local(
+        &mut self,
+        state: &TwoGraphState,
+        local: LocalIdx,
+        site_expr: ExprId,
+    ) {
+        let idx = local.index();
+        let Some(meta) = self.body.locals.get(idx) else {
+            return;
+        };
+        let ty = meta.ty.core;
+        let env_id = meta.ty.env;
+        let is_cont = type_contains_continuation(self.pt.fcu, ty, 0);
+        let has_local_env = env_id != semantic_pool::RuntimeEnvId::EMPTY
+            && self
+                .pt
+                .fcu
+                .pool
+                .env_flags(env_id)
+                .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL);
+        if is_cont || has_local_env || self.type_drop_derefs_stored_pointer(ty, 0) {
+            let own_node = state.local_nodes.get(idx).copied();
+            if let Some(deps) = state.local_deps.get(idx).cloned() {
+                for dep in &deps {
+                    if Some(dep.node) != own_node {
+                        self.check_dep_valid(state, dep, site_expr);
+                    }
+                }
+            }
+            if has_local_env {
+                let mut env_deps = DepSet::new();
+                self.collect_runtime_env_deps(state, env_id, site_expr, &mut env_deps);
+                for dep in &env_deps {
+                    if Some(dep.node) != own_node {
+                        self.check_dep_valid(state, dep, site_expr);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue 0125 Part 2: validate all locals scheduled to drop at `site_expr` (e.g. `let _ = b1;`,
+    /// `b1 = b2;`, early `return`, `break`, `continue`), catching dangling runtime-env allocators
+    /// or pointers dereferenced by hidden `Drop` calls (`E7302`).
+    fn check_scheduled_drops_at_expr(&mut self, state: &TwoGraphState, site_expr: ExprId) {
+        let Some(locals) = self.scheduled_drops_by_expr.get(&site_expr).cloned() else {
+            return;
+        };
+        for local in locals {
+            self.check_dropck_for_local(state, local, site_expr);
+        }
+    }
+
     /// Exit the top lexical scope in reverse declaration order: for each local scheduled to be
     /// dropped at `exit_expr`, run dropck (`docs/resource-management/drop-elaboration.md`) to
     /// verify that any stored pointers dereferenced by user `Drop.drop(*self)` (or any local
@@ -1821,42 +1927,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let scoped_frame = state.scoped_nodes.pop().unwrap_or_default();
         for &local in frame.iter().rev() {
             let idx = local.index();
-            let is_cont = self
-                .body
-                .locals
-                .get(idx)
-                .is_some_and(|m| type_contains_continuation(self.pt.fcu, m.ty.core, 0));
-            if self.scheduled_drops.contains(&(exit_expr, local))
-                && let Some(meta) = self.body.locals.get(idx)
-            {
-                let ty = meta.ty.core;
-                let env_id = meta.ty.env;
-                let has_local_env = env_id != semantic_pool::RuntimeEnvId::EMPTY
-                    && self
-                        .pt
-                        .fcu
-                        .pool
-                        .env_flags(env_id)
-                        .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL);
-                if is_cont || has_local_env || self.type_drop_derefs_stored_pointer(ty, 0) {
-                    let own_node = state.local_nodes.get(idx).copied();
-                    if let Some(deps) = state.local_deps.get(idx).cloned() {
-                        for dep in &deps {
-                            if Some(dep.node) != own_node {
-                                self.check_dep_valid(state, dep, exit_expr);
-                            }
-                        }
-                    }
-                    if has_local_env {
-                        let mut env_deps = DepSet::new();
-                        self.collect_runtime_env_deps(state, env_id, exit_expr, &mut env_deps);
-                        for dep in &env_deps {
-                            if Some(dep.node) != own_node {
-                                self.check_dep_valid(state, dep, exit_expr);
-                            }
-                        }
-                    }
-                }
+            if self.scheduled_drops.contains(&(exit_expr, local)) {
+                self.check_dropck_for_local(state, local, exit_expr);
             }
             if let Some(&nid) = state.local_nodes.get(idx) {
                 state.kill_node(nid, exit_expr, KillReason::ScopeExit);
@@ -2992,6 +3064,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ret_expr
         };
         let diag_ret_expr = self.tail_return_expr(value_expr);
+        // Issue 0127: reject returning a parameter-borrowing function or closure coerced into
+        // an unannotated callable return type (`fn get_id() -> fn(*u8) -> *u8 { id_u8 }`).
+        self.check_no_borrowing_callable_escape(state, value_expr, "a function return value");
         let diag_ret_span = self.expr_span(diag_ret_expr);
         let (ret_ty, ret_env) =
             if value_expr.is_some() && value_expr.index() < self.body.tys.cores.len() {
@@ -3325,6 +3400,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if state.diverged {
                     return DepSet::new();
                 }
+                // Issue 0125 Part 2: validate any drop scheduled at `let _ = b1;` (including
+                // wildcard discard of a local or temporary whose runtime-env allocator was
+                // reassigned to a dead inner stack local -> E7302!).
+                self.check_scheduled_drops_at_expr(state, expr);
+                if matches!(self.body.pat_view(pattern), PatView::Wild)
+                    && value.is_some()
+                    && value.index() < self.body.node_count()
+                {
+                    if let ExprView::Local(src_loc) = self.body.expr_view(value) {
+                        self.check_dropck_for_local(state, src_loc, expr);
+                    } else {
+                        let val_env = self
+                            .body
+                            .tys
+                            .envs
+                            .get(value.index())
+                            .copied()
+                            .unwrap_or(semantic_pool::RuntimeEnvId::EMPTY);
+                        if val_env != semantic_pool::RuntimeEnvId::EMPTY
+                            && self
+                                .pt
+                                .fcu
+                                .pool
+                                .env_flags(val_env)
+                                .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL)
+                        {
+                            let mut env_deps = DepSet::new();
+                            self.collect_runtime_env_deps(state, val_env, expr, &mut env_deps);
+                            for dep in &env_deps {
+                                self.check_dep_valid(state, dep, expr);
+                            }
+                        }
+                    }
+                }
                 let mut otherwise_state = state.clone();
                 self.bind_pattern_deps(
                     state,
@@ -3417,8 +3526,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let dst_depth = Self::local_scope_depth(state, root);
                     let dst_desc = self.describe_resource(ResourceOrigin::Local(root));
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
+                    self.check_scheduled_drops_at_expr(state, expr);
                     if let Some(slot) = state.local_deps.get_mut(root.index()) {
                         *slot = val_deps;
+                    }
+                    let cb_borrows = self.callable_borrows_of_expr(state, value);
+                    if let Some(slot) = state.local_callable_borrows.get_mut(root.index()) {
+                        *slot = cb_borrows;
                     }
                 }
                 DepSet::new()
@@ -3427,6 +3541,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::AssignPlace { place, value } => {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
+                    self.check_scheduled_drops_at_expr(state, expr);
+                    self.check_no_borrowing_callable_escape(
+                        state,
+                        value,
+                        "a struct or container field",
+                    );
                     let val_ty = if value.is_some() && value.index() < self.body.node_count() {
                         self.body.ty(value).core
                     } else {
@@ -3687,6 +3807,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Break(_) | ExprView::Continue(_) => {
+                self.check_scheduled_drops_at_expr(state, expr);
                 state.diverged = true;
                 DepSet::new()
             }
@@ -3694,6 +3815,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Return(val) => {
                 let ret_deps = self.eval_expr(state, val);
                 if !state.diverged {
+                    self.check_scheduled_drops_at_expr(state, expr);
                     if let Some(sink) = self.closure_return_sink.as_mut() {
                         union_deps(sink, &ret_deps);
                     } else {
@@ -3707,6 +3829,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::Discard(inner) => {
                 self.eval_expr(state, inner);
+                self.check_scheduled_drops_at_expr(state, expr);
+                if inner.is_some()
+                    && inner.index() < self.body.node_count()
+                    && let ExprView::Local(src_loc) = self.body.expr_view(inner)
+                {
+                    self.check_dropck_for_local(state, src_loc, expr);
+                }
                 DepSet::new()
             }
 
@@ -3968,6 +4097,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::WritePtr { pointer, value } => {
                 let ptr_deps = self.eval_expr(state, pointer);
                 let val_deps = self.eval_expr(state, value);
+                self.check_no_borrowing_callable_escape(state, value, "pointer storage");
                 if ptr_deps.is_empty() {
                     self.output.memory_effect = MemoryEffect::Unknown;
                     self.output.purity_tier = PurityTier::P0;
@@ -5050,6 +5180,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut arg_deps = DepSet::new();
                 for a in arguments.iter() {
                     let d = self.eval_expr(state, a);
+                    self.check_no_borrowing_callable_escape(state, a, "an effect request argument");
                     for dep in &d {
                         self.check_dep_valid(state, dep, expr);
                     }
@@ -5859,11 +5990,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 val_deps
             }
 
-            ExprView::EffectRun { computation, .. }
-            | ExprView::OptionalPresent(computation)
+            ExprView::EffectRun { computation, .. } => self.eval_expr(state, computation),
+
+            ExprView::OptionalPresent(computation)
             | ExprView::ErrorConvert {
                 value: computation, ..
-            } => self.eval_expr(state, computation),
+            } => {
+                let deps = self.eval_expr(state, computation);
+                self.check_no_borrowing_callable_escape(
+                    state,
+                    computation,
+                    "an optional or error-result callable value",
+                );
+                deps
+            }
 
             // ── Aggregates & Field Projections ──────────────────────────────
             ExprView::Tuple(items)
@@ -5873,6 +6013,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut out = DepSet::new();
                 for it in items.iter() {
                     let d = self.eval_expr(state, it);
+                    self.check_no_borrowing_callable_escape(state, it, "a tuple, array, or record");
                     union_deps(&mut out, &d);
                 }
                 out
@@ -5882,6 +6023,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut out = DepSet::new();
                 for f in fields.iter() {
                     let d = self.eval_expr(state, f);
+                    self.check_no_borrowing_callable_escape(state, f, "a struct or enum field");
                     union_deps(&mut out, &d);
                 }
                 out
@@ -5891,6 +6033,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut out = DepSet::new();
                 for e in entries.iter() {
                     let d = self.eval_expr(state, e.value);
+                    self.check_no_borrowing_callable_escape(state, e.value, "an object field");
                     union_deps(&mut out, &d);
                 }
                 out
@@ -5939,6 +6082,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // with E7306 (Issue 0101 Defect A)!
                     if let Some(slot_deps) = closure_state.local_deps.get_mut(cap.binding.index()) {
                         *slot_deps = d;
+                    }
+                    let cap_cb = self.callable_borrows_of_expr(state, cap.initializer);
+                    if let Some(slot_cb) = closure_state
+                        .local_callable_borrows
+                        .get_mut(cap.binding.index())
+                    {
+                        *slot_cb = cap_cb;
                     }
                     if let Some(&nid) = closure_state.local_nodes.get(cap.binding.index()) {
                         closure_cap_nodes.push(nid);
@@ -5990,6 +6140,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     closure_param_nodes.iter().copied().collect(),
                 );
                 let clos_ret_deps = self.eval_expr(&mut closure_state, body);
+                if !closure_state.diverged {
+                    self.check_no_borrowing_callable_escape(
+                        &closure_state,
+                        body,
+                        "a closure return value",
+                    );
+                }
                 self.active_closure_param_nodes = prev_param_nodes;
                 let early_ret_deps = self.closure_return_sink.take().unwrap_or_default();
                 self.closure_return_sink = prev_sink;
@@ -6581,9 +6738,47 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         continue;
                     }
+                    let arg_may_own_interior_buffer = match self.pt.fcu.pool.view(arg_ty) {
+                        semantic_pool::TermData::Pointer(pointee) => {
+                            (!self.provider.is_copy_type(self.pt, pointee)
+                                && (self.provider.needs_drop_type(self.pt, pointee)
+                                    || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
+                                || type_is_enum(self.pt.fcu, pointee)
+                        }
+                        _ => {
+                            (!self.provider.is_copy_type(self.pt, arg_ty)
+                                && (self.provider.needs_drop_type(self.pt, arg_ty)
+                                    || type_may_own_drop_resource(self.pt.fcu, arg_ty, 0)))
+                                || type_is_enum(self.pt.fcu, arg_ty)
+                        }
+                    };
                     for adep in deps {
                         if !nodes_to_inval.contains(&adep.node) {
                             nodes_to_inval.push(adep.node);
+                        }
+                        // Issue 0128: passing a mutable pointer/view parameter (`Param(p)`) whose
+                        // pointee may own a `Drop` resource or `enum` (`*Vec<i32>`, `*Box<T>`,
+                        // generic `*T`) to an impure opaque closure parameter (`fn run(v: *Vec<i32>,
+                        // f: %c fn(*Vec<i32>)) { f(v); }`) may reallocate or kill `v`'s backing
+                        // buffer; record `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)` in `run`'s
+                        // `FnVerificationSummary` (`E7302`), while plain scalar pointers (`*u8`)
+                        // only record `FootprintKind::Write`!
+                        if arg_may_own_interior_buffer {
+                            self.record_access_for_dep_with_field(
+                                state,
+                                adep,
+                                FootprintKind::Kill,
+                                INTERIOR_SUBVIEW_FIELD,
+                                call_expr,
+                                None,
+                            );
+                        } else {
+                            self.record_access_for_dep(
+                                state,
+                                adep,
+                                FootprintKind::Write,
+                                call_expr,
+                            );
                         }
                         if let Some(ResourceOrigin::Param(p_slot)) =
                             state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
@@ -6828,9 +7023,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let Some(&callee_param_ty) = callee_param_tys.get(ai) else {
                         continue;
                     };
-                    let Some(cb_param_tys) =
-                        extract_callable_param_tys(self.pt.fcu, callee_param_ty)
-                    else {
+                    // Issue 0127: also inspect `arg_expr`'s own callable type when passing a
+                    // borrowing function/closure through a generic `fn pass_fn<F>(f: F) -> F`!
+                    let cb_param_tys = extract_callable_param_tys(self.pt.fcu, callee_param_ty)
+                        .or_else(|| {
+                            if arg_expr.is_some() && arg_expr.index() < self.body.node_count() {
+                                extract_callable_param_tys(self.pt.fcu, self.body.ty(arg_expr).core)
+                            } else {
+                                None
+                            }
+                        });
+                    let Some(cb_param_tys) = cb_param_tys else {
                         continue;
                     };
                     let borrowed_cb_params = self.callable_borrows_of_expr(state, arg_expr);
@@ -7467,6 +7670,52 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             drop_ty: None,
                         },
                     );
+                }
+            }
+        }
+        // Issue 0128 (public/cross-module HOF boundary): when calling an interface-only non-pure
+        // function that accepts both a `*DropType` pointer argument (`pi`) and an impure callback
+        // argument (`ci`) whose parameter type may alias `pi` (e.g. `pub fn run(v: *Vec<i32>,
+        // f: %c fn(*Vec<i32>))`), conservatively bump `interior_generation` on `pi` so callers
+        // cannot smuggle a `Vec` reallocation past `pub fn` boundaries (`E7302`), while keeping
+        // `pure` callbacks (`Iterator.filter`, `Peekable.next_if`) and element-only callbacks
+        // (`Vec.with_ref(*Vec<i32>, %c fn(*i32))`) exempt.
+        if contract.from_interface_only && !contract.flags.contains(VerifyFlags::IS_PURE) {
+            for (ci, &cb_expr) in arg_exprs.iter().enumerate() {
+                if cb_expr.is_none() || cb_expr.index() >= self.body.node_count() {
+                    continue;
+                }
+                let cb_ty = self.body.ty(cb_expr).core;
+                if is_pure_callable_type(self.pt.fcu, cb_ty) {
+                    continue;
+                }
+                let Some(cb_params) = extract_callable_param_tys(self.pt.fcu, cb_ty) else {
+                    continue;
+                };
+                for (pi, &ptr_expr) in arg_exprs.iter().enumerate() {
+                    if pi == ci || ptr_expr.is_none() || ptr_expr.index() >= self.body.node_count()
+                    {
+                        continue;
+                    }
+                    let ptr_ty = self.body.ty(ptr_expr).core;
+                    let semantic_pool::TermData::Pointer(pointee) = self.pt.fcu.pool.view(ptr_ty)
+                    else {
+                        continue;
+                    };
+                    if !type_may_own_drop_resource(self.pt.fcu, pointee, 0) {
+                        continue;
+                    }
+                    if cb_params
+                        .iter()
+                        .any(|&cb_p| pointer_params_may_alias(self.pt.fcu, ptr_ty, cb_p))
+                        && let Some(pdeps) = arg_deps.get(pi)
+                    {
+                        for adep in pdeps {
+                            if !nodes_to_bump_interior_gen.contains(&adep.node) {
+                                nodes_to_bump_interior_gen.push(adep.node);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9742,6 +9991,8 @@ pub fn verify_memory_effects(
     let mut state = TwoGraphState::new(pt.fcu, body, &view_protocol_traits);
 
     let mut scheduled_drops = FxHashSet::default();
+    let mut scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>> =
+        FxHashMap::default();
     for site in &affine.cleanup_sites {
         if matches!(
             site.action,
@@ -9750,7 +10001,12 @@ pub fn verify_memory_effects(
                 | CleanupAction::DropConditional
                 | CleanupAction::DropPartialField
         ) {
-            scheduled_drops.insert((ExprId(site.expr_id), site.local));
+            let site_expr = ExprId(site.expr_id);
+            scheduled_drops.insert((site_expr, site.local));
+            let entry = scheduled_drops_by_expr.entry(site_expr).or_default();
+            if !entry.contains(&site.local) {
+                entry.push(site.local);
+            }
         }
     }
 
@@ -9769,6 +10025,7 @@ pub fn verify_memory_effects(
         param_written: vec![false; param_count],
         param_captured: vec![false; param_count],
         scheduled_drops,
+        scheduled_drops_by_expr,
         view_protocol_traits,
         guarded_footprints: Vec::new(),
         footprint_sites: FxHashMap::default(),

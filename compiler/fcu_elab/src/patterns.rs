@@ -1284,6 +1284,37 @@ pub fn elaborate_pattern(
             } else {
                 0
             };
+            // Partial move of a non-Copy payload out of a custom-`Drop` enum variant bypasses
+            // enum `Drop.drop(*self)` (Issue 0097).
+            if !elab.undo.in_speculative_probe()
+                && enum_decl.is_some()
+                && let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core)
+            {
+                let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                    elab.pt
+                        .ensure_trait_impl_headers_for_term(dt, scrutinee_ty.core, exec);
+                    elab.pt.fcu.type_satisfies_trait_impl(dt, scrutinee_ty.core)
+                });
+                if has_drop {
+                    for (i, &ap) in args.iter().enumerate() {
+                        if matches!(file.pat(ap).kind, OwnedPatternKind::Wild) {
+                            continue;
+                        }
+                        if let Some(&fc) = field_tys.get(i)
+                            && crate::exprs::is_type_provably_non_copy(exec, elab, fc)
+                        {
+                            let diag = elab.emit_error(
+                                pat.span,
+                                Some(2236),
+                                format!(
+                                    "cannot partially move non-Copy field out of `Drop` enum variant `{vname}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                }
+            }
             let tag_name = enum_decl
                 .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
                 .unwrap_or(vname);
@@ -1296,7 +1327,16 @@ pub fn elaborate_pattern(
                 let fty = field_tys
                     .get(i)
                     .copied()
-                    .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                    .map(|c| {
+                        let fenv = if !scrutinee_ty.env.is_empty()
+                            && crate::exprs::term_contains_hole(elab.pool(), c, 0)
+                        {
+                            scrutinee_ty.env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
+                        TypeRef::new(c, fenv)
+                    })
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
                 let el = with_place_step(
                     elab,
@@ -1313,11 +1353,31 @@ pub fn elaborate_pattern(
             let pat_ir =
                 elab.body
                     .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+            let pa_payload = if matches!(shape_opt, Some(VariantShape::Struct))
+                && let Some(ed) = enum_decl
+                && let Some(vi) = vidx_opt
+                && let Ok(hdr) = elab.pt.ensure_nominal_header(ed, exec).copied()
+            {
+                let variants = comptime_vm::decode_nominal_variants(elab.pool(), hdr.variants);
+                if let Some(vspec) = variants.get(vi as usize)
+                    && vspec.fields.len() == pa_fields.len()
+                {
+                    let mut map = BTreeMap::new();
+                    for (f, p) in vspec.fields.iter().zip(pa_fields.into_iter()) {
+                        map.insert(elab.pool().sym_str(f.name).to_string(), p);
+                    }
+                    VariantPayloadPattern::Record(map)
+                } else {
+                    VariantPayloadPattern::Tuple(pa_fields)
+                }
+            } else {
+                VariantPayloadPattern::Tuple(pa_fields)
+            };
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
                     tag: VariantTag::named(tag_name),
-                    payload: VariantPayloadPattern::Tuple(pa_fields),
+                    payload: pa_payload,
                 },
                 structural_exact: all_exact,
             })
@@ -1422,6 +1482,36 @@ pub fn elaborate_pattern(
             } else {
                 0
             };
+            if !elab.undo.in_speculative_probe()
+                && enum_decl.is_some()
+                && let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core)
+            {
+                let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                    elab.pt
+                        .ensure_trait_impl_headers_for_term(dt, scrutinee_ty.core, exec);
+                    elab.pt.fcu.type_satisfies_trait_impl(dt, scrutinee_ty.core)
+                });
+                if has_drop {
+                    for fp in fields {
+                        if matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
+                            continue;
+                        }
+                        if let Some(&(_, fc)) = ordered_fields.iter().find(|(n, _)| n == &fp.name)
+                            && crate::exprs::is_type_provably_non_copy(exec, elab, fc)
+                        {
+                            let diag = elab.emit_error(
+                                pat.span,
+                                Some(2236),
+                                format!(
+                                    "cannot partially move non-Copy field `{}` out of `Drop` enum variant `{vname}`",
+                                    fp.name
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                }
+            }
             let tag_name = enum_decl
                 .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
                 .unwrap_or(vname);
@@ -1437,7 +1527,14 @@ pub fn elaborate_pattern(
                 // so positional extraction matches layout AND forward field guards are rejected!
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
-                        let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
+                        let fenv = if !scrutinee_ty.env.is_empty()
+                            && crate::exprs::term_contains_hole(elab.pool(), *decl_ty, 0)
+                        {
+                            scrutinee_ty.env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
+                        let fty = TypeRef::new(*decl_ty, fenv);
                         let el = with_place_step(
                             elab,
                             PaPlaceStep::VariantRecordField {
@@ -1621,10 +1718,12 @@ pub fn elaborate_pattern(
                     }
                 }
             }
-            // Partial move out of a `Drop` struct or enum using `...` is forbidden unless
-            // every bound field is `Copy` (moving out a non-`Copy` field would leave the parent
-            // partially moved when `Drop` runs).
-            if *has_rest {
+            // Partial move out of a `Drop` struct or enum using `...`, or out of a custom-`Drop`
+            // enum variant (Issue 0097), is forbidden unless every bound field is `Copy`.
+            // Full struct destructuring without `...` on a custom-`Drop` struct flows into
+            // `fcu_verify::affine_cleanup` so `Drop.drop(*self)` field accesses are checked (`E7408`)
+            // and user `Drop` executes per `docs/resource-management/drop-elaboration.md:117-136`.
+            if *has_rest || is_enum {
                 if let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core) {
                     let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
                         elab.pt
@@ -1640,14 +1739,18 @@ pub fn elaborate_pattern(
                                 ordered_fields.iter().find(|(n, _)| n == &fp.name)
                             {
                                 if crate::exprs::is_type_provably_non_copy(exec, elab, fc) {
-                                    let diag = elab.emit_error(
-                                        pat.span,
-                                        Some(2236),
+                                    let msg = if *has_rest {
                                         format!(
                                             "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
                                             fp.name
-                                        ),
-                                    );
+                                        )
+                                    } else {
+                                        format!(
+                                            "cannot partially move non-Copy field `{}` out of `Drop` enum variant `{vname}`",
+                                            fp.name
+                                        )
+                                    };
+                                    let diag = elab.emit_error(pat.span, Some(2236), msg);
                                     return Err(ElabError::Failed(diag));
                                 }
                             }
@@ -1673,7 +1776,14 @@ pub fn elaborate_pattern(
                 // referencing later-declared fields are rejected!
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
-                        let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
+                        let fenv = if !scrutinee_ty.env.is_empty()
+                            && crate::exprs::term_contains_hole(elab.pool(), *decl_ty, 0)
+                        {
+                            scrutinee_ty.env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
+                        let fty = TypeRef::new(*decl_ty, fenv);
                         let step = if is_enum {
                             PaPlaceStep::VariantRecordField {
                                 tag: VariantTag::named(tag_name.clone()),
@@ -2774,9 +2884,11 @@ pub fn elaborate_pattern(
                         }
                         return Ok(ElabPattern::approx(
                             elab.body.pat_wild(span),
-                            PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
-                                payload: VariantPayloadPattern::Unit,
+                            PaPattern::Case {
+                                id: 0x4000_0000 | (pat_id.0 & 0x3FFF_FFFF),
+                                is_predicate: false,
+                                payload_ty: None,
+                                payload: Box::new(PaPattern::Wild),
                             },
                         ));
                     }
@@ -2862,9 +2974,11 @@ pub fn elaborate_pattern(
                         }
                         return Ok(ElabPattern::approx(
                             spliced_pat,
-                            PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
-                                payload: VariantPayloadPattern::Unit,
+                            PaPattern::Case {
+                                id: 0x4000_0000 | (pat_id.0 & 0x3FFF_FFFF),
+                                is_predicate: false,
+                                payload_ty: None,
+                                payload: Box::new(PaPattern::Wild),
                             },
                         ));
                     }
@@ -2894,9 +3008,11 @@ pub fn elaborate_pattern(
             }
             Ok(ElabPattern::approx(
                 elab.body.pat_wild(span),
-                PaPattern::EnumVariant {
-                    tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
-                    payload: VariantPayloadPattern::Unit,
+                PaPattern::Case {
+                    id: 0x4000_0000 | (pat_id.0 & 0x3FFF_FFFF),
+                    is_predicate: false,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
                 },
             ))
         }
@@ -3355,6 +3471,64 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
     }
 }
 
+fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
+    match p {
+        PaPattern::Case { id, payload, .. } => {
+            (*id & 0xC000_0000) == 0x4000_0000 || pa_pattern_has_synthetic_splice(payload)
+        }
+        PaPattern::Or(ps) | PaPattern::Tuple(ps) => ps.iter().any(pa_pattern_has_synthetic_splice),
+        PaPattern::List { prefix, rest } => {
+            prefix.iter().any(pa_pattern_has_synthetic_splice)
+                || rest.as_deref().is_some_and(pa_pattern_has_synthetic_splice)
+        }
+        PaPattern::Record(fs) => fs.values().any(pa_pattern_has_synthetic_splice),
+        PaPattern::Bind { subpattern, .. }
+        | PaPattern::OptionalPresent(subpattern)
+        | PaPattern::ErrorOk(subpattern)
+        | PaPattern::ErrorErr {
+            inner: subpattern, ..
+        } => pa_pattern_has_synthetic_splice(subpattern),
+        PaPattern::EnumVariant { payload, .. } => match payload {
+            VariantPayloadPattern::Unit => false,
+            VariantPayloadPattern::Tuple(ps) => ps.iter().any(pa_pattern_has_synthetic_splice),
+            VariantPayloadPattern::Record(fs) => fs.values().any(pa_pattern_has_synthetic_splice),
+        },
+        _ => false,
+    }
+}
+
+fn type_desc_has_synthetic_open_enum(td: &TypeDesc) -> bool {
+    match td {
+        TypeDesc::Enum(e) => {
+            (e.is_open
+                && e.variants.is_empty()
+                && matches!(e.name.as_str(), "float" | "str" | "Symbol"))
+                || e.variants.values().any(|vs| match &vs.payload {
+                    VariantPayloadType::Unit => false,
+                    VariantPayloadType::Tuple(ts) => {
+                        ts.iter().any(type_desc_has_synthetic_open_enum)
+                    }
+                    VariantPayloadType::Record(fs) => {
+                        fs.values().any(type_desc_has_synthetic_open_enum)
+                    }
+                })
+        }
+        TypeDesc::Optional(inner) | TypeDesc::List(inner) | TypeDesc::EndlessList(inner) => {
+            type_desc_has_synthetic_open_enum(inner)
+        }
+        TypeDesc::ErrorRow(row) => {
+            type_desc_has_synthetic_open_enum(&row.ok_type)
+                || row
+                    .error_tags
+                    .values()
+                    .any(type_desc_has_synthetic_open_enum)
+        }
+        TypeDesc::Tuple(ts) => ts.iter().any(type_desc_has_synthetic_open_enum),
+        TypeDesc::Record(fs) => fs.values().any(type_desc_has_synthetic_open_enum),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_match_plan_opts(
     exec: &FcuElabExecutor,
@@ -3394,7 +3568,11 @@ pub fn compile_match_plan_opts(
         }
         found
     };
+    let has_synthetic_splice_case = pa_arms
+        .iter()
+        .any(|arm| pa_pattern_has_synthetic_splice(&arm.pattern));
     let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
+    let has_synthetic_open_enum = type_desc_has_synthetic_open_enum(&type_desc);
     let is_record_or_any_desc = matches!(type_desc, TypeDesc::Record(_) | TypeDesc::Any);
     let output = match compile_arms(type_desc, pa_arms, CompileBudget::default()) {
         Ok(output) => output,
@@ -3458,24 +3636,14 @@ pub fn compile_match_plan_opts(
         elab.emit_warning(sp, Some(2302), format!("unreachable match arm #{unreach}"));
     }
 
-    // `f16`/`bf16`/`f32`/`f64`/`str`/`Symbol` use a synthetic `EnumType::open(...)` proxy
-    // strictly for exhaustiveness & reachability checking (`E2301`/`E2302`). Never emit a
-    // `CompactMatchPlan` with `CompactSwitchView::Enum` for them, since neither `comptime_vm`
-    // nor `fcu_iir` switches on non-nominal values as enum variants — let both backends lower
-    // their exact `BodyIr` `PatView::LitTerm` / `PatView::Guard` patterns directly!
-    let is_synthetic_open_enum_scrut = matches!(
-        elab.pool().view(scrutinee_ty.core),
-        TermData::Primitive(
-            Primitive::F16
-                | Primitive::Bf16
-                | Primitive::F32
-                | Primitive::F64
-                | Primitive::Float
-                | Primitive::Str
-                | Primitive::Symbol
-        )
-    );
-    if is_synthetic_open_enum_scrut {
+    // `f16`/`bf16`/`f32`/`f64`/`str`/`Symbol` (including when nested inside `?T`, `!E T`,
+    // tuples, records, etc., such as `?Symbol` in `PackedPair.packed_mode() matches .byte?`)
+    // use a synthetic `EnumType::open(...)` proxy strictly for exhaustiveness & reachability
+    // checking (`E2301`/`E2302`). Never emit a `CompactMatchPlan` with `CompactSwitchView::Enum`
+    // for them or for synthetic CMTT `pat_splice` cases, since neither `comptime_vm` nor `fcu_iir`
+    // switches on non-nominal values as enum variants — let both backends lower their exact
+    // `BodyIr` `PatView::LitTerm` / `PatView::Guard` / spliced patterns directly!
+    if has_synthetic_splice_case || has_synthetic_open_enum {
         return MatchPlanIdx::NONE;
     }
 
@@ -3524,7 +3692,11 @@ pub fn compile_case_fn_match_plan(
     {
         structural_exact = false;
     }
+    let has_synthetic_splice_case = pa_arms
+        .iter()
+        .any(|arm| pa_pattern_has_synthetic_splice(&arm.pattern));
     let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
+    let has_synthetic_open_enum = type_desc_has_synthetic_open_enum(&type_desc);
     let mut reported_overlap = vec![false; pa_arms.len()];
     if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
         for i in 0..pa_arms.len() {
@@ -3618,6 +3790,10 @@ pub fn compile_case_fn_match_plan(
                 ),
             );
         }
+    }
+
+    if has_synthetic_splice_case || has_synthetic_open_enum {
+        return MatchPlanIdx::NONE;
     }
 
     let mut flags = MatchPlanFlags::empty();

@@ -2717,6 +2717,39 @@ pub fn eval_type_expr(
         OwnedExprKind::LiteralConversion { literal, .. } => {
             eval_type_expr(exec, pt, file, *literal, scope)
         }
+        OwnedExprKind::TakeBitVec(inner) => {
+            let eff = match &file.expr(*inner).kind {
+                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                _ => *inner,
+            };
+            if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(eff).kind
+                && let Some(val) = crate::patterns::parse_int_pattern_literal(s)
+                && val >= 0
+            {
+                let lit_width = crate::nominals::bitvec_literal_bit_width(s).unwrap_or_else(|| {
+                    let u = val as u128;
+                    if u == 0 { 1 } else { 128 - u.leading_zeros() }
+                });
+                let u = val as u128;
+                let nwords = ((lit_width as usize) + 31) / 32;
+                let mut words = SmallVec::<[u32; 4]>::new();
+                for wi in 0..nwords.max(1) {
+                    words.push(if wi < 4 {
+                        ((u >> (wi * 32)) & 0xFFFF_FFFF) as u32
+                    } else {
+                        0
+                    });
+                }
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::ValBitVec {
+                        width: lit_width,
+                        words: &words,
+                    },
+                ));
+            }
+            eval_type_expr(exec, pt, file, eff, scope)
+        }
         OwnedExprKind::Projection(base, field_name) => {
             // Handle `std.mem.DefaultAllocator.default` or `Self.Item` associated type!
             if field_name == "default" {

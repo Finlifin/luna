@@ -877,7 +877,17 @@ where
         unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, m.raw_addr.*, v_off, self.slot)) }
     }
 
-    pub fn insert(*self, value: V) -> V {
+    pub fn insert(*self, value: V) -> V
+    where
+        outcomes
+            read(self)
+                and modify(self.map)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.map.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let m = self.map.*;
         let cap = m.raw_cap.*;
         let k_off = fast_keys_offset(K, cap);
@@ -941,7 +951,16 @@ where
 
     pub fn into_key(self) -> K = self.key;
 
-    fn insert_raw(self, value: V) -> &self.map.buffer() !AllocErr *V {
+    fn insert_raw(self, value: V) -> &self.map.buffer() !AllocErr *V
+    where
+        outcomes
+            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.map.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let m = self.map;
         let slot = m.insert_at_new_slot(self.key, value, self.hash)!;
         let cap = m.raw_cap.*;
@@ -950,11 +969,29 @@ where
         unsafe { builtin.mem.raw_ptr(V, val_addr_fast(V, m.raw_addr.*, v_off, slot)) }
     }
 
-    pub fn try_insert(self, value: V) -> &self.map.buffer() !AllocErr *V {
+    pub fn try_insert(self, value: V) -> &self.map.buffer() !AllocErr *V
+    where
+        outcomes
+            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.map.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.insert_raw(value)
     }
 
-    pub fn insert(self, value: V) -> &self.map.buffer() !DecideAllocErr(alloc) *V {
+    pub fn insert(self, value: V) -> &self.map.buffer() !DecideAllocErr(alloc) *V
+    where
+        outcomes
+            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.map.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.insert_raw(value))
     }
 }
@@ -1020,7 +1057,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_or_insert(self, default: V) -> &self.buffer() !AllocErr *V {
+    pub fn try_or_insert(self, default: V) -> &self.buffer() !AllocErr *V
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self match {
             .occupied(entry) => {
                 retire_value(default);
@@ -1030,18 +1076,47 @@ where
         }
     }
 
-    pub fn or_insert(self, default: V) -> &self.buffer() !DecideAllocErr(alloc) *V {
+    pub fn or_insert(self, default: V) -> &self.buffer() !DecideAllocErr(alloc) *V
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_or_insert(default))
     }
 
-    pub fn try_or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !AllocErr *V where c: Type.vars.Closure {
+    pub fn try_or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !AllocErr *V
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self match {
             .occupied(entry) => entry.into_mut(),
             .vacant(entry) => entry.insert_raw(f()),
         }
     }
 
-    pub fn or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !DecideAllocErr(alloc) *V where c: Type.vars.Closure {
+    pub fn or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !DecideAllocErr(alloc) *V
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_or_insert_with(f))
     }
 

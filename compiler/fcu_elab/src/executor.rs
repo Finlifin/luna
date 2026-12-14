@@ -1408,12 +1408,62 @@ impl FcuElabExecutor {
                             } else {
                                 fcu_tyres::QueryPhase::Runtime
                             };
+                        let raw_targs: smallvec::SmallVec<[u32; 4]> =
+                            targs.iter().map(|t| t.0).collect();
+                        let args_slice = if raw_targs.is_empty() {
+                            fcu::ExtraSlice::EMPTY
+                        } else {
+                            elab.pool().alloc_extra(elab.tid(), &raw_targs)
+                        };
+                        elab.ptc.assume_trait(s, trait_id, args_slice);
                         elab.capabilities.push(fcu_tyres::TraitGoal::new(
                             TypeRef::from_closed(s),
                             trait_id,
                             targs,
                             qphase,
                         ));
+                    }
+                    fcu_tyres::ClauseItem::NotTraitBound {
+                        subject,
+                        trait_id,
+                        trait_args,
+                    } => {
+                        let s = if cap_rigids.is_empty() {
+                            subject
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                subject,
+                                0,
+                                &cap_rigids,
+                            )
+                        };
+                        let raw_targs: smallvec::SmallVec<[u32; 4]> = trait_args
+                            .into_iter()
+                            .map(|a| {
+                                if cap_rigids.is_empty() {
+                                    a.0
+                                } else {
+                                    semantic_pool::subst_term(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        a,
+                                        0,
+                                        &cap_rigids,
+                                    )
+                                    .0
+                                }
+                            })
+                            .collect();
+                        let args_slice = if raw_targs.is_empty() {
+                            fcu::ExtraSlice::EMPTY
+                        } else {
+                            elab.pool().alloc_extra(elab.tid(), &raw_targs)
+                        };
+                        elab.ptc.assume(fcu_ptc::Formula::Not(Box::new(
+                            fcu_ptc::Formula::has_trait(s, trait_id, args_slice),
+                        )));
                     }
                     _ => {}
                 }
@@ -1513,48 +1563,134 @@ impl FcuElabExecutor {
                         &rigid_terms,
                     )
                 };
+                let impl_clauses = fcu_tyres::decode_clauses(elab.pool(), ihdr.clauses);
                 if ihdr.trait_decl != DeclId(u32::MAX) {
+                    let impl_trait_args: smallvec::SmallVec<[TermId; 4]> = impl_clauses
+                        .iter()
+                        .filter_map(|ic| match ic {
+                            fcu_tyres::ClauseItem::TraitArg(a) => {
+                                if rigid_terms.is_empty() {
+                                    Some(*a)
+                                } else {
+                                    Some(semantic_pool::subst_term(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        *a,
+                                        0,
+                                        &rigid_terms,
+                                    ))
+                                }
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let raw_targs: smallvec::SmallVec<[u32; 4]> =
+                        impl_trait_args.iter().map(|t| t.0).collect();
+                    let args_slice = if raw_targs.is_empty() {
+                        fcu::ExtraSlice::EMPTY
+                    } else {
+                        elab.pool().alloc_extra(elab.tid(), &raw_targs)
+                    };
+                    elab.ptc.assume_trait(subj, ihdr.trait_decl, args_slice);
                     elab.capabilities.push(fcu_tyres::TraitGoal::new(
                         TypeRef::from_closed(subj),
                         ihdr.trait_decl,
-                        smallvec::SmallVec::new(),
+                        impl_trait_args,
                         qphase,
                     ));
                 }
-                for ic in fcu_tyres::decode_clauses(elab.pool(), ihdr.clauses) {
-                    if let fcu_tyres::ClauseItem::TraitBound {
-                        subject: cs,
-                        trait_id: ct,
-                        trait_args: ca,
-                    } = ic
-                    {
-                        let s = if rigid_terms.is_empty() {
-                            cs
-                        } else {
-                            semantic_pool::subst_term(elab.pool(), elab.tid(), cs, 0, &rigid_terms)
-                        };
-                        let targs: smallvec::SmallVec<[TermId; 4]> = ca
-                            .into_iter()
-                            .map(|a| {
-                                if rigid_terms.is_empty() {
-                                    a
-                                } else {
-                                    semantic_pool::subst_term(
-                                        elab.pool(),
-                                        elab.tid(),
-                                        a,
-                                        0,
-                                        &rigid_terms,
-                                    )
-                                }
-                            })
-                            .collect();
-                        elab.capabilities.push(fcu_tyres::TraitGoal::new(
-                            TypeRef::from_closed(s),
-                            ct,
-                            targs,
-                            qphase,
-                        ));
+                for ic in impl_clauses {
+                    match ic {
+                        fcu_tyres::ClauseItem::TraitBound {
+                            subject: cs,
+                            trait_id: ct,
+                            trait_args: ca,
+                        } => {
+                            let s = if rigid_terms.is_empty() {
+                                cs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    cs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let targs: smallvec::SmallVec<[TermId; 4]> = ca
+                                .into_iter()
+                                .map(|a| {
+                                    if rigid_terms.is_empty() {
+                                        a
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            a,
+                                            0,
+                                            &rigid_terms,
+                                        )
+                                    }
+                                })
+                                .collect();
+                            let raw_targs: smallvec::SmallVec<[u32; 4]> =
+                                targs.iter().map(|t| t.0).collect();
+                            let args_slice = if raw_targs.is_empty() {
+                                fcu::ExtraSlice::EMPTY
+                            } else {
+                                elab.pool().alloc_extra(elab.tid(), &raw_targs)
+                            };
+                            elab.ptc.assume_trait(s, ct, args_slice);
+                            elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                                TypeRef::from_closed(s),
+                                ct,
+                                targs,
+                                qphase,
+                            ));
+                        }
+                        fcu_tyres::ClauseItem::NotTraitBound {
+                            subject: cs,
+                            trait_id: ct,
+                            trait_args: ca,
+                        } => {
+                            let s = if rigid_terms.is_empty() {
+                                cs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    cs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let raw_targs: smallvec::SmallVec<[u32; 4]> = ca
+                                .into_iter()
+                                .map(|a| {
+                                    if rigid_terms.is_empty() {
+                                        a.0
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            a,
+                                            0,
+                                            &rigid_terms,
+                                        )
+                                        .0
+                                    }
+                                })
+                                .collect();
+                            let args_slice = if raw_targs.is_empty() {
+                                fcu::ExtraSlice::EMPTY
+                            } else {
+                                elab.pool().alloc_extra(elab.tid(), &raw_targs)
+                            };
+                            elab.ptc.assume(fcu_ptc::Formula::Not(Box::new(
+                                fcu_ptc::Formula::has_trait(s, ct, args_slice),
+                            )));
+                        }
+                        _ => {}
                     }
                 }
             }

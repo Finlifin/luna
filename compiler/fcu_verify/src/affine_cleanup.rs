@@ -625,10 +625,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         moved_fields: &[u32],
         maybe_moved_fields: &[(u32, ExprId)],
     ) {
-        let (agg_fields, _) = self.extract_aggregate_field_tys(ty);
+        let (agg_fields, has_custom_drop) = self.extract_aggregate_field_tys(ty);
         if agg_fields.is_empty() {
             self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
             return;
+        }
+        // Issue 0097 (`docs/resource-management/drop-elaboration.md:30, 117-136`):
+        // If the partially moved / destructured aggregate has a user `impl Drop`, emit a
+        // parent-level `DropPartialField` (`field_index: None`) FIRST so `fcu_iir` invokes
+        // ONLY user `Drop.drop(*self)` before dropping remaining unmoved sibling fields.
+        if has_custom_drop {
+            self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
         }
         for (fi_usize, (_, ft)) in agg_fields.into_iter().enumerate().rev() {
             let fi = fi_usize as u32;
@@ -838,29 +845,26 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                             _ => (false, false),
                         };
-                        if is_partial_rest {
-                            if has_custom_drop {
-                                self.check_local_readable(state, src_local, None, value);
-                                kept_drop_parent_live = true;
-                            } else {
-                                immediate_drop_local = Some((src_local, src_ty));
-                            }
+                        if has_custom_drop {
+                            self.check_local_readable(state, src_local, None, value);
+                            kept_drop_parent_live = true;
+                        } else if is_partial_rest {
+                            immediate_drop_local = Some((src_local, src_ty));
                         }
                     } else if src_idx < self.local_needs_drop.len()
                         && self.local_needs_drop[src_idx]
                         && let Some((pat_sub_count, has_wild)) = pat_sub_info
                     {
-                        // Partial destructuring of a local aggregate (tuple / non-Drop struct /
-                        // anonymous record) with at least one wildcard `_` or omitted field:
-                        // move only the fields bound to non-wildcard subpatterns so unmoved
-                        // droppable fields remain owned by `src_local` (`InitState::PartialMoved`)
-                        // and are dropped in reverse declaration order at scope exit.
+                        // Partial destructuring of a local aggregate (or any destructuring of a
+                        // custom-`Drop` struct, Issue 0097): move only the fields bound to
+                        // non-wildcard subpatterns so unmoved droppable fields (and user `Drop`)
+                        // remain tracked on `src_local` (`InitState::PartialMoved`) and are
+                        // checked via `check_partial_move_user_drop` (`E7408`) + dropped at scope exit.
                         let src_ty = self.body.locals[src_idx].ty.core;
                         let (agg_fields, has_custom_drop) =
                             self.extract_aggregate_field_tys(src_ty);
-                        if !has_custom_drop
-                            && !agg_fields.is_empty()
-                            && (has_wild || pat_sub_count < agg_fields.len())
+                        if !agg_fields.is_empty()
+                            && (has_custom_drop || has_wild || pat_sub_count < agg_fields.len())
                         {
                             let mut moved_any_field = false;
                             match self.body.pat_view(pattern) {
@@ -912,7 +916,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 }
                                 _ => {}
                             }
-                            if moved_any_field {
+                            if moved_any_field || has_custom_drop {
                                 kept_drop_parent_live = true;
                             }
                         }
@@ -947,6 +951,62 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 } else {
                     self.check_pattern_wild_discards_linear(pattern, vty, expr);
+                    // Issue 0097: rvalue destructuring (`let Guard { b, log: _ } = make_guard();`)
+                    // of a custom-`Drop` struct must ALSO validate `check_partial_move_user_drop`
+                    // against every moved non-`Copy` field (`E7408`)!
+                    if !matches!(self.body.expr_view(value), ExprView::Local(_)) {
+                        let (agg_fields, has_custom_drop) = self.extract_aggregate_field_tys(vty);
+                        if has_custom_drop && !agg_fields.is_empty() {
+                            let mut moved_fields: SmallVec<[u32; 4]> = SmallVec::new();
+                            match self.body.pat_view(pattern) {
+                                PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
+                                    let sub_pats: SmallVec<[PatId; 8]> = fs.iter().collect();
+                                    for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&sp) = sub_pats.get(fi)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                            && !is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            )
+                                        {
+                                            moved_fields.push(fi as u32);
+                                        }
+                                    }
+                                }
+                                PatView::AnonRecord(fs) => {
+                                    let named_pats: SmallVec<[(fcu::SymId, PatId); 8]> =
+                                        fs.iter().collect();
+                                    for (fi, &(fsym, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&(_, sp)) =
+                                            named_pats.iter().find(|&&(s, _)| Some(s) == fsym)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                            && !is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            )
+                                        {
+                                            moved_fields.push(fi as u32);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if !moved_fields.is_empty() {
+                                self.check_partial_move_user_drop(
+                                    LocalIdx(0),
+                                    vty,
+                                    &moved_fields,
+                                    expr,
+                                );
+                            }
+                        }
+                    }
                 }
                 self.bind_pattern(state, pattern, expr);
                 if let Some((drop_loc, drop_ty)) = immediate_drop_local {
@@ -1327,7 +1387,79 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let mut discharge_linear_scrut: Option<LocalIdx> = None;
                     let mut pre_consume_scrut: Option<(LocalIdx, LocalTrack)> = None;
                     if let Some(scrut_local) = direct_affine_local {
-                        if pattern_consumes_scrutinee(self.body, arm.pattern) {
+                        let scrut_ty = self.body.locals[scrut_local.index()].ty.core;
+                        let (agg_fields, has_custom_drop) =
+                            self.extract_aggregate_field_tys(scrut_ty);
+                        let is_custom_drop_struct_destructure = has_custom_drop
+                            && !agg_fields.is_empty()
+                            && matches!(
+                                self.body.pat_view(arm.pattern),
+                                PatView::Record { .. } | PatView::AnonRecord(_) | PatView::Tuple(_)
+                            );
+                        if is_custom_drop_struct_destructure {
+                            // Issue 0097: destructuring a custom-`Drop` local in `match`
+                            // (`g match { Guard { b, log: _ } => ... }`) must move only the
+                            // bound fields so `g` stays `PartialMoved` and runs
+                            // `check_partial_move_user_drop` (`E7408`) + user `Drop.drop(*self)`!
+                            pre_consume_scrut = arm_state
+                                .locals
+                                .get(scrut_local.index())
+                                .cloned()
+                                .map(|t| (scrut_local, t));
+                            let move_site = if arm.body.is_some() { arm.body } else { expr };
+                            match self.body.pat_view(arm.pattern) {
+                                PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
+                                    let sub_pats: SmallVec<[PatId; 8]> = fs.iter().collect();
+                                    for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&sp) = sub_pats.get(fi)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                        {
+                                            let f_copy = is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            );
+                                            self.use_local_field(
+                                                &mut arm_state,
+                                                scrut_local,
+                                                fi as u32,
+                                                f_copy,
+                                                move_site,
+                                            );
+                                        }
+                                    }
+                                }
+                                PatView::AnonRecord(fs) => {
+                                    let named_pats: SmallVec<[(fcu::SymId, PatId); 8]> =
+                                        fs.iter().collect();
+                                    for (fi, &(fsym, ft)) in agg_fields.iter().enumerate() {
+                                        if let Some(&(_, sp)) =
+                                            named_pats.iter().find(|&&(s, _)| Some(s) == fsym)
+                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                                        {
+                                            let f_copy = is_copy_with_proven_rigids(
+                                                self.pt,
+                                                ft,
+                                                self.provider,
+                                                &self.proven_copy_rigids,
+                                                0,
+                                            );
+                                            self.use_local_field(
+                                                &mut arm_state,
+                                                scrut_local,
+                                                fi as u32,
+                                                f_copy,
+                                                move_site,
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.check_pattern_wild_discards_linear(arm.pattern, scrut_ty, expr);
+                        } else if pattern_consumes_scrutinee(self.body, arm.pattern) {
                             pre_consume_scrut = arm_state
                                 .locals
                                 .get(scrut_local.index())
@@ -1339,7 +1471,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             // `Drop` at enclosing scope exit!
                             let move_site = if arm.body.is_some() { arm.body } else { expr };
                             self.use_local_value(&mut arm_state, scrut_local, move_site);
-                            let scrut_ty = self.body.locals[scrut_local.index()].ty.core;
                             self.check_pattern_wild_discards_linear(arm.pattern, scrut_ty, expr);
                         } else if self
                             .local_is_linear
@@ -4457,8 +4588,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             return;
         };
         // Inspect the user `Drop.drop(*self)` body to determine which fields of `self` (`Local(0)`)
-        // it accesses. If the body isn't available, conservatively reject dropping a partially moved
-        // value with a custom `Drop`.
+        // it accesses. Track direct local aliases (`var s = self; s = self;`) via fixed-point
+        // propagation, and conservatively set `reads_whole_self = true` for ANY use of `self` or
+        // an alias outside direct single-field projections (`self.f`, `s.f`) or simple local
+        // aliasing — closing tuple/struct aliasing (`let pair = (self, 0)`), helper calls,
+        // closures, and whole-`self` derefs (Issue 0097 Defect B).
         let mut reads_whole_self = false;
         let mut accessed_fields: SmallVec<[u32; 8]> = SmallVec::new();
         if let Ok(Some(drop_body)) = self
@@ -4466,38 +4600,96 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             .body_for(self.pt, fcu::VerifyKey::Decl(drop_fn))
         {
             let b = drop_body.as_ref();
+            let mut self_aliases: rustc_hash::FxHashSet<LocalIdx> =
+                rustc_hash::FxHashSet::default();
+            self_aliases.insert(LocalIdx(0));
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..b.node_count() {
+                    let eid = ExprId(i as u32);
+                    match b.expr_view(eid) {
+                        ExprView::Let { binding, value }
+                        | ExprView::AssignLocal {
+                            root: binding,
+                            value,
+                        } => {
+                            if matches!(b.expr_view(value), ExprView::Local(l) if self_aliases.contains(&l))
+                                && self_aliases.insert(binding)
+                            {
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Mark every `ExprId` that is a direct single-field projection operand or simple
+            // alias RHS of a `self_aliases` local; any OTHER occurrence of a `self_aliases`
+            // local means `self` escaped into a tuple/struct/call/closure/whole-deref.
+            let mut safe_self_exprs: rustc_hash::FxHashSet<ExprId> =
+                rustc_hash::FxHashSet::default();
             for i in 0..b.node_count() {
                 let eid = ExprId(i as u32);
                 match b.expr_view(eid) {
                     ExprView::PtrField { pointer, index, .. }
-                    | ExprView::PtrAnonField { pointer, index, .. } => {
-                        let base_is_self = matches!(b.expr_view(pointer), ExprView::Local(l) if l.0 == 0)
-                            || matches!(
-                                b.expr_view(pointer),
-                                ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if l.0 == 0)
-                            );
-                        if base_is_self && !accessed_fields.contains(&index) {
-                            accessed_fields.push(index);
-                        }
-                    }
-                    ExprView::AnonField { value, index, .. } => {
-                        let val_is_self = matches!(b.expr_view(value), ExprView::Local(l) if l.0 == 0)
-                            || matches!(
-                                b.expr_view(value),
-                                ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if l.0 == 0)
-                            );
-                        if val_is_self && !accessed_fields.contains(&index) {
-                            accessed_fields.push(index);
-                        }
-                    }
-                    ExprView::Call { arguments, .. } => {
-                        for arg in arguments.iter() {
-                            if matches!(b.expr_view(arg.value), ExprView::Local(l) if l.0 == 0) {
-                                reads_whole_self = true;
+                    | ExprView::PtrAnonField { pointer, index, .. } => match b.expr_view(pointer) {
+                        ExprView::Local(l) if self_aliases.contains(&l) => {
+                            safe_self_exprs.insert(pointer);
+                            if !accessed_fields.contains(&index) {
+                                accessed_fields.push(index);
                             }
+                        }
+                        ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if self_aliases.contains(&l)) =>
+                        {
+                            safe_self_exprs.insert(pointer);
+                            safe_self_exprs.insert(inner);
+                            if !accessed_fields.contains(&index) {
+                                accessed_fields.push(index);
+                            }
+                        }
+                        _ => {}
+                    },
+                    ExprView::Field { value, index, .. }
+                    | ExprView::AnonField { value, index, .. } => match b.expr_view(value) {
+                        ExprView::Local(l) if self_aliases.contains(&l) => {
+                            safe_self_exprs.insert(value);
+                            if !accessed_fields.contains(&index) {
+                                accessed_fields.push(index);
+                            }
+                        }
+                        ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if self_aliases.contains(&l)) =>
+                        {
+                            safe_self_exprs.insert(value);
+                            safe_self_exprs.insert(inner);
+                            if !accessed_fields.contains(&index) {
+                                accessed_fields.push(index);
+                            }
+                        }
+                        _ => {}
+                    },
+                    ExprView::Let { binding, value }
+                    | ExprView::AssignLocal {
+                        root: binding,
+                        value,
+                    } => {
+                        if self_aliases.contains(&binding)
+                            && matches!(b.expr_view(value), ExprView::Local(l) if self_aliases.contains(&l))
+                        {
+                            safe_self_exprs.insert(value);
                         }
                     }
                     _ => {}
+                }
+            }
+            for i in 0..b.node_count() {
+                let eid = ExprId(i as u32);
+                if let ExprView::Local(l) = b.expr_view(eid)
+                    && self_aliases.contains(&l)
+                    && !safe_self_exprs.contains(&eid)
+                {
+                    reads_whole_self = true;
+                    break;
                 }
             }
         } else {

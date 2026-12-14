@@ -960,16 +960,46 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn build_env_delivery_plan(&mut self) {
-        // First map declared `body.env_params` against `self.shape.slots`.
-        for (i, ep) in self.body.env_params.iter().enumerate() {
-            let slot_spec = self
-                .shape
-                .slots
-                .iter()
-                .find(|s| s.hole_id == ep.hole_id)
-                .or_else(|| self.shape.slots.get(i))
-                .copied();
+        // Issue 0125 Part 3 & Issue 0088:
+        // Map each declared `body.env_params[i]` via its formal `Sort::Runtime` type-parameter
+        // argument in `self.type_args`:
+        // - `RuntimeGlobal(gid)` -> zero-size `DefaultAllocatorZeroSize` / `GlobalSingleton(gid)`
+        //   (never collides with carried holes from generic type arguments like `Vec<Span<#0, #1>>`!).
+        // - `Hole(h, Runtime)` -> binds to caller slot `h`; multiple `body.env_params` mapped to the
+        //   same caller hole `h` (e.g. `require_same(Tag<k>, Tag<k>)`) alias ONE physical `IirEnvParam`.
+        // Physical `unit.env_params` are emitted in EXACT `self.shape.physical_slots()` order so
+        // carried holes (e.g. `Span<#0, #1>`) and own `quote` params (`#2`) always align 1:1 with
+        // the caller's physical env argument order!
+        let mut quote_tp_indices: SmallVec<[usize; 4]> = SmallVec::new();
+        if let Some(sig) = self.fcu.decls.sigs.get(self.key.decl.0) {
+            for (tp_i, chunk) in self
+                .fcu
+                .pool
+                .extra_slice(sig.type_params)
+                .chunks_exact(4)
+                .enumerate()
+            {
+                if chunk[0] == Sort::Runtime as u32 {
+                    quote_tp_indices.push(tp_i);
+                }
+            }
+        }
 
+        enum ParamTarget {
+            DefaultAllocator,
+            GlobalSingleton(GlobalRuntimeId),
+            Hole(u32),
+        }
+
+        struct PreparedEnvParam {
+            ep: body_ir::RuntimeEnvParam,
+            ty: TypeRef,
+            target: ParamTarget,
+        }
+
+        let mut prepared: SmallVec<[PreparedEnvParam; 4]> =
+            SmallVec::with_capacity(self.body.env_params.len());
+        for (i, ep) in self.body.env_params.iter().copied().enumerate() {
             let raw_ty = self.subst_type_ref_concrete(ep.ty);
             let ty = if raw_ty.core == TermId::ANY_TYPE
                 || matches!(
@@ -985,98 +1015,156 @@ impl<'a> UnitLowerer<'a> {
                     loc.ty = ty;
                 }
             }
-            let delivery_kind = slot_spec
-                .map(|s| s.kind)
-                .unwrap_or(EnvSlotDeliveryKind::RuntimePointer);
-            let global_id = slot_spec.and_then(|s| s.global_id);
+            let target = match quote_tp_indices
+                .get(i)
+                .and_then(|&tp_i| self.type_args.get(tp_i).copied())
+                .map(|arg| self.fcu.pool.view(arg))
+            {
+                Some(TermData::RuntimeGlobal(gid)) => {
+                    let is_def = gid == GlobalRuntimeId(0)
+                        || self.fcu.runtime_origins.origin(gid)
+                            == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                        || self
+                            .fcu
+                            .pool
+                            .global_runtime_info(gid)
+                            .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default");
+                    if is_def {
+                        ParamTarget::DefaultAllocator
+                    } else {
+                        ParamTarget::GlobalSingleton(gid)
+                    }
+                }
+                Some(TermData::Hole {
+                    index,
+                    sort: Sort::Runtime,
+                }) => ParamTarget::Hole(u32::from(index)),
+                _ => ParamTarget::Hole(ep.hole_id),
+            };
+            prepared.push(PreparedEnvParam { ep, ty, target });
+        }
 
-            let source = match delivery_kind {
+        let mut hole_sources: SmallVec<[(u32, EnvDeliverySource); 4]> = SmallVec::new();
+
+        // 1. Emit `unit.env_params` in EXACT `self.shape.slots` order.
+        for slot in &self.shape.slots {
+            match slot.kind {
                 EnvSlotDeliveryKind::DefaultAllocator => {
                     self.unit.env_delivery_plan.eliminates_alloc_err = true;
-                    EnvDeliverySource::DefaultAllocatorZeroSize
+                    hole_sources.push((slot.hole_id, EnvDeliverySource::DefaultAllocatorZeroSize));
                 }
                 EnvSlotDeliveryKind::GlobalSingleton => {
-                    EnvDeliverySource::GlobalSingleton(global_id.unwrap_or(GlobalRuntimeId(0)))
+                    hole_sources.push((
+                        slot.hole_id,
+                        EnvDeliverySource::GlobalSingleton(
+                            slot.global_id.unwrap_or(GlobalRuntimeId(0)),
+                        ),
+                    ));
+                }
+                EnvSlotDeliveryKind::FieldDerived => {
+                    hole_sources.push((
+                        slot.hole_id,
+                        EnvDeliverySource::FieldOf {
+                            base_entry: slot.base_slot,
+                            field_index: slot.field_index,
+                        },
+                    ));
                 }
                 EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue => {
                     let env_param_idx = self.unit.env_params.len() as u16;
-                    self.unit.env_params.push(IirEnvParam {
-                        decl: ep.decl,
-                        hole_id: ep.hole_id,
-                        local: ep.local,
-                        ty,
-                        delivery_kind,
-                        global_id: None,
-                    });
-                    EnvDeliverySource::EnvParam(env_param_idx)
+                    if let Some(p) = prepared
+                        .iter()
+                        .find(|p| matches!(p.target, ParamTarget::Hole(h) if h == slot.hole_id))
+                    {
+                        self.unit.env_params.push(IirEnvParam {
+                            decl: p.ep.decl,
+                            hole_id: slot.hole_id,
+                            local: p.ep.local,
+                            ty: p.ty,
+                            delivery_kind: slot.kind,
+                            global_id: None,
+                        });
+                    } else {
+                        let local_idx = LocalIdx(self.unit.locals.len() as u32);
+                        let carrier_ty = TypeRef::from_closed(slot.carrier_ty);
+                        self.unit.locals.push(IirLocalMeta {
+                            ty: carrier_ty,
+                            name: fcu::OptSymId::NONE,
+                            flags: body_ir::LocalFlags::empty(),
+                            scope_depth: 0,
+                        });
+                        self.unit.env_params.push(IirEnvParam {
+                            decl: self.key.decl,
+                            hole_id: slot.hole_id,
+                            local: local_idx,
+                            ty: carrier_ty,
+                            delivery_kind: slot.kind,
+                            global_id: None,
+                        });
+                    }
+                    hole_sources.push((slot.hole_id, EnvDeliverySource::EnvParam(env_param_idx)));
                 }
-                EnvSlotDeliveryKind::FieldDerived => {
-                    let s = slot_spec.expect("field derived slot spec");
-                    EnvDeliverySource::FieldOf {
-                        base_entry: s.base_slot,
-                        field_index: s.field_index,
+            }
+        }
+
+        // 2. Record `env_delivery_plan` entries for every declared `body.env_params` (including
+        //    zero-size static globals and duplicate-witness aliases).
+        for p in &prepared {
+            let source = match p.target {
+                ParamTarget::DefaultAllocator => {
+                    self.unit.env_delivery_plan.eliminates_alloc_err = true;
+                    EnvDeliverySource::DefaultAllocatorZeroSize
+                }
+                ParamTarget::GlobalSingleton(gid) => EnvDeliverySource::GlobalSingleton(gid),
+                ParamTarget::Hole(h) => {
+                    if let Some(&(_, src)) = hole_sources.iter().find(|&&(sh, _)| sh == h) {
+                        src
+                    } else {
+                        // Fallback when `self.shape.slots` omitted a slot for this declared param.
+                        let env_param_idx = self.unit.env_params.len() as u16;
+                        self.unit.env_params.push(IirEnvParam {
+                            decl: p.ep.decl,
+                            hole_id: p.ep.hole_id,
+                            local: p.ep.local,
+                            ty: p.ty,
+                            delivery_kind: EnvSlotDeliveryKind::RuntimePointer,
+                            global_id: None,
+                        });
+                        let src = EnvDeliverySource::EnvParam(env_param_idx);
+                        hole_sources.push((h, src));
+                        src
                     }
                 }
             };
-
             self.unit
                 .env_delivery_plan
                 .entries
                 .push(RuntimeEnvDeliveryEntry {
-                    hole_id: ep.hole_id,
-                    carrier_ty: ty.core,
+                    hole_id: p.ep.hole_id,
+                    carrier_ty: p.ty.core,
                     source,
                 });
         }
 
-        // If `self.shape.slots` requests more physical `RuntimePointer`/`RuntimeValue` env slots
-        // than `self.body.env_params` declared (e.g. a generic function loaded from a mounted
-        // `.flimg` like `builtin.mem.ptr_addr<T>` called with a carried runtime-dependent type arg),
-        // synthesize matching `IirEnvParam` + local slots so the callee ABI matches its `MonoKey`
-        // `env_shape` by construction!
-        let mut physical_seen = self.unit.env_params.len();
-        let mut shape_physical_idx = 0usize;
-        for slot in &self.shape.slots {
-            if matches!(
-                slot.kind,
-                EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
-            ) {
-                if shape_physical_idx >= physical_seen {
-                    let local_idx = LocalIdx(self.unit.locals.len() as u32);
-                    let carrier_ty = TypeRef::from_closed(slot.carrier_ty);
-                    self.unit.locals.push(IirLocalMeta {
-                        ty: carrier_ty,
-                        name: fcu::OptSymId::NONE,
-                        flags: body_ir::LocalFlags::empty(),
-                        scope_depth: 0,
-                    });
-                    let env_param_idx = self.unit.env_params.len() as u16;
-                    self.unit.env_params.push(IirEnvParam {
-                        decl: self.key.decl,
-                        hole_id: slot.hole_id,
-                        local: local_idx,
-                        ty: carrier_ty,
-                        delivery_kind: slot.kind,
-                        global_id: None,
-                    });
-                    if self
+        // 3. Also record `env_delivery_plan` entries for synthesized carried holes not already covered.
+        for &(h, src) in &hole_sources {
+            if self.unit.env_delivery_plan.find_by_hole(h).is_none() {
+                let carrier_ty = match src {
+                    EnvDeliverySource::EnvParam(idx) => self
                         .unit
-                        .env_delivery_plan
-                        .find_by_hole(slot.hole_id)
-                        .is_none()
-                    {
-                        self.unit
-                            .env_delivery_plan
-                            .entries
-                            .push(RuntimeEnvDeliveryEntry {
-                                hole_id: slot.hole_id,
-                                carrier_ty: carrier_ty.core,
-                                source: EnvDeliverySource::EnvParam(env_param_idx),
-                            });
-                    }
-                    physical_seen += 1;
-                }
-                shape_physical_idx += 1;
+                        .env_params
+                        .get(idx as usize)
+                        .map_or(TermId::TY_PTR_VOID, |ep| ep.ty.core),
+                    _ => TermId::TY_PTR_VOID,
+                };
+                self.unit
+                    .env_delivery_plan
+                    .entries
+                    .push(RuntimeEnvDeliveryEntry {
+                        hole_id: h,
+                        carrier_ty,
+                        source: src,
+                    });
             }
         }
 
@@ -2443,6 +2531,13 @@ impl<'a> UnitLowerer<'a> {
                     .get(site.local.index())
                     .map_or(TypeRef::from_closed(drop_ty), |l| l.ty);
                 if site.action == CleanupActionKind::DropPartialField
+                    && site.field_index.is_none()
+                    && let Some(drop_call) =
+                        self.emit_direct_user_drop_call(site.local, local_tr, span)
+                {
+                    return (drop_call, OptTermId::NONE, None);
+                }
+                if site.action == CleanupActionKind::DropPartialField
                     && let Some(field_idx) = site.field_index
                 {
                     let drop_env_shape =
@@ -2765,10 +2860,17 @@ impl<'a> UnitLowerer<'a> {
         let emit_steps = |this: &mut Self, mut base: IirId| -> (IirId, Option<u32>) {
             let mut first_field_idx = None;
             for (si, step) in steps.iter().enumerate() {
+                let base_env = this.unit.tys[base.index()].env;
                 match *step {
-                    ProjStep::Field(decl, index, step_ty) => {
+                    ProjStep::Field(decl, index, mut step_ty) => {
                         if si == 0 {
                             first_field_idx = Some(index);
+                        }
+                        if step_ty.env.is_empty()
+                            && !base_env.is_empty()
+                            && this.term_has_runtime_hole(step_ty.core, 0)
+                        {
+                            step_ty.env = base_env;
                         }
                         let extra_idx = this.unit.extra.len() as u32;
                         this.unit.extra.extend_from_slice(&[decl.0, index]);
@@ -2779,9 +2881,15 @@ impl<'a> UnitLowerer<'a> {
                             span,
                         );
                     }
-                    ProjStep::AnonField(index, step_ty) => {
+                    ProjStep::AnonField(index, mut step_ty) => {
                         if si == 0 {
                             first_field_idx = Some(index);
+                        }
+                        if step_ty.env.is_empty()
+                            && !base_env.is_empty()
+                            && this.term_has_runtime_hole(step_ty.core, 0)
+                        {
+                            step_ty.env = base_env;
                         }
                         base = this.unit.push_inst(
                             IirOp::AnonField,
@@ -2790,8 +2898,14 @@ impl<'a> UnitLowerer<'a> {
                             span,
                         );
                     }
-                    ProjStep::NamedField(name, step_ty) => {
+                    ProjStep::NamedField(name, mut step_ty) => {
                         let base_ty = this.unit.tys[base.index()].core;
+                        if step_ty.env.is_empty()
+                            && !base_env.is_empty()
+                            && this.term_has_runtime_hole(step_ty.core, 0)
+                        {
+                            step_ty.env = base_env;
+                        }
                         if let Some((decl, fidx)) = this.find_named_field_index(base_ty, name) {
                             if si == 0 {
                                 first_field_idx = Some(fidx);
@@ -2835,6 +2949,13 @@ impl<'a> UnitLowerer<'a> {
             // Projected leaf does not transfer ownership of a droppable value: drop whole temp.
             drops.push(self.emit_temp_local_drop(tmp, root_v_ty, span));
         } else if let Some(moved_fi) = first_field_idx {
+            // Issue 0097 (`docs/resource-management/drop-elaboration.md:30, 117-136`):
+            // If the parent struct has a user `Drop.drop(*self)`, execute it FIRST (before
+            // dropping unmoved sibling fields in reverse declaration order), without calling
+            // the full recursive drop glue (which would double-drop `moved_fi`).
+            if let Some(user_drop_call) = self.emit_direct_user_drop_call(tmp, root_v_ty, span) {
+                drops.push(user_drop_call);
+            }
             // Projected leaf moved out of field `moved_fi`: drop remaining droppable sibling fields
             // in LIFO reverse order without double-dropping `moved_fi`.
             let sibling_tys: SmallVec<[TermId; 8]> = match self.fcu.pool.view(root_v_ty.core) {
@@ -2931,6 +3052,189 @@ impl<'a> UnitLowerer<'a> {
         Ok(self
             .unit
             .push_inst(IirOp::Block, pack2(body_id.0, blk_extra), leaf_ty, span))
+    }
+
+    /// Issue 0097: Emit a direct `CallDirect` to ONLY the user `Drop.drop(*self)` method for
+    /// `local` (NOT the recursive field-dropping `DropGlue`), used for valid partial moves and
+    /// struct destructuring so moved fields are never double-dropped while user `Drop` still runs.
+    fn emit_direct_user_drop_call(
+        &mut self,
+        local: LocalIdx,
+        local_tr: TypeRef,
+        span: SourceRange,
+    ) -> Option<IirId> {
+        let drop_tr = self.fcu.protocols.drop_trait?;
+        let impl_decl = self
+            .fcu
+            .find_matching_trait_impl(drop_tr, local_tr.core, &[], &[])?;
+        let hdr = self.fcu.decls.impls.get(impl_decl.0)?;
+        let method_words = self.fcu.pool.extra_slice(hdr.methods);
+        let mut drop_method_decl = None;
+        for &raw_m in method_words {
+            let m = DeclId(raw_m);
+            if let Some(mm) = self.fcu.decls.meta(m)
+                && self.fcu.pool.sym_str(mm.name) == "drop"
+            {
+                drop_method_decl = Some(m);
+                break;
+            }
+        }
+        let dm = drop_method_decl?;
+        let mut impl_args: SmallVec<[TermId; 4]> = SmallVec::new();
+        match self.fcu.pool.view(hdr.subject) {
+            TermData::Bound { .. } => {
+                impl_args.push(local_tr.core);
+            }
+            TermData::Nominal { .. } => {
+                if let TermData::Nominal { args, .. } = self.fcu.pool.view(local_tr.core) {
+                    impl_args.extend(args.into_iter());
+                }
+            }
+            _ => {}
+        }
+        let args_slice = if impl_args.is_empty() {
+            ExtraSlice::EMPTY
+        } else {
+            self.fcu.pool.alloc_term_slice(self.tid, &impl_args)
+        };
+        let drop_env_shape = if max_runtime_hole_index(&self.fcu.pool, local_tr.core, 0).is_some() {
+            self.infer_env_shape_for_type(local_tr)
+        } else {
+            RuntimeEnvShapeId::EMPTY
+        };
+        let shape = resolve_runtime_env_shape(drop_env_shape);
+        let mut env_arg_insts: SmallVec<[IirId; 2]> = SmallVec::new();
+        let atoms = self.fcu.pool.env_atoms(local_tr.env);
+        for slot in shape.physical_slots() {
+            if let Some(ep) = self
+                .unit
+                .env_params
+                .iter()
+                .find(|ep| ep.hole_id == slot.hole_id)
+                .copied()
+            {
+                env_arg_insts.push(self.unit.push_inst(
+                    IirOp::Local,
+                    ep.local.0 as u64,
+                    ep.ty,
+                    span,
+                ));
+            } else if let Some(semantic_pool::RuntimeAtomKind::Local { slot: loc_slot, .. }) =
+                atoms.get(slot.hole_id as usize).map(|a| a.as_entry())
+            {
+                let src_loc = LocalIdx(loc_slot);
+                let src_ty = self
+                    .unit
+                    .locals
+                    .get(src_loc.index())
+                    .map_or(TypeRef::from_closed(slot.carrier_ty), |l| l.ty);
+                let loc_inst = self
+                    .unit
+                    .push_inst(IirOp::Local, src_loc.0 as u64, src_ty, span);
+                if slot.kind == EnvSlotDeliveryKind::RuntimePointer
+                    && !matches!(self.fcu.pool.view(src_ty.core), TermData::Pointer(_))
+                {
+                    let ptr_ty = self
+                        .fcu
+                        .pool
+                        .intern_term(self.tid, &TermKey::Pointer(src_ty.core));
+                    env_arg_insts.push(self.unit.push_inst(
+                        IirOp::AddressOf,
+                        loc_inst.0 as u64,
+                        TypeRef::from_closed(ptr_ty),
+                        span,
+                    ));
+                } else {
+                    env_arg_insts.push(loc_inst);
+                }
+            }
+        }
+        let callee_key = MonoKey::new(dm, args_slice, drop_env_shape);
+        let callee_idx = self.register_callee(callee_key);
+        let local_ptr_ty = self
+            .fcu
+            .pool
+            .intern_term(self.tid, &TermKey::Pointer(local_tr.core));
+        let loc_val = self
+            .unit
+            .push_inst(IirOp::Local, local.0 as u64, local_tr, span);
+        let loc_addr = self.unit.push_inst(
+            IirOp::AddressOf,
+            loc_val.0 as u64,
+            TypeRef::new(local_ptr_ty, local_tr.env),
+            span,
+        );
+        let extra_idx = self.unit.extra.len() as u32;
+        self.unit.extra.push(1); // alen = 1 (`*self`)
+        self.unit.extra.push(env_arg_insts.len() as u32); // elen
+        self.unit.extra.push(u32::MAX); // no callsite behavior
+        self.unit.extra.push(loc_addr.0);
+        for ea in env_arg_insts {
+            self.unit.extra.push(ea.0);
+        }
+        Some(self.unit.push_inst(
+            IirOp::CallDirect,
+            pack2(callee_idx, extra_idx),
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        ))
+    }
+
+    /// Issue 0088: Propagate a scrutinee's `RuntimeEnvId` onto any pattern-bound locals whose
+    /// lowered core type contains runtime holes and whose `BodyIr` local lacked an explicit env.
+    fn propagate_pattern_env(&mut self, pat: body_ir::PatId, env: RuntimeEnvId) {
+        if env.is_empty() || pat.is_none() || pat.index() >= self.unit.patterns.len() {
+            return;
+        }
+        match self.unit.patterns.view(pat) {
+            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+                let raw_env_empty = self
+                    .body
+                    .locals
+                    .get(local.index())
+                    .is_none_or(|bl| bl.ty.env.is_empty());
+                if let Some(meta_ty) = self.unit.locals.get(local.index()).map(|m| m.ty)
+                    && (meta_ty.env.is_empty() || raw_env_empty)
+                    && self.term_has_runtime_hole(meta_ty.core, 0)
+                {
+                    self.unit.locals[local.index()].ty.env = env;
+                }
+                if inner.is_some() {
+                    self.propagate_pattern_env(inner, env);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.propagate_pattern_env(inner, env);
+            }
+            PatView::Then { first, next, .. } => {
+                self.propagate_pattern_env(first, env);
+                self.propagate_pattern_env(next, env);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::Record { fields, .. }
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                let items: SmallVec<[body_ir::PatId; 8]> = fields.iter().collect();
+                for p in items {
+                    self.propagate_pattern_env(p, env);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                let items: SmallVec<[body_ir::PatId; 8]> = fields.iter().map(|(_, p)| p).collect();
+                for p in items {
+                    self.propagate_pattern_env(p, env);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn term_needs_drop_lower(&self, ty: TermId) -> bool {
@@ -3444,20 +3748,121 @@ impl<'a> UnitLowerer<'a> {
                 sort: Sort::Runtime,
                 ..
             } => true,
-            TermData::Pointer(inner) | TermData::Optional(inner) => {
+            TermData::Pointer(inner)
+            | TermData::Optional(inner)
+            | TermData::Lift(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::PureFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => {
                 self.term_has_runtime_hole(inner, depth + 1)
             }
-            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            TermData::Nominal { args, .. }
+            | TermData::NormalForm { args, .. }
+            | TermData::TraitObject { args, .. }
+            | TermData::Tuple(args)
+            | TermData::ValTuple(args)
+            | TermData::ClosureContextValue(args) => args
                 .into_iter()
                 .any(|a| self.term_has_runtime_hole(a, depth + 1)),
-            TermData::Tuple(items) => items
+            TermData::RefinedTrait { base, args, .. } => {
+                self.term_has_runtime_hole(base, depth + 1)
+                    || args
+                        .into_iter()
+                        .any(|a| self.term_has_runtime_hole(a, depth + 1))
+            }
+            TermData::Record(fields) | TermData::ValRecord(fields) => fields
                 .into_iter()
-                .any(|a| self.term_has_runtime_hole(a, depth + 1)),
+                .any(|(_, ft)| self.term_has_runtime_hole(ft, depth + 1)),
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                self.term_has_runtime_hole(signature, depth + 1)
+                    || environment
+                        .into_iter()
+                        .any(|e| self.term_has_runtime_hole(e, depth + 1))
+            }
+            TermData::ContextualClosure { context, signature } => {
+                self.term_has_runtime_hole(context, depth + 1)
+                    || self.term_has_runtime_hole(signature, depth + 1)
+            }
+            TermData::Function { params, result } => {
+                self.term_has_runtime_hole(result, depth + 1)
+                    || params
+                        .into_iter()
+                        .any(|p| self.term_has_runtime_hole(p.ty, depth + 1))
+            }
             TermData::ErrorResult { errors, result } => {
                 self.term_has_runtime_hole(result, depth + 1)
                     || errors
                         .into_iter()
                         .any(|e| self.term_has_runtime_hole(e, depth + 1))
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                self.term_has_runtime_hole(result, depth + 1)
+                    || self.term_has_runtime_hole(errors, depth + 1)
+            }
+            TermData::Computation { result, .. } => self.term_has_runtime_hole(result, depth + 1),
+            TermData::RuntimeField { base, .. } => self.term_has_runtime_hole(base, depth + 1),
+            TermData::TypeCore { body, .. } => self.term_has_runtime_hole(body, depth + 1),
+            TermData::ValNominal { ty, fields, .. } => {
+                self.term_has_runtime_hole(ty, depth + 1)
+                    || fields
+                        .into_iter()
+                        .any(|f| self.term_has_runtime_hole(f, depth + 1))
+            }
+            TermData::ValListConcat { ty, parts } => {
+                self.term_has_runtime_hole(ty, depth + 1)
+                    || parts
+                        .into_iter()
+                        .any(|p| self.term_has_runtime_hole(p, depth + 1))
+            }
+            TermData::ValOptional { ty, value } => {
+                self.term_has_runtime_hole(ty, depth + 1)
+                    || value.is_some_and(|v| self.term_has_runtime_hole(v, depth + 1))
+            }
+            TermData::ValError { ty, value, .. } => {
+                self.term_has_runtime_hole(ty, depth + 1)
+                    || self.term_has_runtime_hole(value, depth + 1)
+            }
+            TermData::FieldType { subject, field } => {
+                self.term_has_runtime_hole(subject, depth + 1)
+                    || self.term_has_runtime_hole(field, depth + 1)
+            }
+            TermData::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => {
+                self.term_has_runtime_hole(subject, depth + 1)
+                    || self.term_has_runtime_hole(variant, depth + 1)
+                    || self.term_has_runtime_hole(field, depth + 1)
+            }
+            TermData::TupleAppend { tuple, element } => {
+                self.term_has_runtime_hole(tuple, depth + 1)
+                    || self.term_has_runtime_hole(element, depth + 1)
+            }
+            TermData::AssociatedType { subject, args, .. } => {
+                self.term_has_runtime_hole(subject, depth + 1)
+                    || args
+                        .into_iter()
+                        .any(|a| self.term_has_runtime_hole(a, depth + 1))
+            }
+            TermData::ComptimeCall {
+                ty,
+                type_args,
+                args,
+                ..
+            } => {
+                self.term_has_runtime_hole(ty, depth + 1)
+                    || type_args
+                        .into_iter()
+                        .any(|a| self.term_has_runtime_hole(a, depth + 1))
+                    || args
+                        .into_iter()
+                        .any(|a| self.term_has_runtime_hole(a, depth + 1))
             }
             _ => false,
         }
@@ -3509,15 +3914,40 @@ impl<'a> UnitLowerer<'a> {
         fcu::runtime_env::collect_carried_runtime_holes(self.fcu, self.tid, ty.core, &mut carriers);
         if !carriers.is_empty() {
             carriers.sort_unstable_by_key(|&(hole, _)| hole);
-            let slots = carriers
+            let atoms = self.fcu.pool.env_atoms(ty.env);
+            let slots: SmallVec<[crate::mono::RuntimeEnvSlotSpec; 4]> = carriers
                 .into_iter()
-                .map(|(hole, ty)| {
-                    crate::mono::RuntimeEnvSlotSpec::physical(&self.fcu.pool, hole, ty)
+                .map(|(hole, cty)| {
+                    if let Some(semantic_pool::RuntimeAtomKind::Global(gid)) =
+                        atoms.get(hole as usize).map(|a| a.as_entry())
+                    {
+                        let is_def = gid == GlobalRuntimeId(0)
+                            || self.fcu.runtime_origins.origin(gid)
+                                == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                            || self
+                                .fcu
+                                .pool
+                                .global_runtime_info(gid)
+                                .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default");
+                        if is_def {
+                            crate::mono::RuntimeEnvSlotSpec::default_allocator(hole)
+                        } else {
+                            crate::mono::RuntimeEnvSlotSpec::global_singleton(hole, gid, cty)
+                        }
+                    } else {
+                        crate::mono::RuntimeEnvSlotSpec::physical(&self.fcu.pool, hole, cty)
+                    }
                 })
                 .collect();
+            if slots.len() == 1 && slots[0].kind == EnvSlotDeliveryKind::DefaultAllocator {
+                return RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
+            }
+            let all_default = slots
+                .iter()
+                .all(|s| s.kind == EnvSlotDeliveryKind::DefaultAllocator);
             return intern_runtime_env_shape(RuntimeEnvShape {
                 slots,
-                eliminates_alloc_err: false,
+                eliminates_alloc_err: all_default,
                 alloc_err_ty: self.shape.alloc_err_ty,
             });
         }
@@ -3768,17 +4198,47 @@ impl<'a> UnitLowerer<'a> {
                 }
                 if let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
                     && let Some(entry) = self.unit.env_delivery_plan.find_by_hole(ep.hole_id)
-                    && let EnvDeliverySource::GlobalSingleton(gid) = entry.source
-                    && let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
-                        self.fcu.runtime_origins.origin(gid)
                 {
-                    self.register_static(static_decl);
-                    return Ok(self.unit.push_inst(
-                        IirOp::StaticAddr,
-                        static_decl.0 as u64,
-                        ty,
-                        span,
-                    ));
+                    match entry.source {
+                        EnvDeliverySource::GlobalSingleton(gid) => {
+                            if let Some(fcu::GlobalRuntimeOrigin::StaticAddr(static_decl)) =
+                                self.fcu.runtime_origins.origin(gid)
+                            {
+                                self.register_static(static_decl);
+                                return Ok(self.unit.push_inst(
+                                    IirOp::StaticAddr,
+                                    static_decl.0 as u64,
+                                    ty,
+                                    span,
+                                ));
+                            }
+                        }
+                        // Issue 0125 Part 3: aliased duplicate `quote` parameter shares the
+                        // physical `IirEnvParam` local of the first witness.
+                        EnvDeliverySource::EnvParam(pidx) => {
+                            if let Some(phys_ep) = self.unit.env_params.get(pidx as usize)
+                                && phys_ep.local != l
+                            {
+                                return Ok(self.unit.push_inst(
+                                    IirOp::Local,
+                                    phys_ep.local.0 as u64,
+                                    ty,
+                                    span,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Issue 0088: inherit `RuntimeEnvId` from the local slot when `ExprView::Local`
+                // carries runtime holes with an empty `BodyIr` expression env.
+                let raw_env_empty = self.body.ty(expr_id).env.is_empty();
+                if (ty.env.is_empty() || raw_env_empty)
+                    && let Some(meta) = self.unit.locals.get(l.index())
+                    && !meta.ty.env.is_empty()
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    ty.env = meta.ty.env;
                 }
                 Ok(self.unit.push_inst(IirOp::Local, l.0 as u64, ty, span))
             }
@@ -4149,6 +4609,15 @@ impl<'a> UnitLowerer<'a> {
                     );
                 }
                 self.pending_stmt_temp_drops = saved_temps;
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && res.is_some()
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    let res_env = self.unit.tys[res.index()].env;
+                    if !res_env.is_empty() {
+                        ty.env = res_env;
+                    }
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.push(stmts.len() as u32);
                 for s in stmts {
@@ -4160,6 +4629,21 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::Let { binding, value } => {
                 let v = self.lower_expr(value)?;
+                let v_ty = self.unit.tys[v.index()];
+                // Issue 0088: propagate runtime-dependent env from RHS (e.g. closure, tuple,
+                // struct literal) onto `binding` so `DropCall` resolves its drop env cleanly.
+                let raw_binding_env_empty = self
+                    .body
+                    .locals
+                    .get(binding.index())
+                    .is_none_or(|bl| bl.ty.env.is_empty());
+                if !v_ty.env.is_empty()
+                    && let Some(meta_ty) = self.unit.locals.get(binding.index()).map(|m| m.ty)
+                    && (meta_ty.env.is_empty() || raw_binding_env_empty)
+                    && self.term_has_runtime_hole(meta_ty.core, 0)
+                {
+                    self.unit.locals[binding.index()].ty.env = v_ty.env;
+                }
                 Ok(self
                     .unit
                     .push_inst(IirOp::Let, pack2(binding.0, v.0), ty, span))
@@ -4204,6 +4688,9 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
                 let v_ty = self.unit.tys[v.index()];
+                if !v_ty.env.is_empty() {
+                    self.propagate_pattern_env(pattern, v_ty.env);
+                }
                 let g = self.lower_combined_guard(pattern, guard, span)?;
                 let mut o = self.lower_expr(otherwise)?;
                 // Issue 0113: refutable `let pat = tmp else { ... }` on a droppable temporary
@@ -4311,6 +4798,19 @@ impl<'a> UnitLowerer<'a> {
                 }
                 let t = self.lower_expr(then_branch)?;
                 let e = self.lower_expr(else_branch)?;
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    let t_env = self.unit.tys[t.index()].env;
+                    if !t_env.is_empty() {
+                        ty.env = t_env;
+                    } else if e.is_some() {
+                        let e_env = self.unit.tys[e.index()].env;
+                        if !e_env.is_empty() {
+                            ty.env = e_env;
+                        }
+                    }
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[t.0, e.0]);
                 Ok(self
@@ -4331,6 +4831,9 @@ impl<'a> UnitLowerer<'a> {
                 let mut any_arm_moves_non_copy = false;
                 let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId, bool)> = Vec::new();
                 for arm in ExprView::match_arms(arms_raw) {
+                    if !v_ty.env.is_empty() {
+                        self.propagate_pattern_env(arm.pattern, v_ty.env);
+                    }
                     let pv = self.unit.patterns.view(arm.pattern);
                     if matches!(pv, PatView::ErrorResult { .. }) {
                         is_error_elim = true;
@@ -4387,6 +4890,17 @@ impl<'a> UnitLowerer<'a> {
                                 span,
                             );
                         }
+                    }
+                }
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    if let Some(arm_env) = lowered_arms
+                        .iter()
+                        .map(|(_, _, b, _)| self.unit.tys[b.index()].env)
+                        .find(|e| !e.is_empty())
+                    {
+                        ty.env = arm_env;
                     }
                 }
                 let extra_idx = self.unit.extra.len() as u32;
@@ -5120,10 +5634,14 @@ impl<'a> UnitLowerer<'a> {
             }
 
             // --- D. Aggregates, fields & closures ---
-            ExprView::Tuple(items) => self.lower_seq_op(IirOp::Tuple, items.iter(), ty, span),
-            ExprView::Array(items) => self.lower_seq_op(IirOp::Array, items.iter(), ty, span),
+            ExprView::Tuple(items) => {
+                self.lower_seq_op(expr_id, IirOp::Tuple, items.iter(), ty, span)
+            }
+            ExprView::Array(items) => {
+                self.lower_seq_op(expr_id, IirOp::Array, items.iter(), ty, span)
+            }
             ExprView::AnonRecord(items) => {
-                self.lower_seq_op(IirOp::AnonRecord, items.iter(), ty, span)
+                self.lower_seq_op(expr_id, IirOp::AnonRecord, items.iter(), ty, span)
             }
             ExprView::Record {
                 declaration,
@@ -5133,6 +5651,17 @@ impl<'a> UnitLowerer<'a> {
                 let mut lowered: SmallVec<[IirId; 4]> = SmallVec::with_capacity(fields.len());
                 for f in fields.iter() {
                     lowered.push(self.lower_expr(f)?);
+                }
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    if let Some(env) = lowered
+                        .iter()
+                        .map(|f| self.unit.tys[f.index()].env)
+                        .find(|e| !e.is_empty())
+                    {
+                        ty.env = env;
+                    }
                 }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.push(lowered.len() as u32);
@@ -5162,6 +5691,17 @@ impl<'a> UnitLowerer<'a> {
                 for f in fields.iter() {
                     lowered.push(self.lower_expr(f)?);
                 }
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    if let Some(env) = lowered
+                        .iter()
+                        .map(|f| self.unit.tys[f.index()].env)
+                        .find(|e| !e.is_empty())
+                    {
+                        ty.env = env;
+                    }
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.push(index);
                 self.unit.extra.push(lowered.len() as u32);
@@ -5183,14 +5723,52 @@ impl<'a> UnitLowerer<'a> {
                 parameters,
                 captures,
             } => {
-                let b = self.lower_expr(body)?;
                 let mut lowered_caps: Vec<(LocalIdx, TypeRef, IirId)> =
                     Vec::with_capacity(captures.len());
                 for c in captures.iter() {
-                    let cap_ty = self.subst_type_ref_concrete(c.ty);
+                    let mut cap_ty = self.subst_type_ref_concrete(c.ty);
                     let init = self.lower_expr(c.initializer)?;
+                    let init_env = if init.is_some() {
+                        self.unit.tys[init.index()].env
+                    } else {
+                        self.unit
+                            .locals
+                            .get(c.binding.index())
+                            .map_or(RuntimeEnvId::EMPTY, |l| l.ty.env)
+                    };
+                    if (cap_ty.env.is_empty() || c.ty.env.is_empty()) && !init_env.is_empty() {
+                        cap_ty.env = init_env;
+                    }
+                    let raw_cap_local_empty = self
+                        .body
+                        .locals
+                        .get(c.binding.index())
+                        .is_none_or(|bl| bl.ty.env.is_empty());
+                    if !cap_ty.env.is_empty()
+                        && let Some(meta_ty) = self.unit.locals.get(c.binding.index()).map(|m| m.ty)
+                        && (meta_ty.env.is_empty() || raw_cap_local_empty)
+                        && self.term_has_runtime_hole(meta_ty.core, 0)
+                    {
+                        self.unit.locals[c.binding.index()].ty.env = cap_ty.env;
+                    }
                     lowered_caps.push((c.binding, cap_ty, init));
                 }
+                // Issue 0088 Defect A: propagate captured runtime-dependent `RuntimeEnvId` onto
+                // the closure's own `TypeRef.env` (replacing any fallback `Global(0)` padded when
+                // the raw `BodyIr` closure type had an empty env) so `DropCall(closure)` delivers
+                // the actual allocator!
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    if let Some(env) = lowered_caps
+                        .iter()
+                        .map(|(_, cty, _)| cty.env)
+                        .find(|e| !e.is_empty())
+                    {
+                        ty.env = env;
+                    }
+                }
+                let b = self.lower_expr(body)?;
                 let extra_idx = self.unit.extra.len() as u32;
                 let is_oneshot = self.oneshot_closure_exprs.contains(&expr_id.0);
                 let clen_word = (lowered_caps.len() as u32)
@@ -5470,6 +6048,12 @@ impl<'a> UnitLowerer<'a> {
             ExprView::AddressOf(e) => {
                 let v = self.lower_expr(e)?;
                 let v_ty = self.unit.tys[v.index()];
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && !v_ty.env.is_empty()
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    ty.env = v_ty.env;
+                }
                 if is_rvalue_temp_body_expr(self.body, e)
                     && !self.is_comptime_erased_type(v_ty.core)
                     && self.term_needs_drop_lower(v_ty.core)
@@ -5513,6 +6097,14 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::ReadPtr(e) => {
                 let v = self.lower_expr(e)?;
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    let v_env = self.unit.tys[v.index()].env;
+                    if !v_env.is_empty() {
+                        ty.env = v_env;
+                    }
+                }
                 Ok(self.unit.push_inst(IirOp::ReadPtr, v.0 as u64, ty, span))
             }
             ExprView::WritePtr { pointer, value } => {
@@ -5595,6 +6187,14 @@ impl<'a> UnitLowerer<'a> {
                 index,
             } => {
                 let p = self.lower_expr(pointer)?;
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    let p_env = self.unit.tys[p.index()].env;
+                    if !p_env.is_empty() {
+                        ty.env = p_env;
+                    }
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[declaration.0, index]);
                 Ok(self
@@ -5603,6 +6203,14 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::PtrAnonField { pointer, index, .. } => {
                 let p = self.lower_expr(pointer)?;
+                if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+                    && self.term_has_runtime_hole(ty.core, 0)
+                {
+                    let p_env = self.unit.tys[p.index()].env;
+                    if !p_env.is_empty() {
+                        ty.env = p_env;
+                    }
+                }
                 Ok(self
                     .unit
                     .push_inst(IirOp::PtrAnonField, pack2(p.0, index), ty, span))
@@ -5683,6 +6291,12 @@ impl<'a> UnitLowerer<'a> {
                         _ => val_ty,
                     };
                     if let Some((decl, fidx)) = self.find_named_field_index(inner, name) {
+                        if ty.env.is_empty() && self.term_has_runtime_hole(ty.core, 0) {
+                            let v_env = self.unit.tys[v.index()].env;
+                            if !v_env.is_empty() {
+                                ty.env = v_env;
+                            }
+                        }
                         let extra_idx = self.unit.extra.len() as u32;
                         self.unit.extra.extend_from_slice(&[decl.0, fidx]);
                         Ok(self
@@ -6506,6 +7120,83 @@ impl<'a> UnitLowerer<'a> {
             _ => None,
         };
 
+        let mut direct_mono = direct_mono;
+        let mut effective_env_args: SmallVec<[ExprId; 2]> = raw_env_args.iter().copied().collect();
+        // Issue 0125 Part 3: When `fcu_elab` passes `AddressOf(local)` for a bare carried runtime
+        // hole whose callee `quote` parameter expects a by-value carrier (e.g. `quote x: lift i32`),
+        // unwrap `AddressOf(inner)` so the physical env slot matches the callee's carrier type.
+        if let Some(ref mut key) = direct_mono
+            && !effective_env_args.is_empty()
+            && callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR
+            && let Some(sig) = self.fcu.decls.sigs.get(key.decl.0)
+            && !sig.type_params.is_empty()
+        {
+            let inputs = self.fcu.pool.term_slice(key.type_args);
+            let tp_words = self.fcu.pool.extra_slice(sig.type_params);
+            let mut unwrapped_any = false;
+            for (slot_i, ea) in effective_env_args.iter_mut().enumerate() {
+                let ExprView::AddressOf(inner) = self.body.expr_view(*ea) else {
+                    continue;
+                };
+                let inner_ty = self.subst_term_concrete(self.body.ty(inner).core);
+                let expected_carrier = tp_words
+                    .chunks_exact(4)
+                    .enumerate()
+                    .find_map(|(arg_i, param)| {
+                        if param[0] != Sort::Runtime as u32 {
+                            return None;
+                        }
+                        let matches_slot = inputs.get(arg_i).is_some_and(|&a| {
+                            matches!(
+                                self.fcu.pool.view(a),
+                                TermData::Hole {
+                                    index,
+                                    sort: Sort::Runtime
+                                } if usize::from(index) == slot_i
+                            )
+                        });
+                        if !matches_slot {
+                            return None;
+                        }
+                        let domain = semantic_pool::subst_term(
+                            &self.fcu.pool,
+                            self.tid,
+                            TermId(param[1]),
+                            0,
+                            &inputs,
+                        );
+                        Some(fcu::runtime_env::quote_carrier(self.fcu, domain))
+                    })
+                    .or_else(|| {
+                        tp_words
+                            .chunks_exact(4)
+                            .filter(|param| param[0] == Sort::Runtime as u32)
+                            .nth(slot_i)
+                            .map(|param| {
+                                let domain = semantic_pool::subst_term(
+                                    &self.fcu.pool,
+                                    self.tid,
+                                    TermId(param[1]),
+                                    0,
+                                    &inputs,
+                                );
+                                fcu::runtime_env::quote_carrier(self.fcu, domain)
+                            })
+                    });
+                if let Some(exp) = expected_carrier
+                    && !matches!(self.fcu.pool.view(exp), TermData::Pointer(_))
+                    && exp == inner_ty
+                {
+                    *ea = inner;
+                    unwrapped_any = true;
+                }
+            }
+            if unwrapped_any {
+                callee_env_shape = self.infer_callee_env_shape(&effective_env_args);
+                key.env_shape = callee_env_shape;
+            }
+        }
+
         let mut env_args: SmallVec<[IirId; 2]> = SmallVec::new();
         // Zero-size DefaultAllocator / GlobalSingleton env args are omitted from physical call arguments!
         let callee_takes_phys_env = {
@@ -6519,17 +7210,18 @@ impl<'a> UnitLowerer<'a> {
                 })
         };
         if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR && callee_takes_phys_env {
-            for &ea in raw_env_args {
+            for &ea in &effective_env_args {
                 env_args.push(self.lower_expr(ea)?);
             }
         }
 
-        // A mounted generic body can acquire runtime holes only after
-        // substitution. Forward the actual enclosing slots in ABI order.
+        // A mounted generic body or runtime-dependent method call (e.g. `v.get()` after
+        // destructuring a tuple `(b, 1)` in `main`, Issue 0088 Defect B) can carry runtime holes
+        // in `key.type_args` even when `raw_env_args` is empty. Forward the physical env slots
+        // from either enclosing `unit.env_params` OR argument `TypeRef.env` locals in ABI order!
         let direct_mono = if let Some(mut key) = direct_mono
             && callee_takes_phys_env
             && env_args.is_empty()
-            && !self.unit.env_params.is_empty()
         {
             let inputs = self.fcu.pool.term_slice(key.type_args);
             let mut holes = Vec::new();
@@ -6539,14 +7231,42 @@ impl<'a> UnitLowerer<'a> {
                 );
             }
             holes.sort_unstable_by_key(|&(hole, _)| hole);
-            let mut forwarded: SmallVec<[u32; 4]> = holes.into_iter().map(|(h, _)| h).collect();
-            for &arg in &inputs {
+            let mut forwarded: SmallVec<[(u32, Option<TermId>); 4]> =
+                holes.into_iter().map(|(h, cty)| (h, Some(cty))).collect();
+            let sig_tp = self
+                .fcu
+                .decls
+                .sigs
+                .get(key.decl.0)
+                .map(|s| s.type_params)
+                .unwrap_or(ExtraSlice::EMPTY);
+            let sig_tp_words = self.fcu.pool.extra_slice(sig_tp);
+            for (arg_i, &arg) in inputs.iter().enumerate() {
                 if let TermData::Hole {
                     index,
                     sort: Sort::Runtime,
                 } = self.fcu.pool.view(arg)
                 {
-                    forwarded.push(u32::from(index));
+                    let h = u32::from(index);
+                    let carrier_opt = sig_tp_words.chunks_exact(4).nth(arg_i).and_then(|param| {
+                        (param[0] == Sort::Runtime as u32).then(|| {
+                            let domain = semantic_pool::subst_term(
+                                &self.fcu.pool,
+                                self.tid,
+                                TermId(param[1]),
+                                0,
+                                &inputs,
+                            );
+                            fcu::runtime_env::quote_carrier(self.fcu, domain)
+                        })
+                    });
+                    if let Some((_, existing)) = forwarded.iter_mut().find(|(eh, _)| *eh == h) {
+                        if existing.is_none() {
+                            *existing = carrier_opt;
+                        }
+                    } else {
+                        forwarded.push((h, carrier_opt));
+                    }
                 }
             }
             // A generic declaration without concrete clause arguments can
@@ -6565,34 +7285,117 @@ impl<'a> UnitLowerer<'a> {
                         })
                 })
             {
-                forwarded.push(self.unit.env_params[0].hole_id);
+                forwarded.push((self.unit.env_params[0].hole_id, None));
             }
+            let arg_env = args
+                .iter()
+                .map(|a| self.unit.tys[a.index()].env)
+                .find(|e| !e.is_empty())
+                .unwrap_or(RuntimeEnvId::EMPTY);
+            let arg_atoms = self.fcu.pool.env_atoms(arg_env);
             let mut shape = RuntimeEnvShape::empty();
-            for hole in forwarded {
-                let ep = self
+            for &(hole, carried_ty_opt) in &forwarded {
+                if let Some(ep) = self
                     .unit
                     .env_params
                     .iter()
                     .find(|ep| ep.hole_id == hole)
                     .copied()
-                    .ok_or_else(|| {
-                        self.emit_lower_error(
+                {
+                    shape.slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
+                        &self.fcu.pool,
+                        env_args.len() as u32,
+                        ep.ty.core,
+                    ));
+                    env_args.push(self.unit.push_inst(
+                        IirOp::Local,
+                        ep.local.0 as u64,
+                        ep.ty,
+                        span,
+                    ));
+                } else if let Some(semantic_pool::RuntimeAtomKind::Local {
+                    slot: loc_slot, ..
+                }) = arg_atoms.get(hole as usize).map(|a| a.as_entry())
+                {
+                    let src_loc = LocalIdx(loc_slot);
+                    let src_ty = self
+                        .unit
+                        .locals
+                        .get(src_loc.index())
+                        .map_or(TypeRef::from_closed(TermId::TY_PTR_VOID), |l| l.ty);
+                    let want_ptr = carried_ty_opt.map_or(true, |ct| {
+                        matches!(self.fcu.pool.view(ct), TermData::Pointer(_))
+                    });
+                    let loc_inst =
+                        self.unit
+                            .push_inst(IirOp::Local, src_loc.0 as u64, src_ty, span);
+                    let (ea_inst, carrier_ty) = if want_ptr
+                        && !matches!(self.fcu.pool.view(src_ty.core), TermData::Pointer(_))
+                    {
+                        let ptr_ty = self
+                            .fcu
+                            .pool
+                            .intern_term(self.tid, &TermKey::Pointer(src_ty.core));
+                        let addr = self.unit.push_inst(
+                            IirOp::AddressOf,
+                            loc_inst.0 as u64,
+                            TypeRef::from_closed(ptr_ty),
                             span,
-                            format!("cannot forward runtime environment hole {hole} to the callee"),
-                        )
-                    })?;
-                shape.slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
-                    &self.fcu.pool,
-                    env_args.len() as u32,
-                    ep.ty.core,
-                ));
-                env_args.push(
-                    self.unit
-                        .push_inst(IirOp::Local, ep.local.0 as u64, ep.ty, span),
-                );
+                        );
+                        (addr, ptr_ty)
+                    } else {
+                        (loc_inst, src_ty.core)
+                    };
+                    shape.slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
+                        &self.fcu.pool,
+                        hole,
+                        carrier_ty,
+                    ));
+                    env_args.push(ea_inst);
+                } else if let Some(semantic_pool::RuntimeAtomKind::Global(gid)) =
+                    arg_atoms.get(hole as usize).map(|a| a.as_entry())
+                {
+                    let is_def = gid == GlobalRuntimeId(0)
+                        || self.fcu.runtime_origins.origin(gid)
+                            == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                        || self
+                            .fcu
+                            .pool
+                            .global_runtime_info(gid)
+                            .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default");
+                    if is_def {
+                        shape
+                            .slots
+                            .push(crate::mono::RuntimeEnvSlotSpec::default_allocator(hole));
+                    } else {
+                        shape
+                            .slots
+                            .push(crate::mono::RuntimeEnvSlotSpec::global_singleton(
+                                hole,
+                                gid,
+                                TermId::TY_PTR_VOID,
+                            ));
+                    }
+                } else if !self.unit.env_params.is_empty() {
+                    return Err(self.emit_lower_error(
+                        span,
+                        format!("cannot forward runtime environment hole {hole} to the callee"),
+                    ));
+                }
             }
-            if !env_args.is_empty() {
-                key.env_shape = intern_runtime_env_shape(shape);
+            if !shape.slots.is_empty() {
+                if shape.slots.len() == 1
+                    && shape.slots[0].kind == EnvSlotDeliveryKind::DefaultAllocator
+                    && env_args.is_empty()
+                {
+                    key.env_shape = RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
+                } else {
+                    shape.eliminates_alloc_err = shape
+                        .slots
+                        .iter()
+                        .all(|s| s.kind == EnvSlotDeliveryKind::DefaultAllocator);
+                    key.env_shape = intern_runtime_env_shape(shape);
+                }
             }
             Some(key)
         } else {
@@ -6680,14 +7483,26 @@ impl<'a> UnitLowerer<'a> {
 
     fn lower_seq_op(
         &mut self,
+        expr_id: ExprId,
         op: IirOp,
         items: impl Iterator<Item = ExprId>,
-        ty: TypeRef,
+        mut ty: TypeRef,
         span: SourceRange,
     ) -> Result<IirId, DiagId> {
         let mut lowered: SmallVec<[IirId; 4]> = SmallVec::new();
         for it in items {
             lowered.push(self.lower_expr(it)?);
+        }
+        if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
+            && self.term_has_runtime_hole(ty.core, 0)
+        {
+            if let Some(env) = lowered
+                .iter()
+                .map(|it| self.unit.tys[it.index()].env)
+                .find(|e| !e.is_empty())
+            {
+                ty.env = env;
+            }
         }
         let extra_idx = self.unit.extra.len() as u32;
         for it in &lowered {

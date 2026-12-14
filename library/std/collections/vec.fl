@@ -717,11 +717,24 @@ where
         return while count == 0usize;
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
+        let old_addr = self.raw_addr.*;
+        -- Issue 0134: detect self-overlapping source slice/string (e.g. `s.push_string(s.ref)` or
+        -- `s.push_str(s.as_str())`) before `reserve_slow` can reallocate `self.raw_addr.*`.
+        let in_self = old_addr != 0usize
+            and cap != 0usize
+            and src_addr >= old_addr
+            and (src_addr -% old_addr) < cap;
+        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize };
         if len > cap or count > cap - len {
             self.reserve_slow(len, cap, count)!;
         }
         let dst = self.raw_addr.* +% len;
-        builtin.mem.copy_bytes_nonoverlapping(dst, src_addr, count);
+        let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr };
+        if in_self {
+            builtin.mem.copy_bytes(dst, eff_src, count);
+        } else {
+            builtin.mem.copy_bytes_nonoverlapping(dst, eff_src, count);
+        }
         self.raw_len.* = len +% count;
     }
 
