@@ -660,38 +660,72 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             stack.push((on_ok, err_env, effective_bound));
                         }
                         CompactSwitchView::Enum { default, .. } => {
-                            let TermData::Nominal { decl, .. } = self.fcu.pool.view(place_ty)
-                            else {
-                                return None;
-                            };
-                            let hdr = self.fcu.decls.nominals.get(decl.0)?;
-                            if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
-                                return None;
-                            }
-                            if self.is_unsupported_pattern_enum(decl) {
-                                return None;
-                            }
-                            let pe_opt = self.dag_fixed_pattern_enum(decl);
-                            let cases = kind.enum_cases()?;
-                            let mut seen_vidx = FxHashSet::default();
-                            for (tag, target) in cases {
-                                let vidx = self.resolve_enum_variant_tag(decl, tag)?;
-                                if let Some(ref pe) = pe_opt
-                                    && (vidx as usize) >= pe.variants.len()
-                                {
-                                    return None;
-                                }
-                                if !seen_vidx.insert(vidx) {
-                                    return None;
-                                }
-                                stack.push((target, err_env.clone(), effective_bound.clone()));
-                            }
-                            if let Some(def) = default {
-                                stack.push((def, err_env, effective_bound));
-                            } else if exhaustive {
-                                needs_unreach_bb = true;
+                            let eff_enum_ty = if let Some(vc) = view_calls.get(&(
+                                place_steps.clone(),
+                                view_call_kind::VARIANT_TAG,
+                                0,
+                            )) {
+                                vc.ret_ty
                             } else {
-                                needs_trap_bb = true;
+                                place_ty
+                            };
+                            if eff_enum_ty == TermId::SYMBOL {
+                                let cases = kind.enum_cases()?;
+                                let mut seen_hashes = FxHashSet::default();
+                                for (tag, target) in cases {
+                                    let body_ir::CompactVariantTag::Named(sym) = tag else {
+                                        return None;
+                                    };
+                                    let h = crate::llvm_emit::fnv1a_sym_hash(
+                                        self.fcu.pool.sym_str(sym),
+                                    );
+                                    if !seen_hashes.insert(h) {
+                                        return None;
+                                    }
+                                    stack.push((target, err_env.clone(), effective_bound.clone()));
+                                }
+                                if let Some(def) = default {
+                                    stack.push((def, err_env, effective_bound));
+                                } else if exhaustive {
+                                    needs_unreach_bb = true;
+                                } else {
+                                    needs_trap_bb = true;
+                                }
+                            } else {
+                                let TermData::Nominal { decl, .. } =
+                                    self.fcu.pool.view(eff_enum_ty)
+                                else {
+                                    return None;
+                                };
+                                let hdr = self.fcu.decls.nominals.get(decl.0)?;
+                                if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+                                    return None;
+                                }
+                                if self.is_unsupported_pattern_enum(decl) {
+                                    return None;
+                                }
+                                let pe_opt = self.dag_fixed_pattern_enum(decl);
+                                let cases = kind.enum_cases()?;
+                                let mut seen_vidx = FxHashSet::default();
+                                for (tag, target) in cases {
+                                    let vidx = self.resolve_enum_variant_tag(decl, tag)?;
+                                    if let Some(ref pe) = pe_opt
+                                        && (vidx as usize) >= pe.variants.len()
+                                    {
+                                        return None;
+                                    }
+                                    if !seen_vidx.insert(vidx) {
+                                        return None;
+                                    }
+                                    stack.push((target, err_env.clone(), effective_bound.clone()));
+                                }
+                                if let Some(def) = default {
+                                    stack.push((def, err_env, effective_bound));
+                                } else if exhaustive {
+                                    needs_unreach_bb = true;
+                                } else {
+                                    needs_trap_bb = true;
+                                }
                             }
                         }
                         CompactSwitchView::Int { default, .. } => {
@@ -915,6 +949,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             matches!(h.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
                         }) && !self.is_unsupported_pattern_enum(decl)
                     }
+                    TermData::Primitive(Primitive::Symbol) => true,
                     _ => false,
                 },
                 _ => false,
@@ -1189,25 +1224,37 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
                 CompactPlaceStep::VariantTupleField { tag, index } => {
-                    let TermData::Nominal { decl, args } = self.fcu.pool.view(cur) else {
-                        return None;
-                    };
-                    if self.is_unsupported_pattern_enum(decl) {
-                        return None;
-                    }
-                    let vidx = self.resolve_enum_variant_tag(decl, tag)?;
-                    if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
-                        let vspec = pe.variants.get(vidx as usize)?;
-                        let fspec = vspec.fields.get(index as usize)?;
-                        if fspec.bit_width == 0 || fspec.bit_start + fspec.bit_width > pe.bit_width
-                        {
+                    if index == 0
+                        && let body_ir::CompactVariantTag::Named(sym) = tag
+                        && let Some(vc) = view_calls.get(&(
+                            prefix.clone(),
+                            view_call_kind::VARIANT_PAYLOAD,
+                            sym.0,
+                        ))
+                    {
+                        vc.ret_ty
+                    } else {
+                        let TermData::Nominal { decl, args } = self.fcu.pool.view(cur) else {
+                            return None;
+                        };
+                        if self.is_unsupported_pattern_enum(decl) {
                             return None;
                         }
-                        fspec.ty
-                    } else {
-                        let arg_vec: Vec<TermId> = args.into_iter().collect();
-                        let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
-                        *fterms.get(index as usize)?
+                        let vidx = self.resolve_enum_variant_tag(decl, tag)?;
+                        if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                            let vspec = pe.variants.get(vidx as usize)?;
+                            let fspec = vspec.fields.get(index as usize)?;
+                            if fspec.bit_width == 0
+                                || fspec.bit_start + fspec.bit_width > pe.bit_width
+                            {
+                                return None;
+                            }
+                            fspec.ty
+                        } else {
+                            let arg_vec: Vec<TermId> = args.into_iter().collect();
+                            let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
+                            *fterms.get(index as usize)?
+                        }
                     }
                 }
                 CompactPlaceStep::VariantRecordField { tag, field } => {
@@ -1492,6 +1539,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     cur_ty = err_ty;
                 }
                 CompactPlaceStep::VariantTupleField { tag, index } => {
+                    if index == 0
+                        && let body_ir::CompactVariantTag::Named(sym) = tag
+                    {
+                        let key = (prefix.clone(), view_call_kind::VARIANT_PAYLOAD, sym.0);
+                        if view_caches.contains_key(&key) {
+                            let (v, t) =
+                                self.emit_dag_view_call(ctx, view_caches, &key, cur_val)?;
+                            cur_val = v;
+                            cur_ty = t;
+                            continue;
+                        }
+                    }
                     let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_ty) else {
                         return Err(EmitError::MalformedUnit(
                             "DAG VariantTupleField on non-Enum".into(),
@@ -1767,10 +1826,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             CompactSwitchView::Enum { default, .. } => {
-                let TermData::Nominal { decl, args } = self.fcu.pool.view(place_ty) else {
-                    return Err(EmitError::MalformedUnit("DAG Enum on non-Enum".into()));
+                let tag_key = (place_steps.to_vec(), view_call_kind::VARIANT_TAG, 0);
+                let (sw_val, sw_ty) = if view_caches.contains_key(&tag_key) {
+                    self.emit_dag_view_call(ctx, view_caches, &tag_key, place_val)?
+                } else {
+                    (place_val, place_ty)
                 };
                 let def_bb = resolve_default(default);
+                if sw_ty == TermId::SYMBOL {
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = kind
+                        .enum_cases()
+                        .unwrap()
+                        .filter_map(|(tag, tgt)| {
+                            let body_ir::CompactVariantTag::Named(sym) = tag else {
+                                return None;
+                            };
+                            let h = crate::llvm_emit::fnv1a_sym_hash(self.fcu.pool.sym_str(sym));
+                            Some((self.sink.const_int(i64_ty, h, false), node_bbs[&tgt]))
+                        })
+                        .collect();
+                    self.sink.build_switch(sw_val, def_bb, &sw_cases);
+                    return Ok(());
+                }
+                let TermData::Nominal { decl, args } = self.fcu.pool.view(sw_ty) else {
+                    return Err(EmitError::MalformedUnit("DAG Enum on non-Enum".into()));
+                };
                 let cases: Vec<(u32, LlvmBlockId)> = kind
                     .enum_cases()
                     .unwrap()
@@ -1783,7 +1864,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .collect();
 
                 if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
-                    self.emit_dag_pattern_enum_switch(ctx, &pe, place_val, &cases, def_bb);
+                    self.emit_dag_pattern_enum_switch(ctx, &pe, sw_val, &cases, def_bb);
                     return Ok(());
                 }
 
@@ -1800,16 +1881,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_br(dest);
                     }
                     EnumPhysicalRepr::UnitTag { .. } => {
-                        let tag_ty = self.lower_type(place_ty);
+                        let tag_ty = self.lower_type(sw_ty);
                         let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = cases
                             .into_iter()
                             .map(|(vidx, bb)| (self.sink.const_int(tag_ty, vidx as u64, false), bb))
                             .collect();
-                        self.sink.build_switch(place_val, def_bb, &sw_cases);
+                        self.sink.build_switch(sw_val, def_bb, &sw_cases);
                     }
                     EnumPhysicalRepr::TaggedUnion { tag_bits } => {
                         let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
-                        let tag_val = self.sink.build_extract_value(place_val, 0, "dag_etag");
+                        let tag_val = self.sink.build_extract_value(sw_val, 0, "dag_etag");
                         let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = cases
                             .into_iter()
                             .map(|(vidx, bb)| (self.sink.const_int(tag_ty, vidx as u64, false), bb))

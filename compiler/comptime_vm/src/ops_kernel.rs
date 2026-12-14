@@ -1572,6 +1572,20 @@ where
                 }
                 all
             }
+            TermData::ValNominal {
+                variant: None,
+                fields,
+                ..
+            } if fields.len() == field_pats.len() => {
+                let mut all = true;
+                for (fp, &fv) in field_pats.iter().zip(fields.iter()) {
+                    if !match_pattern(pool, tid, budget, patterns, fp, fv, bindings, eval_expr)? {
+                        all = false;
+                        break;
+                    }
+                }
+                all
+            }
             _ => false,
         },
         PatView::TypeTuple(field_pats) => match pool.view(scrutinee) {

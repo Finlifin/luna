@@ -309,6 +309,50 @@ pub trait StructPatternView {
 pub trait StableStructPatternView :- StructPatternView {}
 
 {-
+    Tagged / virtual-variant pattern view protocol (single-trait two-phase).
+    Enables data-oriented handles (e.g. `NodeIndex<quote ir: *IR>`) and custom
+    tagged representations to be destructured with `.tag`, `.tag(p0, p1, ...)`,
+    and `.tag { field: pat, ... }` syntax without requiring an AoS enum layout.
+
+    - `Tag` is the discriminant type observed once per match (`enum` for closed
+      tag sets with jump-table dispatch and exact exhaustiveness checking, or
+      `Symbol` for open/dynamic tag sets).
+    - `View(tag)` maps a compile-time `Symbol` tag to the payload view type for
+      that tag (`void` for unit tags; a struct / `StructPatternView` /
+      `MapPatternView` for `.tag { ... }`; a single value / tuple /
+      `TuplePatternView` for `.tag(...)`). Return `NoReturn` to statically
+      reject unknown tags.
+    - `variant_pattern_view_payload` is invoked only after
+      `variant_pattern_view_tag` matches `tag`, and is skipped for bare unit
+      `.tag` patterns.
+-}
+pub trait VariantPatternView {
+    assoc Tag: Type;
+    assoc View: pure comptime fn(Symbol) -> Type;
+
+    fn variant_pattern_view_tag(*self) -> Tag;
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag);
+
+    ^attrs.comptime_phase
+    assoc TagComptime: Type;
+    ^attrs.comptime_phase
+    assoc ViewComptime: pure comptime fn(Symbol) -> Type;
+
+    ^attrs.comptime_phase
+    comptime fn variant_pattern_view_tag_comptime(self) -> TagComptime;
+    ^attrs.comptime_phase
+    comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag);
+}
+
+{-
+    Marker protocol guaranteeing that variant tag observation and payload view
+    projection are referentially stable across match arms without side effects,
+    authorizing single-observation tag `switch` decision DAGs and closed-`Tag`
+    exhaustiveness proofs.
+-}
+pub trait StableVariantPatternView :- VariantPatternView {}
+
+{-
     Zero-overhead optional niche protocol (`OptionCase`).
     Types implementing `OptionCase` declare which in-memory states represent
     `some` vs `null` (default deriver `all_zero_null` treats all-zero bytes as

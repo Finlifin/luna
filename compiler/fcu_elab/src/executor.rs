@@ -2788,25 +2788,30 @@ impl FcuElabExecutor {
             }
         }
 
-        // Register physical `RuntimeEnvParam` slots for non-default `quote` parameters!
-        for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
-            if !is_def {
-                let env_loc = elab.body.push_env_param(
-                    decl,
-                    hole_id,
-                    TypeRef::from_closed(carrier_ty),
-                    OptSymId::some(sym),
-                );
-                let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
-                    TypeRef::from_closed(carrier_ty),
-                    crate::locals::LocalSlotFlags::IMMUTABLE
-                        | crate::locals::LocalSlotFlags::ENV_PARAM,
-                    hir_local,
-                    OptSymId::some(sym),
-                ));
-                debug_assert_eq!(env_loc, tbl_loc);
-                let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
-                elab.set_local_runtime_atom(env_loc, atom);
+        // Register physical `RuntimeEnvParam` slots for non-default `quote` parameters in
+        // runtime functions. In `Comptime`/`NormalForm` functions (e.g. `pure comptime fn
+        // node_view_type(tag: Symbol) -> Type where quote ir: lift *IR`), `quote` clause params
+        // stay symbolic `Hole` tokens in `clause_scope` rather than uninitialized runtime locals.
+        if !matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
+            for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
+                if !is_def {
+                    let env_loc = elab.body.push_env_param(
+                        decl,
+                        hole_id,
+                        TypeRef::from_closed(carrier_ty),
+                        OptSymId::some(sym),
+                    );
+                    let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
+                        TypeRef::from_closed(carrier_ty),
+                        crate::locals::LocalSlotFlags::IMMUTABLE
+                            | crate::locals::LocalSlotFlags::ENV_PARAM,
+                        hir_local,
+                        OptSymId::some(sym),
+                    ));
+                    debug_assert_eq!(env_loc, tbl_loc);
+                    let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
+                    elab.set_local_runtime_atom(env_loc, atom);
+                }
             }
         }
 

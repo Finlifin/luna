@@ -302,6 +302,12 @@ pub mod view_call_kind {
 
     /// `MapPatternView::map_pattern_view_get(*self, comptime field)` returning `?V` (`key = field_sym.0`).
     pub const MAP_FIELD: u8 = 5;
+
+    /// `VariantPatternView::variant_pattern_view_tag(*self) -> Tag` (`key = 0`).
+    pub const VARIANT_TAG: u8 = 6;
+
+    /// `VariantPatternView::variant_pattern_view_payload(*self, comptime tag) -> View(tag)` (`key = tag_sym.0`).
+    pub const VARIANT_PAYLOAD: u8 = 7;
 }
 
 /// Pre-elaborated custom-view invocation entry (`20 B`, Pod) linking a Decision DAG view
