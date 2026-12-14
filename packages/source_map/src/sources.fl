@@ -32,7 +32,7 @@ pub struct FileId {
 derive Clone, Copy, Eq, Debug for FileId;
 
 unsafe impl OptionCase for FileId {
-    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
     unsafe fn option_case_null() -> Self = FileId { raw: u32.MAX }
 }
 

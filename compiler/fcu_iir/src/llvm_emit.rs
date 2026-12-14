@@ -3341,7 +3341,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
                     if matches!(
                         op_short,
-                        "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort" | "trap"
+                        "abort"
+                            | "panic"
+                            | "resume_raw"
+                            | "abort_raw"
+                            | "cont_drop_abort"
+                            | "trap"
+                            | "representation_byte"
                     ) {
                         may_trap = true;
                     }
@@ -5680,6 +5686,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         "sp_restored",
                     );
                     return Ok(self.sink.const_undef(inst_ty));
+                }
+                if binding.is_some() && op_short == "representation_byte" {
+                    let [ptr, offset] = inputs.as_slice() else {
+                        return Err(EmitError::MalformedUnit(
+                            "representation_byte requires two operands".into(),
+                        ));
+                    };
+                    let TermData::Pointer(pointee) =
+                        self.fcu.pool.view(ctx.unit.tys[ptr.index()].core)
+                    else {
+                        return Err(EmitError::MalformedUnit(
+                            "representation_byte requires a typed pointer".into(),
+                        ));
+                    };
+                    let base = self.emit_inst(ctx, *ptr)?;
+                    let offset = self.emit_inst(ctx, *offset)?;
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let size = if self.is_void_term(pointee) {
+                        self.sink.const_int(i64_ty, 0, false)
+                    } else {
+                        let slot_ty = self.lower_type(pointee);
+                        self.sink.build_sizeof(slot_ty, "repr_size")
+                    };
+                    let index = self.sink.build_conv_signedness(
+                        UnaryConvOp::PrimitiveConvert,
+                        offset,
+                        true,
+                        i64_ty,
+                        true,
+                        "repr_index",
+                    );
+                    let oob = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Uge, index, size, "repr_oob");
+                    let trap = self.sink.append_block(ctx.func, "repr_trap");
+                    let ok = self.sink.append_block(ctx.func, "repr_ok");
+                    self.sink.build_cond_br(oob, trap, ok);
+                    self.sink.position_at_end(trap);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+                    self.sink.position_at_end(ok);
+                    ctx.current_bb = ok;
+                    let byte = self.sink.build_gep(inst_ty, base, &[index], "repr_ptr");
+                    return Ok(if self.is_volatile_ptr(ctx.unit, *ptr) {
+                        self.sink.build_load_volatile(inst_ty, byte, "repr_byte")
+                    } else {
+                        self.sink.build_load(inst_ty, byte, "repr_byte")
+                    });
                 }
                 if family == DeclId(0x4249_4C54)
                     && canon_name == "enum_variant_index"

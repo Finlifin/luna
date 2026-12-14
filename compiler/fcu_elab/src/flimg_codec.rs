@@ -43,8 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v29 requires explicit safety evidence for unsafe traits, impls and derives.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4971; // "FCU_FLIq"
+/// v30 preserves checked receiver-value dependencies on trait and implementation
+/// signatures, including imported methods and derivers.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4972; // "FCU_FLIr"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

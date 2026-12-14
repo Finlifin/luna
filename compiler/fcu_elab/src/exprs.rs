@@ -11923,7 +11923,26 @@ fn elaborate_call_expr(
         let canon_name = resolve_intrinsic_canonical_name(file, *intr_expr)
             .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
         let intr_sym = elab.intern_sym(&canon_name);
-        let res_ty = expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+        let res_ty = if canon_name.rsplit('.').next() == Some("representation_byte") {
+            if !is_in_unsafe_or_exempt(elab)
+                || ir_inputs.len() != 2
+                || !matches!(
+                    elab.pool().view(elab.body.expr_ty(ir_inputs[0]).core),
+                    TermData::Pointer(_)
+                )
+                || elab.body.expr_ty(ir_inputs[1]).core != TermId::USIZE
+            {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2263),
+                    "`representation_byte` requires an unsafe context and arguments `(*T, usize)`",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            TypeRef::from_closed(TermId::U8)
+        } else {
+            expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
+        };
         let binding = body_ir::IntrinsicBinding {
             operation_id: intr_sym.0 & 0x00FF_FFFF,
             comptime: false,

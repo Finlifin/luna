@@ -136,6 +136,31 @@ pub fn elaborate_decl_sig(
     let mut attrs = parse_item_attrs(&file, item_idx);
     validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
     attrs |= eval_item_purity_attrs(exec, pt, &file, item_idx);
+    if attrs.contains(DeclAttrBits::VALUE_RECEIVER) {
+        let trait_method = pt
+            .fcu
+            .decls
+            .meta(decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|parent| pt.fcu.decls.meta(parent))
+            .is_some_and(|m| {
+                m.kind == DeclKind::Trait && !m.flags.contains(DeclFlags::IS_COMPTIME)
+            });
+        if !trait_method
+            || !matches!(
+                item.kind,
+                OwnedItemKind::Fn(..) | OwnedItemKind::FnDeclaration(_)
+            )
+        {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::decl_sig(decl),
+                file.file_id,
+                item.span,
+                "`^attrs.purity.value_receiver` is only valid on a runtime trait method",
+            ));
+        }
+    }
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -1139,18 +1164,20 @@ fn elaborate_fn_sig_data(
             &mut guarantee_words,
         );
     }
-    // If this method belongs to a `trait` `impl`:
-    // - inherit `system()` outcome if the impl has no explicit `outcomes` of its own;
-    // - inherit return reachability guarantees (`&param...` / `&param.*`) from the trait method
-    //   if the impl method did not explicitly declare its own reachability.
+    // Use the same resolved trait member for handwritten implementations and
+    // deriver templates. Receiver input semantics cannot be added by an impl.
     if let Some(meta) = pt.fcu.decls.meta(decl)
-        && let Some(parent_impl) = meta.parent.get()
-        && let Some(&p_idx) = file.decl_to_item.get(&parent_impl)
-        && let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind
-        && let Some(tr_expr) = imp.trait_ref
+        && let Some(parent) = meta.parent.get()
+        && let Some(&p_idx) = file.decl_to_item.get(&parent)
+        && let Some(tr_expr) = match &file.items[p_idx as usize].kind {
+            OwnedItemKind::Impl(imp) => imp.trait_ref,
+            OwnedItemKind::Deriver { trait_ref, .. } => Some(*trait_ref),
+            _ => None,
+        }
         && let Some(tr_decl) = resolve_expr_to_decl(pt, file, tr_expr)
     {
-        if outcome_words.is_empty()
+        if let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind
+            && outcome_words.is_empty()
             && impl_method_inherits_trait_system_outcome(exec, pt, file, imp, tr_decl, meta.name)
         {
             has_explicit_system = true;
@@ -1162,7 +1189,7 @@ fn elaborate_fn_sig_data(
             )
         };
         let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
-        if !has_own_reach && let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
+        if let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
             for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members) {
                 if pt
                     .fcu
@@ -1170,11 +1197,13 @@ fn elaborate_fn_sig_data(
                     .meta(m_decl)
                     .is_some_and(|m| m.name == meta.name)
                     && let Ok(tr_sig) = pt.ensure_decl_sig(m_decl, exec).copied()
-                    && !tr_sig.result_guarantees.is_empty()
                 {
-                    let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
-                    for g in SignatureGuarantee::decode(words) {
-                        if is_reach(g) {
+                    if !fn_sig.modifiers.is_comptime {
+                        attrs |= tr_sig.attrs & DeclAttrBits::VALUE_RECEIVER;
+                    }
+                    if !has_own_reach && !tr_sig.result_guarantees.is_empty() {
+                        let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
+                        for g in SignatureGuarantee::decode(words).filter(|g| is_reach(*g)) {
                             g.encode(&mut guarantee_words);
                         }
                     }
@@ -1182,6 +1211,25 @@ fn elaborate_fn_sig_data(
                 }
             }
         }
+    }
+    if attrs.contains(DeclAttrBits::VALUE_RECEIVER) {
+        if !fn_sig.modifiers.is_pure
+            || fn_sig.modifiers.is_comptime
+            || !fn_sig
+                .params
+                .first()
+                .is_some_and(|p| matches!(p.ty.kind, OwnedTyParamKind::Itself { is_ref: true }))
+        {
+            return Err(sig_error(
+                pt.fcu,
+                sig_unit,
+                item_file,
+                item.span,
+                "`^attrs.purity.value_receiver` requires a runtime `pure fn` with a leading `*self` receiver",
+            ));
+        }
+        // Keep the physical read visible across package and call boundaries.
+        SignatureGuarantee::Read(0, &[]).encode(&mut guarantee_words);
     }
     if has_explicit_system {
         SignatureGuarantee::System.encode(&mut guarantee_words);
@@ -6952,6 +7000,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_pattern_stable",
     "__flurry_pipeline",
     "__flurry_purity",
+    "__flurry_value_receiver",
     "__flurry_quote_fn_template_allow_non_exhaustive_instance",
     "__flurry_quote_fn_template_for_match_arms",
     "__flurry_stable",
@@ -7003,6 +7052,15 @@ pub(crate) fn validate_item_attrs(
             _ => {}
         }
         if let Some(ref k) = attr.config_key {
+            if k == "__flurry_value_receiver" {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "use `^attrs.purity.value_receiver` on a trait method instead of a configuration key",
+                ));
+            }
             if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str()) {
                 return Err(sig_error(
                     pt.fcu,
@@ -7033,6 +7091,15 @@ pub(crate) fn validate_item_attrs(
                             file.file_id,
                             attr.span,
                             format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if k == "__flurry_value_receiver" {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "bare `__flurry_value_receiver` key is forbidden; use `^attrs.purity.value_receiver`",
                         ));
                     }
                     if !is_builtin_pkg && k == "__flurry_volatile" {
@@ -7348,6 +7415,11 @@ fn eval_item_purity_attrs(
         };
         if let TermData::ValRecord(entries) = pt.fcu.pool.view(val_term) {
             for (ksym, vterm) in entries {
+                if pt.fcu.pool.sym_str(ksym) == "__flurry_value_receiver"
+                    && matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true))
+                {
+                    bits |= DeclAttrBits::VALUE_RECEIVER;
+                }
                 if pt.fcu.pool.sym_str(ksym) == "__flurry_purity"
                     && let TermData::ValSymbol(psym) = pt.fcu.pool.view(vterm)
                 {

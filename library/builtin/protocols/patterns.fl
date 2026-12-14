@@ -365,6 +365,7 @@ pub trait StableVariantPatternView :- VariantPatternView {}
     deterministic and valid for both representations, including during Drop.
 -}
 pub unsafe trait OptionCase {
-    fn option_case_is_some(*self) -> bool;
+    ^attrs.purity.value_receiver
+    pure fn option_case_is_some(*self) -> bool;
     unsafe fn option_case_null() -> Self;
 }

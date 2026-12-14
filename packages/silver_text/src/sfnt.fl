@@ -32,7 +32,7 @@ pub struct GlyphId {
 derive Clone, Copy, Eq, Debug for GlyphId;
 
 unsafe impl OptionCase for GlyphId {
-    fn option_case_is_some(*self) -> bool {
+    pure fn option_case_is_some(*self) -> bool {
         self.raw.* != 0u32
     }
 

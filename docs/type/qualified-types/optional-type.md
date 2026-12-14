@@ -103,3 +103,5 @@ Rust Option、C++ optional 与 Zig optional 都提供可选值。C 使用标志�
 `builtin.OptionCase` 是 `unsafe trait`。手工实现通过 `unsafe impl` 承担表示不变量。未证明保留值有效域的派生同样需要显式的 `unsafe derive`。例如，全零派生只适用于所有有效值都排除全零、检查的每个字节都可读且结果不依赖未初始化填充的类型。
 
 每个合法的 `T` 都必须被判定为存在。`unsafe fn option_case_null() -> Self` 仅为可选存储构造缺席表示，不能通过安全构造器把这个表示作为正常的 `T` 交付。检查时允许接收两种表示，判定必须确定、无副作用、不得改变清理责任。匹配和隐式清理都可以调用该判定。
+
+`pure fn option_case_is_some(*self) -> bool` 采用[只读接收者值输入](../../resource-management/runtime-purity.md#只读接收者值输入)契约。手写及派生判定都必须通过 P4 检查。判定只观察本次传入的存储，不能假定它一定是合法的非空 `Self`。全零派生逐字节观察受检对象，访问偏移必须小于该对象的布局大小。每个被观察的字节都已初始化、在观察期间稳定且能区分空值，仍由 `unsafe derive` 的使用者保证。

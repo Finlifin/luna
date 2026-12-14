@@ -187,7 +187,7 @@ impl Debug for VkHandle<Tag> where Tag: Type {
 }
 
 unsafe impl OptionCase for VkHandle<Tag> where Tag: Type {
-    fn option_case_is_some(*self) -> bool = self.raw.* != 0u64;
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != 0u64;
 
     unsafe fn option_case_null() -> Self {
         VkHandle<Tag> { raw: 0u64 }

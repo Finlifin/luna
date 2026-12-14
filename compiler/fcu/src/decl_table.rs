@@ -420,6 +420,8 @@ bitflags! {
         const PURITY_P3       = 1 << 16;
         const PURITY_P4       = 1 << 17;
         const PURITY_P5       = 1 << 18;
+        /// The direct pointee of runtime parameter zero is a read-only value input.
+        const VALUE_RECEIVER  = 1 << 19;
     }
 }
 

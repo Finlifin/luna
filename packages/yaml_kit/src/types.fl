@@ -17,7 +17,7 @@ pub struct YamlNodeId {
 derive Clone, Copy, Eq, Debug for YamlNodeId;
 
 unsafe impl OptionCase for YamlNodeId {
-    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
     unsafe fn option_case_null() -> Self = YamlNodeId { raw: u32.MAX }
 }
 

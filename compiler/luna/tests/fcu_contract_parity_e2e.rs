@@ -4027,7 +4027,7 @@ struct Handle {
 derive Clone, Copy, Eq for Handle;
 
 unsafe impl OptionCase for Handle {
-    fn option_case_is_some(*self) -> bool {
+    pure fn option_case_is_some(*self) -> bool {
         self.id.* != 0xFFFF_FFFFu32
     }
 
@@ -4942,7 +4942,7 @@ struct Handle {
 }
 
 unsafe impl OptionCase for Handle {
-    fn option_case_is_some(*self) -> bool {
+    pure fn option_case_is_some(*self) -> bool {
         self.raw.* != 0xFFFF_FFFFu32
     }
 
@@ -5335,15 +5335,132 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn trait_value_receiver_is_a_scoped_read_only_input() {
+    let source = r#"
+trait Inspect {
+    ^attrs.purity.value_receiver
+    pure fn inspect(*self, other: *u32) -> u32;
+}
+struct Inner { raw: u32 }
+struct Data { inner: Inner, link: *u32 }
+impl Inspect for Data {
+    pure fn inspect(*self, other: *u32) -> u32 {
+        let field = self.inner.raw;
+        field.*
+    }
+}
+fn main() -> u32 {
+    let n = 11u32;
+    let d = Data { inner: Inner { raw: 3u32 }, link: n.ref };
+    d.inspect(n.ref)
+}
+"#;
+    assert_check_ok("value_receiver_nested_field", source);
+    with_reject_batch("value_receiver", || {
+        for (name, body) in [
+            ("write", "field.* = 7u32; field.*"),
+            ("other_argument", "other.*"),
+            ("stored_pointer", "let p = self.link.*; p.*"),
+            (
+                "alias_write",
+                "let alias = self; alias.inner.raw.* = 1u32; field.*",
+            ),
+        ] {
+            assert_rejects_semantic(name, &source.replace("field.*", body), &["E7501", "P4"]);
+        }
+        assert_rejects_semantic(
+            "value_receiver_volatile",
+            &source.replace("Inner { raw: u32", "Inner { ^attrs.mem.volatile raw: u32"),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_raw_write",
+            &format!(
+                "use builtin.mem.target;\n{}",
+                source.replace(
+                    "field.*",
+                    "unsafe { target.Memory.ptr_write'intrinsic(field, 42u32); } field.*"
+                )
+            ),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_raw_address",
+            &format!(
+                "use builtin.mem.target;\n{}",
+                source.replace(
+                    "field.*",
+                    "unsafe { target.Memory.raw_read'intrinsic(0usize).as(u32) }"
+                )
+            ),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "unmarked_trait",
+            &source.replace("^attrs.purity.value_receiver", ""),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_free",
+            r#"
+^attrs.purity.value_receiver
+pure fn bad(p: *u32) -> u32 { p.* }
+fn main() {}
+"#,
+            &["only valid on a runtime trait method"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_impl_only",
+            r#"
+trait Read { pure fn read(*self) -> u32; }
+struct Id { raw: u32 }
+impl Read for Id {
+    ^attrs.purity.value_receiver
+    pure fn read(*self) -> u32 { self.raw.* }
+}
+fn main() {}
+"#,
+            &["only valid on a runtime trait method"],
+        );
+        for declaration in ["pure fn read(self) -> u32;", "fn read(*self) -> u32;"] {
+            let bad = format!(
+                "trait Read {{ ^attrs.purity.value_receiver {declaration} }} fn main() {{}}"
+            );
+            assert_rejects_semantic("value_receiver_shape", &bad, &["leading `*self`"]);
+        }
+        let forward = source.replace(
+            "fn main()",
+            "pure fn forward(d: *Data, p: *u32) -> u32 { d.inspect(p) }\nfn main()",
+        );
+        assert_rejects_semantic(
+            "value_receiver_call_through_ordinary_pointer",
+            &forward,
+            &["E7501", "P4"],
+        );
+    });
+}
+
+#[test]
 fn option_case_requires_explicit_unsafe_evidence() {
     let template = r#"
 struct Id { raw: u32 }
 unsafe impl OptionCase for Id {
-    fn option_case_is_some(*self) -> bool { self.raw.* != 0u32 }
+    pure fn option_case_is_some(*self) -> bool { self.raw.* != 0u32 }
     unsafe fn option_case_null() -> Self { Id { raw: 0u32 } }
 }
 fn main() -> bool { let n: ?Id = null; n matches null }
 "#;
+    assert_check_ok("option_case_read_only", template);
+    assert_rejects_semantic(
+        "option_case_missing_pure",
+        &template.replace("pure fn", "fn"),
+        &["must be implemented as `pure fn`"],
+    );
+    assert_rejects_semantic(
+        "option_case_mutates_tag",
+        &template.replace("self.raw.* !=", "self.raw.* = 7u32; self.raw.* !="),
+        &["E7501", "P4"],
+    );
     assert_rejects_semantic(
         "option_case_safe_impl",
         &template.replace("unsafe impl", "impl"),

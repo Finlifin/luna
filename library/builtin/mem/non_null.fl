@@ -26,7 +26,7 @@ impl AsCell for NonNull<T> where T {
 }
 
 unsafe impl OptionCase for NonNull<T> where T {
-    fn option_case_is_some(*self) -> bool {
+    pure fn option_case_is_some(*self) -> bool {
         self.addr.* != 0usize
     }
 
