@@ -279,10 +279,7 @@ where
         validate_load_order(fetch_order);
         var prev = self.load(fetch_order);
         while true {
-            let next = f(prev) match {
-                val? => val,
-                null => return error CompareExchangeErr<T>.new(prev),
-            }
+            let next? = f(prev) else { return error CompareExchangeErr<T>.new(prev); };
             self.compare_exchange_weak(prev, next, set_order, fetch_order) match {
                 ok! => return ok,
                 error err => {
@@ -356,7 +353,7 @@ where
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let val = self.load(AtomicOrdering.seq_cst);
-        val.as(Debug).write_debug(output)
+        val.write_debug(output)
     }
 }
 
