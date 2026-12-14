@@ -47,6 +47,7 @@ pub use mono::{
     hash_term_structural, hash_term_u64, intern_runtime_env_shape, mangle_drop_glue_symbol,
     resolve_runtime_env_shape,
 };
+pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use unit::{
     AffineParamDisposition, BehaviorAttributes, CallConv, CallsiteBehaviorEntry, CleanupActionKind,
     EnvDeliverySource, EvidenceSlot, FunctionLinkAttrs, IirBitSelection, IirCapture,

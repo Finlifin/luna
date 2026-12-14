@@ -1537,6 +1537,8 @@ impl<'a> VerifyCtx<'a> {
                 value,
                 vtable_idx,
                 env_args,
+                method_callees,
+                drop_glue_idx,
                 ..
             } => {
                 self.check_inst_ref(id, *value);
@@ -1550,6 +1552,26 @@ impl<'a> VerifyCtx<'a> {
                 }
                 for &e in env_args {
                     self.check_inst_ref(id, e);
+                }
+                for &mc in method_callees {
+                    if (mc as usize) >= u.callees.len() {
+                        self.errors.push(IirVerifyError::InvalidTableIndex {
+                            inst: id,
+                            table: "callees",
+                            index: mc,
+                            len: u.callees.len(),
+                        });
+                    }
+                }
+                if let Some(dg) = *drop_glue_idx
+                    && (dg as usize) >= u.drop_glues.len()
+                {
+                    self.errors.push(IirVerifyError::InvalidTableIndex {
+                        inst: id,
+                        table: "drop_glues",
+                        index: dg,
+                        len: u.drop_glues.len(),
+                    });
                 }
             }
             IirInstView::DynCall { receiver, args, .. } => {

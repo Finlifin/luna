@@ -1777,14 +1777,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let tag_repr = self.error_tag_repr(&errors)?;
                 let canon_errs = self.canonical_error_order(errors)?;
                 let def_bb = resolve_default(default_err);
-                let err_cases: Vec<(TermId, LlvmBlockId)> = kind
-                    .error_cases()
-                    .unwrap()
-                    .map(|(sym, tgt)| {
-                        let et = self.resolve_error_tag_sym(sym, &canon_errs).unwrap();
-                        (et, node_bbs[&tgt])
-                    })
-                    .collect();
+                let raw_err_cases = kind.error_cases().ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG Error switch missing cases".into())
+                })?;
+                let mut err_cases: Vec<(TermId, LlvmBlockId)> = Vec::new();
+                for (sym, tgt) in raw_err_cases {
+                    let et = self
+                        .resolve_error_tag_sym(sym, &canon_errs)
+                        .ok_or_else(|| {
+                            EmitError::MalformedUnit("DAG Error switch unresolved error tag".into())
+                        })?;
+                    err_cases.push((et, node_bbs[&tgt]));
+                }
 
                 match tag_repr {
                     semantic_pool::ErrorTagRepr::LocalCompact { bits } => {
@@ -1835,9 +1839,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let def_bb = resolve_default(default);
                 if sw_ty == TermId::SYMBOL {
                     let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                    let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = kind
-                        .enum_cases()
-                        .unwrap()
+                    let raw_enum_cases = kind.enum_cases().ok_or_else(|| {
+                        EmitError::MalformedUnit("DAG Symbol switch missing enum cases".into())
+                    })?;
+                    let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = raw_enum_cases
                         .filter_map(|(tag, tgt)| {
                             let body_ir::CompactVariantTag::Named(sym) = tag else {
                                 return None;
@@ -1852,16 +1857,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let TermData::Nominal { decl, args } = self.fcu.pool.view(sw_ty) else {
                     return Err(EmitError::MalformedUnit("DAG Enum on non-Enum".into()));
                 };
-                let cases: Vec<(u32, LlvmBlockId)> = kind
-                    .enum_cases()
-                    .unwrap()
-                    .map(|(tag, tgt)| {
-                        (
-                            self.resolve_enum_variant_tag(decl, tag).unwrap(),
-                            node_bbs[&tgt],
-                        )
-                    })
-                    .collect();
+                let raw_enum_cases = kind.enum_cases().ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG Enum switch missing enum cases".into())
+                })?;
+                let mut cases: Vec<(u32, LlvmBlockId)> = Vec::new();
+                for (tag, tgt) in raw_enum_cases {
+                    let vidx = self.resolve_enum_variant_tag(decl, tag).ok_or_else(|| {
+                        EmitError::MalformedUnit("DAG Enum switch unresolved variant tag".into())
+                    })?;
+                    cases.push((vidx, node_bbs[&tgt]));
+                }
 
                 if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
                     self.emit_dag_pattern_enum_switch(ctx, &pe, sw_val, &cases, def_bb);
@@ -1900,7 +1905,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             CompactSwitchView::Int { default, .. } => {
-                let (signed, width) = self.dag_int_layout(place_ty).unwrap();
+                let (signed, width) = self.dag_int_layout(place_ty).ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG Int switch on non-integer place".into())
+                })?;
                 let int_ty = self.lower_type(place_ty);
                 let def_bb = resolve_default(default);
                 let (min_dom, max_dom) = Self::int_domain_bounds(signed, width);
@@ -1908,7 +1915,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut range_cases: Vec<(Option<u128>, Option<u128>, LlvmBlockId)> = Vec::new();
                 let mut seen_points = FxHashSet::default();
 
-                for c in kind.int_cases().unwrap() {
+                let int_cases = kind.int_cases().ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG Int switch missing int cases".into())
+                })?;
+                for c in int_cases {
                     let target_bb = node_bbs[&c.target];
                     let lo_fi = match c.lo {
                         LowerPoint::NegInf => min_dom,
@@ -1948,7 +1958,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut range_cases: Vec<(Option<u128>, Option<u128>, LlvmBlockId)> = Vec::new();
                 let mut seen_points = FxHashSet::default();
 
-                for c in kind.char_cases().unwrap() {
+                let char_cases = kind.char_cases().ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG Char switch missing char cases".into())
+                })?;
+                for c in char_cases {
                     let target_bb = node_bbs[&c.target];
                     let lo_u = c.lo as u32;
                     let hi_u = c.hi as u32;
@@ -1990,9 +2003,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     (1u128 << width) - 1
                 };
-                let intervals: Vec<(u128, u128, LlvmBlockId)> = kind
-                    .bit_slice_cases()
-                    .unwrap()
+                let bs_cases = kind.bit_slice_cases().ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG BitSlice switch missing cases".into())
+                })?;
+                let intervals: Vec<(u128, u128, LlvmBlockId)> = bs_cases
                     .map(|c| {
                         (
                             Self::decode_bit_words_u128(c.lo_words_u32),

@@ -1,6 +1,7 @@
 //! Direct in-process LLVM-C `IRBuilder` implementation of [`fcu_iir::LlvmBuilderSink`].
 //!
-//! Dynamically loads `libLLVM` via POSIX `dlopen`/`dlsym` (matching [`super::tools`]'s
+//! Dynamically loads `libLLVM` via POSIX `dlopen`/`dlsym` on Unix and
+//! Win32 `LoadLibraryW`/`GetProcAddress` on Windows (matching [`super::tools`]'s
 //! `llvm_capi` discovery model) and drives `LLVMModuleCreateWithNameInContext`,
 //! `LLVMCreateBuilderInContext`, `LLVMAddFunction`, `LLVMAppendBasicBlockInContext`,
 //! `LLVMBuild*`, `LLVMAddAttributeAtIndex`, `LLVMRunPasses`,
@@ -13,14 +14,13 @@
 //! allowing parallel CGU codegen across worker threads with zero lock contention
 //! whenever `LLVMIsMultithreaded() != 0`.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use body_ir::{EffectAbi, FloatOp, IntegerOp, UnaryConvOp};
 use fcu::{DeclAttrBits, DeclFlags, DeclId, Fcu, TermId};
 use fcu_iir::{
-    CallConv, CguArtifactKind, CguDescriptor, IirUnit, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred,
-    LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
+    CallConv, CguArtifactKind, CguDescriptor, FxHashMap, IirUnit, LlvmBlockId, LlvmBuilderSink,
+    LlvmCmpPred, LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
     LlvmTypeParamAttr, LlvmValId, LtoMode, MonoKey, OptimizationLevel as FcuOptLevel,
 };
 use semantic_pool::TermData;
@@ -219,18 +219,18 @@ fn lower_c_abi_signature(
 #[derive(Clone, Debug, Default)]
 pub struct CguSymbolResolver {
     /// `caller_symbol -> Vec<ResolvedCalleeSpec>` indexed by `callee_idx`.
-    caller_callees: HashMap<String, Vec<ResolvedCalleeSpec>>,
+    caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>>,
     /// `symbol -> ResolvedCalleeSpec` for all known units & external declarations.
-    by_symbol: HashMap<String, ResolvedCalleeSpec>,
+    by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
 }
 
 impl CguSymbolResolver {
     /// Construct a resolver for `cgu` from `fcu` and the complete `all_units` slice.
     pub fn build(fcu: &Fcu, cgu: &CguDescriptor, all_units: &[IirUnit]) -> Self {
-        let mut mono_to_unit: HashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize> =
-            HashMap::with_capacity(all_units.len());
-        let mut by_symbol: HashMap<String, ResolvedCalleeSpec> =
-            HashMap::with_capacity(all_units.len());
+        let mut mono_to_unit: FxHashMap<(DeclId, Vec<u64>, fcu_iir::RuntimeEnvShapeId), usize> =
+            FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
+        let mut by_symbol: FxHashMap<String, ResolvedCalleeSpec> =
+            FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
 
         for (idx, u) in all_units.iter().enumerate() {
             let key = mono_lookup_key(fcu, u.key);
@@ -279,8 +279,8 @@ impl CguSymbolResolver {
                 });
         }
 
-        let mut caller_callees: HashMap<String, Vec<ResolvedCalleeSpec>> =
-            HashMap::with_capacity(cgu.unit_indices.len());
+        let mut caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>> =
+            FxHashMap::with_capacity_and_hasher(cgu.unit_indices.len(), Default::default());
 
         for &u_idx in &cgu.unit_indices {
             let u = &all_units[u_idx];
@@ -432,9 +432,9 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
     }
 }
 
-// ── Unix `dlopen` / `dlsym` Direct LLVM-C Implementation ─────────────────────
+// ── Cross-Platform Dynamic (`dlopen` / `LoadLibraryW`) Direct LLVM-C Backend ─
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod imp {
     mod dwarf;
 
@@ -444,19 +444,80 @@ mod imp {
     use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock, RwLock};
 
-    #[cfg(target_os = "macos")]
-    const RTLD_NOW_LOCAL: c_int = 0x2 | 0x4;
+    #[cfg(unix)]
+    mod dynlib {
+        use std::ffi::{CStr, CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::ptr::null_mut;
 
-    #[cfg(not(target_os = "macos"))]
-    const RTLD_NOW_LOCAL: c_int = 0x2;
+        #[cfg(target_os = "macos")]
+        const RTLD_NOW_LOCAL: c_int = 0x2 | 0x4;
 
-    #[cfg_attr(target_os = "linux", link(name = "dl"))]
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        #[cfg(not(target_os = "macos"))]
+        const RTLD_NOW_LOCAL: c_int = 0x2;
 
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        #[cfg_attr(target_os = "linux", link(name = "dl"))]
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
 
-        fn dlclose(handle: *mut c_void) -> c_int;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+
+        pub(super) fn open_library(path: &Path) -> *mut c_void {
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                return null_mut();
+            };
+            unsafe { dlopen(c_path.as_ptr(), RTLD_NOW_LOCAL) }
+        }
+
+        pub(super) unsafe fn lookup_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            unsafe { dlsym(handle, name.as_ptr()) }
+        }
+
+        pub(super) unsafe fn close_library(handle: *mut c_void) {
+            unsafe {
+                dlclose(handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod dynlib {
+        use std::ffi::{CStr, c_char, c_int, c_void};
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Path;
+        use std::ptr::null_mut;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+
+            fn FreeLibrary(h_lib_module: *mut c_void) -> c_int;
+        }
+
+        pub(super) fn open_library(path: &Path) -> *mut c_void {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return null_mut();
+            }
+            wide.push(0);
+            unsafe { LoadLibraryW(wide.as_ptr()) }
+        }
+
+        pub(super) unsafe fn lookup_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            unsafe { GetProcAddress(handle, name.as_ptr()) }
+        }
+
+        pub(super) unsafe fn close_library(handle: *mut c_void) {
+            unsafe {
+                FreeLibrary(handle);
+            }
+        }
     }
 
     // ── Opaque LLVM-C Handle Types ───────────────────────────────────────────
@@ -1164,7 +1225,7 @@ mod imp {
         major_version: u16,
         sym: BuilderSymbols,
         single_thread_lock: Option<Mutex<()>>,
-        layout_cache: RwLock<HashMap<String, TargetLayout>>,
+        layout_cache: RwLock<FxHashMap<String, TargetLayout>>,
     }
 
     // SAFETY: All function pointers reside in a permanently loaded `libLLVM` shared
@@ -1176,11 +1237,12 @@ mod imp {
     unsafe impl Sync for LlvmBuilderEngine {}
 
     unsafe fn resolve_symbol<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
-        let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+        let ptr = unsafe { dynlib::lookup_symbol(handle, name) };
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: POSIX guarantees function pointers fit in `void*` for `dlsym`.
+        // SAFETY: Both POSIX `dlsym` and Win32 `GetProcAddress` return a pointer-sized
+        // symbol address compatible with `extern "C" fn` pointers.
         Some(unsafe { std::mem::transmute_copy(&ptr) })
     }
 
@@ -1262,10 +1324,10 @@ mod imp {
         major_hint: Option<&str>,
     ) -> Option<&'static LlvmBuilderEngine> {
         static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        static LIB_CACHE: OnceLock<RwLock<HashMap<PathBuf, Option<&'static LlvmBuilderEngine>>>> =
+        static LIB_CACHE: OnceLock<RwLock<FxHashMap<PathBuf, Option<&'static LlvmBuilderEngine>>>> =
             OnceLock::new();
 
-        let cache = LIB_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let cache = LIB_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
         if let Ok(guard) = cache.read()
             && let Some(&entry) = guard.get(canonical_lib_path)
         {
@@ -1293,9 +1355,7 @@ mod imp {
         canonical_lib_path: &Path,
         major_hint: Option<&str>,
     ) -> Option<&'static LlvmBuilderEngine> {
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = CString::new(canonical_lib_path.as_os_str().as_bytes()).ok()?;
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW_LOCAL) };
+        let handle = dynlib::open_library(canonical_lib_path);
         if handle.is_null() {
             return None;
         }
@@ -1305,7 +1365,7 @@ mod imp {
                 match unsafe { resolve_symbol(handle, $name) } {
                     Some(f) => f,
                     None => {
-                        unsafe { dlclose(handle) };
+                        unsafe { dynlib::close_library(handle) };
                         return None;
                     }
                 }
@@ -1521,13 +1581,51 @@ mod imp {
             } else {
                 Some(Mutex::new(()))
             },
-            layout_cache: RwLock::new(HashMap::new()),
+            layout_cache: RwLock::new(FxHashMap::default()),
         }));
         Some(engine)
     }
 
     fn find_libllvm_candidates(libdir: &Path, major_version: Option<&str>) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            let mut search_dirs = vec![libdir.to_path_buf()];
+            if let Some(parent) = libdir.parent() {
+                let sibling_bin = parent.join("bin");
+                if sibling_bin.is_dir() && sibling_bin != libdir {
+                    search_dirs.push(sibling_bin);
+                }
+            }
+            for dir in &search_dirs {
+                candidates.push(dir.join("LLVM-C.dll"));
+                if let Some(major) = major_version {
+                    candidates.push(dir.join(format!("libLLVM-{major}.dll")));
+                    candidates.push(dir.join(format!("LLVM-{major}.dll")));
+                }
+                candidates.push(dir.join("libLLVM.dll"));
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut extra: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|name| {
+                                    let lower = name.to_ascii_lowercase();
+                                    lower.ends_with(".dll")
+                                        && (lower.starts_with("libllvm-")
+                                            || lower.starts_with("llvm-c")
+                                            || lower.starts_with("llvm-"))
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    extra.sort();
+                    candidates.extend(extra);
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(major) = major_version {
@@ -1554,7 +1652,7 @@ mod imp {
                 candidates.extend(extra);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             if let Some(major) = major_version {
                 candidates.push(libdir.join(format!("libLLVM-{major}.so")));
@@ -1660,7 +1758,39 @@ mod imp {
             {
                 return Ok(engine);
             }
-            // Fallback probe for standard Linux/macOS LLVM installations.
+            // Fallback probe for standard LLVM installations.
+            #[cfg(windows)]
+            {
+                if let Ok(explicit_lib) = std::env::var("LUNA_LLVM_LIB")
+                    && let Ok(canonical) = std::fs::canonicalize(&explicit_lib)
+                    && canonical.is_file()
+                    && let Some(engine) = load_library(&canonical, None)
+                {
+                    return Ok(engine);
+                }
+                for env_var in ["LLVM_SYS_210_PREFIX", "LLVM_PREFIX"] {
+                    if let Ok(prefix) = std::env::var(env_var) {
+                        let p = PathBuf::from(prefix);
+                        for sub in ["bin", "lib"] {
+                            if let Some(engine) = Self::load_from_libdir(&p.join(sub), None) {
+                                return Ok(engine);
+                            }
+                        }
+                    }
+                }
+                for (dir, major) in [
+                    (r"C:\Program Files\LLVM\bin", None),
+                    (r"C:\Program Files\LLVM\lib", None),
+                    (r"C:\msys64\clang64\bin", None),
+                    (r"C:\msys64\ucrt64\bin", None),
+                    (r"C:\msys64\mingw64\bin", None),
+                ] {
+                    if let Some(engine) = Self::load_from_libdir(Path::new(dir), major) {
+                        return Ok(engine);
+                    }
+                }
+            }
+            #[cfg(unix)]
             for (dir, major) in [
                 ("/usr/lib/llvm21/lib", Some("21")),
                 ("/usr/lib/llvm-21/lib", Some("21")),
@@ -1993,7 +2123,7 @@ mod imp {
 
         // Dense ID tables mapped from `fcu_iir`'s opaque handle IDs
         type_descs: Vec<LlvmTypeDesc>,
-        type_cache: HashMap<LlvmTypeDesc, LlvmTypeId>,
+        type_cache: FxHashMap<LlvmTypeDesc, LlvmTypeId>,
         /// Raw LLVM type (`Void` -> `void`).
         llvm_types: Vec<LLVMTypeRef>,
         /// Value-position LLVM type (`Void` -> `{}` empty struct so allocas/fields stay legal).
@@ -2001,7 +2131,7 @@ mod imp {
         empty_struct_ty: LLVMTypeRef,
 
         functions: Vec<FnEntry>,
-        resolved_fn_cache: HashMap<String, ConcreteFnInfo>,
+        resolved_fn_cache: FxHashMap<String, ConcreteFnInfo>,
         blocks: Vec<LLVMBasicBlockRef>,
         /// Owning function `(ret_llvm_ty, ret_is_void)` for each block so switching between
         /// pre-declared functions via `position_at_end` always restores the right return type.
@@ -2015,9 +2145,9 @@ mod imp {
 
         /// Byte length of every constant string global created via `const_string_global`,
         /// enabling automatic `{ ptr, i64 }` packing when stored/returned into a Flurry `str`.
-        string_global_lens: HashMap<LLVMValueRef, u64>,
+        string_global_lens: FxHashMap<LLVMValueRef, u64>,
         /// Track element type for allocas so `build_store` can coerce string globals cleanly.
-        alloca_elem_types: HashMap<LLVMValueRef, LLVMTypeRef>,
+        alloca_elem_types: FxHashMap<LLVMValueRef, LLVMTypeRef>,
         /// Most recently built `call` instruction (even when returning `void` / `sret`), so
         /// `add_last_call_site_type_attr` attaches `byval(T)` / `sret(T)` directly to it.
         last_call_inst: Option<LLVMValueRef>,
@@ -2033,20 +2163,20 @@ mod imp {
                 active: None,
                 error: None,
                 type_descs: Vec::new(),
-                type_cache: HashMap::new(),
+                type_cache: FxHashMap::default(),
                 llvm_types: Vec::new(),
                 llvm_value_types: Vec::new(),
                 empty_struct_ty: null_mut(),
                 functions: Vec::new(),
-                resolved_fn_cache: HashMap::new(),
+                resolved_fn_cache: FxHashMap::default(),
                 blocks: Vec::new(),
                 block_fn_rets: Vec::new(),
                 values: Vec::new(),
                 current_fn_symbol: None,
                 current_fn_ret_ty: None,
                 current_fn_ret_is_void: false,
-                string_global_lens: HashMap::new(),
-                alloca_elem_types: HashMap::new(),
+                string_global_lens: FxHashMap::default(),
+                alloca_elem_types: FxHashMap::default(),
                 last_call_inst: None,
             }
         }
@@ -2659,11 +2789,9 @@ mod imp {
                     }
                 }
             }
-            active
-                .debug
-                .as_mut()
-                .unwrap()
-                .function(fcu, unit, value, lifted);
+            if let Some(debug) = active.debug.as_mut() {
+                debug.function(fcu, unit, value, lifted);
+            }
         }
 
         fn debug_end_function(&mut self) {
@@ -3073,6 +3201,18 @@ mod imp {
             let c_sec = Self::to_cstring(section);
             unsafe {
                 (self.engine.sym.set_section)(fn_val, c_sec.as_ptr());
+            }
+        }
+
+        fn set_fn_weak_odr(&mut self, func: LlvmFnId) {
+            if self.error.is_some() {
+                return;
+            }
+            let Some(fn_val) = self.concrete_fn_value(func) else {
+                return;
+            };
+            unsafe {
+                (self.engine.sym.set_linkage)(fn_val, LLVM_WEAK_ODR_LINKAGE);
             }
         }
 
@@ -5096,10 +5236,11 @@ mod imp {
                 }
             }
             let c_name = if info.ret_is_void {
-                CString::new("").unwrap()
+                None
             } else {
-                Self::to_cstring(name)
+                Some(Self::to_cstring(name))
             };
+            let c_name_ptr = c_name.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
             let call_inst = unsafe {
                 (sym.build_call2)(
                     active.builder,
@@ -5111,7 +5252,7 @@ mod imp {
                         arg_vals.as_mut_ptr()
                     },
                     arg_vals.len() as c_uint,
-                    c_name.as_ptr(),
+                    c_name_ptr,
                 )
             };
             unsafe { (sym.set_instruction_call_conv)(call_inst, info.call_conv) };
@@ -5166,10 +5307,11 @@ mod imp {
                 )
             };
             let c_name = if ret_is_void {
-                CString::new("").unwrap()
+                None
             } else {
-                Self::to_cstring(name)
+                Some(Self::to_cstring(name))
             };
+            let c_name_ptr = c_name.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
             let call_inst = unsafe {
                 (sym.build_call2)(
                     active.builder,
@@ -5181,7 +5323,7 @@ mod imp {
                         arg_vals.as_mut_ptr()
                     },
                     arg_vals.len() as c_uint,
-                    c_name.as_ptr(),
+                    c_name_ptr,
                 )
             };
             let cc = self.call_conv_code(abi);
@@ -5229,10 +5371,11 @@ mod imp {
                 )
             };
             let c_name = if ret_is_void {
-                CString::new("").unwrap()
+                None
             } else {
-                Self::to_cstring(name)
+                Some(Self::to_cstring(name))
             };
+            let c_name_ptr = c_name.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
             let call_inst = unsafe {
                 (sym.build_call2)(
                     active.builder,
@@ -5244,7 +5387,7 @@ mod imp {
                         arg_vals.as_mut_ptr()
                     },
                     arg_vals.len() as c_uint,
-                    c_name.as_ptr(),
+                    c_name_ptr,
                 )
             };
             let cc = self.call_conv_code(abi);
@@ -5298,7 +5441,9 @@ mod imp {
             ) else {
                 return self.push_val(len_eq);
             };
-            let active = self.active.as_ref().unwrap();
+            let Some(active) = &self.active else {
+                return self.push_val(len_eq);
+            };
             let mut margs = [l_ptr, r_ptr, l_len];
             let cmp = unsafe {
                 (sym.build_call2)(
@@ -5354,8 +5499,7 @@ mod imp {
             let entry_alloca = |sink: &Self, elem_ty: LLVMTypeRef, cname: *const c_char| unsafe {
                 sink.active
                     .as_ref()
-                    .unwrap()
-                    .build_entry_alloca(elem_ty, cname)
+                    .map_or(null_mut(), |a| a.build_entry_alloca(elem_ty, cname))
             };
             let ptr_bits = self.options.target.pointer_bits.max(32);
             let i1_ty = unsafe { (sym.int_type_in_context)(ctx, 1) };
@@ -5370,7 +5514,7 @@ mod imp {
             let vals: Vec<LLVMValueRef> = args.iter().map(|&a| self.get_val(a)).collect();
             let op_short = canonical_name.rsplit('.').next().unwrap_or(canonical_name);
             let c_name = if r_void {
-                CString::new("").unwrap()
+                CString::default()
             } else {
                 Self::to_cstring(name)
             };
@@ -5544,6 +5688,20 @@ mod imp {
 
             // ── 2. Linux x86-64 Direct Inline-Asm Syscalls (`X86.syscall0..6`) ────
             if op_short.starts_with("syscall") && op_short.len() == 8 {
+                let target_arch = self
+                    .options
+                    .target
+                    .triple
+                    .split('-')
+                    .next()
+                    .unwrap_or_default();
+                if target_arch != "x86_64" && target_arch != "amd64" {
+                    self.record_error(format!(
+                        "x86-64 syscall intrinsic `{op_short}` is unsupported on target `{}`",
+                        self.options.target.triple
+                    ));
+                    return self.const_undef(ret_ty);
+                }
                 let constraints = match op_short {
                     "syscall0" => "={rax},{rax},~{rcx},~{r11},~{memory}",
                     "syscall1" => "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}",
@@ -5729,8 +5887,8 @@ mod imp {
                             &[ptr_ty, ptr_ty, usize_ty],
                             i32_ty,
                             false,
-                        ) {
-                            let active = self.active.as_ref().unwrap();
+                        ) && let Some(active) = &self.active
+                        {
                             let mut ca = [lhs, rhs, count];
                             let res = unsafe {
                                 (sym.build_call2)(
@@ -6694,7 +6852,20 @@ mod imp {
                 }
                 // ── 7. X86 Architectural, BMI, PCLMUL & SIMD Intrinsics ───────────
                 "pause" => {
-                    call_llvm_intr("llvm.x86.sse2.pause", &mut [], &mut [], true);
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        call_llvm_intr("llvm.x86.sse2.pause", &mut [], &mut [], true);
+                    } else if matches!(target_arch, "aarch64" | "arm64") {
+                        let one = unsafe { (sym.const_int)(i32_ty, 1, 0) };
+                        let mut ca = [one];
+                        call_llvm_intr("llvm.aarch64.hint", &mut [], &mut ca, true);
+                    }
                     return self.const_null(ret_ty);
                 }
                 "rdtsc" => {
@@ -6702,15 +6873,48 @@ mod imp {
                     return self.push_val(r);
                 }
                 "lfence" => {
-                    call_llvm_intr("llvm.x86.sse2.lfence", &mut [], &mut [], true);
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        call_llvm_intr("llvm.x86.sse2.lfence", &mut [], &mut [], true);
+                    } else {
+                        unsafe { (sym.build_fence)(builder, 4, 0, c"".as_ptr()) };
+                    }
                     return self.const_null(ret_ty);
                 }
                 "sfence" => {
-                    call_llvm_intr("llvm.x86.sse.sfence", &mut [], &mut [], true);
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        call_llvm_intr("llvm.x86.sse.sfence", &mut [], &mut [], true);
+                    } else {
+                        unsafe { (sym.build_fence)(builder, 5, 0, c"".as_ptr()) };
+                    }
                     return self.const_null(ret_ty);
                 }
                 "mfence" => {
-                    call_llvm_intr("llvm.x86.sse2.mfence", &mut [], &mut [], true);
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        call_llvm_intr("llvm.x86.sse2.mfence", &mut [], &mut [], true);
+                    } else {
+                        unsafe { (sym.build_fence)(builder, 7, 0, c"".as_ptr()) };
+                    }
                     return self.const_null(ret_ty);
                 }
                 "prefetch_t0" => {
@@ -6744,16 +6948,58 @@ mod imp {
                     return self.push_val(r);
                 }
                 "pext64" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if !matches!(target_arch, "x86_64" | "amd64") {
+                        self.record_error(format!(
+                            "x86-64 BMI2 intrinsic `pext64` is unsupported on target `{}`",
+                            self.options.target.triple
+                        ));
+                        return self.const_undef(ret_ty);
+                    }
                     let mut ca = [vals[0], vals[1]];
                     let r = call_llvm_intr("llvm.x86.bmi.pext.64", &mut [], &mut ca, false);
                     return self.push_val(r);
                 }
                 "pdep64" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if !matches!(target_arch, "x86_64" | "amd64") {
+                        self.record_error(format!(
+                            "x86-64 BMI2 intrinsic `pdep64` is unsupported on target `{}`",
+                            self.options.target.triple
+                        ));
+                        return self.const_undef(ret_ty);
+                    }
                     let mut ca = [vals[0], vals[1]];
                     let r = call_llvm_intr("llvm.x86.bmi.pdep.64", &mut [], &mut ca, false);
                     return self.push_val(r);
                 }
                 "clmul_prefix_xor" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if !matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        self.record_error(format!(
+                            "x86 PCLMUL intrinsic `clmul_prefix_xor` is unsupported on target `{}`",
+                            self.options.target.triple
+                        ));
+                        return self.const_undef(ret_ty);
+                    }
                     let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
                     let zvec = unsafe { (sym.const_null)(v2i64) };
                     let idx0 = unsafe { (sym.const_int)(i32_ty, 0, 0) };
@@ -6773,6 +7019,20 @@ mod imp {
                     return self.push_val(r);
                 }
                 "pclmulqdq" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if !matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        self.record_error(format!(
+                            "x86 PCLMUL intrinsic `pclmulqdq` is unsupported on target `{}`",
+                            self.options.target.triple
+                        ));
+                        return self.const_undef(ret_ty);
+                    }
                     let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
                     let to_v2 = |v: LLVMValueRef| -> LLVMValueRef {
                         let v_raw = if unsafe { (sym.get_type_kind)((sym.type_of)(v)) }
@@ -8476,10 +8736,11 @@ mod imp {
                 return self.const_undef(ret_ty);
             };
             let c_name = if r_void {
-                CString::new("").unwrap()
+                None
             } else {
-                Self::to_cstring(name)
+                Some(Self::to_cstring(name))
             };
+            let c_name_ptr = c_name.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
             let call = unsafe {
                 (self.engine.sym.build_call2)(
                     active.builder,
@@ -8491,7 +8752,7 @@ mod imp {
                         arg_vals.as_mut_ptr()
                     },
                     arg_vals.len() as c_uint,
-                    c_name.as_ptr(),
+                    c_name_ptr,
                 )
             };
             if r_void {
@@ -8649,7 +8910,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
@@ -8664,11 +8925,17 @@ mod imp {
         }
 
         pub fn load_for_toolchain(_toolchain: &Toolchain) -> Result<&'static Self, String> {
-            Err("direct dlopen LLVM-C IRBuilder is only supported on Unix hosts".into())
+            Err(
+                "direct dynamic LLVM-C IRBuilder is only supported on Unix and Windows hosts"
+                    .into(),
+            )
         }
 
         pub fn discover_default() -> Result<&'static Self, String> {
-            Err("direct dlopen LLVM-C IRBuilder is only supported on Unix hosts".into())
+            Err(
+                "direct dynamic LLVM-C IRBuilder is only supported on Unix and Windows hosts"
+                    .into(),
+            )
         }
 
         pub fn library_path(&self) -> &Path {

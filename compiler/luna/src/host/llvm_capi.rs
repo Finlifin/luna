@@ -1,12 +1,13 @@
 //! Dynamically loaded in-process LLVM-C backend.
 //!
-//! Loads `libLLVM` at runtime via POSIX `dlopen`/`dlsym` without adding any
-//! Cargo dependencies, eliminating `llvm-as` / `opt` / `llc` subprocess
-//! overhead while keeping 100% behavioral parity with the CLI toolchain path.
+//! Loads `libLLVM` at runtime via POSIX `dlopen`/`dlsym` on Unix and Win32
+//! `LoadLibraryW`/`GetProcAddress` on Windows without adding any Cargo
+//! dependencies, eliminating `llvm-as` / `opt` / `llc` subprocess overhead
+//! while keeping 100% behavioral parity with the CLI toolchain path.
 
 use super::{ArtifactKind, OptimizationLevel, TargetLayout, validate_artifact_bytes};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn init_llvm_cli_opts_once(
     parse_cli_opts: unsafe extern "C" fn(
         std::ffi::c_int,
@@ -27,35 +28,96 @@ pub(crate) fn init_llvm_cli_opts_once(
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn with_llvm_target_init_lock<R>(f: impl FnOnce() -> R) -> R {
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     f()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod imp {
     use super::*;
-    use std::collections::HashMap;
+    use fcu_iir::FxHashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_uint, c_void};
     use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock, RwLock};
 
-    #[cfg(target_os = "macos")]
-    const RTLD_NOW_LOCAL: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
+    #[cfg(unix)]
+    mod dynlib {
+        use std::ffi::{CStr, CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::ptr::null_mut;
 
-    #[cfg(not(target_os = "macos"))]
-    const RTLD_NOW_LOCAL: c_int = 0x2; // RTLD_NOW (0x2) | RTLD_LOCAL (0x0)
+        #[cfg(target_os = "macos")]
+        const RTLD_NOW_LOCAL: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
 
-    #[cfg_attr(target_os = "linux", link(name = "dl"))]
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        #[cfg(not(target_os = "macos"))]
+        const RTLD_NOW_LOCAL: c_int = 0x2; // RTLD_NOW (0x2) | RTLD_LOCAL (0x0)
 
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        #[cfg_attr(target_os = "linux", link(name = "dl"))]
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
 
-        fn dlclose(handle: *mut c_void) -> c_int;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+
+        pub(super) fn open_library(path: &Path) -> *mut c_void {
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+                return null_mut();
+            };
+            unsafe { dlopen(c_path.as_ptr(), RTLD_NOW_LOCAL) }
+        }
+
+        pub(super) unsafe fn lookup_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            unsafe { dlsym(handle, name.as_ptr()) }
+        }
+
+        pub(super) unsafe fn close_library(handle: *mut c_void) {
+            unsafe {
+                dlclose(handle);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod dynlib {
+        use std::ffi::{CStr, c_char, c_int, c_void};
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Path;
+        use std::ptr::null_mut;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+
+            fn FreeLibrary(h_lib_module: *mut c_void) -> c_int;
+        }
+
+        pub(super) fn open_library(path: &Path) -> *mut c_void {
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return null_mut();
+            }
+            wide.push(0);
+            unsafe { LoadLibraryW(wide.as_ptr()) }
+        }
+
+        pub(super) unsafe fn lookup_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+            unsafe { GetProcAddress(handle, name.as_ptr()) }
+        }
+
+        pub(super) unsafe fn close_library(handle: *mut c_void) {
+            unsafe {
+                FreeLibrary(handle);
+            }
+        }
     }
 
     #[repr(C)]
@@ -251,7 +313,7 @@ mod imp {
         /// Only populated if the loaded `libLLVM` was built single-threaded.
         single_thread_lock: Option<Mutex<()>>,
         /// Cached `(requested_triple) -> TargetLayout` for this `libLLVM` instance.
-        layout_cache: RwLock<HashMap<String, TargetLayout>>,
+        layout_cache: RwLock<FxHashMap<String, TargetLayout>>,
     }
 
     // SAFETY: All function pointers reside in a permanently loaded shared library
@@ -263,11 +325,12 @@ mod imp {
     unsafe impl Sync for LlvmCapi {}
 
     unsafe fn resolve_symbol<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
-        let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+        let ptr = unsafe { dynlib::lookup_symbol(handle, name) };
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: POSIX guarantees function pointers fit in `void*` for `dlsym`.
+        // SAFETY: Both POSIX `dlsym` and Win32 `GetProcAddress` return a pointer-sized
+        // symbol address compatible with `extern "C" fn` pointers.
         Some(unsafe { std::mem::transmute_copy(&ptr) })
     }
 
@@ -328,10 +391,10 @@ mod imp {
 
     fn load_library(canonical_lib_path: &Path) -> Option<&'static LlvmCapi> {
         static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        static LIB_CACHE: OnceLock<RwLock<HashMap<PathBuf, Option<&'static LlvmCapi>>>> =
+        static LIB_CACHE: OnceLock<RwLock<FxHashMap<PathBuf, Option<&'static LlvmCapi>>>> =
             OnceLock::new();
 
-        let cache = LIB_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let cache = LIB_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
         if let Ok(guard) = cache.read() {
             if let Some(&entry) = guard.get(canonical_lib_path) {
                 return entry;
@@ -356,9 +419,7 @@ mod imp {
     }
 
     fn load_library_uncached(canonical_lib_path: &Path) -> Option<&'static LlvmCapi> {
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = CString::new(canonical_lib_path.as_os_str().as_bytes()).ok()?;
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW_LOCAL) };
+        let handle = dynlib::open_library(canonical_lib_path);
         if handle.is_null() {
             return None;
         }
@@ -368,7 +429,7 @@ mod imp {
                 match unsafe { resolve_symbol(handle, $name) } {
                     Some(f) => f,
                     None => {
-                        unsafe { dlclose(handle) };
+                        unsafe { dynlib::close_library(handle) };
                         return None;
                     }
                 }
@@ -464,13 +525,51 @@ mod imp {
             } else {
                 Some(Mutex::new(()))
             },
-            layout_cache: RwLock::new(HashMap::new()),
+            layout_cache: RwLock::new(FxHashMap::default()),
         }));
         Some(engine)
     }
 
     fn find_libllvm_candidates(libdir: &Path, major_version: Option<&str>) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            let mut search_dirs = vec![libdir.to_path_buf()];
+            if let Some(parent) = libdir.parent() {
+                let sibling_bin = parent.join("bin");
+                if sibling_bin.is_dir() && sibling_bin != libdir {
+                    search_dirs.push(sibling_bin);
+                }
+            }
+            for dir in &search_dirs {
+                candidates.push(dir.join("LLVM-C.dll"));
+                if let Some(major) = major_version {
+                    candidates.push(dir.join(format!("libLLVM-{major}.dll")));
+                    candidates.push(dir.join(format!("LLVM-{major}.dll")));
+                }
+                candidates.push(dir.join("libLLVM.dll"));
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut extra: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|name| {
+                                    let lower = name.to_ascii_lowercase();
+                                    lower.ends_with(".dll")
+                                        && (lower.starts_with("libllvm-")
+                                            || lower.starts_with("llvm-c")
+                                            || lower.starts_with("llvm-"))
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    extra.sort();
+                    candidates.extend(extra);
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(major) = major_version {
@@ -497,7 +596,7 @@ mod imp {
                 candidates.extend(extra);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             if let Some(major) = major_version {
                 candidates.push(libdir.join(format!("libLLVM-{major}.so")));
@@ -547,18 +646,18 @@ mod imp {
     }
 
     #[cfg(test)]
-    fn bindir_cache() -> &'static RwLock<HashMap<PathBuf, Option<&'static LlvmCapi>>> {
-        static CACHE: OnceLock<RwLock<HashMap<PathBuf, Option<&'static LlvmCapi>>>> =
+    fn bindir_cache() -> &'static RwLock<FxHashMap<PathBuf, Option<&'static LlvmCapi>>> {
+        static CACHE: OnceLock<RwLock<FxHashMap<PathBuf, Option<&'static LlvmCapi>>>> =
             OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
     }
 
     type LibdirKey = (PathBuf, PathBuf, Option<String>);
 
-    fn libdir_cache() -> &'static RwLock<HashMap<LibdirKey, Option<&'static LlvmCapi>>> {
-        static CACHE: OnceLock<RwLock<HashMap<LibdirKey, Option<&'static LlvmCapi>>>> =
+    fn libdir_cache() -> &'static RwLock<FxHashMap<LibdirKey, Option<&'static LlvmCapi>>> {
+        static CACHE: OnceLock<RwLock<FxHashMap<LibdirKey, Option<&'static LlvmCapi>>>> =
             OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+        CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
     }
 
     pub(crate) fn load_from_libdir(
@@ -1314,7 +1413,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
     use std::path::Path;

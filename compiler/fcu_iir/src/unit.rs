@@ -1282,6 +1282,8 @@ pub enum IirInstView {
         vtable_idx: u32,
         by_pointer: bool,
         env_args: SmallVec<[IirId; 2]>,
+        method_callees: SmallVec<[u32; 8]>,
+        drop_glue_idx: Option<u32>,
     },
     DynCall {
         receiver: IirId,
@@ -1643,18 +1645,19 @@ impl IirUnit {
                         family, variant, ..
                     }) = self.inst_view(IirId(i as u32))
                     {
-                        let fam_is_cont =
-                            fcu.cold_meta.decl_path(family).is_some_and(|p| {
-                                p.ends_with(".Continuation") || p == "Continuation"
-                            }) || fcu
-                                .decls
-                                .meta(family)
-                                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Continuation")
-                                || (family == DeclId(0x4249_4C54)
-                                    && matches!(
-                                        fcu.pool.try_sym_str(fcu::SymId(variant)),
-                                        Some("stack_pool_enter" | "stack_pool_exit")
-                                    ));
+                        let fam_is_cont = (fcu
+                            .decls
+                            .meta(family)
+                            .is_some_and(|m| crate::lower::is_builtin_package(fcu, m.pkg))
+                            && matches!(
+                                fcu.cold_meta.decl_path(family).as_deref(),
+                                Some("builtin.Continuation")
+                            ))
+                            || (family == DeclId(0x4249_4C54)
+                                && matches!(
+                                    fcu.pool.try_sym_str(fcu::SymId(variant)),
+                                    Some("stack_pool_enter" | "stack_pool_exit")
+                                ));
                         if fam_is_cont {
                             return true;
                         }
@@ -1906,17 +1909,26 @@ impl IirUnit {
                 let vtable_idx = *extra.get(b)?;
                 let by_pointer = *extra.get(b + 1)? != 0;
                 let elen = *extra.get(b + 2)? as usize;
+                let env_end = b + 3 + elen;
                 let env_args = extra
-                    .get(b + 3..b + 3 + elen)?
+                    .get(b + 3..env_end)?
                     .iter()
                     .copied()
                     .map(IirId)
                     .collect();
+                let mlen = *extra.get(env_end)? as usize;
+                let m_start = env_end + 1;
+                let m_end = m_start + mlen;
+                let method_callees = extra.get(m_start..m_end)?.iter().copied().collect();
+                let drop_raw = *extra.get(m_end)?;
+                let drop_glue_idx = drop_raw.checked_sub(1);
                 IirInstView::DynCast {
                     value: IirId(val),
                     vtable_idx,
                     by_pointer,
                     env_args,
+                    method_callees,
+                    drop_glue_idx,
                 }
             }
             IirOp::DynCall => {
@@ -2762,6 +2774,8 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             vtable_idx,
             by_pointer,
             env_args,
+            method_callees,
+            drop_glue_idx,
         } => {
             h.update_u32(value.0);
             h.update_u32(*vtable_idx);
@@ -2770,6 +2784,11 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             for e in env_args {
                 h.update_u32(e.0);
             }
+            h.update_u32(method_callees.len() as u32);
+            for &mc in method_callees {
+                h.update_u32(mc);
+            }
+            h.update_u32(drop_glue_idx.map_or(0, |d| d + 1));
         }
         IirInstView::DynCall {
             receiver,
@@ -3141,7 +3160,58 @@ fn hash_effect_arguments(fcu: &Fcu, args: &[TermId]) -> u64 {
     for &arg in args {
         crate::mono::hash_term_canonical(fcu, arg, &mut digest);
     }
-    u64::from_le_bytes(digest.finalize()[..8].try_into().unwrap())
+    let d = digest.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Deterministic ordered list of runtime dispatchable vtable method declarations
+/// for `interface` (slot 0 of the emitted vtable is reserved for the drop thunk,
+/// and slot `1 + idx` corresponds to `trait_vtable_methods(fcu, interface)[idx]`).
+pub fn trait_vtable_methods(fcu: &Fcu, interface: DeclId) -> SmallVec<[DeclId; 8]> {
+    let mut out = SmallVec::new();
+    let Some(hdr) = fcu.decls.traits.get(interface.0) else {
+        return out;
+    };
+    let members = fcu.pool.extra_slice(hdr.members);
+    let phases = fcu.pool.extra_slice(hdr.member_phases);
+    for (idx, &raw_m) in members.iter().enumerate() {
+        let member = DeclId(raw_m);
+        let Some(meta) = fcu.decls.meta(member) else {
+            continue;
+        };
+        if !matches!(meta.kind, fcu::DeclKind::Method | fcu::DeclKind::Function) {
+            continue;
+        }
+        // `ImplPhase::Comptime` is encoded as `1`.
+        if phases.get(idx).copied() == Some(1)
+            || meta.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+            || meta.flags.contains(fcu::DeclFlags::IS_GENERIC)
+        {
+            continue;
+        }
+        if let Some(sig_data) = fcu.decls.sigs.get(member.0) {
+            let mut fn_ty = sig_data.sig;
+            for _ in 0..4 {
+                match fcu.pool.view(fn_ty) {
+                    semantic_pool::TermData::PureFunction(inner)
+                    | semantic_pool::TermData::UnsafeFunction(inner)
+                    | semantic_pool::TermData::AbiFunction { inner, .. } => fn_ty = inner,
+                    _ => break,
+                }
+            }
+            if let semantic_pool::TermData::Function { params, .. } = fcu.pool.view(fn_ty) {
+                if params.is_empty()
+                    || params
+                        .iter()
+                        .any(|p| p.sort != semantic_pool::Sort::Runtime)
+                {
+                    continue;
+                }
+            }
+        }
+        out.push(member);
+    }
+    out
 }
 
 // Computation.result is a strict subterm in the interned type DAG. Walk

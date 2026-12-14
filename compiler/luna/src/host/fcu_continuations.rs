@@ -33,7 +33,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 10;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 11;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;
@@ -58,28 +58,18 @@ pub enum ContinuationTargetArch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContinuationTargetSpec {
     pub arch: ContinuationTargetArch,
+    pub is_windows: bool,
     pub is_darwin: bool,
     pub is_darwin_or_bsd: bool,
     pub mmap_anon_flags: u64,
-    /// Nominal target page size for planning only. Generated code queries the running OS.
+    /// Nominal target page size for planning only. POSIX code queries the running OS;
+    /// Win64 x86_64 uses the architectural 4 KiB guard page size.
     pub guard_bytes: u64,
 }
 
 impl ContinuationTargetSpec {
     pub fn from_triple(target_triple: &str) -> Result<Self, String> {
         let info = TargetTripleInfo::parse(target_triple);
-        if info.is_windows {
-            return Err(format!(
-                "FCU pooled-stack capturing continuations require POSIX mmap/mprotect and SysV/AAPCS64 ABI; Windows target {target_triple:?} is not yet supported"
-            ));
-        }
-        let is_darwin = target_triple.contains("darwin")
-            || target_triple.contains("macos")
-            || target_triple.contains("ios");
-        let is_darwin_or_bsd = is_darwin
-            || target_triple.contains("freebsd")
-            || target_triple.contains("netbsd")
-            || target_triple.contains("openbsd");
         let arch = match info.arch {
             "x86_64" | "amd64" => ContinuationTargetArch::X86_64,
             "aarch64" | "aarch64_be" | "arm64" => ContinuationTargetArch::AArch64,
@@ -89,6 +79,28 @@ impl ContinuationTargetSpec {
                 ));
             }
         };
+        if info.is_windows {
+            if arch != ContinuationTargetArch::X86_64 {
+                return Err(format!(
+                    "FCU pooled-stack capturing continuations on Windows currently support x86_64 Win64 ABI only, got {target_triple:?}"
+                ));
+            }
+            return Ok(Self {
+                arch,
+                is_windows: true,
+                is_darwin: false,
+                is_darwin_or_bsd: false,
+                mmap_anon_flags: 0,
+                guard_bytes: 4_096,
+            });
+        }
+        let is_darwin = target_triple.contains("darwin")
+            || target_triple.contains("macos")
+            || target_triple.contains("ios");
+        let is_darwin_or_bsd = is_darwin
+            || target_triple.contains("freebsd")
+            || target_triple.contains("netbsd")
+            || target_triple.contains("openbsd");
         // MAP_PRIVATE | MAP_ANONYMOUS: 0x02 | 0x20 = 34 on Linux; 0x02 | 0x1000 = 4098 on Darwin/BSD.
         let mmap_anon_flags = if is_darwin_or_bsd { 4098 } else { 34 };
         // Apple Silicon uses 16 KiB pages; x86_64/Linux uses 4 KiB pages.
@@ -99,6 +111,7 @@ impl ContinuationTargetSpec {
         };
         Ok(Self {
             arch,
+            is_windows: false,
             is_darwin,
             is_darwin_or_bsd,
             mmap_anon_flags,
@@ -107,14 +120,79 @@ impl ContinuationTargetSpec {
     }
 
     pub fn context_switch_asm(self) -> &'static str {
-        match (self.arch, self.is_darwin) {
-            (ContinuationTargetArch::X86_64, false) => X86_64_ELF_CTX_SWITCH_ASM,
-            (ContinuationTargetArch::X86_64, true) => X86_64_MACHO_CTX_SWITCH_ASM,
-            (ContinuationTargetArch::AArch64, false) => AARCH64_ELF_CTX_SWITCH_ASM,
-            (ContinuationTargetArch::AArch64, true) => AARCH64_MACHO_CTX_SWITCH_ASM,
+        match (self.arch, self.is_windows, self.is_darwin) {
+            (ContinuationTargetArch::X86_64, true, _) => X86_64_WIN64_CTX_SWITCH_ASM,
+            (ContinuationTargetArch::X86_64, false, false) => X86_64_ELF_CTX_SWITCH_ASM,
+            (ContinuationTargetArch::X86_64, false, true) => X86_64_MACHO_CTX_SWITCH_ASM,
+            (ContinuationTargetArch::AArch64, _, false) => AARCH64_ELF_CTX_SWITCH_ASM,
+            (ContinuationTargetArch::AArch64, _, true) => AARCH64_MACHO_CTX_SWITCH_ASM,
         }
     }
 }
+
+/// Microsoft x64 (Win64) COFF context-switch and initial trampoline.
+///
+/// Arguments: `rcx = out_save_sp`, `rdx = new_sp`, `r8 = transfer_val`; returns in `rax`.
+/// Preserves all Win64 callee-saved GPRs (`rbp`, `rbx`, `rdi`, `rsi`, `r12`..`r15`),
+/// all 10 callee-saved XMM registers (`xmm6`..`xmm15`), `MXCSR`, and `x87 FCW`.
+const X86_64_WIN64_CTX_SWITCH_ASM: &str = r#"
+.text
+.p2align 4
+.globl flurry_ctx_switch
+flurry_ctx_switch:
+  push %rbp
+  push %rbx
+  push %rdi
+  push %rsi
+  push %r12
+  push %r13
+  push %r14
+  push %r15
+  sub $168, %rsp
+  stmxcsr (%rsp)
+  fnstcw 4(%rsp)
+  movups %xmm6, 8(%rsp)
+  movups %xmm7, 24(%rsp)
+  movups %xmm8, 40(%rsp)
+  movups %xmm9, 56(%rsp)
+  movups %xmm10, 72(%rsp)
+  movups %xmm11, 88(%rsp)
+  movups %xmm12, 104(%rsp)
+  movups %xmm13, 120(%rsp)
+  movups %xmm14, 136(%rsp)
+  movups %xmm15, 152(%rsp)
+  mov %rsp, (%rcx)
+  mov %rdx, %rsp
+  mov %r8, %rax
+  movups 152(%rsp), %xmm15
+  movups 136(%rsp), %xmm14
+  movups 120(%rsp), %xmm13
+  movups 104(%rsp), %xmm12
+  movups 88(%rsp), %xmm11
+  movups 72(%rsp), %xmm10
+  movups 56(%rsp), %xmm9
+  movups 40(%rsp), %xmm8
+  movups 24(%rsp), %xmm7
+  movups 8(%rsp), %xmm6
+  fldcw 4(%rsp)
+  ldmxcsr (%rsp)
+  add $168, %rsp
+  pop %r15
+  pop %r14
+  pop %r13
+  pop %r12
+  pop %rsi
+  pop %rdi
+  pop %rbx
+  pop %rbp
+  ret
+
+.p2align 4
+.globl flurry_ctx_trampoline
+flurry_ctx_trampoline:
+  mov %rax, %rcx
+  jmp *%r12
+"#;
 
 const X86_64_ELF_CTX_SWITCH_ASM: &str = r#"
 .text
@@ -430,16 +508,26 @@ struct RuntimeTypes {
 /// Read-only target constants. Page size is a runtime property.
 struct RuntimeGlobals {
     mmap_anon_flags: LlvmValId,
+}
 
+enum OsMemExterns {
+    Posix {
+        getpagesize_fn: LlvmFnId,
+        mmap_fn: LlvmFnId,
+        mprotect_fn: LlvmFnId,
+        munmap_fn: LlvmFnId,
+    },
+    Win64 {
+        virtual_alloc_fn: LlvmFnId,
+        virtual_protect_fn: LlvmFnId,
+        virtual_free_fn: LlvmFnId,
+    },
 }
 
 struct RuntimeExterns {
-    getpagesize_fn: LlvmFnId,
+    os_mem: OsMemExterns,
     malloc_fn: LlvmFnId,
     free_fn: LlvmFnId,
-    mmap_fn: LlvmFnId,
-    mprotect_fn: LlvmFnId,
-    munmap_fn: LlvmFnId,
     ctx_switch_fn: LlvmFnId,
     ctx_trampoline_fn: LlvmFnId,
 }
@@ -614,12 +702,14 @@ const F_BOUNDARY_NODE: u32 = 27;
 const F_SAVED_DROP_HEAD: u32 = 28;
 
 const F_POOL_VTABLE: u32 = 29;
+
 // Three opaque words owned by the paired Flurry acquire/release callbacks.
 const F_POOL_RECEIPT: u32 = 30;
 
 // A synchronous request borrows its slot from S until the direct switch
 // back. These fields never overlap user suspension or pool state.
 const F_SYNC_GLUE: u32 = 33;
+
 const F_SYNC_SLOT: u32 = 34;
 
 // Continuation status values.
@@ -746,8 +836,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i64_ty,       // 30..32: StackPoolReceipt (LP64 targets only)
                 i64_ty,
                 i64_ty,
-                ptr_ty,       // 33: synchronous Drop glue
-                ptr_ty,       // 34: synchronous Drop slot
+                ptr_ty, // 33: synchronous Drop glue
+                ptr_ty, // 34: synchronous Drop slot
             ],
             packed: false,
         });
@@ -761,26 +851,57 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 i32_ty,
                 flags_c,
             ),
+        };
 
+        let os_mem = if spec.is_windows {
+            OsMemExterns::Win64 {
+                virtual_alloc_fn: sink.declare_external_fn(
+                    "VirtualAlloc",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty, i32_ty, i32_ty],
+                    ptr_ty,
+                ),
+                virtual_protect_fn: sink.declare_external_fn(
+                    "VirtualProtect",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty, i32_ty, ptr_ty],
+                    i32_ty,
+                ),
+                virtual_free_fn: sink.declare_external_fn(
+                    "VirtualFree",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty, i32_ty],
+                    i32_ty,
+                ),
+            }
+        } else {
+            OsMemExterns::Posix {
+                getpagesize_fn: sink.declare_external_fn("getpagesize", CallConv::C, &[], i32_ty),
+                mmap_fn: sink.declare_external_fn(
+                    "mmap",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty, i32_ty, i32_ty, i32_ty, i64_ty],
+                    ptr_ty,
+                ),
+                mprotect_fn: sink.declare_external_fn(
+                    "mprotect",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty, i32_ty],
+                    i32_ty,
+                ),
+                munmap_fn: sink.declare_external_fn(
+                    "munmap",
+                    CallConv::C,
+                    &[ptr_ty, i64_ty],
+                    i32_ty,
+                ),
+            }
         };
 
         let ext = RuntimeExterns {
-            getpagesize_fn: sink.declare_external_fn("getpagesize", CallConv::C, &[], i32_ty),
+            os_mem,
             malloc_fn: sink.declare_external_fn("malloc", CallConv::C, &[i64_ty], ptr_ty),
             free_fn: sink.declare_external_fn("free", CallConv::C, &[ptr_ty], void_ty),
-            mmap_fn: sink.declare_external_fn(
-                "mmap",
-                CallConv::C,
-                &[ptr_ty, i64_ty, i32_ty, i32_ty, i32_ty, i64_ty],
-                ptr_ty,
-            ),
-            mprotect_fn: sink.declare_external_fn(
-                "mprotect",
-                CallConv::C,
-                &[ptr_ty, i64_ty, i32_ty],
-                i32_ty,
-            ),
-            munmap_fn: sink.declare_external_fn("munmap", CallConv::C, &[ptr_ty, i64_ty], i32_ty),
             ctx_switch_fn: sink.declare_external_fn(
                 "flurry_ctx_switch",
                 CallConv::C,
@@ -1195,9 +1316,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let total = self
                 .sink
                 .build_int_binop(IntegerOp::Add, std_sz, guard, "tot");
-            let _ = self
-                .sink
-                .build_call(self.ext.munmap_fn, &[raw, total], self.t.i32_ty, "u");
+            self.emit_os_stack_unmap(raw, total);
             self.sink.build_br(loop_bb);
 
             self.sink.position_at_end(done_bb);
@@ -1393,11 +1512,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let acur_nn = self.sink.build_icmp(LlvmCmpPred::Ne, acur, null_p, "ann");
             let not_stop = self.sink.build_icmp(LlvmCmpPred::Ne, acur, stop_v, "nst");
             let keep_go = self.sink.build_and(acur_nn, not_stop, "keep");
-            self.sink.build_cond_br(keep_go, anc_ev_check_bb, anc_next_bb);
+            self.sink
+                .build_cond_br(keep_go, anc_ev_check_bb, anc_next_bb);
 
             self.sink.position_at_end(anc_ev_check_bb);
             let adis_p = self.ev_field(acur, E_DISABLED, "adis_p");
-            let adis = self.sink.build_load_aligned(self.t.i8_ty, adis_p, 1, "adis");
+            let adis = self
+                .sink
+                .build_load_aligned(self.t.i8_ty, adis_p, 1, "adis");
             let aen = self.sink.build_icmp(LlvmCmpPred::Eq, adis, z8, "aen");
             let akey_p = self.ev_field(acur, E_OP_KEY, "akey_p");
             let ak = self.sink.build_load_aligned(self.t.i64_ty, akey_p, 8, "ak");
@@ -1482,17 +1604,13 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 .sink
                 .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
             let act_p = self.ctx_field(root, C_ACTIVE_CONT, "act_p");
-            let act = self
-                .sink
-                .build_load_aligned(self.t.ptr_ty, act_p, 8, "act");
+            let act = self.sink.build_load_aligned(self.t.ptr_ty, act_p, 8, "act");
             let act_nn = self.sink.build_icmp(LlvmCmpPred::Ne, act, null_p, "ann");
             self.sink.build_cond_br(act_nn, has_act_bb, empty_bb);
 
             self.sink.position_at_end(has_act_bb);
             let ev_p = self.ctx_field(root, C_EV_HEAD, "ev_p");
-            let ev_h = self
-                .sink
-                .build_load_aligned(self.t.ptr_ty, ev_p, 8, "ev_h");
+            let ev_h = self.sink.build_load_aligned(self.t.ptr_ty, ev_p, 8, "ev_h");
             let tail_p = self.cont_field(act, F_EV_TAIL, "tail_p");
             let ev_t = self
                 .sink
@@ -1703,7 +1821,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             self.sink.build_store_aligned(kind_cb, d4, 4);
             self.sink.build_store_aligned(node, dh_p, 8);
             let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
-            let d_old = self.sink.build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
+            let d_old = self
+                .sink
+                .build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
             let one64 = self.sink.const_int(self.t.i64_ty, 1, false);
             let d_new = self
                 .sink
@@ -1737,7 +1857,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let dh_p = self.ctx_field(root, C_DROP_HEAD, "dh_p");
             self.sink.build_store_aligned(prev, dh_p, 8);
             let cd_p = self.ctx_field(root, C_C_FRAME_DEPTH, "cd_p");
-            let d_old = self.sink.build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
+            let d_old = self
+                .sink
+                .build_load_aligned(self.t.i64_ty, cd_p, 8, "d_old");
             let neg1 = self.sink.const_int(self.t.i64_ty, (-1i64) as u64, true);
             let d_new = self
                 .sink
@@ -1782,7 +1904,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let cur = self
                 .sink
                 .build_load_aligned(self.t.ptr_ty, cur_slot, 8, "cur");
-            let is_null = self.sink.build_icmp(LlvmCmpPred::Eq, cur, null_p, "is_null");
+            let is_null = self
+                .sink
+                .build_icmp(LlvmCmpPred::Eq, cur, null_p, "is_null");
             let at_stop = self
                 .sink
                 .build_icmp(LlvmCmpPred::Eq, cur, stop_boundary, "at_stop");
@@ -1817,22 +1941,23 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             let inner_cont = self
                 .sink
                 .build_load_aligned(self.t.ptr_ty, d2_b, 8, "inner_cont");
-            let _ = self.sink.build_call(
-                self.fns.cont_free,
-                &[inner_cont, root],
-                self.t.void_ty,
-                "",
-            );
+            let _ =
+                self.sink
+                    .build_call(self.fns.cont_free, &[inner_cont, root], self.t.void_ty, "");
             self.sink.build_br(advance_bb);
 
             self.sink.position_at_end(normal_bb);
             let d3 = self.drop_field(cur, D_LIVE_STATE, "d_ls");
             let live_state = self.sink.build_load_aligned(self.t.i32_ty, d3, 4, "ls");
             let z32 = self.sink.const_int(self.t.i32_ty, 0, false);
-            let has_live = self.sink.build_icmp(LlvmCmpPred::Ne, live_state, z32, "has_ls");
+            let has_live = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, live_state, z32, "has_ls");
             let d1 = self.drop_field(cur, D_THUNK, "d_thunk");
             let thunk = self.sink.build_load_aligned(self.t.ptr_ty, d1, 8, "thunk");
-            let has_thunk = self.sink.build_icmp(LlvmCmpPred::Ne, thunk, null_p, "has_th");
+            let has_thunk = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, thunk, null_p, "has_th");
             let do_call = self.sink.build_and(has_live, has_thunk, "do_call");
             self.sink.build_cond_br(do_call, invoke_bb, advance_bb);
 
@@ -1886,7 +2011,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 .sink
                 .build_call(self.fns.ctx_root, &[ctx], self.t.ptr_ty, "root");
             let sf_p = self.ctx_field(root, C_STATE_FLAGS, "sf_p");
-            let flags = self.sink.build_load_aligned(self.t.i32_ty, sf_p, 4, "flags");
+            let flags = self
+                .sink
+                .build_load_aligned(self.t.i32_ty, sf_p, 4, "flags");
             let bit_ab = self
                 .sink
                 .const_int(self.t.i32_ty, STATE_UNWINDING_ABORT, false);
@@ -1979,9 +2106,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 self.t.void_ty,
                 "",
             );
-            let clear_mask = self
-                .sink
-                .const_int(self.t.i32_ty, (!(STATE_UNWINDING_ABORT as u32)) as u64, false);
+            let clear_mask = self.sink.const_int(
+                self.t.i32_ty,
+                (!(STATE_UNWINDING_ABORT as u32)) as u64,
+                false,
+            );
             let after_flags = self.sink.build_load_aligned(self.t.i32_ty, sf_p, 4, "af");
             let cleared = self.sink.build_and(after_flags, clear_mask, "cleared");
             self.sink.build_store_aligned(cleared, sf_p, 4);
@@ -1993,15 +2122,46 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     // ── 2. Target Initial Frame Layout ───────────────────────────────────────
 
     fn stack_guard_bytes(&mut self) -> LlvmValId {
-        let page = self
-            .sink
-            .build_call(self.ext.getpagesize_fn, &[], self.t.i32_ty, "page_size");
-        self.sink.build_conv(
-            body_ir::UnaryConvOp::PrimitiveConvert,
-            page,
-            self.t.i64_ty,
-            "guard",
-        )
+        match self.ext.os_mem {
+            OsMemExterns::Posix { getpagesize_fn, .. } => {
+                let page = self
+                    .sink
+                    .build_call(getpagesize_fn, &[], self.t.i32_ty, "page_size");
+                self.sink.build_conv(
+                    body_ir::UnaryConvOp::PrimitiveConvert,
+                    page,
+                    self.t.i64_ty,
+                    "guard",
+                )
+            }
+            OsMemExterns::Win64 { .. } => {
+                self.sink
+                    .const_int(self.t.i64_ty, self.spec.guard_bytes, false)
+            }
+        }
+    }
+
+    fn emit_os_stack_unmap(&mut self, raw: LlvmValId, total: LlvmValId) {
+        match self.ext.os_mem {
+            OsMemExterns::Posix { munmap_fn, .. } => {
+                let _ = self
+                    .sink
+                    .build_call(munmap_fn, &[raw, total], self.t.i32_ty, "u_unmap");
+            }
+            OsMemExterns::Win64 {
+                virtual_free_fn, ..
+            } => {
+                // VirtualFree(raw, 0, MEM_RELEASE = 0x8000)
+                let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
+                let mem_release = self.sink.const_int(self.t.i32_ty, 0x8000, false);
+                let _ = self.sink.build_call(
+                    virtual_free_fn,
+                    &[raw, zero64, mem_release],
+                    self.t.i32_ty,
+                    "u_vfree",
+                );
+            }
+        }
     }
 
     // Work in unsigned integers until both ends of the interval are checked.
@@ -2044,11 +2204,17 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let bytes = self.sink.fn_param(f, 1);
         let entry_target = self.sink.fn_param(f, 2);
 
-        let layout = match self.spec.arch {
-            ContinuationTargetArch::X86_64 => fcu::ContinuationStackLayout::X86_64,
-            ContinuationTargetArch::AArch64 => fcu::ContinuationStackLayout::AARCH64,
+        let frame_bytes: u64 = match (self.spec.arch, self.spec.is_windows) {
+            // Win64 x86_64 initial frame: 280 bytes (8B MXCSR/FCW + 160B XMM6..XMM15 +
+            // 64B 8 GPRs + 8B trampoline ret + 8B dummy ret + 32B Win64 shadow/home space).
+            (ContinuationTargetArch::X86_64, true) => 280,
+            (ContinuationTargetArch::X86_64, false) => {
+                u64::from(fcu::ContinuationStackLayout::X86_64.initial_image_bytes)
+            }
+            (ContinuationTargetArch::AArch64, _) => {
+                u64::from(fcu::ContinuationStackLayout::AARCH64.initial_image_bytes)
+            }
         };
-        let frame_bytes = u64::from(layout.initial_image_bytes);
         let frame_sz = self.sink.const_int(self.t.i64_ty, frame_bytes, false);
         let (top_i, fits) = self.stack_window(base, bytes, frame_sz);
         let write = self.sink.append_block(f, "write_frame");
@@ -2060,8 +2226,47 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.position_at_end(write);
         let tramp_ptr = self.sink.fn_ptr_val(self.ext.ctx_trampoline_fn);
 
-        match self.spec.arch {
-            ContinuationTargetArch::X86_64 => {
+        match (self.spec.arch, self.spec.is_windows) {
+            (ContinuationTargetArch::X86_64, true) => {
+                // Win64 x86_64 frame: 280 bytes (35 x 8-byte slots):
+                // [0..4): MXCSR = 0x1F80, [4..6): x87 FCW = 0x037F, [6..8): 0
+                // [8..168): xmm6..xmm15 = 0 (slots 1..21)
+                // [168..232): r15, r14, r13, r12=entry_target (slot 24), rsi, rdi, rbx, rbp
+                // [232..240): ret addr = flurry_ctx_trampoline (slot 29)
+                // [240..248): dummy ret addr = null (slot 30, ensures rsp % 16 == 8)
+                // [248..280): 32-byte Win64 home/shadow space (slots 31..35)
+                let sp_i = self
+                    .sink
+                    .build_int_binop(IntegerOp::Subtract, top_i, frame_sz, "sp_i");
+                let sp = self.sink.build_int_to_ptr(sp_i, self.t.ptr_ty, "sp");
+
+                let mxcsr = self.sink.const_int(self.t.i32_ty, 0x1F80, false);
+                self.sink.build_store_aligned(mxcsr, sp, 4);
+
+                let off4 = self.sink.const_int(self.t.i64_ty, 4, false);
+                let fcw_p = self.sink.build_gep(self.t.i8_ty, sp, &[off4], "fcw_p");
+                let fcw = self.sink.const_int(self.t.i16_ty, 0x037F, false);
+                self.sink.build_store_aligned(fcw, fcw_p, 2);
+
+                let off6 = self.sink.const_int(self.t.i64_ty, 6, false);
+                let pad_p = self.sink.build_gep(self.t.i8_ty, sp, &[off6], "pad_p");
+                let zero16 = self.sink.const_int(self.t.i16_ty, 0, false);
+                self.sink.build_store_aligned(zero16, pad_p, 2);
+
+                let null_p = self.sink.const_null(self.t.ptr_ty);
+                for slot_idx in 1u64..35 {
+                    let val = match slot_idx {
+                        24 => entry_target,
+                        29 => tramp_ptr,
+                        _ => null_p,
+                    };
+                    let idx_v = self.sink.const_int(self.t.i64_ty, slot_idx, false);
+                    let p = self.sink.build_gep(self.t.ptr_ty, sp, &[idx_v], "slot");
+                    self.sink.build_store_aligned(val, p, 8);
+                }
+                self.sink.build_ret(sp);
+            }
+            (ContinuationTargetArch::X86_64, false) => {
                 // SysV x86_64 frame: 72 bytes (9 slots):
                 // [0..4): MXCSR = 0x1F80 (8064), [4..6): x87 FCW = 0x037F (895), [6..8): 0
                 // [8..56): r15, r14, r13, r12=entry_target, rbx, rbp
@@ -2102,7 +2307,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
                 }
                 self.sink.build_ret(sp);
             }
-            ContinuationTargetArch::AArch64 => {
+            (ContinuationTargetArch::AArch64, _) => {
                 // AAPCS64 frame: 176 bytes (16-byte aligned):
                 // [0]: x19 = entry_target, [88]: x30 = flurry_ctx_trampoline, [160]: fpcr = 0.
                 let sp_i = self
@@ -2228,58 +2433,100 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_store_aligned(std_sz, out_bytes, 8);
         self.sink.build_ret(head);
 
-        // Fresh mmap + mprotect(PROT_NONE) guard page
+        // Fresh OS stack allocation + guard page (`mmap`/`mprotect` on POSIX,
+        // `VirtualAlloc`/`VirtualProtect` on Win64).
         self.sink.position_at_end(alloc_bb);
         let guard = self.stack_guard_bytes();
-        let flags = self
-            .sink
-            .build_load_aligned(self.t.i32_ty, self.g.mmap_anon_flags, 4, "flags");
         let total = self
             .sink
             .build_int_binop(IntegerOp::Add, size, guard, "total");
-        let fits = self.sink.build_icmp(LlvmCmpPred::Ugt, total, size, "mapping_fits");
+        let fits = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ugt, total, size, "mapping_fits");
         let mmap_bb = self.sink.append_block(f, "map_stack");
         self.sink.build_cond_br(fits, mmap_bb, oom_bb);
         self.sink.position_at_end(mmap_bb);
-        let prot_rw = self.sink.const_int(self.t.i32_ty, 3, false);
-        let neg_one32 = self.sink.const_int(self.t.i32_ty, (-1i32) as u64, true);
-        let raw = self.sink.build_call(
-            self.ext.mmap_fn,
-            &[null_p, total, prot_rw, flags, neg_one32, zero64],
-            self.t.ptr_ty,
-            "raw",
-        );
-        let neg_one64 = self.sink.const_int(self.t.i64_ty, (-1i64) as u64, true);
-        let map_failed = self
-            .sink
-            .build_int_to_ptr(neg_one64, self.t.ptr_ty, "map_failed");
-        let is_failed = self
-            .sink
-            .build_icmp(LlvmCmpPred::Eq, raw, map_failed, "is_failed");
-        let is_null = self
-            .sink
-            .build_icmp(LlvmCmpPred::Eq, raw, null_p, "is_null");
-        let bad_map = self.sink.build_or(is_failed, is_null, "bad_map");
-        self.sink.build_cond_br(bad_map, oom_bb, protect_bb);
+        let raw = match self.ext.os_mem {
+            OsMemExterns::Posix { mmap_fn, .. } => {
+                let flags =
+                    self.sink
+                        .build_load_aligned(self.t.i32_ty, self.g.mmap_anon_flags, 4, "flags");
+                let prot_rw = self.sink.const_int(self.t.i32_ty, 3, false);
+                let neg_one32 = self.sink.const_int(self.t.i32_ty, (-1i32) as u64, true);
+                let raw = self.sink.build_call(
+                    mmap_fn,
+                    &[null_p, total, prot_rw, flags, neg_one32, zero64],
+                    self.t.ptr_ty,
+                    "raw",
+                );
+                let neg_one64 = self.sink.const_int(self.t.i64_ty, (-1i64) as u64, true);
+                let map_failed = self
+                    .sink
+                    .build_int_to_ptr(neg_one64, self.t.ptr_ty, "map_failed");
+                let is_failed = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Eq, raw, map_failed, "is_failed");
+                let is_null = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Eq, raw, null_p, "is_null");
+                let bad_map = self.sink.build_or(is_failed, is_null, "bad_map");
+                self.sink.build_cond_br(bad_map, oom_bb, protect_bb);
+                raw
+            }
+            OsMemExterns::Win64 {
+                virtual_alloc_fn, ..
+            } => {
+                // VirtualAlloc(NULL, total, MEM_COMMIT | MEM_RESERVE (0x3000), PAGE_READWRITE (0x04))
+                let alloc_ty = self.sink.const_int(self.t.i32_ty, 0x3000, false);
+                let page_rw = self.sink.const_int(self.t.i32_ty, 0x04, false);
+                let raw = self.sink.build_call(
+                    virtual_alloc_fn,
+                    &[null_p, total, alloc_ty, page_rw],
+                    self.t.ptr_ty,
+                    "raw",
+                );
+                let is_null = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Eq, raw, null_p, "is_null");
+                self.sink.build_cond_br(is_null, oom_bb, protect_bb);
+                raw
+            }
+        };
 
         self.sink.position_at_end(protect_bb);
-        let prot_none = self.sink.const_int(self.t.i32_ty, 0, false);
-        let mp_rc = self.sink.build_call(
-            self.ext.mprotect_fn,
-            &[raw, guard, prot_none],
-            self.t.i32_ty,
-            "mp_rc",
-        );
         let zero32 = self.sink.const_int(self.t.i32_ty, 0, false);
-        let mp_ok = self
-            .sink
-            .build_icmp(LlvmCmpPred::Eq, mp_rc, zero32, "mp_ok");
+        let mp_ok = match self.ext.os_mem {
+            OsMemExterns::Posix { mprotect_fn, .. } => {
+                let prot_none = self.sink.const_int(self.t.i32_ty, 0, false);
+                let mp_rc = self.sink.build_call(
+                    mprotect_fn,
+                    &[raw, guard, prot_none],
+                    self.t.i32_ty,
+                    "mp_rc",
+                );
+                self.sink
+                    .build_icmp(LlvmCmpPred::Eq, mp_rc, zero32, "mp_ok")
+            }
+            OsMemExterns::Win64 {
+                virtual_protect_fn, ..
+            } => {
+                // VirtualProtect(raw, guard, PAGE_NOACCESS (0x01), &old_prot) != 0
+                let old_prot = self.sink.build_alloca(self.t.i32_ty, "old_prot");
+                let page_noaccess = self.sink.const_int(self.t.i32_ty, 0x01, false);
+                let vp_rc = self.sink.build_call(
+                    virtual_protect_fn,
+                    &[raw, guard, page_noaccess, old_prot],
+                    self.t.i32_ty,
+                    "vp_rc",
+                );
+                self.sink
+                    .build_icmp(LlvmCmpPred::Ne, vp_rc, zero32, "vp_ok")
+            }
+        };
         self.sink.build_cond_br(mp_ok, done_bb, unmap_fail_bb);
 
         self.sink.position_at_end(unmap_fail_bb);
-        let _ = self
-            .sink
-            .build_call(self.ext.munmap_fn, &[raw, total], self.t.i32_ty, "u_unmap");
+        self.emit_os_stack_unmap(raw, total);
         self.sink.build_br(oom_bb);
 
         self.sink.position_at_end(done_bb);
@@ -2398,9 +2645,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let total = self
             .sink
             .build_int_binop(IntegerOp::Add, bytes, guard, "total");
-        let _ = self
-            .sink
-            .build_call(self.ext.munmap_fn, &[raw, total], self.t.i32_ty, "u_unmap");
+        self.emit_os_stack_unmap(raw, total);
         self.sink.build_ret_void();
 
         self.sink.position_at_end(ret_bb);
@@ -2784,8 +3029,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_icmp(LlvmCmpPred::Eq, cur_n, zero64, "cur_is_raw");
         let check_owns_bb = self.sink.append_block(f, "check_owns");
-        self.sink
-            .build_cond_br(cur_is_raw, save_bb, check_owns_bb);
+        self.sink.build_cond_br(cur_is_raw, save_bb, check_owns_bb);
 
         self.sink.position_at_end(check_owns_bb);
         let owns = self.sink.build_call(
@@ -2822,7 +3066,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let cf_p = self.cont_field(cont, F_CROSSED_C, "cf_p");
         let one8 = self.sink.const_int(self.t.i8_ty, 1, false);
         let no_c = self.sink.const_int(self.t.i8_ty, 0, false);
-        let crossing = self.sink.build_select(crossed, one8, no_c, "saved_crossing");
+        let crossing = self
+            .sink
+            .build_select(crossed, one8, no_c, "saved_crossing");
         self.sink.build_store_aligned(crossing, cf_p, 1);
         let status_p = self.cont_field(cont, F_STATUS, "status_p");
         let st_susp = self.sink.const_int(self.t.i32_ty, STATUS_SUSPENDED, false);
@@ -2963,8 +3209,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.position_at_end(slot);
         let callback = self.pool_word(pool, 1);
         let ctx = self.pool_word(pool, 2);
-        self.sink
-            .build_indirect_call(callback, &[ctx, base, bytes, receipt_ptr], self.t.void_ty, "");
+        self.sink.build_indirect_call(
+            callback,
+            &[ctx, base, bytes, receipt_ptr],
+            self.t.void_ty,
+            "",
+        );
         self.sink.build_br(released);
         self.sink.position_at_end(released);
     }
@@ -3046,9 +3296,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let rel_bb = self.sink.append_block(f, "do_release");
         self.sink.build_cond_br(has_pool, cp_pool_bb, rel_bb);
         self.sink.position_at_end(cp_pool_bb);
-        let pv = self
-            .sink
-            .build_load_aligned(self.t.pool_ty, pool, 8, "pv");
+        let pv = self.sink.build_load_aligned(self.t.pool_ty, pool, 8, "pv");
         self.sink.build_store_aligned(pv, tmp_pool, 8);
         self.sink.build_br(rel_bb);
         self.sink.position_at_end(rel_bb);
@@ -3334,9 +3582,11 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let sf_cur = self
             .sink
             .build_load_aligned(self.t.i32_ty, sf_p, 4, "sf_cur");
-        let clear_ab = self
-            .sink
-            .const_int(self.t.i32_ty, (!(STATE_UNWINDING_ABORT as u32)) as u64, false);
+        let clear_ab = self.sink.const_int(
+            self.t.i32_ty,
+            (!(STATE_UNWINDING_ABORT as u32)) as u64,
+            false,
+        );
         let sf_next = self.sink.build_and(sf_cur, clear_ab, "sf_next");
         self.sink.build_store_aligned(sf_next, sf_p, 4);
         self.sink.build_br(cleanup_bb);
@@ -3417,7 +3667,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let true1 = self.sink.const_int(self.t.i1_ty, 1, false);
         self.sink.build_store_aligned(null_p, cont_slot, 8);
         self.sink.build_store_aligned(null_p, b_storage_slot, 8);
-        self.sink.build_store_aligned(false1, heap_allocated_slot, 1);
+        self.sink
+            .build_store_aligned(false1, heap_allocated_slot, 1);
         self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
 
         // Acquire the continuation stack slot FIRST so `%flurry.cont` and `F_B_STORAGE`
@@ -3486,29 +3737,29 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_int_binop(IntegerOp::Add, b_bytes, c15, "b_p15");
         let b_sz_al = self.sink.build_and(b_p15, mask16, "b_al");
-        let meta_bytes = self
-            .sink
-            .build_int_binop(IntegerOp::Add, cont_sz_al, b_sz_al, "meta_bytes");
-        let base_i = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
-        let usable_total = self
-            .sink
-            .build_int_binop(IntegerOp::Subtract, top_i, base_i, "usable_total");
-        let min_stk = self.sink.const_int(self.t.i64_ty, 256, false);
-        let req_gt_min =
+        let meta_bytes =
             self.sink
-                .build_icmp(LlvmCmpPred::Ugt, requested_stack_bytes, min_stk, "req_gt_min");
+                .build_int_binop(IntegerOp::Add, cont_sz_al, b_sz_al, "meta_bytes");
+        let base_i = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
+        let usable_total =
+            self.sink
+                .build_int_binop(IntegerOp::Subtract, top_i, base_i, "usable_total");
+        let min_stk = self.sink.const_int(self.t.i64_ty, 256, false);
+        let req_gt_min = self.sink.build_icmp(
+            LlvmCmpPred::Ugt,
+            requested_stack_bytes,
+            min_stk,
+            "req_gt_min",
+        );
         let min_needed_stk =
             self.sink
                 .build_select(req_gt_min, requested_stack_bytes, min_stk, "min_needed_stk");
-        let total_needed = self.sink.build_int_binop(
-            IntegerOp::Add,
-            meta_bytes,
-            min_needed_stk,
-            "total_needed",
-        );
-        let no_wrap =
+        let total_needed =
             self.sink
-                .build_icmp(LlvmCmpPred::Uge, total_needed, meta_bytes, "no_wrap");
+                .build_int_binop(IntegerOp::Add, meta_bytes, min_needed_stk, "total_needed");
+        let no_wrap = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, total_needed, meta_bytes, "no_wrap");
         let fits_embed =
             self.sink
                 .build_icmp(LlvmCmpPred::Uge, usable_total, total_needed, "fits_embed");
@@ -3517,9 +3768,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         // Fast path: embed `%flurry.cont` and `F_B_STORAGE` directly at the top of the stack slot!
         self.sink.position_at_end(embed_bb);
-        let emb_cont_i = self
-            .sink
-            .build_int_binop(IntegerOp::Subtract, top_i, cont_sz_al, "emb_cont_i");
+        let emb_cont_i =
+            self.sink
+                .build_int_binop(IntegerOp::Subtract, top_i, cont_sz_al, "emb_cont_i");
         let emb_cont = self
             .sink
             .build_int_to_ptr(emb_cont_i, self.t.ptr_ty, "emb_cont");
@@ -3532,24 +3783,23 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let b_nz_e = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz_e");
-        let emb_b = self
-            .sink
-            .build_select(b_nz_e, emb_b_raw, null_p, "emb_b");
-        let emb_frame_bytes = self
-            .sink
-            .build_int_binop(IntegerOp::Subtract, usable_total, meta_bytes, "emb_frame_b");
+        let emb_b = self.sink.build_select(b_nz_e, emb_b_raw, null_p, "emb_b");
+        let emb_frame_bytes =
+            self.sink
+                .build_int_binop(IntegerOp::Subtract, usable_total, meta_bytes, "emb_frame_b");
         self.sink.build_store_aligned(emb_cont, cont_slot, 8);
         self.sink.build_store_aligned(emb_b, b_storage_slot, 8);
         self.sink
             .build_store_aligned(emb_frame_bytes, frame_bytes_slot, 8);
-        self.sink.build_store_aligned(false1, heap_allocated_slot, 1);
+        self.sink
+            .build_store_aligned(false1, heap_allocated_slot, 1);
         self.sink.build_br(frame_bb);
 
         // Fallback path: stack slot is too tight for embedded metadata; use heap `malloc`.
         self.sink.position_at_end(heap_bb);
-        let heap_cont = self
-            .sink
-            .build_call(self.ext.malloc_fn, &[cont_sz], self.t.ptr_ty, "heap_cont");
+        let heap_cont =
+            self.sink
+                .build_call(self.ext.malloc_fn, &[cont_sz], self.t.ptr_ty, "heap_cont");
         self.sink.build_store_aligned(heap_cont, cont_slot, 8);
         self.sink
             .build_store_aligned(actual_bytes, frame_bytes_slot, 8);
@@ -3564,8 +3814,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let b_nz = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz");
-        self.sink
-            .build_cond_br(b_nz, heap_alloc_b_bb, heap_no_b_bb);
+        self.sink.build_cond_br(b_nz, heap_alloc_b_bb, heap_no_b_bb);
 
         self.sink.position_at_end(heap_alloc_b_bb);
         let b_mem = self
@@ -3580,9 +3829,9 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_br(frame_bb);
 
         self.sink.position_at_end(frame_bb);
-        let frame_bytes = self
-            .sink
-            .build_load_aligned(self.t.i64_ty, frame_bytes_slot, 8, "frame_bytes");
+        let frame_bytes =
+            self.sink
+                .build_load_aligned(self.t.i64_ty, frame_bytes_slot, 8, "frame_bytes");
         let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
         let init_sp = self.sink.build_call(
             self.fns.init_frame,
@@ -3601,11 +3850,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "oom_b");
         self.release_acquired_stack(f, root, tmp_receipt, pool, base, oom_bytes);
-        let was_heap = self
-            .sink
-            .build_load_aligned(self.t.i1_ty, heap_allocated_slot, 1, "was_heap");
-        self.sink
-            .build_cond_br(was_heap, oom_free_b_bb, oom_ret_bb);
+        let was_heap =
+            self.sink
+                .build_load_aligned(self.t.i1_ty, heap_allocated_slot, 1, "was_heap");
+        self.sink.build_cond_br(was_heap, oom_free_b_bb, oom_ret_bb);
 
         self.sink.position_at_end(oom_free_b_bb);
         let oom_b = self
@@ -3631,8 +3879,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_icmp(LlvmCmpPred::Ne, oom_c, null_p, "oom_c_nn");
         let do_free_c_bb = self.sink.append_block(f, "do_oom_free_c");
-        self.sink
-            .build_cond_br(oom_c_nn, do_free_c_bb, oom_ret_bb);
+        self.sink.build_cond_br(oom_c_nn, do_free_c_bb, oom_ret_bb);
         self.sink.position_at_end(do_free_c_bb);
         let _ = self
             .sink
@@ -4179,12 +4426,31 @@ mod tests {
     use fcu_iir::RecordingLlvmSink;
 
     #[test]
-    fn target_spec_rejects_windows_and_selects_os_flags_and_asm() {
-        let win_err = ContinuationTargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap_err();
-        assert!(win_err.contains("Windows"), "unexpected error: {win_err}");
+    fn target_spec_selects_posix_and_win64_os_flags_and_asm() {
+        let win64 = ContinuationTargetSpec::from_triple("x86_64-pc-windows-msvc").unwrap();
+        assert_eq!(win64.arch, ContinuationTargetArch::X86_64);
+        assert!(win64.is_windows);
+        assert_eq!(win64.guard_bytes, 4096);
+        assert!(win64.context_switch_asm().contains("movups %xmm6, 8(%rsp)"));
+        assert!(
+            win64
+                .context_switch_asm()
+                .contains("movups %xmm15, 152(%rsp)")
+        );
+        assert!(win64.context_switch_asm().contains("mov %rsp, (%rcx)"));
+        assert!(win64.context_switch_asm().contains("mov %rax, %rcx"));
+        assert!(!win64.context_switch_asm().contains(".type"));
+
+        let win_arm64_err =
+            ContinuationTargetSpec::from_triple("aarch64-pc-windows-msvc").unwrap_err();
+        assert!(
+            win_arm64_err.contains("Windows"),
+            "unexpected error: {win_arm64_err}"
+        );
 
         let linux_x64 = ContinuationTargetSpec::from_triple("x86_64-pc-linux-gnu").unwrap();
         assert_eq!(linux_x64.arch, ContinuationTargetArch::X86_64);
+        assert!(!linux_x64.is_windows);
         assert_eq!(linux_x64.mmap_anon_flags, 34);
         assert_eq!(linux_x64.guard_bytes, 4096);
         assert!(linux_x64.context_switch_asm().contains("stmxcsr (%rsp)"));
@@ -4197,6 +4463,7 @@ mod tests {
 
         let darwin_arm64 = ContinuationTargetSpec::from_triple("aarch64-apple-darwin").unwrap();
         assert_eq!(darwin_arm64.arch, ContinuationTargetArch::AArch64);
+        assert!(!darwin_arm64.is_windows);
         assert_eq!(darwin_arm64.mmap_anon_flags, 4098);
         assert_eq!(darwin_arm64.guard_bytes, 16_384);
         assert!(darwin_arm64.context_switch_asm().contains("mrs x3, fpcr"));
@@ -4205,6 +4472,22 @@ mod tests {
                 .context_switch_asm()
                 .contains(".globl _flurry_ctx_switch")
         );
+    }
+
+    #[test]
+    fn runtime_emits_win64_symbols_with_virtual_alloc_and_no_posix_externs() {
+        let mut sink = RecordingLlvmSink::new();
+        emit_continuation_runtime_into_sink(&mut sink, "x86_64-pc-windows-msvc").unwrap();
+        assert!(sink.module_ended);
+        assert_eq!(sink.module_inline_asm.len(), 1);
+        assert!(sink.module_inline_asm[0].contains("movups %xmm15, 152(%rsp)"));
+        assert!(sink.find_fn("VirtualAlloc").is_some());
+        assert!(sink.find_fn("VirtualProtect").is_some());
+        assert!(sink.find_fn("VirtualFree").is_some());
+        assert!(sink.find_fn("mmap").is_none());
+        assert!(sink.find_fn("mprotect").is_none());
+        assert!(sink.find_fn("munmap").is_none());
+        assert!(sink.find_fn("getpagesize").is_none());
     }
 
     #[test]

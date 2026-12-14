@@ -88,7 +88,7 @@ impl View {
                 return;
             }
             for b in name.bytes() {
-                write!(self.buf, "{b:02x}").unwrap();
+                let _ = write!(self.buf, "{b:02x}");
             }
         }
     }

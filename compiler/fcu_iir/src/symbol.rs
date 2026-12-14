@@ -15,7 +15,6 @@ fn empty(tag: &str) -> Digest {
 fn target(fcu: &Fcu) -> Digest {
     let triple = fcu.cold_meta.link_target.clone().unwrap_or_else(|| {
         let abi = match fcu.target_os.as_str() {
-            "linux" if cfg!(target_env = "musl") => "linux-musl",
             "linux" => "linux-gnu",
             other => other,
         };
@@ -213,7 +212,9 @@ fn parts(fcu: &Fcu, d: DeclId, view: &mut View) -> Vec<Digest> {
         cur = meta.parent.get();
     }
     for parent in parents.into_iter().rev() {
-        let meta = fcu.decls.meta(parent).unwrap();
+        let Some(meta) = fcu.decls.meta(parent) else {
+            continue;
+        };
         let name = fcu.pool.sym_str(meta.name);
         match meta.kind {
             DeclKind::Impl => {
@@ -312,17 +313,17 @@ fn preview(fcu: &Fcu, args: &[TermId], v: &mut View) {
                             }
                             _ => v.push("x"),
                         },
-                        TermData::Nominal { decl, .. }
-                        | TermData::NormalForm { head: decl, .. }
-                            if fcu.decls.meta(decl).is_some() =>
-                        {
-                            v.push("d");
-                            parts(fcu, decl, v);
-                            v.segment('N', fcu.pool.sym_str(fcu.decls.meta(decl).unwrap().name));
-                            match fcu.pool.view(t) {
-                                TermData::Nominal { args, .. }
-                                | TermData::NormalForm { args, .. } => preview(fcu, &args, v),
-                                _ => unreachable!(),
+                        TermData::Nominal { decl, args }
+                        | TermData::NormalForm {
+                            head: decl, args, ..
+                        } => {
+                            if let Some(meta) = fcu.decls.meta(decl) {
+                                v.push("d");
+                                parts(fcu, decl, v);
+                                v.segment('N', fcu.pool.sym_str(meta.name));
+                                preview(fcu, &args, v);
+                            } else {
+                                v.push("x");
                             }
                         }
                         _ => v.push("x"),
@@ -527,9 +528,11 @@ pub fn function(
 
 pub fn drop_symbol(fcu: &Fcu, root: &DropGlueRoot) -> (String, Digest) {
     let mut path = View::default();
-    if let Some(d) = type_head(fcu, root.ty).filter(|d| fcu.decls.meta(*d).is_some()) {
+    if let Some(d) = type_head(fcu, root.ty)
+        && let Some(meta) = fcu.decls.meta(d)
+    {
         parts(fcu, d, &mut path);
-        path.segment('T', fcu.pool.sym_str(fcu.decls.meta(d).unwrap().name));
+        path.segment('T', fcu.pool.sym_str(meta.name));
     } else {
         path.segment('P', "builtin");
     }
@@ -575,7 +578,7 @@ pub fn static_symbol(fcu: &Fcu, d: DeclId, ty: TermId) -> Option<String> {
 /// Run before cache lookup as well as single-module emission. Never let an
 /// abbreviated digest or a duplicate export silently select a body.
 pub fn validate_definitions(units: &[IirUnit]) -> Result<(), String> {
-    let mut by_name = std::collections::HashMap::new();
+    let mut by_name = rustc_hash::FxHashMap::default();
     for u in units {
         if let Some(prev) = by_name.insert(u.symbol.as_str(), u) {
             if prev.link_digest != u.link_digest

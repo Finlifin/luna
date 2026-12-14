@@ -2,8 +2,8 @@
 #[path = "llvm_capi.rs"]
 pub(crate) mod llvm_capi;
 
+use fcu_iir::FxHashMap;
 use std::{
-    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -669,16 +669,16 @@ struct CachedConfigEntry {
     host_target: Option<String>,
 }
 
-fn config_cache() -> &'static RwLock<HashMap<ConfigCacheKey, CachedConfigEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<ConfigCacheKey, CachedConfigEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn config_cache() -> &'static RwLock<FxHashMap<ConfigCacheKey, CachedConfigEntry>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<ConfigCacheKey, CachedConfigEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 type CliLayoutKey = (PathBuf, FileStamp, String);
 
-fn cli_layout_cache() -> &'static RwLock<HashMap<CliLayoutKey, TargetLayout>> {
-    static CACHE: OnceLock<RwLock<HashMap<CliLayoutKey, TargetLayout>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn cli_layout_cache() -> &'static RwLock<FxHashMap<CliLayoutKey, TargetLayout>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<CliLayoutKey, TargetLayout>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 static LLD_ACCEPTED: AtomicBool = AtomicBool::new(true);
@@ -1520,13 +1520,16 @@ impl Toolchain {
                                     attrs_ref,
                                     opt,
                                 );
-                                results.lock().unwrap().push((idx, res));
+                                results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((idx, res));
                                 release_allocator_pages();
                             }
                         });
                     }
                 });
-                let mut pairs = results.into_inner().unwrap();
+                let mut pairs = results.into_inner().unwrap_or_else(|e| e.into_inner());
                 pairs.sort_by_key(|(idx, _)| *idx);
                 let mut obj_paths = Vec::with_capacity(pairs.len());
                 for (idx, res) in pairs {

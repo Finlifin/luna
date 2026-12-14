@@ -3,6 +3,7 @@
 use super::*;
 use crate::debug_info::{DebugLevel, Sources, function_start};
 use semantic_pool::Primitive;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 type Md = *mut c_void;
@@ -61,7 +62,7 @@ api! {
 pub(super) struct Session {
     api: Api,
     layout: LLVMTargetDataRef,
-    types: std::cell::RefCell<HashMap<(TermId, LLVMTypeRef), Md>>,
+    types: std::cell::RefCell<BTreeMap<(TermId, usize), Md>>,
     engine: &'static LlvmBuilderEngine,
     di: Di,
     ctx: LLVMContextRef,
@@ -69,7 +70,7 @@ pub(super) struct Session {
     sources: Sources,
     full: bool,
     optimized: i32,
-    files: HashMap<String, Md>,
+    files: BTreeMap<String, Md>,
     scopes: Vec<Md>,
     scope: Md,
     file: Md,
@@ -122,7 +123,7 @@ impl Session {
             sources: options.debug.sources(fcu),
             full: options.debug.level == DebugLevel::Full,
             optimized: i32::from(options.opt_level != FcuOptLevel::O0),
-            files: HashMap::new(),
+            files: BTreeMap::new(),
             scopes: vec![],
             scope: null_mut(),
             file: null_mut(),
@@ -177,11 +178,11 @@ impl Session {
         if raw.is_null() {
             return null_mut();
         }
-        if let Some(md) = self.types.borrow().get(&(term, raw)) {
+        if let Some(md) = self.types.borrow().get(&(term, raw as usize)) {
             return *md;
         }
         let ty = self.describe(fcu, term, raw).unwrap_or(null_mut());
-        self.types.borrow_mut().insert((term, raw), ty);
+        self.types.borrow_mut().insert((term, raw as usize), ty);
         ty
     }
 

@@ -2968,3 +2968,402 @@ fn c_abi_llvm_emit_dispatches_sysv_aapcs64_and_win64_signatures() {
         rec_win.param_type_attrs
     );
 }
+
+#[test]
+fn user_named_tuple_array_list_simd_never_misrouted_as_builtin_nf() {
+    use fcu::{PackageEntry, PackageFlags, Sort};
+    use fcu_iir::{PhysicalLlvmType, lower_term_to_physical_type};
+    use semantic_pool::TermKey;
+
+    let mut fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+
+    let builtin_mod = fcu.modules.add_module(
+        PackageId(0),
+        None,
+        true,
+        fcu.pool.intern_sym(tid, "builtin"),
+    );
+    let builtin_pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: fcu.pool.intern_sym(tid, "builtin"),
+        semantic_id: 1,
+        flags: PackageFlags::BUILTIN_IMPL_EXEMPT,
+        merkle_key: [1; 32],
+        root_module: builtin_mod,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    let std_mod = fcu
+        .modules
+        .add_module(PackageId(1), None, true, fcu.pool.intern_sym(tid, "std"));
+    let std_pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(1),
+        name: fcu.pool.intern_sym(tid, "std"),
+        semantic_id: 2,
+        flags: PackageFlags::BUILTIN_IMPL_EXEMPT,
+        merkle_key: [2; 32],
+        root_module: std_mod,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    let app_mod = fcu
+        .modules
+        .add_module(PackageId(2), None, true, fcu.pool.intern_sym(tid, "app"));
+    let app_pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(2),
+        name: fcu.pool.intern_sym(tid, "app"),
+        semantic_id: 3,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [3; 32],
+        root_module: app_mod,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    fcu.protocols
+        .builtin_implementation_packages
+        .insert(builtin_pkg);
+    fcu.protocols
+        .builtin_implementation_packages
+        .insert(std_pkg);
+
+    let builtin_array = reg_decl(
+        &fcu,
+        builtin_pkg,
+        builtin_mod,
+        "Array",
+        "builtin.Array",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let std_simd_storage = reg_decl(
+        &fcu,
+        std_pkg,
+        std_mod,
+        "SimdStorage",
+        "std.SimdStorage",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let user_tuple = reg_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        "Tuple",
+        "app.Tuple",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let user_array = reg_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        "Array",
+        "app.Array",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let user_list = reg_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        "List",
+        "app.List",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+    let user_simd_storage = reg_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        "SimdStorage",
+        "app.SimdStorage",
+        DeclKind::NormalFormHead,
+        DeclAttrBits::empty(),
+    );
+
+    // User struct `app.Simd<T> { x: T }` vs real single-field SIMD wrapper `std.Simd<T, N> { raw: SimdStorage<T, N> }`.
+    let user_simd_struct = reg_decl(
+        &fcu,
+        app_pkg,
+        app_mod,
+        "Simd",
+        "app.Simd",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let b0 = fcu.pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let b1 = fcu.pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 1,
+            sort: Sort::ComptimeValue,
+        },
+    );
+    let x_sym = fcu.pool.intern_sym(tid, "x");
+    let user_simd_fields = fcu.pool.alloc_extra(tid, &[x_sym.0, b0.0]);
+    fcu.decls.nominals.publish(
+        user_simd_struct.0,
+        fcu::NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: user_simd_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    let real_simd_struct = reg_decl(
+        &fcu,
+        std_pkg,
+        std_mod,
+        "Simd",
+        "std.Simd",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let raw_sym = fcu.pool.intern_sym(tid, "raw");
+    let storage_field_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: std_simd_storage,
+            sort: Sort::Type,
+            args: &[b0, b1],
+        },
+    );
+    let real_simd_fields = fcu.pool.alloc_extra(tid, &[raw_sym.0, storage_field_ty.0]);
+    fcu.decls.nominals.publish(
+        real_simd_struct.0,
+        fcu::NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: real_simd_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    // 1. `LayoutWorld::normal_form_role` must NEVER match user-package heads by name.
+    {
+        use semantic_pool::{LayoutWorld, NormalFormRole};
+        let mut world = fcu_iir::FcuLayoutWorld::new(&fcu, tid);
+        assert_eq!(world.normal_form_role(user_tuple), None);
+        assert_eq!(world.normal_form_role(user_array), None);
+        assert_eq!(world.normal_form_role(user_list), None);
+        assert_eq!(world.normal_form_role(user_simd_storage), None);
+        assert_eq!(
+            world.normal_form_role(builtin_array),
+            Some(NormalFormRole::Array)
+        );
+        assert_eq!(
+            world.normal_form_role(std_simd_storage),
+            Some(NormalFormRole::SimdVector)
+        );
+    }
+
+    // 2. Physical LLVM lowering must NOT route user `app.Tuple`/`app.Array`/`app.SimdStorage`
+    //    as builtin tuple/array/vector layouts.
+    let four = fcu.pool.intern_term(tid, &TermKey::ValIntI32(4));
+    let u_arr_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: user_array,
+            sort: Sort::Type,
+            args: &[TermId::I32, four],
+        },
+    );
+    let b_arr_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: builtin_array,
+            sort: Sort::Type,
+            args: &[TermId::I32, four],
+        },
+    );
+    let u_simd_nf = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: user_simd_storage,
+            sort: Sort::Type,
+            args: &[TermId::U8, four],
+        },
+    );
+    let b_simd_nf = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: std_simd_storage,
+            sort: Sort::Type,
+            args: &[TermId::U8, four],
+        },
+    );
+    let u_tup_nf = fcu.pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: user_tuple,
+            sort: Sort::Type,
+            args: &[TermId::I64, TermId::I64],
+        },
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, u_arr_ty),
+        PhysicalLlvmType::Struct {
+            fields: Vec::new(),
+            packed: false,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, b_arr_ty),
+        PhysicalLlvmType::Array {
+            elem: Box::new(PhysicalLlvmType::Int(32)),
+            len: 4,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, u_simd_nf),
+        PhysicalLlvmType::Struct {
+            fields: Vec::new(),
+            packed: false,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, b_simd_nf),
+        PhysicalLlvmType::Vector {
+            elem: Box::new(PhysicalLlvmType::Int(8)),
+            len: 4,
+        }
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, u_tup_nf),
+        PhysicalLlvmType::Struct {
+            fields: Vec::new(),
+            packed: false,
+        }
+    );
+
+    // 3. Structural `is_unsigned_term`: user `app.Simd<u8>` is NOT unsigned SIMD,
+    //    while `std.Simd<u8, 4>` wrapping `std.SimdStorage<u8, 4>` IS unsigned.
+    let user_simd_u8 = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: user_simd_struct,
+            args: &[TermId::U8],
+        },
+    );
+    let real_simd_u8 = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: real_simd_struct,
+            args: &[TermId::U8, four],
+        },
+    );
+    let real_simd_i8 = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: real_simd_struct,
+            args: &[TermId::I8, four],
+        },
+    );
+    assert!(!fcu_iir::llvm_emit::is_unsigned_term(&fcu, user_simd_u8));
+    assert!(fcu_iir::llvm_emit::is_unsigned_term(&fcu, real_simd_u8));
+    assert!(!fcu_iir::llvm_emit::is_unsigned_term(&fcu, real_simd_i8));
+}
+
+#[test]
+fn contextual_trait_object_physical_layout_matches_bare_and_captures_env() {
+    use fcu::{PackageEntry, PackageFlags};
+    use fcu_iir::{PhysicalLlvmType, lower_term_to_physical_type};
+    use semantic_pool::TermKey;
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let module = fcu
+        .modules
+        .add_module(PackageId(0), None, true, fcu.pool.intern_sym(tid, "app"));
+    let pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: fcu.pool.intern_sym(tid, "app"),
+        semantic_id: 1,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [0; 32],
+        root_module: module,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    let tr = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Reading",
+        "app.Reading",
+        DeclKind::Trait,
+        DeclAttrBits::empty(),
+    );
+    let bare_dyn = fcu.pool.intern_term(
+        tid,
+        &TermKey::TraitObject {
+            interface: tr,
+            args: &[],
+        },
+    );
+    let empty_ctx = fcu
+        .pool
+        .intern_term(tid, &TermKey::ClosureContextValue(&[]));
+    let ctx_empty_dyn = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: empty_ctx,
+            signature: bare_dyn,
+        },
+    );
+    let ptr_i32 = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::I32));
+    let one_ctx = fcu
+        .pool
+        .intern_term(tid, &TermKey::ClosureContextValue(&[ptr_i32]));
+    let ctx_one_dyn = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: one_ctx,
+            signature: bare_dyn,
+        },
+    );
+
+    let expected_bare = PhysicalLlvmType::Struct {
+        fields: vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr],
+        packed: false,
+    };
+    let expected_one = PhysicalLlvmType::Struct {
+        fields: vec![
+            PhysicalLlvmType::Ptr,
+            PhysicalLlvmType::Ptr,
+            PhysicalLlvmType::Ptr,
+        ],
+        packed: false,
+    };
+    assert_eq!(lower_term_to_physical_type(&fcu, bare_dyn), expected_bare);
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, ctx_empty_dyn),
+        expected_bare,
+        "empty contextual %c dyn Trait must share exact {{ ptr, ptr }} ABI with bare dyn Trait"
+    );
+    assert_eq!(
+        lower_term_to_physical_type(&fcu, ctx_one_dyn),
+        expected_one,
+        "contextual %c dyn Trait capturing 1 runtime pointer must lower to {{ ptr, ptr, ptr }}"
+    );
+}

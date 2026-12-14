@@ -272,9 +272,9 @@ fn validate_target_cpu_for_triple(
         return Ok(());
     }
 
-    use std::collections::{HashMap, HashSet};
+    use fcu_iir::{FxHashMap, FxHashSet};
     use std::sync::OnceLock;
-    static VALID_CPUS_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), HashSet<String>>>> =
+    static VALID_CPUS_CACHE: OnceLock<Mutex<FxHashMap<(PathBuf, String), FxHashSet<String>>>> =
         OnceLock::new();
 
     let llc_path = toolchain
@@ -283,7 +283,7 @@ fn validate_target_cpu_for_triple(
         .ok()
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("llc"));
-    let cache = VALID_CPUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = VALID_CPUS_CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
     let key = (llc_path.clone(), triple.to_owned());
 
     if let Ok(guard) = cache.lock()
@@ -297,7 +297,7 @@ fn validate_target_cpu_for_triple(
         return Ok(());
     }
 
-    let mut known = HashSet::new();
+    let mut known = FxHashSet::default();
     if let Ok(output) = Command::new(&llc_path)
         .arg(format!("-mtriple={triple}"))
         .arg("-mcpu=help")
@@ -983,18 +983,25 @@ pub fn link_cgu_artifacts(
         config.toolchain.linker.clone()
     };
 
+    let target_is_linux = config
+        .toolchain
+        .target_triple
+        .as_deref()
+        .map_or(cfg!(target_os = "linux"), |t| {
+            t.split('-').any(|v| v == "linux")
+        });
     let build_args = |use_lld: bool| -> Vec<OsString> {
         let mut args: Vec<OsString> = Vec::with_capacity(artifacts.len() + 12);
         if use_lld {
             args.push("-fuse-ld=lld".into());
         }
-        if config.debug.enabled() && cfg!(target_os = "linux") {
+        if config.debug.enabled() && target_is_linux {
             args.push("-Wl,--build-id=sha1".into());
         }
         if kind == LinkOutputKind::SharedLibrary {
             args.push("-shared".into());
-            #[cfg(target_os = "linux")]
-            if let Some(fname) = output_path.file_name().and_then(|n| n.to_str()) {
+            if target_is_linux && let Some(fname) = output_path.file_name().and_then(|n| n.to_str())
+            {
                 args.push(format!("-Wl,-soname,{fname}").into());
             }
         }
@@ -1002,8 +1009,9 @@ pub fn link_cgu_artifacts(
         // main OS thread stack at startup rather than triggering glibc's
         // `_dl_runtime_resolve` (which needs ~4+ KiB for AVX-512 state + ELF
         // lookup) inside tiny BoundedStackPool coroutine stacks.
-        #[cfg(target_os = "linux")]
-        args.push("-Wl,-z,now".into());
+        if target_is_linux {
+            args.push("-Wl,-z,now".into());
+        }
         if use_lld && thinlto_active {
             let lto_opt = match config.opt_level {
                 FcuOptLevel::O3 => 3,

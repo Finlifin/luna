@@ -297,6 +297,10 @@ pub trait LlvmBuilderSink {
 
     fn set_fn_section(&mut self, _func: LlvmFnId, _section: &str) {}
 
+    /// Mark a defined function with `weak_odr` linkage so cross-CGU helpers
+    /// (such as trait-object vtable thunks) deduplicate cleanly at link time.
+    fn set_fn_weak_odr(&mut self, _func: LlvmFnId) {}
+
     fn add_param_attr(&mut self, func: LlvmFnId, param_index: u32, attr: LlvmParamAttr);
 
     fn add_param_type_attr(
@@ -845,26 +849,53 @@ pub fn is_unsigned_term(fcu: &Fcu, term: TermId) -> bool {
             | Primitive::BitVec(_),
         ) => true,
         TermData::NormalForm { head, args, .. } => {
-            let is_simd = fcu
-                .decls
-                .meta(head)
-                .is_some_and(|m| fcu.pool.sym_str(m.name) == "SimdStorage");
-            if is_simd && let Some(&elem) = args.first() {
+            if crate::lower::classify_builtin_nf_head(fcu, head)
+                == Some(crate::lower::BuiltinNfLayoutKind::SimdStorage)
+                && let Some(&elem) = args.first()
+            {
                 is_unsigned_term(fcu, elem)
             } else {
                 false
             }
         }
         TermData::Nominal { decl, args, .. } => {
-            let is_simd = fcu
-                .decls
-                .meta(decl)
-                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Simd");
-            if is_simd && let Some(&elem) = args.first() {
-                is_unsigned_term(fcu, elem)
-            } else {
-                false
+            // Structural SIMD wrapper check (zero bare-name matching): a single-field
+            // struct/newtype whose field is `SimdStorage<Elem, N>` inherits `Elem`'s signedness.
+            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                return false;
+            };
+            if !matches!(hdr.kind, DeclKind::Struct | DeclKind::Newtype) {
+                return false;
             }
+            let words = fcu.pool.extra_slice(hdr.fields);
+            if words.len() != 2 {
+                return false;
+            }
+            let field_ty = TermId(words[1]);
+            let TermData::NormalForm {
+                head,
+                args: nf_args,
+                ..
+            } = fcu.pool.view(field_ty)
+            else {
+                return false;
+            };
+            if crate::lower::classify_builtin_nf_head(fcu, head)
+                != Some(crate::lower::BuiltinNfLayoutKind::SimdStorage)
+            {
+                return false;
+            }
+            let Some(elem_pat) = nf_args.into_iter().next() else {
+                return false;
+            };
+            let arg_vec: smallvec::SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let elem = match fcu.pool.view(elem_pat) {
+                TermData::Bound { index, .. } => {
+                    arg_vec.get(index as usize).copied().unwrap_or(elem_pat)
+                }
+                _ => elem_pat,
+            };
+            is_unsigned_term(fcu, elem)
         }
         _ => false,
     }
@@ -1315,8 +1346,9 @@ fn lower_term_with_subst(
                             },
                             EnumPhysicalRepr::SingleVariantPayload { .. } => {
                                 let mut fields = info.single_variant_fields;
-                                if fields.len() == 1 {
-                                    let single = fields.pop().unwrap();
+                                if fields.len() == 1
+                                    && let Some(single) = fields.pop()
+                                {
                                     if matches!(single, PhysicalLlvmType::Void) {
                                         PhysicalLlvmType::Struct {
                                             fields: Vec::new(),
@@ -1358,98 +1390,98 @@ fn lower_term_with_subst(
             }
         }
         TermData::NormalForm { head, args, .. } => {
-            let head_name = fcu
-                .decls
-                .meta(head)
-                .map(|m| fcu.pool.sym_str(m.name))
-                .unwrap_or("");
-            let is_tuple_head = fcu.protocols.tuple_nf_decl == Some(head) || head_name == "Tuple";
             let resolved_args: Vec<SubstTerm> = args
                 .into_iter()
                 .map(|a| resolve_in_env(fcu, a, cur_env))
                 .collect();
-            if is_tuple_head {
-                let mut elems: Vec<SubstTerm> = Vec::new();
-                if resolved_args.len() == 1 {
-                    let arg0 = &resolved_args[0];
-                    match fcu.pool.view(arg0.term) {
-                        TermData::ValListConcat { .. }
-                        | TermData::ValTuple(_)
-                        | TermData::Tuple(_)
-                        | TermData::ValNominal { .. } => {
-                            collect_list_or_tuple_elems(fcu, arg0.term, &arg0.env, &mut elems, 0);
-                        }
-                        _ if arg0.term != TermId::ANY_TYPE => elems.push(arg0.clone()),
-                        _ => {}
-                    }
-                } else {
-                    for arg in &resolved_args {
-                        match fcu.pool.view(arg.term) {
-                            TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
-                                collect_list_or_tuple_elems(fcu, arg.term, &arg.env, &mut elems, 0);
+            match crate::lower::classify_builtin_nf_head(fcu, head) {
+                Some(crate::lower::BuiltinNfLayoutKind::Tuple) => {
+                    let mut elems: Vec<SubstTerm> = Vec::new();
+                    if resolved_args.len() == 1 {
+                        let arg0 = &resolved_args[0];
+                        match fcu.pool.view(arg0.term) {
+                            TermData::ValListConcat { .. }
+                            | TermData::ValTuple(_)
+                            | TermData::Tuple(_)
+                            | TermData::ValNominal { .. } => {
+                                collect_list_or_tuple_elems(
+                                    fcu, arg0.term, &arg0.env, &mut elems, 0,
+                                );
                             }
-                            _ if arg.term != TermId::ANY_TYPE => elems.push(arg.clone()),
+                            _ if arg0.term != TermId::ANY_TYPE => elems.push(arg0.clone()),
                             _ => {}
                         }
-                    }
-                }
-                let fields = elems
-                    .into_iter()
-                    .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
-                    .collect();
-                PhysicalLlvmType::Struct {
-                    fields,
-                    packed: false,
-                }
-            } else {
-                match head_name {
-                    "Array" => {
-                        let elem = resolved_args
-                            .first()
-                            .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
-                            .unwrap_or(PhysicalLlvmType::Int(8));
-                        let len = resolved_args
-                            .get(1)
-                            .and_then(|st| match fcu.pool.view(st.term) {
-                                TermData::ValInt(bi) => bi.to_u64(),
-                                _ => None,
-                            })
-                            .unwrap_or(0);
-                        PhysicalLlvmType::Array {
-                            elem: Box::new(elem),
-                            len,
+                    } else {
+                        for arg in &resolved_args {
+                            match fcu.pool.view(arg.term) {
+                                TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
+                                    collect_list_or_tuple_elems(
+                                        fcu, arg.term, &arg.env, &mut elems, 0,
+                                    );
+                                }
+                                _ if arg.term != TermId::ANY_TYPE => elems.push(arg.clone()),
+                                _ => {}
+                            }
                         }
                     }
-                    "MaybeUninitStorage" | "ManuallyDropStorage" => resolved_args
+                    let fields = elems
+                        .into_iter()
+                        .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                        .collect();
+                    PhysicalLlvmType::Struct {
+                        fields,
+                        packed: false,
+                    }
+                }
+                Some(crate::lower::BuiltinNfLayoutKind::Array) => {
+                    let elem = resolved_args
                         .first()
                         .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
-                        .unwrap_or(PhysicalLlvmType::Struct {
-                            fields: Vec::new(),
-                            packed: false,
-                        }),
-                    "SimdStorage" => {
-                        let elem = resolved_args
-                            .first()
-                            .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
-                            .unwrap_or(PhysicalLlvmType::Int(8));
-                        let len = resolved_args
-                            .get(1)
-                            .and_then(|st| match fcu.pool.view(st.term) {
-                                TermData::ValInt(bi) => bi.to_u64(),
-                                _ => None,
-                            })
-                            .unwrap_or(1)
-                            .max(1) as u32;
-                        PhysicalLlvmType::Vector {
-                            elem: Box::new(elem),
-                            len,
-                        }
+                        .unwrap_or(PhysicalLlvmType::Int(8));
+                    let len = resolved_args
+                        .get(1)
+                        .and_then(|st| match fcu.pool.view(st.term) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    PhysicalLlvmType::Array {
+                        elem: Box::new(elem),
+                        len,
                     }
-                    _ => PhysicalLlvmType::Struct {
+                }
+                Some(
+                    crate::lower::BuiltinNfLayoutKind::MaybeUninitStorage
+                    | crate::lower::BuiltinNfLayoutKind::ManuallyDropStorage,
+                ) => resolved_args
+                    .first()
+                    .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                    .unwrap_or(PhysicalLlvmType::Struct {
                         fields: Vec::new(),
                         packed: false,
-                    },
+                    }),
+                Some(crate::lower::BuiltinNfLayoutKind::SimdStorage) => {
+                    let elem = resolved_args
+                        .first()
+                        .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                        .unwrap_or(PhysicalLlvmType::Int(8));
+                    let len = resolved_args
+                        .get(1)
+                        .and_then(|st| match fcu.pool.view(st.term) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(1)
+                        .max(1) as u32;
+                    PhysicalLlvmType::Vector {
+                        elem: Box::new(elem),
+                        len,
+                    }
                 }
+                Some(crate::lower::BuiltinNfLayoutKind::List) | None => PhysicalLlvmType::Struct {
+                    fields: Vec::new(),
+                    packed: false,
+                },
             }
         }
         TermData::Closure { environment, .. } => {
@@ -1469,8 +1501,13 @@ fn lower_term_with_subst(
                 }
             }
         }
-        TermData::ContextualClosure { context, .. } => {
-            let mut fields = vec![PhysicalLlvmType::FnPtr];
+        TermData::ContextualClosure { context, signature } => {
+            let is_trait_obj = matches!(fcu.pool.view(signature), TermData::TraitObject { .. });
+            let mut fields = if is_trait_obj {
+                vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr]
+            } else {
+                vec![PhysicalLlvmType::FnPtr]
+            };
             if let TermData::ClosureContextValue(env) | TermData::Tuple(env) =
                 fcu.pool.view(context)
             {
@@ -1478,7 +1515,7 @@ fn lower_term_with_subst(
                     fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
                 }
             }
-            if fields.len() == 1 {
+            if !is_trait_obj && fields.len() == 1 {
                 PhysicalLlvmType::FnPtr
             } else {
                 PhysicalLlvmType::Struct {
@@ -1823,11 +1860,8 @@ pub(crate) fn project_field_term_fcu(
         }
         TermData::Tuple(ts) => ts.into_iter().nth(field_idx as usize),
         TermData::NormalForm { head, args, .. }
-            if fcu.protocols.tuple_nf_decl == Some(head)
-                || fcu
-                    .decls
-                    .meta(head)
-                    .is_some_and(|m| fcu.pool.sym_str(m.name) == "Tuple") =>
+            if crate::lower::classify_builtin_nf_head(fcu, head)
+                == Some(crate::lower::BuiltinNfLayoutKind::Tuple) =>
         {
             let arg_vec: Vec<TermId> = args.into_iter().collect();
             let mut elems = Vec::new();
@@ -1926,6 +1960,9 @@ pub struct IirToLlvmEmitter<'a, S: LlvmBuilderSink> {
     target_triple: String,
     type_cache: FxHashMap<TermId, LlvmTypeId>,
     fn_cache: FxHashMap<String, LlvmFnId>,
+    vtable_cache: FxHashMap<String, LlvmValId>,
+    emitted_vtable_thunks: FxHashSet<String>,
+    pending_vtable_thunks: Vec<PendingVtableThunk>,
     block_counter: u32,
     bitvec_opt_config: BitVecOptConfig,
     bitvec_cache: bitvec_opt::SynthesisCache,
@@ -1939,6 +1976,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             target_triple: String::new(),
             type_cache: FxHashMap::default(),
             fn_cache: FxHashMap::default(),
+            vtable_cache: FxHashMap::default(),
+            emitted_vtable_thunks: FxHashSet::default(),
+            pending_vtable_thunks: Vec::new(),
             block_counter: 0,
             bitvec_opt_config: BitVecOptConfig::default(),
             bitvec_cache: bitvec_opt::SynthesisCache::new(),
@@ -3244,6 +3284,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             while let Some(thunk) = pending_osdc_thunks.pop() {
                 self.emit_osdc_thunk(unit, &thunk)?;
             }
+        }
+        let vtable_thunks = std::mem::take(&mut self.pending_vtable_thunks);
+        for vthunk in &vtable_thunks {
+            self.emit_vtable_thunk(unit, vthunk)?;
         }
 
         Ok(func)
@@ -5830,29 +5874,113 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ))
             }
             IirInstView::DynCast {
-                value, env_args, ..
+                value,
+                vtable_idx,
+                by_pointer,
+                env_args,
+                method_callees,
+                drop_glue_idx,
             } => {
+                let vt = ctx
+                    .unit
+                    .vtables
+                    .get(vtable_idx as usize)
+                    .copied()
+                    .ok_or_else(|| {
+                        EmitError::MalformedUnit(format!(
+                            "out-of-bounds vtable index {vtable_idx} in DynCast"
+                        ))
+                    })?;
                 let val = self.emit_inst(ctx, value)?;
+                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let data_ptr = if by_pointer {
+                    val
+                } else {
+                    let subj_llvm = self.lower_type(vt.subject_ty);
+                    let slot = self.sink.build_alloca(subj_llvm, "dyn_box");
+                    self.sink.build_store(val, slot);
+                    slot
+                };
+                let mut env_vals: Vec<LlvmValId> = Vec::with_capacity(env_args.len());
                 for ea in env_args {
-                    let _ = self.emit_inst(ctx, ea)?;
+                    env_vals.push(self.emit_inst(ctx, ea)?);
                 }
-                let agg = self.sink.const_undef(inst_ty);
-                Ok(self.sink.build_insert_value(agg, val, 0, "dyn_cast"))
+                let vt_global = self.get_or_emit_vtable(vt, &method_callees, drop_glue_idx)?;
+                let mut agg = self.sink.const_undef(inst_ty);
+                agg = self.sink.build_insert_value(agg, data_ptr, 0, "dyn_data");
+                agg = self.sink.build_insert_value(agg, vt_global, 1, "dyn_vt");
+                if let TermData::ContextualClosure { context, .. } =
+                    self.fcu.pool.view(inst_ty_term)
+                {
+                    let cap_count = match self.fcu.pool.view(context) {
+                        TermData::ClosureContextValue(env) | TermData::Tuple(env) => env.len(),
+                        _ => 0,
+                    };
+                    for ci in 0..cap_count {
+                        let cap_val = env_vals
+                            .get(ci)
+                            .copied()
+                            .unwrap_or_else(|| self.sink.const_null(ptr_ty));
+                        agg =
+                            self.sink
+                                .build_insert_value(agg, cap_val, (2 + ci) as u32, "dyn_env");
+                    }
+                }
+                Ok(agg)
             }
-            IirInstView::DynCall { receiver, args, .. } => {
+            IirInstView::DynCall {
+                receiver,
+                interface,
+                member,
+                args,
+                ..
+            } => {
                 let recv = self.emit_inst(ctx, receiver)?;
-                let mut call_args = vec![recv];
+                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                let data_ptr = self.sink.build_extract_value(recv, 0, "dyn_data");
+                let vtable_ptr = self.sink.build_extract_value(recv, 1, "dyn_vt");
+                let recv_ty_core = ctx.unit.tys[receiver.index()].core;
+                let env_ptr = self.pack_dyn_env_ptr(recv, recv_ty_core, ptr_ty, i64_ty);
+                let methods = crate::unit::trait_vtable_methods(self.fcu, interface);
+                let Some(method_pos) = methods.iter().position(|&m| m == member) else {
+                    return Err(EmitError::MalformedUnit(format!(
+                        "dyn call member {} not found in vtable for interface {}",
+                        member.0, interface.0
+                    )));
+                };
+                let slot_off = self.sink.const_int(i64_ty, (1 + method_pos) as u64, false);
+                let fn_slot_ptr = self
+                    .sink
+                    .build_gep(ptr_ty, vtable_ptr, &[slot_off], "vt_slot");
+                let fn_ptr = self.sink.build_load(ptr_ty, fn_slot_ptr, "vt_fn");
+                let mut call_args = Vec::with_capacity(2 + args.len());
+                call_args.push(data_ptr);
+                call_args.push(env_ptr);
                 for a in args {
                     call_args.push(self.emit_inst(ctx, a)?);
                 }
-                let fn_ptr = self.sink.build_extract_value(recv, 1, "vtable_fn");
-                let res = self
-                    .sink
-                    .build_indirect_call(fn_ptr, &call_args, inst_ty, "dyn_call");
+                let ret_is_void = self.is_void_term(inst_ty_term);
+                let call_ret_ty = if ret_is_void {
+                    self.sink.define_type(LlvmTypeDesc::Void)
+                } else {
+                    inst_ty
+                };
+                let res = self.sink.build_indirect_call_with_cc(
+                    fn_ptr,
+                    CallConv::FlurryFast,
+                    &call_args,
+                    call_ret_ty,
+                    if ret_is_void { "" } else { "dyn_call" },
+                );
                 if ctx.may_direct_abort_unwind && !ctx.terminated {
                     self.emit_check_abort_after_call(ctx)?;
                 }
-                Ok(res)
+                if ret_is_void {
+                    Ok(self.sink.const_null(inst_ty))
+                } else {
+                    Ok(res)
+                }
             }
             IirInstView::Tuple(items)
             | IirInstView::Array(items)
@@ -8004,25 +8132,40 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let elem_ty = self.lower_type(elem_term);
                 Ok(self.sink.build_gep(elem_ty, ptr, &[idx], "ptr_elem"))
             }
-            IirInstView::DropTraitObject { local, interface } => {
+            IirInstView::DropTraitObject { local, .. } => {
                 self.emit_osdc_clear_drop_live(ctx, local, None);
-                let sym = crate::symbol::dynamic_drop(self.fcu, interface)?;
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-                let fid = if let Some(&f) = self.fn_cache.get(&sym) {
-                    f
-                } else {
-                    let f = self.sink.declare_external_fn(
-                        &sym,
-                        CallConv::FlurryFast,
-                        &[ptr_ty],
-                        void_ty,
-                    );
-                    self.fn_cache.insert(sym, f);
-                    f
-                };
+                let loc_ty_core = ctx.unit.locals[local.index()].ty.core;
+                let loc_llvm_ty = self.lower_type(loc_ty_core);
                 let slot = ctx.local_slots[local.index()];
-                Ok(self.sink.build_call(fid, &[slot], void_ty, "dyn_drop"))
+                let fat_val = self.sink.build_load(loc_llvm_ty, slot, "dyn_drop_val");
+                let data_ptr = self.sink.build_extract_value(fat_val, 0, "dyn_drop_data");
+                let vtable_ptr = self.sink.build_extract_value(fat_val, 1, "dyn_drop_vt");
+                let env_ptr = self.pack_dyn_env_ptr(fat_val, loc_ty_core, ptr_ty, i64_ty);
+                let drop_fn_ptr = self.sink.build_load(ptr_ty, vtable_ptr, "dyn_drop_fn");
+                let null_p = self.sink.const_null(ptr_ty);
+                let has_drop =
+                    self.sink
+                        .build_icmp(LlvmCmpPred::Ne, drop_fn_ptr, null_p, "has_dyn_drop");
+                let call_lbl = self.fresh_label("dyn_drop_call");
+                let done_lbl = self.fresh_label("dyn_drop_done");
+                let call_bb = self.sink.append_block(ctx.func, &call_lbl);
+                let done_bb = self.sink.append_block(ctx.func, &done_lbl);
+                self.sink.build_cond_br(has_drop, call_bb, done_bb);
+                self.sink.position_at_end(call_bb);
+                let _ = self.sink.build_indirect_call_with_cc(
+                    drop_fn_ptr,
+                    CallConv::FlurryFast,
+                    &[data_ptr, env_ptr],
+                    void_ty,
+                    "",
+                );
+                self.sink.build_br(done_bb);
+                self.sink.position_at_end(done_bb);
+                ctx.current_bb = done_bb;
+                Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::RuntimeCheck { condition } => {
                 let cond = self.emit_inst(ctx, condition)?;
@@ -8269,12 +8412,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(acc)
             }
             TermData::NormalForm { head, args, .. } => {
-                let is_tuple = self.fcu.protocols.tuple_nf_decl == Some(head)
-                    || self
-                        .fcu
-                        .decls
-                        .meta(head)
-                        .is_some_and(|m| self.fcu.pool.sym_str(m.name) == "Tuple");
+                let is_tuple = crate::lower::classify_builtin_nf_head(self.fcu, head)
+                    == Some(crate::lower::BuiltinNfLayoutKind::Tuple);
                 if is_tuple {
                     let mut elems: Vec<SubstTerm> = Vec::new();
                     if args.len() == 1 {
@@ -11538,6 +11677,337 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let slot = self.sink.build_load(ptr_ty, gep, "osdc_env_slot");
         self.load_drop_env_arg(slot, src)
     }
+
+    // ── Trait-Object (`dyn Trait` & `%c dyn Trait`) Vtable & Thunk Emission ──
+
+    fn pack_dyn_env_ptr(
+        &mut self,
+        fat_val: LlvmValId,
+        ty_core: TermId,
+        ptr_ty: LlvmTypeId,
+        i64_ty: LlvmTypeId,
+    ) -> LlvmValId {
+        if let TermData::ContextualClosure { context, .. } = self.fcu.pool.view(ty_core) {
+            let cap_count = match self.fcu.pool.view(context) {
+                TermData::ClosureContextValue(env) | TermData::Tuple(env) => env.len(),
+                _ => 0,
+            };
+            if cap_count > 0 {
+                let buf_ty = self.sink.define_type(LlvmTypeDesc::Array {
+                    elem: ptr_ty,
+                    len: cap_count as u64,
+                });
+                let buf = self.sink.build_alloca(buf_ty, "dyn_env_buf");
+                for ci in 0..cap_count {
+                    let cap_val =
+                        self.sink
+                            .build_extract_value(fat_val, (2 + ci) as u32, "dyn_env_cap");
+                    let idx_c = self.sink.const_int(i64_ty, ci as u64, false);
+                    let slot_p = self.sink.build_gep(ptr_ty, buf, &[idx_c], "dyn_env_slot");
+                    self.sink.build_store(cap_val, slot_p);
+                }
+                return buf;
+            }
+        }
+        self.sink.const_null(ptr_ty)
+    }
+
+    fn vtable_symbol_digest(&self, vt: crate::mono::DynVtableKey) -> String {
+        let mut h = flurry_hash::Sha256::new();
+        h.update(b"FLURRY_VT_V1");
+        crate::mono::hash_decl_canonical(self.fcu, vt.interface, &mut h);
+        let iface_args = self.fcu.pool.term_slice(vt.interface_args);
+        h.update(&(iface_args.len() as u32).to_le_bytes());
+        for a in iface_args {
+            crate::mono::hash_term_canonical(self.fcu, a, &mut h);
+        }
+        crate::mono::hash_term_canonical(self.fcu, vt.subject_ty, &mut h);
+        let shape = crate::mono::resolve_runtime_env_shape(vt.env_shape);
+        h.update(&(shape.slots.len() as u32).to_le_bytes());
+        for s in &shape.slots {
+            h.update(&s.hole_id.to_le_bytes());
+            h.update(&[s.kind as u8]);
+            crate::mono::hash_term_canonical(self.fcu, s.carrier_ty, &mut h);
+        }
+        let hex = flurry_hash::hex_encode(&h.finalize());
+        hex[..32].to_string()
+    }
+
+    fn vtable_method_thunk_sig(
+        &mut self,
+        interface: DeclId,
+        interface_args: fcu::ExtraSlice,
+        member_decl: DeclId,
+    ) -> Result<(Vec<LlvmTypeId>, LlvmTypeId, bool, bool), EmitError> {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let Some(sig_data) = self.fcu.decls.sigs.get(member_decl.0) else {
+            return Err(EmitError::MalformedUnit(format!(
+                "missing signature for vtable method {}",
+                member_decl.0
+            )));
+        };
+        let mut fn_ty = sig_data.sig;
+        for _ in 0..4 {
+            match self.fcu.pool.view(fn_ty) {
+                TermData::PureFunction(inner)
+                | TermData::UnsafeFunction(inner)
+                | TermData::AbiFunction { inner, .. } => fn_ty = inner,
+                _ => break,
+            }
+        }
+        let TermData::Function {
+            params,
+            result: ret,
+            ..
+        } = self.fcu.pool.view(fn_ty)
+        else {
+            return Err(EmitError::MalformedUnit(format!(
+                "vtable method {} signature is not a function",
+                member_decl.0
+            )));
+        };
+        let iface_env: Vec<SubstTerm> = self
+            .fcu
+            .pool
+            .term_slice(interface_args)
+            .iter()
+            .map(|&t| SubstTerm {
+                term: t,
+                env: Vec::new(),
+            })
+            .collect();
+        let by_value_self = params
+            .first()
+            .is_some_and(|p| !matches!(self.fcu.pool.view(p.ty), TermData::Pointer(_)));
+        let mut thunk_params = Vec::with_capacity(2 + params.len().saturating_sub(1));
+        thunk_params.push(ptr_ty); // %data
+        thunk_params.push(ptr_ty); // %env_ptr
+        for p in params.iter().skip(1) {
+            if p.sort != fcu::Sort::Runtime {
+                continue;
+            }
+            let phys = lower_term_with_subst(self.fcu, p.ty, &iface_env, 0);
+            thunk_params.push(self.intern_physical_type(&phys));
+        }
+        let ret_resolved = resolve_in_env(self.fcu, ret, &iface_env);
+        let ret_is_void = self.is_void_term(ret_resolved.term);
+        let ret_ty = if ret_is_void {
+            void_ty
+        } else {
+            let phys = lower_term_with_subst(self.fcu, ret_resolved.term, &ret_resolved.env, 0);
+            self.intern_physical_type(&phys)
+        };
+        let _ = interface;
+        Ok((thunk_params, ret_ty, ret_is_void, by_value_self))
+    }
+
+    fn get_or_emit_vtable(
+        &mut self,
+        vt: crate::mono::DynVtableKey,
+        method_callees: &[u32],
+        drop_glue_idx: Option<u32>,
+    ) -> Result<LlvmValId, EmitError> {
+        let digest = self.vtable_symbol_digest(vt);
+        let vt_sym = format!("__flurry_vt_{digest}");
+        if let Some(&cached) = self.vtable_cache.get(&vt_sym) {
+            return Ok(cached);
+        }
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let methods = crate::unit::trait_vtable_methods(self.fcu, vt.interface);
+        let mut slot_ptrs = Vec::with_capacity(1 + methods.len());
+
+        // Slot 0: drop thunk (or null if subject does not need Drop).
+        if let Some(dg_idx) = drop_glue_idx {
+            let drop_sym = format!("__flurry_vt_{digest}_drop");
+            let drop_fn = self.sink.declare_external_fn(
+                &drop_sym,
+                CallConv::FlurryFast,
+                &[ptr_ty, ptr_ty],
+                void_ty,
+            );
+            if self.emitted_vtable_thunks.insert(drop_sym.clone()) {
+                self.pending_vtable_thunks.push(PendingVtableThunk::Drop {
+                    symbol: drop_sym,
+                    drop_glue_idx: dg_idx,
+                    env_shape: vt.env_shape,
+                });
+            }
+            slot_ptrs.push(self.sink.fn_ptr_val(drop_fn));
+        } else {
+            slot_ptrs.push(self.sink.const_null(ptr_ty));
+        }
+
+        // Slots 1..=N: runtime trait method thunks in deterministic declaration order.
+        for (mi, &member_decl) in methods.iter().enumerate() {
+            if let Some(&callee_idx) = method_callees.get(mi) {
+                let (param_tys, ret_ty, ret_is_void, by_value_self) =
+                    self.vtable_method_thunk_sig(vt.interface, vt.interface_args, member_decl)?;
+                let m_sym = format!("__flurry_vt_{digest}_m{mi}");
+                let m_fn =
+                    self.sink
+                        .declare_external_fn(&m_sym, CallConv::FlurryFast, &param_tys, ret_ty);
+                if self.emitted_vtable_thunks.insert(m_sym.clone()) {
+                    self.pending_vtable_thunks.push(PendingVtableThunk::Method {
+                        symbol: m_sym,
+                        subject_ty: vt.subject_ty,
+                        env_shape: vt.env_shape,
+                        callee_idx,
+                        param_tys,
+                        ret_ty,
+                        ret_is_void,
+                        by_value_self,
+                    });
+                }
+                slot_ptrs.push(self.sink.fn_ptr_val(m_fn));
+            } else {
+                slot_ptrs.push(self.sink.const_null(ptr_ty));
+            }
+        }
+
+        let vt_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+            fields: vec![ptr_ty; slot_ptrs.len()],
+            packed: false,
+        });
+        let vt_init = self.sink.const_struct(vt_ty, &slot_ptrs, false);
+        let vt_global = self
+            .sink
+            .define_global_with_init(&vt_sym, vt_ty, vt_init, true);
+        self.vtable_cache.insert(vt_sym, vt_global);
+        Ok(vt_global)
+    }
+
+    fn emit_vtable_thunk(
+        &mut self,
+        unit: &IirUnit,
+        thunk: &PendingVtableThunk,
+    ) -> Result<(), EmitError> {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        match thunk {
+            PendingVtableThunk::Drop {
+                symbol,
+                drop_glue_idx,
+                env_shape,
+            } => {
+                let thunk_fn =
+                    self.sink
+                        .define_fn(symbol, CallConv::FlurryFast, &[ptr_ty, ptr_ty], void_ty);
+                self.sink.set_fn_weak_odr(thunk_fn);
+                let bb = self.sink.append_block(thunk_fn, "entry");
+                self.sink.position_at_end(bb);
+                let data_ptr = self.sink.fn_param(thunk_fn, 0);
+                let env_ptr = self.sink.fn_param(thunk_fn, 1);
+                let shape = crate::mono::resolve_runtime_env_shape(*env_shape);
+                let mut call_args = vec![data_ptr];
+                for slot in shape.physical_slots() {
+                    let idx_c = self.sink.const_int(i64_ty, u64::from(slot.hole_id), false);
+                    let slot_p = self.sink.build_gep(ptr_ty, env_ptr, &[idx_c], "vt_env_p");
+                    let raw_p = self.sink.build_load(ptr_ty, slot_p, "vt_env_ptr");
+                    let arg_val = if slot.kind == crate::mono::EnvSlotDeliveryKind::RuntimeValue {
+                        let carrier_ty = self.lower_type(slot.carrier_ty);
+                        self.sink.build_load(carrier_ty, raw_p, "vt_env_val")
+                    } else {
+                        raw_p
+                    };
+                    call_args.push(arg_val);
+                }
+                let fid = self.drop_callee(unit, *drop_glue_idx)?;
+                let _ = self.sink.build_call(fid, &call_args, void_ty, "");
+                self.sink.build_ret_void();
+            }
+            PendingVtableThunk::Method {
+                symbol,
+                subject_ty,
+                env_shape,
+                callee_idx,
+                param_tys,
+                ret_ty,
+                ret_is_void,
+                by_value_self,
+            } => {
+                let thunk_fn =
+                    self.sink
+                        .define_fn(symbol, CallConv::FlurryFast, param_tys, *ret_ty);
+                self.sink.set_fn_weak_odr(thunk_fn);
+                let bb = self.sink.append_block(thunk_fn, "entry");
+                self.sink.position_at_end(bb);
+                let data_ptr = self.sink.fn_param(thunk_fn, 0);
+                let env_ptr = self.sink.fn_param(thunk_fn, 1);
+                let self_arg = if *by_value_self {
+                    let subj_llvm = self.lower_type(*subject_ty);
+                    self.sink.build_load(subj_llvm, data_ptr, "vt_self")
+                } else {
+                    data_ptr
+                };
+                let mut call_args = Vec::with_capacity(param_tys.len() + 2);
+                call_args.push(self_arg);
+                for pi in 2..param_tys.len() {
+                    call_args.push(self.sink.fn_param(thunk_fn, pi as u32));
+                }
+                let shape = crate::mono::resolve_runtime_env_shape(*env_shape);
+                for slot in shape.physical_slots() {
+                    let idx_c = self.sink.const_int(i64_ty, u64::from(slot.hole_id), false);
+                    let slot_p = self.sink.build_gep(ptr_ty, env_ptr, &[idx_c], "vt_env_p");
+                    let raw_p = self.sink.build_load(ptr_ty, slot_p, "vt_env_ptr");
+                    let arg_val = if slot.kind == crate::mono::EnvSlotDeliveryKind::RuntimeValue {
+                        let carrier_ty = self.lower_type(slot.carrier_ty);
+                        self.sink.build_load(carrier_ty, raw_p, "vt_env_val")
+                    } else {
+                        raw_p
+                    };
+                    call_args.push(arg_val);
+                }
+                // Match any trailing evidence / exec_ctx params on the concrete impl method.
+                let callee_eff_row = unit
+                    .callee_effect_rows
+                    .get(*callee_idx as usize)
+                    .copied()
+                    .unwrap_or(TermId::EMPTY_ROW);
+                let callee_ev_slots = crate::unit::collect_evidence_slots(self.fcu, callee_eff_row);
+                for ev_slot in &callee_ev_slots {
+                    for _ in 0..ev_slot.param_count() {
+                        call_args.push(self.sink.const_null(ptr_ty));
+                    }
+                }
+                if unit
+                    .callee_takes_exec_ctx
+                    .get(*callee_idx as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    call_args.push(self.sink.const_null(ptr_ty));
+                }
+                let callee_sym = format!("callee_{callee_idx}");
+                let fid = if let Some(&f) = self.fn_cache.get(&callee_sym) {
+                    f
+                } else {
+                    let f = self.sink.declare_external_fn(
+                        &callee_sym,
+                        CallConv::FlurryFast,
+                        &[],
+                        *ret_ty,
+                    );
+                    self.fn_cache.insert(callee_sym, f);
+                    f
+                };
+                let res = self.sink.build_call(
+                    fid,
+                    &call_args,
+                    *ret_ty,
+                    if *ret_is_void { "" } else { "vt_res" },
+                );
+                if *ret_is_void {
+                    self.sink.build_ret_void();
+                } else {
+                    self.sink.build_ret(res);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn collect_pat_locals(unit: &IirUnit, pat: PatId, out: &mut FxHashSet<LocalIdx>) {
@@ -12121,6 +12591,24 @@ struct PendingOsdcThunk {
     drop_frame_ty: LlvmTypeId,
     ext_words_base_field: Option<u32>,
     items: Vec<OsdcDropItem>,
+}
+
+enum PendingVtableThunk {
+    Drop {
+        symbol: String,
+        drop_glue_idx: u32,
+        env_shape: crate::mono::RuntimeEnvShapeId,
+    },
+    Method {
+        symbol: String,
+        subject_ty: TermId,
+        env_shape: crate::mono::RuntimeEnvShapeId,
+        callee_idx: u32,
+        param_tys: Vec<LlvmTypeId>,
+        ret_ty: LlvmTypeId,
+        ret_is_void: bool,
+        by_value_self: bool,
+    },
 }
 
 struct CAbiCallPlan {

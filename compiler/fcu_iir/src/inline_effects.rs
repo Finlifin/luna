@@ -1517,6 +1517,8 @@ impl<'a> RewriteCtx<'a> {
                 vtable_idx,
                 by_pointer,
                 env_args,
+                method_callees,
+                drop_glue_idx,
             } => {
                 let nv = f(self, value);
                 let mut changed = nv != value;
@@ -1540,6 +1542,8 @@ impl<'a> RewriteCtx<'a> {
                         vtable_idx,
                         by_pointer,
                         env_args: ne,
+                        method_callees,
+                        drop_glue_idx,
                     },
                     ty,
                     span,
@@ -2837,11 +2841,18 @@ impl<'a> UnitCloner<'a> {
                 vtable_idx,
                 by_pointer,
                 env_args,
+                method_callees,
+                drop_glue_idx,
             } => IirInstView::DynCast {
                 value: self.clone_inst(value),
                 vtable_idx: self.map_vtable(vtable_idx),
                 by_pointer,
                 env_args: env_args.into_iter().map(|a| self.clone_inst(a)).collect(),
+                method_callees: method_callees
+                    .into_iter()
+                    .map(|c| self.map_callee(c))
+                    .collect(),
+                drop_glue_idx: drop_glue_idx.map(|d| self.map_drop(d)),
             },
             IirInstView::DynCall {
                 receiver,
@@ -3724,6 +3735,8 @@ pub(crate) fn push_inst_view(
             vtable_idx,
             by_pointer,
             env_args,
+            method_callees,
+            drop_glue_idx,
         } => {
             let idx = unit.extra.len() as u32;
             unit.extra
@@ -3731,6 +3744,11 @@ pub(crate) fn push_inst_view(
             for e in env_args {
                 unit.extra.push(e.0);
             }
+            unit.extra.push(method_callees.len() as u32);
+            for mc in method_callees {
+                unit.extra.push(mc);
+            }
+            unit.extra.push(drop_glue_idx.map_or(0, |d| d + 1));
             unit.push_inst(IirOp::DynCast, pack2(value.0, idx), ty, span)
         }
         IirInstView::DynCall {

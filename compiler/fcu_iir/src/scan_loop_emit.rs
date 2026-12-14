@@ -48,10 +48,13 @@ fn lookup_unit_index(fcu: &Fcu, map: &UnitKeyLookup, key: crate::MonoKey) -> Opt
 
 /// Maximum interpreter steps allowed per single probe path (bounded compile-time work).
 const MAX_PROBE_STEPS: usize = 2048;
+
 /// Maximum call depth when following pure helper `CallDirect`s across `all_units`.
 const MAX_CALL_DEPTH: usize = 14;
+
 /// Maximum symbolic paths explored during Mode 2 multi-byte prefix rule extraction.
 const MAX_SYMBOLIC_PATHS: usize = 64;
+
 /// Fixed baseline 128-bit SIMD vector width in bytes (`<16 x i8>` — SSE2 / NEON baseline).
 const SIMD_BLOCK_WIDTH: u32 = 16;
 
@@ -338,8 +341,9 @@ impl<'a> ScanIirEval<'a> {
                 if dom.is_empty() {
                     return EvalFlow::Bail;
                 }
-                if dom.count() == 1 {
-                    let b = dom.iter().next().unwrap();
+                if dom.count() == 1
+                    && let Some(b) = dom.iter().next()
+                {
                     EvalFlow::Normal(EvalVal::Int {
                         bits: b as u128,
                         width: 8,
@@ -2735,17 +2739,39 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let eff = unwrap_value_term(self.fcu, term);
         match self.fcu.pool.view(eff) {
             TermData::Nominal { decl, args } => {
-                let is_slice_name = self
+                // Canonical builtin `Slice<u8>` check: require builtin package + exact
+                // canonical path + structural `{ *u8, usize }` two-field layout so no
+                // user-defined `struct Slice` is ever misrouted.
+                let is_builtin_slice = self
                     .fcu
                     .decls
                     .meta(decl)
-                    .is_some_and(|m| self.fcu.pool.sym_str(m.name) == "Slice");
-                is_slice_name
-                    && args.len() == 1
-                    && matches!(
-                        self.fcu.pool.view(unwrap_value_term(self.fcu, args[0])),
-                        TermData::Primitive(Primitive::U8)
-                    )
+                    .is_some_and(|m| crate::lower::is_builtin_package(self.fcu, m.pkg))
+                    && self.fcu.cold_meta.decl_path(decl).as_deref() == Some("builtin.Slice");
+                if !is_builtin_slice || args.len() != 1 {
+                    return false;
+                }
+                if !matches!(
+                    self.fcu.pool.view(unwrap_value_term(self.fcu, args[0])),
+                    TermData::Primitive(Primitive::U8)
+                ) {
+                    return false;
+                }
+                let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
+                    return false;
+                };
+                let words = self.fcu.pool.extra_slice(hdr.fields);
+                if words.len() != 4 {
+                    return false;
+                }
+                let f0 = TermId(words[1]);
+                let f1 = TermId(words[3]);
+                let f0_is_ptr = matches!(self.fcu.pool.view(f0), TermData::Pointer(_));
+                let f1_is_usize = matches!(
+                    self.fcu.pool.view(f1),
+                    TermData::Primitive(Primitive::Usize)
+                );
+                f0_is_ptr && f1_is_usize
             }
             _ => false,
         }

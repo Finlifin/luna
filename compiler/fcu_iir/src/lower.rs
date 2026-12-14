@@ -67,6 +67,97 @@ impl<'a> FcuLayoutWorld<'a> {
     }
 }
 
+/// Canonical backend layout role for compiler-bound normal-form storage heads.
+///
+/// Resolved via `fcu.protocols.*`, builtin `.X'builtin` constant bindings, and
+/// canonical builtin-package declaration identity rather than bare declaration
+/// names so user-defined types named `Tuple`, `List`, `Array`, `SimdStorage`,
+/// `Simd`, or `Slice` are never misrouted (`AGENTS.md` §5, `GAP-06-04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuiltinNfLayoutKind {
+    Tuple,
+    List,
+    Array,
+    MaybeUninitStorage,
+    ManuallyDropStorage,
+    SimdStorage,
+}
+
+#[inline]
+pub(crate) fn is_builtin_package(fcu: &Fcu, pkg: fcu::PackageId) -> bool {
+    fcu.packages.is_builtin_impl_exempt(pkg)
+        || fcu.protocols.builtin_implementation_packages.contains(&pkg)
+}
+
+#[inline]
+fn fcu_has_registered_builtin_packages(fcu: &Fcu) -> bool {
+    if !fcu.protocols.builtin_implementation_packages.is_empty() {
+        return true;
+    }
+    for raw in 0..fcu.packages.len() {
+        if fcu
+            .packages
+            .is_builtin_impl_exempt(fcu::PackageId(raw as u16))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify a `TermData::NormalForm { head, .. }` declaration into its backend
+/// storage layout role, returning `None` for every user-defined declaration.
+pub(crate) fn classify_builtin_nf_head(fcu: &Fcu, head: DeclId) -> Option<BuiltinNfLayoutKind> {
+    if fcu.protocols.tuple_nf_decl == Some(head) {
+        return Some(BuiltinNfLayoutKind::Tuple);
+    }
+    if fcu.protocols.list_nf_decl == Some(head) {
+        return Some(BuiltinNfLayoutKind::List);
+    }
+    let meta = fcu.decls.meta(head)?;
+    if !matches!(
+        meta.kind,
+        fcu::DeclKind::Const | fcu::DeclKind::NormalFormHead
+    ) {
+        return None;
+    }
+    let in_builtin_pkg = is_builtin_package(fcu, meta.pkg);
+    // 1. Authoritative compiler `.X'builtin` constant binding (`OwnedExprKind::Builtin`)
+    //    published in `fcu.decls.consts` by `fcu_elab` inside builtin packages.
+    if in_builtin_pkg
+        && let Some(cv) = fcu.decls.consts.get(head.0)
+        && let TermData::ValFunction { decl, args } = fcu.pool.view(cv.val)
+        && decl == head
+        && let Some(first) = args.into_iter().next()
+        && let TermData::ValSymbol(bsym) = fcu.pool.view(first)
+    {
+        return match fcu.pool.sym_str(bsym) {
+            "Tuple" => Some(BuiltinNfLayoutKind::Tuple),
+            "List" => Some(BuiltinNfLayoutKind::List),
+            "Array" => Some(BuiltinNfLayoutKind::Array),
+            "MaybeUninitStorage" => Some(BuiltinNfLayoutKind::MaybeUninitStorage),
+            "ManuallyDropStorage" => Some(BuiltinNfLayoutKind::ManuallyDropStorage),
+            "SimdStorage" => Some(BuiltinNfLayoutKind::SimdStorage),
+            _ => None,
+        };
+    }
+    // 2. Canonical builtin-package declaration path fallback (covers pre-ConstVal
+    //    normal-form heads mounted from `.flimg` and standalone unit-test `Fcu`s).
+    //    Never matches bare `meta.name` or user-package declarations.
+    if !in_builtin_pkg && fcu_has_registered_builtin_packages(fcu) {
+        return None;
+    }
+    match fcu.cold_meta.decl_path(head).as_deref() {
+        Some("builtin.Tuple") => Some(BuiltinNfLayoutKind::Tuple),
+        Some("meta.List") => Some(BuiltinNfLayoutKind::List),
+        Some("builtin.Array") => Some(BuiltinNfLayoutKind::Array),
+        Some("builtin.MaybeUninitStorage") => Some(BuiltinNfLayoutKind::MaybeUninitStorage),
+        Some("builtin.ManuallyDropStorage") => Some(BuiltinNfLayoutKind::ManuallyDropStorage),
+        Some("std.SimdStorage") => Some(BuiltinNfLayoutKind::SimdStorage),
+        _ => None,
+    }
+}
+
 impl LayoutWorld for FcuLayoutWorld<'_> {
     fn pool(&self) -> &SemanticPool {
         &self.fcu.pool
@@ -77,32 +168,14 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
     }
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
-        if self.fcu.protocols.tuple_nf_decl == Some(head) {
-            return Some(NormalFormRole::Tuple);
-        }
-        let meta = self.fcu.decls.meta(head)?;
-        let is_builtin_pkg = self
-            .fcu
-            .protocols
-            .builtin_implementation_packages
-            .is_empty()
-            || self
-                .fcu
-                .protocols
-                .builtin_implementation_packages
-                .contains(&meta.pkg);
-        if !is_builtin_pkg {
-            return None;
-        }
-        match self.fcu.pool.sym_str(meta.name) {
-            "Tuple" => Some(NormalFormRole::Tuple),
-            "List" => Some(NormalFormRole::List),
-            "Array" => Some(NormalFormRole::Array),
-            "MaybeUninitStorage" => Some(NormalFormRole::MaybeUninitStorage),
-            "ManuallyDropStorage" => Some(NormalFormRole::ManuallyDropStorage),
-            "SimdStorage" => Some(NormalFormRole::SimdVector),
-            _ => None,
-        }
+        classify_builtin_nf_head(self.fcu, head).map(|kind| match kind {
+            BuiltinNfLayoutKind::Tuple => NormalFormRole::Tuple,
+            BuiltinNfLayoutKind::List => NormalFormRole::List,
+            BuiltinNfLayoutKind::Array => NormalFormRole::Array,
+            BuiltinNfLayoutKind::MaybeUninitStorage => NormalFormRole::MaybeUninitStorage,
+            BuiltinNfLayoutKind::ManuallyDropStorage => NormalFormRole::ManuallyDropStorage,
+            BuiltinNfLayoutKind::SimdStorage => NormalFormRole::SimdVector,
+        })
     }
 
     fn declaration_alignment(&mut self, decl: DeclId) -> Option<u64> {
@@ -1587,28 +1660,42 @@ impl<'a> UnitLowerer<'a> {
             TermData::ContextualClosure { context, signature } => {
                 let nc = self.normalize_field_types(context, depth + 1);
                 let ns = self.normalize_field_types(signature, depth + 1);
-                match pool.view(nc) {
-                    TermData::ClosureContextValue(env) | TermData::Tuple(env) => {
-                        let env_vec: SmallVec<[TermId; 4]> = env.into_iter().collect();
+                if matches!(pool.view(ns), TermData::TraitObject { .. }) {
+                    if nc != context || ns != signature {
                         pool.intern_term(
                             self.tid,
-                            &TermKey::Closure {
-                                environment: &env_vec,
+                            &TermKey::ContextualClosure {
+                                context: nc,
                                 signature: ns,
                             },
                         )
+                    } else {
+                        term
                     }
-                    _ => {
-                        if nc != context || ns != signature {
+                } else {
+                    match pool.view(nc) {
+                        TermData::ClosureContextValue(env) | TermData::Tuple(env) => {
+                            let env_vec: SmallVec<[TermId; 4]> = env.into_iter().collect();
                             pool.intern_term(
                                 self.tid,
-                                &TermKey::ContextualClosure {
-                                    context: nc,
+                                &TermKey::Closure {
+                                    environment: &env_vec,
                                     signature: ns,
                                 },
                             )
-                        } else {
-                            term
+                        }
+                        _ => {
+                            if nc != context || ns != signature {
+                                pool.intern_term(
+                                    self.tid,
+                                    &TermKey::ContextualClosure {
+                                        context: nc,
+                                        signature: ns,
+                                    },
+                                )
+                            } else {
+                                term
+                            }
                         }
                     }
                 }
@@ -1914,36 +2001,36 @@ impl<'a> UnitLowerer<'a> {
         // Normalize deferred `!DecideAllocErr(alloc) T` on cross-package specializations
         // whenever `alloc` is `DefaultAllocator.default` or `eliminates_alloc_err` is known.
         if let TermData::DeferredErrorResult { errors, result } = pool.view(term) {
-            let (is_decide_alloc, arg_is_default_alloc) =
-                match pool.view(errors) {
-                    TermData::ComptimeCall {
-                        decl: head, args, ..
-                    }
-                    | TermData::NormalForm { head, args, .. } => {
-                        let is_da =
-                            self.fcu.cold_meta.decl_path(head).is_some_and(|p| {
-                                p.ends_with(".DecideAllocErr") || p == "DecideAllocErr"
-                            }) || self.fcu.decls.meta(head).is_some_and(|m| {
-                                pool.try_sym_str(m.name) == Some("DecideAllocErr")
-                            });
-                        let is_def = args.into_iter().next().is_some_and(|a| {
-                            matches!(
-                                pool.view(a),
-                                TermData::RuntimeGlobal(gid)
-                                    if gid == GlobalRuntimeId(0)
-                                        || self.fcu.runtime_origins.origin(gid)
-                                            == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
-                                        || pool
-                                            .global_runtime_info(gid)
-                                            .is_some_and(|d| {
-                                                d.label == "std.mem.DefaultAllocator.default"
-                                            })
-                            )
-                        });
-                        (is_da, is_def)
-                    }
-                    _ => (false, false),
-                };
+            let (is_decide_alloc, arg_is_default_alloc) = match pool.view(errors) {
+                TermData::ComptimeCall {
+                    decl: head, args, ..
+                }
+                | TermData::NormalForm { head, args, .. } => {
+                    let is_da = self.fcu.decls.meta(head).is_some_and(|m| {
+                        is_builtin_package(self.fcu, m.pkg)
+                            || !fcu_has_registered_builtin_packages(self.fcu)
+                    }) && matches!(
+                        self.fcu.cold_meta.decl_path(head).as_deref(),
+                        Some("std.DecideAllocErr" | "std.mem.DecideAllocErr")
+                    );
+                    let is_def = args.into_iter().next().is_some_and(|a| {
+                        matches!(
+                            pool.view(a),
+                            TermData::RuntimeGlobal(gid)
+                                if gid == GlobalRuntimeId(0)
+                                    || self.fcu.runtime_origins.origin(gid)
+                                        == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                    || pool
+                                        .global_runtime_info(gid)
+                                        .is_some_and(|d| {
+                                            d.label == "std.mem.DefaultAllocator.default"
+                                        })
+                        )
+                    });
+                    (is_da, is_def)
+                }
+                _ => (false, false),
+            };
             if is_decide_alloc {
                 if self.shape.eliminates_alloc_err || arg_is_default_alloc {
                     return self.apply_alloc_err_policy(result);
@@ -2443,12 +2530,11 @@ impl<'a> UnitLowerer<'a> {
                 .fcu
                 .pool
                 .intern_term(self.tid, &TermKey::Pointer(next_term));
-            let next_ptr_env =
-                if max_runtime_hole_index(&self.fcu.pool, next_ptr_ty, 0).is_some() {
-                    local_tr.env
-                } else {
-                    RuntimeEnvId::EMPTY
-                };
+            let next_ptr_env = if max_runtime_hole_index(&self.fcu.pool, next_ptr_ty, 0).is_some() {
+                local_tr.env
+            } else {
+                RuntimeEnvId::EMPTY
+            };
             cur_ptr = self.unit.push_inst(
                 IirOp::PtrAnonField,
                 pack2(cur_ptr.0, fidx),
@@ -4677,6 +4763,114 @@ impl<'a> UnitLowerer<'a> {
                 for ea in env_arguments.iter() {
                     env_args.push(self.lower_expr(ea)?);
                 }
+                // Materialize runtime-dependent env arguments carried by `concrete_subj.env`
+                // for contextual `%c dyn Trait` objects when HIR left `env_arguments` implicit.
+                if env_args.is_empty() && !concrete_subj.env.is_empty() {
+                    let atoms: SmallVec<[RuntimeAtom; 4]> = self
+                        .fcu
+                        .pool
+                        .env_atoms(concrete_subj.env)
+                        .iter()
+                        .copied()
+                        .collect();
+                    for atom in atoms {
+                        let ev = match atom.as_entry() {
+                            RuntimeAtomKind::Local { slot, .. }
+                                if (slot as usize) < self.unit.locals.len() =>
+                            {
+                                let loc = LocalIdx(slot);
+                                let lty = self.unit.locals[loc.index()].ty;
+                                let local_inst =
+                                    self.unit.push_inst(IirOp::Local, u64::from(loc.0), lty, span);
+                                if matches!(self.fcu.pool.view(lty.core), TermData::Pointer(_)) {
+                                    local_inst
+                                } else {
+                                    let ptr_core = self
+                                        .fcu
+                                        .pool
+                                        .intern_term(self.tid, &TermKey::Pointer(lty.core));
+                                    self.unit.push_inst(
+                                        IirOp::AddressOf,
+                                        u64::from(local_inst.0),
+                                        TypeRef::new(ptr_core, lty.env),
+                                        span,
+                                    )
+                                }
+                            }
+                            RuntimeAtomKind::Bound { param_index, .. } => {
+                                let ep_local = self
+                                    .unit
+                                    .env_params
+                                    .iter()
+                                    .find(|ep| ep.hole_id == u32::from(param_index))
+                                    .or_else(|| self.unit.env_params.get(param_index as usize))
+                                    .map(|ep| ep.local);
+                                if let Some(loc) = ep_local {
+                                    let lty = self.unit.locals[loc.index()].ty;
+                                    let local_inst = self.unit.push_inst(
+                                        IirOp::Local,
+                                        u64::from(loc.0),
+                                        lty,
+                                        span,
+                                    );
+                                    if matches!(self.fcu.pool.view(lty.core), TermData::Pointer(_))
+                                    {
+                                        local_inst
+                                    } else {
+                                        let ptr_core = self
+                                            .fcu
+                                            .pool
+                                            .intern_term(self.tid, &TermKey::Pointer(lty.core));
+                                        self.unit.push_inst(
+                                            IirOp::AddressOf,
+                                            u64::from(local_inst.0),
+                                            TypeRef::new(ptr_core, lty.env),
+                                            span,
+                                        )
+                                    }
+                                } else {
+                                    self.unit.push_inst(
+                                        IirOp::OptionalAbsent,
+                                        0,
+                                        TypeRef::from_closed(TermId::TY_PTR_U8),
+                                        span,
+                                    )
+                                }
+                            }
+                            _ => self.unit.push_inst(
+                                IirOp::OptionalAbsent,
+                                0,
+                                TypeRef::from_closed(TermId::TY_PTR_U8),
+                                span,
+                            ),
+                        };
+                        env_args.push(ev);
+                    }
+                }
+                // Register every runtime-dispatchable trait method as a callee so `fcu_driver`
+                // resolves it to the concrete `impl` method and monomorphizes it automatically.
+                let vtable_methods = crate::unit::trait_vtable_methods(self.fcu, interface);
+                let mut method_callees: SmallVec<[u32; 8]> =
+                    SmallVec::with_capacity(vtable_methods.len());
+                if !vtable_methods.is_empty() {
+                    let mut combined: SmallVec<[TermId; 6]> =
+                        SmallVec::with_capacity(1 + iface_args_vec.len());
+                    combined.push(concrete_subj.core);
+                    combined.extend_from_slice(&iface_args_vec);
+                    let method_arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &combined);
+                    for member_decl in vtable_methods {
+                        let mkey = MonoKey::new(member_decl, method_arg_slice, env_shape);
+                        let callee_idx = self.register_callee(mkey);
+                        method_callees.push(callee_idx);
+                    }
+                }
+                let drop_glue_opt = if term_needs_drop_iir(self.fcu, concrete_subj.core, 0) {
+                    let dg_idx =
+                        self.register_drop_glue(DropGlueRoot::new(concrete_subj.core, env_shape));
+                    dg_idx + 1
+                } else {
+                    0
+                };
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[
                     vtable_idx,
@@ -4686,6 +4880,11 @@ impl<'a> UnitLowerer<'a> {
                 for ea in env_args {
                     self.unit.extra.push(ea.0);
                 }
+                self.unit.extra.push(method_callees.len() as u32);
+                for mc in method_callees {
+                    self.unit.extra.push(mc);
+                }
+                self.unit.extra.push(drop_glue_opt);
                 Ok(self
                     .unit
                     .push_inst(IirOp::DynCast, pack2(v.0, extra_idx), ty, span))
@@ -5430,16 +5629,16 @@ impl<'a> UnitLowerer<'a> {
 
     fn find_alloc_err_term(&self) -> Option<TermId> {
         let count = self.fcu.decls.decl_count();
+        let has_builtins = fcu_has_registered_builtin_packages(self.fcu);
         for raw in 0..count {
             let d = DeclId(raw);
             if let Some(meta) = self.fcu.decls.meta(d)
                 && matches!(meta.kind, fcu::DeclKind::Enum | fcu::DeclKind::Struct)
-                && self.fcu.pool.try_sym_str(meta.name) == Some("AllocErr")
-                && self
-                    .fcu
-                    .cold_meta
-                    .decl_path(d)
-                    .is_none_or(|p| p.ends_with(".AllocErr") || p == "AllocErr")
+                && (!has_builtins || is_builtin_package(self.fcu, meta.pkg))
+                && matches!(
+                    self.fcu.cold_meta.decl_path(d).as_deref(),
+                    Some("std.AllocErr" | "std.mem.AllocErr" | "builtin.AllocErr")
+                )
             {
                 return Some(
                     self.fcu
@@ -5724,6 +5923,7 @@ impl<'a> UnitLowerer<'a> {
             .collect();
         fn match_template(
             fcu: &fcu::Fcu,
+            tid: ThreadId,
             template: TermId,
             concrete: TermId,
             limit: usize,
@@ -5772,7 +5972,7 @@ impl<'a> UnitLowerer<'a> {
                 }
                 (TermData::Pointer(t_in), TermData::Pointer(c_in))
                 | (TermData::Optional(t_in), TermData::Optional(c_in)) => {
-                    match_template(fcu, t_in, c_in, limit, clause_names, out);
+                    match_template(fcu, tid, t_in, c_in, limit, clause_names, out);
                 }
                 (
                     TermData::ErrorResult {
@@ -5786,10 +5986,10 @@ impl<'a> UnitLowerer<'a> {
                 ) => {
                     if t_errs.len() == c_errs.len() {
                         for (te, ce) in t_errs.into_iter().zip(c_errs.into_iter()) {
-                            match_template(fcu, te, ce, limit, clause_names, out);
+                            match_template(fcu, tid, te, ce, limit, clause_names, out);
                         }
                     }
-                    match_template(fcu, t_ok, c_ok, limit, clause_names, out);
+                    match_template(fcu, tid, t_ok, c_ok, limit, clause_names, out);
                 }
                 (
                     TermData::ErrorResult { result: t_ok, .. }
@@ -5797,29 +5997,29 @@ impl<'a> UnitLowerer<'a> {
                     TermData::ErrorResult { result: c_ok, .. }
                     | TermData::DeferredErrorResult { result: c_ok, .. },
                 ) => {
-                    match_template(fcu, t_ok, c_ok, limit, clause_names, out);
+                    match_template(fcu, tid, t_ok, c_ok, limit, clause_names, out);
                 }
                 (
                     TermData::ErrorResult { result: t_ok, .. }
                     | TermData::DeferredErrorResult { result: t_ok, .. },
                     _,
                 ) => {
-                    match_template(fcu, t_ok, concrete, limit, clause_names, out);
+                    match_template(fcu, tid, t_ok, concrete, limit, clause_names, out);
                 }
                 (
                     TermData::Computation { result: t_res, .. },
                     TermData::Computation { result: c_res, .. },
                 ) => {
-                    match_template(fcu, t_res, c_res, limit, clause_names, out);
+                    match_template(fcu, tid, t_res, c_res, limit, clause_names, out);
                 }
                 (TermData::Computation { result: t_res, .. }, _) => {
-                    match_template(fcu, t_res, concrete, limit, clause_names, out);
+                    match_template(fcu, tid, t_res, concrete, limit, clause_names, out);
                 }
                 (TermData::Tuple(t_elems), TermData::Tuple(c_elems))
                     if t_elems.len() == c_elems.len() =>
                 {
                     for (te, ce) in t_elems.into_iter().zip(c_elems.into_iter()) {
-                        match_template(fcu, te, ce, limit, clause_names, out);
+                        match_template(fcu, tid, te, ce, limit, clause_names, out);
                     }
                 }
                 (
@@ -5835,7 +6035,7 @@ impl<'a> UnitLowerer<'a> {
                     },
                 ) if th == ch => {
                     for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
-                        match_template(fcu, ta, ca, limit, clause_names, out);
+                        match_template(fcu, tid, ta, ca, limit, clause_names, out);
                     }
                 }
                 (
@@ -5849,7 +6049,60 @@ impl<'a> UnitLowerer<'a> {
                     },
                 ) if td == cd => {
                     for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
-                        match_template(fcu, ta, ca, limit, clause_names, out);
+                        match_template(fcu, tid, ta, ca, limit, clause_names, out);
+                    }
+                }
+                (
+                    TermData::ContextualClosure {
+                        context: t_ctx,
+                        signature: t_sig,
+                    },
+                    TermData::ContextualClosure {
+                        context: c_ctx,
+                        signature: c_sig,
+                    },
+                ) => {
+                    match_template(fcu, tid, t_ctx, c_ctx, limit, clause_names, out);
+                    match_template(fcu, tid, t_sig, c_sig, limit, clause_names, out);
+                }
+                (
+                    TermData::ContextualClosure {
+                        context: t_ctx,
+                        signature: t_sig,
+                    },
+                    TermData::Closure {
+                        environment,
+                        signature: c_sig,
+                    },
+                ) => {
+                    let env_vec: SmallVec<[TermId; 4]> = environment.into_iter().collect();
+                    let c_ctx = pool.intern_term(tid, &TermKey::ClosureContextValue(&env_vec));
+                    match_template(fcu, tid, t_ctx, c_ctx, limit, clause_names, out);
+                    match_template(fcu, tid, t_sig, c_sig, limit, clause_names, out);
+                }
+                (
+                    TermData::ContextualClosure {
+                        context: t_ctx,
+                        signature: t_sig,
+                    },
+                    TermData::TraitObject { .. },
+                ) => {
+                    let empty_ctx = pool.intern_term(tid, &TermKey::ClosureContextValue(&[]));
+                    match_template(fcu, tid, t_ctx, empty_ctx, limit, clause_names, out);
+                    match_template(fcu, tid, t_sig, concrete, limit, clause_names, out);
+                }
+                (
+                    TermData::TraitObject {
+                        interface: ti,
+                        args: targs,
+                    },
+                    TermData::TraitObject {
+                        interface: ci,
+                        args: cargs,
+                    },
+                ) if ti == ci => {
+                    for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
+                        match_template(fcu, tid, ta, ca, limit, clause_names, out);
                     }
                 }
                 _ => {}
@@ -5859,6 +6112,7 @@ impl<'a> UnitLowerer<'a> {
             let arg_ty = self.unit.tys[arg_iir.index()].core;
             match_template(
                 self.fcu,
+                self.tid,
                 *pt,
                 arg_ty,
                 callee_clause_count,
@@ -6144,6 +6398,46 @@ impl<'a> UnitLowerer<'a> {
         };
 
         if let Some(callee_key) = direct_mono {
+            // Refine unresolved contextual trait-object return types (e.g. `relay_reading`
+            // returning `%c dyn Trait` where `c` was just inferred by `match_template`).
+            let call_ty = if matches!(
+                self.fcu.pool.view(ty.core),
+                TermData::ContextualClosure { context, .. }
+                    if context == TermId::ANY_TYPE
+                        || matches!(self.fcu.pool.view(context), TermData::Bound { .. })
+            ) && let Some(sig_data) = self.fcu.decls.sigs.get(callee_key.decl.0)
+            {
+                let mut fn_ty = sig_data.sig;
+                for _ in 0..4 {
+                    match self.fcu.pool.view(fn_ty) {
+                        TermData::PureFunction(inner)
+                        | TermData::UnsafeFunction(inner)
+                        | TermData::AbiFunction { inner, .. } => fn_ty = inner,
+                        _ => break,
+                    }
+                }
+                if let TermData::Function { result, .. } = self.fcu.pool.view(fn_ty) {
+                    let c_args: SmallVec<[TermId; 4]> = self
+                        .fcu
+                        .pool
+                        .term_slice(callee_key.type_args)
+                        .iter()
+                        .copied()
+                        .collect();
+                    if !c_args.is_empty() {
+                        let r1 = subst_term(&self.fcu.pool, self.tid, result, 1, &c_args);
+                        let refined = subst_term(&self.fcu.pool, self.tid, r1, 0, &c_args);
+                        let refined = self.normalize_field_types(refined, 0);
+                        TypeRef::new(refined, ty.env)
+                    } else {
+                        ty
+                    }
+                } else {
+                    ty
+                }
+            } else {
+                ty
+            };
             let callee_idx = self.register_callee(callee_key);
             let extra_idx = self.unit.extra.len() as u32;
             self.unit
@@ -6155,9 +6449,12 @@ impl<'a> UnitLowerer<'a> {
             for e in env_args {
                 self.unit.extra.push(e.0);
             }
-            Ok(self
-                .unit
-                .push_inst(IirOp::CallDirect, pack2(callee_idx, extra_idx), ty, span))
+            Ok(self.unit.push_inst(
+                IirOp::CallDirect,
+                pack2(callee_idx, extra_idx),
+                call_ty,
+                span,
+            ))
         } else {
             let callee_iir = self.lower_expr(callee_expr)?;
             let extra_idx = self.unit.extra.len() as u32;
@@ -6360,11 +6657,7 @@ impl<'a> UnitLowerer<'a> {
             TermData::Primitive(semantic_pool::Primitive::Void) => SmallVec::new(),
             TermData::Tuple(ts) => ts.into_iter().collect(),
             TermData::NormalForm { head, args, .. }
-                if self
-                    .fcu
-                    .cold_meta
-                    .decl_path(head)
-                    .is_some_and(|p| p == "builtin.Tuple") =>
+                if classify_builtin_nf_head(self.fcu, head) == Some(BuiltinNfLayoutKind::Tuple) =>
             {
                 let mut out = SmallVec::new();
                 if args.len() == 1 {
@@ -6480,10 +6773,7 @@ fn reduce_tuple_append(
             Some(pool.intern_term(tid, &TermKey::Tuple(&items)))
         }
         TermData::NormalForm { head, args, .. }
-            if fcu
-                .cold_meta
-                .decl_path(head)
-                .is_some_and(|p| p == "builtin.Tuple") =>
+            if classify_builtin_nf_head(fcu, head) == Some(BuiltinNfLayoutKind::Tuple) =>
         {
             let mut items: SmallVec<[TermId; 8]> = SmallVec::new();
             if args.len() == 1 {
@@ -6805,15 +7095,15 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
             _ => false,
         },
         TermData::NormalForm { head, args, .. } => {
-            let head_name = fcu
-                .decls
-                .meta(head)
-                .map(|m| fcu.pool.sym_str(m.name))
-                .unwrap_or("");
             let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
-            match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
-                "Array" => {
+            match classify_builtin_nf_head(fcu, head) {
+                Some(
+                    BuiltinNfLayoutKind::ManuallyDropStorage
+                    | BuiltinNfLayoutKind::MaybeUninitStorage
+                    | BuiltinNfLayoutKind::SimdStorage
+                    | BuiltinNfLayoutKind::List,
+                ) => false,
+                Some(BuiltinNfLayoutKind::Array) => {
                     let len = arg_vec
                         .get(1)
                         .and_then(|&t| match fcu.pool.view(t) {
@@ -6826,7 +7116,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                             .first()
                             .is_some_and(|&elem| term_needs_drop_iir(fcu, elem, depth + 1))
                 }
-                "Tuple" => {
+                Some(BuiltinNfLayoutKind::Tuple) => {
                     let mut elems = SmallVec::<[TermId; 8]>::new();
                     for a in arg_vec {
                         collect_tuple_nf_elems_iir(fcu, a, &mut elems, 0);
@@ -6835,7 +7125,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                         .into_iter()
                         .any(|e| term_needs_drop_iir(fcu, e, depth + 1))
                 }
-                _ => false,
+                None => false,
             }
         }
         _ => false,
