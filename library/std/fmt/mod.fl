@@ -1,4 +1,19 @@
-pub use arguments.{comptime_format, eprint, eprintln, format, format_debug, format_into, print, print_value, println, println_value, write_fmt}
+pub use arguments.{
+    comptime_format,
+    eprint,
+    eprintln,
+    format,
+    format_debug,
+    format_into,
+    print,
+    print_value,
+    println,
+    println_value,
+    try_format,
+    try_format_debug,
+    try_format_into,
+    write_fmt,
+}
 pub use builtin.fmt.{
     ByteWriter,
     Debug,
@@ -14,5 +29,5 @@ pub use builtin.fmt.{
     options,
     write_ptr_debug,
 }
-pub use meta.ComptimeDisplay;
+pub use meta.{ComptimeDebug, ComptimeDisplay}
 pub use parse.{ComptimeParse, FormatErr, FormatKind, FormatPiece, FormatPlan, Parse}

@@ -35,7 +35,7 @@ pub use locks.{
     TryLockErr,
     WaitTimeoutResult,
 }
-pub use .mem.arc.Arc;
+pub use .mem.arc.{Arc, ArcRef}
 pub use marker.{Send, Sync}
 
 pub use atomics.{

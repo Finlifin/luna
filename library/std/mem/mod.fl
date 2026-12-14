@@ -11,7 +11,7 @@ pub use allocator.{
     deliver_alloc,
     is_default_allocator,
 }
-pub use arc.Arc;
+pub use arc.{Arc, ArcRef}
 pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
 pub use boxed.Box;
 pub use rc.Rc;

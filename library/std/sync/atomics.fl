@@ -357,7 +357,11 @@ where
     }
 }
 
--- Internal comptime helper for `std` static counters; intentionally omitted from `std.sync`.
+-- Internal comptime helpers for `std` static counters; intentionally omitted from `std.sync`.
+pub pure comptime fn static_atomic_u32(value: u32) -> Atomic<u32> {
+    Atomic<u32> { inner: value }
+}
+
 pub pure comptime fn static_atomic_u64(value: u64) -> Atomic<u64> {
     Atomic<u64> { inner: value }
 }

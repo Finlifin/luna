@@ -514,7 +514,7 @@ impl Send for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -780,6 +780,6 @@ where
 impl Send for GuardedStackPool<.A = A, .allocator = alloc>
 where
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}

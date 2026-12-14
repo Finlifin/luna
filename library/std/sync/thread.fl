@@ -9,7 +9,17 @@ use mem.layout.Layout;
 use runtime.task.TaskErr;
 use std.os.linux;
 use string.string.String;
-use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
+use sync.atomics.{
+    AtomicBool,
+    AtomicOrdering,
+    AtomicU32,
+    AtomicU64,
+    AtomicUsize,
+    fence,
+    static_atomic_u32,
+    static_atomic_u64,
+}
+use sync.futex.{cpu_spin_hint, futex_wait, futex_wait_timeout, futex_wake_one}
 use sync.marker.{Send, Sync}
 use sys;
 use time.duration.Duration;
@@ -37,6 +47,18 @@ mod pthread_c {
 
     ^attrs.abi(.c)
     pub fn pthread_attr_destroy(attr: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub fn pthread_key_create(
+        key: *u32,
+        destructor: ^attrs.abi(.c) unsafe fn(usize) -> void,
+    ) -> i32;
+
+    ^attrs.abi(.c)
+    pub fn pthread_getspecific(key: u32) -> usize;
+
+    ^attrs.abi(.c)
+    pub fn pthread_setspecific(key: u32, value: usize) -> i32;
 }
 
 {-
@@ -85,9 +107,155 @@ impl Send for ThreadId {}
 
 impl Sync for ThreadId {}
 
+const PARK_EMPTY: u32 = 0u32;
+const PARK_NOTIFIED: u32 = 1u32;
+const PARK_PARKED: u32 = 2u32;
+
+struct ParkNode {
+    refs: AtomicUsize,
+    state: AtomicU32,
+    tid: ThreadId,
+}
+
+fn park_node_alloc(initial_refs: usize, tid: ThreadId) -> usize {
+    let layout? = Layout.of(ParkNode) else { builtin.control.runtime_abort() }
+    let block = DefaultAllocator.default.allocate(layout) match {
+        b! => b,
+        error _ => builtin.control.runtime_abort(),
+    }
+    let addr = block.address();
+    unsafe {
+        builtin.mem.raw_write(
+            addr,
+            ParkNode {
+                refs: AtomicUsize.new(initial_refs),
+                state: AtomicU32.new(PARK_EMPTY),
+                tid: tid,
+            },
+        );
+    }
+    addr
+}
+
+fn park_node_retain(addr: usize) {
+    if addr == 0usize {
+        return;
+    }
+    let node = unsafe { builtin.mem.raw_ptr(ParkNode, addr) }
+    let prev = node.refs.fetch_add(1usize, AtomicOrdering.relaxed);
+    if prev == 0usize or prev >= (0usize -% 2usize) {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn park_node_release(addr: usize) {
+    if addr == 0usize {
+        return;
+    }
+    let node = unsafe { builtin.mem.raw_ptr(ParkNode, addr) }
+    let prev = node.refs.fetch_sub(1usize, AtomicOrdering.release);
+    if prev == 1usize {
+        fence(AtomicOrdering.acquire);
+        let layout? = Layout.of(ParkNode) else { return; }
+        unsafe {
+            DefaultAllocator.default.deallocate(RawBlock.from_raw_parts(addr, layout));
+        }
+    }
+}
+
+static park_tls_init_state: AtomicU32 = static_atomic_u32(0u32);
+static park_tls_key: AtomicU32 = static_atomic_u32(0u32);
+
+^attrs.abi(.c)
+unsafe fn park_tls_destructor(node_addr: usize) {
+    park_node_release(node_addr);
+}
+
+fn ensure_park_tls_key() -> ?u32 {
+    inline if build.target.is_linux() {
+        if park_tls_init_state.load(AtomicOrdering.acquire) == 2u32 {
+            return park_tls_key.load(AtomicOrdering.relaxed);
+        }
+        while true {
+            let state = park_tls_init_state.load(AtomicOrdering.acquire);
+            if state == 2u32 {
+                return park_tls_key.load(AtomicOrdering.relaxed);
+            }
+            if state == 0u32 {
+                park_tls_init_state.compare_exchange(
+                    0u32,
+                    1u32,
+                    AtomicOrdering.acq_rel,
+                    AtomicOrdering.relaxed,
+                ) match {
+                    _! => {
+                        var raw_key: u32 = 0u32;
+                        let rc = unsafe {
+                            pthread_c.pthread_key_create(raw_key.ref, park_tls_destructor)
+                        }
+                        if rc != 0i32 {
+                            park_tls_init_state.store(0u32, AtomicOrdering.release);
+                            return null;
+                        }
+                        park_tls_key.store(raw_key, AtomicOrdering.relaxed);
+                        park_tls_init_state.store(2u32, AtomicOrdering.release);
+                        return raw_key;
+                    },
+                    error _ => {},
+                }
+            }
+            cpu_spin_hint();
+        }
+        null
+    } else {
+        null
+    }
+}
+
+fn install_current_park_node(node_addr: usize) {
+    inline if build.target.is_linux() {
+        let key? = ensure_park_tls_key() else {
+            park_node_release(node_addr);
+            return;
+        }
+        let rc = unsafe { pthread_c.pthread_setspecific(key, node_addr) }
+        if rc != 0i32 {
+            park_node_release(node_addr);
+        }
+    } else {
+        park_node_release(node_addr);
+    }
+}
+
+fn current_park_node_addr() -> usize {
+    inline if build.target.is_linux() {
+        let key? = ensure_park_tls_key() else { return 0usize; }
+        let existing = unsafe { pthread_c.pthread_getspecific(key) }
+        if existing != 0usize {
+            return existing;
+        }
+        let tid = inline if build.target.is_arch(.x86_64) {
+            let raw = std.os.linux.gettid();
+            if raw > 0i64 { ThreadId.new(raw'bitvec.as(u64)) } else { ThreadId.new(1u64) }
+        } else {
+            ThreadId.new(1u64)
+        }
+        let node_addr = park_node_alloc(1usize, tid);
+        let rc = unsafe { pthread_c.pthread_setspecific(key, node_addr) }
+        if rc != 0i32 {
+            park_node_release(node_addr);
+            return 0usize;
+        }
+        node_addr
+    } else {
+        0usize
+    }
+}
+
 pub struct Thread {
     raw_id: ThreadId,
     raw_thread_handle: usize,
+    park_node_addr: usize,
 }
 
 impl Thread {
@@ -100,15 +268,35 @@ impl Thread {
     }
 
     pub fn unpark(*self) {
-        let _ = self;
-
-        -- HOOK(@llvm-effects): signal thread park token.
+        let addr = self.park_node_addr.*;
+        if addr == 0usize {
+            return;
+        }
+        let node = unsafe { builtin.mem.raw_ptr(ParkNode, addr) }
+        let prev = node.state.swap(PARK_NOTIFIED, AtomicOrdering.release);
+        if prev == PARK_PARKED {
+            futex_wake_one(node.state);
+        }
     }
 }
 
 impl Clone for Thread {
     fn clone(*self) -> Self {
-        Thread { raw_id: self.raw_id.*, raw_thread_handle: self.raw_thread_handle.* }
+        let addr = self.park_node_addr.*;
+        park_node_retain(addr);
+        Thread {
+            raw_id: self.raw_id.*,
+            raw_thread_handle: self.raw_thread_handle.*,
+            park_node_addr: addr,
+        }
+    }
+}
+
+impl Drop for Thread {
+    fn drop(*self) {
+        let addr = self.park_node_addr.*;
+        self.park_node_addr.* = 0usize;
+        park_node_release(addr);
     }
 }
 
@@ -141,7 +329,18 @@ struct ThreadStartBox where T: Type, C: Type {
     pkt_addr: usize,
     alloc_addr: usize,
     active_counter_addr: usize,
+    park_node_addr: usize,
     body: C,
+}
+
+struct ThreadStartBoxWith where Arg: Type, T: Type {
+    header: ThreadStartHeader,
+    pkt_addr: usize,
+    alloc_addr: usize,
+    active_counter_addr: usize,
+    park_node_addr: usize,
+    arg: Arg,
+    body: fn(Arg) -> T,
 }
 
 fn drop_thread_packet_typed(alloc_addr: usize, pkt_addr: usize)
@@ -156,6 +355,9 @@ where
             pkt.outcome.assume_init_drop();
         }
     }
+    let park_addr = pkt.header.thread_info.park_node_addr.*;
+    pkt.header.thread_info.park_node_addr.* = 0usize;
+    park_node_release(park_addr);
     let layout? = Layout.of(ThreadPacket<T>) else { return; };
     let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) };
     unsafe {
@@ -187,6 +389,7 @@ where
     let pkt_addr = start.pkt_addr;
     let alloc_addr = start.alloc_addr;
     let active_addr = start.active_counter_addr;
+    let park_addr = start.park_node_addr;
     let body = start.body;
 
     let box_layout = Layout.of(ThreadStartBox<T, %c fn() -> T>);
@@ -200,7 +403,56 @@ where
         null => {},
     }
 
+    if park_addr != 0usize {
+        install_current_park_node(park_addr);
+    }
+
     let value = body();
+    let outcome_ok: !TaskErr T = value;
+    let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) };
+    unsafe {
+        let _ = pkt.outcome.write(outcome_ok);
+    }
+    pkt.outcome_present.store(true, AtomicOrdering.release);
+    pkt.header.finished.store(true, AtomicOrdering.release);
+    if active_addr != 0 {
+        let counter = unsafe { builtin.mem.raw_ptr(AtomicUsize, active_addr) };
+        let _ = counter.fetch_sub(1, AtomicOrdering.acq_rel);
+    }
+    release_thread_packet_raw(pkt_addr);
+}
+
+fn run_thread_start_box_with(box_addr: usize)
+where
+    Arg: Type,
+    T: Type,
+    A: Type,
+    requires A :- Allocator + Sync,
+{
+    let start = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) };
+    let pkt_addr = start.pkt_addr;
+    let alloc_addr = start.alloc_addr;
+    let active_addr = start.active_counter_addr;
+    let park_addr = start.park_node_addr;
+    let arg = start.arg;
+    let body = start.body;
+
+    let box_layout = Layout.of(ThreadStartBoxWith<Arg, T>);
+    box_layout match {
+        l? => {
+            let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) };
+            unsafe {
+                alloc.deallocate(RawBlock.from_raw_parts(box_addr, l));
+            }
+        },
+        null => {},
+    }
+
+    if park_addr != 0usize {
+        install_current_park_node(park_addr);
+    }
+
+    let value = body(arg);
     let outcome_ok: !TaskErr T = value;
     let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) };
     unsafe {
@@ -469,9 +721,145 @@ where
         ThreadBuilder<.A = A, .allocator = alloc> { thread_name: self.thread_name, thread_stack_size: size }
     }
 
-    -- TODO(auto-traits): enforce `Send` on captured closure environment `c`
-    -- once compiler auto-trait derivation supports `Type.vars.Closure` captures.
+    {-
+        Spawns an OS thread running `body`.
+        Requires both the return type `T` and the callable `%c fn() -> T` to
+        satisfy `Send`. Captureless lambdas satisfy `Send` directly via
+        `fn() -> T`; for passing owned `Send` state without relying on compiler
+        closure auto-trait synthesis, prefer `spawn_with`.
+    -}
     pub fn spawn(self, body: %c fn() -> T) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = alloc>
+    where
+        T: Type,
+        requires T :- Send,
+        c: Type.vars.Closure,
+        requires (%c fn() -> T) :- Send,
+    {
+        unsafe { self.spawn_unchecked(body) }
+    }
+
+    {-
+        Spawns an OS thread transferring an explicit `Send` payload `arg` into
+        a captureless entry function `body`.
+    -}
+    pub fn spawn_with(
+        self,
+        arg: Arg,
+        body: fn(Arg) -> T,
+    ) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = alloc>
+    where
+        Arg: Type,
+        requires Arg :- Send,
+        T: Type,
+        requires T :- Send,
+    {
+        let _ = self.thread_name;
+        let stack_sz = self.thread_stack_size;
+        let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
+        let pkt_addr = block.address();
+        let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) };
+        let tid = allocate_thread_id();
+
+        inline if build.target.is_linux() or build.target.is_unix() {
+            let box_layout = Layout.of(ThreadStartBoxWith<Arg, T>) match {
+                l? => l,
+                null => {
+                    unsafe { alloc.deallocate(block) };
+                    return error AllocErr.InvalidLayout;
+                },
+            };
+            let box_block = alloc.allocate(box_layout) match {
+                b! => b,
+                error err => {
+                    unsafe { alloc.deallocate(block) };
+                    return error err;
+                },
+            };
+            let box_addr = box_block.address();
+            let park_addr = inline if build.target.is_linux() {
+                park_node_alloc(2usize, tid)
+            } else {
+                0usize
+            };
+            let pkt = ThreadPacket<T> {
+                header: ThreadPacketHeader {
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: park_addr },
+                    raw_handle: 0,
+                    joined: AtomicBool.new(false),
+                    finished: AtomicBool.new(false),
+                    refs: AtomicUsize.new(2),
+                    drop_fn: |a: usize, p: usize| { drop_thread_packet_typed<T, A>(a, p); },
+                    alloc_addr: alloc_addr,
+                },
+                outcome_present: AtomicBool.new(false),
+                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+            };
+            unsafe {
+                builtin.mem.raw_write(pkt_addr, pkt);
+            }
+            let start = ThreadStartBoxWith<Arg, T> {
+                header: ThreadStartHeader {
+                    run_fn: |addr: usize| { run_thread_start_box_with<Arg, T, A>(addr); },
+                },
+                pkt_addr: pkt_addr,
+                alloc_addr: alloc_addr,
+                active_counter_addr: 0,
+                park_node_addr: park_addr,
+                arg: arg,
+                body: body,
+            };
+            unsafe {
+                builtin.mem.raw_write(box_addr, start);
+            }
+            let raw_h = spawn_pthread_raw(stack_sz, pthread_c_trampoline, box_addr) match {
+                h! => h,
+                error err => {
+                    let _ = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) };
+                    park_node_release(park_addr);
+                    park_node_release(park_addr);
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
+                    return error err;
+                },
+            };
+            let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) };
+            hdr.raw_handle.* = raw_h;
+            hdr.thread_info.raw_thread_handle.* = raw_h;
+            ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
+        } else {
+            let _ = stack_sz;
+            let value = body(arg);
+            let outcome_ok: !TaskErr T = value;
+            let pkt = ThreadPacket<T> {
+                header: ThreadPacketHeader {
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
+                    raw_handle: 0,
+                    joined: AtomicBool.new(true),
+                    finished: AtomicBool.new(true),
+                    refs: AtomicUsize.new(1),
+                    drop_fn: |a: usize, p: usize| { drop_thread_packet_typed<T, A>(a, p); },
+                    alloc_addr: alloc_addr,
+                },
+                outcome_present: AtomicBool.new(true),
+                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+            };
+            unsafe {
+                builtin.mem.raw_write(pkt_addr, pkt);
+            }
+            ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: 0, state_addr: pkt_addr }
+        }
+    }
+
+    {-
+        Spawns an OS thread running an arbitrary capturing closure without
+        verifying `Send` on the captured closure environment `c`.
+
+        Safety: the caller must ensure every value captured in `c` is safe to
+        transfer across thread boundaries (`Send`) and remains valid for the
+        entire lifetime of the spawned thread.
+    -}
+    pub unsafe fn spawn_unchecked(self, body: %c fn() -> T) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
@@ -501,9 +889,14 @@ where
                 },
             };
             let box_addr = box_block.address();
+            let park_addr = inline if build.target.is_linux() {
+                park_node_alloc(2usize, tid)
+            } else {
+                0usize
+            };
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0 },
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: park_addr },
                     raw_handle: 0,
                     joined: AtomicBool.new(false),
                     finished: AtomicBool.new(false),
@@ -524,6 +917,7 @@ where
                 pkt_addr: pkt_addr,
                 alloc_addr: alloc_addr,
                 active_counter_addr: 0,
+                park_node_addr: park_addr,
                 body: body,
             };
             unsafe {
@@ -533,6 +927,8 @@ where
                 h! => h,
                 error err => {
                     let _ = unsafe { builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr) };
+                    park_node_release(park_addr);
+                    park_node_release(park_addr);
                     unsafe { alloc.deallocate(box_block) };
                     unsafe { alloc.deallocate(block) };
                     return error err;
@@ -548,7 +944,7 @@ where
             let outcome_ok: !TaskErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0 },
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
                     raw_handle: 0,
                     joined: AtomicBool.new(true),
                     finished: AtomicBool.new(true),
@@ -592,6 +988,139 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
+        requires (%c fn() -> T) :- Send,
+    {
+        unsafe { self.spawn_unchecked(body) }
+    }
+
+    pub fn spawn_with(
+        *self,
+        arg: Arg,
+        body: fn(Arg) -> T,
+    ) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
+    where
+        Arg: Type,
+        requires Arg :- Send,
+        T: Type,
+        requires T :- Send,
+    {
+        let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
+        let pkt_addr = block.address();
+        let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) };
+        let tid = allocate_thread_id();
+
+        inline if build.target.is_linux() or build.target.is_unix() {
+            let box_layout = Layout.of(ThreadStartBoxWith<Arg, T>) match {
+                l? => l,
+                null => {
+                    unsafe { alloc.deallocate(block) };
+                    return error AllocErr.InvalidLayout;
+                },
+            };
+            let box_block = alloc.allocate(box_layout) match {
+                b! => b,
+                error err => {
+                    unsafe { alloc.deallocate(block) };
+                    return error err;
+                },
+            };
+            let box_addr = box_block.address();
+            self.children.push(pkt_addr) match {
+                _! => {},
+                error err => {
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
+                    return error err;
+                },
+            };
+            let park_addr = inline if build.target.is_linux() {
+                park_node_alloc(2usize, tid)
+            } else {
+                0usize
+            };
+            let pkt = ThreadPacket<T> {
+                header: ThreadPacketHeader {
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: park_addr },
+                    raw_handle: 0,
+                    joined: AtomicBool.new(false),
+                    finished: AtomicBool.new(false),
+                    refs: AtomicUsize.new(3),
+                    drop_fn: |a: usize, p: usize| { drop_thread_packet_typed<T, A>(a, p); },
+                    alloc_addr: alloc_addr,
+                },
+                outcome_present: AtomicBool.new(false),
+                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+            };
+            let _ = self.active_threads.fetch_add(1, AtomicOrdering.acq_rel);
+            let active_addr = unsafe { builtin.mem.ptr_addr(self.active_threads) };
+            let start = ThreadStartBoxWith<Arg, T> {
+                header: ThreadStartHeader {
+                    run_fn: |addr: usize| { run_thread_start_box_with<Arg, T, A>(addr); },
+                },
+                pkt_addr: pkt_addr,
+                alloc_addr: alloc_addr,
+                active_counter_addr: active_addr,
+                park_node_addr: park_addr,
+                arg: arg,
+                body: body,
+            };
+            unsafe {
+                builtin.mem.raw_write(pkt_addr, pkt);
+                builtin.mem.raw_write(box_addr, start);
+            }
+            let raw_h = spawn_pthread_raw(null, pthread_c_trampoline, box_addr) match {
+                h! => h,
+                error err => {
+                    let _ = self.active_threads.fetch_sub(1, AtomicOrdering.acq_rel);
+                    let _ = self.children.pop();
+                    let _ = unsafe { builtin.mem.raw_read(ThreadStartBoxWith<Arg, T>, box_addr) };
+                    park_node_release(park_addr);
+                    park_node_release(park_addr);
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
+                    return error err;
+                },
+            };
+            let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) };
+            hdr.raw_handle.* = raw_h;
+            hdr.thread_info.raw_thread_handle.* = raw_h;
+            ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
+        } else {
+            let value = body(arg);
+            let outcome_ok: !TaskErr T = value;
+            let pkt = ThreadPacket<T> {
+                header: ThreadPacketHeader {
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
+                    raw_handle: 0,
+                    joined: AtomicBool.new(true),
+                    finished: AtomicBool.new(true),
+                    refs: AtomicUsize.new(1),
+                    drop_fn: |a: usize, p: usize| { drop_thread_packet_typed<T, A>(a, p); },
+                    alloc_addr: alloc_addr,
+                },
+                outcome_present: AtomicBool.new(true),
+                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+            };
+            unsafe {
+                builtin.mem.raw_write(pkt_addr, pkt);
+            }
+            ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: 0, state_addr: pkt_addr }
+        }
+    }
+
+    {-
+        Spawns a scoped OS thread running an arbitrary capturing closure
+        without verifying `Send` on the captured closure environment `c`.
+
+        Safety: every value captured in `c` must be safe to transfer to the
+        scoped child thread (`Send`) and outlive the enclosing `ThreadScope`.
+    -}
+    pub unsafe fn spawn_unchecked(*self, body: %c fn() -> T) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
+    where
+        T: Type,
+        requires T :- Send,
+        c: Type.vars.Closure,
     {
         let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
         let block = alloc.allocate(layout)!;
@@ -623,9 +1152,14 @@ where
                     return error err;
                 },
             };
+            let park_addr = inline if build.target.is_linux() {
+                park_node_alloc(2usize, tid)
+            } else {
+                0usize
+            };
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0 },
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: park_addr },
                     raw_handle: 0,
                     joined: AtomicBool.new(false),
                     finished: AtomicBool.new(false),
@@ -645,6 +1179,7 @@ where
                 pkt_addr: pkt_addr,
                 alloc_addr: alloc_addr,
                 active_counter_addr: active_addr,
+                park_node_addr: park_addr,
                 body: body,
             };
             unsafe {
@@ -657,6 +1192,8 @@ where
                     let _ = self.active_threads.fetch_sub(1, AtomicOrdering.acq_rel);
                     let _ = self.children.pop();
                     let _ = unsafe { builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr) };
+                    park_node_release(park_addr);
+                    park_node_release(park_addr);
                     unsafe { alloc.deallocate(box_block) };
                     unsafe { alloc.deallocate(block) };
                     return error err;
@@ -671,7 +1208,7 @@ where
             let outcome_ok: !TaskErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
-                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0 },
+                    thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
                     raw_handle: 0,
                     joined: AtomicBool.new(true),
                     finished: AtomicBool.new(true),
@@ -718,11 +1255,40 @@ where
     T: Type,
     requires T :- Send,
     c: Type.vars.Closure,
+    requires (%c fn() -> T) :- Send,
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn(body)
+}
+
+pub fn spawn_with(
+    arg: Arg,
+    body: fn(Arg) -> T,
+) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = allocator>
+where
+    Arg: Type,
+    requires Arg :- Send,
+    T: Type,
+    requires T :- Send,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ThreadBuilder<.A = A, .allocator = allocator>.new().spawn_with(arg, body)
+}
+
+pub unsafe fn spawn_unchecked(body: %c fn() -> T) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = allocator>
+where
+    T: Type,
+    requires T :- Send,
+    c: Type.vars.Closure,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ThreadBuilder<.A = A, .allocator = allocator>.new().spawn_unchecked(body)
 }
 
 pub fn scope(f: %c fn(*ThreadScope<.A = A, .allocator = allocator>) -> R) -> R
@@ -738,12 +1304,22 @@ where
 }
 
 pub fn current() -> Thread {
+    let park_addr = current_park_node_addr();
+    if park_addr != 0usize {
+        park_node_retain(park_addr);
+        let node = unsafe { builtin.mem.raw_ptr(ParkNode, park_addr) }
+        return Thread {
+            raw_id: node.tid.*,
+            raw_thread_handle: 0usize,
+            park_node_addr: park_addr,
+        };
+    }
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let tid = std.os.linux.gettid();
         let tid_u64: u64 = if tid > 0 { tid'bitvec.as(u64) } else { 1 }
-        Thread { raw_id: ThreadId.new(tid_u64), raw_thread_handle: 0 }
+        Thread { raw_id: ThreadId.new(tid_u64), raw_thread_handle: 0, park_node_addr: 0 }
     } else {
-        Thread { raw_id: ThreadId.new(1), raw_thread_handle: 0 }
+        Thread { raw_id: ThreadId.new(1), raw_thread_handle: 0, park_node_addr: 0 }
     }
 }
 
@@ -759,13 +1335,81 @@ pub fn yield_now() {
 }
 
 pub fn park() {
-    -- HOOK(@llvm-effects): park current thread until `unpark()`.
+    let addr = current_park_node_addr();
+    if addr == 0usize {
+        return;
+    }
+    let node = unsafe { builtin.mem.raw_ptr(ParkNode, addr) }
+    node.state.compare_exchange(
+        PARK_NOTIFIED,
+        PARK_EMPTY,
+        AtomicOrdering.acquire,
+        AtomicOrdering.relaxed,
+    ) match {
+        _! => return,
+        error _ => {},
+    }
+    while true {
+        node.state.compare_exchange(
+            PARK_EMPTY,
+            PARK_PARKED,
+            AtomicOrdering.acquire,
+            AtomicOrdering.acquire,
+        ) match {
+            _! => {
+                while node.state.load(AtomicOrdering.acquire) == PARK_PARKED {
+                    futex_wait(node.state, PARK_PARKED);
+                }
+                let _ = node.state.swap(PARK_EMPTY, AtomicOrdering.acquire);
+                return;
+            },
+            error _ => {
+                node.state.compare_exchange(
+                    PARK_NOTIFIED,
+                    PARK_EMPTY,
+                    AtomicOrdering.acquire,
+                    AtomicOrdering.relaxed,
+                ) match {
+                    _! => return,
+                    error _ => {},
+                }
+            },
+        }
+    }
 }
 
 pub fn park_timeout(dur: Duration) {
-    let _ = dur;
-
-    -- HOOK(@llvm-effects): park current thread with timeout `dur`.
+    let addr = current_park_node_addr();
+    if addr == 0usize {
+        return;
+    }
+    let node = unsafe { builtin.mem.raw_ptr(ParkNode, addr) }
+    node.state.compare_exchange(
+        PARK_NOTIFIED,
+        PARK_EMPTY,
+        AtomicOrdering.acquire,
+        AtomicOrdering.relaxed,
+    ) match {
+        _! => return,
+        error _ => {},
+    }
+    if dur.is_zero() {
+        return;
+    }
+    node.state.compare_exchange(
+        PARK_EMPTY,
+        PARK_PARKED,
+        AtomicOrdering.acquire,
+        AtomicOrdering.acquire,
+    ) match {
+        _! => {
+            let _ = futex_wait_timeout(node.state, PARK_PARKED, dur);
+            let _ = node.state.swap(PARK_EMPTY, AtomicOrdering.acquire);
+        },
+        error _ => {
+            let _ = node.state.swap(PARK_EMPTY, AtomicOrdering.acquire);
+        },
+    }
 }
 
 pub fn available_parallelism() -> !IoErr usize {

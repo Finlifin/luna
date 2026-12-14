@@ -1424,13 +1424,9 @@ impl SpaceApply for Slice<T> where T {
     fn space_apply(*self, index: SliceBounds) -> &self.* Slice<T> {
         let start = index.start;
         let end = index.end;
-        assumes start <= end and end <= self.len();
         self.slice(start, end) match {
             s? => s,
-            null => {
-                assumes false;
-                Slice<T>.empty()
-            }
+            null => runtime_abort(),
         }
     }
 }

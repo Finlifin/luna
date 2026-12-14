@@ -8,6 +8,7 @@ use protocols.memory.{
     empty_effect,
     ptr_from_addr,
     read as mem_read_eff,
+    system as mem_system_eff,
     write as mem_write_eff,
 }
 use types.tuple.Tuple;
@@ -64,19 +65,33 @@ where
     target.Memory.raw_write'intrinsic(addr, value)
 }
 
-pub unsafe fn raw_volatile_read(comptime T: Type, addr: usize) -> T {
+pub unsafe fn raw_volatile_read(comptime T: Type, addr: usize) -> T
+where
+    outcomes mem_read_eff(ptr_from_addr<T>(addr)) and mem_system_eff(),
+{
     target.Memory.volatile_read'intrinsic(addr).as(T)
 }
 
-pub unsafe fn raw_volatile_write(addr: usize, value: T) where T {
+pub unsafe fn raw_volatile_write(addr: usize, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr_from_addr<T>(addr)) and mem_system_eff(),
+{
     target.Memory.volatile_write'intrinsic(addr, value)
 }
 
-pub unsafe fn raw_read_unaligned(comptime T: Type, addr: usize) -> T {
+pub unsafe fn raw_read_unaligned(comptime T: Type, addr: usize) -> T
+where
+    outcomes mem_read_eff(ptr_from_addr<T>(addr)),
+{
     target.Memory.read_unaligned'intrinsic(addr).as(T)
 }
 
-pub unsafe fn raw_write_unaligned(addr: usize, value: T) where T {
+pub unsafe fn raw_write_unaligned(addr: usize, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr_from_addr<T>(addr)),
+{
     target.Memory.write_unaligned'intrinsic(addr, value)
 }
 
@@ -374,19 +389,35 @@ pub pure fn align_of_val(_val: *T) -> usize where T {
     Type.align_of(T)
 }
 
-pub unsafe fn volatile_read(ptr: *T) -> T where T {
+pub unsafe fn volatile_read(ptr: *T) -> T
+where
+    T,
+    outcomes mem_read_eff(ptr) and mem_system_eff(),
+{
     raw_volatile_read(T, ptr_addr(ptr))
 }
 
-pub unsafe fn volatile_write(ptr: *T, value: T) where T {
+pub unsafe fn volatile_write(ptr: *T, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr) and mem_system_eff(),
+{
     raw_volatile_write(ptr_addr(ptr), value);
 }
 
-pub unsafe fn read_unaligned(ptr: *T) -> T where T {
+pub unsafe fn read_unaligned(ptr: *T) -> T
+where
+    T,
+    outcomes mem_read_eff(ptr),
+{
     raw_read_unaligned(T, ptr_addr(ptr))
 }
 
-pub unsafe fn write_unaligned(ptr: *T, value: T) where T {
+pub unsafe fn write_unaligned(ptr: *T, value: T)
+where
+    T,
+    outcomes mem_write_eff(ptr),
+{
     raw_write_unaligned(ptr_addr(ptr), value);
 }
 

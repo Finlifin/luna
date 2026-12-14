@@ -124,11 +124,11 @@ impl FormatPlan {
         domains
     }
 
-    {- Each comptime format field requires `meta.ComptimeDisplay`. -}
+    {- Each comptime format field requires `meta.ComptimeDisplay` or `meta.ComptimeDebug`. -}
     pub pure comptime fn comptime_argument_domains(self) -> meta.List<Type> {
         let display_field = refines { Itself :- meta.ComptimeDisplay } Any;
+        let debug_field = refines { Itself :- meta.ComptimeDebug } Any;
         var domains: meta.List<Type> = [];
-        var has_debug = false;
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
@@ -142,13 +142,11 @@ impl FormatPlan {
                     domains = domains.concat([display_field]);
                 },
                 FormatPiece.debug_argument(_, _, _) => {
-                    has_debug = true;
+                    domains = domains.concat([debug_field]);
                 },
             };
             index = index + 1;
         }
-        let debug_disallowed = not has_debug;
-        assumes debug_disallowed;
         domains
     }
 

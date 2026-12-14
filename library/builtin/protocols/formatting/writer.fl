@@ -1,4 +1,5 @@
 use bindings.{str_byte, str_byte_length}
+use control.runtime_abort;
 use mem.raw.{checked_add_usize, raw_read}
 use primitives.{MemoryView, char, str, u32, u64, u8, usize, void}
 use protocols.memory.empty_view;
@@ -46,17 +47,16 @@ pub trait ByteWriter {
         duration of the call, and must not alias mutable storage owned by `self`.
     -}
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !Err void {
+        if len == 0 {
+            return;
+        }
+        let _last_addr? = checked_add_usize(src, len - 1) else {
+            runtime_abort();
+        }
         var index: usize = 0;
         while index < len {
-            let maybe_addr = checked_add_usize(src, index);
-            let valid = maybe_addr match {
-                _? => true,
-                null => false,
-            }
-            assumes valid;
-            let addr: usize = maybe_addr match {
-                found? => found,
-                null => src,
+            let addr? = checked_add_usize(src, index) else {
+                runtime_abort();
             }
             let byte = raw_read(u8, addr);
             self.write_byte(byte)!;
@@ -68,15 +68,8 @@ pub trait ByteWriter {
         let length = str_byte_length(text);
         var index: u64 = 0;
         while index < length {
-            let maybe_byte = str_byte(text, index);
-            let valid = maybe_byte match {
-                _? => true,
-                null => false,
-            }
-            assumes valid;
-            let byte: u8 = maybe_byte match {
-                found? => found,
-                null => 0,
+            let byte? = str_byte(text, index) else {
+                runtime_abort();
             }
             self.write_byte(byte)!;
             index = index + 1;

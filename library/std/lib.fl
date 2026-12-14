@@ -662,6 +662,8 @@ pub mod thread {
         set_panic_hook,
         sleep,
         spawn,
+        spawn_unchecked,
+        spawn_with,
         take_hook,
         todo,
         unimplemented,
@@ -705,17 +707,32 @@ pub mod rc {
 pub mod net;
 
 pub mod prelude {
-    pub use arguments.{comptime_format, eprint, eprintln, format, format_debug, format_into, print, print_value, println, println_value, write_fmt}
+    pub use arguments.{
+        comptime_format,
+        eprint,
+        eprintln,
+        format,
+        format_debug,
+        format_into,
+        print,
+        print_value,
+        println,
+        println_value,
+        try_format,
+        try_format_debug,
+        try_format_into,
+        write_fmt,
+    }
     pub use boxed.Box;
     pub use builtin.fmt.{ByteWriter, Debug, Display, Formatter}
     pub use builtin.iterator.{DoubleEndedIterator, ExactSizeIterator, Extend, FusedIterator, Product, Sum}
     pub use builtin.prelude.{ErrorResultUnwrap, FromStr, OptionalUnwrap}
-    pub use meta.ComptimeDisplay;
+    pub use meta.{ComptimeDebug, ComptimeDisplay}
     pub use parse.FormatErr;
     pub use process_mod.abort;
     pub use slice_mod.{Slice, SliceBounds}
     pub use string_mod.String;
-    pub use arc_mod.Arc;
+    pub use arc_mod.{Arc, ArcRef}
     pub use sync_marker.{Send, Sync}
     pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;

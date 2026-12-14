@@ -4,7 +4,7 @@ use collections.vec.Vec;
 use fmt.parse.{ComptimeParse, FormatPlan, Parse}
 use io.errors.IoErr;
 use io.writer.{stderr, stdout}
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use string.string.String;
 
 private enum ProbeErr {
@@ -117,35 +117,69 @@ pub comptime fn comptime_format(comptime format: str, ...varargs: defer Comptime
         out = out.as(ComptimeTextBytes).concat(segment);
         let field_fmt = str_at(specs, i);
         let is_debug = bool_at(debug_flags, i);
-        let debug_disallowed = not is_debug;
-        assumes debug_disallowed;
         const T = value'type;
-        if T :- meta.ComptimeDisplay {
-            out = out.as(ComptimeTextBytes).concat(value.as(meta.ComptimeDisplay).fmt(.format = field_fmt));
+        if is_debug {
+            if T :- meta.ComptimeDebug {
+                let raw = value.as(meta.ComptimeDebug).fmt(.format = field_fmt);
+                let opts = parse_debug_options(field_fmt);
+                let formatted = meta.fmt.pad_comptime_str("", raw, opts, false, false);
+                out = out.as(ComptimeTextBytes).concat(formatted);
+            }
+        } else {
+            if T :- meta.ComptimeDisplay {
+                out = out.as(ComptimeTextBytes).concat(value.as(meta.ComptimeDisplay).fmt(.format = field_fmt));
+            }
         }
     }
     let tail = str_at(segments, specs.len());
     out.as(ComptimeTextBytes).concat(tail)
 }
 
-pub fn format(comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
+fn format_tuple_alloc(comptime format: str, values: Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
+    write_fmt_tuple(bytes.ref, format, values)!;
+    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
+}
+
+pub fn try_format(comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
-    write_fmt_tuple(bytes.ref, format, varargs)!;
-    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
+    format_tuple_alloc<.A = A, .allocator = allocator>(format, varargs)
 }
 
-pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr void
+pub fn format(comptime format: str, ...varargs: defer Parse(format)) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(format_tuple_alloc<.A = A, .allocator = allocator>(format, varargs))
+}
+
+pub fn try_format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
 {
     write_fmt_tuple(target, format, varargs)
+}
+
+pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !DecideAllocErr(a) void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    deliver_alloc<a>(write_fmt_tuple(target, format, varargs))
 }
 
 pub fn println(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
@@ -180,7 +214,7 @@ pub fn println_value(value: T) -> !IoErr void where T :- Display {
     output.write_byte(10)
 }
 
-pub fn format_debug(value: *T) -> !AllocErr String<.A = A, .allocator = allocator>
+pub fn try_format_debug(value: *T) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     T :- Debug,
     .A: Type = DefaultAllocator,
@@ -190,4 +224,14 @@ where
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     value.write_debug(bytes.ref)!;
     String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
+}
+
+pub fn format_debug(value: *T) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+where
+    T :- Debug,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_format_debug<T, .A = A, .allocator = allocator>(value))
 }

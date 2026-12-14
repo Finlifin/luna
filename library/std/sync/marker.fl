@@ -120,6 +120,12 @@ where
     requires not Type.predicates.is_error(T),
 {}
 
+impl Send for fn() -> T where T {}
+impl Sync for fn() -> T where T {}
+
+impl Send for fn(A) -> T where A, T {}
+impl Sync for fn(A) -> T where A, T {}
+
 impl Send for Slice<T> where T :- Sync {}
 impl Sync for Slice<T> where T :- Sync {}
 
@@ -133,7 +139,7 @@ impl Send for FixedBufferAllocator {}
 impl Send for ArenaAllocator<.Backing = Backing, .backing = backing>
 where
     Backing: Type,
-    requires Backing :- Allocator + Send,
+    requires Backing :- Allocator + Sync,
     quote backing: lift *Backing,
 {}
 
@@ -182,7 +188,7 @@ impl Send for Box<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -198,7 +204,7 @@ impl Send for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -214,7 +220,7 @@ impl Send for VecDeque<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -233,7 +239,7 @@ where
     S: Type,
     requires S :- BuildHasher + Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -254,7 +260,7 @@ where
     S: Type,
     requires S :- BuildHasher + Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -271,7 +277,7 @@ where
 impl Send for String<.A = A, .allocator = alloc>
 where
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -285,7 +291,7 @@ where
 impl Send for Cursor<.A = A, .allocator = alloc>
 where
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -294,7 +300,7 @@ where
     R: Type,
     requires R :- Reader + Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
 
@@ -303,6 +309,6 @@ where
     W: Type,
     requires W :- Write + Send,
     A: Type,
-    requires A :- Allocator + Send,
+    requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {}
