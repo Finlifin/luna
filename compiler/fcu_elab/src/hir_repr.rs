@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 5;
+pub const OWNED_FILE_HIR_VERSION: u32 = 6;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -499,6 +499,8 @@ pub struct OwnedFieldDef {
     pub name: String,
     pub ty: OwnedExprId,
     pub default: Option<OwnedExprId>,
+    /// Three-tier field visibility: `0 = Package`, `1 = Public`, `2 = Private`.
+    pub visibility: u8,
     pub span: SourceSpan,
 }
 
@@ -1419,11 +1421,17 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
     }
 
     fn lower_field_def(&mut self, f: &hir::FieldDef<'hir>) -> OwnedFieldDef {
+        let visibility = match self.pkg_hir.field_visibility(f.hir_id) {
+            hir::Visibility::Package => 0,
+            hir::Visibility::Public => 1,
+            hir::Visibility::Private => 2,
+        };
         OwnedFieldDef {
             local_id: f.hir_id.local_id.raw(),
             name: f.ident.name.to_string(),
             ty: self.lower_expr(f.ty),
             default: f.default.map(|e| self.lower_expr(e)),
+            visibility,
             span: span_to_source_span(f.span),
         }
     }
@@ -2147,6 +2155,7 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
             hh.update(b"struct");
             for f in &s.fields {
                 hh.update(f.name.as_bytes());
+                hh.update(&[f.visibility]);
                 hash_expr(&mut hh, file, f.ty);
                 if let Some(d) = f.default {
                     weight += hash_expr(&mut bh, file, d);
@@ -3953,6 +3962,7 @@ fn enc_field_def(e: &mut Enc, f: &OwnedFieldDef) {
     e.str(&f.name);
     e.u32(f.ty.0);
     e.opt_expr(f.default);
+    e.u8(f.visibility);
     e.span(f.span);
 }
 
@@ -3962,6 +3972,7 @@ fn dec_field_def(d: &mut Dec<'_>) -> Result<OwnedFieldDef, String> {
         name: d.str()?,
         ty: OwnedExprId(d.u32()?),
         default: d.opt_expr()?,
+        visibility: d.u8()?,
         span: d.span()?,
     })
 }
@@ -4747,11 +4758,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         14 => OwnedExprKind::Application(OwnedExprId(d.u32()?), dec_args(d)?),
         15 => OwnedExprKind::NFApplication(OwnedExprId(d.u32()?), dec_args(d)?),
         16 => OwnedExprKind::Index(OwnedExprId(d.u32()?), dec_args(d)?),
-        17 => OwnedExprKind::Binary(
-            dec_binop(d)?,
-            OwnedExprId(d.u32()?),
-            OwnedExprId(d.u32()?),
-        ),
+        17 => OwnedExprKind::Binary(dec_binop(d)?, OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
         18 => {
             let op = if d.u8()? == 0 {
                 OwnedUnOp::Neg
@@ -4797,11 +4804,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         }),
         29 => OwnedExprKind::Semi(OwnedExprId(d.u32()?)),
         30 => OwnedExprKind::Assign(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
-        31 => OwnedExprKind::AssignOp(
-            dec_binop(d)?,
-            OwnedExprId(d.u32()?),
-            OwnedExprId(d.u32()?),
-        ),
+        31 => OwnedExprKind::AssignOp(dec_binop(d)?, OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
         32 => OwnedExprKind::Return(d.opt_expr()?),
         33 => OwnedExprKind::Break(d.str()?, d.opt_u32()?),
         34 => OwnedExprKind::Continue(d.str()?, d.opt_u32()?),

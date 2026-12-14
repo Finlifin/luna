@@ -7,13 +7,13 @@
 //! - `TypeRef { core, env }` equality strictly requires BOTH `core` equivalence AND
 //!   `RuntimeEnvId` equivalence (resolving `Hole` slots and preserving unreferenced env atoms).
 //! - Finite inductive structural occurs check (`Pointer`, `Optional`, `Tuple`, `Record`,
-//!   binder-free `Function`, `NormalFormRole::Tuple`), without false cycles on opaque heads.
+//!   binder-free `Function`, and any injective declared `NormalForm` head), without false cycles
+//!   on opaque heads and without special-casing `Tuple`.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{
-    BigIntData, BitVecData, DeclId, DomainMarker, GlobalRuntimeId, NormalFormRole, Primitive,
-    RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, Sort, SymId, TermData, TermId,
-    TypeRef,
+    BigIntData, BitVecData, DeclId, DomainMarker, GlobalRuntimeId, Primitive, RuntimeAtom,
+    RuntimeAtomKind, RuntimeEnvId, SemanticPool, Sort, SymId, TermData, TermId, TypeRef,
 };
 use smallvec::SmallVec;
 
@@ -229,14 +229,18 @@ impl HeadKey {
     }
 
     /// Whether this constructor participates in the finite structural occurs check.
-    pub fn is_inductive_structural(&self, is_tuple_nf: bool) -> bool {
+    ///
+    /// Applies uniformly to every injective declared normal-form head (no `Tuple` special case).
+    pub fn is_inductive_structural(&self) -> bool {
         match self {
             Self::Pointer
             | Self::Optional
             | Self::Tuple(_)
             | Self::Record(_)
             | Self::Function(_) => true,
-            Self::NormalFormDeclared { .. } => is_tuple_nf,
+            Self::NormalFormDeclared {
+                injective: true, ..
+            } => true,
             _ => false,
         }
     }
@@ -284,7 +288,6 @@ pub struct ENode {
     pub children: SmallVec<[NodeId; 4]>,
     /// Extra runtime environment atoms not already referenced by a `Hole` inside `core`.
     pub extra_env: SmallVec<[NodeId; 2]>,
-    pub is_tuple_nf: bool,
 }
 
 /// Reason why the E-graph became inconsistent.
@@ -460,7 +463,6 @@ impl EGraph {
                 head: None,
                 children: SmallVec::new(),
                 extra_env: SmallVec::new(),
-                is_tuple_nf: false,
             }));
         }
         match atoms[idx].as_entry() {
@@ -475,7 +477,6 @@ impl EGraph {
                     head: None,
                     children: SmallVec::new(),
                     extra_env: SmallVec::new(),
-                    is_tuple_nf: false,
                 }))
             }
             RuntimeAtomKind::Bound { depth, param_index } => {
@@ -488,7 +489,6 @@ impl EGraph {
                     head: None,
                     children: SmallVec::new(),
                     extra_env: SmallVec::new(),
-                    is_tuple_nf: false,
                 }))
             }
             RuntimeAtomKind::Local { owner, slot } => {
@@ -501,7 +501,6 @@ impl EGraph {
                     head: Some(HeadKey::RuntimeLocal { owner, slot }),
                     children: SmallVec::new(),
                     extra_env: SmallVec::new(),
-                    is_tuple_nf: false,
                 }))
             }
             RuntimeAtomKind::Field {
@@ -519,7 +518,6 @@ impl EGraph {
                     head: Some(HeadKey::RuntimeField(field_index)),
                     children: SmallVec::from_slice(&[base]),
                     extra_env: SmallVec::new(),
-                    is_tuple_nf: false,
                 }))
             }
         }
@@ -535,7 +533,6 @@ impl EGraph {
             head: Some(HeadKey::RuntimeGlobal(g)),
             children: SmallVec::new(),
             extra_env: SmallVec::new(),
-            is_tuple_nf: false,
         })
     }
 
@@ -590,7 +587,6 @@ impl EGraph {
                     head: Some(HeadKey::RuntimeField(*field_index)),
                     children: SmallVec::from_slice(&[base_node]),
                     extra_env: SmallVec::new(),
-                    is_tuple_nf: false,
                 }));
             }
             _ => {}
@@ -626,7 +622,6 @@ impl EGraph {
             }
         };
         let mut children: SmallVec<[NodeId; 4]> = SmallVec::new();
-        let mut is_tuple_nf = false;
 
         let head = match data {
             TermData::Primitive(p) => Some(HeadKey::Primitive(p)),
@@ -800,7 +795,6 @@ impl EGraph {
                     )?);
                 }
                 let role = world.normal_form_role(head);
-                is_tuple_nf = role == Some(NormalFormRole::Tuple);
                 let injective = world.is_injective_normal_form_head(head)
                     || stack.admitted_injective().contains(&head);
                 let declared = role.is_some()
@@ -1223,7 +1217,6 @@ impl EGraph {
             head,
             children,
             extra_env,
-            is_tuple_nf,
         }))
     }
 
@@ -1438,7 +1431,7 @@ impl EGraph {
                     let Some(head) = node.head.as_ref() else {
                         continue;
                     };
-                    if !head.is_inductive_structural(node.is_tuple_nf) {
+                    if !head.is_inductive_structural() {
                         continue;
                     }
                     for &child in &node.children {

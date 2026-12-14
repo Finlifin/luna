@@ -2783,3 +2783,345 @@ fn dyn_method_call_validation_rejects_non_receiver_self_generics_comptime_and_cy
         Err(ObjectSafetyError::MissingReceiver { .. })
     ));
 }
+
+// ── Wave 2A: Closure Structural `Send` / `Sync` Marker-Trait Propagation ─────
+
+#[test]
+fn wave2a_closure_structural_send_sync_propagation_and_user_trait_isolation() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+
+    let (pkg_std, mod_std) = add_pkg(&fcu, "std", PackageFlags::BUILTIN_IMPL_EXEMPT);
+    let (pkg_app, mod_app) = add_pkg(&fcu, "my_app", PackageFlags::empty());
+
+    let trait_send = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Trait,
+        DeclFlags::IS_PUBLIC,
+        "Send",
+    );
+    let trait_sync = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Trait,
+        DeclFlags::IS_PUBLIC,
+        "Sync",
+    );
+    // A user-defined trait that happens to be named `Send` in a non-`std` package MUST NOT
+    // receive automatic closure propagation!
+    let user_send = add_decl(
+        &fcu,
+        pkg_app,
+        mod_app,
+        DeclKind::Trait,
+        DeclFlags::IS_PUBLIC,
+        "Send",
+    );
+
+    let send_only_decl = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Struct,
+        DeclFlags::IS_PUBLIC,
+        "FileHandle",
+    );
+    let non_send_decl = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Struct,
+        DeclFlags::IS_PUBLIC,
+        "RcBox",
+    );
+
+    let send_only_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: send_only_decl,
+            args: &[],
+        },
+    );
+    let non_send_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: non_send_decl,
+            args: &[],
+        },
+    );
+    let ptr_i32 = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::I32));
+    let fn_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+
+    // Publish `impl Send for i32`, `impl Sync for i32`, `impl Send for FileHandle` (NOT Sync),
+    // and NO `Send`/`Sync` for `RcBox` or `*i32`.
+    let impl_send_i32 = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "send_i32",
+    );
+    let impl_sync_i32 = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "sync_i32",
+    );
+    let impl_send_file = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "send_file",
+    );
+    fcu.decls.impls.publish(
+        impl_send_i32.0,
+        ImplHeaderData {
+            trait_decl: trait_send,
+            subject: TermId::I32,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+            assoc_recipes: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        impl_sync_i32.0,
+        ImplHeaderData {
+            trait_decl: trait_sync,
+            subject: TermId::I32,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+            assoc_recipes: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.decls.impls.publish(
+        impl_send_file.0,
+        ImplHeaderData {
+            trait_decl: trait_send,
+            subject: send_only_ty,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+            assoc_recipes: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        trait_send,
+        TypeHeadKey::primitive(TermId::I32.0),
+        vec![impl_send_i32],
+    );
+    fcu.impl_index.publish_bucket(
+        trait_sync,
+        TypeHeadKey::primitive(TermId::I32.0),
+        vec![impl_sync_i32],
+    );
+    fcu.impl_index.publish_bucket(
+        trait_send,
+        TypeHeadKey::nominal(send_only_decl),
+        vec![impl_send_file],
+    );
+    fcu.impl_index.freeze();
+
+    // Closure types:
+    let clos_empty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[],
+            signature: fn_sig,
+        },
+    );
+    let clos_send_and_sync = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[TermId::I32],
+            signature: fn_sig,
+        },
+    );
+    let clos_send_only = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[TermId::I32, send_only_ty],
+            signature: fn_sig,
+        },
+    );
+    let clos_capturing_ptr = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[TermId::I32, ptr_i32],
+            signature: fn_sig,
+        },
+    );
+    let clos_capturing_rc = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[non_send_ty],
+            signature: fn_sig,
+        },
+    );
+    let nested_good = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[clos_send_and_sync],
+            signature: fn_sig,
+        },
+    );
+    let nested_bad = fcu.pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[clos_capturing_ptr],
+            signature: fn_sig,
+        },
+    );
+    let ctx_good = fcu.pool.intern_term(
+        tid,
+        &TermKey::ClosureContextValue(&[TermId::I32, send_only_ty]),
+    );
+    let ctx_clos_good = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: ctx_good,
+            signature: fn_sig,
+        },
+    );
+    let ctx_bad = fcu
+        .pool
+        .intern_term(tid, &TermKey::ClosureContextValue(&[TermId::I32, ptr_i32]));
+    let ctx_clos_bad = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: ctx_bad,
+            signature: fn_sig,
+        },
+    );
+    let rigid_c_decl = add_decl(
+        &fcu,
+        pkg_app,
+        mod_app,
+        DeclKind::Const,
+        DeclFlags::empty(),
+        "c",
+    );
+    let rigid_c = fcu.pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: rigid_c_decl,
+            sort: Sort::Type,
+        },
+    );
+    let ctx_clos_open = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: rigid_c,
+            signature: fn_sig,
+        },
+    );
+
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let mounts = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &mounts);
+    let caps = CapabilityEnv::new();
+    let mut ptc = NoPtcOracle;
+
+    let mut check = |pt: &mut PerThread<'_>, subj: TermId, tr: DeclId| {
+        let mut budget = Budget::default();
+        let goal = TraitGoal::new(
+            TypeRef::from_closed(subj),
+            tr,
+            SmallVec::new(),
+            QueryPhase::Runtime,
+        );
+        discharge_trait_goal::<NoExec>(pt, None, &qctx, &caps, &goal, &mut ptc, &mut budget)
+    };
+
+    // 1. Captureless closure satisfies both `Send` and `Sync`.
+    assert!(matches!(
+        check(&mut pt, clos_empty, trait_send),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+    assert!(matches!(
+        check(&mut pt, clos_empty, trait_sync),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+
+    // 2. Closure capturing `i32` satisfies both `Send` and `Sync`.
+    assert!(matches!(
+        check(&mut pt, clos_send_and_sync, trait_send),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+    assert!(matches!(
+        check(&mut pt, clos_send_and_sync, trait_sync),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+
+    // 3. Closure capturing `FileHandle` (Send, !Sync) satisfies `Send` and is REJECTED for `Sync`.
+    assert!(matches!(
+        check(&mut pt, clos_send_only, trait_send),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+    assert_eq!(
+        check(&mut pt, clos_send_only, trait_sync),
+        CapabilityOutcome::Unsatisfied
+    );
+
+    // 4. Closures capturing `*i32` or `RcBox` are REJECTED for `Send`.
+    assert_eq!(
+        check(&mut pt, clos_capturing_ptr, trait_send),
+        CapabilityOutcome::Unsatisfied
+    );
+    assert_eq!(
+        check(&mut pt, clos_capturing_rc, trait_send),
+        CapabilityOutcome::Unsatisfied
+    );
+
+    // 5. Nested closures propagate recursively.
+    assert!(matches!(
+        check(&mut pt, nested_good, trait_send),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+    assert_eq!(
+        check(&mut pt, nested_bad, trait_send),
+        CapabilityOutcome::Unsatisfied
+    );
+
+    // 6. Concrete `ContextualClosure` propagates cleanly; open `Rigid` closure context does NOT.
+    assert!(matches!(
+        check(&mut pt, ctx_clos_good, trait_send),
+        CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural { .. })
+    ));
+    assert_eq!(
+        check(&mut pt, ctx_clos_bad, trait_send),
+        CapabilityOutcome::Unsatisfied
+    );
+    assert_eq!(
+        check(&mut pt, ctx_clos_open, trait_send),
+        CapabilityOutcome::Unsatisfied
+    );
+
+    // 7. User-defined `my_app.Send` does NOT receive automatic closure propagation!
+    assert_eq!(
+        check(&mut pt, clos_send_and_sync, user_send),
+        CapabilityOutcome::Unsatisfied
+    );
+}

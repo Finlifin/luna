@@ -133,9 +133,8 @@ pub fn elaborate_decl_sig(
     };
 
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
-    let mut attrs = parse_item_attrs(&file, item_idx);
     validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
-    attrs |= eval_item_purity_attrs(exec, pt, &file, item_idx);
+    let attrs = eval_item_attr_bits(exec, pt, &file, decl, item_idx);
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -621,17 +620,7 @@ pub fn elaborate_decl_sig(
             {
                 // Default derivation strategies (`^attrs.derivation.default`) must be defined
                 // in the trait's defining package (or both in the 6 builtin packages).
-                let is_default_deriver = file
-                    .decl_to_item
-                    .get(&decl)
-                    .and_then(|idx| file.item_attrs.get(idx))
-                    .is_some_and(|as_| {
-                        as_.iter().any(|a| {
-                            a.expression.contains("__flurry_derivation_default")
-                                || a.expression.contains("derivation.default")
-                                || a.config_key.as_deref() == Some("__flurry_derivation_default")
-                        })
-                    });
+                let is_default_deriver = attrs.contains(fcu::DeclAttrBits::DERIVE_STRATEGY);
                 if is_default_deriver {
                     let deriver_pkg = pt.fcu.decls.meta(decl).map(|m| m.pkg);
                     let trait_pkg = pt.fcu.decls.meta(td).map(|m| m.pkg);
@@ -5815,7 +5804,7 @@ pub fn elaborate_trait_header(
     let mut member_phases: SmallVec<[ImplPhase; 8]> = SmallVec::with_capacity(tr.items.len());
     for &m_decl in &tr.items {
         let m_idx = file.decl_to_item.get(&m_decl).copied().unwrap_or(0);
-        let m_attrs = parse_item_attrs(&file, m_idx);
+        let m_attrs = eval_item_attr_bits(exec, pt, &file, m_decl, m_idx);
         let phase = if tr.comptime_only {
             ImplPhase::Comptime
         } else if m_attrs.contains(DeclAttrBits::COMPTIME_PHASE) {
@@ -6483,20 +6472,10 @@ pub fn elaborate_impl_header(
                 if !targets_trait || !args_match {
                     continue;
                 }
-                let is_default_marked = exec
-                    .load_file_hir(pt.fcu, m.file)
-                    .and_then(|d_file| {
-                        let d_item_idx = *d_file.decl_to_item.get(&cand)?;
-                        Some(d_file.item_attrs.get(&d_item_idx).is_some_and(|as_| {
-                            as_.iter().any(|a| {
-                                a.expression.contains("__flurry_derivation_default")
-                                    || a.expression.contains("derivation.default")
-                                    || a.config_key.as_deref()
-                                        == Some("__flurry_derivation_default")
-                            })
-                        }))
-                    })
-                    .unwrap_or(false);
+                let is_default_marked = csig.attrs.contains(fcu::DeclAttrBits::DERIVE_STRATEGY)
+                    || pt
+                        .ensure_decl_attrs(cand, exec)
+                        .is_ok_and(|bits| bits.contains(fcu::DeclAttrBits::DERIVE_STRATEGY));
                 // Only `^attrs.derivation.default` strategies (or same-package strategies when
                 // no default marker exists) participate in default derivation.
                 if !is_default_marked && trait_pkg != Some(m.pkg) {
@@ -7010,10 +6989,7 @@ pub(crate) fn validate_item_attrs(
                 }
             }
         }
-        let expr_s = attr.expression.as_str();
-        if (expr_s.contains("packed.byte")
-            || expr_s.contains("packed.bit")
-            || attr.config_key.as_deref() == Some("__flurry_packed_mode"))
+        if attr.config_key.as_deref() == Some("__flurry_packed_mode")
             && !matches!(item.kind, OwnedItemKind::Struct(_))
         {
             return Err(sig_error(
@@ -7024,8 +7000,7 @@ pub(crate) fn validate_item_attrs(
                 "packed layout attribute is only valid on struct declarations",
             ));
         }
-        if (expr_s.contains("compilation.pipeline")
-            || attr.config_key.as_deref() == Some("__flurry_pipeline"))
+        if attr.config_key.as_deref() == Some("__flurry_pipeline")
             && !matches!(
                 &item.kind,
                 OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
@@ -7041,13 +7016,10 @@ pub(crate) fn validate_item_attrs(
             ));
         }
 
-        // Evaluate non-derive attribute expressions in comptime and verify `Object` result +
-        // official consumer rules (e.g. `__flurry_abi` requires `.c` on a runtime function).
-        let is_derive_attr = expr_s.contains("derive")
-            || expr_s.contains("derivation.")
-            || attr.config_key.as_deref() == Some("__flurry_derive")
-            || attr.config_key.as_deref() == Some("__flurry_derivation_default");
-        if !is_builtin_pkg && !is_derive_attr {
+        // Evaluate attribute expressions in comptime and verify `Object` result +
+        // official consumer rules strictly via evaluated `__flurry_*` keys (zero raw
+        // source substring matching!).
+        if !is_builtin_pkg && !crate::nominals::is_attr_eval_active(decl) {
             let inf_bump = semantic_pool::BumpArena::new();
             let (ct_body, attr_ty, mut staged) = {
                 let mut elab = crate::unit_elab::UnitElab::new(
@@ -7111,7 +7083,11 @@ pub(crate) fn validate_item_attrs(
                     ));
                 }
             };
-            if let TermData::ValRecord(entries) = pt.fcu.pool.view(val) {
+            let rec_val = match pt.fcu.pool.view(val) {
+                TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                _ => val,
+            };
+            if let TermData::ValRecord(entries) = pt.fcu.pool.view(rec_val) {
                 let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
                 for (ksym, vterm) in pairs {
                     let k = pt.fcu.pool.sym_str(ksym);
@@ -7122,6 +7098,80 @@ pub(crate) fn validate_item_attrs(
                             file.file_id,
                             attr.span,
                             format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if k == "__flurry_packed_mode" {
+                        if !matches!(item.kind, OwnedItemKind::Struct(_)) {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "packed layout attribute is only valid on struct declarations",
+                            ));
+                        }
+                        let mode_ok = matches!(
+                            pt.fcu.pool.view(vterm),
+                            TermData::ValSymbol(s)
+                                if matches!(pt.fcu.pool.sym_str(s), "byte" | "bit")
+                        );
+                        if !mode_ok {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "unsupported `__flurry_packed_mode` value (expected `.byte` or `.bit`)",
+                            ));
+                        }
+                    }
+                    if k == "__flurry_align" {
+                        const MAX_ALIGN_BYTES: u64 = 1u64 << 29;
+                        let is_nominal = matches!(
+                            item.kind,
+                            OwnedItemKind::Struct(_)
+                                | OwnedItemKind::Enum(_)
+                                | OwnedItemKind::Newtype { .. }
+                        );
+                        if !is_nominal {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`^attrs.layout.align(...)` is only valid on struct, enum, or newtype declarations",
+                            ));
+                        }
+                        let align_ok = matches!(
+                            pt.fcu.pool.view(vterm),
+                            TermData::ValInt(big)
+                                if big.to_u64().is_some_and(|v| {
+                                    v > 0 && v.is_power_of_two() && v <= MAX_ALIGN_BYTES
+                                })
+                        );
+                        if !align_ok {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`^attrs.layout.align(...)` requires a power-of-two byte alignment in `1..=2^29`",
+                            ));
+                        }
+                    }
+                    if k == "__flurry_pipeline"
+                        && !matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                                if sig.modifiers.is_comptime
+                        )
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
                         ));
                     }
                     if k == "__flurry_abi" {
@@ -7195,7 +7245,7 @@ pub(crate) fn validate_item_attrs(
                         }
                     }
                 }
-            } else if val != TermId::ANY_TYPE {
+            } else if rec_val != TermId::ANY_TYPE {
                 return Err(sig_error(
                     pt.fcu,
                     unit,
@@ -7209,96 +7259,81 @@ pub(crate) fn validate_item_attrs(
     Ok(())
 }
 
-pub fn parse_item_attrs(file: &OwnedFileHir, item_idx: u32) -> DeclAttrBits {
-    let mut bits = DeclAttrBits::empty();
-    let Some(attrs) = file.item_attrs.get(&item_idx) else {
-        return bits;
-    };
-    for a in attrs {
-        let s = a.expression.as_str();
-        if s.contains("inline.always") || s.contains("inline_always") {
-            bits |= DeclAttrBits::INLINE_ALWAYS;
-        }
-        if s.contains("inline.never") || s.contains("inline_never") {
-            bits |= DeclAttrBits::INLINE_NEVER;
-        }
-        if s.contains("cold") {
-            bits |= DeclAttrBits::COLD;
-        }
-        if s.contains("no_mangle") || s.contains("abi.export") {
-            bits |= DeclAttrBits::NO_MANGLE;
-        }
-        if s.contains("export_c") || s.contains("abi.export") {
-            bits |= DeclAttrBits::EXPORT_C;
-        }
-        if s.contains("comptime_phase") {
-            bits |= DeclAttrBits::COMPTIME_PHASE;
-        }
-        if s.contains("verified") {
-            bits |= DeclAttrBits::VERIFIED;
-        }
-        if s.contains("track_caller") {
-            bits |= DeclAttrBits::TRACK_CALLER;
-        }
-        if s.contains("must_use") {
-            bits |= DeclAttrBits::MUST_USE;
-        }
-        if s.contains("deprecated") {
-            bits |= DeclAttrBits::DEPRECATED;
-        }
-        if s.contains("test") {
-            bits |= DeclAttrBits::TEST;
-        }
-        if s.contains("purity.p5") {
-            bits |= DeclAttrBits::PURITY_P5;
-        } else if s.contains("purity.p4") {
-            bits |= DeclAttrBits::PURITY_P4;
-        } else if s.contains("purity.p3") {
-            bits |= DeclAttrBits::PURITY_P3;
-        } else if s.contains("purity.p2") {
-            bits |= DeclAttrBits::PURITY_P2;
-        } else if s.contains("purity.p1") {
-            bits |= DeclAttrBits::PURITY_P1;
-        } else if s.contains("purity.p0") {
-            bits |= DeclAttrBits::PURITY_P0;
-        }
-    }
-    bits
-}
-
-fn eval_item_purity_attrs(
+/// Evaluate an item's attached attributes into canonical [`DeclAttrBits`] strictly from
+/// evaluated official `__flurry_*` keys (`ValRecord`), eliminating raw source substring checks.
+pub fn eval_item_attr_bits(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
+    decl: DeclId,
     item_idx: u32,
 ) -> DeclAttrBits {
     let mut bits = DeclAttrBits::empty();
     let Some(attrs) = file.item_attrs.get(&item_idx) else {
         return bits;
     };
+    if attrs.is_empty() || crate::nominals::is_attr_eval_active(decl) {
+        return bits;
+    }
     let scope = TypeEvalScope::new();
-    for attr in attrs {
-        if attr.config_key.is_some() {
-            continue;
-        }
-        let Ok(val_term) = eval_type_expr(exec, pt, file, attr.value, &scope) else {
-            continue;
-        };
-        if let TermData::ValRecord(entries) = pt.fcu.pool.view(val_term) {
-            for (ksym, vterm) in entries {
-                if pt.fcu.pool.sym_str(ksym) == "__flurry_purity"
-                    && let TermData::ValSymbol(psym) = pt.fcu.pool.view(vterm)
-                {
-                    match pt.fcu.pool.sym_str(psym) {
-                        "p0" => bits |= DeclAttrBits::PURITY_P0,
-                        "p1" => bits |= DeclAttrBits::PURITY_P1,
-                        "p2" => bits |= DeclAttrBits::PURITY_P2,
-                        "p3" => bits |= DeclAttrBits::PURITY_P3,
-                        "p4" => bits |= DeclAttrBits::PURITY_P4,
-                        "p5" => bits |= DeclAttrBits::PURITY_P5,
-                        _ => {}
+    let Ok(obj) =
+        crate::nominals::eval_attr_list_to_object(exec, pt, file, Some(decl), attrs, &scope)
+    else {
+        return bits;
+    };
+    if let TermData::ValRecord(entries) = pt.fcu.pool.view(obj) {
+        for (ksym, vterm) in entries {
+            match pt.fcu.pool.sym_str(ksym) {
+                "__flurry_inline_always" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::INLINE_ALWAYS;
                     }
                 }
+                "__flurry_inline_never" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::INLINE_NEVER;
+                    }
+                }
+                "__flurry_cold" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::COLD;
+                    }
+                }
+                "__flurry_export" => match pt.fcu.pool.view(vterm) {
+                    TermData::ValBool(true) | TermData::ValString(_) | TermData::ValSymbol(_) => {
+                        bits |= DeclAttrBits::NO_MANGLE | DeclAttrBits::EXPORT_C;
+                    }
+                    _ => {}
+                },
+                "__flurry_comptime_phase" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::COMPTIME_PHASE;
+                    }
+                }
+                "__flurry_deprecated" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::DEPRECATED;
+                    }
+                }
+                "__flurry_derivation_default" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::DERIVE_STRATEGY;
+                    }
+                }
+                "__flurry_purity" => {
+                    if let TermData::ValSymbol(psym) = pt.fcu.pool.view(vterm) {
+                        match pt.fcu.pool.sym_str(psym) {
+                            "p0" => bits |= DeclAttrBits::PURITY_P0,
+                            "p1" => bits |= DeclAttrBits::PURITY_P1,
+                            "p2" => bits |= DeclAttrBits::PURITY_P2,
+                            "p3" => bits |= DeclAttrBits::PURITY_P3,
+                            "p4" => bits |= DeclAttrBits::PURITY_P4,
+                            "p5" => bits |= DeclAttrBits::PURITY_P5,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// v28 (`FSM6`) encodes `DeclKind::CodeGenerator` `normal_params` as `ParamDecl`s.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4970; // "FCU_FLIp"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4971; // "FCU_FLIq"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -191,6 +191,7 @@ const TTAG_CLOSURE_CTX_VAL: u8 = 49;
 const TTAG_REFINED_TRAIT: u8 = 50;
 
 const TTAG_ABI_FN: u8 = 51;
+
 const TTAG_SIZED_INT: u8 = 52;
 
 struct TermFlimgEncoder<'a> {
@@ -3494,8 +3495,8 @@ pub fn mount_upstream_flimg(
                     .param_defaults
                     .iter()
                     .map(|&(is_named, def_str_opt)| {
-                        let def_src =
-                            def_str_opt.map(|s_idx| flimg.string_at(s_idx).unwrap_or("").to_string());
+                        let def_src = def_str_opt
+                            .map(|s_idx| flimg.string_at(s_idx).unwrap_or("").to_string());
                         (is_named, def_src)
                     })
                     .collect();

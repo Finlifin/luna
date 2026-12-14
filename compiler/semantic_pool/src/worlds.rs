@@ -70,10 +70,13 @@ pub enum NominalKind {
     Newtype = 2,
 }
 
-/// Optional layout/semantics role attached to a normal-form declaration in `Fcu::DenseDeclTable`.
+/// Optional physical layout/lowering role attached to a canonical builtin normal-form
+/// declaration in `Fcu::DenseDeclTable`.
 ///
-/// `SemanticPool` itself never inspects names or special-cases `Tuple` / `List`; roles are
-/// queried through `LayoutWorld::normal_form_role` / `PtcWorld::normal_form_role`.
+/// Strictly scoped to physical layout and code generation (`AGENTS.md` §5):
+/// `SemanticPool`, `fcu_ptc`, and `fcu_elab` NEVER inspect declaration names or grant
+/// `Tuple` / `List` special type-identity, occurs-check, or variadic-collector routing.
+/// User-defined types named `Tuple` or `List` never receive any builtin `NormalFormRole`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NormalFormRole {

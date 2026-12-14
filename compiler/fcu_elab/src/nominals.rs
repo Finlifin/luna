@@ -39,7 +39,7 @@ pub fn elaborate_nominal_header(
     };
 
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
-    let (packed_mode, align_override) = parse_layout_attrs(&file, item_idx);
+    let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
 
     let self_term = pt
         .fcu
@@ -105,6 +105,39 @@ pub fn elaborate_nominal_header(
             }
             _ => {}
         }
+    }
+
+    // Evaluate definition-level Flurry attributes ONCE into a `meta.Object` (`ValRecord`)
+    // before building `NominalHeaderData` so layout attributes (`__flurry_packed_mode`,
+    // `__flurry_align`, `__flurry_enum_*`) and `__flurry_volatile` are driven strictly by
+    // evaluated official attribute keys (zero raw source substring matching!).
+    let mut evaluated_item_attr_obj: Option<TermId> = None;
+    let mut packed_mode = PackedMode::None;
+    let mut align_override = 0u32;
+    let mut decl_is_volatile = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
+    if let Some(attrs) = file.item_attrs.get(&item_idx)
+        && !attrs.is_empty()
+    {
+        crate::sigs::validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
+        let obj = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)?;
+        let (pm, ao, vol) = extract_layout_attrs_from_object(
+            pt.fcu,
+            AnalUnit::nominal_header(decl),
+            file_id,
+            item.span,
+            &item.name,
+            obj,
+        )?;
+        packed_mode = pm;
+        align_override = ao;
+        if vol {
+            decl_is_volatile = true;
+        }
+        evaluated_item_attr_obj = Some(obj);
     }
 
     let header = match &item.kind {
@@ -191,16 +224,12 @@ pub fn elaborate_nominal_header(
 
             // Parse enum representation attributes (`__flurry_enum_base_type`,
             // `__flurry_enum_width`, `__flurry_enum_discrete_tag`, `__flurry_enum_dst`)
-            // via standard `^attrs.layout.*` attributes. Bare `configuration` entries
-            // (`.key expr`) inside enum bodies are reserved for user-defined keys.
+            // from the already-evaluated item attribute `Object` (`^attrs.layout.*`).
             let mut base_ty_opt: Option<TermId> = None;
             let mut explicit_width: Option<u32> = None;
             let mut has_discrete_tag = false;
             let mut has_dst = false;
-            if let Some(attrs) = file.item_attrs.get(&item_idx)
-                && !attrs.is_empty()
-                && let Ok(obj) =
-                    eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)
+            if let Some(obj) = evaluated_item_attr_obj
                 && let TermData::ValRecord(entries) = pt.fcu.pool.view(obj)
             {
                 let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
@@ -820,38 +849,27 @@ pub fn elaborate_nominal_header(
 
     pt.fcu.decls.nominals.publish(decl.0, header);
 
-    // Evaluate definition-level and member-level Flurry attributes (`^serialization.attrs.*`,
-    // `^attrs.mem.volatile`, etc.) into `meta.Object` (`ValRecord`) snapshots on `ComptimeServices`
-    // so `T'attribute`, `struct_field_attributes(T)`, `enum_variant_attributes(T)`, and backend
-    // volatile lowering all observe authoritative evaluated attribute values!
-    let mut decl_is_volatile = pt
-        .fcu
-        .decls
-        .meta(decl)
-        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
+    // Publish evaluated attribute `Object` snapshots and per-member source spans on
+    // `ComptimeServices` so `T'attribute`, `struct_field_attributes(T)`, `struct_field_spans(T)`,
+    // `enum_variant_attributes(T)`, `enum_variant_spans(T)`, `enum_variant_field_spans(T)`, and
+    // backend volatile lowering all observe authoritative evaluated attribute values and real spans!
     let mut volatile_fields: Vec<u32> = Vec::new();
-    let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
     let is_builtin_pkg = pt
         .fcu
         .protocols
         .builtin_implementation_packages
         .contains(&file.pkg);
 
-    if let Some(attrs) = file.item_attrs.get(&item_idx) {
-        if !attrs.is_empty() {
-            crate::sigs::validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
-            let obj = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)?;
-            if attr_object_has_true_bool(&pt.fcu.pool, obj, "__flurry_volatile") {
-                decl_is_volatile = true;
-            }
-            exec.comptime_services.register_decl_attr_object(decl, obj);
-        }
+    if let Some(obj) = evaluated_item_attr_obj {
+        exec.comptime_services.register_decl_attr_object(decl, obj);
     }
     match &item.kind {
         OwnedItemKind::Struct(s) => {
             let mut objs = Vec::with_capacity(s.fields.len());
+            let mut field_spans = Vec::with_capacity(s.fields.len());
             let mut any_nonempty = false;
             for (fi, f) in s.fields.iter().enumerate() {
+                field_spans.push((file_id, f.span));
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, f.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
@@ -873,6 +891,10 @@ pub fn elaborate_nominal_header(
                 }
                 objs.push(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])));
             }
+            if !field_spans.is_empty() {
+                exec.comptime_services
+                    .register_member_spans(decl, field_spans);
+            }
             if any_nonempty || !objs.is_empty() {
                 exec.comptime_services
                     .register_member_attr_objects(decl, objs);
@@ -880,8 +902,25 @@ pub fn elaborate_nominal_header(
         }
         OwnedItemKind::Enum(e) => {
             let mut objs = Vec::with_capacity(e.variants.len());
+            let mut variant_spans = Vec::with_capacity(e.variants.len());
+            let mut variant_field_spans: Vec<Vec<(fcu::FileId, fcu::SourceSpan)>> =
+                Vec::with_capacity(e.variants.len());
             let mut any_nonempty = false;
             for v in &e.variants {
+                variant_spans.push((file_id, v.span));
+                let vf_spans = match &v.kind {
+                    OwnedVariantKind::Struct(fields) => {
+                        fields.iter().map(|f| (file_id, f.span)).collect()
+                    }
+                    OwnedVariantKind::Tuple(exprs) => exprs
+                        .iter()
+                        .map(|&e_id| (file_id, file.expr(e_id).span))
+                        .collect(),
+                    OwnedVariantKind::Unit
+                    | OwnedVariantKind::Const(_)
+                    | OwnedVariantKind::Pattern(_) => Vec::new(),
+                };
+                variant_field_spans.push(vf_spans);
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, v.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
@@ -892,6 +931,14 @@ pub fn elaborate_nominal_header(
                     }
                 }
                 objs.push(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])));
+            }
+            if !variant_spans.is_empty() {
+                exec.comptime_services
+                    .register_member_spans(decl, variant_spans);
+            }
+            if !variant_field_spans.is_empty() {
+                exec.comptime_services
+                    .register_enum_variant_field_spans(decl, variant_field_spans);
             }
             if any_nonempty || !objs.is_empty() {
                 exec.comptime_services
@@ -1520,9 +1567,11 @@ pub(crate) fn eval_attr_list_to_object(
                 Some(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
             }
             OwnedExprKind::Application(callee, args) => {
+                let all_pos = args.iter().all(|a| matches!(a, OwnedArg::Positional(_)));
                 let callee_decl = crate::sigs::resolve_expr_to_decl(pt, file, *callee);
-                if let Some(fn_decl) = callee_decl {
+                let fast = if all_pos && let Some(fn_decl) = callee_decl {
                     let mut vm_args = Vec::with_capacity(args.len());
+                    let mut args_ok = true;
                     for a in args {
                         let ae = match a {
                             OwnedArg::Positional(e)
@@ -1532,35 +1581,49 @@ pub(crate) fn eval_attr_list_to_object(
                             | OwnedArg::PostLambda(e) => *e,
                         };
                         let v = eval_type_expr(exec, pt, file, ae, scope)?;
+                        if v == TermId::ANY_TYPE {
+                            args_ok = false;
+                            break;
+                        }
                         vm_args.push(comptime_vm::VmVal::term(v));
                     }
-                    let active_unit = pt.active_unit;
-                    let mut staged = comptime_vm::StagedSynthDefs::new(
-                        active_unit,
-                        file.pkg,
-                        file.file_id,
-                        file.module,
-                    );
-                    let mut diags = Vec::new();
-                    let mut host = comptime_vm::FcuComptimeHost::with_services(
-                        pt,
-                        exec,
-                        &exec.comptime_services,
-                    );
-                    let mut vm = comptime_vm::ComptimeVm::new(
-                        &mut host,
-                        active_unit,
-                        comptime_vm::VmBudget::default(),
-                        &mut staged,
-                        &mut diags,
-                    );
-                    vm.call_decl(fn_decl, &vm_args).ok()
+                    if args_ok {
+                        let active_unit = pt.active_unit;
+                        let mut staged = comptime_vm::StagedSynthDefs::new(
+                            active_unit,
+                            file.pkg,
+                            file.file_id,
+                            file.module,
+                        );
+                        let mut diags = Vec::new();
+                        let mut host = comptime_vm::FcuComptimeHost::with_services(
+                            pt,
+                            exec,
+                            &exec.comptime_services,
+                        );
+                        let mut vm = comptime_vm::ComptimeVm::new(
+                            &mut host,
+                            active_unit,
+                            comptime_vm::VmBudget::default(),
+                            &mut staged,
+                            &mut diags,
+                        );
+                        vm.call_decl(fn_decl, &vm_args).ok()
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
+                };
+                fast.or_else(|| {
+                    eval_attr_expr_via_vm(exec, pt, file, owner_decl, attr.value, attr.span)
+                })
             }
             _ => crate::sigs::resolve_expr_to_decl(pt, file, attr.value)
-                .and_then(|d| pt.ensure_const_val(d, exec).ok().map(|cv| cv.val)),
+                .and_then(|d| pt.ensure_const_val(d, exec).ok().map(|cv| cv.val))
+                .or_else(|| {
+                    eval_attr_expr_via_vm(exec, pt, file, owner_decl, attr.value, attr.span)
+                }),
         };
         if let Some(vt) = val_term {
             let rec_term = match pt.fcu.pool.view(vt) {
@@ -1578,30 +1641,141 @@ pub(crate) fn eval_attr_list_to_object(
         .intern_term(pt.tid, &TermKey::ValRecord(&merged)))
 }
 
-fn parse_layout_attrs(file: &crate::hir_repr::OwnedFileHir, item_idx: u32) -> (PackedMode, u32) {
+fn eval_attr_expr_via_vm(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &crate::hir_repr::OwnedFileHir,
+    owner_decl: Option<DeclId>,
+    expr_id: crate::hir_repr::OwnedExprId,
+    span: fcu::SourceSpan,
+) -> Option<TermId> {
+    let unit = pt.active_unit;
+    let owner = owner_decl.unwrap_or(DeclId(0));
+    let inf_bump = semantic_pool::BumpArena::new();
+    let (ct_body, mut staged) = {
+        let mut elab = crate::unit_elab::UnitElab::new(
+            pt,
+            &inf_bump,
+            unit,
+            owner,
+            file.pkg,
+            file.file_id,
+            file.module,
+            body_ir::FunctionPhase::Comptime,
+            body_ir::SafetyLevel::Safe,
+            body_ir::ContractBoundary::Private,
+            crate::unit_elab::UnitElab::to_range(span),
+        );
+        let (root_e, _) = crate::exprs::elaborate_expr(
+            exec,
+            &mut elab,
+            file,
+            expr_id,
+            Some(fcu::TypeRef::from_closed(TermId::OBJECT)),
+        )
+        .ok()?;
+        let staged = std::mem::replace(
+            &mut elab.staged_synth,
+            comptime_vm::StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
+        );
+        (std::sync::Arc::new(elab.body.finish(root_e)), staged)
+    };
+    let mut host = comptime_vm::FcuComptimeHost::with_services(pt, exec, &exec.comptime_services);
+    let mut diags = Vec::new();
+    let mut vm = comptime_vm::ComptimeVm::new(
+        &mut host,
+        unit,
+        comptime_vm::VmBudget::default(),
+        &mut staged,
+        &mut diags,
+    );
+    vm.eval_body(&ct_body, &[]).ok()
+}
+
+/// Extract `(PackedMode, align_override, is_volatile)` strictly from evaluated official
+/// `__flurry_*` keys in `obj` (`ValRecord`), validating `^attrs.layout.align(bytes)` rules
+/// (`docs/comptime/official-attribute-keys.md`).
+fn extract_layout_attrs_from_object(
+    fcu: &fcu::Fcu,
+    unit: AnalUnit,
+    file_id: fcu::FileId,
+    span: fcu::SourceSpan,
+    item_name: &str,
+    obj: TermId,
+) -> ElabResult<(PackedMode, u32, bool)> {
+    const MAX_ALIGN_BYTES: u64 = 1u64 << 29;
     let mut mode = PackedMode::None;
     let mut align_override = 0u32;
-    if let Some(attrs) = file.item_attrs.get(&item_idx) {
-        for a in attrs {
-            let s = a.expression.as_str();
-            if s.contains("packed.bit") {
-                mode = PackedMode::Bit;
-            } else if s.contains("packed.byte") || s.contains("packed") {
-                mode = PackedMode::Byte;
-            }
-            if let Some(rest) = s
-                .strip_prefix("attrs.align(")
-                .and_then(|r| r.strip_suffix(')'))
-            {
-                if let Ok(v) = rest.trim().parse::<u32>() {
-                    if v.is_power_of_two() {
-                        align_override = v;
+    let mut is_volatile = false;
+    if let TermData::ValRecord(entries) = fcu.pool.view(obj) {
+        for (ksym, vterm) in entries {
+            match fcu.pool.sym_str(ksym) {
+                "__flurry_packed_mode" => {
+                    if let TermData::ValSymbol(sym) = fcu.pool.view(vterm) {
+                        match fcu.pool.sym_str(sym) {
+                            "bit" => mode = PackedMode::Bit,
+                            "byte" => mode = PackedMode::Byte,
+                            other => {
+                                let diag = fcu.diags.emit(
+                                    unit,
+                                    file_id,
+                                    span,
+                                    Severity::Error,
+                                    Some(2107),
+                                    format!(
+                                        "unsupported packed mode `.{other}` on `{item_name}` (expected `.byte` or `.bit`)"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        }
                     }
                 }
+                "__flurry_align" => {
+                    let valid_align = match fcu.pool.view(vterm) {
+                        TermData::ValInt(big) => big
+                            .to_u64()
+                            .filter(|&v| v > 0 && v.is_power_of_two() && v <= MAX_ALIGN_BYTES),
+                        _ => None,
+                    };
+                    let Some(v) = valid_align else {
+                        let diag = fcu.diags.emit(
+                            unit,
+                            file_id,
+                            span,
+                            Severity::Error,
+                            Some(2107),
+                            format!(
+                                "invalid `attrs.layout.align(...)` on `{item_name}`: alignment must be a power of two in `1..=2^29`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    };
+                    align_override = v as u32;
+                }
+                "__flurry_volatile" => {
+                    if matches!(fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        is_volatile = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
-    (mode, align_override)
+    if align_override > 0 && mode != PackedMode::None {
+        let diag = fcu.diags.emit(
+            unit,
+            file_id,
+            span,
+            Severity::Error,
+            Some(2107),
+            format!(
+                "cannot combine `attrs.layout.align(...)` with `attrs.packed` on `{item_name}`"
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok((mode, align_override, is_volatile))
 }
 
 fn is_comptime_only_term(pool: &SemanticPool, ty: TermId) -> bool {

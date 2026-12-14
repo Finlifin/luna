@@ -23,6 +23,7 @@ pub mod norm_cont;
 pub mod open_fn;
 pub mod patterns;
 pub mod pipeline;
+mod ptc_bridge;
 pub mod sigs;
 pub mod type_display;
 pub mod undo;

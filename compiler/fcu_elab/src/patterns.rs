@@ -1052,8 +1052,7 @@ pub fn elaborate_pattern(
                 || matches!(
                     elab.pool().view(scrutinee_ty.core),
                     TermData::NormalForm { head, .. }
-                        if exec.comptime_services.normal_form_role(head)
-                            == Some(semantic_pool::NormalFormRole::Tuple)
+                        if elab.pt.fcu.protocols.tuple_nf_decl == Some(head)
                 );
             if !is_native_tuple && scrutinee_ty.core != TermId::ANY_TYPE {
                 if let Some(tpv_res) = try_elaborate_tuple_pattern_view(
@@ -1587,7 +1586,13 @@ pub fn elaborate_pattern(
             };
             if !elab.undo.in_speculative_probe() && (!ordered_fields.is_empty() || is_enum) {
                 for fp in fields {
-                    if !ordered_fields.iter().any(|(n, _)| n == &fp.name) {
+                    if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
+                        if !is_enum && let Some(sdecl) = enum_decl {
+                            crate::exprs::check_struct_field_visibility(
+                                exec, elab, sdecl, pos, &fp.name, fp.span,
+                            )?;
+                        }
+                    } else {
                         let target_desc = if is_enum {
                             format!("variant `{vname}`")
                         } else {
@@ -6530,10 +6535,7 @@ fn try_elaborate_type_pattern_view(
     };
     let tuple_elems: SmallVec<[TermId; 8]> = match elab.pool().view(eff_args_core) {
         TermData::Tuple(ts) => ts.into_iter().collect(),
-        TermData::NormalForm { head, .. }
-            if exec.comptime_services.normal_form_role(head)
-                == Some(semantic_pool::NormalFormRole::Tuple) =>
-        {
+        TermData::NormalForm { head, .. } if elab.pt.fcu.protocols.tuple_nf_decl == Some(head) => {
             crate::sigs::extract_subject_clause_args(elab.pool(), eff_args_core)
         }
         _ => SmallVec::new(),

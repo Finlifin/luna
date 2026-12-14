@@ -165,25 +165,40 @@ pub fn ingest_packages_into(
                 // Strict deterministic ordering by file_path within the package!
                 files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
-                // Collect package-local `impl use` targets (`docs/traits/coherence.md`):
-                // mounting a package-private `impl:name` / `derive:name` upgrades it to a
-                // canonical impl in `FrozenImplIndex` / `FrozenInherentIndex` and removes it
-                // from the named-impl export table.
-                let mut pkg_mounted_defs: FxHashSet<(u32, u32)> = FxHashSet::default();
+                let mut mod_cache: FxHashMap<Vec<String>, ModuleId> = FxHashMap::default();
+                mod_cache.insert(Vec::new(), root_mod);
+
+                // Collect package-local `impl use` targets (`docs/traits/coherence.md`) along with
+                // their mount-point `ModuleId`: mounting a package-private `impl:name` /
+                // `derive:name` upgrades it to a canonical impl in `FrozenImplIndex` /
+                // `FrozenInherentIndex`, removes it from the named-impl export table, and
+                // re-homes its `DeclMeta.module` to the mount-point module so subtree locality
+                // checks reflect the mounted module rather than the defining helper module.
+                let mut pkg_mounted_defs: FxHashMap<(u32, u32), ModuleId> = FxHashMap::default();
                 for file_in in &files {
+                    let mount_mod_id = if file_in.is_pkg_root || file_in.module_path.is_empty() {
+                        root_mod
+                    } else {
+                        ensure_module_chain(
+                            fcu,
+                            pkg_id,
+                            root_mod,
+                            &file_in.module_path,
+                            &mut mod_cache,
+                        )
+                    };
                     for (ow, _) in file_in.hir.owners() {
                         if let Some(item) = file_in.hir.item(ow)
                             && let hir::ItemKind::ImplUse(iu) = &item.kind
                         {
                             for (target_def, _) in iu.targets.iter().copied() {
-                                pkg_mounted_defs.insert((target_def.pkg, target_def.index));
+                                pkg_mounted_defs
+                                    .entry((target_def.pkg, target_def.index))
+                                    .or_insert(mount_mod_id);
                             }
                         }
                     }
                 }
-
-                let mut mod_cache: FxHashMap<Vec<String>, ModuleId> = FxHashMap::default();
-                mod_cache.insert(Vec::new(), root_mod);
 
                 for file_in in files {
                     let mod_id = if file_in.is_pkg_root || file_in.module_path.is_empty() {
@@ -301,10 +316,6 @@ pub fn ingest_packages_into(
                             if s.contains("direct_passing") {
                                 direct_passing_owners.insert(def_ow.def_id.raw());
                             }
-                        } else if let hir::AttributeTarget::Member(_) = attr.target {
-                            if attr.expression.contains("volatile") {
-                                volatile_owners.insert(attr.lexical_owner.def_id.raw());
-                            }
                         }
                     }
 
@@ -322,12 +333,15 @@ pub fn ingest_packages_into(
                         let is_public = file_in.hir.is_public(ow);
                         let is_raw_named_impl = file_in.hir.impl_name(ow).is_some()
                             || file_in.hir.derive_name(ow).is_some();
-                        let is_mounted_named_impl = is_raw_named_impl
-                            && !is_public
-                            && file_in
+                        let mounted_target_mod = if is_raw_named_impl && !is_public {
+                            file_in
                                 .hir
                                 .owner_definition(ow)
-                                .is_some_and(|d| pkg_mounted_defs.contains(&(d.pkg, d.index)));
+                                .and_then(|d| pkg_mounted_defs.get(&(d.pkg, d.index)).copied())
+                        } else {
+                            None
+                        };
+                        let is_mounted_named_impl = mounted_target_mod.is_some();
                         let is_named_impl = is_raw_named_impl && !is_mounted_named_impl;
                         let (kind, mut flags, boundary) = classify_hir_item(
                             item,
@@ -389,7 +403,7 @@ pub fn ingest_packages_into(
                             kind,
                             boundary,
                             file: file_id,
-                            module: mod_id,
+                            module: mounted_target_mod.unwrap_or(mod_id),
                             flags,
                             hir_item: item_idx as u32,
                             name: name_sym,

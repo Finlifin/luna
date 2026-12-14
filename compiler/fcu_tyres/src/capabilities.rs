@@ -6,8 +6,8 @@
 //! - Fuel exhaustion returns `CapabilityOutcome::BudgetExhausted` — NEVER `Unsatisfied`.
 //! - `dyn Trait<args>` inherently satisfies `Trait<args>`.
 
-use fcu::{DeclId, PerThread, TermId, TypeRef, UnitExecutor};
-use semantic_pool::{BumpArena, InferenceArena, MetaId, TermData, subst_term};
+use fcu::{DeclId, DeclKind, PerThread, TermId, TypeRef, UnitExecutor};
+use semantic_pool::{BumpArena, InferenceArena, MetaId, Primitive, TermData, subst_term};
 use smallvec::SmallVec;
 
 use crate::codec::{ClauseItem, decode_clauses};
@@ -173,6 +173,11 @@ pub enum CapabilityWitness {
     },
     /// `dyn Trait<args>` inherently satisfies `Trait<args>`.
     TraitObjectSelf { interface: DeclId },
+    /// Structural marker-trait propagation across a closure's captured environment
+    /// (`Closure` / `ContextualClosure` satisfies `Send`/`Sync` iff every capture does).
+    ClosureStructural {
+        sub_witnesses: Vec<CapabilityWitness>,
+    },
     /// Proved by `PtcOracle` from lexical type propositions.
     PtcProved,
 }
@@ -280,6 +285,46 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         PtcDecision::Valid => return CapabilityOutcome::Satisfied(CapabilityWitness::PtcProved),
         PtcDecision::BudgetExhausted => return CapabilityOutcome::BudgetExhausted,
         PtcDecision::Refuted | PtcDecision::Unknown => {}
+    }
+
+    // 4.5. General structural marker-trait propagation for closures (`TermData::Closure` and
+    //      concrete `TermData::ContextualClosure`): a closure satisfies `std.sync.{Send,Sync}`
+    //      if and only if every captured binding's type in its environment satisfies that marker
+    //      trait. Open closure variables (`c: Type.vars.Closure` without concrete context) are
+    //      NOT propagated and require an explicit lexical `requires` bound.
+    if goal.trait_args.is_empty() && is_structural_closure_marker_trait(pt, goal.trait_id) {
+        if let Some(captures) = extract_concrete_closure_captures(&pt.fcu.pool, goal.subject.core) {
+            active_goals.push(goal.clone());
+            let mut sub_witnesses = Vec::with_capacity(captures.len());
+            for cap_ty in captures {
+                let cap_goal = TraitGoal {
+                    subject: TypeRef::new(cap_ty, goal.subject.env),
+                    trait_id: goal.trait_id,
+                    trait_args: SmallVec::new(),
+                    phase: goal.phase,
+                };
+                match discharge_trait_goal_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    &cap_goal,
+                    active_goals,
+                    ptc,
+                    budget,
+                ) {
+                    CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
+                    other => {
+                        active_goals.pop();
+                        return other;
+                    }
+                }
+            }
+            active_goals.pop();
+            return CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural {
+                sub_witnesses,
+            });
+        }
     }
 
     // 5. Select a matching implementation from `Fcu::impl_index` + overlays, guarding recursion.
@@ -499,4 +544,51 @@ pub fn discharge_clauses<E: UnitExecutor>(
         }
     }
     Ok(witnesses)
+}
+
+/// Returns `true` iff `trait_id` is one of the canonical thread-safety structural marker traits
+/// (`std.sync.marker.Send` / `std.sync.marker.Sync`) defined in the `std` package with no methods
+/// or super-traits. User-defined traits that happen to share the name `Send` or `Sync` are NEVER
+/// treated as structural closure markers.
+fn is_structural_closure_marker_trait(pt: &PerThread<'_>, trait_id: DeclId) -> bool {
+    let Some(meta) = pt.fcu.decls.meta(trait_id) else {
+        return false;
+    };
+    if meta.kind != DeclKind::Trait {
+        return false;
+    }
+    let Some(pkg_sym) = pt.fcu.packages.package_name(meta.pkg) else {
+        return false;
+    };
+    if pt.fcu.pool.sym_str(pkg_sym) != "std" {
+        return false;
+    }
+    let name = pt.fcu.pool.sym_str(meta.name);
+    if !matches!(name, "Send" | "Sync") {
+        return false;
+    }
+    if let Some(hdr) = pt.fcu.decls.traits.get(trait_id.0) {
+        if !hdr.members.is_empty() || !hdr.super_capabilities.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract the concrete captured binding types of a closure (`TermData::Closure` or a
+/// `TermData::ContextualClosure` whose context is a concrete `ClosureContextValue` / `Tuple` /
+/// empty unit). Returns `None` for non-closures or open closure context variables (`Rigid`/`Bound`).
+fn extract_concrete_closure_captures(
+    pool: &semantic_pool::SemanticPool,
+    subject: TermId,
+) -> Option<SmallVec<[TermId; 4]>> {
+    match pool.view(subject) {
+        TermData::Closure { environment, .. } => Some(environment),
+        TermData::ContextualClosure { context, .. } => match pool.view(context) {
+            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => Some(elems),
+            TermData::Primitive(Primitive::Unit | Primitive::Void) => Some(SmallVec::new()),
+            _ => None,
+        },
+        _ => None,
+    }
 }

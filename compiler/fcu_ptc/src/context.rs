@@ -363,6 +363,12 @@ impl PtcWorld for FcuPtcWorld<'_> {
         if let Some(&role) = self.normal_form_roles.get(&decl) {
             return Some(role);
         }
+        if self.fcu.protocols.tuple_nf_decl == Some(decl) {
+            return Some(NormalFormRole::Tuple);
+        }
+        if self.fcu.protocols.list_nf_decl == Some(decl) {
+            return Some(NormalFormRole::List);
+        }
         if let Some(meta) = self.fcu.decls.meta.get(decl.0) {
             if meta.kind == DeclKind::NormalFormHead {
                 return Some(NormalFormRole::Other);

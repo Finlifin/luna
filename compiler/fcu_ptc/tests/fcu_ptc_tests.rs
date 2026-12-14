@@ -1992,3 +1992,103 @@ fn edge_cases_int_ne_split_runtime_env_subtype_param_traits_and_records() {
     );
     stack.rollback(cp);
 }
+
+// ── Wave 2A: Uniform NormalForm Occurs Check & User-Defined Tuple/List ───────
+
+#[test]
+fn wave2a_uniform_injective_nf_occurs_check_and_user_tuple_no_special_role() {
+    let fcu = Fcu::new(1);
+    let user_box_nf = alloc_decl(&fcu, DeclKind::NormalFormHead, "UserBox");
+    let user_tuple_nf = alloc_decl(&fcu, DeclKind::NormalFormHead, "Tuple");
+    let user_list_nf = alloc_decl(&fcu, DeclKind::NormalFormHead, "List");
+    let opaque_nf = alloc_decl(&fcu, DeclKind::Function, "OpaqueFactory");
+    let t_decl = alloc_decl(&fcu, DeclKind::Const, "T");
+
+    let t = rigid_ty(&fcu, t_decl);
+    let user_box_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::NormalForm {
+            head: user_box_nf,
+            sort: Sort::Type,
+            args: &[t],
+        },
+    );
+    let user_tuple_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::NormalForm {
+            head: user_tuple_nf,
+            sort: Sort::Type,
+            args: &[t],
+        },
+    );
+    let user_list_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::NormalForm {
+            head: user_list_nf,
+            sort: Sort::Type,
+            args: &[t],
+        },
+    );
+    let opaque_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::NormalForm {
+            head: opaque_nf,
+            sort: Sort::Type,
+            args: &[t],
+        },
+    );
+
+    let mut world = FcuPtcWorld::new(&fcu);
+    world.register_injective_normal_form(user_box_nf);
+
+    let stack = LocalPtcStack::new();
+    let budget = Budget::default();
+
+    // 1. Any injective declared NormalForm participates uniformly in finite inductive occurs check
+    //    (NOT privileged to `NormalFormRole::Tuple`!): `T == UserBox<T>` is Refuted.
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(t),
+            TypeRef::from_closed(user_box_t),
+            budget
+        ),
+        QueryOutcome::Refuted
+    );
+    // Opaque non-declared NF still yields Unknown (no false cycle).
+    assert_eq!(
+        prove_type_eq(
+            &stack,
+            &mut world,
+            TypeRef::from_closed(t),
+            TypeRef::from_closed(opaque_t),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+
+    // 2. User-defined NF heads named "Tuple" or "List" (NOT registered as canonical
+    //    `fcu.protocols.{tuple,list}_nf_decl`) receive `NormalFormRole::Other`, NEVER
+    //    `TypeKind::Tuple` or `ComptimeOnly` `List` treatment!
+    assert_eq!(
+        world.normal_form_role(user_tuple_nf),
+        Some(NormalFormRole::Other)
+    );
+    assert_eq!(
+        world.normal_form_role(user_list_nf),
+        Some(NormalFormRole::Other)
+    );
+    assert_eq!(
+        stack.entails(
+            &mut world,
+            &Formula::has_kind(user_tuple_t, TypeKind::Tuple),
+            budget
+        ),
+        QueryOutcome::Unknown
+    );
+    assert_eq!(
+        stack.entails(&mut world, &Formula::not_sized(user_list_t), budget),
+        QueryOutcome::Unknown
+    );
+}

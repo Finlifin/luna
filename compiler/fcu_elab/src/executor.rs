@@ -54,6 +54,7 @@ use crate::unit_elab::UnitElab;
 pub struct FcuElabExecutor {
     pub check_mode: bool,
     pub comptime_services: ComptimeServices,
+    pending_nf_roles: RwLock<Vec<(DeclId, NormalFormRole)>>,
     decoded_files: RwLock<FxHashMap<FileId, Arc<OwnedFileHir>>>,
     flimg_pkg_files: RwLock<FxHashMap<PackageId, Arc<FxHashMap<DeclId, Arc<OwnedFileHir>>>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
@@ -70,16 +71,74 @@ impl FcuElabExecutor {
         Self {
             check_mode,
             comptime_services: ComptimeServices::new(),
+            pending_nf_roles: RwLock::new(Vec::new()),
             decoded_files: RwLock::new(FxHashMap::default()),
             flimg_pkg_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
         }
     }
 
-    /// Register a `NormalFormRole` (e.g. `Tuple`, `List`, `Array`) for layout/reflection queries
-    /// without special-casing names inside `SemanticPool` or elaboration.
+    /// Queue a layout-only `NormalFormRole` candidate (e.g. `Tuple`, `List`, `Array`).
+    ///
+    /// Actual publication into `comptime_services` is filtered by [`Self::sync_builtin_nf_roles`]
+    /// against `Fcu` declaration metadata so user-defined types named `Tuple` or `List` NEVER
+    /// receive builtin layout roles or special routing (`AGENTS.md` §5).
     pub fn register_normal_form_role(&self, head: DeclId, role: NormalFormRole) {
-        self.comptime_services.register_normal_form_role(head, role);
+        self.pending_nf_roles
+            .write()
+            .expect("pending_nf_roles lock poisoned")
+            .push((head, role));
+    }
+
+    /// Publish queued `NormalFormRole` entries strictly for canonical builtin normal-form
+    /// declarations (rejecting user declarations that happen to share names like `Tuple` or `List`).
+    pub fn sync_builtin_nf_roles(&self, fcu: &Fcu) {
+        if self
+            .pending_nf_roles
+            .read()
+            .expect("pending_nf_roles lock poisoned")
+            .is_empty()
+        {
+            return;
+        }
+        let pending: Vec<(DeclId, NormalFormRole)> = {
+            let mut guard = self
+                .pending_nf_roles
+                .write()
+                .expect("pending_nf_roles lock poisoned");
+            std::mem::take(&mut *guard)
+        };
+        let has_sysroot = !fcu.protocols.builtin_implementation_packages.is_empty();
+        for (head, role) in pending {
+            let Some(meta) = fcu.decls.meta(head) else {
+                continue;
+            };
+            if !matches!(
+                meta.kind,
+                fcu::DeclKind::Const | fcu::DeclKind::NormalFormHead
+            ) {
+                continue;
+            }
+            let allowed = if !has_sysroot {
+                true
+            } else {
+                match role {
+                    NormalFormRole::Tuple => fcu.protocols.tuple_nf_decl == Some(head),
+                    NormalFormRole::List => fcu.protocols.list_nf_decl == Some(head),
+                    NormalFormRole::Array
+                    | NormalFormRole::MaybeUninitStorage
+                    | NormalFormRole::ManuallyDropStorage
+                    | NormalFormRole::SimdVector => fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&meta.pkg),
+                    NormalFormRole::Other => true,
+                }
+            };
+            if allowed {
+                self.comptime_services.register_normal_form_role(head, role);
+            }
+        }
     }
 
     /// Record the [`BodyIrHandle`] produced for an [`OpenInstanceId`].
@@ -314,6 +373,7 @@ impl UnitExecutor for FcuElabExecutor {
     }
 
     fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
+        self.sync_builtin_nf_roles(pt.fcu);
         match unit.kind {
             AnalUnitKind::PackageAttributes => {
                 elaborate_package_attributes(self, pt, PackageId(unit.id as u16))
@@ -734,12 +794,18 @@ impl FcuElabExecutor {
                 volatile = true;
             }
         }
+        let is_c_abi = pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
+        let is_mut = init.is_none() || volatile || is_c_abi;
         pt.fcu.decls.statics.publish(
             decl.0,
             StaticData {
                 ty: static_ty,
                 init: init_val,
-                is_mut: false,
+                is_mut,
                 volatile,
             },
         );
@@ -3466,9 +3532,11 @@ fn term_mentions_clause_indices(
         | TermData::ValTuple(args) => args
             .into_iter()
             .any(|a| term_mentions_clause_indices(pool, a, target_depth, indices, rec_depth + 1)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields.into_iter().any(|(_, f)| {
-            term_mentions_clause_indices(pool, f, target_depth, indices, rec_depth + 1)
-        }),
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            fields.into_iter().any(|(_, f)| {
+                term_mentions_clause_indices(pool, f, target_depth, indices, rec_depth + 1)
+            })
+        }
         TermData::ValNominal { ty, fields, .. } => {
             term_mentions_clause_indices(pool, ty, target_depth, indices, rec_depth + 1)
                 || fields.into_iter().any(|f| {

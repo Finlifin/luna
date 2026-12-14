@@ -82,6 +82,7 @@ pub fn elaborate_and_check_fcu_with_executor(
     roots: &[AnalUnit],
     jobs: usize,
 ) -> ElabReport {
+    exec.sync_builtin_nf_roles(fcu);
     // Partition into four dependency-ordered parallel waves so EVERY type signature,
     // nominal header, trait/impl header, fn signature, layout, and associated recipe is
     // published and immutable BEFORE `body_wave` (`FnBody` / `FnVerify`) starts —
