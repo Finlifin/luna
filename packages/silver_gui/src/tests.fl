@@ -265,13 +265,13 @@ fn yield_rounds(n: usize) -> #builtin.AsyncRuntimeOps void {
 }
 
 test silver_gui_proposal0006_interruptible_spring_handoff {
-    var rt = LocalRuntime.new_virtual();
     var driver = SilverLoopDriver.new(32usize);
     let drv = driver.ref;
     var spring = SpringState.at_rest(0.0f32);
     let sp = spring.ref;
     var tel = SpringCardTelemetry.new();
     let tp = tel.ref;
+    var rt = LocalRuntime.new_virtual();
 
     let _ = rt.block_on<void>(|| {
         drv.run_component<void>(|| {
@@ -351,11 +351,11 @@ test silver_gui_proposal0006_interruptible_spring_handoff {
 }
 
 test silver_gui_proposal0006_multi_phase_gesture_and_midair_recatch {
-    var rt = LocalRuntime.new_virtual();
     var driver = SilverLoopDriver.new(32usize);
     let drv = driver.ref;
     var gstate = GestureCardState.new();
     let gp = gstate.ref;
+    var rt = LocalRuntime.new_virtual();
 
     let _ = rt.block_on<void>(|| {
         drv.run_component<void>(|| {
@@ -452,11 +452,11 @@ test silver_gui_proposal0006_multi_phase_gesture_and_midair_recatch {
 }
 
 test silver_gui_proposal0006_debounced_search_and_shimmer_autocancel {
-    var rt = LocalRuntime.new_virtual();
     var driver = SilverLoopDriver.new(32usize);
     let drv = driver.ref;
     var sstate = DebouncedSearchState.new(150u64, 200u64);
     let st = sstate.ref;
+    var rt = LocalRuntime.new_virtual();
 
     let _ = rt.block_on<void>(|| {
         drv.run_component<void>(|| {
@@ -523,11 +523,11 @@ test silver_gui_proposal0006_debounced_search_and_shimmer_autocancel {
 }
 
 test silver_gui_proposal0006_nested_unmount_cascading_osdc_cleanup {
-    var rt = LocalRuntime.new_virtual();
     var driver = SilverLoopDriver.new(32usize);
     let drv = driver.ref;
     var utel = UnmountTelemetry.new();
     let up = utel.ref;
+    var rt = LocalRuntime.new_virtual();
 
     let _ = rt.block_on<void>(|| {
         drv.run_component<void>(|| {
@@ -569,7 +569,6 @@ test silver_gui_proposal0006_nested_unmount_cascading_osdc_cleanup {
 test silver_gui_proposal0006_dual_isolated_drivers_ancestor_snapshot {
     -- Exercises O(1) immutable ancestor handler snapshots across two sibling
     -- component tasks with separate `SilverLoopDriver` instances on one runtime!
-    var rt = LocalRuntime.new_virtual();
     var drv_a = SilverLoopDriver.new(16usize);
     var drv_b = SilverLoopDriver.new(16usize);
     var spring_a = SpringState.at_rest(0.0f32);
@@ -582,6 +581,7 @@ test silver_gui_proposal0006_dual_isolated_drivers_ancestor_snapshot {
     let sb = spring_b.ref;
     let ta = tel_a.ref;
     let tb = tel_b.ref;
+    var rt = LocalRuntime.new_virtual();
 
     let _ = rt.block_on<void>(|| {
         let _ = do {
@@ -823,13 +823,13 @@ test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
         let dark = Theme.silver_dark();
         var app = SilverApp.new_wgpu_fallback(cfg, dark)! { _ => { check(false); return; } };
         let app_p = app.ref;
-        var rt = LocalRuntime.new_virtual();
         var driver = SilverLoopDriver.new(32usize);
         let drv = driver.ref;
         var spring = SpringState.at_rest(0.0f32);
         let sp = spring.ref;
         var tel = SpringCardTelemetry.new();
         let tp = tel.ref;
+        var rt = LocalRuntime.new_virtual();
 
         let _ = rt.block_on<void>(|| {
             drv.run_component<void>(|| {

@@ -25,8 +25,8 @@ test btree_node_split_preserves_prefix_and_rejects_short_sources {
 
 test btree_node_search_and_affine_shifts {
     var leaf = Node<i64, String>.empty_leaf();
-    let a = String.from_str("first").unwrap();
-    let b = String.from_str("second").unwrap();
+    let a = String.from_str("first");
+    let b = String.from_str("second");
     vec_insert_at(leaf.entries.ref, 0usize, Entry<i64, String>.new(8i64, b)).unwrap();
     vec_insert_at(leaf.entries.ref, 0usize, Entry<i64, String>.new(4i64, a)).unwrap();
     let gap = 6i64;

@@ -238,7 +238,8 @@ impl Blake3Output {
         let available = BLAKE3_BLOCK_LEN - pos;
         let take = if remaining < available { remaining } else { available }
         self.out_block_pos.* += take;
-        self.out_block_buf.as_slice().ref.slice(pos, pos + take).unwrap()
+        let out_slice = self.out_block_buf.as_slice();
+        out_slice.slice(pos, pos + take).unwrap()
     }
 
     pub fn fill(*self, dest: Slice<u8>) {
@@ -333,7 +334,8 @@ impl ChunkState {
             let start = self.block_len.*;
             let room = BLAKE3_BLOCK_LEN - start;
             let take = if room < remaining { room } else { remaining }
-            let dst = self.block.as_slice().ref.slice(start, start + take).unwrap();
+            let block_slice = self.block.as_slice();
+            let dst = block_slice.slice(start, start + take).unwrap();
             dst.ref.copy_from_slice(input.ref.slice(pos, pos + take).unwrap()).unwrap();
             self.block_len.* += take;
             pos += take;

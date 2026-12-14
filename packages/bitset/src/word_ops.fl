@@ -53,7 +53,7 @@ fn load_lanes(words: Slice<u64>, start: usize) -> WordVec {
     assumes WORD_LANES <= words.len() - start;
 
     -- The complete vector lies inside the initialized slice.
-    unsafe { WordVec.load(words[start]) }
+    unsafe { WordVec.load_unaligned(words[start]) }
 }
 
 fn apply_words(dst: Slice<u64>, src: Slice<u64>) where op: WordOp {
@@ -64,7 +64,7 @@ fn apply_words(dst: Slice<u64>, src: Slice<u64>) where op: WordOp {
 
         -- The loop bound reserves a full vector in both slices.
         unsafe {
-            result.store(dst[i]);
+            result.store_unaligned(dst[i]);
         }
         i += WORD_LANES;
     }

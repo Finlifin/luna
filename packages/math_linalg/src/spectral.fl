@@ -68,7 +68,7 @@ where
     let n = input.len();
     return error NumericErr.DimensionMismatch while n == 0usize or not n.is_power_of_two();
     var buf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
-    deliver_alloc<allocator>(buf.extend_from_slice(input))!;
+    buf.extend_from_slice(input)!;
     transform(buf.as_slice(), inverse);
     buf
 }

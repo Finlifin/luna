@@ -167,7 +167,8 @@ where
     -- Fill a range of initialized words while retaining capacity.
     fn fill_words(*self, start: usize, end: usize, value: bool) {
         return while start >= end;
-        let range = self.as_words().slice(start, end).expect("initialized word range");
+        let words = self.as_words();
+        let range = words.slice(start, end).expect("initialized word range");
         range.fill(value.select(u64.MAX, 0u64));
     }
 

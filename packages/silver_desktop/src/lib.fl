@@ -423,9 +423,7 @@ impl DesktopWindow {
             bytes.push(b);
         }
         unsafe { self.sdl.SDL_free(addr) }
-        String.from_utf8_lossy(bytes)! {
-            _ => String.new(),
-        }
+        String.from_utf8_lossy(bytes.as_slice())
     }
 
     pub fn upload_atlas_region(*self, rect: GpuRect, rgba_pixels: *Vec<u32>) {
@@ -601,12 +599,7 @@ impl DesktopWindow {
                         }
                         bytes.push(b);
                     }
-                    return DesktopEvent
-                        .text_input(
-                            String.from_utf8_lossy(bytes)! {
-                                _ => String.new(),
-                            },
-                        ) while bytes.len() > 0usize;
+                    return DesktopEvent.text_input(String.from_utf8_lossy(bytes.as_slice())) while bytes.len() > 0usize;
                 },
                 1024u32 => {
                     let (mx, my) = self.scaled_mouse(base);

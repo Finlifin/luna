@@ -73,8 +73,7 @@ pub fn find_literal_simd(text_ptr: *u8, text_len: usize, start: usize, pat_ptr: 
     var pos = start;
     while pos <= last_start {
         let search_len = last_start - pos + 1;
-        let off = unsafe { simd.bytes.find_byte_ptr(text_ptr.padding_add(pos), search_len, first) }
-        if off >= search_len {
+        let off? = unsafe { simd.bytes.find_byte_raw(text_ptr.padding_add(pos), search_len, first) } else {
             return null;
         }
         let cand = pos + off;

@@ -133,7 +133,10 @@ where
         value.equals_str(expected)
     }
 
-    pub fn clone_many_into(*self, id: str, out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>) -> !AllocErr void {
+    pub fn clone_many_into(*self, id: str, out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        requires separated(self, out),
+    {
         let b? = self.binding(id) else { return; }
         out.try_reserve(b.values.len())!;
         for i in 0usize..b.values.len() {

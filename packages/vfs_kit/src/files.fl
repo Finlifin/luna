@@ -131,7 +131,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn set_text(*self, path: str, text: str) -> !DecideAllocErr(alloc) !VfsErr void {
         check_path(path)!;
-        let data = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(text))!;
+        let data = String<.A = A, .allocator = alloc>.from_str(text)!;
         deliver_alloc<alloc>(self.overlay.store(path, data.into_bytes(), false))!
     }
 

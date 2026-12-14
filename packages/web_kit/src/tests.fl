@@ -126,6 +126,8 @@ fn str_contains(hay: str, needle: str) -> bool {
 }
 
 test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
+    var metrics = MetricsSink.new();
+    let metrics_ptr = metrics.ref;
     var rt = UringRuntime.new()! { _ => { assert_true(false); return; } };
     let reactor_ctx = rt.reactor_addr();
     var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! { _ => { assert_true(false); return; } };
@@ -135,8 +137,6 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     router.add_route(Method.get, "/health", 1usize);
     router.add_route(Method.post, "/api/echo/:user", 2usize);
     router.add_route(Method.get, "/events", 3usize);
-    var metrics = MetricsSink.new();
-    let metrics_ptr = metrics.ref;
 
     let ok = rt.block_on<bool>(|| {
         do {

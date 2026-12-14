@@ -12,8 +12,7 @@ typealias Lanes = Simd<f64, LANES>;
 fn load(src: Slice<f64>, i: usize) -> Lanes = Lanes.from_slice(src.subslice_from(i).unwrap()).unwrap();
 
 fn store(dst: Slice<f64>, i: usize, values: Lanes) {
-    let wrote = values.write_to_slice(dst.subslice_from(i).unwrap());
-    if wrote != LANES {
+    if not values.copy_to_slice(dst.subslice_from(i).unwrap()) {
         std.process.abort();
     }
 }
@@ -59,8 +58,7 @@ fn matmul_4x4(a: Slice<f64>, b: Slice<f64>, dst: Slice<f64>) {
         let p2 = f64x4.splat(a[i + 2usize].*).mul(b2);
         let p3 = f64x4.splat(a[i + 3usize].*).mul(b3);
         let result = p0.add(p1).add(p2.add(p3));
-        let wrote = result.write_to_slice(dst.subslice_from(i).unwrap());
-        if wrote != 4usize {
+        if not result.copy_to_slice(dst.subslice_from(i).unwrap()) {
             std.process.abort();
         }
     }

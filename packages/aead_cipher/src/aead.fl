@@ -79,8 +79,10 @@ impl NonceCounter {
 fn poly1305_key_gen(key: Slice<u8>, nonce: Array<u8, 12>) -> Array<u8, 32> {
     var block = chacha20_block(key, 0u32, nonce);
     var otk = Array<u8, 32>.from_repeat(0u8);
-    let prefix = block.ref.as_slice().ref.slice(0usize, 32usize).unwrap();
-    otk.ref.as_slice().ref.copy_from_slice(prefix).unwrap();
+    let block_slice = block.ref.as_slice();
+    let prefix = block_slice.slice(0usize, 32usize).unwrap();
+    let otk_slice = otk.ref.as_slice();
+    otk_slice.copy_from_slice(prefix).unwrap();
     zeroize_array(block.ref);
     otk
 }
@@ -207,7 +209,7 @@ impl ChaCha20Poly1305 {
         return error AeadErr.AuthenticationFailed while not ct_eq(expected.as_slice(), tag_slice);
 
         var out = Vec<u8, .A = A, .allocator = allocator>.new();
-        deliver_alloc<allocator>(out.ref.extend_from_slice(ct_slice))!;
+        out.ref.extend_from_slice(ct_slice)!;
         chacha20_apply_keystream(self.key.as_bytes(), 1u32, nonce, out.ref.as_slice());
         out
     }
@@ -238,10 +240,13 @@ impl XChaCha20Poly1305 {
     fn derive_sub_cipher(*self, nonce24: Array<u8, 24>) -> Tuple<ChaCha20Poly1305, Array<u8, 12>> {
         var h_nonce = Array<u8, 16>.from_repeat(0u8);
         var sub_nonce = Array<u8, 12>.from_repeat(0u8);
-        let (prefix, suffix) = nonce24.ref.as_slice().ref.split_at(16usize).unwrap();
-        h_nonce.ref.as_slice().ref.copy_from_slice(prefix).unwrap();
-        let tail = sub_nonce.ref.as_slice().ref.slice(4usize, 12usize).unwrap();
-        tail.ref.copy_from_slice(suffix).unwrap();
+        let nonce_slice = nonce24.ref.as_slice();
+        let (prefix, suffix) = nonce_slice.split_at(16usize).unwrap();
+        let h_slice = h_nonce.ref.as_slice();
+        h_slice.copy_from_slice(prefix).unwrap();
+        let sub_slice = sub_nonce.ref.as_slice();
+        let tail = sub_slice.slice(4usize, 12usize).unwrap();
+        tail.copy_from_slice(suffix).unwrap();
         let subkey_bytes = hchacha20(self.key.as_bytes(), h_nonce);
         (ChaCha20Poly1305.from_bytes(subkey_bytes), sub_nonce)
     }

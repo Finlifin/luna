@@ -28,7 +28,8 @@ pub unsafe fn find_byte_range_raw(base: *u8, start: usize, end: usize, needle: u
     if start >= end {
         return end;
     }
-    let rel = simd.bytes.find_byte(base.padding_add(start).addr(), end - start, needle);
+    let rem = end - start;
+    let rel = simd.bytes.find_byte_raw(base.padding_add(start), rem, needle).unwrap_or(rem);
     start + rel
 }
 

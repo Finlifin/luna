@@ -67,7 +67,7 @@ where
         let total = matrix_len(rows, cols)!;
         return error NumericErr.DimensionMismatch while values.len() != total;
         var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
-        deliver_alloc<alloc>(data.extend_from_slice(values))!;
+        data.extend_from_slice(values)!;
         Matrix<.A = A, .allocator = alloc> { rows: rows, cols: cols, data: data }
     }
 

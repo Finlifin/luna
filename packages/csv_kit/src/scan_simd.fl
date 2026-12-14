@@ -193,11 +193,12 @@ pub unsafe fn find_quote_or_lf(base: *u8, start: usize, len: usize, qch: u8) -> 
     len
 }
 
--- Scans `base[start..len]` for `needle` using `simd.bytes.find_byte_ptr`.
+-- Scans `base[start..len]` for `needle` using `simd.bytes.find_byte_raw`.
 pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize {
     if start >= len {
         return len;
     }
-    let rel = simd.bytes.find_byte_ptr(base.padding_add(start), len.wrapping_sub(start), needle);
+    let rem = len.wrapping_sub(start);
+    let rel = simd.bytes.find_byte_raw(base.padding_add(start), rem, needle).unwrap_or(rem);
     start.wrapping_add(rel)
 }

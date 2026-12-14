@@ -125,7 +125,7 @@ impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
                     let right = y + 1usize == after and not b.ends_with("\n");
                     if left != right {
                         edits[i].* = EditOp.delete(x);
-                        let inserted = deliver_alloc<alloc>(edits.insert(i + 1usize, EditOp.insert(y)))!;
+                        let inserted = edits.insert(i + 1usize, EditOp.insert(y))!;
                         assumes inserted;
                         break;
                     }

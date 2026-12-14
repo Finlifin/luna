@@ -43,7 +43,8 @@ pub fn find_byte_from_simd(ptr: *u8, len: usize, start: usize, needle: u8) -> us
     if start >= len {
         return len;
     }
-    let off = unsafe { simd.bytes.find_byte_ptr(ptr.padding_add(start), len - start, needle) }
+    let rem = len - start;
+    let off = unsafe { simd.bytes.find_byte_raw(ptr.padding_add(start), rem, needle) }.unwrap_or(rem);
     start + off
 }
 
@@ -52,7 +53,7 @@ pub fn has_slash_in_range(ptr: *u8, start: usize, end: usize) -> bool {
         return false;
     }
     let span_len = end - start;
-    unsafe { simd.bytes.find_byte_ptr(ptr.padding_add(start), span_len, 47u8) < span_len }
+    unsafe { simd.bytes.find_byte_raw(ptr.padding_add(start), span_len, 47u8) }.is_some()
 }
 
 -- ── 256-bit ByteClass ────────────────────────────────────────────────────────
