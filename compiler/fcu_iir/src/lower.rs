@@ -3034,6 +3034,28 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
             }
+            PatView::OptionalPresent(inner) => {
+                if let TermData::Optional(it) = self.fcu.pool.view(scrut_ty) {
+                    self.register_pat_wild_drop_glues(inner, it, true);
+                }
+            }
+            PatView::ErrorResult { label, inner } => {
+                if let TermData::ErrorResult { errors, result } = self.fcu.pool.view(scrut_ty)
+                    && !errors.is_empty()
+                {
+                    let payload_ty = match label.get() {
+                        None => Some(result),
+                        Some(err_t) if err_t == TermId::ANY_TYPE => {
+                            let mut err_vec: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                            (err_vec.len() == 1).then(|| err_vec.remove(0))
+                        }
+                        Some(err_t) => Some(err_t),
+                    };
+                    if let Some(pt) = payload_ty {
+                        self.register_pat_wild_drop_glues(inner, pt, true);
+                    }
+                }
+            }
             PatView::AnonRecord(fields) => {
                 let sub_pats: SmallVec<[body_ir::PatId; 8]> =
                     fields.iter().map(|(_, p)| p).collect();
@@ -4181,8 +4203,66 @@ impl<'a> UnitLowerer<'a> {
                         ));
                     }
                 }
+                let v_ty = self.unit.tys[v.index()];
                 let g = self.lower_combined_guard(pattern, guard, span)?;
-                let o = self.lower_expr(otherwise)?;
+                let mut o = self.lower_expr(otherwise)?;
+                // Issue 0113: refutable `let pat = tmp else { ... }` on a droppable temporary
+                // (e.g. `let v! = fail() else { return 10; }`) must drop `tmp` when the pattern
+                // fails and enters `otherwise`, and also on pattern success if `pattern` does not
+                // move any non-Copy binding out of `tmp`.
+                let drop_temp_let_pat = otherwise.is_some()
+                    && !matches!(self.body.expr_view(value), ExprView::Local(_))
+                    && !matches!(self.body.pat_view(pattern), PatView::Binding { .. })
+                    && !self.is_comptime_erased_type(v_ty.core)
+                    && self.term_needs_drop_lower(v_ty.core);
+                if drop_temp_let_pat {
+                    let tmp = self.alloc_temp_local(v_ty);
+                    let let_id = self.unit.push_inst(
+                        IirOp::Let,
+                        pack2(tmp.0, v.0),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    let loc_ref = self.unit.push_inst(IirOp::Local, tmp.0 as u64, v_ty, span);
+                    let drop_on_else = self.emit_temp_local_drop(tmp, v_ty, span);
+                    let o_ty = self.unit.tys[o.index()];
+                    let o_blk_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[1, drop_on_else.0]);
+                    o = self.unit.push_inst(
+                        IirOp::Block,
+                        pack2(o.0, o_blk_extra),
+                        o_ty,
+                        span,
+                    );
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[loc_ref.0, g.0, o.0]);
+                    let lp_id = self
+                        .unit
+                        .push_inst(IirOp::LetPattern, pack2(pattern.0, extra_idx), ty, span);
+                    let mut stmts_extra: SmallVec<[u32; 4]> = SmallVec::new();
+                    stmts_extra.push(let_id.0);
+                    let tail = if !self.pat_moves_non_copy(pattern) {
+                        stmts_extra.push(lp_id.0);
+                        let drop_on_ok = self.emit_temp_local_drop(tmp, v_ty, span);
+                        stmts_extra.push(drop_on_ok.0);
+                        self.unit.push_inst(
+                            IirOp::Unit,
+                            0,
+                            TypeRef::from_closed(TermId::VOID),
+                            span,
+                        )
+                    } else {
+                        lp_id
+                    };
+                    let blk_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.push(stmts_extra.len() as u32);
+                    for s in stmts_extra {
+                        self.unit.extra.push(s);
+                    }
+                    return Ok(self
+                        .unit
+                        .push_inst(IirOp::Block, pack2(tail.0, blk_extra), ty, span));
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[v.0, g.0, o.0]);
                 Ok(self
@@ -4267,8 +4347,9 @@ impl<'a> UnitLowerer<'a> {
                     let b = self.lower_expr(arm.body)?;
                     lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
-                let drop_temp_scrutinee = !is_error_elim
-                    && !any_arm_binds_whole
+                // Issue 0113: include `ErrorResult` (`is_error_elim`) temporary scrutinees so
+                // wildcard arms (`error _ =>`, `_! =>`) drop discarded `Drop` payloads cleanly!
+                let drop_temp_scrutinee = !any_arm_binds_whole
                     && !matches!(self.body.expr_view(value), ExprView::Local(_))
                     && !self.is_comptime_erased_type(scrutinee_core)
                     && self.term_needs_drop_lower(scrutinee_core);

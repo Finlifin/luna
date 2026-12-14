@@ -37,8 +37,8 @@ pub mod unify;
 // ── Top-Level Re-Exports ────────────────────────────────────────────────────
 
 pub use associated::{
-    AssocQuery, AssocResolution, normalize_associated_types, project_associated_type,
-    project_associated_value,
+    AssocQuery, AssocResolution, contains_symbolic_param, is_impl_overridable_for_subject,
+    normalize_associated_types, project_associated_type, project_associated_value,
 };
 pub use calls::{
     ArgPassing, CallArg, CallArgKind, CallParamSpec, CallRoutingPlan, CallScheme, ClauseParamKind,

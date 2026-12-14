@@ -4032,7 +4032,8 @@ fn synthesize_drop_glue_unit(
             }
         }
         TermData::ErrorResult { errors, result } => {
-            let err_vec: Vec<TermId> = errors.into_iter().collect();
+            let mut err_vec: Vec<TermId> = errors.into_iter().collect();
+            err_vec.sort_unstable_by_key(|&e| fcu::hash::term::error_order_key(fcu, e));
             let res_drops = term_needs_drop_shallow(fcu, result);
             let any_err_drops = err_vec.iter().any(|&e| term_needs_drop_shallow(fcu, e));
             if res_drops || any_err_drops {

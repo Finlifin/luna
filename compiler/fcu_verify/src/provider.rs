@@ -406,6 +406,88 @@ fn is_canonical_clone_method(
     matches!(fcu.pool.view(param_tys[0]), TermData::Pointer(inner) if inner == ret_ty)
 }
 
+/// Issue 0120: Returns `Some(interface_decl)` when `callee` is a method belonging to a generic or
+/// blanket trait `impl` (`impl Trait for T`, `impl Trait for Box<T>`, etc.) that can be overridden
+/// by a more specific specialization at monomorphization time.
+///
+/// Callers MUST NOT inline the blanket impl's private body summary (e.g. `memory(none)`,
+/// `NO_TRAP_OR_UNWIND`, `TERMINATES`, `NO_FREE`, `NO_SYNC`), because a specialized impl for a
+/// concrete type (`impl Trait for u64`) may mutate memory, call atomics, trap, or diverge.
+/// Instead, callers resolve the corresponding trait method's interface contract (or fall back to
+/// `callee`'s interface signature when the trait header is unavailable).
+pub(crate) fn overridable_trait_impl_method_target(
+    fcu: &Fcu,
+    callee: DeclId,
+    meta: Option<DeclMeta>,
+) -> Option<DeclId> {
+    let m = meta?;
+    let parent = m.parent.get()?;
+    let imp = fcu.decls.impls.get(parent.0)?;
+    let trait_decl = imp.trait_decl;
+    if trait_decl.0 == DeclId::NONE_RAW {
+        return None;
+    }
+    let is_trait_impl = fcu.decls.traits.get(trait_decl.0).is_some()
+        || fcu
+            .decls
+            .meta(trait_decl)
+            .is_some_and(|tm| tm.kind == fcu::DeclKind::Trait);
+    if !is_trait_impl {
+        return None;
+    }
+    let is_generic_or_blanket =
+        !imp.type_params.is_empty() || term_contains_type_var(fcu, imp.subject, 0);
+    if !is_generic_or_blanket {
+        return None;
+    }
+    if let Some(tr) = fcu.decls.traits.get(trait_decl.0) {
+        for &w in fcu.pool.extra_slice(tr.members) {
+            let member = DeclId(w);
+            if fcu.decls.meta(member).is_some_and(|mm| mm.name == m.name) {
+                return Some(member);
+            }
+        }
+    }
+    Some(callee)
+}
+
+fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Bound { .. } | TermData::Rigid { .. } => true,
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            term_contains_type_var(fcu, inner, depth + 1)
+        }
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| term_contains_type_var(fcu, a, depth + 1)),
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .any(|&e| term_contains_type_var(fcu, e, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, ft)| term_contains_type_var(fcu, ft, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            term_contains_type_var(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| term_contains_type_var(fcu, e, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            term_contains_type_var(fcu, result, depth + 1)
+                || term_contains_type_var(fcu, errors, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` if `ty` (or a directly-pointed nominal) itself carries nominal-level
 /// `^attrs.mem.volatile` (`DeclFlags::VOLATILE` or `nominal_volatile`).
 pub(crate) fn is_nominal_volatile_ty(fcu: &Fcu, mut ty: TermId) -> bool {

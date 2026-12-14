@@ -374,34 +374,34 @@ where
     marker: TypeMarker<T>,
 }
 
-impl Send for AtomicPtr<T> where T: Type {}
-impl Sync for AtomicPtr<T> where T: Type {}
+impl Send for AtomicPtr<T> where T: Type, requires T :- Send + Sync {}
+impl Sync for AtomicPtr<T> where T: Type, requires T :- Send + Sync {}
 
 impl AtomicPtr<T>
 where
     T: Type,
 {
-    pub fn new(ptr: *T) -> Self {
+    pub unsafe fn new(ptr: *T) -> Self {
         AtomicPtr<T> {
-            ptr_addr: Atomic<usize>.new(unsafe { builtin.mem.ptr_addr(ptr) }),
+            ptr_addr: Atomic<usize>.new(builtin.mem.ptr_addr(ptr)),
             marker: make_type_marker<T>(),
         }
     }
 
-    pub fn load(*self, order: AtomicOrdering) -> *T {
-        unsafe { builtin.mem.raw_ptr(T, self.ptr_addr.load(order)) }
+    pub unsafe fn load(*self, order: AtomicOrdering) -> *T {
+        builtin.mem.raw_ptr(T, self.ptr_addr.load(order))
     }
 
-    pub fn store(*self, ptr: *T, order: AtomicOrdering) {
-        self.ptr_addr.store(unsafe { builtin.mem.ptr_addr(ptr) }, order);
+    pub unsafe fn store(*self, ptr: *T, order: AtomicOrdering) {
+        self.ptr_addr.store(builtin.mem.ptr_addr(ptr), order);
     }
 
-    pub fn swap(*self, ptr: *T, order: AtomicOrdering) -> *T {
-        let old = self.ptr_addr.swap(unsafe { builtin.mem.ptr_addr(ptr) }, order);
-        unsafe { builtin.mem.raw_ptr(T, old) }
+    pub unsafe fn swap(*self, ptr: *T, order: AtomicOrdering) -> *T {
+        let old = self.ptr_addr.swap(builtin.mem.ptr_addr(ptr), order);
+        builtin.mem.raw_ptr(T, old)
     }
 
-    pub fn compare_exchange(
+    pub unsafe fn compare_exchange(
         *self,
         current: *T,
         new: *T,
@@ -409,15 +409,15 @@ where
         failure: AtomicOrdering,
     ) -> !CompareExchangeErr<*T> *T
     {
-        let cur_addr = unsafe { builtin.mem.ptr_addr(current) }
-        let new_addr = unsafe { builtin.mem.ptr_addr(new) }
+        let cur_addr = builtin.mem.ptr_addr(current);
+        let new_addr = builtin.mem.ptr_addr(new);
         self.ptr_addr.compare_exchange(cur_addr, new_addr, success, failure) match {
-            ok! => unsafe { builtin.mem.raw_ptr(T, ok) },
-            error err => error CompareExchangeErr<*T>.new(unsafe { builtin.mem.raw_ptr(T, err.current()) }),
+            ok! => builtin.mem.raw_ptr(T, ok),
+            error err => error CompareExchangeErr<*T>.new(builtin.mem.raw_ptr(T, err.current())),
         }
     }
 
-    pub fn compare_exchange_weak(
+    pub unsafe fn compare_exchange_weak(
         *self,
         current: *T,
         new: *T,
@@ -425,11 +425,11 @@ where
         failure: AtomicOrdering,
     ) -> !CompareExchangeErr<*T> *T
     {
-        let cur_addr = unsafe { builtin.mem.ptr_addr(current) }
-        let new_addr = unsafe { builtin.mem.ptr_addr(new) }
+        let cur_addr = builtin.mem.ptr_addr(current);
+        let new_addr = builtin.mem.ptr_addr(new);
         self.ptr_addr.compare_exchange_weak(cur_addr, new_addr, success, failure) match {
-            ok! => unsafe { builtin.mem.raw_ptr(T, ok) },
-            error err => error CompareExchangeErr<*T>.new(unsafe { builtin.mem.raw_ptr(T, err.current()) }),
+            ok! => builtin.mem.raw_ptr(T, ok),
+            error err => error CompareExchangeErr<*T>.new(builtin.mem.raw_ptr(T, err.current())),
         }
     }
 }

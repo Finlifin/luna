@@ -2779,30 +2779,36 @@ pub fn eval_type_expr(
                             _ => (None, SmallVec::new()),
                         }
                     };
-                if let Some(interface) = tr_decl {
-                    if !tr_args.is_empty() {
-                        let member = pt
-                            .ensure_trait_header(interface, exec)
-                            .ok()
-                            .and_then(|th| {
-                                fcu_tyres::decode_decl_slice(pool, th.members)
-                                    .into_iter()
-                                    .find(|&m| {
-                                        pt.fcu.decls.meta(m).is_some_and(|meta| meta.name == sym)
-                                    })
+                if let Some(interface) = tr_decl
+                    && pt
+                        .fcu
+                        .decls
+                        .meta(interface)
+                        .is_some_and(|m| m.kind == DeclKind::Trait)
+                {
+                    let member = pt.ensure_trait_header(interface, exec).ok().and_then(|th| {
+                        fcu_tyres::decode_decl_slice(pool, th.members)
+                            .into_iter()
+                            .find(|&m| {
+                                pt.fcu.decls.meta(m).is_some_and(|meta| {
+                                    meta.name == sym
+                                        && matches!(
+                                            meta.kind,
+                                            DeclKind::AssocType | DeclKind::AssocConst
+                                        )
+                                })
                             })
-                            .unwrap_or(DeclId(0));
-                        if member != DeclId(0) {
-                            return Ok(pool.intern_term(
-                                tid,
-                                &TermKey::AssociatedType {
-                                    interface,
-                                    member,
-                                    subject: base_ty,
-                                    args: &tr_args,
-                                },
-                            ));
-                        }
+                    });
+                    if let Some(member) = member {
+                        return Ok(pool.intern_term(
+                            tid,
+                            &TermKey::AssociatedType {
+                                interface,
+                                member,
+                                subject: base_ty,
+                                args: &tr_args,
+                            },
+                        ));
                     }
                 }
             }
@@ -5036,6 +5042,14 @@ fn normalize_associated_type_term(
     candidates.extend(pt.fcu.hir.syntactic_impl_candidates(interface, head_key));
     candidates.sort();
     candidates.dedup();
+    // Append blanket impls AFTER concrete head candidates so specialized impls always win first.
+    if !fcu_tyres::contains_symbolic_param(&pt.fcu.pool, subj_inner) {
+        for b in pt.fcu.impl_index.lookup_blankets(interface) {
+            if !candidates.contains(&b) {
+                candidates.push(b);
+            }
+        }
+    }
     for impl_decl in candidates {
         if !trait_args.is_empty() {
             if let Some((file, item)) = exec.load_decl_hir(pt.fcu, impl_decl) {
@@ -5074,6 +5088,23 @@ fn normalize_associated_type_term(
         let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) else {
             continue;
         };
+        if fcu_tyres::is_impl_overridable_for_subject(pt.fcu, interface, subj_inner, impl_decl) {
+            continue;
+        }
+        let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
+        if !match_impl_subject_pattern_sigs(
+            &pt.fcu.pool,
+            hdr.subject,
+            subj_inner,
+            &mut matched_bindings,
+        ) {
+            continue;
+        }
+        let effective_args: &[TermId] = if matched_bindings.is_empty() {
+            &subj_args
+        } else {
+            &matched_bindings
+        };
         let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
         for a_decl in assoc_decls {
             if pt
@@ -5084,12 +5115,17 @@ fn normalize_associated_type_term(
             {
                 if let Ok(recipe) = pt.ensure_trait_assoc(a_decl, exec) {
                     if let Some(mut val) = recipe.equation_term.get() {
-                        if !subj_args.is_empty() {
-                            val =
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, val, 0, &subj_args);
+                        if !effective_args.is_empty() {
+                            val = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                val,
+                                0,
+                                effective_args,
+                            );
                         }
                         if val != TermId::ANY_TYPE {
-                            return Some(val);
+                            return Some(normalize_error_result_rec(exec, pt, val, 0));
                         }
                     }
                 }

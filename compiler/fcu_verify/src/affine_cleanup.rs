@@ -956,6 +956,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_expr(state, guard);
                 }
                 if otherwise.is_some() {
+                    // Issue 0113: when `let pat = expr else { ... }` fails to match `pat`,
+                    // the unmatched branch(es) of `vty` are discarded when entering `otherwise` —
+                    // reject if any discarded branch carries an unconsumed `Linear` payload (`E7409`).
+                    if self.unmatched_pattern_discards_linear(pattern, vty) {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "`let ... else` discards an unmatched `Linear` payload in its `else` branch; linear values must be consumed exactly once",
+                        );
+                    }
                     self.check_expr(&mut otherwise_state, otherwise);
                     // Only join if `otherwise` does not diverge (usually it returns/breaks).
                     if !otherwise_state.diverged {
@@ -1323,7 +1333,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(scrut_local.index())
                                 .cloned()
                                 .map(|t| (scrut_local, t));
-                            self.use_local_value(&mut arm_state, scrut_local, value);
+                            // Issue 0113: attach the move / `ClearDropFlag` site to the consuming
+                            // arm's body (NOT the pre-branch scrutinee `value`) so non-consuming
+                            // sibling arms (`error _ => 10`) keep the drop flag set and still run
+                            // `Drop` at enclosing scope exit!
+                            let move_site = if arm.body.is_some() { arm.body } else { expr };
+                            self.use_local_value(&mut arm_state, scrut_local, move_site);
+                            let scrut_ty = self.body.locals[scrut_local.index()].ty.core;
+                            self.check_pattern_wild_discards_linear(arm.pattern, scrut_ty, expr);
                         } else if self
                             .local_is_linear
                             .get(scrut_local.index())
@@ -3287,6 +3304,28 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 _ => false,
             },
+            PatView::ErrorResult { label, inner } => {
+                if let Some(err_ty) = label.get() {
+                    if err_ty == TermId::ANY_TYPE {
+                        match fcu.pool.view(scrut_ty) {
+                            semantic_pool::TermData::ErrorResult { errors, .. } => errors
+                                .iter()
+                                .any(|&e| self.pattern_drops_linear_payload(inner, e)),
+                            _ => false,
+                        }
+                    } else {
+                        self.pattern_drops_linear_payload(inner, err_ty)
+                    }
+                } else {
+                    match fcu.pool.view(scrut_ty) {
+                        semantic_pool::TermData::ErrorResult { result, .. }
+                        | semantic_pool::TermData::DeferredErrorResult { result, .. } => {
+                            self.pattern_drops_linear_payload(inner, result)
+                        }
+                        _ => false,
+                    }
+                }
+            }
             PatView::Tuple(elems) => match fcu.pool.view(scrut_ty) {
                 semantic_pool::TermData::Tuple(tys) => elems
                     .iter()
@@ -4882,17 +4921,192 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::ErrorResult { label, inner } => {
-                if let semantic_pool::TermData::ErrorResult { result, .. } = fcu.pool.view(scrut_ty)
+                if let Some(err_ty) = label.get() {
+                    if err_ty == TermId::ANY_TYPE {
+                        if let semantic_pool::TermData::ErrorResult { errors, .. } =
+                            fcu.pool.view(scrut_ty)
+                        {
+                            let err_vec: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
+                            for e in err_vec {
+                                self.check_pattern_wild_discards_linear(inner, e, site_expr);
+                            }
+                        }
+                    } else {
+                        self.check_pattern_wild_discards_linear(inner, err_ty, site_expr);
+                    }
+                } else if let semantic_pool::TermData::ErrorResult { result, .. }
+                | semantic_pool::TermData::DeferredErrorResult { result, .. } =
+                    fcu.pool.view(scrut_ty)
                 {
-                    if label.is_none() {
-                        self.check_pattern_wild_discards_linear(inner, result, site_expr);
+                    self.check_pattern_wild_discards_linear(inner, result, site_expr);
+                }
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                if let Some(hdr) = fcu.decls.nominals.get(declaration.0) {
+                    let arg_vec: SmallVec<[TermId; 4]> = match fcu.pool.view(scrut_ty) {
+                        semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                        _ => SmallVec::new(),
+                    };
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    if !words.is_empty() {
+                        let count = words[0] as usize;
+                        let mut cursor = 1usize;
+                        for v_idx in 0..count {
+                            if cursor + 3 > words.len() {
+                                break;
+                            }
+                            let fcount = words[cursor + 2] as usize;
+                            cursor += 3;
+                            if cursor + fcount * 2 > words.len() {
+                                break;
+                            }
+                            if v_idx as u32 == index {
+                                let p_vec: SmallVec<[PatId; 8]> = fields.iter().collect();
+                                for (fi, p) in p_vec.into_iter().enumerate() {
+                                    if fi >= fcount {
+                                        break;
+                                    }
+                                    let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                                    let ft = if arg_vec.is_empty() {
+                                        raw_ft
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            &fcu.pool,
+                                            self.pt.tid,
+                                            raw_ft,
+                                            0,
+                                            &arg_vec,
+                                        )
+                                    };
+                                    self.check_pattern_wild_discards_linear(p, ft, site_expr);
+                                }
+                                break;
+                            }
+                            cursor += fcount * 2;
+                        }
                     }
                 }
             }
-            PatView::Guard { pattern: inner, .. } | PatView::Remap { pattern: inner, .. } => {
+            PatView::Or(alts) => {
+                let alt_vec: SmallVec<[PatId; 4]> = alts.iter().collect();
+                for a in alt_vec {
+                    self.check_pattern_wild_discards_linear(a, scrut_ty, site_expr);
+                }
+            }
+            PatView::Observe { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
                 self.check_pattern_wild_discards_linear(inner, scrut_ty, site_expr);
             }
             _ => {}
+        }
+    }
+
+    /// Issue 0113: returns `true` iff a refutable `let pat = tmp_expr else { ... }` can fail to
+    /// match `pat` on a branch of `scrut_ty` that carries an unconsumed `Linear` payload.
+    fn unmatched_pattern_discards_linear(&self, pat: PatId, scrut_ty: TermId) -> bool {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        let is_lin =
+            |t: TermId| is_linear_with_proven_rigids(fcu, t, &self.proven_linear_rigids, 0);
+        match self.body.pat_view(pat) {
+            PatView::Guard { .. } => is_lin(scrut_ty),
+            PatView::Observe { inner, .. } | PatView::Remap { pattern: inner, .. } => {
+                self.unmatched_pattern_discards_linear(inner, scrut_ty)
+            }
+            PatView::ErrorResult { label, inner } => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::ErrorResult { errors, result } => {
+                    if let Some(err_ty) = label.get() {
+                        if err_ty == TermId::ANY_TYPE {
+                            is_lin(result)
+                                || errors
+                                    .iter()
+                                    .any(|&e| self.unmatched_pattern_discards_linear(inner, e))
+                        } else {
+                            is_lin(result)
+                                || errors.iter().any(|&e| e != err_ty && is_lin(e))
+                                || self.unmatched_pattern_discards_linear(inner, err_ty)
+                        }
+                    } else {
+                        errors.iter().any(|&e| is_lin(e))
+                            || self.unmatched_pattern_discards_linear(inner, result)
+                    }
+                }
+                semantic_pool::TermData::DeferredErrorResult { result, .. } => {
+                    if label.get().is_some() {
+                        is_lin(result)
+                    } else {
+                        self.unmatched_pattern_discards_linear(inner, result)
+                    }
+                }
+                _ => false,
+            },
+            PatView::OptionalAbsent => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Optional(inner_ty) => is_lin(inner_ty),
+                _ => false,
+            },
+            PatView::OptionalPresent(inner) => match fcu.pool.view(scrut_ty) {
+                semantic_pool::TermData::Optional(inner_ty) => {
+                    self.unmatched_pattern_discards_linear(inner, inner_ty)
+                }
+                _ => false,
+            },
+            PatView::Variant {
+                declaration, index, ..
+            }
+            | PatView::VariantUnit { declaration, index } => {
+                let Some(hdr) = fcu.decls.nominals.get(declaration.0) else {
+                    return false;
+                };
+                let arg_vec: SmallVec<[TermId; 4]> = match fcu.pool.view(scrut_ty) {
+                    semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                    _ => SmallVec::new(),
+                };
+                let words = fcu.pool.extra_slice(hdr.variants);
+                if words.is_empty() {
+                    return false;
+                }
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                for v_idx in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let fcount = words[cursor + 2] as usize;
+                    cursor += 3;
+                    if cursor + fcount * 2 > words.len() {
+                        break;
+                    }
+                    if v_idx as u32 != index {
+                        for fi in 0..fcount {
+                            let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                            let ft = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(
+                                    &fcu.pool,
+                                    self.pt.tid,
+                                    raw_ft,
+                                    0,
+                                    &arg_vec,
+                                )
+                            };
+                            if is_lin(ft) {
+                                return true;
+                            }
+                        }
+                    }
+                    cursor += fcount * 2;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -5752,6 +5966,9 @@ fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], d
                 || errors
                     .iter()
                     .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1))
+        }
+        semantic_pool::TermData::DeferredErrorResult { result, .. } => {
+            is_linear_with_proven_rigids(fcu, result, proven, depth + 1)
         }
         semantic_pool::TermData::Nominal { decl, args } => {
             if fcu

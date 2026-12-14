@@ -1803,7 +1803,17 @@ pub fn elaborate_pattern(
             end,
             inclusive,
         } => {
-            let is_builtin_scalar_range = matches!(
+            let is_float_scrut = matches!(
+                elab.pool().view(scrutinee_ty.core),
+                TermData::Primitive(
+                    Primitive::F16
+                        | Primitive::Bf16
+                        | Primitive::F32
+                        | Primitive::F64
+                        | Primitive::Float
+                )
+            );
+            let is_builtin_int_or_char_range = matches!(
                 elab.pool().view(scrutinee_ty.core),
                 TermData::Primitive(
                     Primitive::I8
@@ -1823,6 +1833,7 @@ pub fn elaborate_pattern(
                         | Primitive::Char
                 )
             );
+            let is_builtin_scalar_range = is_builtin_int_or_char_range || is_float_scrut;
             if !is_builtin_scalar_range {
                 if let Some(res) = try_elaborate_range_pattern_view(
                     exec,
@@ -1838,6 +1849,179 @@ pub fn elaborate_pattern(
                 )? {
                     return Ok(res);
                 }
+            }
+            if is_float_scrut {
+                // Per `docs/control-flow/pattern-matching/index.md:83-96` (Issue 0119):
+                // Float range patterns (`f16`/`bf16`/`f32`/`f64`) use ordered comparisons
+                // (`lower <= value` and `value < upper` / `value <= upper`) so `NaN` NEVER
+                // matches any range, and range arms alone NEVER cover `NaN`.
+                let parse_float = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<f64> {
+                    let eid = opt_e?;
+                    let eff = match &file.expr(eid).kind {
+                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                        _ => eid,
+                    };
+                    match &file.expr(eff).kind {
+                        OwnedExprKind::Lit(OwnedLit::Float(s)) => parse_float_pattern_literal(s),
+                        OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
+                            parse_int_pattern_literal(s).map(|v| v as f64)
+                        }
+                        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
+                            let inner_eff = match &file.expr(*inner).kind {
+                                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                                _ => *inner,
+                            };
+                            match &file.expr(inner_eff).kind {
+                                OwnedExprKind::Lit(OwnedLit::Float(s)) => {
+                                    parse_float_pattern_literal(s).map(|v| -v)
+                                }
+                                OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
+                                    parse_int_pattern_literal(s).map(|v| -(v as f64))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let make_float_lit = |elab: &mut UnitElab<'_, '_, '_>, v: f64| {
+                    let term = match elab.pool().view(scrutinee_ty.core) {
+                        TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
+                        ),
+                        _ => elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::ValFloat64(v.to_bits()),
+                        ),
+                    };
+                    elab.body.emit_lit_term(term, scrutinee_ty, span)
+                };
+                let lo_val = parse_float(*start);
+                let hi_val = parse_float(*end);
+                let lo_expr = match (*start, lo_val) {
+                    (Some(_), Some(v)) => Some(make_float_lit(elab, v)),
+                    (Some(eid), None) => {
+                        let (e, ety) = crate::exprs::elaborate_expr(
+                            exec,
+                            elab,
+                            file,
+                            eid,
+                            Some(scrutinee_ty),
+                        )?;
+                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
+                            elab,
+                            e,
+                            ety,
+                            Some(scrutinee_ty),
+                            span,
+                        );
+                        Some(ce)
+                    }
+                    (None, _) => None,
+                };
+                let hi_expr = match (*end, hi_val) {
+                    (Some(_), Some(v)) => Some(make_float_lit(elab, v)),
+                    (Some(eid), None) => {
+                        let (e, ety) = crate::exprs::elaborate_expr(
+                            exec,
+                            elab,
+                            file,
+                            eid,
+                            Some(scrutinee_ty),
+                        )?;
+                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
+                            elab,
+                            e,
+                            ety,
+                            Some(scrutinee_ty),
+                            span,
+                        );
+                        Some(ce)
+                    }
+                    (None, _) => None,
+                };
+                let tmp_loc = elab.alloc_local(
+                    scrutinee_ty,
+                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                    crate::locals::NO_HIR_LOCAL,
+                    OptSymId::NONE,
+                );
+                let bool_ty = TypeRef::from_closed(TermId::BOOL);
+                let mut cond_opt: Option<body_ir::ExprId> = None;
+                if let Some(lo_e) = lo_expr {
+                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
+                    let cmp = elab.body.emit_int_binary(
+                        body_ir::IntegerOp::GreaterEqual,
+                        lhs,
+                        lo_e,
+                        bool_ty,
+                        span,
+                    );
+                    cond_opt = Some(cmp);
+                }
+                if let Some(hi_e) = hi_expr {
+                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
+                    let op = if *inclusive {
+                        body_ir::IntegerOp::LessEqual
+                    } else {
+                        body_ir::IntegerOp::Less
+                    };
+                    let cmp = elab.body.emit_int_binary(op, lhs, hi_e, bool_ty, span);
+                    cond_opt = Some(match cond_opt {
+                        Some(prev) => {
+                            elab.body
+                                .emit_binary(body_ir::RawOp::AND, prev, cmp, bool_ty, span)
+                        }
+                        None => cmp,
+                    });
+                }
+                let wild = elab.body.pat_wild(span);
+                let bind = elab.body.pat_binding(tmp_loc, wild, span);
+                let pat_ir = if let Some(cond) = cond_opt {
+                    elab.body.pat_guard(bind, cond, span)
+                } else {
+                    // Unbounded `..` on float still excludes nothing (no endpoints written),
+                    // matching `..` wildcard semantics.
+                    bind
+                };
+                // Compute a canonical predicate ID (top bit 0) from literal endpoints so
+                // complementary `P` and `not P` pairs can be detected cleanly while
+                // keeping float ranges non-exhaustive on their own (`NaN` uncovered).
+                let pred_id = if start.is_none() && end.is_none() {
+                    return Ok(ElabPattern::approx(pat_ir, PaPattern::Wild));
+                } else {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    let mix = |h: &mut u64, v: u64| {
+                        *h ^= v;
+                        *h = h.wrapping_mul(0x100000001b3);
+                    };
+                    mix(&mut h, u64::from(*inclusive));
+                    match lo_val {
+                        Some(v) => {
+                            mix(&mut h, 1);
+                            mix(&mut h, v.to_bits());
+                        }
+                        None => mix(&mut h, start.map_or(0, |e| (e.0 as u64) | 0x1000)),
+                    }
+                    match hi_val {
+                        Some(v) => {
+                            mix(&mut h, 2);
+                            mix(&mut h, v.to_bits());
+                        }
+                        None => mix(&mut h, end.map_or(0, |e| (e.0 as u64) | 0x2000)),
+                    }
+                    ((h as u32) ^ ((h >> 32) as u32)) & 0x7FFF_FFFF
+                };
+                return Ok(ElabPattern::approx(
+                    pat_ir,
+                    PaPattern::Case {
+                        id: pred_id,
+                        is_predicate: true,
+                        payload_ty: None,
+                        payload: Box::new(PaPattern::Wild),
+                    },
+                ));
             }
             let parse_int = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<i128> {
                 let eid = opt_e?;
@@ -1877,7 +2061,12 @@ pub fn elaborate_pattern(
                 elab.pool().view(scrutinee_ty.core),
                 TermData::Primitive(Primitive::Char)
             );
-            let pa_pat = if lo.is_some() || hi.is_some() {
+            let literal_bounds_complete =
+                start.is_some() == lo.is_some() && end.is_some() == hi.is_some();
+            let pa_pat = if is_builtin_int_or_char_range
+                && literal_bounds_complete
+                && (lo.is_some() || hi.is_some())
+            {
                 if is_char_scrut {
                     let s_char = match lo {
                         Some(v) => u32::try_from(v)
@@ -1902,9 +2091,11 @@ pub fn elaborate_pattern(
                             end: e_bound,
                         }
                     } else {
-                        PaPattern::EnumVariant {
-                            tag: VariantTag::named(format!("range:{}", pat_id.0)),
-                            payload: VariantPayloadPattern::Unit,
+                        PaPattern::Case {
+                            id: pat_id.0 & 0x7FFF_FFFF,
+                            is_predicate: true,
+                            payload_ty: None,
+                            payload: Box::new(PaPattern::Wild),
                         }
                     }
                 } else {
@@ -1928,13 +2119,17 @@ pub fn elaborate_pattern(
                         end: e_bound,
                     }
                 }
+            } else if start.is_none() && end.is_none() {
+                PaPattern::Wild
             } else {
-                PaPattern::EnumVariant {
-                    tag: VariantTag::named(format!("range:{}", pat_id.0)),
-                    payload: VariantPayloadPattern::Unit,
+                PaPattern::Case {
+                    id: pat_id.0 & 0x7FFF_FFFF,
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
                 }
             };
-            let pat_ir = if lo.is_some() || hi.is_some() {
+            let pat_ir = if is_builtin_int_or_char_range && (start.is_some() || end.is_some()) {
                 let tmp_loc = elab.alloc_local(
                     scrutinee_ty,
                     LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -1972,10 +2167,51 @@ pub fn elaborate_pattern(
                     };
                     elab.body.emit_lit_term(term, scrutinee_ty, span)
                 };
+                let lo_expr = match (*start, lo) {
+                    (Some(_), Some(lv)) => Some(make_bound_lit(elab, lv)),
+                    (Some(eid), None) => {
+                        let (e, ety) = crate::exprs::elaborate_expr(
+                            exec,
+                            elab,
+                            file,
+                            eid,
+                            Some(scrutinee_ty),
+                        )?;
+                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
+                            elab,
+                            e,
+                            ety,
+                            Some(scrutinee_ty),
+                            span,
+                        );
+                        Some(ce)
+                    }
+                    (None, _) => None,
+                };
+                let hi_expr = match (*end, hi) {
+                    (Some(_), Some(hv)) => Some(make_bound_lit(elab, hv)),
+                    (Some(eid), None) => {
+                        let (e, ety) = crate::exprs::elaborate_expr(
+                            exec,
+                            elab,
+                            file,
+                            eid,
+                            Some(scrutinee_ty),
+                        )?;
+                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
+                            elab,
+                            e,
+                            ety,
+                            Some(scrutinee_ty),
+                            span,
+                        );
+                        Some(ce)
+                    }
+                    (None, _) => None,
+                };
                 let mut cond_opt: Option<body_ir::ExprId> = None;
-                if let Some(lv) = lo {
+                if let Some(rhs) = lo_expr {
                     let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let rhs = make_bound_lit(elab, lv);
                     let cmp = elab.body.emit_int_binary(
                         body_ir::IntegerOp::GreaterEqual,
                         lhs,
@@ -1985,9 +2221,8 @@ pub fn elaborate_pattern(
                     );
                     cond_opt = Some(cmp);
                 }
-                if let Some(hv) = hi {
+                if let Some(rhs) = hi_expr {
                     let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let rhs = make_bound_lit(elab, hv);
                     let op = if *inclusive {
                         body_ir::IntegerOp::LessEqual
                     } else {
@@ -2009,13 +2244,31 @@ pub fn elaborate_pattern(
                 } else {
                     bind
                 }
+            } else if start.is_none() && end.is_none() {
+                elab.body.pat_wild(span)
             } else {
+                // Never silently degrade an unsupported range pattern to `PatView::Wild`
+                // (Issue 0119): if the scrutinee is neither a built-in scalar range type
+                // nor implements `RangePatternView`, reject it cleanly.
+                if !elab.undo.in_speculative_probe()
+                    && scrutinee_ty.core != TermId::ANY_TYPE
+                    && !fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+                {
+                    let got_s = elab.format_type_ref(scrutinee_ty);
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2237),
+                        format!(
+                            "range pattern is not supported for type `{got_s}` (must be a numeric/char primitive or implement `RangePatternView`)"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 elab.body.pat_wild(span)
             };
-            let range_exact = is_builtin_scalar_range
+            let range_exact = is_builtin_int_or_char_range
+                && literal_bounds_complete
                 && (lo.is_some() || hi.is_some())
-                && start.is_some() == lo.is_some()
-                && end.is_some() == hi.is_some()
                 && matches!(
                     pa_pat,
                     PaPattern::IntRange { .. } | PaPattern::CharRange { .. }
@@ -2093,9 +2346,13 @@ pub fn elaborate_pattern(
                 .emit_match(scrut_ref, MatchPlanIdx::NONE, &arms, bool_ty, span);
             let wild_bind = elab.body.pat_wild(span);
             let bind = elab.body.pat_binding(tmp_loc, wild_bind, span);
+            // Never emit `PaPattern::Wild` for `not p` (Issue 0119): compute exact domain
+            // complement when representable, otherwise emit an opaque predicate `Case`
+            // (preserving complement-pair ID bit `0x8000_0000` for `P` + `not P`!).
+            let neg_pa = negate_pa_pattern(&inner.pa_pat, pat_id.0);
             Ok(ElabPattern::approx(
                 elab.body.pat_guard(bind, cond, span),
-                PaPattern::Wild,
+                neg_pa,
             ))
         }
         OwnedPatternKind::BitVec { radix, segments } => {
@@ -2955,6 +3212,149 @@ pub fn compile_match_plan(
     )
 }
 
+/// Compute a sound `PaPattern` for `not inner` (Issue 0119).
+///
+/// For discrete finite/ordered primitives (`bool`, `int`, `char`, `?T`), returns the exact
+/// domain complement so `not 1` reports missing witness `1` and `1 | not 1` is exhaustive.
+/// For opaque predicates (`Case { is_predicate: true }`, e.g. float ranges), flips the high
+/// bit (`0x8000_0000`) of the predicate ID so complementary `(P, not P)` arm pairs are
+/// recognized while `not P` alone stays non-exhaustive (NEVER returning `PaPattern::Wild`!).
+fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
+    use pattern_automata::{IntLit, RangeBound};
+    match inner {
+        PaPattern::Bind { subpattern, .. } => negate_pa_pattern(subpattern, pat_id_raw),
+        PaPattern::Bool(b) => PaPattern::Bool(!b),
+        PaPattern::OptionalNull => PaPattern::OptionalPresent(Box::new(PaPattern::Wild)),
+        PaPattern::OptionalPresent(sub) if matches!(sub.as_ref(), PaPattern::Wild) => {
+            PaPattern::OptionalNull
+        }
+        PaPattern::Int(lit) => PaPattern::Or(vec![
+            PaPattern::IntRange {
+                start: RangeBound::Unbounded,
+                end: RangeBound::Exclusive(*lit),
+            },
+            PaPattern::IntRange {
+                start: RangeBound::Exclusive(*lit),
+                end: RangeBound::Unbounded,
+            },
+        ]),
+        PaPattern::IntRange { start, end } => {
+            let mut alts = Vec::new();
+            match start {
+                RangeBound::Unbounded => {}
+                RangeBound::Inclusive(v) => alts.push(PaPattern::IntRange {
+                    start: RangeBound::Unbounded,
+                    end: RangeBound::Exclusive(*v),
+                }),
+                RangeBound::Exclusive(v) => alts.push(PaPattern::IntRange {
+                    start: RangeBound::Unbounded,
+                    end: RangeBound::Inclusive(*v),
+                }),
+            }
+            match end {
+                RangeBound::Unbounded => {}
+                RangeBound::Inclusive(v) => alts.push(PaPattern::IntRange {
+                    start: RangeBound::Exclusive(*v),
+                    end: RangeBound::Unbounded,
+                }),
+                RangeBound::Exclusive(v) => alts.push(PaPattern::IntRange {
+                    start: RangeBound::Inclusive(*v),
+                    end: RangeBound::Unbounded,
+                }),
+            }
+            match alts.len() {
+                0 => PaPattern::Case {
+                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
+                },
+                1 => alts.pop().unwrap(),
+                _ => PaPattern::Or(alts),
+            }
+        }
+        PaPattern::Char(c) => {
+            let mut alts = Vec::new();
+            if *c > '\0' {
+                alts.push(PaPattern::CharRange {
+                    start: RangeBound::Unbounded,
+                    end: RangeBound::Exclusive(*c),
+                });
+            }
+            if *c < char::MAX {
+                alts.push(PaPattern::CharRange {
+                    start: RangeBound::Exclusive(*c),
+                    end: RangeBound::Unbounded,
+                });
+            }
+            match alts.len() {
+                0 => PaPattern::Case {
+                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
+                },
+                1 => alts.pop().unwrap(),
+                _ => PaPattern::Or(alts),
+            }
+        }
+        PaPattern::CharRange { start, end } => {
+            let mut alts = Vec::new();
+            match start {
+                RangeBound::Unbounded => {}
+                RangeBound::Inclusive(c) => alts.push(PaPattern::CharRange {
+                    start: RangeBound::Unbounded,
+                    end: RangeBound::Exclusive(*c),
+                }),
+                RangeBound::Exclusive(c) => alts.push(PaPattern::CharRange {
+                    start: RangeBound::Unbounded,
+                    end: RangeBound::Inclusive(*c),
+                }),
+            }
+            match end {
+                RangeBound::Unbounded => {}
+                RangeBound::Inclusive(c) => alts.push(PaPattern::CharRange {
+                    start: RangeBound::Exclusive(*c),
+                    end: RangeBound::Unbounded,
+                }),
+                RangeBound::Exclusive(c) => alts.push(PaPattern::CharRange {
+                    start: RangeBound::Inclusive(*c),
+                    end: RangeBound::Unbounded,
+                }),
+            }
+            match alts.len() {
+                0 => PaPattern::Case {
+                    id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
+                },
+                1 => alts.pop().unwrap(),
+                _ => PaPattern::Or(alts),
+            }
+        }
+        PaPattern::Case {
+            id,
+            is_predicate: true,
+            ..
+        } => PaPattern::Case {
+            id: *id ^ 0x8000_0000,
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
+        },
+        _ => {
+            let _ = IntLit::Signed(0);
+            PaPattern::Case {
+                id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+                is_predicate: true,
+                payload_ty: None,
+                payload: Box::new(PaPattern::Wild),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_match_plan_opts(
     exec: &FcuElabExecutor,
@@ -2972,13 +3372,45 @@ pub fn compile_match_plan_opts(
     {
         structural_exact = false;
     }
+    let has_complementary_predicate_pair = {
+        let mut pred_ids: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut found = false;
+        for arm in &pa_arms {
+            if arm.has_guard {
+                continue;
+            }
+            if let PaPattern::Case {
+                id,
+                is_predicate: true,
+                ..
+            } = &arm.pattern
+            {
+                if pred_ids.contains(&(*id ^ 0x8000_0000)) {
+                    found = true;
+                    break;
+                }
+                pred_ids.push(*id);
+            }
+        }
+        found
+    };
     let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
+    let is_record_or_any_desc = matches!(type_desc, TypeDesc::Record(_) | TypeDesc::Any);
     let output = match compile_arms(type_desc, pa_arms, CompileBudget::default()) {
         Ok(output) => output,
         Err(err) => {
+            let scrut_is_symbolic = scrutinee_ty.core == TermId::ANY_TYPE
+                || fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+                || matches!(
+                    elab.pool().view(scrutinee_ty.core),
+                    TermData::AssociatedType { .. }
+                        | TermData::FieldType { .. }
+                        | TermData::ComptimeCall { .. }
+                );
             if !elab.undo.in_speculative_probe()
                 && !elab.in_symbolic_inline_fallback
-                && !matches!(err, pattern_automata::CompileError::TypeMismatch { .. })
+                && (!matches!(err, pattern_automata::CompileError::TypeMismatch { .. })
+                    || (!scrut_is_symbolic && !is_record_or_any_desc))
             {
                 elab.emit_error(
                     match_span,
@@ -2993,12 +3425,27 @@ pub fn compile_match_plan_opts(
         }
     };
 
-    if check_exhaustive && !output.is_exhaustive && !elab.undo.in_speculative_probe() {
-        let missing_summary = output
-            .missing_witnesses
-            .first()
-            .map(|w| w.to_string())
-            .unwrap_or_else(|| "_".to_string());
+    let is_exhaustive = output.is_exhaustive || has_complementary_predicate_pair;
+    if check_exhaustive && !is_exhaustive && !elab.undo.in_speculative_probe() {
+        let is_float_scrut = matches!(
+            elab.pool().view(scrutinee_ty.core),
+            TermData::Primitive(
+                Primitive::F16
+                    | Primitive::Bf16
+                    | Primitive::F32
+                    | Primitive::F64
+                    | Primitive::Float
+            )
+        );
+        let missing_summary = if is_float_scrut {
+            "NaN".to_string()
+        } else {
+            output
+                .missing_witnesses
+                .first()
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "_".to_string())
+        };
         elab.emit_error(
             match_span,
             Some(2301),
@@ -3011,8 +3458,29 @@ pub fn compile_match_plan_opts(
         elab.emit_warning(sp, Some(2302), format!("unreachable match arm #{unreach}"));
     }
 
+    // `f16`/`bf16`/`f32`/`f64`/`str`/`Symbol` use a synthetic `EnumType::open(...)` proxy
+    // strictly for exhaustiveness & reachability checking (`E2301`/`E2302`). Never emit a
+    // `CompactMatchPlan` with `CompactSwitchView::Enum` for them, since neither `comptime_vm`
+    // nor `fcu_iir` switches on non-nominal values as enum variants — let both backends lower
+    // their exact `BodyIr` `PatView::LitTerm` / `PatView::Guard` patterns directly!
+    let is_synthetic_open_enum_scrut = matches!(
+        elab.pool().view(scrutinee_ty.core),
+        TermData::Primitive(
+            Primitive::F16
+                | Primitive::Bf16
+                | Primitive::F32
+                | Primitive::F64
+                | Primitive::Float
+                | Primitive::Str
+                | Primitive::Symbol
+        )
+    );
+    if is_synthetic_open_enum_scrut {
+        return MatchPlanIdx::NONE;
+    }
+
     let mut flags = MatchPlanFlags::empty();
-    if output.is_exhaustive {
+    if is_exhaustive {
         flags |= MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT;
     }
     if structural_exact {
@@ -3427,6 +3895,15 @@ fn term_to_type_desc_inner(
             TypeDesc::Int(IntType::OpenSigned)
         }
         TermData::Primitive(Primitive::Usize) => TypeDesc::Int(IntType::OpenUnsigned),
+        TermData::Primitive(
+            Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64 | Primitive::Float,
+        ) => TypeDesc::Enum(EnumType::open("float", BTreeMap::new())),
+        TermData::Primitive(Primitive::Str) => {
+            TypeDesc::Enum(EnumType::open("str", BTreeMap::new()))
+        }
+        TermData::Primitive(Primitive::Symbol) => {
+            TypeDesc::Enum(EnumType::open("Symbol", BTreeMap::new()))
+        }
         TermData::Primitive(Primitive::BitVec(w)) => TypeDesc::BitVec(w),
         TermData::Pointer(inner) => {
             if matches!(

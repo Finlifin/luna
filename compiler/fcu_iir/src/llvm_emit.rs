@@ -2200,8 +2200,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.fn_cache.insert(unit.symbol.clone(), func);
         self.sink.debug_function(self.fcu, unit, func, None);
 
-        // Attach ALL certified function attributes directly from `FnVerificationSummary`!
-        self.attach_certified_fn_attrs(func, unit);
+        let has_indirect_param = param_incomings
+            .iter()
+            .any(|p| matches!(p, ParamIncoming::ByVal(..)));
+
+        // Attach ALL certified function attributes directly from `FnVerificationSummary`
+        // (and concrete monomorphized CGU call graph / C ABI `sret`+`byval` promotion!).
+        self.attach_certified_fn_attrs(
+            func,
+            unit,
+            all_units,
+            unit_by_key,
+            has_sret,
+            has_indirect_param,
+        );
         self.attach_certified_param_attrs(func, unit, &param_phys_indices, env_base);
         for (pidx, tattr, ty) in param_type_attrs {
             self.sink.add_param_type_attr(func, pidx, tattr, ty);
@@ -3339,156 +3351,266 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(func)
     }
 
-    /// Layer-2 soundness guard (`SND-06-01`): scan the lowered `IirUnit` for any trap path or
-    /// opaque/unsummarized call that could trap, fail to return, free memory, synchronize, or
-    /// mutate arbitrary memory.
+    /// Layer-2 soundness guard (`SND-06-01`, Issue 0120): scan the lowered `IirUnit` (and
+    /// transitively any concrete monomorphized `CallDirect` callees present in `all_units`)
+    /// for any trap path, opaque/unsummarized call, or specialized callee effect that could
+    /// trap, fail to return, free memory, synchronize, or mutate arbitrary memory.
     ///
-    /// Returns `(may_trap, has_opaque_call)`.
-    fn scan_emit_safety(&self, unit: &IirUnit) -> (bool, bool) {
-        let mut local_handled_ops: smallvec::SmallVec<[DeclId; 4]> = smallvec::SmallVec::new();
-        for idx in 0..unit.ops.len() {
-            if let Some(IirInstView::EffectHandle { handlers, .. }) =
-                unit.inst_view(IirId::from_usize(idx))
-            {
-                for hd in handlers {
-                    if !local_handled_ops.contains(&hd.op_decl) {
-                        local_handled_ops.push(hd.op_decl);
-                    }
-                }
-            }
-        }
-        let open_effect_ops: smallvec::SmallVec<[DeclId; 4]> =
-            crate::unit::effect_operations(self.fcu, unit.effect_row)
-                .map(|op| op.decl)
-                .collect();
-
+    /// Returns `(may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem)`.
+    fn scan_emit_safety(
+        &self,
+        root_unit: &IirUnit,
+        all_units: &[IirUnit],
+        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+    ) -> (bool, bool, bool, bool, MemoryEffect) {
         let mut may_trap = false;
         let mut has_opaque_call = false;
+        let mut callee_no_free = true;
+        let mut callee_no_sync = true;
+        let mut callee_mem = MemoryEffect::None;
 
-        for idx in 0..unit.ops.len() {
-            let id = IirId::from_usize(idx);
-            if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
-                may_trap = true;
+        let merge_callee_mem = |acc: &mut MemoryEffect, m: MemoryEffect| {
+            *acc = match (*acc, m) {
+                (MemoryEffect::Unknown, _) | (_, MemoryEffect::Unknown) => MemoryEffect::Unknown,
+                (MemoryEffect::ArgMemReadWrite, MemoryEffect::ReadOnly)
+                | (MemoryEffect::ReadOnly, MemoryEffect::ArgMemReadWrite) => MemoryEffect::Unknown,
+                (MemoryEffect::ArgMemReadWrite, _) | (_, MemoryEffect::ArgMemReadWrite) => {
+                    MemoryEffect::ArgMemReadWrite
+                }
+                (MemoryEffect::ReadOnly, _) | (_, MemoryEffect::ReadOnly) => MemoryEffect::ReadOnly,
+                (MemoryEffect::ArgMemRead, _) | (_, MemoryEffect::ArgMemRead) => {
+                    MemoryEffect::ArgMemRead
+                }
+                (MemoryEffect::None, MemoryEffect::None) => MemoryEffect::None,
+            };
+        };
+
+        let mut visited_units: FxHashSet<usize> = FxHashSet::default();
+        let mut worklist: Vec<&IirUnit> = vec![root_unit];
+
+        while let Some(unit) = worklist.pop() {
+            let is_root = std::ptr::eq(unit, root_unit);
+            if !is_root {
+                let ub = &unit.behavior;
+                if !ub.no_trap_or_unwind() || !ub.terminates() {
+                    may_trap = true;
+                }
+                if !ub.no_free() {
+                    callee_no_free = false;
+                }
+                if !ub.no_sync() {
+                    callee_no_sync = false;
+                }
+                merge_callee_mem(&mut callee_mem, ub.memory_effect);
             }
-            match unit.inst_view(id) {
-                Some(
-                    IirInstView::RuntimeCheck { .. }
-                    | IirInstView::AbortOom
-                    | IirInstView::BitIndex(_, _)
-                    | IirInstView::BitWindow { .. },
-                ) => {
-                    may_trap = true;
-                }
-                Some(
-                    IirInstView::BitUpdate { selections, .. }
-                    | IirInstView::BitWritePtr { selections, .. },
-                ) => {
-                    if selections.iter().any(|s| {
-                        matches!(
-                            s,
-                            crate::unit::IirBitSelection::Index(_)
-                                | crate::unit::IirBitSelection::Window { .. }
-                        )
-                    }) {
-                        may_trap = true;
-                    }
-                }
-                Some(IirInstView::BitSlice { value, start, end }) => {
-                    let vty = unwrap_value_term(self.fcu, unit.tys[value.index()].core);
-                    if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
-                        self.fcu.pool.view(vty)
-                        && (start > end || end > w)
-                    {
-                        may_trap = true;
-                    }
-                }
-                Some(IirInstView::IntBinary {
-                    op:
-                        IntegerOp::DivideTrunc
-                        | IntegerOp::WrappingDivideTrunc
-                        | IntegerOp::RemainderTrunc,
-                    ..
-                }) => {
-                    may_trap = true;
-                }
-                Some(IirInstView::Intrinsic { variant, .. }) => {
-                    let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
-                    let op_short = canon.rsplit('.').next().unwrap_or(canon);
-                    if matches!(
-                        op_short,
-                        "abort"
-                            | "panic"
-                            | "resume_raw"
-                            | "abort_raw"
-                            | "cont_drop_abort"
-                            | "trap"
-                            | "simd_div"
-                            | "simd_rem"
-                    ) {
-                        may_trap = true;
-                    }
-                }
-                Some(IirInstView::CallDirect { callee_idx, .. }) => {
-                    let summary_opt = unit
-                        .callees
-                        .get(callee_idx as usize)
-                        .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
-                        .and_then(|&sid| self.fcu.summaries.get(sid));
-                    match summary_opt {
-                        None => {
-                            // External FFI / unsummarized / synthetic callee: conservatively
-                            // assume it may trap, diverge, free, sync, or mutate memory.
-                            may_trap = true;
-                            has_opaque_call = true;
+
+            let mut local_handled_ops: smallvec::SmallVec<[DeclId; 4]> = smallvec::SmallVec::new();
+            for idx in 0..unit.ops.len() {
+                if let Some(IirInstView::EffectHandle { handlers, .. }) =
+                    unit.inst_view(IirId::from_usize(idx))
+                {
+                    for hd in handlers {
+                        if !local_handled_ops.contains(&hd.op_decl) {
+                            local_handled_ops.push(hd.op_decl);
                         }
-                        Some(summary) => {
-                            if !summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
-                                || !summary.flags.contains(fcu::VerifyFlags::TERMINATES)
-                            {
+                    }
+                }
+            }
+            let open_effect_ops: smallvec::SmallVec<[DeclId; 4]> =
+                crate::unit::effect_operations(self.fcu, unit.effect_row)
+                    .map(|op| op.decl)
+                    .collect();
+
+            for idx in 0..unit.ops.len() {
+                let id = IirId::from_usize(idx);
+                if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
+                    may_trap = true;
+                }
+                match unit.inst_view(id) {
+                    Some(
+                        IirInstView::RuntimeCheck { .. }
+                        | IirInstView::AbortOom
+                        | IirInstView::BitIndex(_, _)
+                        | IirInstView::BitWindow { .. },
+                    ) => {
+                        may_trap = true;
+                    }
+                    Some(
+                        IirInstView::BitUpdate { selections, .. }
+                        | IirInstView::BitWritePtr { selections, .. },
+                    ) => {
+                        if selections.iter().any(|s| {
+                            matches!(
+                                s,
+                                crate::unit::IirBitSelection::Index(_)
+                                    | crate::unit::IirBitSelection::Window { .. }
+                            )
+                        }) {
+                            may_trap = true;
+                        }
+                    }
+                    Some(IirInstView::BitSlice { value, start, end }) => {
+                        let vty = unwrap_value_term(self.fcu, unit.tys[value.index()].core);
+                        if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
+                            self.fcu.pool.view(vty)
+                            && (start > end || end > w)
+                        {
+                            may_trap = true;
+                        }
+                    }
+                    Some(IirInstView::IntBinary {
+                        op:
+                            IntegerOp::DivideTrunc
+                            | IntegerOp::WrappingDivideTrunc
+                            | IntegerOp::RemainderTrunc,
+                        ..
+                    }) => {
+                        may_trap = true;
+                    }
+                    Some(IirInstView::Intrinsic { variant, .. }) => {
+                        let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                        let op_short = canon.rsplit('.').next().unwrap_or(canon);
+                        if matches!(
+                            op_short,
+                            "abort"
+                                | "panic"
+                                | "resume_raw"
+                                | "abort_raw"
+                                | "cont_drop_abort"
+                                | "trap"
+                                | "simd_div"
+                                | "simd_rem"
+                        ) {
+                            may_trap = true;
+                        }
+                        if op_short.starts_with("atomic_")
+                            || op_short.contains("fence")
+                            || op_short.starts_with("volatile_")
+                        {
+                            callee_no_sync = false;
+                            callee_mem = MemoryEffect::Unknown;
+                        }
+                    }
+                    Some(IirInstView::CallDirect { callee_idx, .. }) => {
+                        let callee_key = unit.callees.get(callee_idx as usize);
+                        let summary_opt = callee_key
+                            .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
+                            .and_then(|&sid| self.fcu.summaries.get(sid));
+                        match summary_opt {
+                            None => {
+                                // External FFI / unsummarized / synthetic callee: conservatively
+                                // assume it may trap, diverge, free, sync, or mutate memory.
                                 may_trap = true;
+                                has_opaque_call = true;
+                                callee_no_free = false;
+                                callee_no_sync = false;
+                                callee_mem = MemoryEffect::Unknown;
+                            }
+                            Some(summary) => {
+                                if !summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
+                                    || !summary.flags.contains(fcu::VerifyFlags::TERMINATES)
+                                {
+                                    may_trap = true;
+                                }
+                                if !summary.flags.contains(fcu::VerifyFlags::NO_FREE) {
+                                    callee_no_free = false;
+                                }
+                                if !summary.flags.contains(fcu::VerifyFlags::NO_SYNC) {
+                                    callee_no_sync = false;
+                                }
+                                merge_callee_mem(&mut callee_mem, summary.memory_effect_enum());
+                            }
+                        }
+                        // Issue 0120: Follow concrete monomorphized callees in `all_units` so
+                        // specialized trait impls (e.g. `impl Act for u64` writing globals or
+                        // trapping) ALWAYS override stale blanket summaries on callers!
+                        if let Some(k) = callee_key {
+                            let lookup = (
+                                k.decl,
+                                self.fcu.pool.term_slice(k.type_args).to_vec(),
+                                k.env_shape,
+                            );
+                            if let Some(&ui) = unit_by_key.get(&lookup)
+                                && visited_units.insert(ui)
+                                && let Some(callee_unit) = all_units.get(ui)
+                            {
+                                worklist.push(callee_unit);
                             }
                         }
                     }
-                }
-                Some(
-                    IirInstView::CallIndirect { .. }
-                    | IirInstView::DynCall { .. }
-                    | IirInstView::DropTraitObject { .. },
-                ) => {
-                    // Indirect function-pointer / closure / vtable calls invoke unknown targets
-                    // that may trap, diverge, free, sync, or write arbitrary memory.
-                    may_trap = true;
-                    has_opaque_call = true;
-                }
-                Some(IirInstView::EffectRequest { op_decl, abi, .. }) => {
-                    if matches!(abi, EffectAbi::Capturing | EffectAbi::Async)
-                        || open_effect_ops.contains(&op_decl)
-                        || !local_handled_ops.contains(&op_decl)
-                    {
+                    Some(
+                        IirInstView::CallIndirect { .. }
+                        | IirInstView::DynCall { .. }
+                        | IirInstView::DropTraitObject { .. },
+                    ) => {
+                        // Indirect function-pointer / closure / vtable calls invoke unknown targets
+                        // that may trap, diverge, free, sync, or write arbitrary memory.
                         may_trap = true;
                         has_opaque_call = true;
+                        callee_no_free = false;
+                        callee_no_sync = false;
+                        callee_mem = MemoryEffect::Unknown;
                     }
+                    Some(IirInstView::EffectRequest { op_decl, abi, .. }) => {
+                        if matches!(abi, EffectAbi::Capturing | EffectAbi::Async)
+                            || open_effect_ops.contains(&op_decl)
+                            || !local_handled_ops.contains(&op_decl)
+                        {
+                            may_trap = true;
+                            has_opaque_call = true;
+                            callee_no_free = false;
+                            callee_no_sync = false;
+                            callee_mem = MemoryEffect::Unknown;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            if may_trap && has_opaque_call {
-                break;
+                if may_trap
+                    && has_opaque_call
+                    && !callee_no_free
+                    && !callee_no_sync
+                    && callee_mem == MemoryEffect::Unknown
+                {
+                    return (
+                        may_trap,
+                        has_opaque_call,
+                        callee_no_free,
+                        callee_no_sync,
+                        callee_mem,
+                    );
+                }
             }
         }
-        (may_trap, has_opaque_call)
+        (
+            may_trap,
+            has_opaque_call,
+            callee_no_free,
+            callee_no_sync,
+            callee_mem,
+        )
     }
 
     #[allow(dead_code)]
     fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
-        let (may_trap, has_opaque_call) = self.scan_emit_safety(unit);
+        let empty = FxHashMap::default();
+        let (may_trap, has_opaque_call, _, _, _) = self.scan_emit_safety(unit, &[], &empty);
         may_trap || has_opaque_call
     }
 
-    fn attach_certified_fn_attrs(&mut self, func: LlvmFnId, unit: &IirUnit) {
+    fn attach_certified_fn_attrs(
+        &mut self,
+        func: LlvmFnId,
+        unit: &IirUnit,
+        all_units: &[IirUnit],
+        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        has_sret: bool,
+        has_indirect_param: bool,
+    ) {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
-        let (scan_may_trap, has_opaque_call) = self.scan_emit_safety(unit);
+        let (scan_may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem) =
+            self.scan_emit_safety(unit, all_units, unit_by_key);
         let may_trap = returns_never || !b.no_trap_or_unwind() || scan_may_trap || has_opaque_call;
         let has_volatile = self.unit_accesses_volatile(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
@@ -3503,19 +3625,52 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if b.terminates() && !uses_cap && !may_trap {
             self.sink.add_fn_attr(func, LlvmFnAttr::WillReturn);
         }
-        if b.no_free() && !uses_cap && !has_opaque_call {
+        if b.no_free() && callee_no_free && !uses_cap && !has_opaque_call {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoFree);
         }
         // Volatile / MMIO accesses are PurityTier::P0 (`docs/resource-management/runtime-purity.md`):
         // forbid `nosync` and `memory(none|read|argmem: ...)` so LLVM O2 never eliminates or merges them.
-        if b.no_sync() && !uses_cap && !has_volatile && !has_opaque_call {
+        if b.no_sync() && callee_no_sync && !uses_cap && !has_volatile && !has_opaque_call {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoSync);
         }
         if !uses_cap && !may_trap && !has_volatile {
-            self.sink.add_fn_attr(
-                func,
-                LlvmFnAttr::Memory(LlvmMemoryAttr::from_memory_effect(b.memory_effect)),
-            );
+            // Reconcile caller's summary `memory_effect` with concrete transitive callees
+            // (Issue 0120): if a callee writes memory (`ArgMemReadWrite` / `Unknown`), caller
+            // cannot claim `None` / `ReadOnly` / `ArgMemRead`; if a callee reads memory, caller
+            // cannot claim `None`.
+            let combined_mem = match (b.memory_effect, callee_mem) {
+                (_, MemoryEffect::Unknown) | (MemoryEffect::Unknown, _) => MemoryEffect::Unknown,
+                (
+                    MemoryEffect::None | MemoryEffect::ArgMemRead | MemoryEffect::ReadOnly,
+                    MemoryEffect::ArgMemReadWrite,
+                ) => MemoryEffect::Unknown,
+                (MemoryEffect::ArgMemReadWrite, MemoryEffect::ReadOnly) => MemoryEffect::Unknown,
+                (MemoryEffect::None | MemoryEffect::ArgMemRead, MemoryEffect::ReadOnly) => {
+                    MemoryEffect::ReadOnly
+                }
+                (MemoryEffect::None, MemoryEffect::ArgMemRead) => MemoryEffect::ReadOnly,
+                (caller_me, _) => caller_me,
+            };
+            let mut mem = LlvmMemoryAttr::from_memory_effect(combined_mem);
+            // Issue 0114: C ABI `sret` writes through a caller-provided pointer parameter and
+            // `byval`/indirect parameters read through pointer parameters; emitting `memory(none)`
+            // lets LLVM `-O2` delete the call completely!
+            if has_sret {
+                mem = match mem {
+                    LlvmMemoryAttr::None | LlvmMemoryAttr::ArgMemRead => {
+                        LlvmMemoryAttr::ArgMemReadWrite
+                    }
+                    LlvmMemoryAttr::ReadOnly => LlvmMemoryAttr::ReadWrite,
+                    other => other,
+                };
+            }
+            if has_indirect_param {
+                mem = match mem {
+                    LlvmMemoryAttr::None => LlvmMemoryAttr::ArgMemRead,
+                    other => other,
+                };
+            }
+            self.sink.add_fn_attr(func, LlvmFnAttr::Memory(mem));
         }
         match unit.link_attrs.inline_hint {
             InlineHint::Always => self.sink.add_fn_attr(func, LlvmFnAttr::AlwaysInline),
@@ -3525,6 +3680,48 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if unit.link_attrs.cold {
             self.sink.add_fn_attr(func, LlvmFnAttr::Cold);
         }
+    }
+
+    /// Issue 0111: If local `l`'s declared storage slot type wraps `target_ty_term` in one or
+    /// more `Optional(...)` layers (occurrence-typed `if x != null` narrowing), compute the GEP
+    /// pointer to the unwrapped payload slot (handling both `{ i1, T }` and niche `OptionCase`).
+    fn narrowed_optional_local_ptr(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        l: LocalIdx,
+        target_ty_term: TermId,
+    ) -> Option<LlvmValId> {
+        let target = unwrap_value_term(self.fcu, target_ty_term);
+        let cur = unwrap_value_term(self.fcu, ctx.unit.locals[l.index()].ty.core);
+        if cur == target {
+            return None;
+        }
+        let mut steps: smallvec::SmallVec<[(TermId, bool); 4]> = smallvec::SmallVec::new();
+        let mut probe = cur;
+        while let TermData::Optional(inner) = self.fcu.pool.view(probe) {
+            if inner == TermId::NEVER || steps.len() >= 8 {
+                return None;
+            }
+            let is_niche = has_option_case_in_env(self.fcu, inner, &[]);
+            steps.push((probe, is_niche));
+            probe = unwrap_value_term(self.fcu, inner);
+            if probe == target {
+                break;
+            }
+        }
+        if probe != target || steps.is_empty() {
+            return None;
+        }
+        let mut ptr = ctx.local_slots[l.index()];
+        for (opt_term, is_niche) in steps {
+            if !is_niche {
+                let opt_ll = self.lower_type(opt_term);
+                ptr = self
+                    .sink
+                    .build_struct_gep(opt_ll, ptr, 1, &format!("narrow_opt_{}", l.0));
+            }
+        }
+        Some(ptr)
     }
 
     fn attach_certified_param_attrs(
@@ -4586,7 +4783,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let null_p = self.sink.const_null(ptr_ty);
                     self.sink.build_store(null_p, cr.unconsumed_k_slot);
                 }
-                let slot = ctx.local_slots[l.index()];
+                // Issue 0111: occurrence-typed `if x != null` narrows a local of slot type `?T`
+                // (`{ i1, T }`) to expression type `T`; GEP into the payload slot instead of
+                // reading offset 0 (the `i1` presence tag + padding).
+                let slot = self
+                    .narrowed_optional_local_ptr(ctx, l, inst_ty_term)
+                    .unwrap_or(ctx.local_slots[l.index()]);
                 if self.term_contains_volatile(inst_ty_term, 0) {
                     Ok(self
                         .sink
@@ -4726,6 +4928,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut cur_term = ctx.unit.locals[root.index()].ty.core;
                 let mut is_volatile_store = self.term_contains_volatile(cur_term, 0);
                 let fields_vec: Vec<_> = fields.into_iter().collect();
+                // Issue 0111: if `root` is an occurrence-narrowed `?Struct` local (`if x != null { x.f = v; }`),
+                // unwrap its optional layer(s) to point at the payload before field projection.
+                if !fields_vec.is_empty() {
+                    let mut guard = 0;
+                    while let TermData::Optional(inner) =
+                        self.fcu.pool.view(unwrap_value_term(self.fcu, cur_term))
+                    {
+                        if inner == TermId::NEVER || guard >= 8 {
+                            break;
+                        }
+                        if !has_option_case_in_env(self.fcu, inner, &[]) {
+                            let opt_ll = self.lower_type(cur_term);
+                            ptr = self.sink.build_struct_gep(opt_ll, ptr, 1, "assign_opt_pay");
+                        }
+                        cur_term = inner;
+                        guard += 1;
+                    }
+                }
                 for (step_idx, fld) in fields_vec.iter().enumerate() {
                     if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
                         if self
@@ -7195,19 +7415,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::AddressOf(e) => match ctx.unit.inst_view(e) {
-                Some(IirInstView::Local(l)) => Ok(ctx.local_slots[l.index()]),
+                Some(IirInstView::Local(l)) => {
+                    let inner_ty = ctx.unit.tys[e.index()].core;
+                    Ok(self
+                        .narrowed_optional_local_ptr(ctx, l, inner_ty)
+                        .unwrap_or(ctx.local_slots[l.index()]))
+                }
                 Some(IirInstView::StaticAddr(_)) => self.emit_inst(ctx, e),
                 Some(IirInstView::ReadPtr(ptr)) => self.emit_inst(ctx, ptr),
                 Some(IirInstView::Field { value, index, .. })
                 | Some(IirInstView::AnonField { value, index }) => {
                     if let Some(IirInstView::Local(l)) = ctx.unit.inst_view(value) {
-                        let st_ty = self.lower_type(ctx.unit.locals[l.index()].ty.core);
-                        return Ok(self.sink.build_struct_gep(
-                            st_ty,
-                            ctx.local_slots[l.index()],
-                            index,
-                            "addr_fld",
-                        ));
+                        let val_ty_term = ctx.unit.tys[value.index()].core;
+                        let (base_slot, st_ty) = if let Some(narrow_slot) =
+                            self.narrowed_optional_local_ptr(ctx, l, val_ty_term)
+                        {
+                            (narrow_slot, self.lower_type(val_ty_term))
+                        } else {
+                            (
+                                ctx.local_slots[l.index()],
+                                self.lower_type(ctx.unit.locals[l.index()].ty.core),
+                            )
+                        };
+                        return Ok(self
+                            .sink
+                            .build_struct_gep(st_ty, base_slot, index, "addr_fld"));
                     }
                     if let Some(IirInstView::ReadPtr(ptr)) = ctx.unit.inst_view(value) {
                         let ptr_val = self.emit_inst(ctx, ptr)?;
@@ -9075,6 +9307,33 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
             }
+            PatView::OptionalPresent(inner) => {
+                if let TermData::Optional(it) =
+                    self.fcu.pool.view(unwrap_value_term(self.fcu, scrut_ty))
+                {
+                    self.collect_wild_drop_targets(unit, inner, it, true, out);
+                }
+            }
+            PatView::ErrorResult { label, inner } => {
+                if let TermData::ErrorResult { errors, result } =
+                    self.fcu.pool.view(unwrap_value_term(self.fcu, scrut_ty))
+                    && !errors.is_empty()
+                {
+                    let payload_ty = match label.get() {
+                        None => Some(result),
+                        Some(err_t) if err_t == TermId::ANY_TYPE => {
+                            let canon = self.canonical_error_order(errors).ok();
+                            canon
+                                .as_deref()
+                                .and_then(|c| (c.len() == 1).then_some(c[0]))
+                        }
+                        Some(err_t) => Some(err_t),
+                    };
+                    if let Some(pt) = payload_ty {
+                        self.collect_wild_drop_targets(unit, inner, pt, true, out);
+                    }
+                }
+            }
             PatView::AnonRecord(fields) => {
                 for (fi, (_, sp)) in fields.iter().enumerate() {
                     if let Some(ft) = self.project_field_term(scrut_ty, fi as u32) {
@@ -9644,7 +9903,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.position_at_end(ok_bb);
                         ctx.current_bb = ok_bb;
                         if inner.is_some()
-                            && !matches!(ctx.unit.patterns.view(inner), PatView::Wild)
+                            && (!matches!(ctx.unit.patterns.view(inner), PatView::Wild)
+                                || ctx.active_wild_drops.contains_key(&inner))
                         {
                             let inner_err_union_term = match ctx.unit.patterns.view(inner) {
                                 PatView::Binding { local, .. } if canon_errs.len() > 1 => {

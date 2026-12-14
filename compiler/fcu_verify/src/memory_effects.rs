@@ -937,6 +937,30 @@ impl TwoGraphState {
         id
     }
 
+    /// Allocate a synthetic handler-frame node whose lifetime spans strictly its enclosing
+    /// `EffectHandle` expression (killed explicitly when that `EffectHandle` exits; Issue 0095).
+    fn alloc_handler_frame_node(&mut self, expr: ExprId) -> ResourceNodeId {
+        let id = ResourceNodeId(self.nodes.len() as u32);
+        self.nodes.push(ResourceNode {
+            origin: ResourceOrigin::Temporary(expr),
+            alive: AliveState::Alive,
+            generation: 0,
+            gen_bump_expr: ExprId::NONE,
+            interior_generation: 0,
+            interior_gen_bump_expr: ExprId::NONE,
+            rebind_generation: 0,
+            rebind_bump_expr: ExprId::NONE,
+            reallocated: false,
+            layout_epoch: 0,
+            layout_inval_expr: ExprId::NONE,
+            decl_expr: expr,
+            is_enum: false,
+            scoped_stack_depth: None,
+            contains: SmallVec::new(),
+        });
+        id
+    }
+
     fn kill_stmt_temps(&mut self, kill_expr: ExprId) {
         let temps = std::mem::take(&mut self.stmt_temps);
         for nid in temps {
@@ -1267,6 +1291,18 @@ struct MemoryVerifier<'a, 'fcu> {
     closure_return_sink: Option<DepSet>,
     /// Resource nodes of pointer/view parameters of the currently evaluated closure body.
     active_closure_param_nodes: SmallVec<[ResourceNodeId; 8]>,
+    /// Parameter interior-kill entries produced by indirect `WritePtr` overwriting a `Drop`-owning
+    /// or `enum` value (`pb.* = Box.new(...)`, `p.* = v`), enforced on unannotated `pub fn` (Issue 0126).
+    write_ptr_param_kills: SmallVec<[FootprintEntry; 4]>,
+    /// Stack of active enclosing `EffectHandle` frame nodes (Issue 0095): any captured
+    /// `builtin.Continuation` depends on every enclosing handler frame currently installed.
+    active_handler_frames: Vec<ResourceNodeId>,
+    /// Canonical `std.sync.Sync` trait declaration discovered once per function (if loaded),
+    /// used to reject `!Sync` shared pointer captures in `EffectAbi::Async` handler arms (Issue 0087).
+    sync_trait: Option<DeclId>,
+    /// When evaluating an `EffectAbi::Async` handler arm body, records `(arm_pre_node_count, op_decl)`
+    /// so unsynchronized writes/kills to captured outer storage are rejected (Issue 0087).
+    async_arm_outer_write_limit: Option<(u32, DeclId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3320,6 +3356,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // drops the old variant payload (killing nested owned heap buffers like `E.S(String)`).
                     // Overwriting any non-Copy / Drop-owning local similarly drops its old heap buffer.
                     if let Some(&nid) = state.local_nodes.get(root.index()) {
+                        // Issue 0087: reject unsynchronized writes to captured outer `var`
+                        // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
+                        if self.unsafe_depth == 0
+                            && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
+                            && nid.0 < outer_limit
+                            && self.try_mark_reported(
+                                diag_code::MUTABLE_BORROW_CONFLICT,
+                                expr,
+                                nid.0,
+                            )
+                        {
+                            let op_name = self.decl_short_name(op_decl);
+                            let dst_desc = self.describe_resource(ResourceOrigin::Local(root));
+                            self.emit_error_with_notes(
+                                expr,
+                                None,
+                                diag_code::MUTABLE_BORROW_CONFLICT,
+                                format!(
+                                    "cannot mutate captured outer {dst_desc} inside async effect `{op_name}` handler arm without synchronization: concurrent subtasks may race on writes"
+                                ),
+                                Vec::new(),
+                            );
+                        }
                         let is_enum = state.nodes[nid.0 as usize].is_enum;
                         if is_enum {
                             state.invalidate_layout(nid, expr);
@@ -3718,6 +3777,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 } else {
                     let inner_deps = self.eval_expr(state, target);
                     if is_rvalue_temp_target(self.body, target) {
+                        // Issue 0117: taking the address of an rvalue temporary (e.g.
+                        // `(if cond { sl } else { sl })[0usize]`, `ms.as(Slice<i32>)[0usize]`,
+                        // `(if cond { occ } else { occ }).get()`) must NOT drop the view
+                        // provenance carried inside `target`! Validate `inner_deps` and
+                        // preserve them alongside the statement-scoped temporary slot `tid`.
+                        for d in &inner_deps {
+                            self.check_dep_valid(state, d, expr);
+                        }
                         let tid = state.alloc_temp_node(expr);
                         let mut out = DepSet::new();
                         insert_dep(
@@ -3734,6 +3801,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 indirect_deref: false,
                             },
                         );
+                        union_deps(&mut out, &inner_deps);
+                        self.record_comp_deps(&out);
                         out
                     } else {
                         inner_deps
@@ -3920,12 +3989,43 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     } else {
                         val_ty
                     };
-                let write_owns_drop = type_may_own_drop_resource(self.pt.fcu, val_ty, 0)
-                    || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0);
+                let write_owns_drop = (!self.provider.is_copy_type(self.pt, val_ty)
+                    && (self.provider.needs_drop_type(self.pt, val_ty)
+                        || type_may_own_drop_resource(self.pt.fcu, val_ty, 0)))
+                    || (!self.provider.is_copy_type(self.pt, ptr_pointee_ty)
+                        && (self.provider.needs_drop_type(self.pt, ptr_pointee_ty)
+                            || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0)));
                 let write_span = self.expr_span(expr);
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
                     self.record_access_for_dep(state, dep, FootprintKind::Write, expr);
+                    // Issue 0087: reject unsynchronized pointer writes to captured outer storage
+                    // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
+                    if self.unsafe_depth == 0
+                        && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
+                        && dep.node.0 < outer_limit
+                        && self.try_mark_reported(
+                            diag_code::MUTABLE_BORROW_CONFLICT,
+                            expr,
+                            dep.node.0,
+                        )
+                    {
+                        let op_name = self.decl_short_name(op_decl);
+                        let target_desc = state
+                            .nodes
+                            .get(dep.node.0 as usize)
+                            .map(|n| self.describe_resource(n.origin))
+                            .unwrap_or_else(|| "captured storage".to_string());
+                        self.emit_error_with_notes(
+                            expr,
+                            None,
+                            diag_code::MUTABLE_BORROW_CONFLICT,
+                            format!(
+                                "cannot perform unsynchronized write to captured outer {target_desc} inside async effect `{op_name}` handler arm: concurrent subtasks may race on writes"
+                            ),
+                            Vec::new(),
+                        );
+                    }
                     let node_info = state
                         .nodes
                         .get(dep.node.0 as usize)
@@ -3955,14 +4055,54 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             state.invalidate_layout(dep.node, expr);
                             state.bump_interior_generation(dep.node, expr);
                             state.bump_rebind_generation(dep.node, expr);
+                            self.record_access_for_dep_with_field(
+                                state,
+                                dep,
+                                FootprintKind::Kill,
+                                INTERIOR_SUBVIEW_FIELD,
+                                expr,
+                                None,
+                            );
+                            if let ResourceOrigin::Param(p_idx) = origin {
+                                let entry = FootprintEntry {
+                                    kind: FootprintKind::Kill,
+                                    root_kind: FootprintRootKind::Param,
+                                    slot: p_idx,
+                                    field_or_target: INTERIOR_SUBVIEW_FIELD,
+                                };
+                                if !self.write_ptr_param_kills.contains(&entry) {
+                                    self.write_ptr_param_kills.push(entry);
+                                }
+                            }
                         } else if write_owns_drop {
-                            // Issue 0089 Defect A: overwriting a `Drop`-owning container via
-                            // pointer (`bp.* = Box.new(...)`, `vp.* = Vec.new()`, `ap.* = Arena.new()`)
-                            // drops and frees the old heap buffer; bump `interior_generation` &
-                            // `rebind_generation` identically to `ExprView::AssignLocal` so active
-                            // views and runtime-env handles fail E7302!
+                            // Issue 0089 Defect A & Issue 0126: overwriting a `Drop`-owning
+                            // container via pointer (`bp.* = Box.new(...)`, `vp.* = Vec.new()`,
+                            // `ap.* = Arena.new()`, or generic `p.* = v`) drops and frees the
+                            // old heap buffer; bump `interior_generation` & `rebind_generation`
+                            // AND record `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)` so callers
+                            // of `fn replace_box(pb: *Box<i32>)` / `fn replace<T>(p: *T, v: T)`
+                            // invalidate active interior views (`E7302`)!
                             state.bump_interior_generation(dep.node, expr);
                             state.bump_rebind_generation(dep.node, expr);
+                            self.record_access_for_dep_with_field(
+                                state,
+                                dep,
+                                FootprintKind::Kill,
+                                INTERIOR_SUBVIEW_FIELD,
+                                expr,
+                                None,
+                            );
+                            if let ResourceOrigin::Param(p_idx) = origin {
+                                let entry = FootprintEntry {
+                                    kind: FootprintKind::Kill,
+                                    root_kind: FootprintRootKind::Param,
+                                    slot: p_idx,
+                                    field_or_target: INTERIOR_SUBVIEW_FIELD,
+                                };
+                                if !self.write_ptr_param_kills.contains(&entry) {
+                                    self.write_ptr_param_kills.push(entry);
+                                }
+                            }
                         }
                         if target_is_external {
                             let dst_desc = self.describe_resource(origin);
@@ -5175,6 +5315,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     &self.view_protocol_traits,
                                 ) || type_may_contain_closure(self.pt.fcu, pty, 0))
                             {
+                                if h.abi == EffectAbi::Async
+                                    && self.unsafe_depth == 0
+                                    && let semantic_pool::TermData::Pointer(pointee) =
+                                        self.pt.fcu.pool.view(pty)
+                                    && type_is_definitely_not_sync(
+                                        self.pt.fcu,
+                                        self.sync_trait,
+                                        pointee,
+                                        0,
+                                    )
+                                    && self.try_mark_reported(
+                                        diag_code::MUTABLE_BORROW_CONFLICT,
+                                        arm.body,
+                                        ploc.index() as u32,
+                                    )
+                                {
+                                    let op_name = self.decl_short_name(op_decl);
+                                    self.emit_error_with_notes(
+                                        arm.body,
+                                        None,
+                                        diag_code::MUTABLE_BORROW_CONFLICT,
+                                        format!(
+                                            "cannot pass shared pointer to non-Sync type into async effect `{op_name}` handler arm: concurrent subtasks cannot safely share non-Sync data without synchronization"
+                                        ),
+                                        Vec::new(),
+                                    );
+                                }
                                 if let Some(&nid) = arm_state.local_nodes.get(ploc.index())
                                     && let Some(node) = arm_state.nodes.get(nid.0 as usize)
                                 {
@@ -5208,7 +5375,97 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if arm.guard.is_some() {
                             self.eval_expr(&mut arm_state, arm.guard);
                         }
-                        let arm_ret_deps = self.eval_expr(&mut arm_state, arm.body);
+                        // Issue 0087: `fcu_elab` wraps `EffectAbi::Async` handler arms in an
+                        // `ExprView::Closure` thunk. Evaluating that closure directly inside
+                        // `arm_state` (instead of discarding `closure_state`) ensures every
+                        // buffer kill / reallocation propagates into `op_kills`, `all_arm_kills`,
+                        // and `active_handler_kills` (`E7302`), while enforcing concurrent
+                        // capture `!Sync` and conflicting-write checks (`async-algebraic-effect.md:45`).
+                        let (arm_ret_deps, arm_body_expr) = if h.abi == EffectAbi::Async {
+                            let prev_async_limit = self
+                                .async_arm_outer_write_limit
+                                .replace((arm_pre_node_count, op_decl));
+                            let result = if arm.body.is_some()
+                                && arm.body.index() < self.body.node_count()
+                                && let ExprView::Closure {
+                                    body: inner_body,
+                                    parameters,
+                                    captures,
+                                } = self.body.expr_view(arm.body)
+                            {
+                                let op_name = self.decl_short_name(op_decl);
+                                for cap in captures.iter() {
+                                    let d = self.eval_expr(&mut arm_state, cap.initializer);
+                                    let cap_ty = self
+                                        .body
+                                        .locals
+                                        .get(cap.binding.index())
+                                        .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                    if self.unsafe_depth == 0 {
+                                        let bad_sync = match self.pt.fcu.pool.view(cap_ty) {
+                                            semantic_pool::TermData::Pointer(pointee) => {
+                                                type_is_definitely_not_sync(
+                                                    self.pt.fcu,
+                                                    self.sync_trait,
+                                                    pointee,
+                                                    0,
+                                                )
+                                            }
+                                            _ => type_is_definitely_not_sync(
+                                                self.pt.fcu,
+                                                self.sync_trait,
+                                                cap_ty,
+                                                0,
+                                            ),
+                                        };
+                                        if bad_sync
+                                            && self.try_mark_reported(
+                                                diag_code::MUTABLE_BORROW_CONFLICT,
+                                                arm.body,
+                                                cap.binding.index() as u32,
+                                            )
+                                        {
+                                            self.emit_error_with_notes(
+                                                arm.body,
+                                                None,
+                                                diag_code::MUTABLE_BORROW_CONFLICT,
+                                                format!(
+                                                    "cannot capture non-Sync value or shared pointer to non-Sync type in async effect `{op_name}` handler arm: concurrent subtasks cannot safely share non-Sync data without synchronization"
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
+                                    if let Some(slot_deps) =
+                                        arm_state.local_deps.get_mut(cap.binding.index())
+                                    {
+                                        *slot_deps = d;
+                                    }
+                                    arm_inner_locals.push(cap.binding);
+                                }
+                                for ploc in parameters.iter() {
+                                    arm_state.declare_local(ploc, arm.body);
+                                    arm_inner_locals.push(ploc);
+                                }
+                                let prev_sink = self.closure_return_sink.replace(DepSet::new());
+                                let body_ret = self.eval_expr(&mut arm_state, inner_body);
+                                let early_ret = self.closure_return_sink.take().unwrap_or_default();
+                                self.closure_return_sink = prev_sink;
+                                let mut combined = if !arm_state.diverged {
+                                    body_ret
+                                } else {
+                                    DepSet::new()
+                                };
+                                union_deps(&mut combined, &early_ret);
+                                (combined, inner_body)
+                            } else {
+                                (self.eval_expr(&mut arm_state, arm.body), arm.body)
+                            };
+                            self.async_arm_outer_write_limit = prev_async_limit;
+                            result
+                        } else {
+                            (self.eval_expr(&mut arm_state, arm.body), arm.body)
+                        };
                         // For Direct / DirectPassing handlers, `arm.body` returns directly to
                         // the `EffectRequest` site and must satisfy the effect's `&p` contract
                         // and never return arm-local stack addresses.
@@ -5220,10 +5477,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         } else if !arm_state.diverged {
                             let op_name = self.decl_short_name(op_decl);
-                            let arm_ret_ty = if arm.body.is_some()
-                                && arm.body.index() < self.body.tys.cores.len()
+                            let arm_ret_ty = if arm_body_expr.is_some()
+                                && arm_body_expr.index() < self.body.tys.cores.len()
                             {
-                                self.body.tys.cores[arm.body.index()]
+                                self.body.tys.cores[arm_body_expr.index()]
                             } else {
                                 TermId::VOID
                             };
@@ -5392,10 +5649,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if pushed_async_scope {
                     self.active_async_scopes.push((async_ops, Vec::new()));
                 }
+                // Issue 0095: allocate a handler-frame resource node whose lifetime spans
+                // strictly this `EffectHandle` expression so any `builtin.Continuation`
+                // captured inside `computation` cannot outlive enclosing handler frames!
+                let frame_nid = state.alloc_handler_frame_node(expr);
                 let pre_comp_node_count = state.nodes.len() as u32;
+                self.active_handler_frames.push(frame_nid);
                 self.effect_comp_borrowed.push(FxHashSet::default());
                 self.effect_comp_dep_sets.push(DepSet::new());
                 let mut res = self.eval_expr(state, computation);
+                self.active_handler_frames.pop();
                 let comp_borrowed = self.effect_comp_borrowed.pop().unwrap_or_default();
                 let raw_comp_deps = self.effect_comp_dep_sets.pop().unwrap_or_default();
                 if pushed_async_scope && let Some((_, pinned_deps)) = self.active_async_scopes.pop()
@@ -5408,17 +5671,49 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
 
-                // Issue 0043 Defect C: propagate external reachability dependencies captured by
-                // `computation` onto `catch k: builtin.Continuation` in `Capturing` handler arms,
-                // and fold resulting dependencies into outer variables (`saved = k`) and the
-                // `EffectHandle` return value (`res`) so escaped continuations cannot outlive
-                // dead stack locals (`p5_2`, `p5_3`, `f5_2b`).
+                // Issue 0043 Defect C & Issue 0095: propagate external reachability dependencies
+                // AND every active enclosing effect-handler frame onto `catch k: builtin.Continuation`
+                // in `Capturing` handler arms, and fold resulting dependencies into outer variables
+                // (`saved = k`) and the `EffectHandle` return value (`res`) so escaped continuations
+                // cannot outlive dead stack locals or destroyed enclosing handler frames!
                 if has_capturing {
                     let mut comp_deps = DepSet::new();
                     for dep in &raw_comp_deps {
                         if dep.node.0 < pre_comp_node_count {
                             insert_dep(&mut comp_deps, dep.clone());
                         }
+                    }
+                    for &enclosing_nid in &self.active_handler_frames {
+                        insert_dep(
+                            &mut comp_deps,
+                            ViewDep {
+                                node: enclosing_nid,
+                                generation: 0,
+                                interior_generation: None,
+                                rebind_generation: None,
+                                layout_epoch: 0,
+                                field: FootprintEntry::WHOLE_SLOT,
+                                strength: DepStrength::Alive,
+                                origin_expr: expr,
+                                indirect_deref: false,
+                            },
+                        );
+                    }
+                    if handlers.len() > 1 {
+                        insert_dep(
+                            &mut comp_deps,
+                            ViewDep {
+                                node: frame_nid,
+                                generation: 0,
+                                interior_generation: None,
+                                rebind_generation: None,
+                                layout_epoch: 0,
+                                field: FootprintEntry::WHOLE_SLOT,
+                                strength: DepStrength::Alive,
+                                origin_expr: expr,
+                                indirect_deref: false,
+                            },
+                        );
                     }
                     let param_and_env = ((self.body.header.param_count as usize)
                         + (self.body.header.env_param_count as usize))
@@ -5547,6 +5842,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         state.bump_interior_generation(nid, cause_expr);
                     }
                 }
+                // Issue 0095: destroy this handler's frame node on exit so any continuation
+                // captured inside `computation` that outlives this handler fails `E7302`/`E7306`.
+                state.kill_node(frame_nid, expr, KillReason::ScopeExit);
                 res
             }
 
@@ -5993,6 +6291,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
                     self.record_access_for_dep(state, dep, FootprintKind::Write, expr);
+                    // Issue 0087: reject unsynchronized pointer writes to captured outer storage
+                    // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
+                    if self.unsafe_depth == 0
+                        && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
+                        && dep.node.0 < outer_limit
+                        && self.try_mark_reported(
+                            diag_code::MUTABLE_BORROW_CONFLICT,
+                            expr,
+                            dep.node.0,
+                        )
+                    {
+                        let op_name = self.decl_short_name(op_decl);
+                        let target_desc = state
+                            .nodes
+                            .get(dep.node.0 as usize)
+                            .map(|n| self.describe_resource(n.origin))
+                            .unwrap_or_else(|| "captured storage".to_string());
+                        self.emit_error_with_notes(
+                            expr,
+                            None,
+                            diag_code::MUTABLE_BORROW_CONFLICT,
+                            format!(
+                                "cannot perform unsynchronized write to captured outer {target_desc} inside async effect `{op_name}` handler arm: concurrent subtasks may race on writes"
+                            ),
+                            Vec::new(),
+                        );
+                    }
                 }
                 DepSet::new()
             }
@@ -6985,6 +7310,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 call_expr,
                                 Some(callee_decl),
                             );
+                            // Issue 0087: inside an `async effect` handler arm, reject calls that
+                            // kill/reallocate captured outer storage (e.g. `vp.push(...)`) or
+                            // perform unsynchronized (`NO_SYNC`) writes on captured outer storage
+                            // (`async-algebraic-effect.md:45`).
+                            if self.unsafe_depth == 0
+                                && let Some((outer_limit, op_decl)) =
+                                    self.async_arm_outer_write_limit
+                                && adep.node.0 < outer_limit
+                                && (fp.kind == FootprintKind::Kill
+                                    || (fp.kind == FootprintKind::Write
+                                        && contract.flags.contains(VerifyFlags::NO_SYNC)))
+                                && self.try_mark_reported(
+                                    diag_code::MUTABLE_BORROW_CONFLICT,
+                                    call_expr,
+                                    adep.node.0,
+                                )
+                            {
+                                let op_name = self.decl_short_name(op_decl);
+                                let target_desc = state
+                                    .nodes
+                                    .get(adep.node.0 as usize)
+                                    .map(|n| self.describe_resource(n.origin))
+                                    .unwrap_or_else(|| "captured storage".to_string());
+                                self.emit_error_with_notes(
+                                    call_expr,
+                                    None,
+                                    diag_code::MUTABLE_BORROW_CONFLICT,
+                                    format!(
+                                        "cannot mutate or reallocate captured outer {target_desc} via `{}` inside async effect `{op_name}` handler arm without synchronization: concurrent subtasks may race on writes",
+                                        self.decl_short_name(callee_decl)
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target == INTERIOR_SUBVIEW_FIELD;
                                 if is_interior {
@@ -7640,6 +7999,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     }
                 }
+            }
+        }
+        // Issue 0095: if an effectful callee called inside enclosing `EffectHandle` frames returns
+        // a `builtin.Continuation`, that continuation may invoke effects handled by those enclosing
+        // frames and must not outlive them!
+        if !self.active_handler_frames.is_empty()
+            && contract.effect_row != TermId::EMPTY_ROW
+            && type_may_contain_continuation(self.pt.fcu, call_ret_ty, 0)
+        {
+            for &enclosing_nid in &self.active_handler_frames {
+                insert_dep(
+                    &mut ret_deps,
+                    ViewDep {
+                        node: enclosing_nid,
+                        generation: 0,
+                        interior_generation: None,
+                        rebind_generation: None,
+                        layout_epoch: 0,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: call_expr,
+                        indirect_deref: false,
+                    },
+                );
             }
         }
         ret_deps
@@ -9011,6 +9394,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     notes,
                 );
             }
+            // Issue 0126: an unannotated public/interface function overwriting a `Drop`-owning
+            // or `enum` parameter through a pointer (`pb.* = Box.new(...)`, `p.* = v`) drops
+            // and invalidates views into that parameter, which signature-only callers cannot
+            // infer without an explicit `outcomes kill(...)` clause.
+            let write_kills = self.write_ptr_param_kills.clone();
+            for actual in write_kills {
+                let fp_text = self.format_footprint_entry(&actual);
+                let site = self
+                    .footprint_sites
+                    .get(&actual)
+                    .copied()
+                    .unwrap_or_default();
+                let primary_expr = if site.expr.is_some() {
+                    site.expr
+                } else {
+                    self.body.root
+                };
+                let mut notes = Vec::new();
+                self.push_help(
+                    &mut notes,
+                    format!(
+                        "help: declare an explicit `where outcomes ... and {fp_text}` clause on this public/interface signature"
+                    ),
+                );
+                self.emit_error_with_notes(
+                    primary_expr,
+                    None,
+                    code,
+                    format!(
+                        "undeclared resource invalidation `{fp_text}` across public/interface boundary: overwriting an owned resource through a pointer parameter must be declared in `outcomes`"
+                    ),
+                    notes,
+                );
+            }
         }
 
         // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
@@ -9321,6 +9738,7 @@ pub fn verify_memory_effects(
 ) -> MemoryEffectOutput {
     let param_count = (body.header.param_count as usize).min(body.locals.len());
     let view_protocol_traits = collect_memory_view_protocol_traits(pt.fcu);
+    let sync_trait = find_std_sync_trait(pt.fcu);
     let mut state = TwoGraphState::new(pt.fcu, body, &view_protocol_traits);
 
     let mut scheduled_drops = FxHashSet::default();
@@ -9369,6 +9787,10 @@ pub fn verify_memory_effects(
         expr_callable_borrows: FxHashMap::default(),
         closure_return_sink: None,
         active_closure_param_nodes: SmallVec::new(),
+        write_ptr_param_kills: SmallVec::new(),
+        active_handler_frames: Vec::new(),
+        sync_trait,
+        async_arm_outer_write_limit: None,
     };
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
@@ -9589,6 +10011,242 @@ fn collect_memory_view_protocol_traits(fcu: &fcu::Fcu) -> SmallVec<[DeclId; 4]> 
         }
     }
     traits
+}
+
+/// Discover the canonical `std.sync.Sync` marker trait declaration once per verification unit
+/// (when `std` or a test `Sync` trait is loaded), avoiding any hardcoded DeclId assumptions.
+fn find_std_sync_trait(fcu: &fcu::Fcu) -> Option<DeclId> {
+    let std_pkg = fcu
+        .protocols
+        .default_allocator_decl
+        .and_then(|d| fcu.decls.meta(d).map(|m| m.pkg));
+    let is_sync_trait = |decl: DeclId| -> bool {
+        let Some(meta) = fcu.decls.meta(decl) else {
+            return false;
+        };
+        if meta.kind != fcu::DeclKind::Trait {
+            return false;
+        }
+        if let Some(spkg) = std_pkg
+            && meta.pkg != spkg
+        {
+            return false;
+        }
+        fcu.pool.sym_str(meta.name) == "Sync"
+    };
+    let mut found: Option<DeclId> = None;
+    fcu.modules.for_each_all_exported_trait(&mut |decl| {
+        if found.is_none() && is_sync_trait(decl) {
+            found = Some(decl);
+        }
+    });
+    if found.is_none() {
+        for raw in 0..fcu.decls.decl_count() {
+            let decl = DeclId(raw);
+            if is_sync_trait(decl) {
+                found = Some(decl);
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Returns `true` iff `ty` is definitively `!Sync` (cannot be safely shared across concurrent
+/// `async` handler subtasks without synchronization; Issue 0087).
+///
+/// Mirrors `library/std/sync/marker.fl`:
+/// - Raw pointers (`*T`), `builtin.Continuation`, and `std` nominals that omit `impl Sync`
+///   (such as `Rc<T>`, `MutexGuard<T>`, `RefCell<T>`, `Cell<T>`) are `!Sync`.
+/// - User-defined nominals outside `std` (where compiler auto-derivation of `Sync` is not yet
+///   landed) are checked structurally across their fields and variant payloads so valid plain
+///   data structs like `struct Boxed { v: i32 }` remain `Sync` while wrappers holding `Rc` or `*T`
+///   are rejected.
+fn type_is_definitely_not_sync(
+    fcu: &fcu::Fcu,
+    sync_trait: Option<DeclId>,
+    ty: TermId,
+    depth: usize,
+) -> bool {
+    let Some(sync_tr) = sync_trait else {
+        return false;
+    };
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_is_definitely_not_sync_inner(fcu, sync_tr, ty, depth, &mut visited, None)
+}
+
+fn type_is_definitely_not_sync_inner(
+    fcu: &fcu::Fcu,
+    sync_trait: DeclId,
+    ty: TermId,
+    depth: usize,
+    visited: &mut SmallVec<[TermId; 16]>,
+    env_args: Option<&[TermId]>,
+) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    if let TermData::Bound { index, .. } = fcu.pool.view(ty) {
+        if let Some(resolved) = env_args.and_then(|a| a.get(index as usize).copied()) {
+            return type_is_definitely_not_sync_inner(
+                fcu,
+                sync_trait,
+                resolved,
+                depth + 1,
+                visited,
+                None,
+            );
+        }
+        return false;
+    }
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    let sync_pkg = fcu.decls.meta(sync_trait).map(|m| m.pkg);
+    let res = match fcu.pool.view(ty) {
+        TermData::Pointer(_) | TermData::Primitive(Primitive::Continuation) => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            type_is_definitely_not_sync_inner(fcu, sync_trait, inner, depth + 1, visited, env_args)
+        }
+        TermData::ErrorResult { errors, result } => {
+            type_is_definitely_not_sync_inner(fcu, sync_trait, result, depth + 1, visited, env_args)
+                || errors.iter().any(|&e| {
+                    type_is_definitely_not_sync_inner(
+                        fcu,
+                        sync_trait,
+                        e,
+                        depth + 1,
+                        visited,
+                        env_args,
+                    )
+                })
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems.iter().any(|&e| {
+            type_is_definitely_not_sync_inner(fcu, sync_trait, e, depth + 1, visited, env_args)
+        }),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, ft)| {
+            type_is_definitely_not_sync_inner(fcu, sync_trait, ft, depth + 1, visited, env_args)
+        }),
+        TermData::Nominal { decl, args } => {
+            if fcu.type_satisfies_trait_impl_with_env(sync_trait, ty, env_args.unwrap_or(&[])) {
+                false
+            } else if sync_pkg.is_some() && fcu.decls.meta(decl).map(|m| m.pkg) == sync_pkg {
+                // Standard library nominals explicitly implement `Sync` in `std.sync.marker`
+                // (or their own module); omitting `impl Sync` (e.g. `Rc<T>`, `MutexGuard<T>`)
+                // marks them definitively `!Sync`.
+                true
+            } else {
+                let resolved_args: SmallVec<[TermId; 8]> = args
+                    .iter()
+                    .map(|&a| match fcu.pool.view(a) {
+                        TermData::Bound { index, .. } => env_args
+                            .and_then(|e| e.get(index as usize).copied())
+                            .unwrap_or(a),
+                        _ => a,
+                    })
+                    .collect();
+                let inner_env = if resolved_args.is_empty() {
+                    None
+                } else {
+                    Some(resolved_args.as_slice())
+                };
+                let mut not_sync = resolved_args.iter().any(|&a| {
+                    type_is_definitely_not_sync_inner(fcu, sync_trait, a, depth + 1, visited, None)
+                });
+                if !not_sync && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                    if !hdr.fields.is_empty() {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        for pair in words.chunks_exact(2) {
+                            if type_is_definitely_not_sync_inner(
+                                fcu,
+                                sync_trait,
+                                TermId(pair[1]),
+                                depth + 1,
+                                visited,
+                                inner_env,
+                            ) {
+                                not_sync = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !not_sync && !hdr.variants.is_empty() {
+                        let words = fcu.pool.extra_slice(hdr.variants);
+                        let mut i = 1usize;
+                        'variants: while i + 2 < words.len() {
+                            let fcount = words[i + 2] as usize;
+                            i += 3;
+                            for _ in 0..fcount {
+                                if i + 1 < words.len()
+                                    && type_is_definitely_not_sync_inner(
+                                        fcu,
+                                        sync_trait,
+                                        TermId(words[i + 1]),
+                                        depth + 1,
+                                        visited,
+                                        inner_env,
+                                    )
+                                {
+                                    not_sync = true;
+                                    break 'variants;
+                                }
+                                i += 2;
+                            }
+                        }
+                    }
+                }
+                not_sync
+            }
+        }
+        _ => false,
+    };
+    visited.pop();
+    res
+}
+
+/// Returns `true` iff `ty` is or structurally contains `builtin.Continuation` (Issue 0095).
+fn type_may_contain_continuation(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => true,
+        TermData::Optional(inner)
+        | TermData::Pointer(inner)
+        | TermData::Lift(inner)
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            type_may_contain_continuation(fcu, inner, depth + 1)
+        }
+        TermData::ErrorResult { errors, result } => {
+            type_may_contain_continuation(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_contain_continuation(fcu, e, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_contain_continuation(fcu, result, depth + 1)
+                || type_may_contain_continuation(fcu, errors, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_contain_continuation(fcu, e, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, ft)| type_may_contain_continuation(fcu, ft, depth + 1)),
+        TermData::Nominal { args, .. } => args
+            .iter()
+            .any(|&a| type_may_contain_continuation(fcu, a, depth + 1)),
+        _ => false,
+    }
 }
 
 #[inline]
@@ -10474,10 +11132,11 @@ fn callable_may_have_closure_env(fcu: &fcu::Fcu, ty: TermId) -> bool {
 }
 
 /// Returns `true` iff overwriting a local/place of type `ty` may drop an owned resource
-/// (such as `String`, `Vec<T>`, `Box<T>`, or an aggregate containing one).
+/// (such as `String`, `Vec<T>`, `Box<T>`, a `dyn Trait` object, an unconstrained generic `T`,
+/// or an aggregate containing one).
 fn type_may_own_drop_resource(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
     let mut visited = SmallVec::<[TermId; 16]>::new();
-    type_may_own_drop_resource_inner(fcu, ty, depth, &mut visited)
+    type_may_own_drop_resource_inner(fcu, ty, depth, &mut visited, None)
 }
 
 fn type_may_own_drop_resource_inner(
@@ -10485,10 +11144,17 @@ fn type_may_own_drop_resource_inner(
     ty: TermId,
     depth: usize,
     visited: &mut SmallVec<[TermId; 16]>,
+    env_args: Option<&[TermId]>,
 ) -> bool {
-    use semantic_pool::TermData;
+    use semantic_pool::{Sort, TermData};
     if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
         return false;
+    }
+    if let TermData::Bound { index, sort, .. } = fcu.pool.view(ty) {
+        if let Some(resolved) = env_args.and_then(|a| a.get(index as usize).copied()) {
+            return type_may_own_drop_resource_inner(fcu, resolved, depth + 1, visited, None);
+        }
+        return sort == Sort::Type;
     }
     if visited.contains(&ty) {
         return false;
@@ -10500,46 +11166,60 @@ fn type_may_own_drop_resource_inner(
         | TermData::Computation { result: inner, .. }
         | TermData::TypeCore { body: inner, .. }
         | TermData::RefinedTrait { base: inner, .. } => {
-            type_may_own_drop_resource_inner(fcu, inner, depth + 1, visited)
+            type_may_own_drop_resource_inner(fcu, inner, depth + 1, visited, env_args)
         }
         TermData::ErrorResult { errors, result } => {
-            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited)
-                || errors
-                    .iter()
-                    .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited))
+            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited, env_args)
+                || errors.iter().any(|&e| {
+                    type_may_own_drop_resource_inner(fcu, e, depth + 1, visited, env_args)
+                })
         }
         TermData::DeferredErrorResult { errors, result } => {
-            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited)
-                || type_may_own_drop_resource_inner(fcu, errors, depth + 1, visited)
+            type_may_own_drop_resource_inner(fcu, result, depth + 1, visited, env_args)
+                || type_may_own_drop_resource_inner(fcu, errors, depth + 1, visited, env_args)
         }
         TermData::Tuple(elems)
         | TermData::ValTuple(elems)
         | TermData::ClosureContextValue(elems) => elems
             .iter()
-            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited)),
+            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited, env_args)),
         TermData::ValListConcat { parts, .. } => parts
             .iter()
-            .any(|&p| type_may_own_drop_resource_inner(fcu, p, depth + 1, visited)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields
-            .iter()
-            .any(|&(_, fty)| type_may_own_drop_resource_inner(fcu, fty, depth + 1, visited)),
+            .any(|&p| type_may_own_drop_resource_inner(fcu, p, depth + 1, visited, env_args)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, fty)| {
+            type_may_own_drop_resource_inner(fcu, fty, depth + 1, visited, env_args)
+        }),
         TermData::Closure { environment, .. } => environment
             .iter()
-            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited)),
+            .any(|&e| type_may_own_drop_resource_inner(fcu, e, depth + 1, visited, env_args)),
         TermData::ContextualClosure { context, .. } => {
-            type_may_own_drop_resource_inner(fcu, context, depth + 1, visited)
+            type_may_own_drop_resource_inner(fcu, context, depth + 1, visited, env_args)
         }
         TermData::NormalForm { args, .. } => args
             .iter()
-            .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited)),
+            .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited, env_args)),
+        TermData::TraitObject { .. } => true,
         TermData::Nominal { decl, args } => {
-            let mut owns = fcu.protocols.drop_trait.is_some_and(|drop_trait| {
-                fcu.find_matching_trait_impl(drop_trait, ty, &[], &[])
-                    .is_some()
-            }) || args
+            let resolved_args: SmallVec<[TermId; 8]> = args
                 .iter()
-                .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited));
+                .map(|&a| match fcu.pool.view(a) {
+                    TermData::Bound { index, .. } => env_args
+                        .and_then(|e| e.get(index as usize).copied())
+                        .unwrap_or(a),
+                    _ => a,
+                })
+                .collect();
+            let mut owns = fcu.protocols.drop_trait.is_some_and(|drop_trait| {
+                fcu.type_satisfies_trait_impl_with_env(drop_trait, ty, env_args.unwrap_or(&[]))
+            }) || resolved_args
+                .iter()
+                .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited, None));
             if !owns && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let inner_env = if resolved_args.is_empty() {
+                    None
+                } else {
+                    Some(resolved_args.as_slice())
+                };
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     for pair in words.chunks_exact(2) {
@@ -10548,6 +11228,7 @@ fn type_may_own_drop_resource_inner(
                             TermId(pair[1]),
                             depth + 1,
                             visited,
+                            inner_env,
                         ) {
                             owns = true;
                             break;
@@ -10567,6 +11248,7 @@ fn type_may_own_drop_resource_inner(
                                     TermId(words[i + 1]),
                                     depth + 1,
                                     visited,
+                                    inner_env,
                                 )
                             {
                                 owns = true;
@@ -10579,7 +11261,13 @@ fn type_may_own_drop_resource_inner(
             }
             owns
         }
-        TermData::Bound { .. } | TermData::Rigid { .. } => true,
+        TermData::Rigid { sort, .. } => {
+            sort == Sort::Type
+                && !fcu
+                    .protocols
+                    .copy_trait
+                    .is_some_and(|ct| fcu.find_matching_trait_impl(ct, ty, &[], &[]).is_some())
+        }
         _ => false,
     };
     visited.pop();

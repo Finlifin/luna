@@ -4745,10 +4745,42 @@ mod imp {
                             && (sym.get_int_type_width)(dst) == src_fb
                         {
                             (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr())
-                        } else if dst_unsigned {
-                            (sym.build_fp_to_ui)(active.builder, v, dst, c_name.as_ptr())
                         } else {
-                            (sym.build_fp_to_si)(active.builder, v, dst, c_name.as_ptr())
+                            // Issue 0107: Use total, poison-free LLVM saturating float-to-int
+                            // intrinsics (`llvm.fptoui.sat` / `llvm.fptosi.sat`) so NaN, ±Inf,
+                            // negative-to-unsigned, and out-of-range floats never emit `poison` UB.
+                            let intr_name = if dst_unsigned {
+                                "llvm.fptoui.sat"
+                            } else {
+                                "llvm.fptosi.sat"
+                            };
+                            let id = (sym.lookup_intrinsic_id)(
+                                intr_name.as_ptr().cast(),
+                                intr_name.len(),
+                            );
+                            if id != 0 {
+                                let mut ov = [dst, src];
+                                let decl = (sym.get_intrinsic_declaration)(
+                                    active.module,
+                                    id,
+                                    ov.as_mut_ptr(),
+                                    2,
+                                );
+                                let fn_ty = (sym.global_get_value_type)(decl);
+                                let mut call_args = [v];
+                                (sym.build_call2)(
+                                    active.builder,
+                                    fn_ty,
+                                    decl,
+                                    call_args.as_mut_ptr(),
+                                    1,
+                                    c_name.as_ptr(),
+                                )
+                            } else if dst_unsigned {
+                                (sym.build_fp_to_ui)(active.builder, v, dst, c_name.as_ptr())
+                            } else {
+                                (sym.build_fp_to_si)(active.builder, v, dst, c_name.as_ptr())
+                            }
                         }
                     }
                     (LLVM_POINTER_TYPE_KIND, LLVM_INTEGER_TYPE_KIND) => {
@@ -7757,25 +7789,16 @@ mod imp {
                                     }
                                 }
                                 (true, false) => {
-                                    if ret_unsigned {
-                                        unsafe {
-                                            (sym.build_fp_to_ui)(
-                                                builder,
-                                                vals[0],
-                                                ret_llvm,
-                                                c_name.as_ptr(),
-                                            )
-                                        }
+                                    // Issue 0107: Use total, poison-free vector saturating
+                                    // `llvm.fptoui.sat` / `llvm.fptosi.sat` for `Simd.cast`.
+                                    let intr_name = if ret_unsigned {
+                                        "llvm.fptoui.sat"
                                     } else {
-                                        unsafe {
-                                            (sym.build_fp_to_si)(
-                                                builder,
-                                                vals[0],
-                                                ret_llvm,
-                                                c_name.as_ptr(),
-                                            )
-                                        }
-                                    }
+                                        "llvm.fptosi.sat"
+                                    };
+                                    let mut ov = [ret_llvm, src_ty];
+                                    let mut ca = [vals[0]];
+                                    call_llvm_intr(intr_name, &mut ov, &mut ca, false)
                                 }
                                 (false, true) => {
                                     if u0 {

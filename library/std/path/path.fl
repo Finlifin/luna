@@ -409,7 +409,17 @@ where
         self.as_path().is_relative()
     }
 
-    pub fn push(*self, part: str) -> !DecideAllocErr(alloc) void {
+    pub fn push(*self, part: str) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(part)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(push_alloc<A, alloc>(self.inner, part))
     }
 
@@ -437,7 +447,16 @@ where
         self.as_path().extension()
     }
 
-    pub fn pop(*self) -> bool {
+    pub fn pop(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let cur = self.inner.as_str();
         let parent_len = self.as_path().parent() match {
             p? => p.len(),

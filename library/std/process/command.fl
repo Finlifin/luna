@@ -823,13 +823,33 @@ where
         deliver_alloc<alloc>(self.try_args(args))
     }
 
-    pub fn try_current_dir(*self, dir: str) -> !AllocErr &self *Self {
+    pub fn try_current_dir(*self, dir: str) -> !AllocErr &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(dir)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.cwd)
+                and kill(.heap)
+                and system(),
+    {
         let owned = String<.A = A, .allocator = alloc>.try_from_str(dir)!;
         self.cwd.* = owned;
         self
     }
 
-    pub fn current_dir(*self, dir: str) -> !DecideAllocErr(alloc) &self *Self {
+    pub fn current_dir(*self, dir: str) -> !DecideAllocErr(alloc) &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(dir)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.cwd)
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_current_dir(dir))
     }
 

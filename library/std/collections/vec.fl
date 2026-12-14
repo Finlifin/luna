@@ -172,7 +172,16 @@ where
         if cap >= len { cap - len } else { 0usize }
     }
 
-    pub fn ensure_spare(*self, additional: usize) -> !AllocErr void {
+    pub fn ensure_spare(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         return while len <= cap and additional <= cap - len;
@@ -239,7 +248,16 @@ where
         }
     }
 
-    pub fn try_shrink_to_fit(*self) -> !AllocErr void {
+    pub fn try_shrink_to_fit(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         return while Type.size_of(T) == 0usize;
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -258,7 +276,16 @@ where
         self.raw_cap.* = len;
     }
 
-    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_shrink_to_fit())
     }
 
@@ -294,7 +321,18 @@ where
         }
     }
 
-    pub fn try_push(*self, value: T) -> !AllocErr void {
+    pub fn try_push(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
         self.push_raw(value)
     }
 
@@ -313,7 +351,10 @@ where
         deliver_alloc<alloc>(self.push_raw(value))
     }
 
-    pub fn pop(*self) -> ?T {
+    pub fn pop(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return null while len == 0usize;
         let last_index = len - 1usize;
@@ -322,7 +363,16 @@ where
         unsafe { builtin.mem.raw_read(T, slot_address(T, addr, last_index)) }
     }
 
-    pub fn try_insert(*self, index: usize, value: T) -> !AllocErr bool {
+    pub fn try_insert(*self, index: usize, value: T) -> !AllocErr bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         if index > len {
             retire_value(value);
@@ -347,11 +397,23 @@ where
         true
     }
 
-    pub fn insert(*self, index: usize, value: T) -> !DecideAllocErr(alloc) bool {
+    pub fn insert(*self, index: usize, value: T) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(index, value))
     }
 
-    pub fn remove(*self, index: usize) -> ?T {
+    pub fn remove(*self, index: usize) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return null while index >= len;
         let addr = self.raw_addr.*;
@@ -370,7 +432,10 @@ where
         value
     }
 
-    pub fn swap_remove(*self, index: usize) -> ?T {
+    pub fn swap_remove(*self, index: usize) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return null while index >= len;
         let last_index = len - 1usize;
@@ -402,7 +467,10 @@ where
         true
     }
 
-    pub fn replace(*self, index: usize, value: T) -> ?T {
+    pub fn replace(*self, index: usize, value: T) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         if index >= self.raw_len.* {
             retire_value(value);
             return null;
@@ -415,7 +483,10 @@ where
         old
     }
 
-    pub fn set(*self, index: usize, value: T) -> bool {
+    pub fn set(*self, index: usize, value: T) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         self.replace(index, value) match {
             old? => {
                 retire_value(old);
@@ -425,7 +496,10 @@ where
         }
     }
 
-    pub fn truncate(*self, new_len: usize) {
+    pub fn truncate(*self, new_len: usize)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return while new_len >= len;
         let addr = self.raw_addr.*;
@@ -475,7 +549,18 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, other, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(other.buffer())
+                and kill(.heap)
+                and system(),
     {
+        -- Issue 0124: self-aliasing `v.append(v.ref)` would duplicate non-Copy element
+        -- ownership and cause double-free/double-drop; appending a Vec to itself is a no-op.
+        return while unsafe { builtin.mem.ptr_addr(self) == builtin.mem.ptr_addr(other) };
         let other_len = other.raw_len.*;
         return while other_len == 0usize;
         let self_len = self.raw_len.*;
@@ -499,31 +584,38 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, other, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(other.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_append(other))
     }
 
     pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R where R, c: Type.vars.Closure {
-        return null while index >= self.raw_len.*;
-        let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, index)) }
+        let ptr? = self.get_ref(index) else { return null; };
         f(ptr)
     }
 
     pub fn for_each_ref(*self, f: %c fn(*T)) where c: Type.vars.Closure {
-        let len = self.raw_len.*;
-        let base = self.raw_addr.*;
-        for i in 0usize..len {
-            let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, base, i)) }
+        var i: usize = 0usize;
+        while i < self.raw_len.* {
+            let ptr? = self.get_ref(i) else { break; };
             f(ptr);
+            i += 1usize;
         }
     }
 
     pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void where E, c: Type.vars.Closure {
-        let len = self.raw_len.*;
-        let base = self.raw_addr.*;
-        for i in 0usize..len {
-            let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, base, i)) }
+        var i: usize = 0usize;
+        while i < self.raw_len.* {
+            let ptr? = self.get_ref(i) else { break; };
             f(ptr)!;
+            i += 1usize;
         }
     }
 }
@@ -548,25 +640,60 @@ where
         self.get(len - 1usize)
     }
 
-    pub fn try_extend_from_slice(*self, src: Slice<T>) -> !AllocErr void {
+    pub fn try_extend_from_slice(*self, src: Slice<T>) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let count = src.len();
         return while count == 0usize;
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
+        let elem_size = Type.size_of(T);
+        let stride = elem_stride_fast(T);
+        let old_addr = self.raw_addr.*;
+        let src_addr = src.as_addr();
+        -- Issue 0124: detect self-overlapping slice before `reserve_slow` can reallocate `self.raw_addr.*`.
+        let cap_bytes = cap *% stride;
+        let in_self = elem_size != 0usize
+            and old_addr != 0usize
+            and cap != 0usize
+            and src_addr >= old_addr
+            and (src_addr -% old_addr) < cap_bytes;
+        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize };
         if len > cap or count > cap - len {
             self.reserve_slow(len, cap, count)!;
         }
-        if Type.size_of(T) != 0usize {
-            let bytes = count *% elem_stride_fast(T);
+        if elem_size != 0usize {
+            let bytes = count *% stride;
             let dst = slot_address(T, self.raw_addr.*, len);
+            let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr };
             unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
+                if in_self {
+                    builtin.mem.copy_bytes(dst, eff_src, bytes);
+                } else {
+                    builtin.mem.copy_bytes_nonoverlapping(dst, eff_src, bytes);
+                }
             }
         }
         self.raw_len.* = len +% count;
     }
 
-    pub fn extend_from_slice(*self, src: Slice<T>) -> !DecideAllocErr(alloc) void {
+    pub fn extend_from_slice(*self, src: Slice<T>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_extend_from_slice(src))
     }
 }
@@ -934,9 +1061,19 @@ where
         self.buffer()
     }
 
-    fn space_apply(*self, index: SliceBounds) -> Slice<T> {
-        var slice = self.as_slice();
-        slice.space_apply(index)
+    fn space_apply(*self, index: SliceBounds) -> &self.buffer() Slice<T> {
+        let start = index.start();
+        let end = index.end();
+        let len = self.raw_len.*;
+        if start > end or end > len {
+            builtin.control.runtime_abort();
+        }
+        let sub_len = end - start;
+        if sub_len == 0usize {
+            return Slice<T>.empty();
+        }
+        let addr = slot_address(T, self.raw_addr.*, start);
+        unsafe { Slice<T>.from_raw_parts(addr, sub_len) }
     }
 }
 

@@ -84,7 +84,15 @@ pub fn discover_private_scc(
         let mut priv_edges = Vec::new();
         for callee in direct {
             if let Some(cmeta) = provider.resolve_meta(pt.fcu, callee) {
-                if cmeta.boundary == ContractBoundary::Private && cmeta.module == module {
+                if cmeta.boundary == ContractBoundary::Private
+                    && cmeta.module == module
+                    && crate::provider::overridable_trait_impl_method_target(
+                        pt.fcu,
+                        callee,
+                        Some(cmeta),
+                    )
+                    .is_none()
+                {
                     // Only follow edges to unfinished private helpers (or back to `root`).
                     if callee == root || pt.fcu.decls.verify_summaries.get(callee.0).is_none() {
                         priv_edges.push(callee);
@@ -281,13 +289,46 @@ impl CalleeOracle for SccOracle<'_> {
         caller_module: ModuleId,
         callee: DeclId,
     ) -> Result<CalleeContractView, DiagId> {
+        // 0. Issue 0120: never inline an overridable generic/blanket trait impl's private body
+        //    summary (even if it appears inside a local SCC); resolve `callee`'s interface
+        //    signature reconciled against the trait declaration's behavioral contract.
+        let meta = self.provider.resolve_meta(pt.fcu, callee);
+        if let Some(interface_decl) =
+            crate::provider::overridable_trait_impl_method_target(pt.fcu, callee, meta)
+        {
+            let sig = self.provider.resolve_decl_sig(pt, callee);
+            let contract = self.provider.resolve_contract(pt, callee);
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+            if interface_decl != callee {
+                let iface_meta = self.provider.resolve_meta(pt.fcu, interface_decl);
+                let iface_sig = self.provider.resolve_decl_sig(pt, interface_decl);
+                let iface_contract = self.provider.resolve_contract(pt, interface_decl);
+                let iface_view = CalleeContractView::from_interface_signature(
+                    pt.fcu,
+                    iface_meta,
+                    iface_sig,
+                    iface_contract,
+                );
+                view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
+                view.purity_tier =
+                    crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
+                view.memory_effect =
+                    crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
+                view.stack_bound_kind = crate::codec::join_stack_bound_kind(
+                    view.stack_bound_kind,
+                    iface_view.stack_bound_kind,
+                );
+            }
+            return Ok(view);
+        }
+
         // 1. Inside the active SCC: read current monotone lattice draft (zero blocking!).
         if let Some(draft) = self.scc_table.get(&callee) {
             return Ok(CalleeContractView::from_draft(draft));
         }
 
         // 2. Check visibility & module boundary.
-        let meta = self.provider.resolve_meta(pt.fcu, callee);
         let is_same_module_private = meta
             .is_some_and(|m| m.boundary == ContractBoundary::Private && m.module == caller_module);
         if !is_same_module_private {

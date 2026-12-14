@@ -620,6 +620,42 @@ impl CalleeOracle for SingleFlightOracle<'_> {
         callee: DeclId,
     ) -> Result<CalleeContractView, DiagId> {
         let meta = self.provider.resolve_meta(pt.fcu, callee);
+        // Issue 0120: never inline a generic/blanket trait impl's private body summary
+        // (e.g. `memory(none)` / `NO_TRAP_OR_UNWIND` / `TERMINATES`) because a more specific
+        // specialization may override it at monomorphization time. Keep `callee`'s own concrete
+        // interface signature for parametric reachability (e.g. `OptionalOps.unwrap_or` on `?T`),
+        // while reconciling behavioral flags/purity/memory_effect with the trait declaration!
+        if let Some(interface_decl) =
+            crate::provider::overridable_trait_impl_method_target(pt.fcu, callee, meta)
+        {
+            pt.record_dep(Dependee::DeclSig(callee));
+            let sig = self.provider.resolve_decl_sig(pt, callee);
+            let contract = self.provider.resolve_contract(pt, callee);
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+            if interface_decl != callee {
+                pt.record_dep(Dependee::DeclSig(interface_decl));
+                let iface_meta = self.provider.resolve_meta(pt.fcu, interface_decl);
+                let iface_sig = self.provider.resolve_decl_sig(pt, interface_decl);
+                let iface_contract = self.provider.resolve_contract(pt, interface_decl);
+                let iface_view = CalleeContractView::from_interface_signature(
+                    pt.fcu,
+                    iface_meta,
+                    iface_sig,
+                    iface_contract,
+                );
+                view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
+                view.purity_tier =
+                    crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
+                view.memory_effect =
+                    crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
+                view.stack_bound_kind = crate::codec::join_stack_bound_kind(
+                    view.stack_bound_kind,
+                    iface_view.stack_bound_kind,
+                );
+            }
+            return Ok(view);
+        }
         let is_same_module_private = meta
             .is_some_and(|m| m.boundary == ContractBoundary::Private && m.module == caller_module);
 

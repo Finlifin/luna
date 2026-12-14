@@ -17,8 +17,8 @@ use crate::capabilities::CapabilityEnv;
 use crate::codec::decode_decl_slice;
 use crate::error::{Budget, QueryPhase};
 use crate::impl_select::{ImplQueryContext, ImplSelection, select_impl, select_impl_driving};
+use crate::matching::{compute_structural_precision, type_head_key_of_term};
 use crate::ptc_bridge::PtcOracle;
-use crate::unify::contains_rigid;
 
 /// Query for projecting `subject.as(trait_id<trait_args>).member`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +119,111 @@ pub fn project_associated_value<E: UnitExecutor>(
     project_associated_inner(pt, exec, qctx, caps, query, true, ptc, budget)
 }
 
+/// Returns `true` if `root` contains any uninstantiated generic type/value parameter
+/// (`TermData::Rigid` or `TermData::Bound`).
+pub fn contains_symbolic_param(pool: &semantic_pool::SemanticPool, root: TermId) -> bool {
+    fn rec(pool: &semantic_pool::SemanticPool, term: TermId, depth: u32) -> bool {
+        if depth > 16 || term.is_preinterned() {
+            return false;
+        }
+        match pool.view(term) {
+            TermData::Rigid { .. } | TermData::Bound { .. } => true,
+            TermData::Nominal { args, .. }
+            | TermData::TraitObject { args, .. }
+            | TermData::NormalForm { args, .. } => {
+                args.into_iter().any(|a| rec(pool, a, depth + 1))
+            }
+            TermData::RefinedTrait { base, args, .. } => {
+                rec(pool, base, depth + 1) || args.into_iter().any(|a| rec(pool, a, depth + 1))
+            }
+            TermData::Pointer(i)
+            | TermData::Optional(i)
+            | TermData::Lift(i)
+            | TermData::ComptimeFunction(i)
+            | TermData::UnsafeFunction(i)
+            | TermData::PureFunction(i)
+            | TermData::AbiFunction { inner: i, .. }
+            | TermData::NormalFormFunction { inner: i, .. } => rec(pool, i, depth + 1),
+            TermData::Tuple(es) => es.into_iter().any(|e| rec(pool, e, depth + 1)),
+            TermData::Record(fs) => fs.into_iter().any(|(_, t)| rec(pool, t, depth + 1)),
+            TermData::Function { params, result } => {
+                rec(pool, result, depth + 1)
+                    || params.into_iter().any(|p| rec(pool, p.ty, depth + 1))
+            }
+            TermData::ErrorResult { errors, result } => {
+                rec(pool, result, depth + 1) || errors.into_iter().any(|e| rec(pool, e, depth + 1))
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                rec(pool, errors, depth + 1) || rec(pool, result, depth + 1)
+            }
+            TermData::Computation { effects, result } => {
+                rec(pool, result, depth + 1)
+                    || effects
+                        .into_iter()
+                        .any(|ef| ef.args.into_iter().any(|a| rec(pool, a, depth + 1)))
+            }
+            TermData::FieldType { subject, field } => {
+                rec(pool, subject, depth + 1) || rec(pool, field, depth + 1)
+            }
+            TermData::AssociatedType { subject, args, .. }
+            | TermData::AssociatedValue { subject, args, .. } => {
+                rec(pool, subject, depth + 1) || args.into_iter().any(|a| rec(pool, a, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    rec(pool, root, 0)
+}
+
+/// Returns `true` iff `impl_decl` selected for an uninstantiated generic `subject` can still be
+/// overridden by a more specific specialization upon monomorphization
+/// (`docs/traits/implementation-resolution.md:65` — *"比当前适用者更精确的候选仍未决时，不能提交当前候选"*).
+pub fn is_impl_overridable_for_subject(
+    fcu: &fcu::Fcu,
+    trait_decl: DeclId,
+    subject: TermId,
+    impl_decl: DeclId,
+) -> bool {
+    if !contains_symbolic_param(&fcu.pool, subject) {
+        return false;
+    }
+    let Some(hdr) = fcu.decls.impls.get(impl_decl.0) else {
+        return false;
+    };
+    if hdr.named_impl.is_some() {
+        return false;
+    }
+    // Any blanket `impl Trait for T` matching a symbolic/rigid subject is open to specialization.
+    if matches!(fcu.pool.view(hdr.subject), TermData::Bound { .. }) {
+        return true;
+    }
+    // Check if any more-specific specialization exists in the same head bucket.
+    let head = type_head_key_of_term(&fcu.pool, hdr.subject);
+    if head.kind != fcu::TypeHeadKind::Any {
+        let mut budget = Budget::default();
+        let Ok(my_prec) = compute_structural_precision(&fcu.pool, hdr.subject, &mut budget) else {
+            return false;
+        };
+        let mut bucket = fcu.impl_index.lookup_bucket(trait_decl, head);
+        bucket.extend(fcu.hir.syntactic_impl_candidates(trait_decl, head));
+        for other in bucket {
+            if other == impl_decl {
+                continue;
+            }
+            if let Some(other_hdr) = fcu.decls.impls.get(other.0)
+                && other_hdr.named_impl.is_none()
+                && other_hdr.phase == hdr.phase
+                && let Ok(other_prec) =
+                    compute_structural_precision(&fcu.pool, other_hdr.subject, &mut budget)
+                && other_prec.depth > my_prec.depth
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_associated_inner<E: UnitExecutor>(
     pt: &mut PerThread<'_>,
@@ -177,6 +282,18 @@ fn project_associated_inner<E: UnitExecutor>(
             let Some(hdr) = pt.fcu.decls.impls.get(selected.impl_decl.0).copied() else {
                 return AssocResolution::NotFound;
             };
+            // Per `docs/traits/implementation-resolution.md:65` (Issue 0120 Defect C):
+            // never prematurely reduce an associated type using an overridable blanket/generic
+            // impl while `subject` is still symbolic/rigid — preserve the residual projection
+            // until monomorphization!
+            if is_impl_overridable_for_subject(
+                pt.fcu,
+                query.trait_id,
+                query.subject.core,
+                selected.impl_decl,
+            ) {
+                return AssocResolution::Residual(make_assoc_residual(pt, query, is_value));
+            }
             let recipe_decls = decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
             for recipe_decl in recipe_decls {
                 let recipe = match fetch_assoc_recipe(pt, exec, recipe_decl) {
@@ -224,9 +341,9 @@ fn project_associated_inner<E: UnitExecutor>(
         ImplSelection::BudgetExhausted => AssocResolution::BudgetExhausted,
         ImplSelection::ElabError(e) => AssocResolution::ElabError(e),
         ImplSelection::NotFound | ImplSelection::MissingPhase { .. } => {
-            // If subject contains a rigid generic parameter (e.g. `T.as(Iter).Item`),
+            // If subject contains a rigid/bound generic parameter (e.g. `T.as(Iter).Item`),
             // retaining the canonical residual `AssociatedType` / `AssociatedValue` is legal!
-            if contains_rigid(&pt.fcu.pool, query.subject.core).is_some() {
+            if contains_symbolic_param(&pt.fcu.pool, query.subject.core) {
                 AssocResolution::Residual(make_assoc_residual(pt, query, is_value))
             } else {
                 AssocResolution::NotFound
