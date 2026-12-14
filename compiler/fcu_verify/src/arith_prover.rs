@@ -1634,6 +1634,19 @@ pub fn eval_expr_arith(
     expr: ExprId,
     mode: EvalMode,
 ) -> ArithVal {
+    eval_expr_arith_mapped(fcu, body, env, expr, mode, 0)
+}
+
+/// Evaluate a `BodyIr` expression (possibly from a callee's `BodyIr`) under `env`, shifting every
+/// referenced `LocalIdx(i)` in `body` to `LocalIdx(i + local_offset)` in `env`.
+fn eval_expr_arith_mapped(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    env: &ArithEnv,
+    expr: ExprId,
+    mode: EvalMode,
+    local_offset: u32,
+) -> ArithVal {
     if expr.is_none() || expr.index() >= body.node_count() {
         return ArithVal::unknown_with_domain(Interval::TOP);
     }
@@ -1646,7 +1659,8 @@ pub fn eval_expr_arith(
         ExprView::LitI64(v) => ArithVal::constant_int(v as i128),
         ExprView::LitU64(v) => ArithVal::constant_int(v as i128),
         ExprView::Local(l) => {
-            let iv = env.interval_of(l).intersect(ty_dom);
+            let mapped = LocalIdx(l.0.wrapping_add(local_offset));
+            let iv = env.interval_of(mapped).intersect(ty_dom);
             let lin = if primitive_int_domain(fcu, expr_ty).is_some()
                 || body
                     .locals
@@ -1654,16 +1668,16 @@ pub fn eval_expr_arith(
                     .and_then(|m| primitive_int_domain(fcu, m.ty.core))
                     .is_some()
             {
-                Some(LinExpr::var(l))
+                Some(LinExpr::var(mapped))
             } else {
                 None
             };
             ArithVal {
                 interval: iv,
                 lin,
-                bool_val: env.bool_of(l),
-                is_nonzero: env.is_local_nonzero(l) || iv.is_proven_nonzero(),
-                is_not_neg_one: env.is_local_not_neg_one(l) || iv.is_proven_not_neg_one(),
+                bool_val: env.bool_of(mapped),
+                is_nonzero: env.is_local_nonzero(mapped) || iv.is_proven_nonzero(),
+                is_not_neg_one: env.is_local_not_neg_one(mapped) || iv.is_proven_not_neg_one(),
                 strict_less_than: None,
             }
         }
@@ -1675,7 +1689,7 @@ pub fn eval_expr_arith(
         | ExprView::ScalarLe(_, _)
         | ExprView::ScalarGt(_, _)
         | ExprView::ScalarGe(_, _) => {
-            let b = eval_bool_predicate(fcu, body, env, expr);
+            let b = eval_bool_predicate_mapped(fcu, body, env, expr, local_offset);
             ArithVal {
                 interval: Interval::TOP,
                 lin: None,
@@ -1686,7 +1700,7 @@ pub fn eval_expr_arith(
             }
         }
         ExprView::IntNeg(inner) => {
-            let iv_inner = eval_expr_arith(fcu, body, env, inner, mode);
+            let iv_inner = eval_expr_arith_mapped(fcu, body, env, inner, mode, local_offset);
             let neg_iv = iv_inner.interval.neg();
             let overflow_free = mode == EvalMode::GhostMath || neg_iv.is_subset_of(safe_dom);
             if overflow_free {
@@ -1714,7 +1728,7 @@ pub fn eval_expr_arith(
                 | IntegerOp::LessEqual
                 | IntegerOp::Greater
                 | IntegerOp::GreaterEqual => {
-                    let b = eval_bool_predicate(fcu, body, env, expr);
+                    let b = eval_bool_predicate_mapped(fcu, body, env, expr, local_offset);
                     return ArithVal {
                         interval: Interval::TOP,
                         lin: None,
@@ -1725,8 +1739,8 @@ pub fn eval_expr_arith(
                     };
                 }
                 IntegerOp::Add | IntegerOp::WrappingAdd => {
-                    let lv = eval_expr_arith(fcu, body, env, left, mode);
-                    let rv = eval_expr_arith(fcu, body, env, right, mode);
+                    let lv = eval_expr_arith_mapped(fcu, body, env, left, mode, local_offset);
+                    let rv = eval_expr_arith_mapped(fcu, body, env, right, mode, local_offset);
                     let lin_sum = match (&lv.lin, &rv.lin) {
                         (Some(a), Some(b)) => a.add(b),
                         _ => None,
@@ -1756,8 +1770,8 @@ pub fn eval_expr_arith(
                     }
                 }
                 IntegerOp::Subtract | IntegerOp::WrappingSubtract => {
-                    let lv = eval_expr_arith(fcu, body, env, left, mode);
-                    let rv = eval_expr_arith(fcu, body, env, right, mode);
+                    let lv = eval_expr_arith_mapped(fcu, body, env, left, mode, local_offset);
+                    let rv = eval_expr_arith_mapped(fcu, body, env, right, mode, local_offset);
                     let lin_diff = match (&lv.lin, &rv.lin) {
                         (Some(a), Some(b)) => a.sub(b),
                         _ => None,
@@ -1787,8 +1801,8 @@ pub fn eval_expr_arith(
                     }
                 }
                 IntegerOp::Multiply | IntegerOp::WrappingMultiply => {
-                    let lv = eval_expr_arith(fcu, body, env, left, mode);
-                    let rv = eval_expr_arith(fcu, body, env, right, mode);
+                    let lv = eval_expr_arith_mapped(fcu, body, env, left, mode, local_offset);
+                    let rv = eval_expr_arith_mapped(fcu, body, env, right, mode, local_offset);
                     let lin_prod = if let Some(k) = rv.interval.as_exact() {
                         lv.lin.as_ref().and_then(|l| l.scale(k))
                     } else if let Some(k) = lv.interval.as_exact() {
@@ -1822,8 +1836,8 @@ pub fn eval_expr_arith(
                     }
                 }
                 IntegerOp::DivideTrunc | IntegerOp::WrappingDivideTrunc => {
-                    let lv = eval_expr_arith(fcu, body, env, left, mode);
-                    let rv = eval_expr_arith(fcu, body, env, right, mode);
+                    let lv = eval_expr_arith_mapped(fcu, body, env, left, mode, local_offset);
+                    let rv = eval_expr_arith_mapped(fcu, body, env, right, mode, local_offset);
                     if rv.interval.lo >= Bound::Finite(1) {
                         let div_iv = lv.interval.div_trunc(rv.interval).intersect(ty_dom);
                         // Halving/shrinking rule: if `left` is local `x >= 1` and `right >= 2`,
@@ -1832,7 +1846,7 @@ pub fn eval_expr_arith(
                             && lv.interval.lo >= Bound::Finite(1)
                             && rv.interval.lo >= Bound::Finite(2)
                         {
-                            Some(l)
+                            Some(LocalIdx(l.0.wrapping_add(local_offset)))
                         } else {
                             None
                         };
@@ -1857,8 +1871,8 @@ pub fn eval_expr_arith(
                     }
                 }
                 IntegerOp::RemainderTrunc => {
-                    let lv = eval_expr_arith(fcu, body, env, left, mode);
-                    let rv = eval_expr_arith(fcu, body, env, right, mode);
+                    let lv = eval_expr_arith_mapped(fcu, body, env, left, mode, local_offset);
+                    let rv = eval_expr_arith_mapped(fcu, body, env, right, mode, local_offset);
                     if rv.interval.lo >= Bound::Finite(1) {
                         let rem_iv = lv.interval.rem_trunc(rv.interval).intersect(ty_dom);
                         let lin = rem_iv.as_exact().map(LinExpr::constant);
@@ -1891,7 +1905,7 @@ pub fn eval_expr_arith(
             | UnaryConvOp::IntegerRepresentation
             | UnaryConvOp::NewtypeConvert
             | UnaryConvOp::Snapshot => {
-                let inner = eval_expr_arith(fcu, body, env, operand, mode);
+                let inner = eval_expr_arith_mapped(fcu, body, env, operand, mode, local_offset);
                 if inner.interval.is_subset_of(safe_dom) {
                     ArithVal {
                         interval: inner.interval.intersect(ty_dom),
@@ -1914,7 +1928,7 @@ pub fn eval_expr_arith(
         ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
             if statements.is_empty() && result.is_some() =>
         {
-            eval_expr_arith(fcu, body, env, result, mode)
+            eval_expr_arith_mapped(fcu, body, env, result, mode, local_offset)
         }
         _ => ArithVal::unknown_with_domain(ty_dom),
     }
@@ -1985,6 +1999,18 @@ pub fn eval_bool_predicate(
     env: &ArithEnv,
     cond: ExprId,
 ) -> Option<bool> {
+    eval_bool_predicate_mapped(fcu, body, env, cond, 0)
+}
+
+/// Evaluate a boolean predicate expression (possibly from a callee's `BodyIr`) under `env`,
+/// shifting every referenced `LocalIdx(i)` in `body` to `LocalIdx(i + local_offset)` in `env`.
+pub fn eval_bool_predicate_mapped(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    env: &ArithEnv,
+    cond: ExprId,
+    local_offset: u32,
+) -> Option<bool> {
     if env.unreachable {
         return Some(true);
     }
@@ -1993,32 +2019,34 @@ pub fn eval_bool_predicate(
     }
     match body.expr_view(cond) {
         ExprView::LitBool(b) => Some(b),
-        ExprView::Local(l) => env.bool_of(l),
-        ExprView::Not(inner) => eval_bool_predicate(fcu, body, env, inner).map(|b| !b),
-        ExprView::And(l, r) => match eval_bool_predicate(fcu, body, env, l) {
+        ExprView::Local(l) => env.bool_of(LocalIdx(l.0.wrapping_add(local_offset))),
+        ExprView::Not(inner) => {
+            eval_bool_predicate_mapped(fcu, body, env, inner, local_offset).map(|b| !b)
+        }
+        ExprView::And(l, r) => match eval_bool_predicate_mapped(fcu, body, env, l, local_offset) {
             Some(false) => Some(false),
             Some(true) => {
                 let mut r_env = env.clone();
-                refine_env_with_expr(fcu, body, &mut r_env, l, true);
-                eval_bool_predicate(fcu, body, &r_env, r)
+                refine_env_with_expr_mapped(fcu, body, &mut r_env, l, true, local_offset);
+                eval_bool_predicate_mapped(fcu, body, &r_env, r, local_offset)
             }
-            None => match eval_bool_predicate(fcu, body, env, r) {
+            None => match eval_bool_predicate_mapped(fcu, body, env, r, local_offset) {
                 Some(false) => Some(false),
                 _ => None,
             },
         },
-        ExprView::Or(l, r) => match eval_bool_predicate(fcu, body, env, l) {
+        ExprView::Or(l, r) => match eval_bool_predicate_mapped(fcu, body, env, l, local_offset) {
             Some(true) => Some(true),
             Some(false) => {
                 let mut r_env = env.clone();
-                refine_env_with_expr(fcu, body, &mut r_env, l, false);
-                eval_bool_predicate(fcu, body, &r_env, r)
+                refine_env_with_expr_mapped(fcu, body, &mut r_env, l, false, local_offset);
+                eval_bool_predicate_mapped(fcu, body, &r_env, r, local_offset)
             }
             None => {
                 // Tautology check: if `!l` makes `r` true (e.g., `x <= 0 || x > 0`), `l || r` is true!
                 let mut r_env = env.clone();
-                refine_env_with_expr(fcu, body, &mut r_env, l, false);
-                if eval_bool_predicate(fcu, body, &r_env, r) == Some(true) {
+                refine_env_with_expr_mapped(fcu, body, &mut r_env, l, false, local_offset);
+                if eval_bool_predicate_mapped(fcu, body, &r_env, r, local_offset) == Some(true) {
                     Some(true)
                 } else {
                     None
@@ -2028,30 +2056,38 @@ pub fn eval_bool_predicate(
         ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
             if statements.is_empty() && result.is_some() =>
         {
-            eval_bool_predicate(fcu, body, env, result)
+            eval_bool_predicate_mapped(fcu, body, env, result, local_offset)
         }
         _ => {
             let (cmp, left, right) = extract_cmp(body, cond)?;
-            eval_cmp_predicate(fcu, body, env, cmp, left, right)
+            eval_cmp_predicate_mapped(fcu, body, env, cmp, left, right, local_offset)
         }
     }
 }
 
-fn eval_cmp_predicate(
+fn eval_cmp_predicate_mapped(
     fcu: &Fcu,
     body: BodyIrRef<'_>,
     env: &ArithEnv,
     cmp: CmpOp,
     left: ExprId,
     right: ExprId,
+    local_offset: u32,
 ) -> Option<bool> {
     if left == right {
         return Some(matches!(cmp, CmpOp::Eq | CmpOp::Le | CmpOp::Ge));
     }
 
     // Boolean equality (`b1 == b2`).
-    let lv = eval_expr_arith(fcu, body, env, left, EvalMode::RuntimeChecked);
-    let rv = eval_expr_arith(fcu, body, env, right, EvalMode::RuntimeChecked);
+    let lv = eval_expr_arith_mapped(fcu, body, env, left, EvalMode::RuntimeChecked, local_offset);
+    let rv = eval_expr_arith_mapped(
+        fcu,
+        body,
+        env,
+        right,
+        EvalMode::RuntimeChecked,
+        local_offset,
+    );
     if let (Some(a), Some(b)) = (lv.bool_val, rv.bool_val) {
         return match cmp {
             CmpOp::Eq => Some(a == b),
@@ -2182,6 +2218,17 @@ pub fn refine_env_with_expr(
     cond: ExprId,
     truth: bool,
 ) {
+    refine_env_with_expr_mapped(fcu, body, env, cond, truth, 0);
+}
+
+fn refine_env_with_expr_mapped(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    env: &mut ArithEnv,
+    cond: ExprId,
+    truth: bool,
+    local_offset: u32,
+) {
     if env.unreachable || cond.is_none() || cond.index() >= body.node_count() {
         return;
     }
@@ -2191,44 +2238,62 @@ pub fn refine_env_with_expr(
                 env.mark_unreachable();
             }
         }
-        ExprView::Not(inner) => refine_env_with_expr(fcu, body, env, inner, !truth),
+        ExprView::Not(inner) => {
+            refine_env_with_expr_mapped(fcu, body, env, inner, !truth, local_offset)
+        }
         ExprView::And(l, r) => {
             if truth {
-                refine_env_with_expr(fcu, body, env, l, true);
-                refine_env_with_expr(fcu, body, env, r, true);
-            } else if eval_bool_predicate(fcu, body, env, l) == Some(true) {
-                refine_env_with_expr(fcu, body, env, r, false);
-            } else if eval_bool_predicate(fcu, body, env, r) == Some(true) {
-                refine_env_with_expr(fcu, body, env, l, false);
+                refine_env_with_expr_mapped(fcu, body, env, l, true, local_offset);
+                refine_env_with_expr_mapped(fcu, body, env, r, true, local_offset);
+            } else if eval_bool_predicate_mapped(fcu, body, env, l, local_offset) == Some(true) {
+                refine_env_with_expr_mapped(fcu, body, env, r, false, local_offset);
+            } else if eval_bool_predicate_mapped(fcu, body, env, r, local_offset) == Some(true) {
+                refine_env_with_expr_mapped(fcu, body, env, l, false, local_offset);
             }
         }
         ExprView::Or(l, r) => {
             if !truth {
-                refine_env_with_expr(fcu, body, env, l, false);
-                refine_env_with_expr(fcu, body, env, r, false);
-            } else if eval_bool_predicate(fcu, body, env, l) == Some(false) {
-                refine_env_with_expr(fcu, body, env, r, true);
-            } else if eval_bool_predicate(fcu, body, env, r) == Some(false) {
-                refine_env_with_expr(fcu, body, env, l, true);
+                refine_env_with_expr_mapped(fcu, body, env, l, false, local_offset);
+                refine_env_with_expr_mapped(fcu, body, env, r, false, local_offset);
+            } else if eval_bool_predicate_mapped(fcu, body, env, l, local_offset) == Some(false) {
+                refine_env_with_expr_mapped(fcu, body, env, r, true, local_offset);
+            } else if eval_bool_predicate_mapped(fcu, body, env, r, local_offset) == Some(false) {
+                refine_env_with_expr_mapped(fcu, body, env, l, true, local_offset);
             }
         }
-        ExprView::Local(l) => env.set_const_bool(l, truth),
+        ExprView::Local(l) => env.set_const_bool(LocalIdx(l.0.wrapping_add(local_offset)), truth),
         ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
             if statements.is_empty() && result.is_some() =>
         {
-            refine_env_with_expr(fcu, body, env, result, truth);
+            refine_env_with_expr_mapped(fcu, body, env, result, truth, local_offset);
         }
         _ => {
             let Some((raw_cmp, left, right)) = extract_cmp(body, cond) else {
                 return;
             };
             let cmp = if truth { raw_cmp } else { raw_cmp.negate() };
-            if eval_cmp_predicate(fcu, body, env, cmp, left, right) == Some(false) {
+            if eval_cmp_predicate_mapped(fcu, body, env, cmp, left, right, local_offset)
+                == Some(false)
+            {
                 env.mark_unreachable();
                 return;
             }
-            let lv = eval_expr_arith(fcu, body, env, left, EvalMode::RuntimeChecked);
-            let rv = eval_expr_arith(fcu, body, env, right, EvalMode::RuntimeChecked);
+            let lv = eval_expr_arith_mapped(
+                fcu,
+                body,
+                env,
+                left,
+                EvalMode::RuntimeChecked,
+                local_offset,
+            );
+            let rv = eval_expr_arith_mapped(
+                fcu,
+                body,
+                env,
+                right,
+                EvalMode::RuntimeChecked,
+                local_offset,
+            );
             if let (Some(la), Some(lb)) = (&lv.lin, &rv.lin)
                 && let Some(diff) = la.sub(lb)
             {
@@ -2257,7 +2322,12 @@ pub fn refine_env_with_expr(
             } else {
                 // Non-linear operand fallback: tighten direct local endpoint against the other interval.
                 if let ExprView::Local(l) = body.expr_view(left) {
-                    refine_local_against_interval(env, l, cmp, rv.interval);
+                    refine_local_against_interval(
+                        env,
+                        LocalIdx(l.0.wrapping_add(local_offset)),
+                        cmp,
+                        rv.interval,
+                    );
                 } else if let ExprView::Local(r) = body.expr_view(right) {
                     let flipped = match cmp {
                         CmpOp::Eq => CmpOp::Eq,
@@ -2267,7 +2337,12 @@ pub fn refine_env_with_expr(
                         CmpOp::Gt => CmpOp::Lt,
                         CmpOp::Ge => CmpOp::Le,
                     };
-                    refine_local_against_interval(env, r, flipped, lv.interval);
+                    refine_local_against_interval(
+                        env,
+                        LocalIdx(r.0.wrapping_add(local_offset)),
+                        flipped,
+                        lv.interval,
+                    );
                 }
             }
         }

@@ -577,6 +577,13 @@ pub fn elaborate_open_instance(
         }
     }
 
+    // Elaborate return `&r T` reachability targets and `requires` / `ensures` / `decreases` /
+    // `outcomes` contracts so `verify_instance_claimed` sees the full declared contract surface.
+    let contract_ret_ty = elab
+        .expected_return_ty
+        .unwrap_or_else(|| TypeRef::from_closed(inst_ret));
+    exec.elaborate_fn_contracts(&mut elab, &file, fn_sig, contract_ret_ty);
+
     // Elaborate the body directly into flat SoA `BodyIr`!
     elab.modal
         .insert(crate::undo::UnitModalFlags::ALLOW_OPEN_DEFER);

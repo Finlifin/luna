@@ -392,6 +392,105 @@ fn can_coerce_payload_probe(
     unify_expected_inner(elab, src, dst, SourceSpan::DUMMY, false).is_ok()
 }
 
+#[inline]
+fn is_optional_any(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
+    matches!(pool.view(ty), TermData::Optional(inner) if inner == TermId::ANY_TYPE)
+}
+
+/// Retype an expression (such as `null` or a `do { ...; null }` block) whose inferred type is
+/// `Optional(ANY_TYPE)` (possibly wrapped in `Computation`) to a concrete `Optional(T)` so
+/// neither `fcu_verify` nor `fcu_iir` ever observes a dangling `?Any` node (Issue 0136).
+fn retype_optional_any_expr(
+    elab: &mut UnitElab<'_, '_, '_>,
+    expr: ExprId,
+    target_opt_ty: TypeRef,
+    depth: u32,
+) {
+    if depth > 24 || !expr.is_some() {
+        return;
+    }
+    let cur_ty = elab.body.expr_ty(expr);
+    let new_ty_opt = if is_optional_any(elab.pool(), cur_ty.core) {
+        Some(target_opt_ty)
+    } else if let TermData::Computation { effects, result } = elab.pool().view(cur_ty.core)
+        && is_optional_any(elab.pool(), result)
+    {
+        let eff_owned: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = effects
+            .into_iter()
+            .map(|e| (e.decl, e.args.into_iter().collect()))
+            .collect();
+        let eff_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = eff_owned
+            .iter()
+            .map(|(decl, args)| semantic_pool::EffectOpRef { decl: *decl, args })
+            .collect();
+        let comp_core = elab.pool().intern_term(
+            elab.tid(),
+            &semantic_pool::TermKey::Computation {
+                effects: &eff_refs,
+                result: target_opt_ty.core,
+            },
+        );
+        Some(TypeRef::new(comp_core, target_opt_ty.env))
+    } else {
+        None
+    };
+    let Some(new_ty) = new_ty_opt else {
+        return;
+    };
+    elab.body.set_ty(expr, new_ty);
+    match elab.body.expr_view(expr) {
+        body_ir::ExprView::Block { result, .. } => {
+            if result.is_some() {
+                retype_optional_any_expr(elab, result, target_opt_ty, depth + 1);
+            }
+        }
+        body_ir::ExprView::UnsafeScope(inner)
+        | body_ir::ExprView::EffectComputation { body: inner, .. }
+        | body_ir::ExprView::EffectRun {
+            computation: inner, ..
+        } => {
+            retype_optional_any_expr(elab, inner, target_opt_ty, depth + 1);
+        }
+        body_ir::ExprView::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            retype_optional_any_expr(elab, then_branch, target_opt_ty, depth + 1);
+            if else_branch.is_some() {
+                retype_optional_any_expr(elab, else_branch, target_opt_ty, depth + 1);
+            }
+        }
+        body_ir::ExprView::Match { arms_raw, .. } => {
+            let bodies: SmallVec<[ExprId; 8]> = body_ir::ExprView::match_arms(arms_raw)
+                .map(|a| a.body)
+                .collect();
+            for b in bodies {
+                retype_optional_any_expr(elab, b, target_opt_ty, depth + 1);
+            }
+        }
+        body_ir::ExprView::EffectHandle {
+            computation,
+            handlers,
+            ..
+        } => {
+            let mut sub_bodies: SmallVec<[ExprId; 8]> = SmallVec::new();
+            for h in handlers.iter() {
+                if h.abi == body_ir::EffectAbi::Capturing {
+                    for a in h.arms() {
+                        sub_bodies.push(a.body);
+                    }
+                }
+            }
+            retype_optional_any_expr(elab, computation, target_opt_ty, depth + 1);
+            for b in sub_bodies {
+                retype_optional_any_expr(elab, b, target_opt_ty, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Implicit Flurry success / presence coercion (`T -> ?T`, `?T -> ??T`, and `T -> !E T`) at return sites,
 /// body tails, and branch joins.
 pub(crate) fn coerce_to_expected_wrapper(
@@ -410,24 +509,13 @@ pub(crate) fn coerce_to_expected_wrapper(
     }
     match elab.pool().view(exp.core) {
         TermData::Optional(inner) => {
-            if matches!(
-                elab.pool().view(ty.core),
-                TermData::Optional(ty_in) if ty_in == TermId::ANY_TYPE
-            ) {
-                let is_null_expr = match elab.body.expr_view(expr) {
-                    body_ir::ExprView::OptionalAbsent => true,
-                    body_ir::ExprView::Block { statements, result } if statements.is_empty() => {
-                        result.is_some()
-                            && matches!(
-                                elab.body.expr_view(result),
-                                body_ir::ExprView::OptionalAbsent
-                            )
-                    }
-                    _ => false,
-                };
-                if is_null_expr {
-                    return (elab.body.emit_optional_absent(exp, range), exp);
-                }
+            // Never wrap a concrete value into an unresolved `?Any` optional placeholder.
+            if inner == TermId::ANY_TYPE {
+                return (expr, ty);
+            }
+            if is_optional_any(elab.pool(), ty.core) {
+                retype_optional_any_expr(elab, expr, exp, 0);
+                return (expr, exp);
             }
             let exp_depth = optional_nesting_depth(elab.pool(), exp.core);
             let ty_depth = optional_nesting_depth(elab.pool(), ty.core);
@@ -7171,8 +7259,11 @@ fn elaborate_effect_handle_expr(
     elab.active_effect_mutated_locals
         .push(handler_mutated_locals.clone());
     elab.handled_effect_ops.extend(added_handled);
+    let comp_expected = expected
+        .map(|e| unwrap_computation(elab.pool(), e))
+        .filter(|e| e.core != TermId::ANY_TYPE && !is_optional_any(elab.pool(), e.core));
     let uninit_before_comp = elab.uninit_locals.clone();
-    let comp_res = elaborate_expr(exec, elab, file, comp_id, None);
+    let comp_res = elaborate_expr(exec, elab, file, comp_id, comp_expected);
     elab.handled_effect_ops.truncate(prev_handled_len);
     elab.active_effect_mutated_locals.pop();
     for &loc in &handler_mutated_locals {
@@ -7181,7 +7272,7 @@ fn elaborate_effect_handle_expr(
     if arm_mutations.has_ptr_write {
         elab.invalidate_address_taken_locals();
     }
-    let (comp_e, comp_ty) = comp_res?;
+    let (mut comp_e, comp_ty) = comp_res?;
     let uninit_after_comp = elab.uninit_locals.clone();
     let (handled_res_ty, comp_effects): (TypeRef, SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>) =
         match elab.pool().view(comp_ty.core) {
@@ -7249,6 +7340,18 @@ fn elaborate_effect_handle_expr(
     } else {
         None
     };
+
+    let mut unified_res_ty = if handled_res_ty.core == TermId::ANY_TYPE
+        || handled_res_ty.core == TermId::NEVER
+        || is_optional_any(elab.pool(), handled_res_ty.core)
+    {
+        comp_expected.unwrap_or(handled_res_ty)
+    } else {
+        handled_res_ty
+    };
+    let mut capturing_arm_bodies: SmallVec<
+        [(usize, usize, ExprId, TypeRef, SourceRange, SourceSpan); 4],
+    > = SmallVec::new();
 
     for arm in arms {
         // Handler arms may run 0 times (if `comp` never performs the effect), so each arm starts
@@ -7438,21 +7541,77 @@ fn elaborate_effect_handle_expr(
                 thunk_e
             };
             (spawn_e, async_sig)
-        } else {
-            let arm_expected = if op_abi == body_ir::EffectAbi::Capturing {
-                handled_res_ty
+        } else if op_abi == body_ir::EffectAbi::Capturing {
+            let arm_exp_opt = if unified_res_ty.core == TermId::ANY_TYPE
+                || unified_res_ty.core == TermId::NEVER
+                || is_optional_any(elab.pool(), unified_res_ty.core)
+            {
+                None
             } else {
-                op_ret_ty
+                Some(unified_res_ty)
             };
             elab.effects.push(crate::unit_elab::EffectFrame {
                 op_decl,
                 resume_input_ty: op_ret_ty,
-                resume_output_ty: if op_abi == body_ir::EffectAbi::Capturing {
-                    TypeRef::from_closed(TermId::NEVER)
-                } else {
-                    op_ret_ty
-                },
-                preserve_handler: op_abi == body_ir::EffectAbi::Capturing,
+                resume_output_ty: TypeRef::from_closed(TermId::NEVER),
+                preserve_handler: true,
+            });
+            let body_res = elaborate_expr(exec, elab, file, arm.body, arm_exp_opt);
+            elab.effects.pop();
+            let (raw_body_e, body_ty) = match body_res {
+                Ok(v) => v,
+                Err(e) => {
+                    elab.locals.pop_scope();
+                    return Err(e);
+                }
+            };
+            // Bidirectionally join `unified_res_ty` with capturing handler arm type (Issue 0136):
+            // `null` (`?Any`) + `T` -> `?T`, `T` + `null` -> `?T`, `Never` + `T` -> `T`,
+            // `T` + `?T` -> `?T`, `T` + `!E T` -> `!E T`.
+            if body_ty.core != TermId::NEVER && body_ty.core != TermId::ANY_TYPE {
+                if unified_res_ty.core == TermId::NEVER || unified_res_ty.core == TermId::ANY_TYPE {
+                    unified_res_ty = body_ty;
+                } else if is_optional_any(elab.pool(), unified_res_ty.core) {
+                    if matches!(elab.pool().view(body_ty.core), TermData::Optional(_)) {
+                        if !is_optional_any(elab.pool(), body_ty.core) {
+                            unified_res_ty = body_ty;
+                        }
+                    } else {
+                        let opt_core = elab
+                            .pool()
+                            .intern_term(elab.tid(), &TermKey::Optional(body_ty.core));
+                        unified_res_ty = TypeRef::new(opt_core, body_ty.env);
+                    }
+                } else if is_optional_any(elab.pool(), body_ty.core) {
+                    if !matches!(elab.pool().view(unified_res_ty.core), TermData::Optional(_)) {
+                        let opt_core = elab
+                            .pool()
+                            .intern_term(elab.tid(), &TermKey::Optional(unified_res_ty.core));
+                        unified_res_ty = TypeRef::new(opt_core, unified_res_ty.env);
+                    }
+                } else if matches!(elab.pool().view(body_ty.core), TermData::Optional(_))
+                    && !matches!(elab.pool().view(unified_res_ty.core), TermData::Optional(_))
+                    && can_coerce_payload(elab, unified_res_ty, body_ty, true)
+                {
+                    unified_res_ty = body_ty;
+                } else if matches!(elab.pool().view(body_ty.core), TermData::ErrorResult { .. })
+                    && !matches!(
+                        elab.pool().view(unified_res_ty.core),
+                        TermData::ErrorResult { .. }
+                    )
+                    && can_coerce_payload(elab, unified_res_ty, body_ty, true)
+                {
+                    unified_res_ty = body_ty;
+                }
+            }
+            (raw_body_e, inst_sig)
+        } else {
+            let arm_expected = op_ret_ty;
+            elab.effects.push(crate::unit_elab::EffectFrame {
+                op_decl,
+                resume_input_ty: op_ret_ty,
+                resume_output_ty: op_ret_ty,
+                preserve_handler: false,
             });
             let body_res = elaborate_expr(exec, elab, file, arm.body, Some(arm_expected));
             elab.effects.pop();
@@ -7489,12 +7648,15 @@ fn elaborate_effect_handle_expr(
             guard: guard_e,
             body: body_e,
         };
-        if let Some(g) = groups
-            .iter_mut()
-            .find(|g| g.op_decl == op_decl && g.op_args == op_args)
+        let (group_idx, arm_idx) = if let Some(gi) = groups
+            .iter()
+            .position(|g| g.op_decl == op_decl && g.op_args == op_args)
         {
-            g.arms.push(arm_ref);
+            let ai = groups[gi].arms.len();
+            groups[gi].arms.push(arm_ref);
+            (gi, ai)
         } else {
+            let gi = groups.len();
             let mut v = SmallVec::new();
             v.push(arm_ref);
             groups.push(HandlerGroup {
@@ -7506,6 +7668,52 @@ fn elaborate_effect_handle_expr(
                 sig_term: group_sig_term,
                 arms: v,
             });
+            (gi, 0)
+        };
+        if op_abi == body_ir::EffectAbi::Capturing {
+            let arm_body_ty = elab.body.expr_ty(body_e);
+            capturing_arm_bodies.push((
+                group_idx,
+                arm_idx,
+                body_e,
+                arm_body_ty,
+                arm_range,
+                file.expr(arm.body).span,
+            ));
+        }
+    }
+
+    // Finalize computation & capturing handler arm coercions against `unified_res_ty` (Issue 0136).
+    let base_res_ty = if unified_res_ty.core != TermId::ANY_TYPE {
+        unified_res_ty
+    } else {
+        expected.unwrap_or(unified_res_ty)
+    };
+    if base_res_ty.core != TermId::ANY_TYPE
+        && base_res_ty.core != TermId::NEVER
+        && !is_optional_any(elab.pool(), base_res_ty.core)
+    {
+        if is_optional_any(elab.pool(), handled_res_ty.core)
+            && matches!(elab.pool().view(base_res_ty.core), TermData::Optional(_))
+        {
+            retype_optional_any_expr(elab, comp_e, base_res_ty, 0);
+        } else if handled_res_ty.core != TermId::NEVER
+            && handled_res_ty.core != base_res_ty.core
+            && !matches!(elab.pool().view(comp_ty.core), TermData::Computation { .. })
+        {
+            let (coerced_comp, _) =
+                coerce_to_expected_wrapper(elab, comp_e, handled_res_ty, Some(base_res_ty), range);
+            comp_e = coerced_comp;
+        }
+        for (gi, ai, raw_body_e, body_ty, arm_range, arm_span) in capturing_arm_bodies {
+            let (coerced_e, coerced_ty) =
+                coerce_to_expected_wrapper(elab, raw_body_e, body_ty, Some(base_res_ty), arm_range);
+            if coerced_ty.core != TermId::NEVER
+                && (coerced_ty.core != TermId::VOID || base_res_ty.core == TermId::VOID)
+            {
+                unify_expected(elab, coerced_ty, base_res_ty, arm_span)?;
+            }
+            groups[gi].arms[ai].body = coerced_e;
         }
     }
 
@@ -7603,11 +7811,6 @@ fn elaborate_effect_handle_expr(
         })
         .collect();
 
-    let base_res_ty = if handled_res_ty.core != TermId::ANY_TYPE {
-        handled_res_ty
-    } else {
-        expected.unwrap_or(handled_res_ty)
-    };
     let final_ty = if !remaining_ops.is_empty() {
         let rem_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = remaining_ops
             .iter()
@@ -10314,8 +10517,9 @@ fn elaborate_call_expr(
                         }
                         let mut selected_subst_args: Option<SmallVec<[TermId; 8]>> = None;
                         if let ImplSelection::Selected(ref s) = sel
-                            && !fcu_tyres::is_impl_overridable_for_subject(
-                                elab.pt.fcu,
+                            && !fcu_tyres::is_impl_overridable_for_subject_driving(
+                                elab.pt,
+                                Some(exec),
                                 trait_decl,
                                 subj_ty,
                                 s.impl_decl,
@@ -11516,8 +11720,9 @@ fn elaborate_call_expr(
                                         // method when `search_ty` is still symbolic/rigid; fall
                                         // through to the trait member so monomorphization
                                         // dispatches to the most-specific specialization!
-                                        if !fcu_tyres::is_impl_overridable_for_subject(
-                                            elab.pt.fcu,
+                                        if !fcu_tyres::is_impl_overridable_for_subject_driving(
+                                            elab.pt,
+                                            Some(exec),
                                             trait_decl,
                                             search_ty,
                                             s.impl_decl,

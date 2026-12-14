@@ -175,6 +175,146 @@ pub fn contains_symbolic_param(pool: &semantic_pool::SemanticPool, root: TermId)
     rec(pool, root, 0)
 }
 
+fn count_concrete_nodes(pool: &semantic_pool::SemanticPool, term: TermId, depth: u32) -> u32 {
+    if depth > 16 || term == TermId::ANY_TYPE {
+        return 0;
+    }
+    match pool.view(term) {
+        TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. } => 0,
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => {
+            1 + args
+                .into_iter()
+                .map(|a| count_concrete_nodes(pool, a, depth + 1))
+                .sum::<u32>()
+        }
+        TermData::Pointer(i)
+        | TermData::Optional(i)
+        | TermData::Lift(i)
+        | TermData::PureFunction(i)
+        | TermData::UnsafeFunction(i)
+        | TermData::ComptimeFunction(i)
+        | TermData::AbiFunction { inner: i, .. }
+        | TermData::NormalFormFunction { inner: i, .. } => {
+            1 + count_concrete_nodes(pool, i, depth + 1)
+        }
+        TermData::Tuple(es) => {
+            1 + es
+                .into_iter()
+                .map(|e| count_concrete_nodes(pool, e, depth + 1))
+                .sum::<u32>()
+        }
+        TermData::Record(fs) => {
+            1 + fs
+                .into_iter()
+                .map(|(_, t)| count_concrete_nodes(pool, t, depth + 1))
+                .sum::<u32>()
+        }
+        TermData::ErrorResult { errors, result } => {
+            1 + count_concrete_nodes(pool, result, depth + 1)
+                + errors
+                    .into_iter()
+                    .map(|e| count_concrete_nodes(pool, e, depth + 1))
+                    .sum::<u32>()
+        }
+        TermData::Function { params, result } => {
+            1 + count_concrete_nodes(pool, result, depth + 1)
+                + params
+                    .into_iter()
+                    .map(|p| count_concrete_nodes(pool, p.ty, depth + 1))
+                    .sum::<u32>()
+        }
+        _ => 1,
+    }
+}
+
+fn terms_may_unify_ignoring_binders(
+    pool: &semantic_pool::SemanticPool,
+    a: TermId,
+    b: TermId,
+    depth: u32,
+) -> bool {
+    if depth > 16 || a == b || a == TermId::ANY_TYPE || b == TermId::ANY_TYPE {
+        return true;
+    }
+    match (pool.view(a), pool.view(b)) {
+        (TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. }, _)
+        | (_, TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. }) => true,
+        (TermData::Nominal { decl: d1, args: a1 }, TermData::Nominal { decl: d2, args: a2 }) => {
+            d1 == d2
+                && a1.len() == a2.len()
+                && a1
+                    .into_iter()
+                    .zip(a2)
+                    .all(|(x, y)| terms_may_unify_ignoring_binders(pool, x, y, depth + 1))
+        }
+        (
+            TermData::NormalForm {
+                head: h1, args: a1, ..
+            },
+            TermData::NormalForm {
+                head: h2, args: a2, ..
+            },
+        ) => {
+            h1 == h2
+                && a1.len() == a2.len()
+                && a1
+                    .into_iter()
+                    .zip(a2)
+                    .all(|(x, y)| terms_may_unify_ignoring_binders(pool, x, y, depth + 1))
+        }
+        (TermData::Pointer(x), TermData::Pointer(y))
+        | (TermData::Optional(x), TermData::Optional(y))
+        | (TermData::Lift(x), TermData::Lift(y)) => {
+            terms_may_unify_ignoring_binders(pool, x, y, depth + 1)
+        }
+        (TermData::Tuple(xs), TermData::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .into_iter()
+                    .zip(ys)
+                    .all(|(x, y)| terms_may_unify_ignoring_binders(pool, x, y, depth + 1))
+        }
+        (TermData::Primitive(p1), TermData::Primitive(p2)) => p1 == p2,
+        _ => false,
+    }
+}
+
+/// Structural specificity score `(uniform_depth, concrete_nodes)` for ordering specialization
+/// candidates most-specific-first.
+pub fn term_specificity_score(pool: &semantic_pool::SemanticPool, head: TermId) -> (u32, u32) {
+    let mut budget = Budget::default();
+    let depth = compute_structural_precision(pool, head, &mut budget)
+        .map(|p| p.depth)
+        .unwrap_or(0);
+    (depth, count_concrete_nodes(pool, head, 0))
+}
+
+fn check_impl_overridable_in_bucket(
+    fcu: &fcu::Fcu,
+    subject: TermId,
+    impl_decl: DeclId,
+    hdr: &fcu::ImplHeaderData,
+    bucket: &[DeclId],
+) -> bool {
+    let my_score = term_specificity_score(&fcu.pool, hdr.subject);
+    for &other in bucket {
+        if other == impl_decl {
+            continue;
+        }
+        if let Some(other_hdr) = fcu.decls.impls.get(other.0)
+            && other_hdr.named_impl.is_none()
+            && other_hdr.phase == hdr.phase
+            && terms_may_unify_ignoring_binders(&fcu.pool, other_hdr.subject, subject, 0)
+            && term_specificity_score(&fcu.pool, other_hdr.subject) > my_score
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` iff `impl_decl` selected for an uninstantiated generic `subject` can still be
 /// overridden by a more specific specialization upon monomorphization
 /// (`docs/traits/implementation-resolution.md:65` — *"比当前适用者更精确的候选仍未决时，不能提交当前候选"*).
@@ -200,26 +340,59 @@ pub fn is_impl_overridable_for_subject(
     // Check if any more-specific specialization exists in the same head bucket.
     let head = type_head_key_of_term(&fcu.pool, hdr.subject);
     if head.kind != fcu::TypeHeadKind::Any {
-        let mut budget = Budget::default();
-        let Ok(my_prec) = compute_structural_precision(&fcu.pool, hdr.subject, &mut budget) else {
-            return false;
-        };
         let mut bucket = fcu.impl_index.lookup_bucket(trait_decl, head);
         bucket.extend(fcu.hir.syntactic_impl_candidates(trait_decl, head));
-        for other in bucket {
-            if other == impl_decl {
-                continue;
-            }
-            if let Some(other_hdr) = fcu.decls.impls.get(other.0)
-                && other_hdr.named_impl.is_none()
-                && other_hdr.phase == hdr.phase
-                && let Ok(other_prec) =
-                    compute_structural_precision(&fcu.pool, other_hdr.subject, &mut budget)
-                && other_prec.depth > my_prec.depth
-            {
-                return true;
+        bucket.sort();
+        bucket.dedup();
+        return check_impl_overridable_in_bucket(fcu, subject, impl_decl, hdr, &bucket);
+    }
+    false
+}
+
+/// Demand-driven variant of [`is_impl_overridable_for_subject`] that ensures all syntactic
+/// sibling impl headers in `(trait_decl, head)` are elaborated before testing specificity,
+/// so declaration order (e.g. `impl OutTy for Wrap<u64>` written after `fn bad(w: Wrap<T>)`)
+/// can never hide a specialization override (Issue 0138).
+pub fn is_impl_overridable_for_subject_driving<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    trait_decl: DeclId,
+    subject: TermId,
+    impl_decl: DeclId,
+) -> bool {
+    if !contains_symbolic_param(&pt.fcu.pool, subject) {
+        return false;
+    }
+    let hdr = match exec {
+        Some(ex) => match pt.ensure_impl_header(impl_decl, ex) {
+            Ok(h) => *h,
+            Err(_) => return false,
+        },
+        None => match pt.fcu.decls.impls.get(impl_decl.0).copied() {
+            Some(h) => h,
+            None => return false,
+        },
+    };
+    if hdr.named_impl.is_some() {
+        return false;
+    }
+    if matches!(pt.fcu.pool.view(hdr.subject), TermData::Bound { .. }) {
+        return true;
+    }
+    let head = type_head_key_of_term(&pt.fcu.pool, hdr.subject);
+    if head.kind != fcu::TypeHeadKind::Any {
+        let mut bucket = pt.fcu.impl_index.lookup_bucket(trait_decl, head);
+        bucket.extend(pt.fcu.hir.syntactic_impl_candidates(trait_decl, head));
+        bucket.sort();
+        bucket.dedup();
+        if let Some(ex) = exec {
+            for &other in &bucket {
+                if other != impl_decl && pt.fcu.decls.impls.get(other.0).is_none() {
+                    let _ = pt.ensure_impl_header(other, ex);
+                }
             }
         }
+        return check_impl_overridable_in_bucket(pt.fcu, subject, impl_decl, &hdr, &bucket);
     }
     false
 }
@@ -286,8 +459,9 @@ fn project_associated_inner<E: UnitExecutor>(
             // never prematurely reduce an associated type using an overridable blanket/generic
             // impl while `subject` is still symbolic/rigid — preserve the residual projection
             // until monomorphization!
-            if is_impl_overridable_for_subject(
-                pt.fcu,
+            if is_impl_overridable_for_subject_driving(
+                pt,
+                exec,
                 query.trait_id,
                 query.subject.core,
                 selected.impl_decl,

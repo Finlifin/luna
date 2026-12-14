@@ -318,7 +318,10 @@ where
         }
     }
 
-    pub fn swap(*self, a: usize, b: usize) -> bool {
+    pub fn swap(*self, a: usize, b: usize) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return false while a >= len or b >= len;
         return true while a == b or Type.size_of(T) == 0usize;

@@ -384,6 +384,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
 {
     deliver_alloc<alloc>(push_utf8_codepoint_alloc(out, cp))
 }

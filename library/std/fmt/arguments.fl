@@ -103,7 +103,17 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
     output.write_str(tail)
 }
 
-pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
+pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes
+        modify(output)
+            and read(.external)
+            and write(.external)
+            and kill(output)
+            and kill(.external)
+            and system(),
+{
     write_fmt_tuple(output, format, varargs)
 }
 
@@ -169,6 +179,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
+    outcomes
+        modify(target, A.as(Allocator).alloc_state_view(a))
+            and read(.external)
+            and write(.external)
+            and kill(target.buffer())
+            and kill(.external)
+            and system(),
 {
     write_fmt_tuple(target, format, varargs)
 }
@@ -178,6 +195,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
+    outcomes
+        modify(target, A.as(Allocator).alloc_state_view(a))
+            and read(.external)
+            and write(.external)
+            and kill(target.buffer())
+            and kill(.external)
+            and system(),
 {
     deliver_alloc<a>(write_fmt_tuple(target, format, varargs))
 }

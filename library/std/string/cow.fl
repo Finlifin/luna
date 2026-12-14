@@ -91,8 +91,14 @@ where
         self.raw_addr.*
     }
 
-    pub fn ptr(*self) -> &self.buffer() *u8 {
-        unsafe { builtin.mem.raw_ptr(u8, self.raw_addr.*) }
+    pub unsafe fn ptr(*self) -> &self.buffer() *u8 {
+        builtin.mem.raw_ptr(u8, self.raw_addr.*)
+    }
+
+    pub fn as_bytes(*self) -> &self.buffer() Slice<u8> {
+        let len = self.raw_len.*;
+        return Slice<u8>.empty() while len == 0;
+        unsafe { Slice<u8>.from_raw_parts(self.raw_addr.*, len) }
     }
 
     pub fn as_str(*self) -> &self.buffer() str {

@@ -1697,7 +1697,10 @@ pub fn main() {
     let (n, out) = run_case(
         "alias_kill_without_separated_e7302",
         r#"use std.prelude.*;
-pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize {
+pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize
+where
+    outcomes modify(a, b) and read(.heap) and write(.heap) and kill(b.buffer()) and kill(.heap) and system(),
+{
     let sl = a.as_slice();
     b.push(99i32)! { _ => std.process.abort() };
     sl.len()
@@ -1712,7 +1715,8 @@ pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize {
         r#"use std.prelude.*;
 pub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize
 where
-    requires:disjoint separated(a, b)
+    requires:disjoint separated(a, b),
+    outcomes modify(a, b) and read(.heap) and write(.heap) and kill(b.buffer()) and kill(.heap) and system(),
 {
     let sl = a.as_slice();
     b.push(99i32)! { _ => std.process.abort() };
@@ -1816,7 +1820,10 @@ pub fn bad_moves(cond: bool) {
         "subfield_alias_kill_e7302",
         r#"use std.prelude.*;
 struct Wrap { v: Vec<i32> }
-pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize {
+pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize
+where
+    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),
+{
     let sl = w.v.as_slice();
     v.push(99i32)! { _ => std.process.abort() };
     sl.len()
@@ -1835,7 +1842,8 @@ pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize {
 struct Wrap { v: Vec<i32> }
 pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize
 where
-    requires:disjoint separated(w, v)
+    requires:disjoint separated(w, v),
+    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),
 {
     let sl = w.v.as_slice();
     v.push(99i32)! { _ => std.process.abort() };
@@ -1860,7 +1868,8 @@ pub fn main() {
 struct Wrap { v: Vec<i32> }
 pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize
 where
-    requires:disjoint separated(w, v)
+    requires:disjoint separated(w, v),
+    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),
 {
     let sl = w.v.as_slice();
     v.push(99i32)! { _ => std.process.abort() };

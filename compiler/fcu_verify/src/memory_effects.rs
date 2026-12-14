@@ -5785,10 +5785,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // captured inside `computation` cannot outlive enclosing handler frames!
                 let frame_nid = state.alloc_handler_frame_node(expr);
                 let pre_comp_node_count = state.nodes.len() as u32;
+                let pre_comp_state = state.clone();
                 self.active_handler_frames.push(frame_nid);
                 self.effect_comp_borrowed.push(FxHashSet::default());
                 self.effect_comp_dep_sets.push(DepSet::new());
                 let mut res = self.eval_expr(state, computation);
+                let comp_diverged = state.diverged;
+                if comp_diverged {
+                    res.clear();
+                }
                 self.active_handler_frames.pop();
                 let comp_borrowed = self.effect_comp_borrowed.pop().unwrap_or_default();
                 let raw_comp_deps = self.effect_comp_dep_sets.pop().unwrap_or_default();
@@ -5802,11 +5807,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
 
-                // Issue 0043 Defect C & Issue 0095: propagate external reachability dependencies
-                // AND every active enclosing effect-handler frame onto `catch k: builtin.Continuation`
-                // in `Capturing` handler arms, and fold resulting dependencies into outer variables
-                // (`saved = k`) and the `EffectHandle` return value (`res`) so escaped continuations
-                // cannot outlive dead stack locals or destroyed enclosing handler frames!
+                // Issue 0043 Defect C, Issue 0095 & Issue 0135: propagate external reachability
+                // dependencies AND every active enclosing effect-handler frame onto
+                // `catch k: builtin.Continuation` in `Capturing` handler arms, fold resulting
+                // dependencies into outer variables (`saved = k`) and the `EffectHandle` return
+                // value (`res`), and soundly join all reachable normal exit states so a diverging
+                // `computation` (e.g. `runtime_abort()`) NEVER leaves `state.diverged = true` when
+                // a `Capturing` handler arm catches the effect and returns normally!
                 if has_capturing {
                     let mut comp_deps = DepSet::new();
                     for dep in &raw_comp_deps {
@@ -5846,6 +5853,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             },
                         );
                     }
+                    let arm_base_state = if comp_diverged {
+                        let mut s = pre_comp_state;
+                        s.join_from(state);
+                        s.diverged = false;
+                        s
+                    } else {
+                        let mut s = state.clone();
+                        s.diverged = false;
+                        s
+                    };
+                    let mut joined_exit: Option<TwoGraphState> = if !comp_diverged {
+                        Some(state.clone())
+                    } else {
+                        None
+                    };
                     let param_and_env = ((self.body.header.param_count as usize)
                         + (self.body.header.env_param_count as usize))
                         .min(self.body.locals.len());
@@ -5854,7 +5876,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             continue;
                         }
                         for arm in h.arms() {
-                            let mut arm_state = state.clone();
+                            let mut arm_state = arm_base_state.clone();
                             arm_state.diverged = false;
                             arm_state.push_scope();
                             let mut arm_param_bindings: SmallVec<[(LocalIdx, u32); 4]> =
@@ -5890,7 +5912,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 self.eval_expr(&mut arm_state, arm.guard);
                             }
                             let arm_ret_deps = self.eval_expr(&mut arm_state, arm.body);
-                            if !arm_state.diverged {
+                            let arm_diverged = arm_state.diverged;
+                            if !arm_diverged {
                                 union_deps(&mut res, &arm_ret_deps);
                             }
                             for (loc_idx, after_deps) in arm_state.local_deps.iter().enumerate() {
@@ -5909,7 +5932,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                             self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
+                            if !arm_diverged {
+                                if let Some(ref mut acc) = joined_exit {
+                                    acc.join_from(&arm_state);
+                                } else {
+                                    joined_exit = Some(arm_state);
+                                }
+                            }
                         }
+                    }
+                    if let Some(mut final_state) = joined_exit {
+                        final_state.diverged = false;
+                        *state = final_state;
+                    } else {
+                        state.diverged = true;
                     }
                 }
 
@@ -9643,12 +9679,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     notes,
                 );
             }
-            // Issue 0126: an unannotated public/interface function overwriting a `Drop`-owning
-            // or `enum` parameter through a pointer (`pb.* = Box.new(...)`, `p.* = v`) drops
-            // and invalidates views into that parameter, which signature-only callers cannot
-            // infer without an explicit `outcomes kill(...)` clause.
-            let write_kills = self.write_ptr_param_kills.clone();
-            for actual in write_kills {
+            // Issue 0126 & Issue 0142: an unannotated public/interface function that invalidates
+            // (`kill`) a parameter or its interior buffer — whether via direct pointer overwrite
+            // (`pb.* = Box.new(...)`, `p.* = v`) OR via calling a mutating method (`v.push(...)`,
+            // `s.push_str(...)`, `m.insert(...)`) — MUST declare an explicit `outcomes kill(...)`
+            // clause, because signature-only callers cannot infer `kill` from an unannotated
+            // public signature.
+            let mut param_kills: SmallVec<[FootprintEntry; 4]> = self
+                .output
+                .footprint
+                .iter()
+                .filter(|fp| {
+                    fp.kind == FootprintKind::Kill && fp.root_kind == FootprintRootKind::Param
+                })
+                .cloned()
+                .collect();
+            for wk in &self.write_ptr_param_kills {
+                if !param_kills.contains(wk) {
+                    param_kills.push(wk.clone());
+                }
+            }
+            for actual in param_kills {
                 let fp_text = self.format_footprint_entry(&actual);
                 let site = self
                     .footprint_sites
@@ -9672,7 +9723,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     None,
                     code,
                     format!(
-                        "undeclared resource invalidation `{fp_text}` across public/interface boundary: overwriting an owned resource through a pointer parameter must be declared in `outcomes`"
+                        "undeclared resource invalidation `{fp_text}` across public/interface boundary: killing or reallocating a parameter resource must be declared in `outcomes`"
                     ),
                     notes,
                 );

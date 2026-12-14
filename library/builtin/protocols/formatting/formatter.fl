@@ -556,6 +556,13 @@ where
     ) -> &self *Self
     where
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.fmt)
+                and kill(.external)
+                and system(),
     {
         if self.has_err.* {
             return self;
@@ -677,6 +684,13 @@ where
     ) -> &self *Self
     where
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.fmt)
+                and kill(.external)
+                and system(),
     {
         if self.has_err.* {
             return self;
@@ -779,6 +793,13 @@ where
     ) -> &self *Self
     where
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.fmt)
+                and kill(.external)
+                and system(),
     {
         if self.has_err.* {
             return self;
@@ -887,6 +908,13 @@ where
     ) -> &self *Self
     where
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.fmt)
+                and kill(.external)
+                and system(),
     {
         if self.has_err.* {
             return self;

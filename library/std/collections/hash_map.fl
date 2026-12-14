@@ -1120,7 +1120,17 @@ where
         deliver_alloc<alloc>(self.try_or_insert_with(f))
     }
 
-    pub fn and_modify(self, f: %c fn(*V) -> void) -> &self Self where c: Type.vars.Closure {
+    pub fn and_modify(self, f: %c fn(*V) -> void) -> &self Self
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.buffer())
+                and kill(.external)
+                and system(),
+    {
         self match {
             .occupied(entry) => {
                 var e = entry;

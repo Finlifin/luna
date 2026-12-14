@@ -3423,10 +3423,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
             for idx in 0..unit.ops.len() {
                 let id = IirId::from_usize(idx);
-                if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
+                let view = unit.inst_view(id);
+                if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER
+                    && !matches!(
+                        view,
+                        Some(
+                            IirInstView::Break(_)
+                                | IirInstView::Continue(_)
+                                | IirInstView::Return(_)
+                                | IirInstView::Block { .. }
+                                | IirInstView::If { .. }
+                                | IirInstView::Match { .. }
+                                | IirInstView::Loop { .. }
+                                | IirInstView::UnsafeScope(_)
+                                | IirInstView::CleanupScope { .. }
+                                | IirInstView::Discard(_)
+                        )
+                    )
+                {
                     may_trap = true;
                 }
-                match unit.inst_view(id) {
+                match view {
                     Some(
                         IirInstView::RuntimeCheck { .. }
                         | IirInstView::AbortOom
@@ -3463,9 +3480,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             IntegerOp::DivideTrunc
                             | IntegerOp::WrappingDivideTrunc
                             | IntegerOp::RemainderTrunc,
+                        right,
                         ..
                     }) => {
-                        may_trap = true;
+                        let rhs_ty = unwrap_value_term(self.fcu, unit.tys[right.index()].core);
+                        let is_unsigned = matches!(
+                            self.fcu.pool.view(rhs_ty),
+                            TermData::Primitive(
+                                semantic_pool::Primitive::U8
+                                    | semantic_pool::Primitive::U16
+                                    | semantic_pool::Primitive::U32
+                                    | semantic_pool::Primitive::U64
+                                    | semantic_pool::Primitive::U128
+                                    | semantic_pool::Primitive::Usize
+                            )
+                        );
+                        let provably_safe_divisor = match unit.inst_view(right) {
+                            Some(IirInstView::LitU64(v)) => {
+                                v != 0 && (is_unsigned || v != u64::MAX)
+                            }
+                            Some(IirInstView::LitI64(v)) => v != 0 && (is_unsigned || v != -1),
+                            _ => false,
+                        };
+                        if !provably_safe_divisor {
+                            may_trap = true;
+                        }
                     }
                     Some(IirInstView::Intrinsic { variant, .. }) => {
                         let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");

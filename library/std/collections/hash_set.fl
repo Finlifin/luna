@@ -80,6 +80,10 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity_and_hasher(capacity, hash_builder))
     }
 
+    pub spec fn buffer(*self) -> MemoryView {
+        self.raw_map.buffer()
+    }
+
     pub fn hasher(*self) -> &self *S = self.raw_map.hasher();
 
     pub fn len(*self) -> usize = self.raw_map.len();
@@ -88,15 +92,36 @@ where
 
     pub fn is_empty(*self) -> bool = self.raw_map.is_empty();
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         self.raw_map.clear();
     }
 
-    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.raw_map.try_reserve(additional)
     }
 
-    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 }
@@ -111,18 +136,46 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_insert(*self, value: T) -> !AllocErr bool {
+    pub fn try_insert(*self, value: T) -> !AllocErr bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(self.buffer())
+                and kill(.external)
+                and system(),
+    {
         let prev = self.raw_map.try_insert(value, ())!;
         prev.is_none()
     }
 
-    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool {
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(self.buffer())
+                and kill(.external)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(value))
     }
 
-    pub fn remove(*self, value: T) -> bool = self.raw_map.remove(value).is_some();
+    pub fn remove(*self, value: T) -> bool
+    where
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+    {
+        self.raw_map.remove(value).is_some()
+    }
 
-    pub fn remove_ref(*self, value: *T) -> bool = self.raw_map.remove_ref(value).is_some();
+    pub fn remove_ref(*self, value: *T) -> bool
+    where
+        outcomes modify(self, value) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+    {
+        self.raw_map.remove_ref(value).is_some()
+    }
 
     pub fn contains_ref(*self, value: *T) -> bool = self.raw_map.contains_key_ref(value);
 

@@ -799,17 +799,47 @@ where
 
     pub fn get_program(*self) -> &self.program.buffer() str = self.program.as_str();
 
-    pub fn try_arg(*self, arg: str) -> !AllocErr &self *Self {
+    pub fn try_arg(*self, arg: str) -> !AllocErr &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(arg)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.args.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let owned = String<.A = A, .allocator = alloc>.try_from_str(arg)!;
         self.args.try_push(owned)!;
         self
     }
 
-    pub fn arg(*self, arg: str) -> !DecideAllocErr(alloc) &self *Self {
+    pub fn arg(*self, arg: str) -> !DecideAllocErr(alloc) &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(arg)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.args.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_arg(arg))
     }
 
-    pub fn try_args(*self, args: Slice<str>) -> !AllocErr &self *Self {
+    pub fn try_args(*self, args: Slice<str>) -> !AllocErr &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args'cell)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.args.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let n = args.len();
         for i in 0usize..n {
             let s = args[i].*;
@@ -819,7 +849,17 @@ where
         self
     }
 
-    pub fn args(*self, args: Slice<str>) -> !DecideAllocErr(alloc) &self *Self {
+    pub fn args(*self, args: Slice<str>) -> !DecideAllocErr(alloc) &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args'cell)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.args.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_args(args))
     }
 
@@ -853,28 +893,71 @@ where
         deliver_alloc<alloc>(self.try_current_dir(dir))
     }
 
-    pub fn try_env(*self, key: str, val: str) -> !AllocErr &self *Self {
+    pub fn try_env(*self, key: str, val: str) -> !AllocErr &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(key, val)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.envs.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let k = String<.A = A, .allocator = alloc>.try_from_str(key)!;
         let v = String<.A = A, .allocator = alloc>.try_from_str(val)!;
         self.envs.try_push(EnvMutation<.A = A, .allocator = alloc> { key: k, value: v })!;
         self
     }
 
-    pub fn env(*self, key: str, val: str) -> !DecideAllocErr(alloc) &self *Self {
+    pub fn env(*self, key: str, val: str) -> !DecideAllocErr(alloc) &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(key, val)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.envs.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_env(key, val))
     }
 
-    pub fn try_env_remove(*self, key: str) -> !AllocErr &self *Self {
+    pub fn try_env_remove(*self, key: str) -> !AllocErr &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(key)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.envs.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let k = String<.A = A, .allocator = alloc>.try_from_str(key)!;
         self.envs.try_push(EnvMutation<.A = A, .allocator = alloc> { key: k, value: null })!;
         self
     }
 
-    pub fn env_remove(*self, key: str) -> !DecideAllocErr(alloc) &self *Self {
+    pub fn env_remove(*self, key: str) -> !DecideAllocErr(alloc) &self *Self
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(key)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.envs.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_env_remove(key))
     }
 
-    pub fn env_clear(*self) -> &self *Self {
+    pub fn env_clear(*self) -> &self *Self
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.envs.buffer()) and kill(.heap) and system(),
+    {
         self.envs.clear();
         self.env_cleared.* = true;
         self

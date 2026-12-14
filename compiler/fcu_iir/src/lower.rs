@@ -45,7 +45,7 @@ use crate::mono::{
 };
 use crate::unit::{
     AffineParamDisposition, BehaviorAttributes, CleanupActionKind, EnvDeliverySource,
-    FunctionLinkAttrs, IirEnvParam, IirId, IirLocalMeta, IirOp, IirParam, IirUnit,
+    FunctionLinkAttrs, IirEnvParam, IirId, IirInstView, IirLocalMeta, IirOp, IirParam, IirUnit,
     LoweredCleanupSite, PointerParamAttrs, RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan,
     ScalarCmpOp, SummaryCleanupSite, convert_bit_selection, decode_callsite_behaviors,
     decode_cleanup_plan, decode_param_contracts, encode_iir_bit_selections, is_flow_check_elided,
@@ -7444,22 +7444,51 @@ impl<'a> UnitLowerer<'a> {
                 ty
             };
             let callee_idx = self.register_callee(callee_key);
+            let mut guard_prep: SmallVec<[IirId; 8]> = SmallVec::new();
+            let mut final_args = args;
+            if self.body.header.safety() != Some(body_ir::SafetyLevel::Verified)
+                && self.body.header.safety() != Some(body_ir::SafetyLevel::Unsafe)
+                && self.unsafe_depth == 0
+                && !is_flow_check_elided(self.flow_elisions, call_expr_id.0)
+            {
+                self.emit_callee_precondition_guards(
+                    callee_key,
+                    &ct_mask,
+                    &mut final_args,
+                    &mut guard_prep,
+                    span,
+                );
+            }
             let extra_idx = self.unit.extra.len() as u32;
-            self.unit
-                .extra
-                .extend_from_slice(&[args.len() as u32, env_args.len() as u32, cs_idx]);
-            for a in args {
+            self.unit.extra.extend_from_slice(&[
+                final_args.len() as u32,
+                env_args.len() as u32,
+                cs_idx,
+            ]);
+            for a in final_args {
                 self.unit.extra.push(a.0);
             }
             for e in env_args {
                 self.unit.extra.push(e.0);
             }
-            Ok(self.unit.push_inst(
+            let call_inst = self.unit.push_inst(
                 IirOp::CallDirect,
                 pack2(callee_idx, extra_idx),
                 call_ty,
                 span,
-            ))
+            );
+            if guard_prep.is_empty() {
+                Ok(call_inst)
+            } else {
+                let blk_extra = self.unit.extra.len() as u32;
+                self.unit.extra.push(guard_prep.len() as u32);
+                for s in guard_prep {
+                    self.unit.extra.push(s.0);
+                }
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::Block, pack2(call_inst.0, blk_extra), call_ty, span))
+            }
         } else {
             let callee_iir = self.lower_expr(callee_expr)?;
             let extra_idx = self.unit.extra.len() as u32;
@@ -7511,6 +7540,765 @@ impl<'a> UnitLowerer<'a> {
         Ok(self
             .unit
             .push_inst(op, pack2(lowered.len() as u32, extra_idx), ty, span))
+    }
+
+    /// Issue 0140 (`docs/program-verification/safety.md:71-75`,
+    /// `docs/resource-management/contracts-and-verification.md:62`):
+    /// Emit `IirOp::RuntimeCheck` guards at non-`verified` safe call sites for executable
+    /// runtime `requires` preconditions declared on the callee, binding call arguments into
+    /// temporaries once so side effects are preserved and constant-folding statically true
+    /// predicates (e.g. `count_up_invariant(7i32)`) to zero overhead.
+    fn emit_callee_precondition_guards(
+        &mut self,
+        callee_key: MonoKey,
+        ct_mask: &[bool],
+        args: &mut SmallVec<[IirId; 8]>,
+        guard_prep: &mut SmallVec<[IirId; 8]>,
+        span: SourceRange,
+    ) {
+        let body_handle = self.fcu.decls.bodies.get(callee_key.decl.0);
+        if !body_handle.is_live() {
+            return;
+        }
+        let Some(callee_body_arc) = self.fcu.body_store.get(body_handle) else {
+            return;
+        };
+        let callee_body = (*callee_body_arc).as_ref();
+        let preconds: SmallVec<[ExprId; 4]> = callee_body
+            .contracts
+            .preconditions_slice(callee_body.extra)
+            .iter()
+            .collect();
+        if preconds.is_empty() {
+            return;
+        }
+        let param_count = (callee_body.header.param_count as usize).min(callee_body.locals.len());
+        let mut param_to_arg: SmallVec<[Option<usize>; 8]> = SmallVec::with_capacity(param_count);
+        let mut rt_idx = 0usize;
+        for i in 0..param_count {
+            let loc = callee_body.locals[i];
+            let is_ct = ct_mask.get(i).copied().unwrap_or(false)
+                || loc.flags.contains(LocalFlags::COMPTIME_REF)
+                || loc.flags.contains(LocalFlags::ENV_PARAM)
+                || self.is_comptime_erased_type(loc.ty.core);
+            if is_ct {
+                param_to_arg.push(None);
+            } else if rt_idx < args.len() {
+                param_to_arg.push(Some(rt_idx));
+                rt_idx += 1;
+            } else {
+                param_to_arg.push(None);
+            }
+        }
+        let callee_type_args: SmallVec<[TermId; 8]> = self
+            .fcu
+            .pool
+            .term_slice(callee_key.type_args)
+            .iter()
+            .copied()
+            .collect();
+
+        // Dry-run check: only materialize argument temps if at least one precondition is a pure
+        // executable runtime boolean expression that does not statically fold to `true`.
+        let mut exec_preconds: SmallVec<[ExprId; 4]> = SmallVec::new();
+        for &pre in &preconds {
+            if self.is_executable_callee_precond(callee_body, pre, &param_to_arg, 0) {
+                if self.const_eval_callee_precond_bool(callee_body, pre, &param_to_arg, args, 0)
+                    == Some(true)
+                {
+                    continue;
+                }
+                exec_preconds.push(pre);
+            }
+        }
+        if exec_preconds.is_empty() {
+            return;
+        }
+
+        // Bind every non-literal argument into a temp local once to preserve left-to-right
+        // single evaluation before running precondition checks and passing to `CallDirect`.
+        let mut arg_refs: SmallVec<[IirId; 8]> = SmallVec::with_capacity(args.len());
+        let mut bound_locals: SmallVec<[Option<LocalIdx>; 8]> = SmallVec::with_capacity(args.len());
+        for &a in args.iter() {
+            let is_pure_lit = matches!(
+                self.unit.inst_view(a),
+                Some(
+                    IirInstView::LitBool(_)
+                        | IirInstView::LitChar(_)
+                        | IirInstView::LitI64(_)
+                        | IirInstView::LitU64(_)
+                )
+            );
+            if is_pure_lit {
+                arg_refs.push(a);
+                bound_locals.push(None);
+            } else {
+                let a_ty = self.unit.tys[a.index()];
+                let tmp = self.alloc_temp_local(a_ty);
+                let let_id = self.unit.push_inst(
+                    IirOp::Let,
+                    pack2(tmp.0, a.0),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                guard_prep.push(let_id);
+                let loc_id = self.unit.push_inst(IirOp::Local, tmp.0 as u64, a_ty, span);
+                arg_refs.push(loc_id);
+                bound_locals.push(Some(tmp));
+            }
+        }
+
+        let mut checks_emitted = 0usize;
+        for pre in exec_preconds {
+            if let Some(cond) = self.lower_callee_precond_expr(
+                callee_body,
+                pre,
+                &param_to_arg,
+                &arg_refs,
+                &bound_locals,
+                &callee_type_args,
+                span,
+                0,
+            ) {
+                if self.unit.tys[cond.index()].core == TermId::BOOL {
+                    if self.unit.ops[cond.index()].0 == IirOp::LitBool as u8
+                        && self.unit.data[cond.index()] != 0
+                    {
+                        continue;
+                    }
+                    let chk = self.unit.push_inst(
+                        IirOp::RuntimeCheck,
+                        cond.0 as u64,
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    guard_prep.push(chk);
+                    checks_emitted += 1;
+                }
+            }
+        }
+
+        if checks_emitted == 0 {
+            guard_prep.clear();
+            return;
+        }
+        // Pass fresh `IirOp::Local(tmp)` reads to `CallDirect` so arguments are not re-evaluated.
+        for (i, slot) in bound_locals.iter().enumerate() {
+            if let Some(tmp) = *slot {
+                let tmp_ty = self.unit.locals[tmp.index()].ty;
+                args[i] = self
+                    .unit
+                    .push_inst(IirOp::Local, tmp.0 as u64, tmp_ty, span);
+            }
+        }
+    }
+
+    fn is_executable_callee_precond(
+        &self,
+        callee_body: BodyIrRef<'_>,
+        expr: ExprId,
+        param_to_arg: &[Option<usize>],
+        depth: u32,
+    ) -> bool {
+        if depth > 24 || expr.is_none() || expr.index() >= callee_body.node_count() {
+            return false;
+        }
+        match callee_body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => {
+                self.is_executable_callee_precond(callee_body, condition, param_to_arg, depth + 1)
+            }
+            ExprView::Local(l) => param_to_arg.get(l.index()).copied().flatten().is_some(),
+            ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_) => true,
+            ExprView::IntNeg(e) | ExprView::Not(e) | ExprView::ReadPtr(e) => {
+                self.is_executable_callee_precond(callee_body, e, param_to_arg, depth + 1)
+            }
+            ExprView::UnaryConv { operand, .. } => {
+                self.is_executable_callee_precond(callee_body, operand, param_to_arg, depth + 1)
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right) => {
+                self.is_executable_callee_precond(callee_body, left, param_to_arg, depth + 1)
+                    && self.is_executable_callee_precond(
+                        callee_body,
+                        right,
+                        param_to_arg,
+                        depth + 1,
+                    )
+            }
+            ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. } => {
+                self.is_executable_callee_precond(callee_body, value, param_to_arg, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn const_eval_callee_precond_int(
+        &self,
+        callee_body: BodyIrRef<'_>,
+        expr: ExprId,
+        param_to_arg: &[Option<usize>],
+        args: &[IirId],
+        depth: u32,
+    ) -> Option<(i128, bool)> {
+        if depth > 24 || expr.is_none() || expr.index() >= callee_body.node_count() {
+            return None;
+        }
+        let is_unsigned = |t: TermId| {
+            matches!(
+                self.fcu.pool.view(t),
+                TermData::Primitive(
+                    semantic_pool::Primitive::U8
+                        | semantic_pool::Primitive::U16
+                        | semantic_pool::Primitive::U32
+                        | semantic_pool::Primitive::U64
+                        | semantic_pool::Primitive::U128
+                        | semantic_pool::Primitive::Usize
+                )
+            )
+        };
+        match callee_body.expr_view(expr) {
+            ExprView::LitI64(v) => Some((i128::from(v), false)),
+            ExprView::LitU64(v) => Some((i128::from(v), true)),
+            ExprView::IntNeg(e) => {
+                let (v, u) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    e,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                if u { None } else { Some((-v, false)) }
+            }
+            ExprView::Local(l) => {
+                let arg_i = param_to_arg.get(l.index()).copied().flatten()?;
+                let a = *args.get(arg_i)?;
+                let a_ty = self.unit.tys[a.index()].core;
+                match self.unit.inst_view(a)? {
+                    IirInstView::LitI64(v) => Some((i128::from(v), is_unsigned(a_ty))),
+                    IirInstView::LitU64(v) => Some((i128::from(v), true)),
+                    _ => None,
+                }
+            }
+            ExprView::IntBinary { op, left, right } => {
+                let (lv, lu) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    left,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, ru) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    right,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let u = lu || ru;
+                match op {
+                    body_ir::IntegerOp::Add | body_ir::IntegerOp::WrappingAdd => {
+                        Some((lv.checked_add(rv)?, u))
+                    }
+                    body_ir::IntegerOp::Subtract | body_ir::IntegerOp::WrappingSubtract => {
+                        Some((lv.checked_sub(rv)?, u))
+                    }
+                    body_ir::IntegerOp::Multiply | body_ir::IntegerOp::WrappingMultiply => {
+                        Some((lv.checked_mul(rv)?, u))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn const_eval_callee_precond_bool(
+        &self,
+        callee_body: BodyIrRef<'_>,
+        expr: ExprId,
+        param_to_arg: &[Option<usize>],
+        args: &[IirId],
+        depth: u32,
+    ) -> Option<bool> {
+        if depth > 24 || expr.is_none() || expr.index() >= callee_body.node_count() {
+            return None;
+        }
+        match callee_body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => self.const_eval_callee_precond_bool(
+                callee_body,
+                condition,
+                param_to_arg,
+                args,
+                depth + 1,
+            ),
+            ExprView::LitBool(b) => Some(b),
+            ExprView::Local(l) => {
+                let arg_i = param_to_arg.get(l.index()).copied().flatten()?;
+                let a = *args.get(arg_i)?;
+                match self.unit.inst_view(a)? {
+                    IirInstView::LitBool(b) => Some(b),
+                    _ => None,
+                }
+            }
+            ExprView::Not(e) => Some(!self.const_eval_callee_precond_bool(
+                callee_body,
+                e,
+                param_to_arg,
+                args,
+                depth + 1,
+            )?),
+            ExprView::And(l, r) => {
+                let lv = self.const_eval_callee_precond_bool(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                if !lv {
+                    return Some(false);
+                }
+                self.const_eval_callee_precond_bool(callee_body, r, param_to_arg, args, depth + 1)
+            }
+            ExprView::Or(l, r) => {
+                let lv = self.const_eval_callee_precond_bool(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                if lv {
+                    return Some(true);
+                }
+                self.const_eval_callee_precond_bool(callee_body, r, param_to_arg, args, depth + 1)
+            }
+            ExprView::ScalarEq(l, r) => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                Some(lv == rv)
+            }
+            ExprView::ScalarLt(l, r) => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                Some(lv < rv)
+            }
+            ExprView::ScalarLe(l, r) => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                Some(lv <= rv)
+            }
+            ExprView::ScalarGt(l, r) => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                Some(lv > rv)
+            }
+            ExprView::ScalarGe(l, r) => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                Some(lv >= rv)
+            }
+            ExprView::IntBinary { op, left, right } => {
+                let (lv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    left,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                let (rv, _) = self.const_eval_callee_precond_int(
+                    callee_body,
+                    right,
+                    param_to_arg,
+                    args,
+                    depth + 1,
+                )?;
+                match op {
+                    body_ir::IntegerOp::Equal => Some(lv == rv),
+                    body_ir::IntegerOp::NotEqual => Some(lv != rv),
+                    body_ir::IntegerOp::Less => Some(lv < rv),
+                    body_ir::IntegerOp::LessEqual => Some(lv <= rv),
+                    body_ir::IntegerOp::Greater => Some(lv > rv),
+                    body_ir::IntegerOp::GreaterEqual => Some(lv >= rv),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_callee_precond_expr(
+        &mut self,
+        callee_body: BodyIrRef<'_>,
+        expr: ExprId,
+        param_to_arg: &[Option<usize>],
+        arg_refs: &[IirId],
+        bound_locals: &[Option<LocalIdx>],
+        callee_type_args: &[TermId],
+        span: SourceRange,
+        depth: u32,
+    ) -> Option<IirId> {
+        if depth > 24 || expr.is_none() || expr.index() >= callee_body.node_count() {
+            return None;
+        }
+        let subst_callee_ty = |this: &Self, raw: TermId| -> TermId {
+            let t = if callee_type_args.is_empty() {
+                raw
+            } else {
+                let t1 = subst_term(&this.fcu.pool, this.tid, raw, 1, callee_type_args);
+                subst_term(&this.fcu.pool, this.tid, t1, 0, callee_type_args)
+            };
+            this.subst_term_concrete(t)
+        };
+        let ty = TypeRef::from_closed(subst_callee_ty(self, callee_body.ty(expr).core));
+        match callee_body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => self.lower_callee_precond_expr(
+                callee_body,
+                condition,
+                param_to_arg,
+                arg_refs,
+                bound_locals,
+                callee_type_args,
+                span,
+                depth + 1,
+            ),
+            ExprView::Local(l) => {
+                let arg_i = param_to_arg.get(l.index()).copied().flatten()?;
+                if let Some(tmp) = bound_locals.get(arg_i).copied().flatten() {
+                    let tmp_ty = self.unit.locals[tmp.index()].ty;
+                    Some(
+                        self.unit
+                            .push_inst(IirOp::Local, tmp.0 as u64, tmp_ty, span),
+                    )
+                } else {
+                    arg_refs.get(arg_i).copied()
+                }
+            }
+            ExprView::LitBool(b) => Some(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),
+            ExprView::LitChar(c) => Some(self.unit.push_inst(IirOp::LitChar, c as u64, ty, span)),
+            ExprView::LitI64(v) => Some(self.unit.push_inst(IirOp::LitI64, v as u64, ty, span)),
+            ExprView::LitU64(v) => Some(self.unit.push_inst(IirOp::LitU64, v, ty, span)),
+            ExprView::IntNeg(e) => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    e,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(self.unit.push_inst(IirOp::IntNeg, v.0 as u64, ty, span))
+            }
+            ExprView::Not(e) => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    e,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(self.unit.push_inst(IirOp::Not, v.0 as u64, ty, span))
+            }
+            ExprView::ReadPtr(e) => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    e,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(self.unit.push_inst(IirOp::ReadPtr, v.0 as u64, ty, span))
+            }
+            ExprView::UnaryConv { op, operand } => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    operand,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(
+                    self.unit
+                        .push_inst(IirOp::UnaryConv, pack_sub(op as u8, v.0), ty, span),
+                )
+            }
+            ExprView::And(l, r) => {
+                let lv = self.lower_callee_precond_expr(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let rv = self.lower_callee_precond_expr(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(self.unit.push_inst(IirOp::And, pack2(lv.0, rv.0), ty, span))
+            }
+            ExprView::Or(l, r) => {
+                let lv = self.lower_callee_precond_expr(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let rv = self.lower_callee_precond_expr(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(self.unit.push_inst(IirOp::Or, pack2(lv.0, rv.0), ty, span))
+            }
+            ExprView::IntBinary { op, left, right } => {
+                let lv = self.lower_callee_precond_expr(
+                    callee_body,
+                    left,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let rv = self.lower_callee_precond_expr(
+                    callee_body,
+                    right,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit.extra.extend_from_slice(&[lv.0, rv.0]);
+                Some(
+                    self.unit
+                        .push_inst(IirOp::IntBinary, pack_sub(op as u8, extra_idx), ty, span),
+                )
+            }
+            ExprView::ScalarEq(l, r)
+            | ExprView::ScalarLt(l, r)
+            | ExprView::ScalarLe(l, r)
+            | ExprView::ScalarGt(l, r)
+            | ExprView::ScalarGe(l, r) => {
+                let cmp = match callee_body.expr_view(expr) {
+                    ExprView::ScalarEq(..) => ScalarCmpOp::Eq,
+                    ExprView::ScalarLt(..) => ScalarCmpOp::Lt,
+                    ExprView::ScalarLe(..) => ScalarCmpOp::Le,
+                    ExprView::ScalarGt(..) => ScalarCmpOp::Gt,
+                    _ => ScalarCmpOp::Ge,
+                };
+                let lv = self.lower_callee_precond_expr(
+                    callee_body,
+                    l,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let rv = self.lower_callee_precond_expr(
+                    callee_body,
+                    r,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit.extra.extend_from_slice(&[lv.0, rv.0]);
+                Some(self.unit.push_inst(
+                    IirOp::ScalarCmp,
+                    pack_sub(cmp as u8, extra_idx),
+                    ty,
+                    span,
+                ))
+            }
+            ExprView::Field {
+                value,
+                declaration,
+                index,
+            } => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    value,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit.extra.extend_from_slice(&[declaration.0, index]);
+                Some(
+                    self.unit
+                        .push_inst(IirOp::Field, pack2(v.0, extra_idx), ty, span),
+                )
+            }
+            ExprView::AnonField { value, index, .. } => {
+                let v = self.lower_callee_precond_expr(
+                    callee_body,
+                    value,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(
+                    self.unit
+                        .push_inst(IirOp::AnonField, pack2(v.0, index), ty, span),
+                )
+            }
+            ExprView::PtrField {
+                pointer,
+                declaration,
+                index,
+            } => {
+                let p = self.lower_callee_precond_expr(
+                    callee_body,
+                    pointer,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit.extra.extend_from_slice(&[declaration.0, index]);
+                Some(
+                    self.unit
+                        .push_inst(IirOp::PtrField, pack2(p.0, extra_idx), ty, span),
+                )
+            }
+            ExprView::PtrAnonField { pointer, index, .. } => {
+                let p = self.lower_callee_precond_expr(
+                    callee_body,
+                    pointer,
+                    param_to_arg,
+                    arg_refs,
+                    bound_locals,
+                    callee_type_args,
+                    span,
+                    depth + 1,
+                )?;
+                Some(
+                    self.unit
+                        .push_inst(IirOp::PtrAnonField, pack2(p.0, index), ty, span),
+                )
+            }
+            _ => None,
+        }
     }
 
     fn lower_cmp(

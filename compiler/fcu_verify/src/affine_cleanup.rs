@@ -2821,47 +2821,63 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
 
+                let dp_diverged = state.diverged;
+
                 // Phase 2: evaluate handled computation.
                 if has_non_dp && !state.diverged {
                     self.mark_live_drops_across_unwind(state);
                 }
-                let pre_comp_state = state.clone();
+                let mut pre_comp_state = state.clone();
                 if !state.diverged {
                     self.check_expr(state, computation);
                 }
+                let comp_diverged = state.diverged;
 
-                // Phase 3 (Issue 0034 DP34-C & Issue 0068): pop this handler's DP frame, verify
-                // installed `Linear` `DirectPassing` slots were consumed on non-diverging exit,
-                // and restore shadowed slots.
+                // Phase 3 (Issue 0034 DP34-C & Issue 0068): pop this handler's DP frame, record
+                // any unconsumed `Linear` `DirectPassing` slots (enforced below whenever any exit
+                // path from `EffectHandle` returns normally), and restore shadowed slots on both
+                // `state` and `pre_comp_state`.
                 let installed_dp_slots = self
                     .active_dp_handler_frames
                     .pop()
                     .map(|(_, slots)| slots)
                     .unwrap_or_default();
+                let mut unconsumed_linear_dp: SmallVec<[(fcu::DeclId, ExprId); 2]> =
+                    SmallVec::new();
                 for (op_decl, prev, is_lin, install_site) in installed_dp_slots.into_iter().rev() {
                     if is_lin
-                        && !state.diverged
                         && !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. }))
                     {
-                        let op_name = self.decl_short_name(op_decl);
-                        self.emit_error(
-                            install_site,
-                            diag_code::LINEAR_NOT_CONSUMED,
-                            format!(
-                                "`Linear` direct_passing effect `{op_name}` must be consumed exactly once before handler exit"
-                            ),
-                        );
+                        unconsumed_linear_dp.push((op_decl, install_site));
                     }
-                    state.restore_dp_slot(op_decl, prev);
+                    state.restore_dp_slot(op_decl, prev.clone());
+                    pre_comp_state.restore_dp_slot(op_decl, prev);
                 }
 
-                // Phase 4 (Issue 0048 & 0043A): check repeatable handlers (`Direct`, `Capturing`,
-                // `Async`). Every arm may execute 0, 1, or N times, so moving an outer non-Copy
-                // local without reinitializing it is rejected with `E7406`.
-                let base_state = if state.diverged {
-                    pre_comp_state
+                if dp_diverged {
+                    state.diverged = true;
+                    return None;
+                }
+
+                // Phase 4 (Issue 0048, 0043A & 0135): check repeatable handlers (`Direct`,
+                // `Capturing`, `Async`). Every arm may execute 0, 1, or N times, so moving an
+                // outer non-Copy local without reinitializing it is rejected with `E7406`.
+                // For `Capturing` handlers, soundly join EVERY reachable normal exit state
+                // (`computation` if `!comp_diverged`, plus every non-diverging `Capturing` arm)
+                // so a diverging `computation` (e.g. `runtime_abort()`) NEVER leaves
+                // `state.diverged = true` and disables subsequent `E7401`/`E7409` or `Drop` glue!
+                let base_state = if comp_diverged {
+                    let mut joined_base = pre_comp_state;
+                    self.join_flow_states(&mut joined_base, state, expr);
+                    joined_base.diverged = false;
+                    joined_base
                 } else {
                     state.clone()
+                };
+                let mut joined_exit: Option<FlowState> = if !comp_diverged {
+                    Some(state.clone())
+                } else {
+                    None
                 };
                 for h in handlers.iter() {
                     if h.abi == body_ir::EffectAbi::DirectPassing {
@@ -2924,7 +2940,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .map(|(_, _, rep)| rep)
                                 .unwrap_or_default()
                         };
-                        if !arm_state.diverged {
+                        let arm_diverged = arm_state.diverged;
+                        if !arm_diverged {
                             self.verify_handler_arm_moves(
                                 &pre_arm_locals,
                                 &arm_state.locals,
@@ -2933,6 +2950,31 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             );
                         }
                         self.exit_top_scope(&mut arm_state, arm.body);
+                        if h.abi == body_ir::EffectAbi::Capturing && !arm_diverged {
+                            if let Some(ref mut acc) = joined_exit {
+                                self.join_flow_states(acc, &arm_state, expr);
+                            } else {
+                                joined_exit = Some(arm_state);
+                            }
+                        }
+                    }
+                }
+                if let Some(mut final_state) = joined_exit {
+                    final_state.diverged = false;
+                    *state = final_state;
+                } else {
+                    state.diverged = true;
+                }
+                if !state.diverged {
+                    for (op_decl, install_site) in unconsumed_linear_dp {
+                        let op_name = self.decl_short_name(op_decl);
+                        self.emit_error(
+                            install_site,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            format!(
+                                "`Linear` direct_passing effect `{op_name}` must be consumed exactly once before handler exit"
+                            ),
+                        );
                     }
                 }
                 None

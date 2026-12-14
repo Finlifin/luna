@@ -143,6 +143,13 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.lock)
+                and kill(.external)
+                and system(),
     {
         let lock_ptr = self.lock.*;
         f(lock_ptr.data)
@@ -352,6 +359,13 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.lock)
+                and kill(.external)
+                and system(),
     {
         let lock_ptr = self.lock.*;
         f(lock_ptr.data)
@@ -436,6 +450,13 @@ impl Condvar {
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(guard.lock)
+                and kill(.external)
+                and system(),
     {
         var cur = guard;
         while cond(cur.as_ptr()) {
@@ -629,6 +650,13 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.value)
+                and kill(.external)
+                and system(),
     {
         self.get() match {
             p? => f(p),
@@ -803,6 +831,13 @@ where
     where
         R: Type,
         u: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(self.once)
+                and kill(.external)
+                and system(),
     {
         f(self.force())
     }

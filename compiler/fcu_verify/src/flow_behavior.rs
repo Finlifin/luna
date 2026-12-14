@@ -7,10 +7,11 @@ use body_ir::{
     BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalFlags, LocalIdx, PatId,
     PatView, PredicateKind, PredicateRole,
 };
+use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     AnalUnit, ContractBoundary, DeclId, DeclSigData, DiagId, FileId, MemoryEffect, OptDeclId,
     PerThread, PurityTier, SafetyLevel, Severity, SourceSpan, StackBoundKind, SymId, TermId,
-    VerifyFlags,
+    VerifyFlags, VerifyKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
@@ -18,9 +19,9 @@ use smallvec::SmallVec;
 
 use crate::affine_cleanup::AffineCleanupOutput;
 use crate::arith_prover::{
-    ArithEnv, ArithVal, Bound, EvalMode, Interval, LinExpr, eval_bool_predicate, eval_expr_arith,
-    extract_decreases_measures, primitive_int_domain, prove_lex_strict_decrease,
-    prove_measures_well_founded, refine_env_with_expr,
+    ArithEnv, ArithVal, Bound, EvalMode, Interval, LinExpr, eval_bool_predicate,
+    eval_bool_predicate_mapped, eval_expr_arith, extract_decreases_measures, primitive_int_domain,
+    prove_lex_strict_decrease, prove_measures_well_founded, refine_env_with_expr,
 };
 use crate::codec::{
     CleanupAction, FlowElisionBitset, SummaryDraft, TextRegionEntry, TextRegionKind, diag_code,
@@ -41,6 +42,10 @@ const LOOP_SNAP_BASE: u32 = 0x4000_0000;
 
 /// Stride between nested loop snapshot namespaces.
 const LOOP_SNAP_STRIDE: u32 = 256;
+
+/// Base synthetic `LocalIdx` reserved for binding callee parameters during call-site `requires`
+/// precondition verification (`Issue 0140`).
+const CALLEE_PARAM_BASE: u32 = 0x6000_0000;
 
 /// Issue a root-stack cleanup plan only when the function receives its
 /// caller's execution context and every destructor is a whole-value,
@@ -1087,12 +1092,55 @@ fn inspect_loop_header(
     }
 }
 
+fn flatten_and_conjuncts(body: BodyIrRef<'_>, expr: ExprId, out: &mut Vec<ExprId>) {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return;
+    }
+    match body.expr_view(expr) {
+        ExprView::And(l, r) => {
+            flatten_and_conjuncts(body, l, out);
+            flatten_and_conjuncts(body, r, out);
+        }
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
+            if statements.is_empty() && result.is_some() =>
+        {
+            flatten_and_conjuncts(body, result, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+fn is_non_runtime_precondition(body: BodyIrRef<'_>, expr: ExprId) -> bool {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return false;
+    }
+    match body.expr_view(expr) {
+        ExprView::MemSeparated(_, _)
+        | ExprView::TypeEqual(_, _)
+        | ExprView::ImplicitQuery { .. }
+        | ExprView::TypeHasField { .. }
+        | ExprView::TypeKind { .. }
+        | ExprView::TypeQualified { .. } => true,
+        ExprView::Not(inner) => is_non_runtime_precondition(body, inner),
+        ExprView::And(l, r) | ExprView::Or(l, r) => {
+            is_non_runtime_precondition(body, l) && is_non_runtime_precondition(body, r)
+        }
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
+            if statements.is_empty() && result.is_some() =>
+        {
+            is_non_runtime_precondition(body, result)
+        }
+        _ => false,
+    }
+}
+
 struct FlowBehaviorChecker<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
     file: FileId,
     safety_level: SafetyLevel,
     body: BodyIrRef<'a>,
+    provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
@@ -1418,6 +1466,169 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
         }
         expr
+    }
+
+    /// Issue 0140: verify callee runtime `requires` preconditions at direct call sites
+    /// (`docs/program-verification/safety.md:71-75`).
+    ///
+    /// - Statically false preconditions (`Some(false)`) emit `E7504` in BOTH `verified` and `safe`
+    ///   callers (and clear `NO_TRAP_OR_UNWIND`).
+    /// - Unproven preconditions (`None`) emit `E7504` in `verified` callers and clear
+    ///   `NO_TRAP_OR_UNWIND` in `safe` callers (which rely on runtime precondition guards).
+    fn check_callee_preconditions(
+        &mut self,
+        env: &ArithEnv,
+        call_expr: ExprId,
+        callee_decl: DeclId,
+        arg_exprs: &[ExprId],
+    ) {
+        if self.in_probe || env.is_unreachable() {
+            return;
+        }
+        if callee_decl == self.body.header.decl {
+            self.check_callee_body_preconditions(env, call_expr, callee_decl, self.body, arg_exprs);
+            return;
+        }
+        let contract = self.provider.resolve_contract(self.pt, callee_decl);
+        let has_contract_pre = contract.is_some_and(|c| !c.preconditions.is_empty());
+        let has_live_body = self.pt.fcu.decls.bodies.get(callee_decl.0).is_live();
+        if !has_contract_pre && !has_live_body {
+            return;
+        }
+        match self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(callee_decl))
+        {
+            Ok(Some(callee_body_arc)) => {
+                self.check_callee_body_preconditions(
+                    env,
+                    call_expr,
+                    callee_decl,
+                    (*callee_body_arc).as_ref(),
+                    arg_exprs,
+                );
+            }
+            Ok(None) | Err(_) => {
+                if !has_contract_pre {
+                    return;
+                }
+                let pre_count = contract
+                    .map(|c| self.pt.fcu.pool.extra_slice(c.preconditions).len())
+                    .unwrap_or(0);
+                let sep_count = self
+                    .provider
+                    .resolve_decl_sig(self.pt, callee_decl)
+                    .map(|s| {
+                        SignatureGuarantee::decode(
+                            self.pt.fcu.pool.extra_slice(s.result_guarantees),
+                        )
+                        .filter(|g| matches!(g, SignatureGuarantee::Separated(..)))
+                        .count()
+                    })
+                    .unwrap_or(0);
+                if pre_count > sep_count {
+                    self.clears_no_trap = true;
+                    if self.safety_level == SafetyLevel::Verified {
+                        let callee_name = self
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(callee_decl)
+                            .map(|m| self.pt.fcu.pool.sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
+                        self.emit_error(
+                            call_expr,
+                            diag_code::UNPROVEN_PREDICATE,
+                            format!(
+                                "verified function cannot statically prove callee precondition (`requires`) for `{callee_name}`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_callee_body_preconditions(
+        &mut self,
+        env: &ArithEnv,
+        call_expr: ExprId,
+        callee_decl: DeclId,
+        callee_body: BodyIrRef<'_>,
+        arg_exprs: &[ExprId],
+    ) {
+        if callee_body.contracts.preconditions.is_empty() {
+            return;
+        }
+        let mut conjuncts = Vec::new();
+        for pre in callee_body
+            .contracts
+            .preconditions_slice(callee_body.extra)
+            .iter()
+        {
+            flatten_and_conjuncts(callee_body, pre, &mut conjuncts);
+        }
+        conjuncts.retain(|&c| !is_non_runtime_precondition(callee_body, c));
+        if conjuncts.is_empty() {
+            return;
+        }
+
+        let mut eval_env = env.clone();
+        let callee_param_count =
+            (callee_body.header.param_count as usize).min(callee_body.locals.len());
+        for i in 0..callee_param_count {
+            let synth_loc = LocalIdx(CALLEE_PARAM_BASE + i as u32);
+            if let Some(dom) = primitive_int_domain(self.pt.fcu, callee_body.locals[i].ty.core) {
+                eval_env.seed_local_type(synth_loc, dom);
+            }
+            if let Some(&arg_e) = arg_exprs.get(i) {
+                let arg_val =
+                    eval_expr_arith(self.pt.fcu, self.body, env, arg_e, EvalMode::RuntimeChecked);
+                eval_env.assign_val(synth_loc, &arg_val);
+            }
+        }
+
+        let callee_name = self
+            .pt
+            .fcu
+            .decls
+            .meta(callee_decl)
+            .map(|m| self.pt.fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
+
+        for conj in conjuncts {
+            match eval_bool_predicate_mapped(
+                self.pt.fcu,
+                callee_body,
+                &eval_env,
+                conj,
+                CALLEE_PARAM_BASE,
+            ) {
+                Some(true) => {}
+                Some(false) => {
+                    self.clears_no_trap = true;
+                    self.emit_error(
+                        call_expr,
+                        diag_code::UNPROVEN_PREDICATE,
+                        format!(
+                            "call to `{callee_name}` statically violates callee precondition (`requires`)"
+                        ),
+                    );
+                }
+                None => {
+                    self.clears_no_trap = true;
+                    if self.safety_level == SafetyLevel::Verified {
+                        self.emit_error(
+                            call_expr,
+                            diag_code::UNPROVEN_PREDICATE,
+                            format!(
+                                "verified function cannot statically prove callee precondition (`requires`) for `{callee_name}`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Check whether a direct self-recursive call satisfies the function's `decreases` measure
@@ -2528,8 +2739,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
-                let is_self_call =
-                    extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl);
+                let callee_decl = extract_direct_callee_decl(self.body, callee);
+                let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
                 let mut arg_exprs = Vec::with_capacity(arguments.len());
@@ -2543,6 +2754,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
                 if is_self_call {
                     self.check_direct_self_call(env, &arg_exprs);
+                }
+                if let Some(cdecl) = callee_decl {
+                    self.check_callee_preconditions(env, expr, cdecl, &arg_exprs);
                 }
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
@@ -2564,8 +2778,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::CallSimple { callee, arguments } => {
-                let is_self_call =
-                    extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl);
+                let callee_decl = extract_direct_callee_decl(self.body, callee);
+                let is_self_call = callee_decl == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
                 let mut arg_exprs = Vec::with_capacity(arguments.len());
@@ -2576,6 +2790,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
                 if is_self_call {
                     self.check_direct_self_call(env, &arg_exprs);
+                }
+                if let Some(cdecl) = callee_decl {
+                    self.check_callee_preconditions(env, expr, cdecl, &arg_exprs);
                 }
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
@@ -3310,6 +3527,7 @@ pub fn verify_flow_and_certify_summary(
         file,
         safety_level,
         body,
+        provider,
         oracle,
         flow_elisions: FlowElisionBitset::new(),
         has_unbounded_loop: false,

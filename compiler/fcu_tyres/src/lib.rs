@@ -38,7 +38,8 @@ pub mod unify;
 
 pub use associated::{
     AssocQuery, AssocResolution, contains_symbolic_param, is_impl_overridable_for_subject,
-    normalize_associated_types, project_associated_type, project_associated_value,
+    is_impl_overridable_for_subject_driving, normalize_associated_types, project_associated_type,
+    project_associated_value, term_specificity_score,
 };
 pub use calls::{
     ArgPassing, CallArg, CallArgKind, CallParamSpec, CallRoutingPlan, CallScheme, ClauseParamKind,

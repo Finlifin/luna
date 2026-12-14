@@ -665,6 +665,9 @@ pub trait VerifyBodyProvider: Sync {
         if body.header.flags.contains(BodyFlags::TRANSPARENT_BODY) {
             return false;
         }
+        if !body.contracts.preconditions.is_empty() || !body.contracts.postconditions.is_empty() {
+            return false;
+        }
         if body.header.phase() != Some(body_ir::FunctionPhase::Runtime) {
             return false;
         }
@@ -1535,19 +1538,14 @@ pub fn extract_direct_callee_decl(body: BodyIrRef<'_>, callee: ExprId) -> Option
     }
 }
 
-/// Lightweight O(|nodes|) scan of all direct `DeclId` callees referenced in `body`.
-/// Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
+/// Lightweight O(|nodes|) scan of all direct `DeclId` callees and function-value references
+/// in `body`. Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
 pub fn collect_direct_callees(body: BodyIrRef<'_>) -> Vec<DeclId> {
     let mut callees = Vec::new();
     for i in 0..body.node_count() {
         let id = ExprId::new(i as u32);
-        match body.expr_view(id) {
-            ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
-                if let Some(decl) = extract_direct_callee_decl(body, callee) {
-                    callees.push(decl);
-                }
-            }
-            _ => {}
+        if let Some(decl) = extract_direct_callee_decl(body, id) {
+            callees.push(decl);
         }
     }
     callees.sort_unstable();

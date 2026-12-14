@@ -1003,6 +1003,19 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
+        outcomes
+            modify(
+                self,
+                next_thread_id_seq'cell,
+                park_tls_init_state'cell,
+                park_tls_key'cell,
+                A.as(Allocator).alloc_state_view(alloc),
+            )
+                and read(.external)
+                and write(.external)
+                and kill(self.children.buffer())
+                and kill(.external)
+                and system(),
     {
         let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
         let block = alloc.allocate(layout)!;

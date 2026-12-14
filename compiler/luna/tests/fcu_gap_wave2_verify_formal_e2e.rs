@@ -430,7 +430,7 @@ where
 }
 
 verified fn safe_div_branch(a: i32, b: i32) -> i32 {
-    if b == 0i32 {
+    if b == 0i32 or b == -1i32 {
         return 0i32;
     }
     a / b

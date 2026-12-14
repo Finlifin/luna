@@ -1696,111 +1696,7 @@ impl FcuElabExecutor {
             }
         }
 
-        // Elaborate return `&r T` reachability targets into `BodyContracts::result_reachability`,
-        // and `requires` / `ensures` / `decreases` / `outcomes` contracts under `IN_SPEC` mode
-        // so `spec fn` calls (`read`, `write`, `separated`, etc.) are valid in contracts while
-        // forbidden in ordinary runtime bodies.
-        let prev_spec_modal = elab.modal;
-        elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
-        if let Some(ret_expr) = fn_sig.return_ty {
-            let reach_targets = collect_return_reachability_targets(&file, ret_expr);
-            if !reach_targets.is_empty() {
-                let mut entries = Vec::with_capacity(reach_targets.len());
-                for (target_expr, target_span) in reach_targets {
-                    if let Ok((view, _)) = elaborate_expr(self, &mut elab, &file, target_expr, None)
-                    {
-                        entries.push(ReachabilityEntry {
-                            view,
-                            source: UnitElab::to_range(target_span),
-                        });
-                    }
-                }
-                if !entries.is_empty() {
-                    elab.body.set_result_reachability(&entries);
-                }
-            }
-        }
-
-        // Elaborate `requires` / `ensures` / `decreases` / `outcomes` contracts into `BodyIr`.
-        let mut pre_exprs = Vec::new();
-        let mut post_exprs = Vec::new();
-        let mut dec_exprs = Vec::new();
-        for c in &fn_sig.clause_constraints {
-            match &c.kind {
-                OwnedClauseConstraintKind::Requires(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
-                        pre_exprs.push(ir);
-                    }
-                }
-                OwnedClauseConstraintKind::Ensures(e) => {
-                    // Bind named return value (`-> result: T`) into scope while elaborating `ensures`.
-                    elab.locals.push_scope();
-                    if let Some(ref ret_name) = fn_sig.return_bind {
-                        let rsym = elab.intern_sym(ret_name);
-                        let _ = elab.alloc_local(
-                            TypeRef::from_closed(inst_ret_ty),
-                            crate::locals::LocalSlotFlags::IMMUTABLE,
-                            fn_sig.return_binding_local.unwrap_or(u32::MAX),
-                            OptSymId::some(rsym),
-                        );
-                    }
-                    if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
-                        post_exprs.push(ir);
-                    }
-                    elab.locals.pop_scope();
-                }
-                OwnedClauseConstraintKind::Decreases(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
-                        dec_exprs.push(ir);
-                    }
-                }
-                OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
-                        elab.body
-                            .set_outcomes_unconditional(ir, UnitElab::to_range(c.span));
-                    }
-                }
-                OwnedClauseConstraintKind::OutcomeCases(cases) => {
-                    let mut compact = Vec::with_capacity(cases.len());
-                    for oc in cases {
-                        let cond = match oc.condition {
-                            Some(ce) => elaborate_expr(self, &mut elab, &file, ce, None)
-                                .map_or(ExprId::NONE, |(id, _)| id),
-                            None => ExprId::NONE,
-                        };
-                        if let Ok((eff, _)) =
-                            elaborate_expr(self, &mut elab, &file, oc.effect, None)
-                        {
-                            let label = oc
-                                .label
-                                .as_deref()
-                                .map(|l| elab.intern_sym(l))
-                                .map_or(OptSymId::NONE, OptSymId::some);
-                            compact.push(CompactOutcomeCase {
-                                label,
-                                condition: cond,
-                                effect: eff,
-                                source: UnitElab::to_range(oc.span),
-                            });
-                        }
-                    }
-                    if !compact.is_empty() {
-                        elab.body
-                            .set_outcomes_conditional(compact, UnitElab::to_range(c.span));
-                    }
-                }
-            }
-        }
-        elab.modal = prev_spec_modal;
-        if !pre_exprs.is_empty() {
-            elab.body.set_preconditions(&pre_exprs);
-        }
-        if !post_exprs.is_empty() {
-            elab.body.set_postconditions(&post_exprs);
-        }
-        if !dec_exprs.is_empty() {
-            elab.body.set_decreases(&dec_exprs);
-        }
+        self.elaborate_fn_contracts(&mut elab, &file, fn_sig, TypeRef::from_closed(inst_ret_ty));
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
         if let Some(first_diag) = elab.had_body_error {
@@ -3204,22 +3100,7 @@ impl FcuElabExecutor {
         };
         elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
 
-        if !fn_sig.clause_constraints.is_empty() {
-            let prev_spec_modal = elab.modal;
-            elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
-            let mut pre_exprs = Vec::new();
-            for c in &fn_sig.clause_constraints {
-                if let OwnedClauseConstraintKind::Requires(e) = &c.kind
-                    && let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None)
-                {
-                    pre_exprs.push(ir);
-                }
-            }
-            elab.modal = prev_spec_modal;
-            if !pre_exprs.is_empty() {
-                elab.body.set_preconditions(&pre_exprs);
-            }
-        }
+        self.elaborate_fn_contracts(&mut elab, &file, fn_sig, TypeRef::new(inst_ret_ty, ret_env));
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
         if let Some(first_diag) = elab.had_body_error {
@@ -3231,6 +3112,118 @@ impl FcuElabExecutor {
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         let body_ir = Arc::new(elab.body.finish(root_expr));
         Ok(Some(body_ir))
+    }
+
+    /// Elaborate return `&r T` reachability targets and `requires` / `ensures` / `decreases` /
+    /// `outcomes` contracts into `elab.body` under `UnitModalFlags::IN_SPEC` mode.
+    ///
+    /// Shared by both `elaborate_fn_body` (generic/monomorphic elaboration) and `specialize_body`
+    /// (concrete specialization) so `verify_specialized_body` sees the exact same declared
+    /// `outcomes`, `ensures`, `decreases`, `requires`, and `result_reachability` contracts.
+    pub(crate) fn elaborate_fn_contracts(
+        &self,
+        elab: &mut UnitElab<'_, '_, '_>,
+        file: &OwnedFileHir,
+        fn_sig: &crate::hir_repr::OwnedFnSig,
+        ret_ty: TypeRef,
+    ) {
+        let prev_spec_modal = elab.modal;
+        elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
+        if let Some(ret_expr) = fn_sig.return_ty {
+            let reach_targets = collect_return_reachability_targets(file, ret_expr);
+            if !reach_targets.is_empty() {
+                let mut entries = Vec::with_capacity(reach_targets.len());
+                for (target_expr, target_span) in reach_targets {
+                    if let Ok((view, _)) = elaborate_expr(self, elab, file, target_expr, None) {
+                        entries.push(ReachabilityEntry {
+                            view,
+                            source: UnitElab::to_range(target_span),
+                        });
+                    }
+                }
+                if !entries.is_empty() {
+                    elab.body.set_result_reachability(&entries);
+                }
+            }
+        }
+
+        let mut pre_exprs = Vec::new();
+        let mut post_exprs = Vec::new();
+        let mut dec_exprs = Vec::new();
+        for c in &fn_sig.clause_constraints {
+            match &c.kind {
+                OwnedClauseConstraintKind::Requires(e) => {
+                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
+                        pre_exprs.push(ir);
+                    }
+                }
+                OwnedClauseConstraintKind::Ensures(e) => {
+                    // Bind named return value (`-> result: T`) into scope while elaborating `ensures`.
+                    elab.locals.push_scope();
+                    if let Some(ref ret_name) = fn_sig.return_bind {
+                        let rsym = elab.intern_sym(ret_name);
+                        let _ = elab.alloc_local(
+                            ret_ty,
+                            crate::locals::LocalSlotFlags::IMMUTABLE,
+                            fn_sig.return_binding_local.unwrap_or(u32::MAX),
+                            OptSymId::some(rsym),
+                        );
+                    }
+                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
+                        post_exprs.push(ir);
+                    }
+                    elab.locals.pop_scope();
+                }
+                OwnedClauseConstraintKind::Decreases(e) => {
+                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
+                        dec_exprs.push(ir);
+                    }
+                }
+                OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
+                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
+                        elab.body
+                            .set_outcomes_unconditional(ir, UnitElab::to_range(c.span));
+                    }
+                }
+                OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                    let mut compact = Vec::with_capacity(cases.len());
+                    for oc in cases {
+                        let cond = match oc.condition {
+                            Some(ce) => elaborate_expr(self, elab, file, ce, None)
+                                .map_or(ExprId::NONE, |(id, _)| id),
+                            None => ExprId::NONE,
+                        };
+                        if let Ok((eff, _)) = elaborate_expr(self, elab, file, oc.effect, None) {
+                            let label = oc
+                                .label
+                                .as_deref()
+                                .map(|l| elab.intern_sym(l))
+                                .map_or(OptSymId::NONE, OptSymId::some);
+                            compact.push(CompactOutcomeCase {
+                                label,
+                                condition: cond,
+                                effect: eff,
+                                source: UnitElab::to_range(oc.span),
+                            });
+                        }
+                    }
+                    if !compact.is_empty() {
+                        elab.body
+                            .set_outcomes_conditional(compact, UnitElab::to_range(c.span));
+                    }
+                }
+            }
+        }
+        elab.modal = prev_spec_modal;
+        if !pre_exprs.is_empty() {
+            elab.body.set_preconditions(&pre_exprs);
+        }
+        if !post_exprs.is_empty() {
+            elab.body.set_postconditions(&post_exprs);
+        }
+        if !dec_exprs.is_empty() {
+            elab.body.set_decreases(&dec_exprs);
+        }
     }
 
     /// Verify a concrete specialized `BodyIr` and return its published `FnSummaryId`.

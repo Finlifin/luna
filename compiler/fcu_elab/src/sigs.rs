@@ -2845,6 +2845,39 @@ pub fn eval_type_expr(
                     }
                 }
             }
+            // Canonicalize `Self.Assoc` inside a `trait` declaration (`base_ty == Rigid(Trait)`)
+            // directly to `TermKey::AssociatedType` (avoiding `ensure_trait_header` cycles while
+            // ensuring trait method return types like `fn make(*self) -> Self.Out` retain their
+            // exact `AssociatedType` identity instead of degrading to wildcard `FieldType` — Issue 0138).
+            if trait_view_expr.is_none()
+                && let TermData::Rigid {
+                    decl: interface, ..
+                } = pool.view(base_ty)
+                && pt
+                    .fcu
+                    .decls
+                    .meta(interface)
+                    .is_some_and(|m| m.kind == DeclKind::Trait)
+            {
+                let member = (0..pt.fcu.decls.decl_count()).map(DeclId).find(|&m| {
+                    pt.fcu.decls.meta(m).is_some_and(|meta| {
+                        meta.parent.get() == Some(interface)
+                            && meta.name == sym
+                            && matches!(meta.kind, DeclKind::AssocType | DeclKind::AssocConst)
+                    })
+                });
+                if let Some(member) = member {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::AssociatedType {
+                            interface,
+                            member,
+                            subject: base_ty,
+                            args: &[],
+                        },
+                    ));
+                }
+            }
             if trait_view_expr.is_none()
                 && let TermData::Nominal {
                     decl: parent_decl,
@@ -5075,6 +5108,17 @@ fn normalize_associated_type_term(
     candidates.extend(pt.fcu.hir.syntactic_impl_candidates(interface, head_key));
     candidates.sort();
     candidates.dedup();
+    // Ensure headers and sort concrete-head candidates most-specific-first so specialized impls
+    // (`Wrap<u64>`) always win over generic ones (`Wrap<T>`) regardless of declaration order.
+    let mut scored: SmallVec<[(DeclId, (u32, u32)); 8]> = SmallVec::with_capacity(candidates.len());
+    for impl_decl in candidates {
+        if let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) {
+            let score = fcu_tyres::term_specificity_score(&pt.fcu.pool, hdr.subject);
+            scored.push((impl_decl, score));
+        }
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut candidates: SmallVec<[DeclId; 8]> = scored.into_iter().map(|(d, _)| d).collect();
     // Append blanket impls AFTER concrete head candidates so specialized impls always win first.
     if !fcu_tyres::contains_symbolic_param(&pt.fcu.pool, subj_inner) {
         for b in pt.fcu.impl_index.lookup_blankets(interface) {
@@ -5121,7 +5165,13 @@ fn normalize_associated_type_term(
         let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) else {
             continue;
         };
-        if fcu_tyres::is_impl_overridable_for_subject(pt.fcu, interface, subj_inner, impl_decl) {
+        if fcu_tyres::is_impl_overridable_for_subject_driving(
+            pt,
+            Some(exec),
+            interface,
+            subj_inner,
+            impl_decl,
+        ) {
             continue;
         }
         let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
@@ -5199,10 +5249,36 @@ pub(crate) fn normalize_assoc_field_type(
         let is_root = pt.fcu.modules.is_pkg_root(m);
         if is_root {
             for trait_id in pt.fcu.modules.exported_traits(m) {
-                for impl_decl in pt.fcu.impl_index.lookup_bucket(trait_id, head_key) {
+                let mut candidates = pt.fcu.impl_index.lookup_bucket(trait_id, head_key);
+                candidates.extend(pt.fcu.hir.syntactic_impl_candidates(trait_id, head_key));
+                candidates.sort();
+                candidates.dedup();
+                let mut scored: SmallVec<[(DeclId, (u32, u32)); 8]> =
+                    SmallVec::with_capacity(candidates.len());
+                for impl_decl in candidates {
+                    if let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) {
+                        let score = fcu_tyres::term_specificity_score(&pt.fcu.pool, hdr.subject);
+                        scored.push((impl_decl, score));
+                    }
+                }
+                scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (impl_decl, _) in scored {
                     let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) else {
                         continue;
                     };
+                    // Per Issue 0138 / `docs/traits/implementation-resolution.md:65`:
+                    // never prematurely reduce `Self.Out` (`FieldType`) via a parameterized
+                    // impl (`Wrap<T>`) that can be overridden by a more specific specialization
+                    // (`Wrap<u64>`) when `subj_inner` still contains symbolic type params!
+                    if fcu_tyres::is_impl_overridable_for_subject_driving(
+                        pt,
+                        Some(exec),
+                        trait_id,
+                        subj_inner,
+                        impl_decl,
+                    ) {
+                        continue;
+                    }
                     let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
                     if !match_impl_subject_pattern_sigs(
                         &pt.fcu.pool,
