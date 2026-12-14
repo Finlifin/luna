@@ -6,6 +6,7 @@
     (`?usize`) or `bool`, automatically adapting to the target's native vector
     width (`native_lanes(u8)`: 16 on SSE2/NEON, 32 on AVX2, 64 on AVX-512BW).
 -}
+use attrs.compilation.inline_always;
 use simd.backend.{has_pclmulqdq, native_lanes}
 use simd.mask.Mask;
 use simd.vec.{Simd, u8x16, u8x32, u8x64}
@@ -217,6 +218,7 @@ pub fn validate_utf8(bytes: Slice<u8>) -> bool {
 }
 
 -- ── Short Vectorized Copy (<= 64 bytes, branch-light overlapping power-of-2) ─
+^inline_always
 pub unsafe fn copy_bytes_short_64(dst: usize, src: usize, len: usize) {
     if len == 0usize {
         return;
