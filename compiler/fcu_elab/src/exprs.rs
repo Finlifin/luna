@@ -10893,36 +10893,48 @@ fn elaborate_call_expr(
                         range,
                     );
                     let scrut_e = elab.body.emit_local(tmp_loc, enum_tr, range);
-                    let mut ir_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(
-                        pe.variants.len().saturating_add(1),
-                    );
+                    if pe.variants.is_empty() {
+                        let absent_e = elab.body.emit_optional_absent(opt_tr, range);
+                        let blk_e = elab.body.emit_block(&[tmp_let], absent_e, opt_tr, range);
+                        if let Some(exp) = expected {
+                            unify_expected(elab, opt_tr, exp, span)?;
+                        }
+                        return Ok((blk_e, opt_tr));
+                    }
+                    let mut v_pats =
+                        SmallVec::<[body_ir::PatId; 8]>::with_capacity(pe.variants.len());
                     for (vi, vspec) in pe.variants.iter().enumerate() {
                         let wilds: SmallVec<[body_ir::PatId; 4]> = (0..vspec.fields.len())
                             .map(|_| elab.body.pat_wild(range))
                             .collect();
-                        let vpat = elab.body.pat_variant(enum_decl, vi as u32, &wilds, range);
-                        let ok_val = elab.body.emit_local(tmp_loc, enum_tr, range);
-                        let present_e = elab.body.emit_optional_present(ok_val, opt_tr, range);
-                        ir_arms.push(MatchArmRef {
-                            pattern: vpat,
-                            guard: ExprId::NONE,
-                            body: present_e,
-                        });
+                        v_pats.push(elab.body.pat_variant(enum_decl, vi as u32, &wilds, range));
                     }
+                    let ok_pat = if v_pats.len() == 1 {
+                        v_pats[0]
+                    } else {
+                        elab.body.pat_or(&v_pats, range)
+                    };
+                    let ok_val = elab.body.emit_local(tmp_loc, enum_tr, range);
+                    let present_e = elab.body.emit_optional_present(ok_val, opt_tr, range);
                     let wild_pat = elab.body.pat_wild(range);
                     let absent_e = elab.body.emit_optional_absent(opt_tr, range);
-                    ir_arms.push(MatchArmRef {
-                        pattern: wild_pat,
-                        guard: ExprId::NONE,
-                        body: absent_e,
-                    });
-                    let match_e = elab.body.emit_match(
-                        scrut_e,
-                        body_ir::MatchPlanIdx::NONE,
-                        &ir_arms,
-                        opt_tr,
-                        range,
-                    );
+                    let ir_arms = [
+                        MatchArmRef {
+                            pattern: ok_pat,
+                            guard: ExprId::NONE,
+                            body: present_e,
+                        },
+                        MatchArmRef {
+                            pattern: wild_pat,
+                            guard: ExprId::NONE,
+                            body: absent_e,
+                        },
+                    ];
+                    let try_from_plan =
+                        crate::patterns::build_pattern_enum_try_from_plan(elab, enum_tr, &pe);
+                    let match_e =
+                        elab.body
+                            .emit_match(scrut_e, try_from_plan, &ir_arms, opt_tr, range);
                     let blk_e = elab.body.emit_block(&[tmp_let], match_e, opt_tr, range);
                     if let Some(exp) = expected {
                         unify_expected(elab, opt_tr, exp, span)?;

@@ -16,9 +16,10 @@ use fcu::{
     SourceSpan, TermId, TypeRef,
 };
 use pattern_automata::{
-    CompileBudget, EnumType, ErrorRowType, ErrorTag, IntType, MatchArm as PaMatchArm,
-    Pattern as PaPattern, Place as PaPlace, PlaceStep as PaPlaceStep, TypeDesc,
-    VariantPayloadPattern, VariantPayloadType, VariantSchema, VariantTag, compile_arms,
+    BitSegmentPattern, BitValue, BitVecPattern, CompileBudget, DagNode, DecisionDag, EnumType,
+    ErrorRowType, ErrorTag, IntType, MatchArm as PaMatchArm, NodeId, Pattern as PaPattern,
+    Place as PaPlace, PlaceStep as PaPlaceStep, SwitchKind, TypeDesc, VariantPayloadPattern,
+    VariantPayloadType, VariantSchema, VariantTag, compile_arms,
 };
 use semantic_pool::{Primitive, TermData, VariantShape};
 use smallvec::SmallVec;
@@ -628,7 +629,35 @@ pub fn elaborate_pattern(
                         let sym = elab.intern_sym(&mag.to_string());
                         elab.body.pat_lit_pending(false, false, sym, span)
                     };
-                    let (pa_pat, exact) = if let Ok(s128) = i128::try_from(mag) {
+                    let (pa_pat, exact) = if let TermData::Primitive(Primitive::BitVec(w)) =
+                        elab.pool().view(scrutinee_ty.core)
+                    {
+                        if w == 0 && mag == 0 {
+                            (
+                                PaPattern::BitVec(BitVecPattern::with_width(0, Vec::new())),
+                                true,
+                            )
+                        } else if w > 0
+                            && w <= 128
+                            && let Ok(bv) = BitValue::from_u128(w, mag)
+                        {
+                            (
+                                PaPattern::BitVec(BitVecPattern::with_width(
+                                    w,
+                                    vec![BitSegmentPattern::fixed(bv)],
+                                )),
+                                true,
+                            )
+                        } else {
+                            (
+                                PaPattern::EnumVariant {
+                                    tag: VariantTag::named(format!("bv:{w}:{mag}")),
+                                    payload: VariantPayloadPattern::Unit,
+                                },
+                                false,
+                            )
+                        }
+                    } else if let Ok(s128) = i128::try_from(mag) {
                         (PaPattern::signed(s128), true)
                     } else {
                         (
@@ -745,9 +774,14 @@ pub fn elaborate_pattern(
                     let pat_ir = if let Some(d) = enum_decl {
                         if let Some(vidx) = vidx_opt {
                             elab.body.pat_variant(d, vidx, &[], span)
-                        } else if let Some(grp) =
-                            try_elaborate_enum_group_pattern(exec, elab, d, s, span)
-                        {
+                        } else if let Some(grp) = try_elaborate_enum_group_pattern(
+                            exec,
+                            elab,
+                            d,
+                            s,
+                            matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
+                            span,
+                        ) {
                             return Ok(grp);
                         } else {
                             if !elab.undo.in_speculative_probe() {
@@ -780,11 +814,12 @@ pub fn elaborate_pattern(
                     let tag_name = enum_decl
                         .map(|d| strip_enum_prefix(elab.pt.fcu, d, s).to_string())
                         .unwrap_or_else(|| s.clone());
+                    let payload = bare_variant_pa_payload(exec, elab, enum_decl, vidx_opt);
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
                             tag: VariantTag::named(tag_name),
-                            payload: VariantPayloadPattern::Unit,
+                            payload,
                         },
                         structural_exact: enum_decl.is_some()
                             && vidx_opt.is_some()
@@ -828,11 +863,12 @@ pub fn elaborate_pattern(
                     let tag_name = enum_decl
                         .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
                         .unwrap_or_else(|| name.clone());
+                    let payload = bare_variant_pa_payload(exec, elab, enum_decl, vidx_opt);
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
                             tag: VariantTag::named(tag_name),
-                            payload: VariantPayloadPattern::Unit,
+                            payload,
                         },
                         structural_exact: enum_decl.is_some()
                             && vidx_opt.is_some()
@@ -854,11 +890,12 @@ pub fn elaborate_pattern(
                     let tag_name = enum_decl
                         .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
                         .unwrap_or_else(|| name.clone());
+                    let payload = bare_variant_pa_payload(exec, elab, enum_decl, vidx_opt);
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
                             tag: VariantTag::named(tag_name),
-                            payload: VariantPayloadPattern::Unit,
+                            payload,
                         },
                         structural_exact: enum_decl.is_some()
                             && vidx_opt.is_some()
@@ -910,11 +947,12 @@ pub fn elaborate_pattern(
                     let tag_name = enum_decl
                         .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
                         .unwrap_or_else(|| name.to_string());
+                    let payload = bare_variant_pa_payload(exec, elab, enum_decl, vidx_opt);
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
                             tag: VariantTag::named(tag_name),
-                            payload: VariantPayloadPattern::Unit,
+                            payload,
                         },
                         structural_exact: enum_decl.is_some()
                             && vidx_opt.is_some()
@@ -985,9 +1023,14 @@ pub fn elaborate_pattern(
             let pat_ir = if let Some(d) = enum_decl {
                 if let Some(vidx) = vidx_opt {
                     elab.body.pat_variant(d, vidx, &[], span)
-                } else if let Some(grp) =
-                    try_elaborate_enum_group_pattern(exec, elab, d, lookup_name, span)
-                {
+                } else if let Some(grp) = try_elaborate_enum_group_pattern(
+                    exec,
+                    elab,
+                    d,
+                    lookup_name,
+                    matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
+                    span,
+                ) {
                     return Ok(grp);
                 } else {
                     if !elab.undo.in_speculative_probe() {
@@ -1020,11 +1063,12 @@ pub fn elaborate_pattern(
             let tag_name = enum_decl
                 .map(|d| strip_enum_prefix(elab.pt.fcu, d, lookup_name).to_string())
                 .unwrap_or_else(|| lookup_name.to_string());
+            let payload = bare_variant_pa_payload(exec, elab, enum_decl, vidx_opt);
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
                     tag: VariantTag::named(tag_name),
-                    payload: VariantPayloadPattern::Unit,
+                    payload,
                 },
                 structural_exact: enum_decl.is_some()
                     && vidx_opt.is_some()
@@ -1866,6 +1910,9 @@ pub fn elaborate_pattern(
                 let sort = elab.pool().sort(term);
                 scope.params.push((name, def_id, term, dom, sort));
             }
+            let mut pa_segments: Vec<BitSegmentPattern> = Vec::with_capacity(segments.len());
+            let mut pa_exact = total_w <= 128;
+            let mut pa_bit_sum: u32 = 0;
             for seg in segments {
                 match seg {
                     crate::hir_repr::OwnedBitSegment::Literal { spelling, .. } => {
@@ -1880,6 +1927,8 @@ pub fn elaborate_pattern(
                         // Flush contiguous non-wildcard digit runs MSB-to-LSB.
                         let mut run_bits: u32 = 0;
                         let mut run_val: u128 = 0;
+                        let mut pa_digits = String::new();
+                        let mut pa_wild_bits: u32 = 0;
                         let flush_run =
                             |elab: &mut UnitElab<'_, '_, '_>,
                              cur_pat: &mut PatId,
@@ -1919,6 +1968,39 @@ pub fn elaborate_pattern(
                                 *run_bits = 0;
                                 *run_val = 0;
                             };
+                        let flush_pa_digits =
+                            |pa_digits: &mut String,
+                             pa_segments: &mut Vec<BitSegmentPattern>,
+                             pa_bit_sum: &mut u32,
+                             pa_exact: &mut bool| {
+                                if pa_digits.is_empty() {
+                                    return;
+                                }
+                                match BitValue::from_radix_str(*radix, pa_digits) {
+                                    Ok(bv) => {
+                                        *pa_bit_sum = pa_bit_sum.saturating_add(bv.width());
+                                        pa_segments.push(BitSegmentPattern::fixed(bv));
+                                    }
+                                    Err(_) => {
+                                        *pa_exact = false;
+                                    }
+                                }
+                                pa_digits.clear();
+                            };
+                        let flush_pa_wild =
+                            |pa_wild_bits: &mut u32,
+                             pa_segments: &mut Vec<BitSegmentPattern>,
+                             pa_bit_sum: &mut u32| {
+                                if *pa_wild_bits == 0 {
+                                    return;
+                                }
+                                *pa_bit_sum = pa_bit_sum.saturating_add(*pa_wild_bits);
+                                pa_segments.push(BitSegmentPattern::typed_bitvec(
+                                    *pa_wild_bits,
+                                    PaPattern::Wild,
+                                ));
+                                *pa_wild_bits = 0;
+                            };
                         for ch in stripped.chars() {
                             if ch == '_' {
                                 continue;
@@ -1931,8 +2013,16 @@ pub fn elaborate_pattern(
                                     &mut run_bits,
                                     &mut run_val,
                                 );
+                                flush_pa_digits(
+                                    &mut pa_digits,
+                                    &mut pa_segments,
+                                    &mut pa_bit_sum,
+                                    &mut pa_exact,
+                                );
+                                pa_wild_bits = pa_wild_bits.saturating_add(bits_per_digit);
                                 bit_pos = bit_pos.saturating_sub(bits_per_digit);
                             } else if let Some(d) = ch.to_digit(*radix) {
+                                flush_pa_wild(&mut pa_wild_bits, &mut pa_segments, &mut pa_bit_sum);
                                 if run_bits + bits_per_digit > 128 {
                                     flush_run(
                                         elab,
@@ -1944,6 +2034,9 @@ pub fn elaborate_pattern(
                                 }
                                 run_val = (run_val << bits_per_digit) | (d as u128);
                                 run_bits += bits_per_digit;
+                                pa_digits.push(ch);
+                            } else {
+                                pa_exact = false;
                             }
                         }
                         flush_run(
@@ -1953,6 +2046,13 @@ pub fn elaborate_pattern(
                             &mut run_bits,
                             &mut run_val,
                         );
+                        flush_pa_digits(
+                            &mut pa_digits,
+                            &mut pa_segments,
+                            &mut pa_bit_sum,
+                            &mut pa_exact,
+                        );
+                        flush_pa_wild(&mut pa_wild_bits, &mut pa_segments, &mut pa_bit_sum);
                     }
                     crate::hir_repr::OwnedBitSegment::Typed {
                         pat: sub_p,
@@ -1976,7 +2076,10 @@ pub fn elaborate_pattern(
                             ) => 64,
                             TermData::Primitive(Primitive::U128 | Primitive::I128) => 128,
                             TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
-                            _ => bit_pos,
+                            _ => {
+                                pa_exact = false;
+                                bit_pos
+                            }
                         };
                         let end = bit_pos;
                         let start = end.saturating_sub(seg_w);
@@ -2002,17 +2105,45 @@ pub fn elaborate_pattern(
                             };
                         let sub_el = elaborate_pattern(exec, elab, file, *sub_p, seg_ty, mutable)?;
                         cur_pat = elab.body.pat_then(cur_pat, val_e, sub_el.pat_id, span);
+                        let seg_desc = term_to_type_desc(exec, elab, seg_ty_core);
+                        let desc_valid = match &seg_desc {
+                            TypeDesc::BitVec(w) => *w == seg_w,
+                            TypeDesc::Bool => seg_w == 1,
+                            TypeDesc::Int(IntType::UnsignedBits(w) | IntType::SignedBits(w)) => {
+                                u32::from(*w) == seg_w
+                            }
+                            _ => false,
+                        };
+                        if desc_valid && sub_el.structural_exact && seg_w > 0 {
+                            pa_bit_sum = pa_bit_sum.saturating_add(seg_w);
+                            pa_segments.push(BitSegmentPattern::Typed {
+                                width: seg_w,
+                                ty: seg_desc,
+                                pattern: Box::new(sub_el.pa_pat),
+                            });
+                        } else {
+                            pa_exact = false;
+                        }
                     }
-                    crate::hir_repr::OwnedBitSegment::Computed(_) => {}
+                    crate::hir_repr::OwnedBitSegment::Computed(_) => {
+                        pa_exact = false;
+                    }
                 }
             }
-            Ok(ElabPattern::approx(
-                cur_pat,
-                PaPattern::EnumVariant {
-                    tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
-                    payload: VariantPayloadPattern::Unit,
-                },
-            ))
+            if pa_exact && pa_bit_sum == total_w {
+                Ok(ElabPattern::exact(
+                    cur_pat,
+                    PaPattern::BitVec(BitVecPattern::with_width(total_w, pa_segments)),
+                ))
+            } else {
+                Ok(ElabPattern::approx(
+                    cur_pat,
+                    PaPattern::EnumVariant {
+                        tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
+                        payload: VariantPayloadPattern::Unit,
+                    },
+                ))
+            }
         }
         OwnedPatternKind::Or(alts) => {
             let is_outer_or = elab.or_pat_bindings.is_none();
@@ -3173,11 +3304,84 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
     }
 }
 
+/// Build a direct [`CompactMatchPlan`] for a fixed-width pattern enum's checked `try_from`
+/// acceptance match (arm 0 = valid encoding `present`, arm 1 = wildcard `absent`).
+///
+/// The root `SwitchKind::Enum` explicitly routes every declared variant index to arm 0 and
+/// keeps `default = Some(arm 1)` with `EXHAUSTIVE` cleared so invalid bit encodings always
+/// follow the rejection edge to `null`.
+pub fn build_pattern_enum_try_from_plan(
+    elab: &mut UnitElab<'_, '_, '_>,
+    enum_tr: TypeRef,
+    pe: &fcu::PatternEnumLayout,
+) -> MatchPlanIdx {
+    if pe.is_dst || pe.bit_width == 0 || pe.bit_width > 128 || pe.variants.is_empty() {
+        return MatchPlanIdx::NONE;
+    }
+    let cases: BTreeMap<VariantTag, NodeId> = (0..pe.variants.len())
+        .map(|vi| (VariantTag::discrete(vi as i128), NodeId(0)))
+        .collect();
+    let dag = DecisionDag {
+        nodes: vec![
+            DagNode::Leaf {
+                arm_index: 0,
+                bindings: Vec::new(),
+            },
+            DagNode::Leaf {
+                arm_index: 1,
+                bindings: Vec::new(),
+            },
+            DagNode::Switch {
+                place: PaPlace::root(),
+                kind: SwitchKind::Enum {
+                    cases,
+                    default: Some(NodeId(1)),
+                },
+            },
+        ],
+        root: NodeId(2),
+    };
+    let pool = elab.pool();
+    let tid = elab.tid();
+    let plan = CompactMatchPlan::from_decision_dag(
+        enum_tr,
+        MatchPlanFlags::STRUCTURAL_EXACT,
+        &dag,
+        &[],
+        |s| pool.intern_sym(tid, s),
+    );
+    elab.body.push_match_plan(plan)
+}
+
+fn bare_variant_pa_payload(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    enum_decl: Option<DeclId>,
+    vidx_opt: Option<u32>,
+) -> VariantPayloadPattern {
+    let (Some(d), Some(vidx)) = (enum_decl, vidx_opt) else {
+        return VariantPayloadPattern::Unit;
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(d, exec).copied() else {
+        return VariantPayloadPattern::Unit;
+    };
+    let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+    let Some(v) = variants.get(vidx as usize) else {
+        return VariantPayloadPattern::Unit;
+    };
+    match v.shape {
+        VariantShape::Unit => VariantPayloadPattern::Unit,
+        VariantShape::Tuple => VariantPayloadPattern::Tuple(vec![PaPattern::Wild; v.fields.len()]),
+        VariantShape::Struct => VariantPayloadPattern::Record(BTreeMap::new()),
+    }
+}
+
 fn try_elaborate_enum_group_pattern(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     enum_decl: DeclId,
     group_name: &str,
+    is_ptr: bool,
     span: SourceRange,
 ) -> Option<ElabPattern> {
     let hdr = elab
@@ -3223,7 +3427,11 @@ fn try_elaborate_enum_group_pattern(
     } else {
         PaPattern::Or(pa_alts)
     };
-    Some(ElabPattern::exact(pat_id, pa_pat))
+    Some(ElabPattern {
+        pat_id,
+        pa_pat,
+        structural_exact: !is_ptr,
+    })
 }
 
 fn try_elaborate_case_view_pattern(

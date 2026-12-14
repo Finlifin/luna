@@ -58,7 +58,7 @@ where
     while i < len {
         let b = unsafe { base.read_padding(i, u8) }
         json_string_byte(b) match {
-            .dquote => {
+            .dquote? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
                     out.extend_from_slice(sl) match {
@@ -69,7 +69,7 @@ where
                 write_bytes(out, "\\\"")!;
                 chunk_start = i.wrapping_add(1usize);
             },
-            .backslash => {
+            .backslash? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
                     out.extend_from_slice(sl) match {
@@ -80,7 +80,7 @@ where
                 write_bytes(out, "\\\\")!;
                 chunk_start = i.wrapping_add(1usize);
             },
-            .ctrl_0x { lo } => {
+            .ctrl_0x { lo }? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
                     out.extend_from_slice(sl) match {
@@ -101,7 +101,7 @@ where
                 }
                 chunk_start = i.wrapping_add(1usize);
             },
-            .ctrl_1x { lo } => {
+            .ctrl_1x { lo }? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
                     out.extend_from_slice(sl) match {

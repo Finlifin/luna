@@ -246,7 +246,7 @@ impl JsonDecode for ?T where T :- JsonDecode {
     fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr ?T {
         let b = reader.peek_ws_byte()!;
         json_byte(b) match {
-            .kw_n => {
+            .kw_n? => {
                 reader.read_null()!;
                 null
             },

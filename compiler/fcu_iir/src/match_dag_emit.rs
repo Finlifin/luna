@@ -10,7 +10,7 @@
 //!   code-size blowup across `or` patterns and DAG merges), marking OSDC local liveness only
 //!   when the winning arm body is entered (after any guard passes).
 //! - Validates 100% structural & type exactness before committing to DAG codegen; unsupported
-//!   forms (pointer auto-deref, `pattern_enums`, `BitVec` / `List` / `Case` / `Then` / `Not` /
+//!   forms (pointer auto-deref, `.dst` cross-element `pattern_enums`, `Then` / `Not` /
 //!   inner `or`-guard / float / str / multi-error sub-union coercion / partial-move wild drops)
 //!   return `Ok(None)` so `llvm_emit` seamlessly falls back to sequential `emit_pattern_match`.
 
@@ -668,13 +668,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
                                 return None;
                             }
-                            if self.fcu.pattern_enums.read().contains_key(&decl) {
+                            if self.is_unsupported_pattern_enum(decl) {
                                 return None;
                             }
+                            let pe_opt = self.dag_fixed_pattern_enum(decl);
                             let cases = kind.enum_cases()?;
                             let mut seen_vidx = FxHashSet::default();
                             for (tag, target) in cases {
                                 let vidx = self.resolve_enum_variant_tag(decl, tag)?;
+                                if let Some(ref pe) = pe_opt
+                                    && (vidx as usize) >= pe.variants.len()
+                                {
+                                    return None;
+                                }
                                 if !seen_vidx.insert(vidx) {
                                     return None;
                                 }
@@ -897,17 +903,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 TermData::ValBool(_) | TermData::ValChar(_) | TermData::ValInt(_) => {
                     !is_float_term(self.fcu, ty)
                 }
+                TermData::ValBitVec { .. } => {
+                    matches!(
+                        self.fcu.pool.view(ty),
+                        TermData::Primitive(Primitive::BitVec(_))
+                    )
+                }
                 TermData::ValSymbol(_) => match self.fcu.pool.view(ty) {
                     TermData::Nominal { decl, .. } => {
                         self.fcu.decls.nominals.get(decl.0).is_some_and(|h| {
                             matches!(h.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
-                        }) && !self.fcu.pattern_enums.read().contains_key(&decl)
+                        }) && !self.is_unsupported_pattern_enum(decl)
                     }
                     _ => false,
                 },
                 _ => false,
             },
-            PatView::LitPending { .. } => self.dag_int_layout(ty).is_some(),
+            PatView::LitPending { .. } => {
+                self.dag_int_layout(ty).is_some()
+                    || matches!(
+                        self.fcu.pool.view(ty),
+                        TermData::Primitive(Primitive::BitVec(w)) if w <= 128
+                    )
+            }
             PatView::OptionalAbsent => matches!(self.fcu.pool.view(ty), TermData::Optional(_)),
             PatView::OptionalPresent(inner) => match self.fcu.pool.view(ty) {
                 TermData::Optional(it) if it != TermId::NEVER => {
@@ -955,7 +973,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             PatView::VariantUnit { declaration, .. } => {
                 matches!(self.fcu.pool.view(ty), TermData::Nominal { decl, .. } if decl == declaration)
-                    && !self.fcu.pattern_enums.read().contains_key(&declaration)
+                    && !self.is_unsupported_pattern_enum(declaration)
             }
             PatView::Variant {
                 declaration,
@@ -965,7 +983,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let TermData::Nominal { decl, args } = self.fcu.pool.view(ty) else {
                     return false;
                 };
-                if decl != declaration || self.fcu.pattern_enums.read().contains_key(&declaration) {
+                if decl != declaration || self.is_unsupported_pattern_enum(declaration) {
                     return false;
                 }
                 let arg_vec: Vec<TermId> = args.into_iter().collect();
@@ -1114,8 +1132,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 return false;
             };
             let local_ty = self.strip_computation_wrapper(unit.locals[local.index()].ty.core);
-            if place_ty != local_ty {
-                // Allow same physical LLVM representation only when identical semantic type.
+            if place_ty != local_ty && !self.bitvec_slice_binding_compatible(place_ty, local_ty) {
                 return false;
             }
         }
@@ -1175,26 +1192,46 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let TermData::Nominal { decl, args } = self.fcu.pool.view(cur) else {
                         return None;
                     };
-                    if self.fcu.pattern_enums.read().contains_key(&decl) {
+                    if self.is_unsupported_pattern_enum(decl) {
                         return None;
                     }
                     let vidx = self.resolve_enum_variant_tag(decl, tag)?;
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
-                    *fterms.get(index as usize)?
+                    if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                        let vspec = pe.variants.get(vidx as usize)?;
+                        let fspec = vspec.fields.get(index as usize)?;
+                        if fspec.bit_width == 0 || fspec.bit_start + fspec.bit_width > pe.bit_width
+                        {
+                            return None;
+                        }
+                        fspec.ty
+                    } else {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
+                        *fterms.get(index as usize)?
+                    }
                 }
                 CompactPlaceStep::VariantRecordField { tag, field } => {
                     let TermData::Nominal { decl, args } = self.fcu.pool.view(cur) else {
                         return None;
                     };
-                    if self.fcu.pattern_enums.read().contains_key(&decl) {
+                    if self.is_unsupported_pattern_enum(decl) {
                         return None;
                     }
                     let vidx = self.resolve_enum_variant_tag(decl, tag)?;
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    let (_, fty) =
-                        self.resolve_enum_variant_record_field(decl, vidx, &arg_vec, field)?;
-                    fty
+                    if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                        let vspec = pe.variants.get(vidx as usize)?;
+                        let fspec = vspec.fields.iter().find(|f| f.name == field)?;
+                        if fspec.bit_width == 0 || fspec.bit_start + fspec.bit_width > pe.bit_width
+                        {
+                            return None;
+                        }
+                        fspec.ty
+                    } else {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        let (_, fty) =
+                            self.resolve_enum_variant_record_field(decl, vidx, &arg_vec, field)?;
+                        fty
+                    }
                 }
                 CompactPlaceStep::BitSlice { lo, hi } => {
                     let TermData::Primitive(Primitive::BitVec(w)) = self.fcu.pool.view(cur) else {
@@ -1307,7 +1344,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Result<(), EmitError> {
         for b in decode_bindings(bindings_raw) {
             let local = spec.arm_bindings[arm_index][&b.name];
-            let (val, _) = self.emit_dag_place(
+            let (val, val_ty) = self.emit_dag_place(
                 ctx,
                 plan,
                 spec,
@@ -1321,7 +1358,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 return Ok(());
             }
             if local.index() < ctx.local_slots.len() {
-                self.sink.build_store(val, ctx.local_slots[local.index()]);
+                let local_ty =
+                    self.strip_computation_wrapper(ctx.unit.locals[local.index()].ty.core);
+                let store_val = if val_ty != local_ty
+                    && !matches!(
+                        lower_term_to_physical_type(self.fcu, local_ty),
+                        PhysicalLlvmType::Int(_)
+                    ) {
+                    let dst_ll = self.lower_type(local_ty);
+                    self.sink
+                        .build_conv(UnaryConvOp::BitConvert, val, dst_ll, "dag_bv_cast")
+                } else {
+                    val
+                };
+                self.sink
+                    .build_store(store_val, ctx.local_slots[local.index()]);
             }
         }
         Ok(())
@@ -1449,15 +1500,30 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let vidx = self.resolve_enum_variant_tag(decl, tag).ok_or_else(|| {
                         EmitError::MalformedUnit("DAG VariantTupleField unknown variant".into())
                     })?;
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
-                    let fty = *fterms.get(index as usize).ok_or_else(|| {
-                        EmitError::MalformedUnit("DAG VariantTupleField field OOB".into())
-                    })?;
-                    cur_val = self.emit_dag_enum_payload_field(
-                        cur_val, cur_ty, decl, &arg_vec, &fterms, index,
-                    );
-                    cur_ty = fty;
+                    if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                        let vspec = pe.variants.get(vidx as usize).ok_or_else(|| {
+                            EmitError::MalformedUnit(
+                                "DAG VariantTupleField pattern enum variant OOB".into(),
+                            )
+                        })?;
+                        let fspec = vspec.fields.get(index as usize).ok_or_else(|| {
+                            EmitError::MalformedUnit(
+                                "DAG VariantTupleField pattern enum field OOB".into(),
+                            )
+                        })?;
+                        cur_val = self.emit_dag_pattern_enum_field(cur_val, fspec);
+                        cur_ty = fspec.ty;
+                    } else {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
+                        let fty = *fterms.get(index as usize).ok_or_else(|| {
+                            EmitError::MalformedUnit("DAG VariantTupleField field OOB".into())
+                        })?;
+                        cur_val = self.emit_dag_enum_payload_field(
+                            cur_val, cur_ty, decl, &arg_vec, &fterms, index,
+                        );
+                        cur_ty = fty;
+                    }
                 }
                 CompactPlaceStep::VariantRecordField { tag, field } => {
                     let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_ty) else {
@@ -1468,17 +1534,39 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let vidx = self.resolve_enum_variant_tag(decl, tag).ok_or_else(|| {
                         EmitError::MalformedUnit("DAG VariantRecordField unknown variant".into())
                     })?;
-                    let arg_vec: Vec<TermId> = args.into_iter().collect();
-                    let (fidx, fty) = self
-                        .resolve_enum_variant_record_field(decl, vidx, &arg_vec, field)
-                        .ok_or_else(|| {
-                            EmitError::MalformedUnit("DAG VariantRecordField unknown field".into())
+                    if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                        let vspec = pe.variants.get(vidx as usize).ok_or_else(|| {
+                            EmitError::MalformedUnit(
+                                "DAG VariantRecordField pattern enum variant OOB".into(),
+                            )
                         })?;
-                    let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
-                    cur_val = self.emit_dag_enum_payload_field(
-                        cur_val, cur_ty, decl, &arg_vec, &fterms, fidx,
-                    );
-                    cur_ty = fty;
+                        let fspec =
+                            vspec
+                                .fields
+                                .iter()
+                                .find(|f| f.name == field)
+                                .ok_or_else(|| {
+                                    EmitError::MalformedUnit(
+                                        "DAG VariantRecordField pattern enum unknown field".into(),
+                                    )
+                                })?;
+                        cur_val = self.emit_dag_pattern_enum_field(cur_val, fspec);
+                        cur_ty = fspec.ty;
+                    } else {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        let (fidx, fty) = self
+                            .resolve_enum_variant_record_field(decl, vidx, &arg_vec, field)
+                            .ok_or_else(|| {
+                                EmitError::MalformedUnit(
+                                    "DAG VariantRecordField unknown field".into(),
+                                )
+                            })?;
+                        let fterms = enum_variant_field_terms(self.fcu, decl, vidx, &arg_vec);
+                        cur_val = self.emit_dag_enum_payload_field(
+                            cur_val, cur_ty, decl, &arg_vec, &fterms, fidx,
+                        );
+                        cur_ty = fty;
+                    }
                 }
                 CompactPlaceStep::BitSlice { lo, hi } => {
                     let width = hi - lo;
@@ -1682,8 +1770,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let TermData::Nominal { decl, args } = self.fcu.pool.view(place_ty) else {
                     return Err(EmitError::MalformedUnit("DAG Enum on non-Enum".into()));
                 };
-                let arg_vec: Vec<TermId> = args.into_iter().collect();
-                let repr = enum_physical_repr(self.fcu, decl, &arg_vec);
                 let def_bb = resolve_default(default);
                 let cases: Vec<(u32, LlvmBlockId)> = kind
                     .enum_cases()
@@ -1695,6 +1781,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         )
                     })
                     .collect();
+
+                if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
+                    self.emit_dag_pattern_enum_switch(ctx, &pe, place_val, &cases, def_bb);
+                    return Ok(());
+                }
+
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                let repr = enum_physical_repr(self.fcu, decl, &arg_vec);
 
                 match repr {
                     EnumPhysicalRepr::ZeroSized | EnumPhysicalRepr::SingleVariantPayload { .. } => {
@@ -1815,35 +1909,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     (1u128 << width) - 1
                 };
-                let mut point_cases: Vec<(LlvmValId, LlvmBlockId)> = Vec::new();
-                let mut range_cases: Vec<(Option<u128>, Option<u128>, LlvmBlockId)> = Vec::new();
-                let mut seen_points = FxHashSet::default();
+                let intervals: Vec<(u128, u128, LlvmBlockId)> = kind
+                    .bit_slice_cases()
+                    .unwrap()
+                    .map(|c| {
+                        (
+                            Self::decode_bit_words_u128(c.lo_words_u32),
+                            Self::decode_bit_words_u128(c.hi_words_u32),
+                            node_bbs[&c.target],
+                        )
+                    })
+                    .collect();
 
-                for c in kind.bit_slice_cases().unwrap() {
-                    let target_bb = node_bbs[&c.target];
-                    let lo_u = Self::decode_bit_words_u128(c.lo_words_u32);
-                    let hi_u = Self::decode_bit_words_u128(c.hi_words_u32);
-                    if lo_u == hi_u {
-                        if seen_points.insert(lo_u) {
-                            let cv = self.const_int_u128(slice_ty, width, lo_u);
-                            point_cases.push((cv, target_bb));
-                        }
-                    } else {
-                        let lo_opt = (lo_u > 0).then_some(lo_u);
-                        let hi_opt = (hi_u < max_u128).then_some(hi_u);
-                        range_cases.push((lo_opt, hi_opt, target_bb));
-                    }
-                }
-
-                self.emit_int_points_and_ranges(
-                    ctx,
-                    slice_val,
-                    slice_ty,
-                    width,
-                    false,
-                    &point_cases,
-                    &range_cases,
-                    def_bb,
+                self.emit_coalesced_unsigned_intervals(
+                    ctx, slice_val, slice_ty, width, max_u128, intervals, def_bb,
                 );
             }
             CompactSwitchView::ListLen { default, .. } => {
@@ -2001,6 +2080,208 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx.current_bb = next_bb;
             }
         }
+    }
+
+    // ── Pattern-Enum & Coalesced Unsigned Bit-Interval Lowering ──────────────
+
+    fn dag_fixed_pattern_enum(&self, decl: DeclId) -> Option<fcu::PatternEnumLayout> {
+        let pe = self.fcu.pattern_enums.read().get(&decl)?.clone();
+        if !pe.is_dst && pe.bit_width > 0 && pe.bit_width <= 128 && !pe.variants.is_empty() {
+            Some(pe)
+        } else {
+            None
+        }
+    }
+
+    fn is_unsupported_pattern_enum(&self, decl: DeclId) -> bool {
+        self.fcu.pattern_enums.read().get(&decl).is_some_and(|pe| {
+            pe.is_dst || pe.bit_width == 0 || pe.bit_width > 128 || pe.variants.is_empty()
+        })
+    }
+
+    fn bitvec_slice_binding_compatible(&self, place_ty: TermId, local_ty: TermId) -> bool {
+        let TermData::Primitive(Primitive::BitVec(w)) = self.fcu.pool.view(place_ty) else {
+            return false;
+        };
+        if w == 0 || w > 128 {
+            return false;
+        }
+        match self.fcu.pool.view(local_ty) {
+            TermData::Primitive(Primitive::BitVec(w2)) => w2 == w,
+            TermData::Primitive(Primitive::Bool) => w == 1,
+            _ => self.dag_int_layout(local_ty).is_some_and(|(_, iw)| iw == w),
+        }
+    }
+
+    fn emit_dag_pattern_enum_field(
+        &mut self,
+        raw_val: LlvmValId,
+        fspec: &fcu::PatternEnumFieldSpec,
+    ) -> LlvmValId {
+        let raw = self.sink.build_bit_extract(
+            raw_val,
+            fspec.bit_start,
+            fspec.bit_width.max(1),
+            "dag_pe_f",
+        );
+        let f_phys = lower_term_to_physical_type(self.fcu, fspec.ty);
+        if matches!(f_phys, PhysicalLlvmType::Int(_)) {
+            raw
+        } else {
+            let ft_llvm = self.lower_type(fspec.ty);
+            self.sink
+                .build_conv(UnaryConvOp::BitConvert, raw, ft_llvm, "dag_pe_fv")
+        }
+    }
+
+    fn emit_dag_pattern_enum_switch(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        pe: &fcu::PatternEnumLayout,
+        raw_val: LlvmValId,
+        cases: &[(u32, LlvmBlockId)],
+        def_bb: LlvmBlockId,
+    ) {
+        let width = pe.bit_width;
+        let int_ty = self.sink.define_type(LlvmTypeDesc::Int(width));
+        let width_mask = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+
+        let mut direct_intervals: Vec<(u128, u128, LlvmBlockId)> = Vec::new();
+        let mut masked_groups: std::collections::BTreeMap<u128, Vec<(u128, u128, LlvmBlockId)>> =
+            std::collections::BTreeMap::new();
+
+        for &(vidx, target_bb) in cases {
+            let vspec = &pe.variants[vidx as usize];
+            let mask = vspec.fixed_mask & width_mask;
+            let val = vspec.fixed_value & mask;
+            let free = (!mask) & width_mask;
+            if free == 0 {
+                direct_intervals.push((val, val, target_bb));
+            } else if free == u128::MAX || (free & free.wrapping_add(1)) == 0 {
+                // Free bits form a contiguous LSB suffix `[0..k)`: exact unsigned range!
+                direct_intervals.push((val, val | free, target_bb));
+            } else {
+                masked_groups
+                    .entry(mask)
+                    .or_default()
+                    .push((val, val, target_bb));
+            }
+        }
+
+        let masked_list: Vec<(u128, Vec<(u128, u128, LlvmBlockId)>)> =
+            masked_groups.into_iter().collect();
+
+        if direct_intervals.is_empty() && masked_list.is_empty() {
+            self.sink.build_br(def_bb);
+            return;
+        }
+
+        let next_after_direct = if masked_list.is_empty() {
+            def_bb
+        } else if !direct_intervals.is_empty() {
+            let lbl = self.fresh_label("dag_pe_mg");
+            self.sink.append_block(ctx.func, &lbl)
+        } else {
+            ctx.current_bb
+        };
+
+        if !direct_intervals.is_empty() {
+            self.emit_coalesced_unsigned_intervals(
+                ctx,
+                raw_val,
+                int_ty,
+                width,
+                width_mask,
+                direct_intervals,
+                next_after_direct,
+            );
+            if masked_list.is_empty() {
+                return;
+            }
+            self.sink.position_at_end(next_after_direct);
+            ctx.current_bb = next_after_direct;
+        }
+
+        for (gi, (mask, group_intervals)) in masked_list.iter().enumerate() {
+            let fallthrough_bb = if gi + 1 < masked_list.len() {
+                let lbl = self.fresh_label("dag_pe_mg");
+                self.sink.append_block(ctx.func, &lbl)
+            } else {
+                def_bb
+            };
+            let mask_c = self.const_int_u128(int_ty, width, *mask);
+            let masked_val = self.sink.build_and(raw_val, mask_c, "dag_pe_m");
+            self.emit_coalesced_unsigned_intervals(
+                ctx,
+                masked_val,
+                int_ty,
+                width,
+                width_mask,
+                group_intervals.clone(),
+                fallthrough_bb,
+            );
+            if gi + 1 < masked_list.len() {
+                self.sink.position_at_end(fallthrough_bb);
+                ctx.current_bb = fallthrough_bb;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_coalesced_unsigned_intervals(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        val: LlvmValId,
+        int_ty: LlvmTypeId,
+        width: u32,
+        width_mask: u128,
+        mut intervals: Vec<(u128, u128, LlvmBlockId)>,
+        def_bb: LlvmBlockId,
+    ) {
+        intervals.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+        let mut merged: Vec<(u128, u128, LlvmBlockId)> = Vec::with_capacity(intervals.len());
+        for (lo, hi, bb) in intervals {
+            if let Some(last) = merged.last_mut()
+                && last.2 == bb
+                && last.1 < width_mask
+                && last.1 + 1 == lo
+            {
+                last.1 = hi;
+            } else {
+                merged.push((lo, hi, bb));
+            }
+        }
+
+        let mut point_cases: Vec<(LlvmValId, LlvmBlockId)> = Vec::new();
+        let mut range_cases: Vec<(Option<u128>, Option<u128>, LlvmBlockId)> = Vec::new();
+        let mut seen_points = FxHashSet::default();
+        for (lo, hi, bb) in merged {
+            if lo == hi {
+                if seen_points.insert(lo) {
+                    let cv = self.const_int_u128(int_ty, width, lo);
+                    point_cases.push((cv, bb));
+                }
+            } else {
+                let lo_opt = (lo > 0).then_some(lo);
+                let hi_opt = (hi < width_mask).then_some(hi);
+                range_cases.push((lo_opt, hi_opt, bb));
+            }
+        }
+
+        self.emit_int_points_and_ranges(
+            ctx,
+            val,
+            int_ty,
+            width,
+            false,
+            &point_cases,
+            &range_cases,
+            def_bb,
+        );
     }
 
     // ── Metadata Resolution Helpers ──────────────────────────────────────────

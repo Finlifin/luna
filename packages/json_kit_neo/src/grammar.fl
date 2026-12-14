@@ -126,15 +126,15 @@ pub enum JsonEscapeByte {
     non_ascii: 0b1 (bits: BitVec<7>),
 }
 
-{- RFC 8259 4-byte little-endian keyword words (`"true"`, `"null"`, `"alse"`). -}
+{- RFC 8259 4-byte logical big-endian keyword words (`"true"`, `"null"`, `"alse"`). -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum JsonKeyword4 {
 
-    kw_true = 0x65757274,
-    kw_null = 0x6C6C756E,
-    kw_alse = 0x65736C61,
+    kw_true = 0x74727565,
+    kw_null = 0x6E756C6C,
+    kw_alse = 0x616C7365,
     high_bit: 0b1 (rest: BitVec<31>),
 }
 
@@ -157,50 +157,55 @@ pub enum JsonDelimByte {
 }
 
 ^inline_always
-pub fn json_byte(b: u8) -> JsonByte {
-    unsafe { builtin.mem.transmute(b, JsonByte) }
+pub pure fn pack_be_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    (b0'bitvec ++ b1'bitvec ++ b2'bitvec ++ b3'bitvec).as(u32)
 }
 
 ^inline_always
-pub fn json_string_byte(b: u8) -> JsonStringByte {
-    unsafe { builtin.mem.transmute(b, JsonStringByte) }
+pub pure fn json_byte(b: u8) -> ?JsonByte {
+    JsonByte.try_from(b)
 }
 
 ^inline_always
-pub fn json_escape_byte(b: u8) -> JsonEscapeByte {
-    unsafe { builtin.mem.transmute(b, JsonEscapeByte) }
+pub pure fn json_string_byte(b: u8) -> ?JsonStringByte {
+    JsonStringByte.try_from(b)
 }
 
 ^inline_always
-pub fn json_keyword4(w: u32) -> JsonKeyword4 {
-    unsafe { builtin.mem.transmute(w, JsonKeyword4) }
+pub pure fn json_escape_byte(b: u8) -> ?JsonEscapeByte {
+    JsonEscapeByte.try_from(b)
 }
 
 ^inline_always
-pub fn json_delim_byte(b: u8) -> JsonDelimByte {
-    unsafe { builtin.mem.transmute(b, JsonDelimByte) }
+pub pure fn json_keyword4(w: u32) -> ?JsonKeyword4 {
+    JsonKeyword4.try_from(w)
 }
 
 ^inline_always
-pub fn is_json_ws(b: u8) -> bool {
+pub pure fn json_delim_byte(b: u8) -> ?JsonDelimByte {
+    JsonDelimByte.try_from(b)
+}
+
+^inline_always
+pub pure fn is_json_ws(b: u8) -> bool {
     json_byte(b) match {
-        .ws => true,
+        .ws? => true,
         _ => false,
     }
 }
 
 ^inline_always
-pub fn is_json_delim(b: u8) -> bool {
+pub pure fn is_json_delim(b: u8) -> bool {
     json_delim_byte(b) match {
-        .ws or .comma or .rbracket or .rbrace => true,
+        .ws? or .comma? or .rbracket? or .rbrace? => true,
         _ => false,
     }
 }
 
 ^inline_always
-pub fn is_json_digit(b: u8) -> bool {
+pub pure fn is_json_digit(b: u8) -> bool {
     json_byte(b) match {
-        .zero or .digit_nz => true,
+        .zero? or .digit_nz? => true,
         _ => false,
     }
 }

@@ -1145,3 +1145,408 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn dag_pattern_enum_and_try_from_ir_and_native_256() {
+    let src = r#"
+use std.prelude.*;
+use std.text.utf8.{Utf8Byte, decode_hex_digit, utf8_byte};
+
+-- User-defined non-exhaustive discrete-tag pattern enum with distinct names & encodings:
+-- combines exact constants, grouped variants, contiguous LSB ranges, and non-contiguous masks.
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum UserProtoByte {
+    ctrl.{
+        nul = 0x00,
+        soh = 0x01,
+        stx = 0x02,
+        etx = 0x03,
+    },
+    frame_lo: 0b0010 (tag: BitVec<4>),
+    frame_hi: 0b0011 (tag: BitVec<4>),
+    mark_a = 0x55,
+    mark_b = 0xAA,
+    -- Non-contiguous mask (bit 5 free, fixed_mask = 0xDF): matches 0x48/0x68 and 0x49/0x69
+    sig_h: 0b01 (_: BitVec<1>) 01000,
+    sig_i: 0b01 (_: BitVec<1>) 01001,
+}
+
+fn classify_user_proto(b: u8) -> i32 {
+    UserProtoByte.try_from(b) match {
+        .ctrl? => 100i32,
+        .frame_lo { tag }? => 200i32 + tag.as(u32).as(i32),
+        .frame_hi { tag }? => 300i32 + tag.as(u32).as(i32),
+        .mark_a? => 401i32,
+        .mark_b? => 402i32,
+        .sig_h? => 501i32,
+        .sig_i? => 502i32,
+        null => -1i32,
+    }
+}
+
+fn is_frame_byte(b: u8) -> bool {
+    UserProtoByte.try_from(b) match {
+        .frame_lo { tag: _ }? or .frame_hi { tag: _ }? => true,
+        _ => false,
+    }
+}
+
+fn classify_hex_wrapper(b: u8) -> i32 {
+    decode_hex_digit(b) match {
+        v? => v.as(i32),
+        null => -1i32,
+    }
+}
+
+fn classify_utf8_byte(b: u8) -> i32 {
+    utf8_byte(b) match {
+        .ascii { bits } => bits.as(u32).as(i32),
+        .cont { bits } => 1000i32 + bits.as(u32).as(i32),
+        .lead2 { bits } => 2000i32 + bits.as(u32).as(i32),
+        .lead3 { bits } => 3000i32 + bits.as(u32).as(i32),
+        .lead4 { bits } => 4000i32 + bits.as(u32).as(i32),
+        .invalid { bits } => 5000i32 + bits.as(u32).as(i32),
+    }
+}
+
+fn ref_user_proto(b: u8) -> i32 {
+    when {
+        b <= 0x03u8 => 100i32,
+        b >= 0x20u8 and b <= 0x2Fu8 => 200i32 + (b - 0x20u8).as(i32),
+        b >= 0x30u8 and b <= 0x3Fu8 => 300i32 + (b - 0x30u8).as(i32),
+        b == 0x55u8 => 401i32,
+        b == 0xAAu8 => 402i32,
+        b == 0x48u8 or b == 0x68u8 => 501i32,
+        b == 0x49u8 or b == 0x69u8 => 502i32,
+        else => -1i32,
+    }
+}
+
+fn ref_hex(b: u8) -> i32 {
+    when {
+        b >= 0x30u8 and b <= 0x39u8 => (b - 0x30u8).as(i32),
+        b >= 0x41u8 and b <= 0x46u8 => (b - 0x41u8).as(i32) + 10i32,
+        b >= 0x61u8 and b <= 0x66u8 => (b - 0x61u8).as(i32) + 10i32,
+        else => -1i32,
+    }
+}
+
+fn ref_utf8(b: u8) -> i32 {
+    when {
+        b < 0x80u8 => b.as(i32),
+        b < 0xC0u8 => 1000i32 + (b - 0x80u8).as(i32),
+        b < 0xE0u8 => 2000i32 + (b - 0xC0u8).as(i32),
+        b < 0xF0u8 => 3000i32 + (b - 0xE0u8).as(i32),
+        b < 0xF8u8 => 4000i32 + (b - 0xF0u8).as(i32),
+        else => 5000i32 + (b - 0xF8u8).as(i32),
+    }
+}
+
+fn main() -> i32 {
+    var raw: i32 = 0i32;
+    while raw < 256i32 {
+        let b: u8 = raw'bitvec[0..8].as(u8);
+        if classify_user_proto(b) != ref_user_proto(b) { return 1i32; }
+        let want_frame = b >= 0x20u8 and b <= 0x3Fu8;
+        if is_frame_byte(b) != want_frame { return 2i32; }
+        if classify_hex_wrapper(b) != ref_hex(b) { return 3i32; }
+        if classify_utf8_byte(b) != ref_utf8(b) { return 4i32; }
+        raw = raw + 1i32;
+    }
+    0i32
+}
+"#;
+
+    // 1. Verify -O0 LLVM IR emits genuine Decision DAG switches, coalesced ranges,
+    //    shared-mask switches (`dag_pe_m`), and zero sequential `arm_test` / `pe_mask` fallback.
+    let ir_o0 = emit_llvm_ir_o0("pattern_enum_dag_ir", src);
+
+    let proto_ir = extract_fn_ir(&ir_o0, "classify_user_proto");
+    assert!(
+        proto_ir.contains("dag_arm"),
+        "classify_user_proto must lower via CompactMatchPlan DAG:\n{proto_ir}"
+    );
+    assert!(
+        proto_ir.contains("switch i8 "),
+        "classify_user_proto must emit native LLVM switch for point variants:\n{proto_ir}"
+    );
+    assert!(
+        proto_ir.contains("dag_pe_m"),
+        "classify_user_proto must emit shared-mask `and` for non-contiguous bit masks:\n{proto_ir}"
+    );
+    assert!(
+        !proto_ir.contains("arm_test") && !proto_ir.contains("pe_mask"),
+        "classify_user_proto (and its try_from) must NOT fall back to sequential pattern lowering:\n{proto_ir}"
+    );
+
+    let frame_ir = extract_fn_ir(&ir_o0, "is_frame_byte");
+    assert!(
+        frame_ir.contains("dag_arm")
+            && !frame_ir.contains("arm_test")
+            && !frame_ir.contains("pe_mask"),
+        "is_frame_byte must lower via CompactMatchPlan DAG:\n{frame_ir}"
+    );
+    // `.frame_lo or .frame_hi` must coalesce [0x20..=0x2F] and [0x30..=0x3F] into [32..=63]!
+    assert!(
+        frame_ir.contains("icmp uge i8 ") && frame_ir.contains(" 32") && frame_ir.contains(" 63"),
+        "is_frame_byte should coalesce adjacent prefix ranges [0x20..=0x2F] and [0x30..=0x3F] into [32..=63]:\n{frame_ir}"
+    );
+
+    let utf8_ir = extract_fn_ir(&ir_o0, "classify_utf8_byte");
+    assert!(
+        utf8_ir.contains("dag_arm")
+            && !utf8_ir.contains("arm_test")
+            && !utf8_ir.contains("pe_mask"),
+        "classify_utf8_byte must lower via CompactMatchPlan DAG:\n{utf8_ir}"
+    );
+
+    // Real sysroot `std.text.utf8.decode_hex_digit` must also lower through DAG without fallback!
+    let hex_ir = extract_fn_ir(&ir_o0, "decode_hex_digit");
+    assert!(
+        hex_ir.contains("dag_arm") && hex_ir.contains("dag_pe_m"),
+        "sysroot std.text.utf8.decode_hex_digit must lower via DAG with shared-mask switch:\n{hex_ir}"
+    );
+    assert!(
+        !hex_ir.contains("arm_test") && !hex_ir.contains("pe_mask"),
+        "sysroot std.text.utf8.decode_hex_digit must NOT fall back to sequential lowering:\n{hex_ir}"
+    );
+
+    // 2. Verify native execution across all 256 byte values at both O0 and O2.
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let code = build_and_run_exit_code("pattern_enum_dag_native", src, opt);
+        assert_eq!(
+            code, 0,
+            "pattern_enum 256-byte native suite failed at {opt:?} with exit code {code}"
+        );
+    }
+
+    // 3. Cold-cache vs. warm-cache parity on real sysroot (.flimg serialization of PatternEnumLayout + CompactMatchPlan).
+    let cold_cache = temp_case_dir("pattern_enum_cold_cache");
+    let case_dir = temp_case_dir("pattern_enum_cache_src");
+    let case_path = case_dir.join("case.fl");
+    fs::write(&case_path, src).expect("write cache test case");
+    let opts = FcuBuildOptions {
+        opt_level: OptimizationLevel::O0,
+        lto_mode: LtoMode::None,
+        jobs: 2,
+        verify_modules: true,
+        ..FcuBuildOptions::default()
+    };
+    let cold_ir = String::from_utf8(
+        emit_artifact_path_fcu(
+            &case_path,
+            &sysroot_dir(),
+            &cold_cache,
+            opts.clone(),
+            SingleModuleArtifact::LlvmIr,
+        )
+        .expect("cold-cache IR emit"),
+    )
+    .expect("valid UTF-8");
+    let warm_ir = String::from_utf8(
+        emit_artifact_path_fcu(
+            &case_path,
+            &sysroot_dir(),
+            &cold_cache,
+            opts,
+            SingleModuleArtifact::LlvmIr,
+        )
+        .expect("warm-cache IR emit"),
+    )
+    .expect("valid UTF-8");
+    assert_eq!(
+        extract_fn_ir(&cold_ir, "classify_user_proto"),
+        extract_fn_ir(&warm_ir, "classify_user_proto"),
+        "cold and warm cache must produce identical DAG LLVM IR"
+    );
+    assert_eq!(
+        extract_fn_ir(&cold_ir, "decode_hex_digit"),
+        extract_fn_ir(&warm_ir, "decode_hex_digit"),
+        "cold and warm cache must produce identical sysroot decode_hex_digit DAG LLVM IR"
+    );
+}
+
+#[test]
+fn dag_bitvec_patterns_ir_and_native() {
+    let src = r#"
+use std.prelude.*;
+
+typealias Nibble = BitVec<4>;
+typealias Pair2 = BitVec<2>;
+
+-- 1. Integer literal match on BitVec<4> (same shape as json_kit_neo writer `lo match { 0x8 => ... }`)
+fn map_ctrl_nibble(lo: Nibble) -> i32 {
+    lo match {
+        0x8 => 80i32,
+        0x9 => 90i32,
+        0xA => 100i32,
+        0xC => 120i32,
+        0xD => 130i32,
+        _ => lo.as(u32).as(i32),
+    }
+}
+
+-- 2. Or-pattern binding same variable from DIFFERENT bit offsets (docs/control-flow/pattern-matching/bitvec.md)
+fn selected_segment(value: Nibble) -> Pair2 {
+    value match {
+        0b (part: Pair2) 11 or 0b00 (part: Pair2) => part,
+        _ => 0,
+    }
+}
+
+-- 3. Multi-segment BitVec<8> with fixed prefixes, wildcards, typed u4/bool/i4 slices, and arm guard
+fn decode_byte_bv(bits: BitVec<8>) -> i32 {
+    bits match {
+        0b1111 (lo: u4) if lo >= 10u4 => 500i32 + lo'bitvec.as(u32).as(i32),
+        0b1111 (lo: u4) => 400i32 + lo'bitvec.as(u32).as(i32),
+        0b (flag: bool) 010 (lo: BitVec<4>) => {
+            if flag { 300i32 + lo.as(u32).as(i32) } else { 200i32 + lo.as(u32).as(i32) }
+        },
+        0x0x => 100i32,
+        _ => bits.as(u32).as(i32),
+    }
+}
+
+-- 4. IEEE-754 f32 bit decomposition with typed u1/u8/BitVec<23> segments and guard
+fn classify_f32_bits(bits: BitVec<32>) -> i32 {
+    bits match {
+        0b(_: u1) 11111111 (mantissa: BitVec<23>) if mantissa != 0 => 1i32,
+        0b(sign: u1) 11111111 00000000000000000000000 => if sign == 0u1 { 2i32 } else { 3i32 },
+        0b(sign: u1) (exp: u8) (mant: BitVec<23>) if exp == 130u8 and mant == 0b10110100000000000000000 => {
+            10i32 + sign'bitvec.as(u32).as(i32)
+        },
+        _ => 0i32,
+    }
+}
+
+-- 5. Fallback parity: `not (...)` on BitVec must still fall back cleanly and match exact semantics
+fn outside_prefix(value: Nibble) -> bool {
+    value match {
+        not (0b10 (_: Pair2)) => true,
+        0b10 (_: Pair2) => false,
+    }
+}
+
+-- 6. Fallback parity: inner guard inside a typed BitVec segment must fall back safely
+fn inner_guard_bv(bits: BitVec<8>) -> i32 {
+    bits match {
+        0b1010 ((x if x > 5u4): u4) => 100i32 + x'bitvec.as(u32).as(i32),
+        0b1010 (x: u4) => 50i32 + x'bitvec.as(u32).as(i32),
+        _ => 0i32,
+    }
+}
+
+fn main() -> i32 {
+    -- Verify all 16 BitVec<4> values on map_ctrl_nibble, selected_segment, outside_prefix
+    var n: i32 = 0i32;
+    while n < 16i32 {
+        let bv: Nibble = n'bitvec[0..4];
+        let got_ctrl = map_ctrl_nibble(bv);
+        let ref_ctrl = when {
+            n == 8i32 => 80i32,
+            n == 9i32 => 90i32,
+            n == 10i32 => 100i32,
+            n == 12i32 => 120i32,
+            n == 13i32 => 130i32,
+            else => n,
+        };
+        if got_ctrl != ref_ctrl { return 1i32; }
+
+        let hi2 = n / 4i32;
+        let lo2 = n % 4i32;
+        let ref_seg = if lo2 == 3i32 { hi2 } else if hi2 == 0i32 { lo2 } else { 0i32 };
+        if selected_segment(bv).as(u32).as(i32) != ref_seg { return 2i32; }
+
+        let ref_out = hi2 != 2i32;
+        if outside_prefix(bv) != ref_out { return 3i32; }
+        n = n + 1i32;
+    }
+
+    -- Verify all 256 BitVec<8> values on decode_byte_bv and inner_guard_bv
+    var i: i32 = 0i32;
+    while i < 256i32 {
+        let bv8: BitVec<8> = i'bitvec[0..8];
+        let hi4 = i / 16i32;
+        let lo4 = i % 16i32;
+        let ref_dec = when {
+            hi4 == 15i32 and lo4 >= 10i32 => 500i32 + lo4,
+            hi4 == 15i32 => 400i32 + lo4,
+            hi4 == 10i32 => 300i32 + lo4,
+            hi4 == 2i32 => 200i32 + lo4,
+            hi4 == 0i32 => 100i32,
+            else => i,
+        };
+        if decode_byte_bv(bv8) != ref_dec { return 4i32; }
+
+        let ref_ig = when {
+            hi4 == 10i32 and lo4 > 5i32 => 100i32 + lo4,
+            hi4 == 10i32 => 50i32 + lo4,
+            else => 0i32,
+        };
+        if inner_guard_bv(bv8) != ref_ig { return 5i32; }
+        i = i + 1i32;
+    }
+
+    -- Verify IEEE-754 f32 classification (13.625, -13.625, +Inf, -Inf, NaN, normal)
+    let f_pos: f32 = 13.625f32;
+    let f_neg: f32 = -13.625f32;
+    if classify_f32_bits(f_pos'bitvec) != 10i32 { return 6i32; }
+    if classify_f32_bits(f_neg'bitvec) != 11i32 { return 7i32; }
+    if classify_f32_bits(0x7F800000u32'bitvec) != 2i32 { return 8i32; }
+    if classify_f32_bits(0xFF800000u32'bitvec) != 3i32 { return 9i32; }
+    if classify_f32_bits(0x7FC00001u32'bitvec) != 1i32 { return 10i32; }
+    if classify_f32_bits(0x3F800000u32'bitvec) != 0i32 { return 11i32; }
+
+    0i32
+}
+"#;
+
+    let ir_o0 = emit_llvm_ir_o0("bitvec_dag_ir", src);
+
+    for fn_name in [
+        "map_ctrl_nibble",
+        "selected_segment",
+        "decode_byte_bv",
+        "classify_f32_bits",
+    ] {
+        let fn_ir = extract_fn_ir(&ir_o0, fn_name);
+        assert!(
+            fn_ir.contains("dag_arm"),
+            "{fn_name} must lower through CompactMatchPlan DAG:\n{fn_ir}"
+        );
+        assert!(
+            !fn_ir.contains("arm_test"),
+            "{fn_name} must NOT fall back to sequential arm_test:\n{fn_ir}"
+        );
+    }
+
+    let ctrl_ir = extract_fn_ir(&ir_o0, "map_ctrl_nibble");
+    assert!(
+        ctrl_ir.contains("switch i4 "),
+        "map_ctrl_nibble must emit native LLVM `switch i4` for BitVec<4> literal cases:\n{ctrl_ir}"
+    );
+
+    let seg_ir = extract_fn_ir(&ir_o0, "selected_segment");
+    let seg_arm_count = seg_ir.matches("dag_arm").count();
+    assert!(
+        seg_arm_count >= 1,
+        "selected_segment must emit shared dag_arm block across or-alternatives:\n{seg_ir}"
+    );
+
+    // Unsupported inner guard & `not` must cleanly fall back to sequential lowering.
+    let ig_ir = extract_fn_ir(&ir_o0, "inner_guard_bv");
+    assert!(
+        !ig_ir.contains("dag_arm"),
+        "inner_guard_bv (inner guard inside BitVec segment) must stay on sequential fallback:\n{ig_ir}"
+    );
+
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let code = build_and_run_exit_code("bitvec_dag_native", src, opt);
+        assert_eq!(
+            code, 0,
+            "BitVec DAG native suite failed at {opt:?} with exit code {code}"
+        );
+    }
+}

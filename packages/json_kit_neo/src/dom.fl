@@ -87,20 +87,20 @@ where
 {
     let b = reader.peek_ws_byte()!;
     json_byte(b) match {
-        .kw_n => {
+        .kw_n? => {
             reader.read_null()!;
             push_node(doc, JsonNode.null_val)
         },
-        .kw_t or .kw_f => {
+        .kw_t? or .kw_f? => {
             let v = reader.read_bool()!;
             push_node(doc, JsonNode.bool_val(v))
         },
-        .dquote => {
+        .dquote? => {
             let s = reader.read_json_str<.A = A, .allocator = alloc>()!;
             let si = push_str(doc, s)!;
             push_node(doc, JsonNode.str_val(si))
         },
-        .minus or .zero or .digit_nz => {
+        .minus? or .zero? or .digit_nz? => {
             let (_, is_float) = reader.scan_number_span()!;
             if not is_float {
                 reader.read_int(i64) match {
@@ -111,7 +111,7 @@ where
             let fv = reader.read_f64()!;
             push_node(doc, JsonNode.float_val(fv))
         },
-        .lbracket => {
+        .lbracket? => {
             return error JsonErr.DepthLimitExceeded while depth >= max_depth;
             reader.expect_byte(0x5Bu8)!;
             if reader.try_consume_byte(0x5Du8) {
@@ -135,7 +135,7 @@ where
             }
             push_node(doc, JsonNode.array_val(start, count))
         },
-        .lbrace => {
+        .lbrace? => {
             return error JsonErr.DepthLimitExceeded while depth >= max_depth;
             reader.expect_byte(0x7Bu8)!;
             if reader.try_consume_byte(0x7Du8) {
