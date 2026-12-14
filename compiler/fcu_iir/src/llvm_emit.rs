@@ -20,9 +20,9 @@ use body_ir::{
     EffectAbi, ErrorConversion, FloatOp, IntegerOp, LocalIdx, PatId, PatInlineLit, PatView,
     UnaryConvOp,
 };
-use fcu::{DeclId, DeclKind, Fcu, MemoryEffect, SymId, TermId};
+use fcu::{DeclId, DeclKind, Fcu, MemoryEffect, SymId, TermId, ThreadId};
 use rustc_hash::{FxHashMap, FxHashSet};
-use semantic_pool::{Primitive, TermData};
+use semantic_pool::{Primitive, TermData, subst_term};
 
 use crate::cgu::{CguArtifactKind, CguDescriptor};
 use crate::symbol::{Helper, helper};
@@ -771,10 +771,10 @@ pub fn lower_term_to_physical_type(fcu: &Fcu, term: TermId) -> PhysicalLlvmType 
 }
 
 fn resolve_bound_term(fcu: &Fcu, term: TermId, subst: &[TermId]) -> TermId {
-    match fcu.pool.view(term) {
-        TermData::Bound { index, .. } => subst.get(index as usize).copied().unwrap_or(term),
-        _ => term,
+    if subst.is_empty() {
+        return term;
     }
+    subst_term(&fcu.pool, ThreadId(0), term, 0, subst)
 }
 
 fn resolve_in_env(fcu: &Fcu, term: TermId, env: &[SubstTerm]) -> SubstTerm {
@@ -3260,11 +3260,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let slot = self.sink.build_alloca(orig_ret_ty, "c_sret_slot");
                 phys_args.push(slot);
                 call_site_attrs.push((0u32, LlvmTypeParamAttr::SRet, orig_ret_ty));
-                (
-                    self.sink.define_type(LlvmTypeDesc::Void),
-                    Some(slot),
-                    false,
-                )
+                (self.sink.define_type(LlvmTypeDesc::Void), Some(slot), false)
             }
             crate::c_abi::SysVClass::Coerced { .. } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
@@ -4776,14 +4772,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     None
                 };
                 let call_res = if callee_is_c_abi {
-                    let plan =
-                        self.prepare_c_abi_call(inst_ty_term, inst_ty, &arg_terms, &call_vals, None);
-                    let raw_res = self.sink.build_call(
-                        fid,
-                        &plan.phys_args,
-                        plan.call_ret_ty,
-                        "call",
+                    let plan = self.prepare_c_abi_call(
+                        inst_ty_term,
+                        inst_ty,
+                        &arg_terms,
+                        &call_vals,
+                        None,
                     );
+                    let raw_res =
+                        self.sink
+                            .build_call(fid, &plan.phys_args, plan.call_ret_ty, "call");
                     self.finish_c_abi_call(&plan, raw_res, inst_ty)
                 } else {
                     self.sink.build_call(fid, &call_vals, inst_ty, "call")
