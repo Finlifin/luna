@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bitvec_opt::{
-    BehaviorBoundary, BitValue, BoundaryCheck, BoundaryInput, Budget, ChosenImplementation,
-    CleanupAction, CmpOp, CostModel, CounterexampleReason, DomainConstraint, DomainTerm, EvalError,
-    FallbackReason, InputEffect, InputIdentity, IrError, Justification, MultiOutputRegion, Node,
-    OutputKind, PatternKind, ProofOutcome, ProofStatus, Region, RegionBuilder, SynthesisCache,
-    TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg, TraceEvent, VERIFIER_VERSION,
-    eliminate_zero_width, eval_region, eval_region_value, half_open_to_inclusive_extract,
-    lower_to_baseline, recognize_patterns, simplify_region, synthesize,
-    synthesize_mechanical_with_budget, synthesize_multi_output_mechanical, synthesize_with_budget,
+    BehaviorBoundary, BitValue, BoundaryCheck, BoundaryInput, BoundedHistoryResult, Budget,
+    ByteClassifierPlan, ByteDfa, ByteSet, ChosenImplementation, CleanupAction, CmpOp, CostModel,
+    CounterexampleReason, DomainConstraint, DomainTerm, EvalError, FallbackReason, InputEffect,
+    InputIdentity, IrError, Justification, MultiOutputRegion, Node, OutputKind,
+    ParallelWindowValidator, PatternKind, PrefixRule, ProofOutcome, ProofStatus, Region,
+    RegionBuilder, SynthesisCache, TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg,
+    TraceEvent, VERIFIER_VERSION, eliminate_zero_width, eval_region, eval_region_value,
+    half_open_to_inclusive_extract, lower_to_baseline, recognize_patterns, simplify_region,
+    synthesize, synthesize_byte_classifier, synthesize_mechanical_with_budget,
+    synthesize_multi_output_mechanical, synthesize_nibble_lut_cover, synthesize_with_budget,
     top_word_mask, verify_region_equivalence, verify_target_program,
 };
 
@@ -1647,4 +1649,194 @@ fn test_mechanical_multi_output_cse_and_budget_fallback() {
     )
     .unwrap();
     assert!(fallback.is_none());
+}
+
+#[test]
+fn test_byte_classifier_and_nibble_lut_optimal_covers() {
+    // 1. JSON string stop set: [0x00..=0x1F] | '"' (0x22) | '\\' (0x5C)
+    let json_str_stop = ByteSet::range(0x00, 0x1F)
+        .union(ByteSet::singleton(0x22))
+        .union(ByteSet::singleton(0x5C));
+    let plan_str = synthesize_byte_classifier(json_str_stop, true);
+    assert!(plan_str.verify_exhaustive(json_str_stop));
+    // Proposal 0007 §3.3 exact theorem: JSON string stop set requires exactly 3 nibble-LUT bits!
+    let (_, _, bits_str) = synthesize_nibble_lut_cover(json_str_stop).unwrap();
+    assert_eq!(bits_str, 3);
+
+    // 2. JSON whitespace: {0x09, 0x0A, 0x0D, 0x20} -> exactly 2 nibble-LUT bits!
+    let json_ws = ByteSet::singleton(0x09)
+        .union(ByteSet::singleton(0x0A))
+        .union(ByteSet::singleton(0x0D))
+        .union(ByteSet::singleton(0x20));
+    let plan_ws_stop = synthesize_byte_classifier(json_ws.complement(), false);
+    assert!(plan_ws_stop.verify_exhaustive(json_ws.complement()));
+    assert!(matches!(
+        plan_ws_stop,
+        ByteClassifierPlan::RangeDisjunction { negate: true, .. }
+    ));
+    let (_, _, bits_ws) = synthesize_nibble_lut_cover(json_ws).unwrap();
+    assert_eq!(bits_ws, 2);
+
+    // 3. Decimal digits 0x30..=0x39 -> exactly 1 nibble-LUT bit!
+    let digits = ByteSet::range(0x30, 0x39);
+    let plan_digits = synthesize_byte_classifier(digits, true);
+    assert!(plan_digits.verify_exhaustive(digits));
+    let (_, _, bits_dig) = synthesize_nibble_lut_cover(digits).unwrap();
+    assert_eq!(bits_dig, 1);
+
+    // 4. ASCII non-ASCII stop set 0x80..=0xFF -> single range clause, cost 1!
+    let non_ascii = ByteSet::range(0x80, 0xFF);
+    let plan_ascii = synthesize_byte_classifier(non_ascii, true);
+    assert!(plan_ascii.verify_exhaustive(non_ascii));
+    assert_eq!(plan_ascii.vector_op_cost(), 1);
+}
+
+#[test]
+fn test_utf8_dfa_minimization_bounded_history_and_parallel_validator() {
+    // RFC 3629 UTF-8 prefix rules (Proposal 0007 §2):
+    let cont = ByteSet::range(0x80, 0xBF);
+    let rules = vec![
+        PrefixRule::new(vec![ByteSet::range(0x00, 0x7F)]),
+        PrefixRule::new(vec![ByteSet::range(0xC2, 0xDF), cont]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xE0),
+            ByteSet::range(0xA0, 0xBF),
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::range(0xE1, 0xEC).union(ByteSet::range(0xEE, 0xEF)),
+            cont,
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xED),
+            ByteSet::range(0x80, 0x9F),
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xF0),
+            ByteSet::range(0x90, 0xBF),
+            cont,
+            cont,
+        ]),
+        PrefixRule::new(vec![ByteSet::range(0xF1, 0xF3), cont, cont, cont]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xF4),
+            ByteSet::range(0x80, 0x8F),
+            cont,
+            cont,
+        ]),
+    ];
+
+    let dfa = ByteDfa::from_prefix_rules(&rules).unwrap();
+    let min = dfa.minimize();
+
+    // Proposal 0007 §2 exact numbers: 9 states (8 live + 1 reject), 12 byte classes!
+    assert_eq!(min.num_states(), 9);
+    assert_eq!(min.num_live_states, 8);
+    assert_eq!(min.num_byte_classes(), 12);
+    assert_eq!(min.self_loop_set, ByteSet::range(0x00, 0x7F));
+
+    // Proposal 0007 §2 exact ambiguity trace: D_0=28 -> D_1=3 -> D_2=1 -> D_3=0!
+    let BoundedHistoryResult::Bounded(proof) = min.derive_bounded_history(4) else {
+        panic!("expected bounded history k=3 for UTF-8");
+    };
+    assert_eq!(proof.history_len, 3);
+    assert_eq!(proof.pair_counts, vec![28, 3, 1, 0]);
+
+    // Mechanically synthesize and exhaustively verify the parallel block validator!
+    let validator = ParallelWindowValidator::synthesize(&min, &proof, false)
+        .expect("expected parallel window validator for UTF-8");
+    assert!(validator.verify_against_dfa(&min));
+
+    // Stress-test across every alignment / cross-block boundary (0..36 bytes), valid & invalid!
+    let valid_base = "Hello, 世界! 😀 café — UTF-8 16-byte boundary stress test 🚀✨".as_bytes();
+    for cut in 0..=valid_base.len() {
+        let prefix = &valid_base[..cut];
+        let (ref_ok, _, ref_err) = min.dfa.run(prefix);
+        let (par_ok, par_err) = validator.validate_stream_with_scalar_tail(&min, prefix, 16);
+        assert_eq!(
+            (par_ok, par_err),
+            (ref_ok, ref_err),
+            "mismatch on prefix len {cut}"
+        );
+    }
+
+    // Corrupt every single byte position across a 36-byte mixed UTF-8 stream with bad patterns:
+    let bad_injections: &[&[u8]] = &[
+        &[0x80],                   // stray continuation
+        &[0xC0, 0x80],             // overlong 2-byte
+        &[0xE0, 0x80, 0x80],       // overlong 3-byte
+        &[0xED, 0xA0, 0x80],       // surrogate U+D800
+        &[0xF0, 0x80, 0x80, 0x80], // overlong 4-byte
+        &[0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
+        &[0xE1, 0x80, 0x41],       // truncated 3-byte followed by ASCII
+        &[0xFF],                   // illegal byte
+    ];
+    for pad_len in 0..=20usize {
+        for inj in bad_injections {
+            let mut buf = vec![b'a'; pad_len];
+            buf.extend_from_slice("中😀".as_bytes());
+            buf.extend_from_slice(inj);
+            buf.extend_from_slice(b"trailing_ascii_data_0123456789");
+            let (ref_ok, _, ref_err) = min.dfa.run(&buf);
+            let (par_ok, par_err) = validator.validate_stream_with_scalar_tail(&min, &buf, 16);
+            assert!(!ref_ok);
+            assert_eq!(
+                (par_ok, par_err),
+                (ref_ok, ref_err),
+                "mismatch on pad={pad_len} inj={inj:02X?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_custom_bounded_and_unbounded_history_automata() {
+    // 1. Custom non-UTF-8 2-byte framed protocol:
+    //    - 0x00..=0x7F: single-byte payload
+    //    - 0x80..=0xFE followed by 0x01..=0x7F: 2-byte packet
+    //    - 0xFF: illegal
+    let custom_rules = vec![
+        PrefixRule::new(vec![ByteSet::range(0x00, 0x7F)]),
+        PrefixRule::new(vec![ByteSet::range(0x80, 0xFE), ByteSet::range(0x01, 0x7F)]),
+    ];
+    let min = ByteDfa::from_prefix_rules(&custom_rules)
+        .unwrap()
+        .minimize();
+    assert_eq!(min.num_live_states, 2);
+    let BoundedHistoryResult::Bounded(proof) = min.derive_bounded_history(4) else {
+        panic!("expected bounded history for custom 2-byte framing");
+    };
+    assert_eq!(proof.history_len, 1);
+    let validator = ParallelWindowValidator::synthesize(&min, &proof, false).unwrap();
+    assert!(validator.verify_against_dfa(&min));
+
+    // 2. Unbounded-history quote-parity DFA (in-string vs out-of-string):
+    //    Ordinary ASCII keeps states 0 and 1 distinct for arbitrarily many bytes!
+    let mut trans = vec![[0usize; 256]; 2];
+    for b in 0..256usize {
+        if b == b'"' as usize {
+            trans[0][b] = 1;
+            trans[1][b] = 0;
+        } else {
+            trans[0][b] = 0;
+            trans[1][b] = 1;
+        }
+    }
+    let quote_dfa = ByteDfa {
+        start: 0,
+        reject: 2,
+        accepting: vec![true, false],
+        transitions: trans,
+    }
+    .minimize();
+    let res = quote_dfa.derive_bounded_history(8);
+    assert!(matches!(
+        res,
+        BoundedHistoryResult::Unbounded {
+            remaining_pairs: 1,
+            ..
+        }
+    ));
 }

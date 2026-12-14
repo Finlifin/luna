@@ -25,11 +25,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::*;
 
-/// Policy controlling mechanical `bitvec_opt` lowering during `IirToLlvmEmitter` codegen.
+/// Policy controlling mechanical `bitvec_opt` & SIMD byte-scan lowering during `IirToLlvmEmitter` codegen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitVecOptConfig {
     /// Master switch (default `true`).
     pub enabled: bool,
+    /// Enable mechanical `<16 x i8>` SIMD first-event scan & bounded-history automaton lifting (default `true`).
+    pub enable_scan_simd: bool,
     /// Optional explicit target profile override (default: inferred from `Fcu` arch & features).
     pub profile_override: Option<TargetProfile>,
     /// Optional explicit SAT verification budget override (default: bounded mechanical budget).
@@ -40,6 +42,7 @@ impl Default for BitVecOptConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            enable_scan_simd: true,
             profile_override: None,
             budget_override: None,
         }
@@ -59,6 +62,7 @@ impl BitVecOptConfig {
     pub const fn exhausted_budget() -> Self {
         Self {
             enabled: true,
+            enable_scan_simd: true,
             profile_override: None,
             budget_override: Some(Budget {
                 max_steps: 0,
@@ -70,11 +74,22 @@ impl BitVecOptConfig {
     }
 
     /// Returns a config pinned to [`TargetProfile::Generic`] (disabling target-specific
-    /// `bswap`/`rotr`/`andn`/`orn` selection).
+    /// `bswap`/`rotr`/`andn`/`orn` and SIMD scan lowering).
     pub const fn generic_target() -> Self {
         Self {
             enabled: true,
+            enable_scan_simd: false,
             profile_override: Some(TargetProfile::Generic),
+            budget_override: None,
+        }
+    }
+
+    /// Returns a config with scalar BitVec optimization enabled and SIMD byte-scan lifting disabled.
+    pub const fn without_scan_simd() -> Self {
+        Self {
+            enabled: true,
+            enable_scan_simd: false,
+            profile_override: None,
             budget_override: None,
         }
     }

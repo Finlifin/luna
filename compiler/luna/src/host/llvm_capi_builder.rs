@@ -2771,6 +2771,11 @@ mod imp {
                     };
                     (t, t)
                 }
+                LlvmTypeDesc::Vector { elem, len } => {
+                    let elem_ty = self.get_value_type(*elem);
+                    let t = unsafe { (sym.vector_type)(elem_ty, *len as c_uint) };
+                    (t, t)
+                }
             };
 
             let id = LlvmTypeId(self.type_descs.len() as u32);
@@ -4190,6 +4195,86 @@ mod imp {
             let c_name = Self::to_cstring(name);
             let res =
                 unsafe { (self.engine.sym.build_lshr)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn const_vector(&mut self, elems: &[LlvmValId]) -> LlvmValId {
+            let mut raw: Vec<LLVMValueRef> = elems.iter().map(|&v| self.get_val(v)).collect();
+            let res =
+                unsafe { (self.engine.sym.const_vector)(raw.as_mut_ptr(), raw.len() as c_uint) };
+            self.push_val(res)
+        }
+
+        fn build_bitcast(&mut self, val: LlvmValId, dst_ty: LlvmTypeId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let v = self.get_val(val);
+            let dt = self.get_value_type(dst_ty);
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (self.engine.sym.build_bit_cast)(active.builder, v, dt, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_shuffle_vector(
+            &mut self,
+            v1: LlvmValId,
+            v2: LlvmValId,
+            mask: &[u32],
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let a = self.get_val(v1);
+            let b = self.get_val(v2);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let mut mvals: Vec<LLVMValueRef> = mask
+                .iter()
+                .map(|&idx| unsafe { (sym.const_int)(i32_ty, idx as u64, 0) })
+                .collect();
+            let mask_vec = unsafe { (sym.const_vector)(mvals.as_mut_ptr(), mvals.len() as c_uint) };
+            let c_name = Self::to_cstring(name);
+            let res = unsafe {
+                (sym.build_shuffle_vector)(active.builder, a, b, mask_vec, c_name.as_ptr())
+            };
+            self.push_val(res)
+        }
+
+        fn build_extract_element(&mut self, vec: LlvmValId, idx: u32, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let v = self.get_val(vec);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let idx_v = unsafe { (sym.const_int)(i32_ty, idx as u64, 0) };
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (sym.build_extract_element)(active.builder, v, idx_v, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_insert_element(
+            &mut self,
+            vec: LlvmValId,
+            elem: LlvmValId,
+            idx: u32,
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let v = self.get_val(vec);
+            let e = self.get_val(elem);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let idx_v = unsafe { (sym.const_int)(i32_ty, idx as u64, 0) };
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (sym.build_insert_element)(active.builder, v, e, idx_v, c_name.as_ptr()) };
             self.push_val(res)
         }
 

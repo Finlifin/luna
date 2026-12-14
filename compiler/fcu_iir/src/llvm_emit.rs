@@ -37,6 +37,9 @@ mod match_dag_emit;
 #[path = "bitvec_region_emit.rs"]
 mod bitvec_region_emit;
 
+#[path = "scan_loop_emit.rs"]
+mod scan_loop_emit;
+
 pub use bitvec_region_emit::BitVecOptConfig;
 
 // ── Opaque Direct LLVM-C Handle Types ────────────────────────────────────────
@@ -77,6 +80,10 @@ pub enum LlvmTypeDesc {
     Array {
         elem: LlvmTypeId,
         len: u64,
+    },
+    Vector {
+        elem: LlvmTypeId,
+        len: u32,
     },
     FnPtr,
 }
@@ -687,6 +694,41 @@ pub trait LlvmBuilderSink {
 
     fn build_store_volatile(&mut self, val: LlvmValId, ptr: LlvmValId) {
         self.build_store(val, ptr);
+    }
+
+    fn const_vector(&mut self, elems: &[LlvmValId]) -> LlvmValId {
+        let _ = elems;
+        let ty = self.define_type(LlvmTypeDesc::Int(8));
+        self.const_null(ty)
+    }
+
+    fn build_bitcast(&mut self, val: LlvmValId, dst_ty: LlvmTypeId, name: &str) -> LlvmValId {
+        self.build_conv(UnaryConvOp::BitConvert, val, dst_ty, name)
+    }
+
+    fn build_shuffle_vector(
+        &mut self,
+        v1: LlvmValId,
+        _v2: LlvmValId,
+        _mask: &[u32],
+        _name: &str,
+    ) -> LlvmValId {
+        v1
+    }
+
+    fn build_extract_element(&mut self, _vec: LlvmValId, _idx: u32, _name: &str) -> LlvmValId {
+        let ty = self.define_type(LlvmTypeDesc::Int(1));
+        self.const_null(ty)
+    }
+
+    fn build_insert_element(
+        &mut self,
+        vec: LlvmValId,
+        _elem: LlvmValId,
+        _idx: u32,
+        _name: &str,
+    ) -> LlvmValId {
+        vec
     }
 
     /// Compute the exact ABI byte size of `ty` as an `i64` via `ptrtoint(gep ty, null, 1)`.
@@ -1830,10 +1872,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             verify_iir_unit(self.fcu, &all_units[idx]).map_err(EmitError::VerificationFailed)?;
         }
 
+        let mut unit_by_key: FxHashMap<
+            (DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId),
+            usize,
+        > = FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
+        for (ui, u) in all_units.iter().enumerate() {
+            unit_by_key.insert(
+                (
+                    u.key.decl,
+                    self.fcu.pool.term_slice(u.key.type_args).to_vec(),
+                    u.key.env_shape,
+                ),
+                ui,
+            );
+        }
+
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
         for &idx in &cgu.unit_indices {
-            self.emit_unit_body_unchecked(&all_units[idx])?;
+            self.emit_unit_body_unchecked(&all_units[idx], all_units, &unit_by_key)?;
         }
 
         self.sink.end_module();
@@ -1850,12 +1907,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Result<LlvmFnId, EmitError> {
         verify_iir_unit(self.fcu, unit).map_err(EmitError::VerificationFailed)?;
         self.sink.begin_module(&unit.symbol, target_triple);
-        let fid = self.emit_unit_body_unchecked(unit)?;
+        let empty_map = FxHashMap::default();
+        let fid = self.emit_unit_body_unchecked(unit, &[], &empty_map)?;
         self.sink.end_module();
         Ok(fid)
     }
 
-    fn emit_unit_body_unchecked(&mut self, unit: &IirUnit) -> Result<LlvmFnId, EmitError> {
+    fn emit_unit_body_unchecked(
+        &mut self,
+        unit: &IirUnit,
+        all_units: &[IirUnit],
+        unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+    ) -> Result<LlvmFnId, EmitError> {
         let ev_slots = if unit.link_attrs.abi == CallConv::FlurryFast {
             crate::unit::collect_evidence_slots(self.fcu, unit.effect_row)
         } else {
@@ -2054,6 +2117,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             local_slots,
             immutable_locals: immutable_locals.clone(),
             skip_bitvec_opt_id: None,
+            skip_scan_loop_id: None,
+            all_units,
+            unit_by_key,
             loop_targets: FxHashMap::default(),
             current_bb: entry_bb,
             terminated: false,
@@ -2238,6 +2304,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     local_slots: cl_slots,
                     immutable_locals: immutable_locals.clone(),
                     skip_bitvec_opt_id: None,
+                    skip_scan_loop_id: None,
+                    all_units,
+                    unit_by_key,
                     loop_targets: FxHashMap::default(),
                     current_bb: cl_entry,
                     terminated: false,
@@ -2440,6 +2509,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     local_slots: hdl_slots,
                     immutable_locals: immutable_locals.clone(),
                     skip_bitvec_opt_id: None,
+                    skip_scan_loop_id: None,
+                    all_units,
+                    unit_by_key,
                     loop_targets: FxHashMap::default(),
                     current_bb: hdl_entry,
                     terminated: false,
@@ -2691,6 +2763,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     local_slots: body_slots,
                     immutable_locals: immutable_locals.clone(),
                     skip_bitvec_opt_id: None,
+                    skip_scan_loop_id: None,
+                    all_units,
+                    unit_by_key,
                     loop_targets: FxHashMap::default(),
                     current_bb: body_entry,
                     terminated: false,
@@ -2864,6 +2939,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     local_slots: hdl_slots,
                     immutable_locals: immutable_locals.clone(),
                     skip_bitvec_opt_id: None,
+                    skip_scan_loop_id: None,
+                    all_units,
+                    unit_by_key,
                     loop_targets: FxHashMap::default(),
                     current_bb: hdl_entry,
                     terminated: false,
@@ -4449,6 +4527,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             IirInstView::Loop { label, body } => {
+                if let Some(handled) =
+                    self.try_emit_simd_byte_scan_loop(ctx, id, label, body, inst_ty)?
+                {
+                    return Ok(handled);
+                }
                 let hdr_lbl = self.fresh_label("loop_hdr");
                 let exit_lbl = self.fresh_label("loop_exit");
                 let hdr_bb = self.sink.append_block(ctx.func, &hdr_lbl);
@@ -11696,6 +11779,9 @@ struct FnEmitCtx<'a> {
     local_slots: Vec<LlvmValId>,
     immutable_locals: bitvec_region_emit::ImmutableLocalInfo,
     skip_bitvec_opt_id: Option<IirId>,
+    skip_scan_loop_id: Option<IirId>,
+    all_units: &'a [IirUnit],
+    unit_by_key: &'a FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
     loop_targets: FxHashMap<LocalIdx, (LlvmBlockId, LlvmBlockId)>,
     current_bb: LlvmBlockId,
     terminated: bool,

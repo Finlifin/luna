@@ -18,6 +18,7 @@
 //!   [`BaselineProgram`](baseline::BaselineProgram) on `Unknown(Budget)`, and
 //!   [`SynthesisCache`](synth::SynthesisCache).
 
+pub mod automata;
 pub mod baseline;
 pub mod ir;
 pub mod rewrites;
@@ -26,6 +27,11 @@ pub mod smt;
 pub mod synth;
 pub mod zero_width;
 
+pub use automata::{
+    AutomataError, BoundedHistoryProof, BoundedHistoryResult, ByteClassifierPlan, ByteDfa,
+    ByteRangeClause, ByteSet, MinimizedByteDfa, ParallelWindowValidator, PrefixRule,
+    StateTransitionTerm, synthesize_byte_classifier, synthesize_nibble_lut_cover,
+};
 pub use baseline::{
     BaselineOp, BaselineProgram, EvalError, EvalResult, TraceEvent, eval_region, eval_region_value,
     lower_to_baseline,
