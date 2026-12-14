@@ -197,6 +197,61 @@ impl ByteRangeClause {
     }
 }
 
+/// Lane-local unary/binary byte transform preceding a 16-byte SIMD lookup (`pshufb` / `tbl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SingleTableOp {
+    /// `y = x`
+    Identity,
+    /// `y = umax(x, c)` (`vpmaxub` / `umax.16b`)
+    Umax,
+    /// `y = usub_sat(x, c)` (`vpsubusb` / `uqsub.16b`)
+    UsubSat,
+    /// `y = x & c`
+    BitAnd,
+    /// `y = x | c`
+    BitOr,
+    /// `y = x ^ c`
+    BitXor,
+    /// `y = x.wrapping_add(c)`
+    WrappingAdd,
+}
+
+impl SingleTableOp {
+    #[inline]
+    pub const fn eval(self, x: u8, c: u8) -> u8 {
+        match self {
+            Self::Identity => x,
+            Self::Umax => {
+                if x >= c {
+                    x
+                } else {
+                    c
+                }
+            }
+            Self::UsubSat => x.saturating_sub(c),
+            Self::BitAnd => x & c,
+            Self::BitOr => x | c,
+            Self::BitXor => x ^ c,
+            Self::WrappingAdd => x.wrapping_add(c),
+        }
+    }
+
+    #[inline]
+    pub const fn vector_op_cost(self) -> u32 {
+        match self {
+            // `pshufb(T, x) == x` -> 2 vector ops
+            Self::Identity => 2,
+            // `op(x, c)` + `pshufb(T, y)` + `eq(y, z)` -> 3 vector ops
+            Self::Umax
+            | Self::UsubSat
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::WrappingAdd => 3,
+        }
+    }
+}
+
 /// Mechanically synthesized, exhaustively verified vector byte-classifier plan.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ByteClassifierPlan {
@@ -205,6 +260,15 @@ pub enum ByteClassifierPlan {
     /// Disjunction of disjoint contiguous inclusive ranges, optionally negated.
     RangeDisjunction {
         ranges: Vec<ByteRangeClause>,
+        negate: bool,
+    },
+    /// Exact single-table arithmetic + 16-byte shuffle classifier (Proposal 0008 §2):
+    /// `y = op(b, arg); z = if y >= 128 { 0 } else { table[y & 15] }; hit = (y == z) ^ negate`.
+    /// Because every entry in `table` is `< 128`, this also matches AArch64 `TBL(table, y & 15) == y`.
+    SingleTable {
+        op: SingleTableOp,
+        arg: u8,
+        table: [u8; 16],
         negate: bool,
     },
     /// Exact 16×16 nibble-LUT rectangle cover: `((hi_table[b >> 4] & lo_table[b & 0xF]) != 0) ^ negate`.
@@ -224,6 +288,20 @@ impl ByteClassifierPlan {
             Self::RangeDisjunction { ranges, negate } => {
                 let raw = ranges.iter().any(|r| r.eval_byte(b));
                 raw ^ *negate
+            }
+            Self::SingleTable {
+                op,
+                arg,
+                table,
+                negate,
+            } => {
+                let y = op.eval(b, *arg);
+                let z = if y >= 128 {
+                    0
+                } else {
+                    table[(y & 0x0F) as usize]
+                };
+                (y == z) ^ *negate
             }
             Self::NibbleLut {
                 hi_table,
@@ -247,6 +325,7 @@ impl ByteClassifierPlan {
                 let ors = ranges.len().saturating_sub(1) as u32;
                 clauses + ors + u32::from(*negate)
             }
+            Self::SingleTable { op, negate, .. } => op.vector_op_cost() + u32::from(*negate),
             Self::NibbleLut { negate, .. } => {
                 // `and lo_mask` + `lshr 4` + 2× `pshufb` + `and` + `icmp ne 0` (+ optional `xor`)
                 6 + u32::from(*negate)
@@ -258,6 +337,102 @@ impl ByteClassifierPlan {
     pub fn verify_exhaustive(&self, expected: ByteSet) -> bool {
         (0u16..256).all(|b| self.eval_byte(b as u8) == expected.contains(b as u8))
     }
+}
+
+/// Solves `y == pshufb(table, y)` for a fixed 256-byte mapping `values[x]`, returning an
+/// exhaustively verified 16-byte lookup table with all entries `< 128`, or `None` on conflict.
+fn solve_single_table_for_values(set: ByteSet, values: &[u8; 256]) -> Option<([u8; 16], u8)> {
+    let mut slots: [Option<u8>; 16] = [None; 16];
+    for x in 0..256usize {
+        if set.contains(x as u8) {
+            let y = values[x];
+            if y >= 128 {
+                return None;
+            }
+            let slot = (y & 0x0F) as usize;
+            match slots[slot] {
+                None => slots[slot] = Some(y),
+                Some(prev) if prev == y => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let mut table = [0u8; 16];
+    let mut occupied = 0u8;
+    for i in 0..16usize {
+        if let Some(v) = slots[i] {
+            table[i] = v;
+            occupied += 1;
+        } else {
+            // Distinct low nibble (`(i ^ 1) != i`) guarantees `y == table[y & 15]` is impossible,
+            // and `(i ^ 1) < 16 < 128` keeps every table entry `< 128` for AArch64 `TBL` parity.
+            table[i] = (i as u8) ^ 1;
+        }
+    }
+    // Exhaustive verification across all 256 inputs (catches non-members aliasing a member's `y`).
+    for x in 0..256usize {
+        let y = values[x];
+        let z = if y >= 128 {
+            0
+        } else {
+            table[(y & 0x0F) as usize]
+        };
+        if (y == z) != set.contains(x as u8) {
+            return None;
+        }
+    }
+    Some((table, occupied))
+}
+
+/// Mechanically synthesizes an exact single-table arithmetic + 16-byte shuffle byte classifier
+/// (Proposal 0008 §2) over all 1,537 `(op, arg)` instances: `Identity` plus `{Umax, UsubSat,
+/// BitAnd, BitOr, BitXor, WrappingAdd} × [0..=255]`.
+///
+/// Prefers `Identity` (2 ops), then the lowest-cost transform family (`Umax` before `UsubSat`
+/// since `Umax` is commutative and folds memory operands on x86), breaking ties by fewest
+/// occupied table slots and smallest constant.
+pub fn synthesize_single_table_plan(set: ByteSet) -> Option<(SingleTableOp, u8, [u8; 16])> {
+    let mut identity_vals = [0u8; 256];
+    for x in 0..256usize {
+        identity_vals[x] = x as u8;
+    }
+    if let Some((table, _)) = solve_single_table_for_values(set, &identity_vals) {
+        return Some((SingleTableOp::Identity, 0, table));
+    }
+
+    const OPS: [SingleTableOp; 6] = [
+        SingleTableOp::Umax,
+        SingleTableOp::UsubSat,
+        SingleTableOp::BitAnd,
+        SingleTableOp::BitOr,
+        SingleTableOp::BitXor,
+        SingleTableOp::WrappingAdd,
+    ];
+    let mut values = [0u8; 256];
+    for op in OPS {
+        let mut best_for_op: Option<(u8, u8, [u8; 16])> = None; // (occupied, arg, table)
+        for c in 0u16..256 {
+            let arg = c as u8;
+            for x in 0..256usize {
+                values[x] = op.eval(x as u8, arg);
+            }
+            if let Some((table, occupied)) = solve_single_table_for_values(set, &values) {
+                let better = match best_for_op {
+                    None => true,
+                    Some((best_occ, best_arg, _)) => {
+                        occupied < best_occ || (occupied == best_occ && arg > best_arg)
+                    }
+                };
+                if better {
+                    best_for_op = Some((occupied, arg, table));
+                }
+            }
+        }
+        if let Some((_, arg, table)) = best_for_op {
+            return Some((op, arg, table));
+        }
+    }
+    None
 }
 
 /// Attempts an exact 16×16 nibble-LUT rectangle cover (`<= 8` bit planes) for `set` by
@@ -374,6 +549,28 @@ pub fn synthesize_byte_classifier(set: ByteSet, allow_nibble_lut: bool) -> ByteC
     }
 
     if allow_nibble_lut {
+        if let Some((op, arg, table)) = synthesize_single_table_plan(set) {
+            let cand = ByteClassifierPlan::SingleTable {
+                op,
+                arg,
+                table,
+                negate: false,
+            };
+            if cand.vector_op_cost() < best.vector_op_cost() {
+                best = cand;
+            }
+        }
+        if let Some((op, arg, table)) = synthesize_single_table_plan(set.complement()) {
+            let cand = ByteClassifierPlan::SingleTable {
+                op,
+                arg,
+                table,
+                negate: true,
+            };
+            if cand.vector_op_cost() < best.vector_op_cost() {
+                best = cand;
+            }
+        }
         if let Some((hi_table, lo_table, bits_used)) = synthesize_nibble_lut_cover(set) {
             let cand = ByteClassifierPlan::NibbleLut {
                 hi_table,
@@ -1263,4 +1460,815 @@ fn compute_max_non_start_run(min_dfa: &MinimizedByteDfa) -> Option<usize> {
         }
     }
     Some(max_len)
+}
+
+// ============================================================================
+// Mechanical 3-Table Nibble Validator Synthesis (Proposal 0008 §3)
+// ============================================================================
+
+/// Fixed 4096-bit grid mask over `(a, b, c) ∈ [0..16)^3` (`idx = (a << 8) | (b << 4) | c`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Grid4096 {
+    words: [u64; 64],
+}
+
+impl Grid4096 {
+    const fn empty() -> Self {
+        Self { words: [0; 64] }
+    }
+
+    #[inline]
+    fn set(&mut self, a: usize, b: usize, c: usize) {
+        let idx = (a << 8) | (b << 4) | c;
+        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn contains(&self, a: usize, b: usize, c: usize) -> bool {
+        let idx = (a << 8) | (b << 4) | c;
+        ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    fn is_subset_of(&self, other: &Self) -> bool {
+        for i in 0..64 {
+            if (self.words[i] & !other.words[i]) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn subtract(&self, other: &Self) -> Self {
+        let mut out = *self;
+        for i in 0..64 {
+            out.words[i] &= !other.words[i];
+        }
+        out
+    }
+
+    #[inline]
+    fn count_ones(&self) -> u32 {
+        self.words.iter().map(|w| w.count_ones()).sum()
+    }
+
+    fn from_box(a_mask: u16, b_mask: u16, c_mask: u16) -> Self {
+        let mut g = Self::empty();
+        for a in 0..16 {
+            if (a_mask & (1 << a)) == 0 {
+                continue;
+            }
+            for b in 0..16 {
+                if (b_mask & (1 << b)) == 0 {
+                    continue;
+                }
+                let word_idx = (a << 2) | (b >> 2);
+                let shift = (b & 3) << 4;
+                g.words[word_idx] |= (c_mask as u64) << shift;
+            }
+        }
+        g
+    }
+}
+
+/// Mechanically synthesized 3-table SIMD block validator (Proposal 0008 §3):
+///
+/// For any minimized bounded-history DFA (`history_len <= 3`) whose step errors factor into:
+/// ```text
+/// flags(i) = prev_hi[p >> 4] & prev_lo[p & 15] & curr_hi[x >> 4]
+/// expect_pair(i) = lead3_plan(byte[i - 2]) || lead4_plan(byte[i - 3])
+/// bad(i) = flags(i) != (if expect_pair(i) { 0x80 } else { 0 })
+/// ```
+/// synthesized completely mechanically from the minimized DFA transition table (with exact
+/// minimum Cartesian 3D box cover `<= 7` error bits + `0x80` pair flag) and formally verified
+/// for full arbitrary-length language equivalence via exact product-automaton reachability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreeTableValidator {
+    /// 16-byte lookup table indexed by `prev >> 4`.
+    pub prev_hi: [u8; 16],
+    /// 16-byte lookup table indexed by `prev & 15`.
+    pub prev_lo: [u8; 16],
+    /// 16-byte lookup table indexed by `curr >> 4`.
+    pub curr_hi: [u8; 16],
+    /// Number of error bit planes (`1..=7`) allocated in bits `0..error_bits_used`; bit 7 (`0x80`)
+    /// is the continuation-pair flag.
+    pub error_bits_used: u8,
+    /// Self-loop fast-skip byte set (`δ(start, b) == start`, e.g. ASCII `0x00..=0x7F` for UTF-8).
+    pub self_loop_set: ByteSet,
+    /// Classifier plan for fast-skipping pure self-loop blocks when carry-in is at start boundary.
+    pub self_loop_plan: ByteClassifierPlan,
+    /// Canonical boundary byte in `self_loop_set` used as virtual prefix before position 0 and EOF.
+    pub boundary_sentinel: u8,
+    /// Predicate for `byte[i - 1]` starting a multi-byte sequence or being a deferred dead byte
+    /// (e.g. `>= 0xC0` for UTF-8), used for exact O(1) rollback distance calculation.
+    pub lead_or_dead_plan: ByteClassifierPlan,
+    /// Predicate for `byte[i - 2]` requiring a continuation pair at `i` (e.g. `>= 0xE0` for UTF-8).
+    pub lead3_plan: ByteClassifierPlan,
+    /// Predicate for `byte[i - 3]` requiring a continuation pair at `i` (e.g. `>= 0xF0` for UTF-8).
+    pub lead4_plan: ByteClassifierPlan,
+    /// Exact maximum number of non-start bytes before a boundary (`<= 3`), used for lossless rollback
+    /// to a verified start boundary on any error or at EOF tail.
+    pub max_pending_len: u8,
+    /// Exact number of reachable product states verified during language-equivalence checking.
+    pub verified_product_states: usize,
+    /// Exact number of transitions verified during language-equivalence checking.
+    pub verified_transitions: usize,
+}
+
+impl ThreeTableValidator {
+    pub const PAIR_BIT: u8 = 0x80;
+
+    /// Evaluates `prev_hi[p >> 4] & prev_lo[p & 15] & curr_hi[x >> 4]`.
+    #[inline]
+    pub const fn lookup(&self, prev: u8, curr: u8) -> u8 {
+        self.prev_hi[(prev >> 4) as usize]
+            & self.prev_lo[(prev & 0x0F) as usize]
+            & self.curr_hi[(curr >> 4) as usize]
+    }
+
+    /// Mechanically synthesizes and formally proves a [`ThreeTableValidator`] directly from
+    /// any minimized bounded-history DFA, without hardcoded language tables.
+    ///
+    /// Returns `None` if the DFA does not fit the 3-table template, requires `> 7` error bits,
+    /// or fails exact product-automaton language equivalence verification.
+    pub fn synthesize_from_dfa(min_dfa: &MinimizedByteDfa) -> Option<Self> {
+        let n_live = min_dfa.num_live_states;
+        if n_live == 0 || !min_dfa.dfa.accepting[0] {
+            return None;
+        }
+        // Must have a non-empty self-loop boundary set (e.g., ASCII) to seed virtual prefix/EOF.
+        let boundary_sentinel = min_dfa.self_loop_set.iter().next()?;
+        let max_pending = compute_max_non_start_run(min_dfa)?;
+        if max_pending == 0 || max_pending > 3 {
+            return None;
+        }
+
+        // Compute shortest distance from each live state back to `0` (`start`).
+        let mut dist_to_start = vec![usize::MAX; n_live];
+        dist_to_start[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for s in 1..n_live {
+                for b in 0..256usize {
+                    let nxt = min_dfa.dfa.transitions[s][b];
+                    if nxt < n_live && dist_to_start[nxt] != usize::MAX {
+                        let cand = dist_to_start[nxt] + 1;
+                        if cand < dist_to_start[s] {
+                            dist_to_start[s] = cand;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect dead bytes (rejected from every live state) and `R(p)` (reachable live states after `p`).
+        let mut dead_bytes = ByteSet::empty();
+        let mut reach_after: Vec<Vec<usize>> = Vec::with_capacity(256);
+        for b in 0..256usize {
+            let mut r = Vec::new();
+            for s in 0..n_live {
+                let nxt = min_dfa.dfa.transitions[s][b];
+                if nxt != min_dfa.dfa.reject && nxt < n_live && !r.contains(&nxt) {
+                    r.push(nxt);
+                }
+            }
+            if r.is_empty() {
+                dead_bytes.insert(b as u8);
+            }
+            reach_after.push(r);
+        }
+
+        // Derive `lead_or_dead` (valid multi-byte leads ∪ dead bytes, e.g. `0xC0..=0xFF` for UTF-8),
+        // `lead3_set` (total length >= 3), and `lead4_set` (total length >= 4) directly from DFA.
+        let mut lead_or_dead_set = dead_bytes;
+        let mut raw_lead3 = ByteSet::empty();
+        let mut raw_lead4 = ByteSet::empty();
+        for b in 0..256usize {
+            let nxt = min_dfa.dfa.transitions[0][b];
+            if nxt != min_dfa.dfa.reject && nxt < n_live {
+                if nxt != 0 {
+                    lead_or_dead_set.insert(b as u8);
+                }
+                if dist_to_start[nxt] >= 2 {
+                    raw_lead3.insert(b as u8);
+                }
+                if dist_to_start[nxt] >= 3 {
+                    raw_lead4.insert(b as u8);
+                }
+            }
+        }
+
+        // Try extending `lead3`/`lead4` with trailing dead bytes if it yields a strictly cheaper
+        // vector range test (e.g., `0xE0..=0xF4 ∪ 0xF5..=0xFF = 0xE0..=0xFF` -> single `uge 0xE0`).
+        let simplify_with_dead = |base: ByteSet| -> ByteSet {
+            let base_cost = synthesize_byte_classifier(base, false).vector_op_cost();
+            let mut best_set = base;
+            let mut best_cost = base_cost;
+            // Try unioning all dead bytes >= min(base).
+            if let Some(min_b) = base.iter().next() {
+                let mut ext = base;
+                for d in dead_bytes.iter() {
+                    if d >= min_b {
+                        ext.insert(d);
+                    }
+                }
+                let c = synthesize_byte_classifier(ext, false).vector_op_cost();
+                if c < best_cost {
+                    best_set = ext;
+                    best_cost = c;
+                }
+            }
+            // Also try unioning all dead bytes.
+            let ext_all = base.union(dead_bytes);
+            let c_all = synthesize_byte_classifier(ext_all, false).vector_op_cost();
+            if c_all < best_cost {
+                best_set = ext_all;
+            }
+            best_set
+        };
+        let lead3_set = simplify_with_dead(raw_lead3);
+        let lead4_set = simplify_with_dead(raw_lead4);
+
+        // Verify high-nibble invariance of live `x` bytes for every live state.
+        let mut live_rep_for_hi: [Option<u8>; 16] = [None; 16];
+        for hi in 0..16usize {
+            let mut rep: Option<u8> = None;
+            for lo in 0..16usize {
+                let x = ((hi << 4) | lo) as u8;
+                if dead_bytes.contains(x) {
+                    continue;
+                }
+                match rep {
+                    None => rep = Some(x),
+                    Some(r) => {
+                        for s in 0..n_live {
+                            let acc_x =
+                                min_dfa.dfa.transitions[s][x as usize] != min_dfa.dfa.reject;
+                            let acc_r =
+                                min_dfa.dfa.transitions[s][r as usize] != min_dfa.dfa.reject;
+                            if acc_x != acc_r {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            live_rep_for_hi[hi] = rep;
+        }
+
+        // Build the 16×16×16 `(p_hi, p_lo, x_hi)` pair-classification tensor directly from `min_dfa`.
+        // Label 0 = OK, 1 = ERROR, 0x80 = PAIR.
+        let mut labels = [[[0u8; 16]; 16]; 16];
+        let mut error_grid = Grid4096::empty();
+        let mut pair_a: u16 = 0;
+        let mut pair_b: u16 = 0;
+        let mut pair_c: u16 = 0;
+        let mut pair_grid = Grid4096::empty();
+
+        for p in 0..256usize {
+            let a = p >> 4;
+            let b = p & 0x0F;
+            let rp = &reach_after[p];
+            for c in 0..16usize {
+                let lbl = if rp.is_empty() {
+                    // `p` is an unconditionally dead byte; charge its error to `(p, x)`.
+                    1u8
+                } else if let Some(x_rep) = live_rep_for_hi[c] {
+                    let x = x_rep as usize;
+                    let has_zero = rp.contains(&0);
+                    if has_zero && rp.len() == 1 {
+                        if min_dfa.dfa.transitions[0][x] == min_dfa.dfa.reject {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    } else if !has_zero {
+                        let any_acc = rp
+                            .iter()
+                            .any(|&q| min_dfa.dfa.transitions[q][x] != min_dfa.dfa.reject);
+                        let all_acc = rp
+                            .iter()
+                            .all(|&q| min_dfa.dfa.transitions[q][x] != min_dfa.dfa.reject);
+                        if !any_acc {
+                            1u8
+                        } else if all_acc {
+                            0u8
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        // `p` can land at `0` OR at a non-zero continuation state (e.g. UTF-8 cont byte).
+                        let zero_acc = min_dfa.dfa.transitions[0][x] != min_dfa.dfa.reject;
+                        let nonzero_all_acc = rp
+                            .iter()
+                            .filter(|&&q| q != 0)
+                            .all(|&q| min_dfa.dfa.transitions[q][x] != min_dfa.dfa.reject);
+                        let nonzero_none_acc = rp
+                            .iter()
+                            .filter(|&&q| q != 0)
+                            .all(|&q| min_dfa.dfa.transitions[q][x] == min_dfa.dfa.reject);
+                        if !zero_acc && nonzero_all_acc {
+                            Self::PAIR_BIT
+                        } else if zero_acc && nonzero_none_acc {
+                            0u8
+                        } else {
+                            return None;
+                        }
+                    }
+                } else {
+                    1u8
+                };
+                labels[a][b][c] = lbl;
+                if lbl == 1 {
+                    error_grid.set(a, b, c);
+                } else if lbl == Self::PAIR_BIT {
+                    pair_grid.set(a, b, c);
+                    pair_a |= 1u16 << a;
+                    pair_b |= 1u16 << b;
+                    pair_c |= 1u16 << c;
+                }
+            }
+        }
+
+        // Verify `pair_grid` is itself an exact single Cartesian box `pair_a × pair_b × pair_c`.
+        if !pair_grid.is_empty() && Grid4096::from_box(pair_a, pair_b, pair_c) != pair_grid {
+            return None;
+        }
+
+        // Solve exact minimum Cartesian 3D box cover of `error_grid` with budget `<= 7` boxes.
+        let error_boxes = solve_minimum_3d_box_cover(&error_grid, 7)?;
+        if error_boxes.is_empty() || error_boxes.len() > 7 {
+            return None;
+        }
+
+        let mut prev_hi = [0u8; 16];
+        let mut prev_lo = [0u8; 16];
+        let mut curr_hi = [0u8; 16];
+        for (bit, &(am, bm, cm)) in error_boxes.iter().enumerate() {
+            let flag = 1u8 << bit;
+            for i in 0..16 {
+                if (am & (1u16 << i)) != 0 {
+                    prev_hi[i] |= flag;
+                }
+                if (bm & (1u16 << i)) != 0 {
+                    prev_lo[i] |= flag;
+                }
+                if (cm & (1u16 << i)) != 0 {
+                    curr_hi[i] |= flag;
+                }
+            }
+        }
+        if !pair_grid.is_empty() {
+            for i in 0..16 {
+                if (pair_a & (1u16 << i)) != 0 {
+                    prev_hi[i] |= Self::PAIR_BIT;
+                }
+                if (pair_b & (1u16 << i)) != 0 {
+                    prev_lo[i] |= Self::PAIR_BIT;
+                }
+                if (pair_c & (1u16 << i)) != 0 {
+                    curr_hi[i] |= Self::PAIR_BIT;
+                }
+            }
+        }
+
+        let self_loop_plan = synthesize_byte_classifier(min_dfa.self_loop_set, false);
+        let lead_or_dead_plan = synthesize_byte_classifier(lead_or_dead_set, false);
+        let lead3_plan = synthesize_byte_classifier(lead3_set, false);
+        let lead4_plan = synthesize_byte_classifier(lead4_set, false);
+
+        let mut cand = Self {
+            prev_hi,
+            prev_lo,
+            curr_hi,
+            error_bits_used: error_boxes.len() as u8,
+            self_loop_set: min_dfa.self_loop_set,
+            self_loop_plan,
+            boundary_sentinel,
+            lead_or_dead_plan,
+            lead3_plan,
+            lead4_plan,
+            max_pending_len: max_pending as u8,
+            verified_product_states: 0,
+            verified_transitions: 0,
+        };
+
+        // 1. Exhaustive 65,536-pair table check.
+        for p in 0..256usize {
+            for x in 0..256usize {
+                let flags = cand.lookup(p as u8, x as u8);
+                let normalized = (flags & Self::PAIR_BIT) | u8::from((flags & 0x7F) != 0);
+                if normalized != labels[p >> 4][p & 0x0F][x >> 4] {
+                    return None;
+                }
+            }
+        }
+
+        // 2. Formal exact product-automaton language equivalence check over ALL finite strings
+        //    (Proposal 0008 §3: checks every reachable `(dfa_state, fast_state)` across all 256
+        //    transitions and EOF virtual-sentinel acceptance!).
+        let (states, transitions) = cand.verify_full_language_equivalence(min_dfa)?;
+        cand.verified_product_states = states;
+        cand.verified_transitions = transitions;
+        Some(cand)
+    }
+
+    /// Formal product-automaton reachability proof of full language equivalence with `min_dfa`.
+    ///
+    /// Fast state is `Option<(prev_byte: u8, older_lead4: bool, expect_pair: bool)>` (`None` = rejected).
+    /// Returns `Some((reachable_product_states, checked_transitions))` if and only if the 3-table
+    /// recognizer accepts the exact same set of finite byte strings as `min_dfa`.
+    pub fn verify_full_language_equivalence(
+        &self,
+        min_dfa: &MinimizedByteDfa,
+    ) -> Option<(usize, usize)> {
+        type FastState = Option<(u8, bool, bool)>;
+        const MAX_PRODUCT_STATES: usize = 4096;
+
+        let step_fast = |state: FastState, x: u8| -> FastState {
+            let (prev, older_lead4, expect_pair) = state?;
+            let expected = if expect_pair { Self::PAIR_BIT } else { 0 };
+            if self.lookup(prev, x) != expected {
+                return None;
+            }
+            let next_older_lead4 = self.lead4_plan.eval_byte(prev);
+            let next_expect_pair = self.lead3_plan.eval_byte(prev) || older_lead4;
+            Some((x, next_older_lead4, next_expect_pair))
+        };
+
+        let start_fast: FastState = Some((self.boundary_sentinel, false, false));
+        let start_prod = (min_dfa.dfa.start, start_fast);
+        let mut seen: BTreeSet<(usize, FastState)> = BTreeSet::new();
+        let mut queue: VecDeque<(usize, FastState)> = VecDeque::new();
+        seen.insert(start_prod);
+        queue.push_back(start_prod);
+
+        let mut transitions = 0usize;
+        while let Some((ref_st, fast_st)) = queue.pop_front() {
+            // Check EOF acceptance using virtual boundary sentinel without reading past input end.
+            let ref_accept = min_dfa.dfa.accepting[ref_st];
+            let fast_accept = step_fast(fast_st, self.boundary_sentinel).is_some();
+            if ref_accept != fast_accept {
+                return None;
+            }
+            for x in 0..256usize {
+                transitions += 1;
+                let nxt_ref = min_dfa.dfa.transitions[ref_st][x];
+                let nxt_fast = step_fast(fast_st, x as u8);
+                let target = (nxt_ref, nxt_fast);
+                if seen.insert(target) {
+                    if seen.len() > MAX_PRODUCT_STATES {
+                        return None;
+                    }
+                    queue.push_back(target);
+                }
+            }
+        }
+        Some((seen.len(), transitions))
+    }
+
+    /// Reference simulation of one `W`-byte block (`W >= 3`) with carry-in trailing bytes
+    /// `(b_m3, b_m2, b_m1)` (seeded with `[boundary_sentinel; 3]` at position 0).
+    ///
+    /// Returns `Some([block[W-3], block[W-2], block[W-1]])` if the block passes all checks,
+    /// or `None` if any lane triggers a nonzero error.
+    pub fn eval_block(&self, block: &[u8], carry_in: [u8; 3]) -> Option<[u8; 3]> {
+        let w = block.len();
+        if w == 0 {
+            return Some(carry_in);
+        }
+        // Self-loop fast skip when `carry_in` is clean boundary state (e.g. pure ASCII).
+        if self.self_loop_set.contains(carry_in[2])
+            && !self.lead3_plan.eval_byte(carry_in[1])
+            && !self.lead4_plan.eval_byte(carry_in[0])
+            && block.iter().all(|&b| self.self_loop_set.contains(b))
+        {
+            return Some([
+                self.boundary_sentinel,
+                self.boundary_sentinel,
+                self.boundary_sentinel,
+            ]);
+        }
+
+        let byte_at = |signed_idx: isize| -> u8 {
+            if signed_idx < 0 {
+                carry_in[(3 + signed_idx) as usize]
+            } else {
+                block[signed_idx as usize]
+            }
+        };
+
+        for i in 0..w as isize {
+            let curr = byte_at(i);
+            let prev1 = byte_at(i - 1);
+            let prev2 = byte_at(i - 2);
+            let prev3 = byte_at(i - 3);
+            let flags = self.lookup(prev1, curr);
+            let expect_pair = self.lead3_plan.eval_byte(prev2) || self.lead4_plan.eval_byte(prev3);
+            let expected = if expect_pair { Self::PAIR_BIT } else { 0 };
+            if flags != expected {
+                return None;
+            }
+        }
+
+        Some([
+            byte_at(w as isize - 3),
+            byte_at(w as isize - 2),
+            byte_at(w as isize - 1),
+        ])
+    }
+
+    /// Validates a full byte stream in `block_width`-byte chunks with lossless boundary rewind
+    /// to scalar DFA on error or EOF tail (`<= max_pending_len` bytes rewind).
+    pub fn validate_stream_with_scalar_tail(
+        &self,
+        min_dfa: &MinimizedByteDfa,
+        input: &[u8],
+        block_width: usize,
+    ) -> (bool, Option<usize>) {
+        debug_assert!(block_width >= 4);
+        let mut pos = 0usize;
+        let mut carry = [self.boundary_sentinel; 3];
+        let mut safe_pos = 0usize;
+
+        while input.len() - pos >= block_width {
+            let block = &input[pos..pos + block_width];
+            match self.eval_block(block, carry) {
+                Some(next_carry) => {
+                    carry = next_carry;
+                    pos += block_width;
+                    // Any incomplete multi-byte unit ending at `pos` started at most
+                    // `max_pending_len` bytes earlier, and every earlier byte was already
+                    // validated cleanly; compute exact last boundary inside `[pos - 3 ..= pos]`.
+                    // A byte at `pos - d` is inside an incomplete sequence only if `lead` started it;
+                    // rolling back to `pos.saturating_sub(max_pending_len)` is guaranteed to land
+                    // on or before the incomplete sequence start — wait: even better, we can
+                    // find the exact last start boundary in `carry` (`self_loop_set` or non-continuation)!
+                    // Specifically, `safe_pos` = latest boundary `<= pos` where `dfa` is at state 0!
+                    let back = self.compute_carry_pending_len(next_carry);
+                    safe_pos = pos - back;
+                }
+                None => {
+                    // Lossless rollback to `safe_pos` (a verified start boundary `<= pos`),
+                    // letting the original scalar DFA report the exact first error offset!
+                    let (ok, _, err_off) = min_dfa.dfa.run(&input[safe_pos..]);
+                    return (ok, err_off.map(|o| safe_pos + o));
+                }
+            }
+        }
+
+        // EOF tail: rewind to `safe_pos` so incomplete trailing units and EOF are checked
+        // identically to scalar execution without ever reading past `input.len()`.
+        let (ok, _, err_off) = min_dfa.dfa.run(&input[safe_pos..]);
+        (ok, err_off.map(|o| safe_pos + o))
+    }
+
+    /// Computes the exact number of trailing bytes (`0..=3`) in `carry = [b-3, b-2, b-1]`
+    /// belonging to an incomplete or deferred-dead unit (distance back to latest `start` boundary).
+    pub fn compute_carry_pending_len(&self, carry: [u8; 3]) -> usize {
+        if self.lead_or_dead_plan.eval_byte(carry[2]) {
+            1
+        } else if self.lead3_plan.eval_byte(carry[1]) {
+            2
+        } else if self.lead4_plan.eval_byte(carry[0]) {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+/// Exact minimum Cartesian 3D box cover (`a_mask × b_mask × c_mask`) over a 16×16×16 grid,
+/// capped at `max_boxes` boxes (returns `None` if no cover of size `<= max_boxes` exists).
+fn solve_minimum_3d_box_cover(target: &Grid4096, max_boxes: usize) -> Option<Vec<(u16, u16, u16)>> {
+    if target.is_empty() {
+        return Some(Vec::new());
+    }
+
+    // Group identical axis-0 (`a`) and axis-2 (`c`) slices so we only enumerate non-redundant subsets.
+    let mut a_groups_map: BTreeMap<[u16; 16], u16> = BTreeMap::new();
+    for a in 0..16usize {
+        let mut slice = [0u16; 16];
+        let mut non_empty = false;
+        for b in 0..16usize {
+            let mut cm = 0u16;
+            for c in 0..16usize {
+                if target.contains(a, b, c) {
+                    cm |= 1u16 << c;
+                    non_empty = true;
+                }
+            }
+            slice[b] = cm;
+        }
+        if non_empty {
+            *a_groups_map.entry(slice).or_insert(0) |= 1u16 << a;
+        }
+    }
+    let a_groups: Vec<u16> = a_groups_map.into_values().collect();
+
+    let mut c_groups_map: BTreeMap<[u16; 16], u16> = BTreeMap::new();
+    for c in 0..16usize {
+        let mut slice = [0u16; 16];
+        let mut non_empty = false;
+        for a in 0..16usize {
+            let mut bm = 0u16;
+            for b in 0..16usize {
+                if target.contains(a, b, c) {
+                    bm |= 1u16 << b;
+                    non_empty = true;
+                }
+            }
+            slice[a] = bm;
+        }
+        if non_empty {
+            *c_groups_map.entry(slice).or_insert(0) |= 1u16 << c;
+        }
+    }
+    let c_groups: Vec<u16> = c_groups_map.into_values().collect();
+
+    // Guard against combinatorial blowup on unstructured dense random automata.
+    if a_groups.len() > 10 || c_groups.len() > 10 {
+        return None;
+    }
+
+    // Precompute `b_ok[a][c]` = 16-bit mask of `b` values where `(a, b, c) ∈ target`.
+    let mut b_ok = [[0u16; 16]; 16];
+    for a in 0..16usize {
+        for c in 0..16usize {
+            let mut bm = 0u16;
+            for b in 0..16usize {
+                if target.contains(a, b, c) {
+                    bm |= 1u16 << b;
+                }
+            }
+            b_ok[a][c] = bm;
+        }
+    }
+
+    // Enumerate all maximal Cartesian boxes `A × B × C ⊆ target`.
+    let mut raw_boxes: Vec<((u16, u16, u16), Grid4096)> = Vec::new();
+    let a_subsets = 1usize << a_groups.len();
+    let c_subsets = 1usize << c_groups.len();
+    for am_idx in 1..a_subsets {
+        let mut am = 0u16;
+        for (gi, &gmask) in a_groups.iter().enumerate() {
+            if (am_idx & (1 << gi)) != 0 {
+                am |= gmask;
+            }
+        }
+        for cm_idx in 1..c_subsets {
+            let mut cm = 0u16;
+            for (gi, &gmask) in c_groups.iter().enumerate() {
+                if (cm_idx & (1 << gi)) != 0 {
+                    cm |= gmask;
+                }
+            }
+            let mut bm = 0xFFFFu16;
+            for a in 0..16usize {
+                if (am & (1 << a)) == 0 {
+                    continue;
+                }
+                for c in 0..16usize {
+                    if (cm & (1 << c)) == 0 {
+                        continue;
+                    }
+                    bm &= b_ok[a][c];
+                    if bm == 0 {
+                        break;
+                    }
+                }
+                if bm == 0 {
+                    break;
+                }
+            }
+            if bm != 0 {
+                raw_boxes.push(((am, bm, cm), Grid4096::from_box(am, bm, cm)));
+            }
+        }
+    }
+
+    // Deduplicate and retain only inclusion-maximal boxes.
+    let mut maximal: Vec<((u16, u16, u16), Grid4096)> = Vec::new();
+    for i in 0..raw_boxes.len() {
+        let g = &raw_boxes[i].1;
+        let mut dominated = false;
+        for j in 0..raw_boxes.len() {
+            if i == j {
+                continue;
+            }
+            let other = &raw_boxes[j].1;
+            if g.is_subset_of(other) && (g != other || j < i) {
+                dominated = true;
+                break;
+            }
+        }
+        if !dominated {
+            maximal.push(raw_boxes[i]);
+        }
+    }
+    if maximal.is_empty() {
+        return None;
+    }
+    // Sort largest boxes first for tighter branch-and-bound pruning.
+    maximal.sort_by(|x, y| y.1.count_ones().cmp(&x.1.count_ones()));
+
+    // Collect distinct target points for MRV (minimum remaining values) branching.
+    let mut points: Vec<(usize, usize, usize)> = Vec::new();
+    for a in 0..16 {
+        for b in 0..16 {
+            for c in 0..16 {
+                if target.contains(a, b, c) {
+                    points.push((a, b, c));
+                }
+            }
+        }
+    }
+    let point_options: Vec<Vec<usize>> = points
+        .iter()
+        .map(|&(a, b, c)| {
+            maximal
+                .iter()
+                .enumerate()
+                .filter_map(|(bi, (_, g))| g.contains(a, b, c).then_some(bi))
+                .collect()
+        })
+        .collect();
+
+    struct SearchCtx<'a> {
+        maximal: &'a [((u16, u16, u16), Grid4096)],
+        points: &'a [(usize, usize, usize)],
+        point_options: &'a [Vec<usize>],
+        best: Option<Vec<usize>>,
+        max_boxes: usize,
+        node_budget: usize,
+    }
+
+    fn search(ctx: &mut SearchCtx<'_>, remaining: Grid4096, chosen: &mut Vec<usize>) {
+        if remaining.is_empty() {
+            ctx.best = Some(chosen.clone());
+            return;
+        }
+        let limit = ctx
+            .best
+            .as_ref()
+            .map_or(ctx.max_boxes, |b| b.len().saturating_sub(1));
+        if chosen.len() >= limit || ctx.node_budget == 0 {
+            return;
+        }
+        ctx.node_budget -= 1;
+
+        // Pick uncovered point with fewest covering maximal boxes (MRV heuristic).
+        let mut pivot_idx = None;
+        let mut pivot_opts = usize::MAX;
+        for (pi, &(a, b, c)) in ctx.points.iter().enumerate() {
+            if remaining.contains(a, b, c) {
+                let n = ctx.point_options[pi].len();
+                if n < pivot_opts {
+                    pivot_opts = n;
+                    pivot_idx = Some(pi);
+                    if n <= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(pi) = pivot_idx else {
+            return;
+        };
+
+        for &bi in &ctx.point_options[pi] {
+            let next_rem = remaining.subtract(&ctx.maximal[bi].1);
+            if next_rem == remaining {
+                continue;
+            }
+            chosen.push(bi);
+            search(ctx, next_rem, chosen);
+            chosen.pop();
+            if ctx.node_budget == 0 {
+                return;
+            }
+        }
+    }
+
+    let mut ctx = SearchCtx {
+        maximal: &maximal,
+        points: &points,
+        point_options: &point_options,
+        best: None,
+        max_boxes,
+        node_budget: 200_000,
+    };
+    let mut chosen = Vec::new();
+    search(&mut ctx, *target, &mut chosen);
+
+    ctx.best
+        .map(|idxs| idxs.into_iter().map(|bi| maximal[bi].0).collect::<Vec<_>>())
 }

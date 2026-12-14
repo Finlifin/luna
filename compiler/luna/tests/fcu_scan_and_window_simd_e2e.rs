@@ -383,6 +383,22 @@ fn mode1_first_event_simd_ir_asm_native_and_fallback() {
             "expected <16 x i8> first-event SIMD scan in `{fn_name}` at -O0:\n{fn_ir}"
         );
     }
+    // Proposal 0008 §2: JSON string stop set (`<32 | '"' | '\\'`) must synthesize SingleTable
+    // (`llvm.umax.v16i8` + 16-byte shuffle lookup), and JSON whitespace must synthesize SingleTable
+    // (`Identity` + 16-byte shuffle lookup) on SSSE3+/NEON hosts!
+    if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
+        let str_ir = extract_fn_ir(&ir_o0, "scan_str_event_ptr");
+        assert!(
+            str_ir.contains("llvm.umax.v16i8")
+                && (str_ir.contains("pshuf.b") || str_ir.contains("neon.tbl1")),
+            "expected Proposal 0008 SingleTable (`umax` + `pshufb`/`tbl1`) in `scan_str_event_ptr`:\n{str_ir}"
+        );
+        let ws_ir = extract_fn_ir(&ir_o0, "scan_ws_span_ptr");
+        assert!(
+            ws_ir.contains("pshuf.b") || ws_ir.contains("neon.tbl1"),
+            "expected Proposal 0008 SingleTable (`pshufb`/`tbl1`) in `scan_ws_span_ptr`:\n{ws_ir}"
+        );
+    }
 
     // Native -O2 x86_64 assembly verification: must emit hardware SIMD compare/movemask + tzcnt/bsf!
     if cfg!(target_arch = "x86_64") {
@@ -543,6 +559,31 @@ pub fn main() -> i32 {
         error _ => return 15i32,
     };
 
+    -- 5b. Proposal 0008 §3 deferred-lead `0xC0 0x41` straddling a 16-byte chunk boundary (offset 15):
+    --     MUST roll back cleanly to offset 15 and report exact `valid_up_to: 15, error_len: 1`!
+    var c0_cross: Array<u8, 34> = [
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8,
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0xC0u8,
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8,
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8,
+        0x41u8, 0x41u8,
+    ];
+    let c0_sl = unsafe { Slice<u8>.from_raw_parts(c0_cross.as_ptr().addr(), 34usize) };
+    check_std_utf8(c0_sl) match {
+        _! => return 24i32,
+        error Utf8Err.InvalidByte { valid_up_to, error_len } => {
+            if valid_up_to != 15usize or error_len != 1u8 { return 25i32; }
+        },
+        error _ => return 26i32,
+    };
+    check_builtin_utf8(c0_sl) match {
+        _! => return 27i32,
+        error Utf8Err.InvalidByte { valid_up_to, error_len } => {
+            if valid_up_to != 15usize or error_len != 1u8 { return 28i32; }
+        },
+        error _ => return 29i32,
+    };
+
     -- 5. Truncated 3-byte char right at EOF (15 ASCII + E1 80 = 17 bytes):
     --    `builtin.text.validate_utf8` MUST report IncompleteSequence { valid_up_to: 15 }!
     let trunc_sl = unsafe { Slice<u8>.from_raw_parts(cross_err.as_ptr().addr(), 17usize) };
@@ -650,26 +691,35 @@ fn mode2_bounded_history_utf8_and_custom_simd_ir_asm_native_and_fallback() {
         "expected Mode 2 bounded-history SIMD validator in `validate_custom_framed`:\n{custom_ir}"
     );
 
-    // 2. Real sysroot `builtin.text.validate_utf8` MUST lift to Mode 2 bounded-history SIMD!
+    // 2. Real sysroot `builtin.text.validate_utf8` MUST lift to Proposal 0008 §3 3-table SIMD
+    //    (or general `bha_simd_hdr` on targets without 16-byte SIMD shuffle)!
     let builtin_utf8_ir = extract_fn_ir(&ir_o0, "validate_utf8G");
     assert!(
-        builtin_utf8_ir.contains("bha_simd_hdr")
-            && builtin_utf8_ir.contains("bha_simd_fast")
+        ((builtin_utf8_ir.contains("tt_hdr")
+            && builtin_utf8_ir.contains("tt_fast")
+            && builtin_utf8_ir.contains("tt_rewind")
+            && (builtin_utf8_ir.contains("pshuf.b") || builtin_utf8_ir.contains("neon.tbl1")))
+            || (builtin_utf8_ir.contains("bha_simd_hdr")
+                && builtin_utf8_ir.contains("bha_simd_fast")
+                && builtin_utf8_ir.contains("bha_simd_rewind")))
             && builtin_utf8_ir.contains("load <16 x i8>")
-            && builtin_utf8_ir.contains("shufflevector")
-            && builtin_utf8_ir.contains("bha_simd_rewind"),
-        "expected Mode 2 bounded-history SIMD validator in `builtin.text.validate_utf8`:\n{builtin_utf8_ir}"
+            && builtin_utf8_ir.contains("shufflevector"),
+        "expected Mode 2 bounded-history / 3-table SIMD validator in `builtin.text.validate_utf8`:\n{builtin_utf8_ir}"
     );
 
-    // 3. Real sysroot `std.text.utf8.validate_utf8_raw` MUST lift to Mode 2 bounded-history SIMD!
+    // 3. Real sysroot `std.text.utf8.validate_utf8_raw` MUST lift to Proposal 0008 §3 3-table SIMD!
     let std_utf8_ir = extract_fn_ir(&ir_o0, "validate_utf8_raw");
     assert!(
-        std_utf8_ir.contains("bha_simd_hdr")
-            && std_utf8_ir.contains("bha_simd_fast")
+        ((std_utf8_ir.contains("tt_hdr")
+            && std_utf8_ir.contains("tt_fast")
+            && std_utf8_ir.contains("tt_rewind")
+            && (std_utf8_ir.contains("pshuf.b") || std_utf8_ir.contains("neon.tbl1")))
+            || (std_utf8_ir.contains("bha_simd_hdr")
+                && std_utf8_ir.contains("bha_simd_fast")
+                && std_utf8_ir.contains("bha_simd_rewind")))
             && std_utf8_ir.contains("load <16 x i8>")
-            && std_utf8_ir.contains("shufflevector")
-            && std_utf8_ir.contains("bha_simd_rewind"),
-        "expected Mode 2 bounded-history SIMD validator in `std.text.utf8.validate_utf8_raw`:\n{std_utf8_ir}"
+            && std_utf8_ir.contains("shufflevector"),
+        "expected Mode 2 bounded-history / 3-table SIMD validator in `std.text.utf8.validate_utf8_raw`:\n{std_utf8_ir}"
     );
 
     // 4. Native -O2 x86_64 assembly verification

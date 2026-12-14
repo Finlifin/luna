@@ -29,8 +29,9 @@ pub mod zero_width;
 
 pub use automata::{
     AutomataError, BoundedHistoryProof, BoundedHistoryResult, ByteClassifierPlan, ByteDfa,
-    ByteRangeClause, ByteSet, MinimizedByteDfa, ParallelWindowValidator, PrefixRule,
-    StateTransitionTerm, synthesize_byte_classifier, synthesize_nibble_lut_cover,
+    ByteRangeClause, ByteSet, MinimizedByteDfa, ParallelWindowValidator, PrefixRule, SingleTableOp,
+    StateTransitionTerm, ThreeTableValidator, synthesize_byte_classifier,
+    synthesize_nibble_lut_cover, synthesize_single_table_plan,
 };
 pub use baseline::{
     BaselineOp, BaselineProgram, EvalError, EvalResult, TraceEvent, eval_region, eval_region_value,

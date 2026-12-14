@@ -258,27 +258,37 @@ impl JsonReader {
         (p, is_float)
     }
 
-    pub fn read_int(*self, comptime T: Type) -> !JsonErr T {
-        let (num_end, is_float) = self.scan_number_span()!;
-        return error JsonErr.TypeMismatch while is_float;
+    pub fn read_int_in_span(*self, comptime T: Type, num_end: *u8) -> !JsonErr T {
         let (val, next_ptr) = unsafe { parse_int_ptr(T, self.cur.*, num_end) } match {
             ok! => ok,
             error e => return error map_num_err(e),
         }
         return error JsonErr.InvalidNumber while unsafe { num_end.byte_diff(next_ptr) } != 0usize;
-        self.cur.* = num_end;
+        let span_len = unsafe { num_end.byte_diff(self.cur.*) };
+        self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
         val
     }
 
-    pub fn read_f64(*self) -> !JsonErr f64 {
-        let (num_end, _) = self.scan_number_span()!;
+    pub fn read_f64_in_span(*self, num_end: *u8) -> !JsonErr f64 {
         let (val, next_ptr) = unsafe { parse_f64_ptr(self.cur.*, num_end) } match {
             ok! => ok,
             error e => return error map_num_err(e),
         }
         return error JsonErr.InvalidNumber while unsafe { num_end.byte_diff(next_ptr) } != 0usize;
-        self.cur.* = num_end;
+        let span_len = unsafe { num_end.byte_diff(self.cur.*) };
+        self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
         val
+    }
+
+    pub fn read_int(*self, comptime T: Type) -> !JsonErr T {
+        let (num_end, is_float) = self.scan_number_span()!;
+        return error JsonErr.TypeMismatch while is_float;
+        self.read_int_in_span(T, num_end)
+    }
+
+    pub fn read_f64(*self) -> !JsonErr f64 {
+        let (num_end, _) = self.scan_number_span()!;
+        self.read_f64_in_span(num_end)
     }
 
     -- Reads a JSON string into zero-copy `JsonStr` (borrows directly if no escapes!).

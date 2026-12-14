@@ -464,13 +464,14 @@ where
                     break;
                 }
 
+                let key_s = key.as_str();
                 var matched = false;
                 inline for i in 0..field_count {
                     const sym: Symbol = field_names[i];
                     inline if Type.predicates.has_field(Self, sym) {
                         const key_name: str = sym'tag_name;
                         const fty = meta.structs.FieldType(Self, sym);
-                        if not matched and key.equals_str(key_name) {
+                        if not matched and key_s == key_name {
                             matched = true;
                             if seen[i.as(usize)].* {
                                 parse_err = JsonErr.DuplicateField;

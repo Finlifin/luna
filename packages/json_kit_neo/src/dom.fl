@@ -101,14 +101,14 @@ where
             push_node(doc, JsonNode.str_val(si))
         },
         .minus? or .zero? or .digit_nz? => {
-            let (_, is_float) = reader.scan_number_span()!;
+            let (num_end, is_float) = reader.scan_number_span()!;
             if not is_float {
-                reader.read_int(i64) match {
+                reader.read_int_in_span(i64, num_end) match {
                     iv! => return push_node(doc, JsonNode.int_val(iv)),
                     error _ => {},
                 }
             }
-            let fv = reader.read_f64()!;
+            let fv = reader.read_f64_in_span(num_end)!;
             push_node(doc, JsonNode.float_val(fv))
         },
         .lbracket? => {

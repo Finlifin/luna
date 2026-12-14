@@ -24,7 +24,7 @@
 
 use bitvec_opt::{
     BoundedHistoryResult, ByteClassifierPlan, ByteDfa, ByteSet, ParallelWindowValidator,
-    PrefixRule, synthesize_byte_classifier,
+    PrefixRule, SingleTableOp, ThreeTableValidator, synthesize_byte_classifier,
 };
 use body_ir::{PatId, PatInlineLit, PatView};
 use rustc_hash::FxHashSet;
@@ -2054,11 +2054,22 @@ enum SimdByteLoopPlan {
         cursor: CursorKind,
         stop_plan: ByteClassifierPlan,
     },
-    /// Mode 2: Mechanically derived bounded-history 16-byte SIMD block validator.
+    /// Mode 2a: Mechanically synthesized & product-proven 3-table 16-byte SIMD block validator
+    /// (Proposal 0008 §3: `prev_hi[p>>4] & prev_lo[p&15] & curr_hi[x>>4]`).
+    ThreeTable {
+        cursor: CursorKind,
+        validator: ThreeTableValidator,
+    },
+    /// Mode 2b: General bounded-history 16-byte SIMD block validator (`D_k == ∅`).
     BoundedHistory {
         cursor: CursorKind,
         validator: ParallelWindowValidator,
     },
+}
+
+enum BoundedHistoryDerived {
+    ThreeTable(ThreeTableValidator),
+    ParallelWindow(ParallelWindowValidator),
 }
 
 impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
@@ -2113,6 +2124,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             SimdByteLoopPlan::FirstEvent { cursor, stop_plan } => {
                 let res =
                     self.emit_first_event_simd_loop(ctx, label, body, inst_ty, cursor, &stop_plan)?;
+                Ok(Some(res))
+            }
+            SimdByteLoopPlan::ThreeTable { cursor, validator } => {
+                let res = self.emit_three_table_simd_loop(
+                    ctx, loop_id, label, body, inst_ty, cursor, &validator,
+                )?;
                 Ok(Some(res))
             }
             SimdByteLoopPlan::BoundedHistory { cursor, validator } => {
@@ -2228,14 +2245,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
         };
 
+        let allow_lut = self.sink.supports_vec_u8_lut16()
+            && self.bitvec_opt_config.profile_override != Some(bitvec_opt::TargetProfile::Generic);
+
         // ── Step 2: If multi-byte lookahead occurred, try Mode 2 (Bounded-History DFA) ──
         if saw_read_ahead
-            && let Some(validator) =
-                self.try_derive_bounded_history_validator(ctx, &parsed, resolved_cursor)
+            && let Some(derived) =
+                self.try_derive_bounded_history_validator(ctx, &parsed, resolved_cursor, allow_lut)
         {
-            return Some(SimdByteLoopPlan::BoundedHistory {
-                cursor: resolved_cursor,
-                validator,
+            return Some(match derived {
+                BoundedHistoryDerived::ThreeTable(validator) => SimdByteLoopPlan::ThreeTable {
+                    cursor: resolved_cursor,
+                    validator,
+                },
+                BoundedHistoryDerived::ParallelWindow(validator) => {
+                    SimdByteLoopPlan::BoundedHistory {
+                        cursor: resolved_cursor,
+                        validator,
+                    }
+                }
             });
         }
 
@@ -2247,7 +2275,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if continue_set.is_empty() || stop_set.is_empty() {
             return None;
         }
-        let stop_plan = synthesize_byte_classifier(stop_set, false);
+        let stop_plan = synthesize_byte_classifier(stop_set, allow_lut);
         if !stop_plan.verify_exhaustive(stop_set) || stop_plan.vector_op_cost() > 12 {
             return None;
         }
@@ -2260,13 +2288,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
     /// Runs interval-splitting symbolic execution over `b_0..b_3` to extract exact
     /// [`PrefixRule`]s, minimizes the DFA, derives `D_0 -> ... -> D_k == ∅`, and
-    /// synthesizes + exhaustively verifies a [`ParallelWindowValidator`].
+    /// synthesizes + exhaustively verifies either a [`ThreeTableValidator`] (when
+    /// hardware 16-byte SIMD lookup is supported and the product proof succeeds) or
+    /// a general [`ParallelWindowValidator`].
     fn try_derive_bounded_history_validator(
         &self,
         ctx: &FnEmitCtx<'_>,
         parsed: &ParsedByteLoop,
         cursor: CursorKind,
-    ) -> Option<ParallelWindowValidator> {
+        allow_lut: bool,
+    ) -> Option<BoundedHistoryDerived> {
         let unit = ctx.unit;
         let (cursor_local, primary_base_id, init_locals, _) = self.build_probe_env(unit, cursor);
 
@@ -2364,11 +2395,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if proof.history_len == 0 {
             return None;
         }
+        if allow_lut && let Some(three) = ThreeTableValidator::synthesize_from_dfa(&min_dfa) {
+            return Some(BoundedHistoryDerived::ThreeTable(three));
+        }
         let validator = ParallelWindowValidator::synthesize(&min_dfa, &proof, false)?;
         if !validator.verify_against_dfa(&min_dfa) {
             return None;
         }
-        Some(validator)
+        Some(BoundedHistoryDerived::ParallelWindow(validator))
     }
 
     /// Verifies that an inner `Loop` inside a validator (such as `validate_utf8_raw`'s
@@ -2577,7 +2611,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn is_byte_ptr_term(&self, term: TermId) -> bool {
+    pub(super) fn is_byte_ptr_term(&self, term: TermId) -> bool {
         let eff = unwrap_value_term(self.fcu, term);
         match self.fcu.pool.view(eff) {
             TermData::Pointer(inner) => {
@@ -2590,7 +2624,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn is_byte_slice_term(&self, term: TermId) -> bool {
+    pub(super) fn is_byte_slice_term(&self, term: TermId) -> bool {
         let eff = unwrap_value_term(self.fcu, term);
         match self.fcu.pool.view(eff) {
             TermData::Nominal { decl, args } => {
@@ -2957,10 +2991,137 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     raw
                 }
             }
-            ByteClassifierPlan::NibbleLut { .. } => {
-                // Portable LLVM emission uses RangeDisjunction (`allow_nibble_lut = false`).
-                self.sink.const_null(v16i1_ty)
+            ByteClassifierPlan::SingleTable {
+                op,
+                arg,
+                table,
+                negate,
+            } => {
+                let y = match op {
+                    SingleTableOp::Identity => vec,
+                    SingleTableOp::Umax => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink.build_vec_u8_umax(vec, c, "sc_umax")
+                    }
+                    SingleTableOp::UsubSat => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink.build_vec_u8_usub_sat(vec, c, "sc_usub")
+                    }
+                    SingleTableOp::BitAnd => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink.build_and(vec, c, "sc_and")
+                    }
+                    SingleTableOp::BitOr => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink.build_or(vec, c, "sc_or")
+                    }
+                    SingleTableOp::BitXor => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink.build_xor(vec, c, "sc_xor")
+                    }
+                    SingleTableOp::WrappingAdd => {
+                        let c = self.const_splat_u8(i8_ty, *arg);
+                        self.sink
+                            .build_int_binop(IntegerOp::WrappingAdd, vec, c, "sc_add")
+                    }
+                };
+                let tbl_v = self.const_vec_u8_table(i8_ty, table);
+                let z = self.sink.build_vec_u8_lut16(tbl_v, y, "sc_lut");
+                let raw = self.sink.build_icmp(LlvmCmpPred::Eq, y, z, "sc_luteq");
+                if *negate {
+                    self.sink.build_not(raw, "sc_not")
+                } else {
+                    raw
+                }
             }
+            ByteClassifierPlan::NibbleLut {
+                hi_table,
+                lo_table,
+                negate,
+                ..
+            } => {
+                let c4 = self.const_splat_u8(i8_ty, 4);
+                let c0f = self.const_splat_u8(i8_ty, 0x0F);
+                let hi_idx = self.sink.build_lshr(vec, c4, "sc_hi");
+                let lo_idx = self.sink.build_and(vec, c0f, "sc_lo");
+                let hi_tbl = self.const_vec_u8_table(i8_ty, hi_table);
+                let lo_tbl = self.const_vec_u8_table(i8_ty, lo_table);
+                let hi_val = self.sink.build_vec_u8_lut16(hi_tbl, hi_idx, "sc_hlut");
+                let lo_val = self.sink.build_vec_u8_lut16(lo_tbl, lo_idx, "sc_llut");
+                let both = self.sink.build_and(hi_val, lo_val, "sc_land");
+                let zero_v = self.const_splat_u8(i8_ty, 0);
+                let raw = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ne, both, zero_v, "sc_lne");
+                if *negate {
+                    self.sink.build_not(raw, "sc_not")
+                } else {
+                    raw
+                }
+            }
+        }
+    }
+
+    fn const_vec_u8_table(&mut self, i8_ty: LlvmTypeId, bytes: &[u8; 16]) -> LlvmValId {
+        let mut elems = [self.sink.const_int(i8_ty, 0, false); 16];
+        for (i, &b) in bytes.iter().enumerate() {
+            elems[i] = self.sink.const_int(i8_ty, b as u64, false);
+        }
+        self.sink.const_vector(&elems)
+    }
+
+    /// Evaluates a scalar `u8` against a `ByteClassifierPlan` (used for branchless carry-out
+    /// pending-length calculation on the last 3 bytes of a validated 16-byte chunk).
+    fn emit_byte_classifier_scalar(
+        &mut self,
+        byte_val: LlvmValId,
+        plan: &ByteClassifierPlan,
+    ) -> LlvmValId {
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        match plan {
+            ByteClassifierPlan::Constant(v) => self.sink.const_int(i1_ty, u64::from(*v), false),
+            ByteClassifierPlan::RangeDisjunction { ranges, negate } => {
+                let mut acc: Option<LlvmValId> = None;
+                for r in ranges {
+                    let clause = if r.lo == r.hi {
+                        let c = self.sink.const_int(i8_ty, r.lo as u64, false);
+                        self.sink.build_icmp(LlvmCmpPred::Eq, byte_val, c, "sb_eq")
+                    } else if r.lo == 0 {
+                        let c = self.sink.const_int(i8_ty, r.hi as u64, false);
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ule, byte_val, c, "sb_ule")
+                    } else if r.hi == 255 {
+                        let c = self.sink.const_int(i8_ty, r.lo as u64, false);
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Uge, byte_val, c, "sb_uge")
+                    } else {
+                        let lo_v = self.sink.const_int(i8_ty, r.lo as u64, false);
+                        let span_v = self.sink.const_int(i8_ty, (r.hi - r.lo) as u64, false);
+                        let diff = self.sink.build_int_binop(
+                            IntegerOp::WrappingSubtract,
+                            byte_val,
+                            lo_v,
+                            "sb_sub",
+                        );
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ule, diff, span_v, "sb_rng")
+                    };
+                    acc = Some(match acc {
+                        None => clause,
+                        Some(prev) => self.sink.build_or(prev, clause, "sb_or"),
+                    });
+                }
+                let raw = acc.unwrap_or_else(|| self.sink.const_int(i1_ty, 0, false));
+                if *negate {
+                    self.sink.build_not(raw, "sb_not")
+                } else {
+                    raw
+                }
+            }
+            // `lead_or_dead_plan` / `lead3_plan` / `lead4_plan` are always synthesized with
+            // `allow_nibble_lut = false` (RangeDisjunction / Constant).
+            _ => self.sink.const_int(i1_ty, 0, false),
         }
     }
 
@@ -3454,6 +3615,200 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let _ = (label, body, inst_ty);
         Ok(res)
     }
+
+    /// Emits Mode 2a (Proposal 0008 §3): mechanically synthesized & product-proven 3-table
+    /// `<16 x i8>` SIMD block validator (`prev_hi[p>>4] & prev_lo[p&15] & curr_hi[x>>4]`)
+    /// with self-loop ASCII fast-skip and exact `pending_len` rollback to the original scalar loop!
+    #[allow(clippy::too_many_arguments)]
+    fn emit_three_table_simd_loop(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        loop_id: IirId,
+        label: LocalIdx,
+        body: IirId,
+        inst_ty: LlvmTypeId,
+        cursor: CursorKind,
+        validator: &ThreeTableValidator,
+    ) -> Result<LlvmValId, EmitError> {
+        let ptr_bits = self.fcu.target_pointer_bits;
+        let usize_ty = self.sink.define_type(LlvmTypeDesc::Int(ptr_bits));
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let i16_ty = self.sink.define_type(LlvmTypeDesc::Int(16));
+        let v16i8_ty = self.sink.define_type(LlvmTypeDesc::Vector {
+            elem: i8_ty,
+            len: SIMD_BLOCK_WIDTH,
+        });
+
+        let c0_usize = self.sink.const_int(usize_ty, 0, false);
+        let c1_usize = self.sink.const_int(usize_ty, 1, false);
+        let c2_usize = self.sink.const_int(usize_ty, 2, false);
+        let c3_usize = self.sink.const_int(usize_ty, 3, false);
+        let c16_usize = self
+            .sink
+            .const_int(usize_ty, SIMD_BLOCK_WIDTH as u64, false);
+        let c0_i16 = self.sink.const_int(i16_ty, 0, false);
+        let all_ones_i16 = self.sink.const_int(i16_ty, 0xFFFF, false);
+        let sentinel_vec = self.const_splat_u8(i8_ty, validator.boundary_sentinel);
+
+        // Allocate entry-hoisted carry slots: previous 16-byte block (for `vpalignr` shifts)
+        // and exact trailing `pending_len` back to the latest verified `start` boundary.
+        let prev_blk_slot = self.sink.build_alloca(v16i8_ty, "tt_prev_blk");
+        let pending_slot = self.sink.build_alloca(usize_ty, "tt_pend");
+        self.sink.build_store(sentinel_vec, prev_blk_slot);
+        self.sink.build_store(c0_usize, pending_slot);
+
+        let hdr_lbl = self.fresh_label("tt_hdr");
+        let load_lbl = self.fresh_label("tt_load");
+        let fast_lbl = self.fresh_label("tt_fast");
+        let slow_lbl = self.fresh_label("tt_slow");
+        let advance_lbl = self.fresh_label("tt_adv");
+        let rewind_lbl = self.fresh_label("tt_rewind");
+
+        let hdr_bb = self.sink.append_block(ctx.func, &hdr_lbl);
+        let load_bb = self.sink.append_block(ctx.func, &load_lbl);
+        let fast_bb = self.sink.append_block(ctx.func, &fast_lbl);
+        let slow_bb = self.sink.append_block(ctx.func, &slow_lbl);
+        let advance_bb = self.sink.append_block(ctx.func, &advance_lbl);
+        let rewind_bb = self.sink.append_block(ctx.func, &rewind_lbl);
+
+        self.sink.build_br(hdr_bb);
+
+        // 1. Header: guard `rem >= 16`.
+        self.sink.position_at_end(hdr_bb);
+        ctx.current_bb = hdr_bb;
+        ctx.terminated = false;
+        let (block_ptr, has_16) = self.emit_cursor_block_guard(ctx, cursor);
+        self.sink.build_cond_br(has_16, load_bb, rewind_bb);
+
+        // 2. Load 16-byte chunk & check self-loop ASCII fast-skip when `pending == 0`.
+        self.sink.position_at_end(load_bb);
+        ctx.current_bb = load_bb;
+        ctx.terminated = false;
+        let block = self
+            .sink
+            .build_load_aligned(v16i8_ty, block_ptr, 1, "tt_blk");
+        let pend_in = self.sink.build_load(usize_ty, pending_slot, "tt_pin");
+        let at_start = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, pend_in, c0_usize, "tt_at0");
+        let sl_v = self.emit_byte_classifier_vec16(block, &validator.self_loop_plan);
+        let sl_bits = self.sink.build_bitcast(sl_v, i16_ty, "tt_slb");
+        let all_sl = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, sl_bits, all_ones_i16, "tt_allsl");
+        let can_fast = self.sink.build_and(at_start, all_sl, "tt_fastok");
+        self.sink.build_cond_br(can_fast, fast_bb, slow_bb);
+
+        // 3. Fast path: pure self-loop block (e.g. 16 ASCII bytes).
+        self.sink.position_at_end(fast_bb);
+        ctx.current_bb = fast_bb;
+        ctx.terminated = false;
+        self.sink.build_store(block, prev_blk_slot);
+        self.sink.build_store(c0_usize, pending_slot);
+        self.emit_cursor_advance(ctx, cursor, c16_usize);
+        self.sink.build_br(hdr_bb);
+
+        // 4. Slow (multi-byte) path: 3-table nibble lookup + 2/3-byte continuation pair check.
+        self.sink.position_at_end(slow_bb);
+        ctx.current_bb = slow_bb;
+        ctx.terminated = false;
+        let prev_blk = self.sink.build_load(v16i8_ty, prev_blk_slot, "tt_pblk");
+
+        let p1_mask: [u32; 16] = [
+            15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+        ];
+        let p2_mask: [u32; 16] = [
+            14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        ];
+        let p3_mask: [u32; 16] = [
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+        ];
+
+        let prev1 = self
+            .sink
+            .build_shuffle_vector(prev_blk, block, &p1_mask, "tt_p1");
+        let prev2 = self
+            .sink
+            .build_shuffle_vector(prev_blk, block, &p2_mask, "tt_p2");
+        let prev3 = self
+            .sink
+            .build_shuffle_vector(prev_blk, block, &p3_mask, "tt_p3");
+
+        let c4 = self.const_splat_u8(i8_ty, 4);
+        let c0f = self.const_splat_u8(i8_ty, 0x0F);
+        let p1_hi = self.sink.build_lshr(prev1, c4, "tt_p1hi");
+        let p1_lo = self.sink.build_and(prev1, c0f, "tt_p1lo");
+        let cur_hi = self.sink.build_lshr(block, c4, "tt_curhi");
+
+        let tbl_phi = self.const_vec_u8_table(i8_ty, &validator.prev_hi);
+        let tbl_plo = self.const_vec_u8_table(i8_ty, &validator.prev_lo);
+        let tbl_chi = self.const_vec_u8_table(i8_ty, &validator.curr_hi);
+
+        let f_phi = self.sink.build_vec_u8_lut16(tbl_phi, p1_hi, "tt_t1");
+        let f_plo = self.sink.build_vec_u8_lut16(tbl_plo, p1_lo, "tt_t2");
+        let f_chi = self.sink.build_vec_u8_lut16(tbl_chi, cur_hi, "tt_t3");
+        let f_12 = self.sink.build_and(f_phi, f_plo, "tt_f12");
+        let flags = self.sink.build_and(f_12, f_chi, "tt_flags");
+
+        let exp2 = self.emit_byte_classifier_vec16(prev2, &validator.lead3_plan);
+        let exp3 = self.emit_byte_classifier_vec16(prev3, &validator.lead4_plan);
+        let exp_pair = self.sink.build_or(exp2, exp3, "tt_expp");
+        let pair_v = self.const_splat_u8(i8_ty, ThreeTableValidator::PAIR_BIT);
+        let zero_v = self.const_splat_u8(i8_ty, 0);
+        let expected = self.sink.build_select(exp_pair, pair_v, zero_v, "tt_exp");
+
+        let bad_v = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, flags, expected, "tt_badv");
+        let bad_bits = self.sink.build_bitcast(bad_v, i16_ty, "tt_badb");
+        let has_err = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, bad_bits, c0_i16, "tt_err");
+        self.sink.build_cond_br(has_err, rewind_bb, advance_bb);
+
+        // 5. Block valid! Store carry block, compute exact branchless `new_pend`, advance 16 bytes.
+        self.sink.position_at_end(advance_bb);
+        ctx.current_bb = advance_bb;
+        ctx.terminated = false;
+        self.sink.build_store(block, prev_blk_slot);
+
+        let bm1 = self.sink.build_extract_element(block, 15, "tt_bm1");
+        let bm2 = self.sink.build_extract_element(block, 14, "tt_bm2");
+        let bm3 = self.sink.build_extract_element(block, 13, "tt_bm3");
+
+        let is_p1 = self.emit_byte_classifier_scalar(bm1, &validator.lead_or_dead_plan);
+        let is_p2 = self.emit_byte_classifier_scalar(bm2, &validator.lead3_plan);
+        let is_p3 = self.emit_byte_classifier_scalar(bm3, &validator.lead4_plan);
+
+        let p_sel3 = self.sink.build_select(is_p3, c3_usize, c0_usize, "tt_ps3");
+        let p_sel2 = self.sink.build_select(is_p2, c2_usize, p_sel3, "tt_ps2");
+        let new_pend = self.sink.build_select(is_p1, c1_usize, p_sel2, "tt_ps1");
+
+        self.sink.build_store(new_pend, pending_slot);
+        self.emit_cursor_advance(ctx, cursor, c16_usize);
+        self.sink.build_br(hdr_bb);
+
+        // 6. Lossless rollback to latest verified `start` boundary and run original scalar loop!
+        self.sink.position_at_end(rewind_bb);
+        ctx.current_bb = rewind_bb;
+        ctx.terminated = false;
+        let pend_to_rewind = self.sink.build_load(usize_ty, pending_slot, "tt_rew");
+        self.emit_cursor_rewind(ctx, cursor, pend_to_rewind);
+
+        let prev_skip = ctx.skip_scan_loop_id.replace(loop_id);
+        let res = self.emit_inst(ctx, loop_id)?;
+        ctx.skip_scan_loop_id = prev_skip;
+        let _ = (label, body, inst_ty);
+        Ok(res)
+    }
+}
+
+pub(super) fn collect_mutated_locals_in_subtree_pub(
+    unit: &IirUnit,
+    root: IirId,
+    out: &mut FxHashSet<LocalIdx>,
+) {
+    collect_mutated_locals_in_subtree(unit, root, out);
 }
 
 fn collect_mutated_locals_in_subtree(unit: &IirUnit, root: IirId, out: &mut FxHashSet<LocalIdx>) {

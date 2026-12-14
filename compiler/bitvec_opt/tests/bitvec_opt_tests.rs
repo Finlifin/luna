@@ -1840,3 +1840,167 @@ fn test_custom_bounded_and_unbounded_history_automata() {
         }
     ));
 }
+
+#[test]
+fn test_proposal_0008_single_table_byte_predicate_synthesis() {
+    use bitvec_opt::{SingleTableOp, synthesize_single_table_plan};
+
+    // 1. JSON string stop set: {0..=31, 34 ('"'), 92 ('\\')} -> Umax(31) single-table (cost 3 vs 5)!
+    let json_stop = ByteSet::range(0x00, 0x1F)
+        .union(ByteSet::singleton(b'"'))
+        .union(ByteSet::singleton(b'\\'));
+    let (op, arg, table) =
+        synthesize_single_table_plan(json_stop).expect("single-table for escape");
+    assert_eq!(op, SingleTableOp::Umax);
+    assert_eq!(arg, 31);
+    assert!(table.iter().all(|&v| v < 128));
+    let plan = synthesize_byte_classifier(json_stop, true);
+    assert!(plan.verify_exhaustive(json_stop));
+    assert!(matches!(
+        plan,
+        ByteClassifierPlan::SingleTable {
+            op: SingleTableOp::Umax,
+            arg: 31,
+            negate: false,
+            ..
+        }
+    ));
+    assert_eq!(plan.vector_op_cost(), 3);
+
+    // 2. JSON whitespace: {' ', '\t', '\r', '\n'} -> Identity single-table (cost 2 vs 6)!
+    let ws = ByteSet::singleton(b' ')
+        .union(ByteSet::singleton(b'\t'))
+        .union(ByteSet::singleton(b'\r'))
+        .union(ByteSet::singleton(b'\n'));
+    let (ws_op, _, _) = synthesize_single_table_plan(ws).expect("single-table for whitespace");
+    assert_eq!(ws_op, SingleTableOp::Identity);
+    let ws_plan = synthesize_byte_classifier(ws, true);
+    assert!(ws_plan.verify_exhaustive(ws));
+    assert!(matches!(
+        ws_plan,
+        ByteClassifierPlan::SingleTable {
+            op: SingleTableOp::Identity,
+            negate: false,
+            ..
+        }
+    ));
+    assert_eq!(ws_plan.vector_op_cost(), 2);
+
+    // 3. ASCII digits '0'..='9' -> SingleTable exists, but RangeDisjunction (cost 2) wins tie!
+    let digits = ByteSet::range(b'0', b'9');
+    assert!(synthesize_single_table_plan(digits).is_some());
+    let dig_plan = synthesize_byte_classifier(digits, true);
+    assert!(dig_plan.verify_exhaustive(digits));
+    assert!(matches!(
+        dig_plan,
+        ByteClassifierPlan::RangeDisjunction { negate: false, .. }
+    ));
+
+    // 4. ASCII hex digits and 6 JSON structural bytes -> proven infeasible for single-table template!
+    let hex = ByteSet::range(b'0', b'9')
+        .union(ByteSet::range(b'A', b'F'))
+        .union(ByteSet::range(b'a', b'f'));
+    assert!(synthesize_single_table_plan(hex).is_none());
+    let hex_plan = synthesize_byte_classifier(hex, true);
+    assert!(hex_plan.verify_exhaustive(hex));
+
+    let structural = ByteSet::singleton(b'{')
+        .union(ByteSet::singleton(b'}'))
+        .union(ByteSet::singleton(b'['))
+        .union(ByteSet::singleton(b']'))
+        .union(ByteSet::singleton(b','))
+        .union(ByteSet::singleton(b':'));
+    assert!(synthesize_single_table_plan(structural).is_none());
+    let struct_plan = synthesize_byte_classifier(structural, true);
+    assert!(struct_plan.verify_exhaustive(structural));
+    assert!(matches!(
+        struct_plan,
+        ByteClassifierPlan::NibbleLut { negate: false, .. }
+    ));
+}
+
+#[test]
+fn test_proposal_0008_three_table_utf8_synthesis_and_product_proof() {
+    use bitvec_opt::ThreeTableValidator;
+
+    let cont = ByteSet::range(0x80, 0xBF);
+    let rules = vec![
+        PrefixRule::new(vec![ByteSet::range(0x00, 0x7F)]),
+        PrefixRule::new(vec![ByteSet::range(0xC2, 0xDF), cont]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xE0),
+            ByteSet::range(0xA0, 0xBF),
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::range(0xE1, 0xEC).union(ByteSet::range(0xEE, 0xEF)),
+            cont,
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xED),
+            ByteSet::range(0x80, 0x9F),
+            cont,
+        ]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xF0),
+            ByteSet::range(0x90, 0xBF),
+            cont,
+            cont,
+        ]),
+        PrefixRule::new(vec![ByteSet::range(0xF1, 0xF3), cont, cont, cont]),
+        PrefixRule::new(vec![
+            ByteSet::singleton(0xF4),
+            ByteSet::range(0x80, 0x8F),
+            cont,
+            cont,
+        ]),
+    ];
+    let min = ByteDfa::from_prefix_rules(&rules).unwrap().minimize();
+
+    let three = ThreeTableValidator::synthesize_from_dfa(&min)
+        .expect("mechanically synthesized & proved 3-table UTF-8 validator");
+    // Proposal 0008 §3 exact theorem: minimum 7 error bits + 385 product states + 98,560 transitions!
+    assert_eq!(three.error_bits_used, 7);
+    assert_eq!(three.verified_product_states, 385);
+    assert_eq!(three.verified_transitions, 98_560);
+
+    // Exhaustive boundary & error-offset parity test against reference scalar DFA!
+    let valid_base = "Hello, 世界! 😀 café — UTF-8 16-byte boundary stress test 🚀✨".as_bytes();
+    for cut in 0..=valid_base.len() {
+        let prefix = &valid_base[..cut];
+        let (ref_ok, _, ref_err) = min.dfa.run(prefix);
+        let (fast_ok, fast_err) = three.validate_stream_with_scalar_tail(&min, prefix, 16);
+        assert_eq!(
+            (fast_ok, fast_err),
+            (ref_ok, ref_err),
+            "mismatch on prefix cut={cut}"
+        );
+    }
+
+    // Specific invalid cases including deferred-lead `C0 41` right across 16-byte chunk boundaries!
+    let bad_snippets: &[&[u8]] = &[
+        &[0xC0, 0x41],
+        &[0xC1, 0x80],
+        &[0xED, 0xA0, 0x80],
+        &[0xE0, 0x9F, 0x80],
+        &[0xF0, 0x80, 0x80, 0x80],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0x80],
+        &[0xF0, 0x9F, 0x98],
+    ];
+    for pad in 0..=20usize {
+        for bad in bad_snippets {
+            let mut buf = vec![b'a'; pad];
+            buf.extend_from_slice(bad);
+            buf.extend_from_slice(b"trailing_valid_ascii_padding_0123456789");
+            let (ref_ok, _, ref_err) = min.dfa.run(&buf);
+            let (fast_ok, fast_err) = three.validate_stream_with_scalar_tail(&min, &buf, 16);
+            assert_eq!(
+                (fast_ok, fast_err),
+                (ref_ok, ref_err),
+                "mismatch on pad={pad}, bad={bad:02X?}"
+            );
+        }
+    }
+}

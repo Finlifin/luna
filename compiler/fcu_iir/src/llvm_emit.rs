@@ -40,6 +40,12 @@ mod bitvec_region_emit;
 #[path = "scan_loop_emit.rs"]
 mod scan_loop_emit;
 
+#[path = "str_match_emit.rs"]
+mod str_match_emit;
+
+#[path = "digit_chunk_emit.rs"]
+mod digit_chunk_emit;
+
 pub use bitvec_region_emit::BitVecOptConfig;
 
 // ── Opaque Direct LLVM-C Handle Types ────────────────────────────────────────
@@ -729,6 +735,33 @@ pub trait LlvmBuilderSink {
         _name: &str,
     ) -> LlvmValId {
         vec
+    }
+
+    /// Returns `true` when the active target backend supports fast 16-byte hardware SIMD
+    /// table lookups (`pshufb` on x86 SSSE3+/AVX2/AVX-512, `tbl1` on AArch64 NEON).
+    fn supports_vec_u8_lut16(&self) -> bool {
+        false
+    }
+
+    /// Lane-wise unsigned byte maximum on `<16 x i8>` (`llvm.umax.v16i8`).
+    fn build_vec_u8_umax(&mut self, a: LlvmValId, _b: LlvmValId, _name: &str) -> LlvmValId {
+        a
+    }
+
+    /// Lane-wise unsigned saturating byte subtraction on `<16 x i8>` (`llvm.usub.sat.v16i8`).
+    fn build_vec_u8_usub_sat(&mut self, a: LlvmValId, _b: LlvmValId, _name: &str) -> LlvmValId {
+        a
+    }
+
+    /// Lane-wise 16-byte table lookup on `<16 x i8>` with `pshufb` semantics:
+    /// lane `i` yields `0` if `indices[i] >= 128`, else `table[indices[i] & 15]`.
+    fn build_vec_u8_lut16(
+        &mut self,
+        table: LlvmValId,
+        _indices: LlvmValId,
+        _name: &str,
+    ) -> LlvmValId {
+        table
     }
 
     /// Compute the exact ABI byte size of `ty` as an `i64` via `ptrtoint(gep ty, null, 1)`.
@@ -4275,19 +4308,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(slot)
             }
             IirInstView::Block { stmts, result } => {
-                for s in stmts {
-                    if ctx.terminated {
-                        break;
-                    }
-                    let _ = self.emit_inst(ctx, s)?;
-                }
-                if !ctx.terminated && result.is_some() {
-                    self.emit_inst(ctx, result)
-                } else if !ctx.terminated {
-                    Ok(self.sink.const_null(inst_ty))
-                } else {
-                    Ok(self.sink.const_undef(inst_ty))
-                }
+                self.emit_block_with_str_dispatch_runs(ctx, &stmts, result, inst_ty)
             }
             IirInstView::Let { binding, value }
             | IirInstView::AssignLocal {
@@ -4475,6 +4496,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 then_br,
                 else_br,
             } => {
+                if let Some(str_if_val) = self.try_emit_str_if_else_chain(
+                    ctx,
+                    cond,
+                    then_br,
+                    else_br,
+                    inst_ty_term,
+                    inst_ty,
+                )? {
+                    return Ok(str_if_val);
+                }
                 let cond_val = self.emit_inst(ctx, cond)?;
                 let then_lbl = self.fresh_label("if_then");
                 let else_lbl = self.fresh_label("if_else");
@@ -4529,6 +4560,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::Loop { label, body } => {
                 if let Some(handled) =
                     self.try_emit_simd_byte_scan_loop(ctx, id, label, body, inst_ty)?
+                {
+                    return Ok(handled);
+                }
+                if let Some(handled) =
+                    self.try_emit_digit_chunk_loop(ctx, id, label, body, inst_ty)?
                 {
                     return Ok(handled);
                 }
@@ -4690,6 +4726,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     inst_ty,
                 )? {
                     return Ok(dag_val);
+                }
+                if let Some(str_dag_val) = self.try_emit_str_match_dag(
+                    ctx,
+                    &arms,
+                    scrut_val,
+                    scrut_ty_term,
+                    inst_ty_term,
+                    inst_ty,
+                )? {
+                    return Ok(str_dag_val);
                 }
                 let merge_lbl = self.fresh_label("match_merge");
                 let merge_bb = self.sink.append_block(ctx.func, &merge_lbl);

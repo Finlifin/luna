@@ -302,3 +302,38 @@ test neo_exhaustive_256_byte_checked_classification {
     expect(json_keyword4(w_alse) match { .kw_alse? => true, _ => false });
     expect(json_keyword4(w_bad) match { null => true, _ => false });
 }
+
+test neo_single_scan_numbers_midpoints_and_escaped_keys {
+    -- Escaped object key (`"\u006eame"` == `"name"`) through hoisted `key_s = key.as_str()` dispatch DAG
+    let esc_metric = from_json_str(DerivedMetric, "{\"\\u006eame\":\"lat\",\"value\":123456789012345}")! { _ => fail() };
+    expect(esc_metric.name.as_str() == "lat");
+    expect(esc_metric.value == 123456789012345u64);
+
+    -- Syntax error precedence over numeric overflow (single-scan DOM preserves RFC 8259 grammar check first!)
+    expect(parse_json("999999999999999999999999e").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("01").contains_err(JsonErr.InvalidNumber));
+
+    -- Single-scan DOM: i64 overflow falls back cleanly to f64, negative zero preserves sign bit,
+    -- and Proposal 0007 §4.4 midpoint numbers round to opposite adjacent f64 values!
+    let src = "[18446744073709551615,-0.0,1.00000000000000011101,1.00000000000000011103]";
+    let doc = parse_json(src)! { _ => fail() };
+    let root_node? = doc.nodes.get(doc.root) else { fail() };
+    root_node match {
+        .array_val(start, len) => {
+            expect(len == 4usize);
+            let n0? = doc.children.get(start) else { fail() };
+            let n1? = doc.children.get(start.wrapping_add(1usize)) else { fail() };
+            let n2? = doc.children.get(start.wrapping_add(2usize)) else { fail() };
+            let n3? = doc.children.get(start.wrapping_add(3usize)) else { fail() };
+            let v0? = doc.nodes.get(n0) else { fail() };
+            let v1? = doc.nodes.get(n1) else { fail() };
+            let v2? = doc.nodes.get(n2) else { fail() };
+            let v3? = doc.nodes.get(n3) else { fail() };
+            v0 match { .float_val(f) => expect(f'bitvec.as(u64) == 4895412794951729152u64), _ => fail() };
+            v1 match { .float_val(f) => expect(f'bitvec.as(u64) == 9223372036854775808u64), _ => fail() };
+            v2 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017408u64), _ => fail() };
+            v3 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017409u64), _ => fail() };
+        },
+        _ => fail(),
+    };
+}

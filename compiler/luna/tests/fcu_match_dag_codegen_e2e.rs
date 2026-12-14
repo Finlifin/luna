@@ -544,9 +544,13 @@ fn main() -> i32 {
         opt_ir.contains("dag_arm") && !opt_ir.contains("arm_test"),
         "expected `consume_opt` to emit via Decision DAG:\n{opt_ir}"
     );
+    let str_ir = extract_fn_ir(&ir, "match_str_fallback");
+    assert!(
+        str_ir.contains("switch i64") && str_ir.contains("str_len") && !str_ir.contains("@memcmp"),
+        "expected `match_str_fallback` to emit via static string dispatch DAG:\n{str_ir}"
+    );
     for fb_fn in [
         "consume_holder",
-        "match_str_fallback",
         "match_float_fallback",
         "match_not_fallback",
         "match_ptr_autoderef_fallback",
