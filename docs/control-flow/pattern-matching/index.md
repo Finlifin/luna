@@ -948,15 +948,22 @@ comptime fn First(types: meta.List<Type>) -> Type {
 
 忽略尾部的 `[first, second, ..._]` 与具名 `...rest` 已在编译期与运行时接通：先检查长度满足最小前缀长度，再依次提取前缀项，仅当存在具名 `...rest` 且实现覆盖了 `list_pattern_view_rest` 时提取尾部；未覆盖默认切片方法的实现使用 `..._` 仍可工作，使用具名 `...rest` 则会报告 `"list rest patterns require a slicing protocol"`。runtime 与 comptime 使用相同的前缀与或分支绑定规则，失败候选仍按前述规则撤销绑定并重试。rest 必须位于列表末尾，且只能出现一次。
 
-#### 列表/切片模式与 `pattern_automata` 的单次观察与穷尽性分析
+#### 自定义视图纯度/稳定性分级与 `pattern_automata` 的单次观察决策 DAG 降码
 
-`fcu_elab` 已将匹配检查接入 `pattern_automata` 决策 DAG 编译器，并与 `ListPatternView` 的稳定性分级（A1）保持严格边界：
+`fcu_elab` 已将全部六类自定义模式视图（`ListPatternView` / `ListPatternViewEndless`、`case` 自定义视图、`RangePatternView`、`ConcatPatternView`、`StructPatternView`、`MapPatternView`）接入纯度/稳定性分级分析与 `pattern_automata` 决策 DAG 编译，并保持严格的不纯回退边界：
 
-1. **三类可进行单次观察与 `LenInterval` 穷尽性分析的列表视图**（`ListObservationMode`）：
-   - `Comptime`：实现 `meta.ComptimeListPatternView`（含 `meta.List<T>`）的编译期匹配。
-   - `PureMethods`：runtime `ListPatternView` 实现中实际参与匹配的必需方法（`list_pattern_view_get_len`、`list_pattern_view_get_element`，以及使用具名 `...rest` 时的 `list_pattern_view_rest`）全部标记 `pure fn`。
-   - `StableProtocol`：实现了 `builtin.StableListPatternView` 的 runtime 类型（含 `std.collections.Slice<T>`、`std.collections.Vec<T, .A, .allocator>` 及用户显式声明的稳定视图）。
-2. **不纯的通用 `ListPatternView`**：若未实现 `StableListPatternView` 且存在非 `pure fn` 的必需方法，则不纳入 `ListViewOps`，保留逐候选重新观察，并继续要求 `_` 后备臂；同一匹配路径上若混用稳定列表臂与不纯列表臂或结构体记录臂，编译器保守拒绝单次观察特化。
-3. **跨元素分析、反例见证与 `CompactMatchPlan` 导出**：对上述三类稳定视图，编译器无需 `_` 即可基于 `LenInterval` 及内层 Tuple/Optional/ErrorRow/Enum/Bool 构造函数完成联合穷尽性证明（例如 `[]`、`[x]`、`[x, y, ...rest]` 或 `(bool, meta.List<bool>)` / `?meta.List<T>`）；当转换精确且缺少分支时，报错会补充 Flurry 语法反例见证（如 `missing pattern(s): [0]`、`missing pattern(s): [false]`、`missing pattern(s): (false, [])`）；冗余死分支则作为元数据记录在 `unreachable_arms`。编译生成的 `CompactMatchPlan`（带 Lisp S-expression `Display`）随函数级 `BodyIr` 与 `.flimg` 缓存一致交付至 `fcu_iir`（`IirUnit`）。
+1. **三类可进行单次观察、懒缓存去重与决策 DAG 编译的自定义视图**：
+   - `Comptime`：实现编译期视图协议（如 `meta.ComptimeListPatternView`，含 `meta.List<T>`）的编译期匹配。
+   - `PureMethods`：实际参与匹配的视图方法满足编译期可验证的纯度等级 **`PurityTier >= P3`**（由 `fcu_verify` 强制校验，伪造标注将触发 `E7501`）：
+     - 接收 `*self` 只读观察的方法可标注 `^attrs.purity.p3`（只读参数内存 `ArgMemRead`，无写副作用、全局状态写入、I/O 或代数效应）；
+     - 按值接收 `self` 且无指针解引用的方法可声明为 `pure fn` / `pure case`（P4/P5）。
+   - `StableProtocol`：实现了对应 `Stable*PatternView` 标记 trait 的 runtime 类型（`StableListPatternView`、`StableListPatternViewEndless`、`StableRangePatternView`、`StableConcatPatternView`、`StableMapPatternView`、`StableStructPatternView`，含 `Slice<T>`、`Array<T, N>`、`Vec<T>`、`HashMap`、`str` 及用户显式声明的稳定视图），用于为底层含 `unsafe` 指针操作但对外观察稳定的视图提供稳定契约。
+2. **不纯的通用自定义视图**：若既未实现对应 `Stable*PatternView`，又存在纯度低于 `P3` 的必需方法，则该观察位置被标记为不纯（tainted）：不纳入单次观察缓存与去重，在 `pattern_automata` 中以唯一不可穷尽分支建模以强制要求 `_` 后备臂（缺失时触发 `E2301`），并保留按臂顺序重新求值。同一匹配路径上若混用稳定视图与不纯视图，编译器保守拒绝该位置的单次观察特化。
+3. **跨元素分析、反例见证与 `CompactMatchPlan` 导出**：对稳定的列表视图，编译器无需 `_` 即可基于 `LenInterval` 及内层 Tuple/Optional/ErrorRow/Enum/Bool 构造函数完成联合穷尽性证明（例如 `[]`、`[x]`、`[x, y, ...rest]` 或 `(bool, meta.List<bool>)` / `?meta.List<T>`）；当转换精确且缺少分支时，报错会补充 Flurry 语法反例见证（如 `missing pattern(s): [0]`、`missing pattern(s): [false]`、`missing pattern(s): (false, [])`）；冗余死分支则作为元数据记录在 `unreachable_arms`。编译生成的 `CompactMatchPlan`（含 `CompactViewCall` 预求值视图调用表与 Lisp S-expression `Display`）随函数级 `BodyIr` 与 `.flimg` 缓存一致交付至 `fcu_iir`（`IirUnit`）。
 
-`fcu_iir`（LLVM 后端）在 `CompactMatchPlan` 标记 `MatchPlanFlags::STRUCTURAL_EXACT` 并通过结构、类型与绑定路径覆盖校验后，直接消费 `pattern_automata` 决策 DAG 生成 LLVM IR：将 `Switch`（`Bool`、`Optional` 含 `OptionCase` niche 与 tagged、`Error` 含紧凑 tag 的 `switch` 与开放 128-bit type-id、`Enum` 含 `ZeroSized`/`SingleVariantPayload`/`UnitTag`/`TaggedUnion`、`Int` 点值 `switch` 与区间比较、`Char` 点值 `switch` 与区间比较、`BitSlice` 位段提取与 `switch`/区间比较）、`Bind`、`GuardCheck`、`Leaf`（共享单份臂体 `dag_arm` 基本块）与 `Fail` 降码为原生控制流，并在胜出臂体入口（守卫通过后）维持 OSDC 局部存活标记与 `Drop` 资源契约。尚未进入当前 DAG 降码路径的形式——包括 `ListLen`/`ListPatternView` 与 `Case` 自定义视图、`pattern_enums` 离散编码枚举、`BitVec` 模式、`packed.bit` 位压缩结构体、指针自动解引用与 `by_ref`/`ref` 绑定、部分移动后的通配 `_` 清理（`wild_drop`）、多错误行通配错误子联合体协变、`not`/`and ... is`（`Then`）/内层 `Guard`/`Remap` 以及浮点/字符串/类型常量——会自动无损回退到顺序事务性 `emit_pattern_match` 降码。未经过资源检查的执行结果不能当成可执行承诺。
+`fcu_iir`（LLVM 后端）在 `CompactMatchPlan` 标记 `MatchPlanFlags::STRUCTURAL_EXACT` 并通过结构、类型、`Drop` 安全性与绑定路径覆盖校验后，直接消费 `pattern_automata` 决策 DAG 生成 LLVM IR：
+- 将 `Switch`（`Bool`、`Optional` 含 `OptionCase` niche 与 tagged、`Error` 含紧凑 tag 的 `switch` 与开放 128-bit type-id、`Enum` 含 `ZeroSized`/`SingleVariantPayload`/`UnitTag`/`TaggedUnion`、`Int` 点值 `switch` 与区间比较、`Char` 点值 `switch` 与区间比较、`BitSlice` 位段提取与 `switch`/区间比较、`ListLen` 长度点值 `switch` 与区间比较、`Case` 谓词 `bool` 与 `?T` 负载存在性判断）、`Bind`（含列表元素/切片、`case` 负载与虚拟结构体/映射字段提取）、`GuardCheck`、`Leaf`（共享单份臂体 `dag_arm` 基本块）与 `Fail` 降码为原生控制流；
+- 对所有通过纯度/稳定性校验的 `CompactViewCall` 分配每 `match` 作用域的懒缓存槽（在每次进入 `match` 时将缓存标志清零，确保循环迭代间不会复用陈旧观察结果），同一位置同一种观察在单次 `match` 内最多调用一次；
+- 在胜出臂体入口（守卫通过后）维持 OSDC 局部存活标记与 `Drop` 资源契约。
+
+尚未进入当前 DAG 降码路径的形式——包括不纯自定义视图（自动回退且不缓存）、返回带 `Drop` 类型的缓存自定义视图、`pattern_enums` 离散编码枚举、`BitVec` 模式、`packed.bit` 位压缩结构体、指针自动解引用与 `by_ref`/`ref` 绑定、部分移动后的通配 `_` 清理（`wild_drop`）、多错误行通配错误子联合体协变、`not`/`and ... is`（`Then`）/内层 `Guard`/`Remap` 以及浮点/字符串/类型常量——会自动无损回退到顺序事务性 `emit_pattern_match` 降码。未经过资源检查的执行结果不能当成可执行承诺。

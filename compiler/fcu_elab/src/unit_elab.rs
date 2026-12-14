@@ -202,6 +202,10 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// Shared binding map active while elaborating an `OwnedPatternKind::Or` pattern so all
     /// alternatives write identically-named bindings into the same `LocalIdx`.
     pub or_pat_bindings: Option<std::collections::BTreeMap<fcu::SymId, LocalIdx>>,
+    /// Scoped collector active while elaborating the arm patterns of one `match` expression,
+    /// recording pure/stable custom pattern views (`ListPatternView`, `case`, `RangePatternView`,
+    /// `ConcatPatternView`, `StructPatternView`, `MapPatternView`) for Decision DAG lowering.
+    pub match_view_collector: Option<crate::patterns::MatchViewCollector>,
 
     // ── Active function return expectation, clause parameter scope, modal flags, warnings ───
     pub expected_return_ty: Option<TypeRef>,
@@ -288,6 +292,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
             or_pat_bindings: None,
+            match_view_collector: None,
             expected_return_ty: None,
             handled_effect_ops: Vec::new(),
             clause_scope: Vec::new(),

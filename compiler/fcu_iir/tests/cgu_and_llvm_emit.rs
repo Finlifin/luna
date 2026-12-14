@@ -2477,6 +2477,7 @@ fn compact_match_plan_emits_llvm_switch_shared_arm_and_respects_structural_exact
             unreachable_arms: Vec::new(),
             list_views: Vec::new(),
             case_views: Vec::new(),
+            view_calls: Vec::new(),
         };
         assert_eq!(plan.dag_nodes[3].tag, dag_tag::SWITCH);
         let plan_idx = b.push_match_plan(plan);

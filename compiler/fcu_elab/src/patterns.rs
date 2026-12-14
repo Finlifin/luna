@@ -5,15 +5,20 @@
 
 use std::collections::BTreeMap;
 
-use body_ir::{CompactMatchPlan, MatchPlanFlags, MatchPlanIdx, PatId, PatInlineLit, SourceRange};
+use body_ir::{
+    CompactCaseViewOps, CompactListViewOps, CompactMatchPlan, CompactViewCall, ExtraIdx,
+    ListObservationMode, MatchPlanFlags, MatchPlanIdx, PatId, PatInlineLit, SourceRange,
+    view_call_kind,
+};
 use comptime_vm::decode_nominal_variants;
 use fcu::{
-    DeclId, DeclKind, ElabError, ElabResult, OptSymId, OptTermId, SourceSpan, TermId, TypeRef,
+    DeclFlags, DeclId, DeclKind, ElabError, ElabResult, OptDeclId, OptSymId, OptTermId, PurityTier,
+    SourceSpan, TermId, TypeRef,
 };
 use pattern_automata::{
     CompileBudget, EnumType, ErrorRowType, ErrorTag, IntType, MatchArm as PaMatchArm,
-    Pattern as PaPattern, TypeDesc, VariantPayloadPattern, VariantPayloadType, VariantSchema,
-    VariantTag, compile_arms,
+    Pattern as PaPattern, Place as PaPlace, PlaceStep as PaPlaceStep, TypeDesc,
+    VariantPayloadPattern, VariantPayloadType, VariantSchema, VariantTag, compile_arms,
 };
 use semantic_pool::{Primitive, TermData, VariantShape};
 use smallvec::SmallVec;
@@ -53,6 +58,246 @@ impl ElabPattern {
             pa_pat,
             structural_exact: false,
         }
+    }
+}
+
+/// Canonical deduplication key for pure/stable `Case` pattern views at the same `Place`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CaseViewKey {
+    /// Inherent `pure case` method on a nominal type.
+    CaseDecl(DeclId),
+    /// Pure/stable `RangePatternView::range_pattern_view_contains`.
+    Range {
+        method: DeclId,
+        start_key: Option<String>,
+        end_key: Option<String>,
+        inclusive: bool,
+        dynamic_pat: Option<u32>,
+    },
+    /// Pure/stable `ConcatPatternView::concat_pattern_view_strip_{prefix,suffix}`.
+    Concat {
+        method: DeclId,
+        part_key: Option<String>,
+        dynamic_pat: Option<u32>,
+    },
+}
+
+/// Qualified list-view metadata collected at a `Place` across a `match` expression.
+#[derive(Clone, Debug)]
+pub struct CollectedListView {
+    pub place: PaPlace,
+    pub protocol: DeclId,
+    pub mode: ListObservationMode,
+    pub endless: bool,
+    pub by_value: bool,
+    pub size_type: TermId,
+    pub element_type: TermId,
+    pub rest_type: OptTermId,
+    pub length_method: OptDeclId,
+    pub element_method: OptDeclId,
+    pub rest_method: OptDeclId,
+    pub uses_named_rest: bool,
+    pub rest_is_pure: bool,
+}
+
+/// Qualified `Case` view metadata (`pure case`, pure/stable `RangePatternView`, `ConcatPatternView`).
+#[derive(Clone, Debug)]
+pub struct CollectedCaseView {
+    pub id: u32,
+    pub place: PaPlace,
+    pub declaration: DeclId,
+    pub payload_type: TermId,
+    pub is_predicate: bool,
+}
+
+/// Pre-elaborated view call entry `(observe_local, call_expr)` for a DAG view operation.
+#[derive(Clone, Debug)]
+pub struct CollectedViewCall {
+    pub place: PaPlace,
+    pub kind: u8,
+    pub flags: u8,
+    pub key: u32,
+    pub observe_local: body_ir::LocalIdx,
+    pub call_expr: body_ir::ExprId,
+}
+
+/// Scoped collector active while elaborating the arm patterns of one `match` expression.
+#[derive(Clone, Debug, Default)]
+pub struct MatchViewCollector {
+    pub cur_steps: Vec<PaPlaceStep>,
+    pub list_views: Vec<CollectedListView>,
+    pub case_views: Vec<CollectedCaseView>,
+    pub case_key_to_id: rustc_hash::FxHashMap<(PaPlace, CaseViewKey), u32>,
+    pub view_calls: Vec<CollectedViewCall>,
+    pub seen_calls: rustc_hash::FxHashSet<(PaPlace, u8, u32)>,
+    /// Virtual record fields collected from pure/stable `StructPatternView` (`is_map = false`)
+    /// or `MapPatternView` (`is_map = true`) keyed by `Place`.
+    pub virtual_record_fields: rustc_hash::FxHashMap<PaPlace, (bool, BTreeMap<String, TermId>)>,
+    /// Places where an impure view or incompatible mix occurred (forbids single-observation DAG).
+    pub tainted_places: rustc_hash::FxHashSet<PaPlace>,
+}
+
+impl MatchViewCollector {
+    pub fn cur_place(&self) -> PaPlace {
+        PaPlace {
+            steps: self.cur_steps.clone(),
+        }
+    }
+
+    pub fn taint_current(&mut self) {
+        let p = self.cur_place();
+        self.tainted_places.insert(p);
+    }
+
+    pub fn record_view_call(&mut self, call: CollectedViewCall) {
+        let dedup = (call.place.clone(), call.kind, call.key);
+        if self.seen_calls.insert(dedup) {
+            self.view_calls.push(call);
+        }
+    }
+
+    pub fn intern_case_view(
+        &mut self,
+        place: PaPlace,
+        key: CaseViewKey,
+        declaration: DeclId,
+        payload_type: TermId,
+        is_predicate: bool,
+    ) -> u32 {
+        let map_key = (place.clone(), key);
+        if let Some(&id) = self.case_key_to_id.get(&map_key) {
+            return id;
+        }
+        let id = self.case_views.len() as u32;
+        self.case_key_to_id.insert(map_key, id);
+        self.case_views.push(CollectedCaseView {
+            id,
+            place,
+            declaration,
+            payload_type,
+            is_predicate,
+        });
+        id
+    }
+
+    pub fn record_list_view(&mut self, lv: CollectedListView) {
+        if let Some(existing) = self.list_views.iter_mut().find(|e| e.place == lv.place) {
+            if existing.protocol != lv.protocol || existing.endless != lv.endless {
+                self.tainted_places.insert(lv.place);
+                return;
+            }
+            existing.uses_named_rest |= lv.uses_named_rest;
+            existing.rest_is_pure &= lv.rest_is_pure;
+            if existing.mode == ListObservationMode::PureMethods
+                && existing.uses_named_rest
+                && !existing.rest_is_pure
+            {
+                self.tainted_places.insert(lv.place);
+            }
+            return;
+        }
+        if lv.mode == ListObservationMode::PureMethods && lv.uses_named_rest && !lv.rest_is_pure {
+            self.tainted_places.insert(lv.place);
+            return;
+        }
+        self.list_views.push(lv);
+    }
+
+    pub fn record_virtual_record_field(
+        &mut self,
+        place: PaPlace,
+        is_map_view: bool,
+        field_name: String,
+        field_ty: TermId,
+    ) {
+        if let Some((prev_map, fields)) = self.virtual_record_fields.get_mut(&place) {
+            if *prev_map != is_map_view {
+                self.tainted_places.insert(place);
+                return;
+            }
+            fields.entry(field_name).or_insert(field_ty);
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert(field_name, field_ty);
+            self.virtual_record_fields
+                .insert(place, (is_map_view, fields));
+        }
+    }
+}
+
+fn with_place_step<R>(
+    elab: &mut UnitElab<'_, '_, '_>,
+    step: PaPlaceStep,
+    f: impl FnOnce(&mut UnitElab<'_, '_, '_>) -> R,
+) -> R {
+    if let Some(c) = elab.match_view_collector.as_mut() {
+        c.cur_steps.push(step);
+    }
+    let res = f(elab);
+    if let Some(c) = elab.match_view_collector.as_mut() {
+        c.cur_steps.pop();
+    }
+    res
+}
+
+/// Returns `true` iff `decl` is statically declared pure / read-only observation-stable
+/// (`pure fn`, `pure case`, `comptime fn`, `TermData::PureFunction`, or declared
+/// `PurityTier >= P3` via `^attrs.purity.p3..p5`). `fcu_verify` enforces that every such
+/// declaration actually satisfies its declared tier (`P3` readonly argument memory with zero
+/// writes/globals/I/O/effects, or `P4`/`P5` value-pure).
+pub(crate) fn is_decl_pure_for_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+) -> bool {
+    if let Some(meta) = elab.pt.fcu.decls.meta(decl) {
+        if meta.flags.contains(DeclFlags::IS_PURE) || meta.flags.contains(DeclFlags::IS_COMPTIME) {
+            return true;
+        }
+    }
+    if let Ok(sig) = elab.pt.ensure_decl_sig(decl, exec).copied() {
+        if sig
+            .attrs
+            .declared_purity_tier()
+            .is_some_and(|t| (t as u8) >= (PurityTier::P3 as u8))
+        {
+            return true;
+        }
+        let mut cur = sig.sig;
+        for _ in 0..8 {
+            match elab.pool().view(cur) {
+                TermData::PureFunction(_) | TermData::ComptimeFunction(_) => return true,
+                TermData::UnsafeFunction(inner)
+                | TermData::AbiFunction { inner, .. }
+                | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+/// Extract a canonical literal key for deduplicating pure/stable `RangePatternView` and
+/// `ConcatPatternView` calls across match arms when their literal arguments are identical.
+fn canonical_lit_expr_key(
+    file: &OwnedFileHir,
+    eid: crate::hir_repr::OwnedExprId,
+) -> Option<String> {
+    let eff = match &file.expr(eid).kind {
+        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+        _ => eid,
+    };
+    match &file.expr(eff).kind {
+        OwnedExprKind::Lit(OwnedLit::Bool(b)) => Some(format!("b:{b}")),
+        OwnedExprKind::Lit(OwnedLit::Char(c)) => Some(format!("c:{}", *c as u32)),
+        OwnedExprKind::Lit(OwnedLit::Integer(s)) => Some(format!("i:{s}")),
+        OwnedExprKind::Lit(OwnedLit::Float(s)) => Some(format!("f:{s}")),
+        OwnedExprKind::Lit(OwnedLit::String(s)) => Some(format!("s:{s}")),
+        OwnedExprKind::Lit(OwnedLit::Symbol(s)) => Some(format!("sym:{s}")),
+        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
+            canonical_lit_expr_key(file, *inner).map(|k| format!("-{k}"))
+        }
+        _ => None,
     }
 }
 
@@ -137,7 +382,9 @@ pub fn elaborate_pattern(
                 },
                 _ => scrutinee_ty,
             };
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
+            let inner = with_place_step(elab, PaPlaceStep::OptionalInner, |elab| {
+                elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
+            })?;
             Ok(ElabPattern {
                 pat_id: elab.body.pat_optional_present(inner.pat_id, span),
                 pa_pat: PaPattern::OptionalPresent(Box::new(inner.pa_pat)),
@@ -156,7 +403,9 @@ pub fn elaborate_pattern(
                 }
                 _ => scrutinee_ty,
             };
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)?;
+            let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
+                elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
+            })?;
             Ok(ElabPattern {
                 pat_id: elab
                     .body
@@ -311,7 +560,9 @@ pub fn elaborate_pattern(
                     .map(|e| TypeRef::new(e, scrutinee_ty.env))
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
             };
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
+            let inner = with_place_step(elab, PaPlaceStep::ErrorErrInner, |elab| {
+                elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
+            })?;
             // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
             // error row (`label: ANY_TYPE`, `tag: None`), whereas `error FooErr.Bar` narrows to
             // that specific error type's tag!
@@ -695,7 +946,9 @@ pub fn elaborate_pattern(
                     .copied()
                     .map(|c| TypeRef::new(c, scrutinee_ty.env))
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
-                let el = elaborate_pattern(exec, elab, file, ep, ety, mutable)?;
+                let el = with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
+                    elaborate_pattern(exec, elab, file, ep, ety, mutable)
+                })?;
                 all_exact &= el.structural_exact;
                 body_pats.push(el.pat_id);
                 pa_pats.push(el.pa_pat);
@@ -715,6 +968,20 @@ pub fn elaborate_pattern(
             };
             let (enum_decl, vidx_opt) =
                 resolve_enum_variant(exec, elab, scrutinee_ty.core, lookup_name);
+            if enum_decl.is_none()
+                && let Some(case_res) = try_elaborate_case_view_pattern(
+                    exec,
+                    elab,
+                    file,
+                    scrutinee_ty,
+                    lookup_name,
+                    &[],
+                    mutable,
+                    span,
+                )?
+            {
+                return Ok(case_res);
+            }
             let pat_ir = if let Some(d) = enum_decl {
                 if let Some(vidx) = vidx_opt {
                     elab.body.pat_variant(d, vidx, &[], span)
@@ -837,6 +1104,9 @@ pub fn elaborate_pattern(
             } else {
                 0
             };
+            let tag_name = enum_decl
+                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                .unwrap_or(vname);
             let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(args.len());
             let mut pa_fields = Vec::with_capacity(args.len());
             let mut all_exact = enum_decl.is_some()
@@ -848,7 +1118,14 @@ pub fn elaborate_pattern(
                     .copied()
                     .map(|c| TypeRef::new(c, scrutinee_ty.env))
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
-                let el = elaborate_pattern(exec, elab, file, ap, fty, mutable)?;
+                let el = with_place_step(
+                    elab,
+                    PaPlaceStep::VariantTupleField {
+                        tag: VariantTag::named(tag_name.clone()),
+                        index: i,
+                    },
+                    |elab| elaborate_pattern(exec, elab, file, ap, fty, mutable),
+                )?;
                 all_exact &= el.structural_exact;
                 body_fields.push(el.pat_id);
                 pa_fields.push(el.pa_pat);
@@ -856,9 +1133,6 @@ pub fn elaborate_pattern(
             let pat_ir =
                 elab.body
                     .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
-            let tag_name = enum_decl
-                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
-                .unwrap_or(vname);
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
@@ -926,6 +1200,9 @@ pub fn elaborate_pattern(
             } else {
                 0
             };
+            let tag_name = enum_decl
+                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                .unwrap_or(vname);
             let mut pa_fields = BTreeMap::new();
             let mut body_fields = SmallVec::<[PatId; 4]>::new();
             let mut all_exact = enum_decl.is_some()
@@ -939,7 +1216,14 @@ pub fn elaborate_pattern(
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
                         let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
-                        let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                        let el = with_place_step(
+                            elab,
+                            PaPlaceStep::VariantRecordField {
+                                tag: VariantTag::named(tag_name.clone()),
+                                field: fp.name.clone(),
+                            },
+                            |elab| elaborate_pattern(exec, elab, file, fp.pat, fty, mutable),
+                        )?;
                         all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
                         pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -950,7 +1234,14 @@ pub fn elaborate_pattern(
             } else {
                 for fp in fields {
                     let fty = TypeRef::from_closed(TermId::ANY_TYPE);
-                    let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                    let el = with_place_step(
+                        elab,
+                        PaPlaceStep::VariantRecordField {
+                            tag: VariantTag::named(tag_name.clone()),
+                            field: fp.name.clone(),
+                        },
+                        |elab| elaborate_pattern(exec, elab, file, fp.pat, fty, mutable),
+                    )?;
                     all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
                     pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -959,9 +1250,6 @@ pub fn elaborate_pattern(
             let pat_ir =
                 elab.body
                     .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
-            let tag_name = enum_decl
-                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
-                .unwrap_or(vname);
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
@@ -1085,6 +1373,13 @@ pub fn elaborate_pattern(
                     }
                 }
             }
+            let tag_name = if is_enum {
+                enum_decl
+                    .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                    .unwrap_or_else(|| vname.clone())
+            } else {
+                String::new()
+            };
             let mut body_fields = SmallVec::<[PatId; 4]>::new();
             let mut pa_fields = BTreeMap::new();
             let mut all_exact = !ordered_fields.is_empty()
@@ -1097,7 +1392,17 @@ pub fn elaborate_pattern(
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
                         let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
-                        let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                        let step = if is_enum {
+                            PaPlaceStep::VariantRecordField {
+                                tag: VariantTag::named(tag_name.clone()),
+                                field: fp.name.clone(),
+                            }
+                        } else {
+                            PaPlaceStep::RecordField(fp.name.clone())
+                        };
+                        let el = with_place_step(elab, step, |elab| {
+                            elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)
+                        })?;
                         all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
                         pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -1108,7 +1413,17 @@ pub fn elaborate_pattern(
             } else {
                 for fp in fields {
                     let fty = TypeRef::from_closed(TermId::ANY_TYPE);
-                    let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                    let step = if is_enum {
+                        PaPlaceStep::VariantRecordField {
+                            tag: VariantTag::named(tag_name.clone()),
+                            field: fp.name.clone(),
+                        }
+                    } else {
+                        PaPlaceStep::RecordField(fp.name.clone())
+                    };
+                    let el = with_place_step(elab, step, |elab| {
+                        elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)
+                    })?;
                     all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
                     pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -1118,9 +1433,6 @@ pub fn elaborate_pattern(
                 let pat_ir =
                     elab.body
                         .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
-                let tag_name = enum_decl
-                    .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
-                    .unwrap_or(vname);
                 Ok(ElabPattern {
                     pat_id: pat_ir,
                     pa_pat: PaPattern::EnumVariant {
@@ -2250,6 +2562,7 @@ fn verify_handler_bind_capabilities(
 
 /// Compile a `match` expression's arms through `pattern_automata::compile_arms`, emit exhaustiveness
 /// / unreachable-arm diagnostics, and push the resulting flat [`CompactMatchPlan`] into `elab.body`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_match_plan(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -2258,6 +2571,7 @@ pub fn compile_match_plan(
     hir_arms: &[OwnedPatternArm],
     match_span: SourceSpan,
     structural_exact: bool,
+    collector: Option<MatchViewCollector>,
 ) -> MatchPlanIdx {
     compile_match_plan_opts(
         exec,
@@ -2268,6 +2582,7 @@ pub fn compile_match_plan(
         match_span,
         true,
         structural_exact,
+        collector,
     )
 }
 
@@ -2280,9 +2595,15 @@ pub fn compile_match_plan_opts(
     hir_arms: &[OwnedPatternArm],
     match_span: SourceSpan,
     check_exhaustive: bool,
-    structural_exact: bool,
+    mut structural_exact: bool,
+    collector: Option<MatchViewCollector>,
 ) -> MatchPlanIdx {
-    let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
+    if let Some(ref c) = collector
+        && !c.tainted_places.is_empty()
+    {
+        structural_exact = false;
+    }
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
     let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
         return MatchPlanIdx::NONE;
     };
@@ -2315,13 +2636,18 @@ pub fn compile_match_plan_opts(
 
     let pool = elab.pool();
     let tid = elab.tid();
-    let plan = CompactMatchPlan::from_decision_dag(
+    let mut plan = CompactMatchPlan::from_decision_dag(
         scrutinee_ty,
         flags,
         &output.dag,
         &output.unreachable_arms,
         |s| pool.intern_sym(tid, s),
     );
+    if let Some(coll) = collector {
+        populate_match_plan_views(&mut plan, &coll, structural_exact, |s| {
+            pool.intern_sym(tid, s)
+        });
+    }
     elab.body.push_match_plan(plan)
 }
 
@@ -2329,6 +2655,7 @@ pub fn compile_match_plan_opts(
 /// - Enforces pairwise disjointness across arms (declaration/file scan order does NOT establish
 ///   pattern priority per `docs/functions/pattern-functions.md#L34`).
 /// - Enforces full exhaustiveness across single- and multi-parameter pattern combinations (`E2301`).
+#[allow(clippy::too_many_arguments)]
 pub fn compile_case_fn_match_plan(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -2336,9 +2663,15 @@ pub fn compile_case_fn_match_plan(
     pa_arms: Vec<PaMatchArm>,
     arm_spans: &[SourceSpan],
     fn_span: SourceSpan,
-    structural_exact: bool,
+    mut structural_exact: bool,
+    collector: Option<MatchViewCollector>,
 ) -> MatchPlanIdx {
-    let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
+    if let Some(ref c) = collector
+        && !c.tainted_places.is_empty()
+    {
+        structural_exact = false;
+    }
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
     let mut reported_overlap = vec![false; pa_arms.len()];
     if !elab.undo.in_speculative_probe() {
         for i in 0..pa_arms.len() {
@@ -2412,14 +2745,99 @@ pub fn compile_case_fn_match_plan(
 
     let pool = elab.pool();
     let tid = elab.tid();
-    let plan = CompactMatchPlan::from_decision_dag(
+    let mut plan = CompactMatchPlan::from_decision_dag(
         scrutinee_ty,
         flags,
         &output.dag,
         &output.unreachable_arms,
         |s| pool.intern_sym(tid, s),
     );
+    if let Some(coll) = collector {
+        populate_match_plan_views(&mut plan, &coll, structural_exact, |s| {
+            pool.intern_sym(tid, s)
+        });
+    }
     elab.body.push_match_plan(plan)
+}
+
+fn populate_match_plan_views(
+    plan: &mut CompactMatchPlan,
+    coll: &MatchViewCollector,
+    include_view_calls: bool,
+    mut intern_sym: impl FnMut(&str) -> fcu::SymId,
+) {
+    for lv in &coll.list_views {
+        if coll.tainted_places.contains(&lv.place) {
+            continue;
+        }
+        let place_extra = plan.encode_place(&lv.place, &mut intern_sym);
+        let mut flags = 0u8;
+        if lv.endless {
+            flags |= CompactListViewOps::FLAG_ENDLESS;
+        }
+        if lv.by_value {
+            flags |= CompactListViewOps::FLAG_BY_VALUE;
+        }
+        plan.list_views.push(CompactListViewOps {
+            place_extra,
+            protocol: lv.protocol,
+            mode_raw: lv.mode as u8,
+            flags,
+            _pad: 0,
+            size_type: lv.size_type,
+            element_type: lv.element_type,
+            rest_type: lv.rest_type,
+            length_method: lv.length_method,
+            element_method: lv.element_method,
+            rest_method: lv.rest_method,
+        });
+    }
+    if !coll.case_views.is_empty() {
+        let empty_binds = ExtraIdx::from_usize(plan.dag_extra.len());
+        plan.dag_extra.push(0);
+        for cv in &coll.case_views {
+            if coll.tainted_places.contains(&cv.place) {
+                continue;
+            }
+            let place_extra = plan.encode_place(&cv.place, &mut intern_sym);
+            plan.case_views.push(CompactCaseViewOps {
+                id: cv.id,
+                place_extra,
+                declaration: cv.declaration,
+                bindings_extra: empty_binds,
+                payload_type: cv.payload_type,
+                is_predicate: u8::from(cv.is_predicate),
+                _pad: [0; 3],
+            });
+        }
+    }
+    if include_view_calls {
+        for vc in &coll.view_calls {
+            if coll.tainted_places.contains(&vc.place) {
+                continue;
+            }
+            let place_extra = plan.encode_place(&vc.place, &mut intern_sym);
+            plan.view_calls.push(CompactViewCall {
+                place_extra,
+                kind: vc.kind,
+                flags: vc.flags,
+                _pad: 0,
+                key: vc.key,
+                observe_local: vc.observe_local,
+                call_expr_raw: vc.call_expr.0,
+            });
+        }
+    }
+}
+
+fn term_to_type_desc_with_views(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TermId,
+    collector: Option<&MatchViewCollector>,
+) -> TypeDesc {
+    let mut cur_steps = Vec::new();
+    term_to_type_desc_inner(exec, elab, ty, collector, &mut cur_steps, 0)
 }
 
 fn term_to_type_desc(
@@ -2427,17 +2845,68 @@ fn term_to_type_desc(
     elab: &mut UnitElab<'_, '_, '_>,
     ty: TermId,
 ) -> TypeDesc {
-    term_to_type_desc_inner(exec, elab, ty, 0)
+    let mut cur_steps = Vec::new();
+    term_to_type_desc_inner(exec, elab, ty, None, &mut cur_steps, 0)
 }
 
 fn term_to_type_desc_inner(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     ty: TermId,
+    collector: Option<&MatchViewCollector>,
+    cur_steps: &mut Vec<PaPlaceStep>,
     depth: usize,
 ) -> TypeDesc {
     if depth >= 8 {
         return TypeDesc::Any;
+    }
+    if let Some(coll) = collector {
+        let cur_place = PaPlace {
+            steps: cur_steps.clone(),
+        };
+        if !coll.tainted_places.contains(&cur_place) {
+            if let Some(lv) = coll.list_views.iter().find(|lv| lv.place == cur_place) {
+                cur_steps.push(PaPlaceStep::ListElem(0));
+                let elem_desc = term_to_type_desc_inner(
+                    exec,
+                    elab,
+                    lv.element_type,
+                    collector,
+                    cur_steps,
+                    depth + 1,
+                );
+                cur_steps.pop();
+                return if lv.endless {
+                    TypeDesc::EndlessList(Box::new(elem_desc))
+                } else {
+                    TypeDesc::List(Box::new(elem_desc))
+                };
+            }
+            if let Some((is_map_view, fields)) = coll.virtual_record_fields.get(&cur_place) {
+                let mut fm = BTreeMap::new();
+                for (fname, &fty) in fields {
+                    cur_steps.push(PaPlaceStep::RecordField(fname.clone()));
+                    if *is_map_view {
+                        cur_steps.push(PaPlaceStep::OptionalInner);
+                    }
+                    let inner_desc =
+                        term_to_type_desc_inner(exec, elab, fty, collector, cur_steps, depth + 1);
+                    if *is_map_view {
+                        cur_steps.pop();
+                    }
+                    cur_steps.pop();
+                    fm.insert(
+                        fname.clone(),
+                        if *is_map_view {
+                            TypeDesc::Optional(Box::new(inner_desc))
+                        } else {
+                            inner_desc
+                        },
+                    );
+                }
+                return TypeDesc::Record(fm);
+            }
+        }
     }
     match elab.pool().view(ty) {
         TermData::Primitive(Primitive::Bool) => TypeDesc::Bool,
@@ -2471,53 +2940,88 @@ fn term_to_type_desc_inner(
                         DeclKind::Enum | DeclKind::SyntheticEnum
                     ))
             ) {
-                term_to_type_desc_inner(exec, elab, inner, depth + 1)
+                term_to_type_desc_inner(exec, elab, inner, collector, cur_steps, depth + 1)
             } else {
                 TypeDesc::Any
             }
         }
-        TermData::Optional(inner) => TypeDesc::Optional(Box::new(term_to_type_desc_inner(
-            exec,
-            elab,
-            inner,
-            depth + 1,
-        ))),
+        TermData::Optional(inner) => {
+            cur_steps.push(PaPlaceStep::OptionalInner);
+            let inner_d =
+                term_to_type_desc_inner(exec, elab, inner, collector, cur_steps, depth + 1);
+            cur_steps.pop();
+            TypeDesc::Optional(Box::new(inner_d))
+        }
         TermData::ErrorResult { errors, result } => {
-            let ok_type = Box::new(term_to_type_desc_inner(exec, elab, result, depth + 1));
+            cur_steps.push(PaPlaceStep::ErrorOkInner);
+            let ok_type = Box::new(term_to_type_desc_inner(
+                exec,
+                elab,
+                result,
+                collector,
+                cur_steps,
+                depth + 1,
+            ));
+            cur_steps.pop();
             let mut error_tags = BTreeMap::new();
+            cur_steps.push(PaPlaceStep::ErrorErrInner);
             for e in errors {
-                let ety = term_to_type_desc_inner(exec, elab, e, depth + 1);
+                let ety = term_to_type_desc_inner(exec, elab, e, collector, cur_steps, depth + 1);
                 error_tags.insert(ErrorTag::new(format!("E{}", e.0)), ety);
             }
+            cur_steps.pop();
             TypeDesc::ErrorRow(ErrorRowType {
                 ok_type,
                 error_tags,
                 is_open: false,
             })
         }
-        TermData::Tuple(elems) => TypeDesc::Tuple(
-            elems
-                .iter()
-                .map(|&e| term_to_type_desc_inner(exec, elab, e, depth + 1))
-                .collect(),
-        ),
+        TermData::Tuple(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for (i, &e) in elems.iter().enumerate() {
+                cur_steps.push(PaPlaceStep::TupleField(i));
+                out.push(term_to_type_desc_inner(
+                    exec,
+                    elab,
+                    e,
+                    collector,
+                    cur_steps,
+                    depth + 1,
+                ));
+                cur_steps.pop();
+            }
+            TypeDesc::Tuple(out)
+        }
         TermData::Record(fields) => {
             let mut fm = BTreeMap::new();
             for (fname_sym, fty) in fields {
                 let fname = elab.pool().sym_str(fname_sym).to_string();
-                fm.insert(fname, term_to_type_desc_inner(exec, elab, fty, depth + 1));
+                cur_steps.push(PaPlaceStep::RecordField(fname.clone()));
+                fm.insert(
+                    fname,
+                    term_to_type_desc_inner(exec, elab, fty, collector, cur_steps, depth + 1),
+                );
+                cur_steps.pop();
             }
             TypeDesc::Record(fm)
         }
         TermData::NormalForm { .. } => {
             let elems = extract_tuple_elem_tys(elab.pool(), ty);
             if !elems.is_empty() {
-                TypeDesc::Tuple(
-                    elems
-                        .iter()
-                        .map(|&e| term_to_type_desc_inner(exec, elab, e, depth + 1))
-                        .collect(),
-                )
+                let mut out = Vec::with_capacity(elems.len());
+                for (i, &e) in elems.iter().enumerate() {
+                    cur_steps.push(PaPlaceStep::TupleField(i));
+                    out.push(term_to_type_desc_inner(
+                        exec,
+                        elab,
+                        e,
+                        collector,
+                        cur_steps,
+                        depth + 1,
+                    ));
+                    cur_steps.pop();
+                }
+                TypeDesc::Tuple(out)
             } else {
                 TypeDesc::Any
             }
@@ -2529,27 +3033,39 @@ fn term_to_type_desc_inner(
                     let mut map = BTreeMap::new();
                     for (idx, v) in variants.iter().enumerate() {
                         let name = elab.pool().sym_str(v.name).to_string();
+                        let tag = VariantTag::named(name.clone());
                         let payload = match v.shape {
                             VariantShape::Unit => VariantPayloadType::Unit,
-                            VariantShape::Tuple => VariantPayloadType::Tuple(
-                                v.fields
-                                    .iter()
-                                    .map(|f| {
-                                        let ft = if args.is_empty() {
-                                            f.ty
-                                        } else {
-                                            semantic_pool::subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &args,
-                                            )
-                                        };
-                                        term_to_type_desc_inner(exec, elab, ft, depth + 1)
-                                    })
-                                    .collect(),
-                            ),
+                            VariantShape::Tuple => {
+                                let mut out = Vec::with_capacity(v.fields.len());
+                                for (fi, f) in v.fields.iter().enumerate() {
+                                    let ft = if args.is_empty() {
+                                        f.ty
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            f.ty,
+                                            0,
+                                            &args,
+                                        )
+                                    };
+                                    cur_steps.push(PaPlaceStep::VariantTupleField {
+                                        tag: tag.clone(),
+                                        index: fi,
+                                    });
+                                    out.push(term_to_type_desc_inner(
+                                        exec,
+                                        elab,
+                                        ft,
+                                        collector,
+                                        cur_steps,
+                                        depth + 1,
+                                    ));
+                                    cur_steps.pop();
+                                }
+                                VariantPayloadType::Tuple(out)
+                            }
                             VariantShape::Struct => {
                                 let mut fm = BTreeMap::new();
                                 for f in &v.fields {
@@ -2565,16 +3081,28 @@ fn term_to_type_desc_inner(
                                             &args,
                                         )
                                     };
+                                    cur_steps.push(PaPlaceStep::VariantRecordField {
+                                        tag: tag.clone(),
+                                        field: fname.clone(),
+                                    });
                                     fm.insert(
                                         fname,
-                                        term_to_type_desc_inner(exec, elab, ft, depth + 1),
+                                        term_to_type_desc_inner(
+                                            exec,
+                                            elab,
+                                            ft,
+                                            collector,
+                                            cur_steps,
+                                            depth + 1,
+                                        ),
                                     );
+                                    cur_steps.pop();
                                 }
                                 VariantPayloadType::Record(fm)
                             }
                         };
                         map.insert(
-                            VariantTag::named(name),
+                            tag,
                             VariantSchema {
                                 discrete_code: Some(idx as i128),
                                 payload,
@@ -2602,7 +3130,19 @@ fn term_to_type_desc_inner(
                         } else {
                             semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
                         };
-                        fm.insert(fname, term_to_type_desc_inner(exec, elab, ft, depth + 1));
+                        cur_steps.push(PaPlaceStep::RecordField(fname.clone()));
+                        fm.insert(
+                            fname,
+                            term_to_type_desc_inner(
+                                exec,
+                                elab,
+                                ft,
+                                collector,
+                                cur_steps,
+                                depth + 1,
+                            ),
+                        );
+                        cur_steps.pop();
                     }
                     return TypeDesc::Record(fm);
                 }
@@ -2704,15 +3244,37 @@ fn try_elaborate_case_view_pattern(
         return Ok(None);
     };
     let nom_args_vec: SmallVec<[TermId; 4]> = nom_args.into_iter().collect();
-    let sym = elab.intern_sym(vname);
+    let eff_vname = strip_enum_prefix(elab.pt.fcu, nom_decl, vname);
+    let sym = elab.intern_sym(eff_vname);
     let mut case_decl_opt = None;
     for idx in 0..elab.pt.fcu.decls.decl_count() {
         let cd = DeclId(idx);
-        if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
-            m.parent.get() == Some(nom_decl)
-                && m.name == sym
-                && m.boundary == fcu::ContractBoundary::CaseDef
-        }) {
+        let Some(m) = elab.pt.fcu.decls.meta(cd) else {
+            continue;
+        };
+        if m.name != sym || m.boundary != fcu::ContractBoundary::CaseDef {
+            continue;
+        }
+        let parent_matches = match m.parent.get() {
+            Some(p) if p == nom_decl => true,
+            Some(p)
+                if elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(p)
+                    .is_some_and(|pm| pm.kind == DeclKind::Impl) =>
+            {
+                elab.pt.ensure_impl_header(p, exec).ok().is_some_and(|hdr| {
+                    match elab.pool().view(hdr.subject) {
+                        TermData::Nominal { decl, .. } => decl == nom_decl,
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        };
+        if parent_matches {
             case_decl_opt = Some(cd);
             break;
         }
@@ -2752,10 +3314,10 @@ fn try_elaborate_case_view_pattern(
         OptSymId::NONE,
     );
     let s_ref = elab.body.emit_local(s_loc, scrutinee_ty, span);
-    let self_arg = if param_tys
+    let self_by_ref = param_tys
         .first()
-        .is_some_and(|&p| matches!(elab.pool().view(p), TermData::Pointer(_)))
-    {
+        .is_some_and(|&p| matches!(elab.pool().view(p), TermData::Pointer(_)));
+    let self_arg = if self_by_ref {
         let ptr_core = elab.pool().intern_term(
             elab.tid(),
             &semantic_pool::TermKey::Pointer(scrutinee_ty.core),
@@ -2779,44 +3341,126 @@ fn try_elaborate_case_view_pattern(
         .body
         .emit_call(callee_e, &[call_arg], &[], &[], ret_ty, span);
 
-    let (is_opt, inner_core) = match elab.pool().view(ret_ty_core) {
-        TermData::Optional(inner) => (true, inner),
-        other_core => {
-            let _ = other_core;
-            (false, ret_ty_core)
-        }
+    let (is_opt, is_bool_pred, inner_core) = match elab.pool().view(ret_ty_core) {
+        TermData::Optional(inner) => (true, false, inner),
+        TermData::Primitive(Primitive::Bool) if args.is_empty() => (false, true, TermId::BOOL),
+        _ => (false, false, ret_ty_core),
     };
+    let is_pure = is_decl_pure_for_pattern_view(exec, elab, case_decl);
+    let pure_case_id = if is_pure && (is_opt || is_bool_pred) {
+        elab.match_view_collector.as_mut().map(|coll| {
+            let place = coll.cur_place();
+            let cid = coll.intern_case_view(
+                place.clone(),
+                CaseViewKey::CaseDecl(case_decl),
+                case_decl,
+                inner_core,
+                is_bool_pred,
+            );
+            coll.record_view_call(CollectedViewCall {
+                place,
+                kind: view_call_kind::CASE,
+                flags: if is_opt {
+                    CompactViewCall::FLAG_RETURNS_OPTIONAL
+                } else {
+                    0
+                },
+                key: cid,
+                observe_local: s_loc,
+                call_expr: call_e,
+            });
+            cid
+        })
+    } else {
+        None
+    };
+
     let inner_ty = TypeRef::new(inner_core, scrutinee_ty.env);
-    let payload_pat = if args.is_empty() {
-        elab.body.pat_wild(span)
+    let (payload_pat, payload_pa, payload_exact) = if args.is_empty() {
+        (elab.body.pat_wild(span), PaPattern::Wild, true)
     } else if args.len() == 1 && extract_tuple_elem_tys(elab.pool(), inner_core).len() <= 1 {
-        elaborate_pattern(exec, elab, file, args[0], inner_ty, mutable)?.pat_id
+        let el = if let Some(cid) = pure_case_id {
+            with_place_step(elab, PaPlaceStep::CasePayload(cid), |elab| {
+                elaborate_pattern(exec, elab, file, args[0], inner_ty, mutable)
+            })?
+        } else {
+            elaborate_pattern(exec, elab, file, args[0], inner_ty, mutable)?
+        };
+        (el.pat_id, el.pa_pat, el.structural_exact)
     } else {
         let elem_tys = extract_tuple_elem_tys(elab.pool(), inner_core);
         let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+        let mut sub_pa = Vec::with_capacity(args.len());
+        let mut all_exact = elem_tys.len() == args.len();
         for (i, &ap) in args.iter().enumerate() {
             let ety = elem_tys
                 .get(i)
                 .copied()
                 .map(|c| TypeRef::new(c, scrutinee_ty.env))
                 .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
-            sub_pats.push(elaborate_pattern(exec, elab, file, ap, ety, mutable)?.pat_id);
+            let el = if let Some(cid) = pure_case_id {
+                with_place_step(elab, PaPlaceStep::CasePayload(cid), |elab| {
+                    with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
+                        elaborate_pattern(exec, elab, file, ap, ety, mutable)
+                    })
+                })?
+            } else {
+                elaborate_pattern(exec, elab, file, ap, ety, mutable)?
+            };
+            all_exact &= el.structural_exact;
+            sub_pats.push(el.pat_id);
+            sub_pa.push(el.pa_pat);
         }
-        elab.body.pat_tuple(&sub_pats, span)
+        (
+            elab.body.pat_tuple(&sub_pats, span),
+            PaPattern::Tuple(sub_pa),
+            all_exact,
+        )
     };
     let next_pat = if is_opt {
         elab.body.pat_optional_present(payload_pat, span)
+    } else if is_bool_pred {
+        elab.body.pat_lit_inline(PatInlineLit::Bool(true), span)
     } else {
         payload_pat
     };
     let s_wild = elab.body.pat_wild(span);
-    let s_bind = elab.body.pat_binding(s_loc, s_wild, span);
+    let s_bind = if self_by_ref {
+        elab.body.pat_observe(s_loc, s_wild, span)
+    } else {
+        elab.body.pat_binding(s_loc, s_wild, span)
+    };
     let then_pat = elab.body.pat_then(s_bind, call_e, next_pat, span);
+
+    if let Some(cid) = pure_case_id {
+        let payload_ty_desc = if is_bool_pred {
+            None
+        } else {
+            Some(Box::new(term_to_type_desc(exec, elab, inner_core)))
+        };
+        return Ok(Some(ElabPattern {
+            pat_id: then_pat,
+            pa_pat: PaPattern::Case {
+                id: cid,
+                is_predicate: is_bool_pred,
+                payload_ty: payload_ty_desc,
+                payload: Box::new(payload_pa),
+            },
+            structural_exact: payload_exact,
+        }));
+    }
+
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
     Ok(Some(ElabPattern::approx(
         then_pat,
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("case:{vname}")),
-            payload: VariantPayloadPattern::Unit,
+        PaPattern::Case {
+            id: 0x8000_0000
+                | (case_decl.0 & 0x3FFF_FFFF) ^ (span.start.wrapping_mul(31) & 0x3FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
         },
     )))
 }
@@ -3662,18 +4306,30 @@ fn try_elaborate_list_pattern_view(
         return Ok(None);
     }
 
-    let (hdr, matched, len_m_opt, elem_m, rest_m_opt, is_value_self, is_stable) = if let Some((
-        h,
-        m,
-        lm,
-        em,
-        rm,
-        ivs,
-        st,
-    )) =
-        finite_match
-    {
-        (h, m, Some(lm), em, rm, ivs, st)
+    let (
+        protocol_decl,
+        hdr,
+        matched,
+        len_m_opt,
+        elem_m,
+        rest_m_opt,
+        is_value_self,
+        is_stable_marker,
+    ) = if let Some((h, m, lm, em, rm, ivs, st)) = finite_match {
+        (
+            elab.pt
+                .fcu
+                .protocols
+                .list_pattern_trait
+                .unwrap_or(DeclId(0)),
+            h,
+            m,
+            Some(lm),
+            em,
+            rm,
+            ivs,
+            st,
+        )
     } else if let Some((h, m, em, rm, ivs, st)) = endless_match {
         if rest.is_none() {
             if !elab.undo.in_speculative_probe() {
@@ -3689,9 +4345,37 @@ fn try_elaborate_list_pattern_view(
             }
             return Err(ElabError::TransitiveFail);
         }
-        (h, m, None, em, rm, ivs, st)
+        (
+            elab.pt
+                .fcu
+                .protocols
+                .list_pattern_endless_trait
+                .unwrap_or(DeclId(0)),
+            h,
+            m,
+            None,
+            em,
+            rm,
+            ivs,
+            st,
+        )
     } else {
         return Ok(None);
+    };
+
+    let uses_named_rest =
+        rest.is_some_and(|rp| !matches!(file.pat(rp).kind, OwnedPatternKind::Wild));
+    let len_is_pure = len_m_opt.map_or(true, |lm| is_decl_pure_for_pattern_view(exec, elab, lm));
+    let elem_is_pure = is_decl_pure_for_pattern_view(exec, elab, elem_m);
+    let rest_is_pure = rest_m_opt.map_or(false, |rm| is_decl_pure_for_pattern_view(exec, elab, rm));
+    let obs_mode = if in_ct {
+        Some(ListObservationMode::Comptime)
+    } else if is_stable_marker {
+        Some(ListObservationMode::StableProtocol)
+    } else if len_is_pure && elem_is_pure && (!uses_named_rest || rest_is_pure) {
+        Some(ListObservationMode::PureMethods)
+    } else {
+        None
     };
 
     let elem_ty_core = resolve_impl_assoc_type(
@@ -3734,6 +4418,7 @@ fn try_elaborate_list_pattern_view(
 
     let usize_ty = TypeRef::from_closed(TermId::USIZE);
     let bool_ty = TypeRef::from_closed(TermId::BOOL);
+    let mut len_e_opt = None;
     if let Some(len_m) = len_m_opt {
         let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
         let (len_e, _) = crate::exprs::finish_decl_call_full(
@@ -3751,6 +4436,7 @@ fn try_elaborate_list_pattern_view(
             None,
             pat_span,
         )?;
+        len_e_opt = Some(len_e);
         let expected_len_e = elab.body.emit_lit_u64(elems.len() as u64, usize_ty, span);
         let cmp_op = if rest.is_some() {
             body_ir::IntegerOp::GreaterEqual
@@ -3763,7 +4449,43 @@ fn try_elaborate_list_pattern_view(
         cur_pat = elab.body.pat_guard(cur_pat, cond_e, span);
     }
 
+    if let Some(mode) = obs_mode {
+        if let Some(coll) = elab.match_view_collector.as_mut() {
+            let place = coll.cur_place();
+            coll.record_list_view(CollectedListView {
+                place: place.clone(),
+                protocol: protocol_decl,
+                mode,
+                endless: len_m_opt.is_none(),
+                by_value: is_value_self,
+                size_type: TermId::USIZE,
+                element_type: elem_ty_core,
+                rest_type: if rest_ty_core != TermId::ANY_TYPE {
+                    OptTermId::some(rest_ty_core)
+                } else {
+                    OptTermId::NONE
+                },
+                length_method: len_m_opt.map(OptDeclId::some).unwrap_or(OptDeclId::NONE),
+                element_method: OptDeclId::some(elem_m),
+                rest_method: rest_m_opt.map(OptDeclId::some).unwrap_or(OptDeclId::NONE),
+                uses_named_rest,
+                rest_is_pure,
+            });
+            if let Some(len_e) = len_e_opt {
+                coll.record_view_call(CollectedViewCall {
+                    place,
+                    kind: view_call_kind::LIST_LEN,
+                    flags: 0,
+                    key: 0,
+                    observe_local: s_loc,
+                    call_expr: len_e,
+                });
+            }
+        }
+    }
+
     let mut pa_elems = Vec::with_capacity(elems.len());
+    let mut all_exact = obs_mode.is_some();
     for (i, &ep) in elems.iter().enumerate() {
         let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
         let idx_e = elab.body.emit_lit_u64(i as u64, usize_ty, span);
@@ -3783,12 +4505,28 @@ fn try_elaborate_list_pattern_view(
             None,
             pat_span,
         )?;
+        if obs_mode.is_some()
+            && let Some(coll) = elab.match_view_collector.as_mut()
+        {
+            let place = coll.cur_place();
+            coll.record_view_call(CollectedViewCall {
+                place,
+                kind: view_call_kind::LIST_ELEM,
+                flags: 0,
+                key: i as u32,
+                observe_local: s_loc,
+                call_expr: elem_e,
+            });
+        }
         let eff_elem_ty = if elem_ret_ty.core != TermId::ANY_TYPE {
             elem_ret_ty
         } else {
             TypeRef::new(elem_ty_core, scrutinee_ty.env)
         };
-        let el = elaborate_pattern(exec, elab, file, ep, eff_elem_ty, mutable)?;
+        let el = with_place_step(elab, PaPlaceStep::ListElem(i), |elab| {
+            elaborate_pattern(exec, elab, file, ep, eff_elem_ty, mutable)
+        })?;
+        all_exact &= el.structural_exact;
         pa_elems.push(el.pa_pat);
         cur_pat = elab.body.pat_then(cur_pat, elem_e, el.pat_id, span);
     }
@@ -3815,15 +4553,32 @@ fn try_elaborate_list_pattern_view(
                 None,
                 pat_span,
             )?;
+            if obs_mode.is_some()
+                && let Some(coll) = elab.match_view_collector.as_mut()
+            {
+                let place = coll.cur_place();
+                coll.record_view_call(CollectedViewCall {
+                    place,
+                    kind: view_call_kind::LIST_REST,
+                    flags: 0,
+                    key: elems.len() as u32,
+                    observe_local: s_loc,
+                    call_expr: rest_e,
+                });
+            }
             let eff_rest_ty = if rest_ret_ty.core != TermId::ANY_TYPE {
                 rest_ret_ty
             } else {
                 TypeRef::new(rest_ty_core, scrutinee_ty.env)
             };
-            let el = elaborate_pattern(exec, elab, file, rp, eff_rest_ty, mutable)?;
+            let el = with_place_step(elab, PaPlaceStep::ListRest(elems.len()), |elab| {
+                elaborate_pattern(exec, elab, file, rp, eff_rest_ty, mutable)
+            })?;
+            all_exact &= el.structural_exact;
             cur_pat = elab.body.pat_then(cur_pat, rest_e, el.pat_id, span);
             Some(Box::new(el.pa_pat))
         } else {
+            all_exact = false;
             let el = elaborate_pattern(exec, elab, file, rp, scrutinee_ty, mutable)?;
             Some(Box::new(el.pa_pat))
         }
@@ -3831,18 +4586,29 @@ fn try_elaborate_list_pattern_view(
         None
     };
 
-    let pa_pat = if is_stable && len_m_opt.is_some() {
-        PaPattern::List {
-            prefix: pa_elems,
-            rest: pa_rest,
-        }
-    } else {
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("list_view:{}", pat_id.0)),
-            payload: VariantPayloadPattern::Unit,
-        }
-    };
-    Ok(Some(ElabPattern::approx(cur_pat, pa_pat)))
+    if obs_mode.is_some() {
+        return Ok(Some(ElabPattern {
+            pat_id: cur_pat,
+            pa_pat: PaPattern::List {
+                prefix: pa_elems,
+                rest: pa_rest,
+            },
+            structural_exact: all_exact,
+        }));
+    }
+
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
+    Ok(Some(ElabPattern::approx(
+        cur_pat,
+        PaPattern::Case {
+            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
+        },
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3945,11 +4711,65 @@ fn try_elaborate_range_pattern_view(
         pat_span,
     )?;
     let pat_ir = elab.body.pat_guard(obs, cond_e, span);
+    let is_stable = in_ct
+        || has_marker_trait_impl(
+            exec,
+            elab,
+            elab.pt.fcu.protocols.stable_range_pattern_trait,
+            scrutinee_ty.core,
+        )
+        || is_decl_pure_for_pattern_view(exec, elab, contains_m);
+    if is_stable && let Some(coll) = elab.match_view_collector.as_mut() {
+        let start_key = start.and_then(|e| canonical_lit_expr_key(file, e));
+        let end_key = end.and_then(|e| canonical_lit_expr_key(file, e));
+        let dynamic_pat =
+            if start.is_some() != start_key.is_some() || end.is_some() != end_key.is_some() {
+                Some(pat_id.0)
+            } else {
+                None
+            };
+        let place = coll.cur_place();
+        let cid = coll.intern_case_view(
+            place.clone(),
+            CaseViewKey::Range {
+                method: contains_m,
+                start_key,
+                end_key,
+                inclusive,
+                dynamic_pat,
+            },
+            contains_m,
+            TermId::BOOL,
+            true,
+        );
+        coll.record_view_call(CollectedViewCall {
+            place,
+            kind: view_call_kind::CASE,
+            flags: 0,
+            key: cid,
+            observe_local: s_loc,
+            call_expr: cond_e,
+        });
+        return Ok(Some(ElabPattern::exact(
+            pat_ir,
+            PaPattern::Case {
+                id: cid,
+                is_predicate: true,
+                payload_ty: None,
+                payload: Box::new(PaPattern::Wild),
+            },
+        )));
+    }
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
     Ok(Some(ElabPattern::approx(
         pat_ir,
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("range_view:{}", pat_id.0)),
-            payload: VariantPayloadPattern::Unit,
+        PaPattern::Case {
+            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
         },
     )))
 }
@@ -4090,14 +4910,82 @@ fn elaborate_concat_pattern_view(
         }
         _ => rest_ty,
     };
-    let rest_elab = elaborate_pattern(exec, elab, file, rest_pat_id, eff_rest_ty, mutable)?;
+    let is_stable = in_ct
+        || has_marker_trait_impl(
+            exec,
+            elab,
+            elab.pt.fcu.protocols.stable_concat_pattern_trait,
+            scrutinee_ty.core,
+        )
+        || is_decl_pure_for_pattern_view(exec, elab, strip_m);
+    let concat_case_id = if is_stable {
+        elab.match_view_collector.as_mut().map(|coll| {
+            let part_key = canonical_lit_expr_key(file, part_expr_id);
+            let dynamic_pat = if part_key.is_none() {
+                Some(pat_id.0)
+            } else {
+                None
+            };
+            let place = coll.cur_place();
+            let cid = coll.intern_case_view(
+                place.clone(),
+                CaseViewKey::Concat {
+                    method: strip_m,
+                    part_key,
+                    dynamic_pat,
+                },
+                strip_m,
+                eff_rest_ty.core,
+                false,
+            );
+            coll.record_view_call(CollectedViewCall {
+                place,
+                kind: view_call_kind::CASE,
+                flags: CompactViewCall::FLAG_RETURNS_OPTIONAL,
+                key: cid,
+                observe_local: s_loc,
+                call_expr: strip_e,
+            });
+            cid
+        })
+    } else {
+        None
+    };
+
+    let rest_elab = if let Some(cid) = concat_case_id {
+        with_place_step(elab, PaPlaceStep::CasePayload(cid), |elab| {
+            elaborate_pattern(exec, elab, file, rest_pat_id, eff_rest_ty, mutable)
+        })?
+    } else {
+        elaborate_pattern(exec, elab, file, rest_pat_id, eff_rest_ty, mutable)?
+    };
     let opt_present = elab.body.pat_optional_present(rest_elab.pat_id, span);
     let pat_ir = elab.body.pat_then(obs, strip_e, opt_present, span);
+
+    if let Some(cid) = concat_case_id {
+        let rest_desc = term_to_type_desc(exec, elab, eff_rest_ty.core);
+        return Ok(ElabPattern {
+            pat_id: pat_ir,
+            pa_pat: PaPattern::Case {
+                id: cid,
+                is_predicate: false,
+                payload_ty: Some(Box::new(rest_desc)),
+                payload: Box::new(rest_elab.pa_pat),
+            },
+            structural_exact: rest_elab.structural_exact,
+        });
+    }
+
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
     Ok(ElabPattern::approx(
         pat_ir,
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("concat_view:{}", pat_id.0)),
-            payload: VariantPayloadPattern::Unit,
+        PaPattern::Case {
+            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
         },
     ))
 }
@@ -4182,6 +5070,19 @@ fn try_elaborate_struct_or_map_pattern_view(
         return Ok(None);
     };
 
+    let is_stable = in_ct
+        || has_marker_trait_impl(
+            exec,
+            elab,
+            if is_map_view {
+                elab.pt.fcu.protocols.stable_map_pattern_trait
+            } else {
+                elab.pt.fcu.protocols.stable_struct_pattern_trait
+            },
+            scrutinee_ty.core,
+        )
+        || is_decl_pure_for_pattern_view(exec, elab, get_m);
+
     let s_loc = elab.alloc_local(
         scrutinee_ty,
         LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -4191,6 +5092,8 @@ fn try_elaborate_struct_or_map_pattern_view(
     let wild = elab.body.pat_wild(span);
     let mut cur_pat = elab.body.pat_observe(s_loc, wild, span);
     let sym_ty = TypeRef::from_closed(TermId::SYMBOL);
+    let mut pa_fields = BTreeMap::new();
+    let mut all_exact = is_stable && elab.match_view_collector.is_some();
 
     for fp in fields {
         let field_sym = elab.intern_sym(&fp.name);
@@ -4258,6 +5161,11 @@ fn try_elaborate_struct_or_map_pattern_view(
             None,
             fp.span,
         )?;
+        if let Some(exp) = expected_ret_ty
+            && get_ret_ty.core != exp.core
+        {
+            elab.body.set_ty(get_e, exp);
+        }
         let eff_field_ty = if field_ty_core != TermId::ANY_TYPE {
             field_ty
         } else if is_map_view {
@@ -4268,26 +5176,78 @@ fn try_elaborate_struct_or_map_pattern_view(
         } else {
             get_ret_ty
         };
-        let sub_el = elaborate_pattern(exec, elab, file, fp.pat, eff_field_ty, mutable)?;
+        if is_stable && let Some(coll) = elab.match_view_collector.as_mut() {
+            let place = coll.cur_place();
+            coll.record_virtual_record_field(
+                place.clone(),
+                is_map_view,
+                fp.name.clone(),
+                eff_field_ty.core,
+            );
+            coll.record_view_call(CollectedViewCall {
+                place,
+                kind: if is_map_view {
+                    view_call_kind::MAP_FIELD
+                } else {
+                    view_call_kind::STRUCT_FIELD
+                },
+                flags: if is_map_view {
+                    CompactViewCall::FLAG_RETURNS_OPTIONAL
+                } else {
+                    0
+                },
+                key: field_sym.0,
+                observe_local: s_loc,
+                call_expr: get_e,
+            });
+        }
+        let sub_el = with_place_step(elab, PaPlaceStep::RecordField(fp.name.clone()), |elab| {
+            if is_map_view {
+                with_place_step(elab, PaPlaceStep::OptionalInner, |elab| {
+                    elaborate_pattern(exec, elab, file, fp.pat, eff_field_ty, mutable)
+                })
+            } else {
+                elaborate_pattern(exec, elab, file, fp.pat, eff_field_ty, mutable)
+            }
+        })?;
+        all_exact &= sub_el.structural_exact;
         let next_pat = if is_map_view {
             elab.body.pat_optional_present(sub_el.pat_id, span)
         } else {
             sub_el.pat_id
         };
+        if is_stable {
+            pa_fields.insert(
+                fp.name.clone(),
+                if is_map_view {
+                    PaPattern::OptionalPresent(Box::new(sub_el.pa_pat))
+                } else {
+                    sub_el.pa_pat
+                },
+            );
+        }
         cur_pat = elab.body.pat_then(cur_pat, get_e, next_pat, span);
     }
 
     let _ = pat_span;
-    let tag_prefix = if is_map_view {
-        "map_view"
-    } else {
-        "struct_view"
-    };
+    if is_stable && elab.match_view_collector.is_some() {
+        return Ok(Some(ElabPattern {
+            pat_id: cur_pat,
+            pa_pat: PaPattern::Record(pa_fields),
+            structural_exact: all_exact,
+        }));
+    }
+
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
     Ok(Some(ElabPattern::approx(
         cur_pat,
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("{tag_prefix}:{}", pat_id.0)),
-            payload: VariantPayloadPattern::Unit,
+        PaPattern::Case {
+            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
         },
     )))
 }

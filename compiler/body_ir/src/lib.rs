@@ -38,8 +38,8 @@ pub use match_plan::{
     CompactBinding, CompactBitCase, CompactCaseViewOps, CompactCharCase, CompactDagNode,
     CompactDagNodeView, CompactEnumCasesIter, CompactIntCase, CompactLenCase, CompactListViewOps,
     CompactMatchPlan, CompactMatchPlanRef, CompactPlaceStep, CompactSwitchView, CompactVariantTag,
-    ListObservationMode, MatchPlanFlags, PlaceStepsIter, dag_tag, decode_bindings, decode_dag_node,
-    decode_place_steps, place_step_tag, switch_tag,
+    CompactViewCall, ListObservationMode, MatchPlanFlags, PlaceStepsIter, dag_tag, decode_bindings,
+    decode_dag_node, decode_place_steps, place_step_tag, switch_tag, view_call_kind,
 };
 pub use ops::{
     ArgumentPassing, AtomicMemoryEffectKind, BitSelection, BitSelectionsIter, BitsetView,

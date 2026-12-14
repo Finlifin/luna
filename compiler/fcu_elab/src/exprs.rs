@@ -5614,6 +5614,7 @@ fn elaborate_match_expr(
     let mut arm_tys = SmallVec::<[TypeRef; 8]>::with_capacity(arms.len());
     let mut pa_arms = Vec::with_capacity(arms.len());
     let mut all_structural_exact = true;
+    let mut view_collector = crate::patterns::MatchViewCollector::default();
     let mut res_ty = expected;
     let uninit_before_match = elab.uninit_locals.clone();
     let mut merged_match_uninit: Option<rustc_hash::FxHashSet<LocalIdx>> = None;
@@ -5623,7 +5624,11 @@ fn elaborate_match_expr(
         let arm_cp = elab.begin_attempt(AttemptMode::RetainCode);
         let saved_clause_len = elab.clause_scope.len();
         elab.locals.push_scope();
-        let el_pat = elaborate_pattern(exec, elab, file, arm.pat, scrut_ty, false)?;
+        let saved_collector = elab.match_view_collector.replace(view_collector);
+        let el_pat_res = elaborate_pattern(exec, elab, file, arm.pat, scrut_ty, false);
+        view_collector = elab.match_view_collector.take().unwrap_or_default();
+        elab.match_view_collector = saved_collector;
+        let el_pat = el_pat_res?;
         if let Some(scrut_type_term) = symbolic_type_scrut {
             apply_symbolic_type_pat_refinement(
                 exec,
@@ -5813,6 +5818,7 @@ fn elaborate_match_expr(
         arms,
         span,
         all_structural_exact,
+        Some(view_collector),
     );
     let final_ty = res_ty.unwrap_or(TypeRef::from_closed(TermId::VOID));
     let e = elab
@@ -8256,6 +8262,7 @@ fn elaborate_error_handle_expr(
         span,
         false,
         false,
+        None,
     );
     let e = elab.body.emit_match(
         scrut_e,

@@ -19,8 +19,30 @@ use crate::unit::IirMatchArm;
 use body_ir::{
     CompactDagNodeView, CompactMatchPlan, CompactPlaceStep, CompactSwitchView, CompactVariantTag,
     ExtraIdx, FiniteInt, LowerPoint, MatchPlanFlags, MatchPlanIdx, UpperPoint, decode_bindings,
+    view_call_kind,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Canonical key for a lazy-cached custom pattern-view call inside a single match execution.
+type ViewCallKey = (Vec<CompactPlaceStep>, u8, u32);
+
+/// Validated pre-elaborated custom-view invocation metadata.
+#[derive(Clone, Copy, Debug)]
+struct ValidatedViewCall {
+    observe_local: LocalIdx,
+    call_iir: IirId,
+    ret_ty: TermId,
+    returns_optional: bool,
+}
+
+/// Allocated per-match lazy cache slot (`flag_slot` reset to 0 on every match entry).
+#[derive(Clone, Copy, Debug)]
+struct DagViewCacheSlot {
+    flag_slot: LlvmValId,
+    val_slot: LlvmValId,
+    val_ll_ty: LlvmTypeId,
+    info: ValidatedViewCall,
+}
 
 /// Validated metadata for emitting a `CompactMatchPlan` decision DAG.
 struct ValidatedDagPlan {
@@ -34,6 +56,10 @@ struct ValidatedDagPlan {
     reachable_arms: Vec<usize>,
     /// Narrowed concrete error type for `ErrorErrInner` at each DAG node (keyed by `(node_idx, error_place_steps)`).
     node_err_tys: FxHashMap<(u32, Vec<CompactPlaceStep>), TermId>,
+    /// Validated custom-view calls keyed by `(receiver_place_steps, view_call_kind, key)`.
+    view_calls: FxHashMap<ViewCallKey, ValidatedViewCall>,
+    /// Deterministic ordered list of custom-view call keys to allocate lazy cache slots for.
+    view_call_order: Vec<ViewCallKey>,
     /// Whether any reachable DAG node or switch default can trap at runtime.
     needs_trap_bb: bool,
     /// Whether any switch uses an `unreachable` default block (exhaustive switch with no default).
@@ -97,6 +123,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             None
         };
 
+        // Allocate lazy per-match cache slots for all custom-view calls, resetting every
+        // `flag_slot` to `0` at match entry so enclosing loops always re-observe fresh values.
+        let mut view_caches: FxHashMap<ViewCallKey, DagViewCacheSlot> = FxHashMap::default();
+        if !spec.view_call_order.is_empty() {
+            let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+            let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+            for (ci, key) in spec.view_call_order.iter().enumerate() {
+                let info = spec.view_calls[key];
+                let val_ll_ty = self.lower_type(info.ret_ty);
+                let flag_slot = self.sink.build_alloca(i8_ty, &format!("dag_vc_flg{ci}"));
+                let val_slot = self
+                    .sink
+                    .build_alloca(val_ll_ty, &format!("dag_vc_val{ci}"));
+                self.sink.build_store(zero_i8, flag_slot);
+                view_caches.insert(
+                    key.clone(),
+                    DagViewCacheSlot {
+                        flag_slot,
+                        val_slot,
+                        val_ll_ty,
+                        info,
+                    },
+                );
+            }
+        }
+
         // Branch from current block into the DAG root block.
         let root_bb = node_bbs[&plan.dag_root];
         self.sink.build_br(root_bb);
@@ -128,14 +180,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx,
                         &plan,
                         &spec,
+                        &view_caches,
                         nidx,
                         ai,
                         bindings_raw,
                         scrut_val,
                         scrut_ty_term,
                     )?;
-                    self.sink.build_br(arm_bbs[&ai]);
-                    ctx.terminated = true;
+                    if !ctx.terminated {
+                        self.sink.build_br(arm_bbs[&ai]);
+                        ctx.terminated = true;
+                    }
                 }
                 CompactDagNodeView::Bind {
                     arm_index,
@@ -147,14 +202,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx,
                         &plan,
                         &spec,
+                        &view_caches,
                         nidx,
                         ai,
                         bindings_raw,
                         scrut_val,
                         scrut_ty_term,
                     )?;
-                    self.sink.build_br(node_bbs[&next]);
-                    ctx.terminated = true;
+                    if !ctx.terminated {
+                        self.sink.build_br(node_bbs[&next]);
+                        ctx.terminated = true;
+                    }
                 }
                 CompactDagNodeView::GuardCheck {
                     guard_id,
@@ -167,33 +225,50 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx,
                         &plan,
                         &spec,
+                        &view_caches,
                         nidx,
                         ai,
                         bindings_raw,
                         scrut_val,
                         scrut_ty_term,
                     )?;
-                    let gv = self.emit_inst(ctx, arms[ai].guard)?;
                     if !ctx.terminated {
-                        self.sink
-                            .build_cond_br(gv, node_bbs[&on_pass], node_bbs[&on_fail]);
-                        ctx.terminated = true;
+                        let gv = self.emit_inst(ctx, arms[ai].guard)?;
+                        if !ctx.terminated {
+                            self.sink
+                                .build_cond_br(gv, node_bbs[&on_pass], node_bbs[&on_fail]);
+                            ctx.terminated = true;
+                        }
                     }
                 }
                 CompactDagNodeView::Switch { place_extra, kind } => {
+                    let place_steps: Vec<CompactPlaceStep> =
+                        plan_ref.place_steps(place_extra).collect();
                     let (place_val, place_ty) = self.emit_dag_place(
                         ctx,
                         &plan,
                         &spec,
+                        &view_caches,
                         nidx,
                         place_extra,
                         scrut_val,
                         scrut_ty_term,
                     )?;
-                    self.emit_dag_switch(
-                        ctx, &plan, place_val, place_ty, kind, &node_bbs, trap_bb, unreach_bb,
-                    )?;
-                    ctx.terminated = true;
+                    if !ctx.terminated {
+                        self.emit_dag_switch(
+                            ctx,
+                            &plan,
+                            &view_caches,
+                            &place_steps,
+                            place_val,
+                            place_ty,
+                            kind,
+                            &node_bbs,
+                            trap_bb,
+                            unreach_bb,
+                        )?;
+                        ctx.terminated = true;
+                    }
                 }
                 CompactDagNodeView::Unknown(_) => {
                     self.sink.build_trap();
@@ -276,6 +351,47 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return None;
         }
 
+        // 0. Build validated custom-view call table from `plan.view_calls`.
+        // Reject any cached custom view whose return type has a `Drop` destructor so cached
+        // values can never leak across guard failures or alternate branches.
+        let plan_ref = plan.as_ref();
+        let mut view_calls: FxHashMap<ViewCallKey, ValidatedViewCall> = FxHashMap::default();
+        let mut view_call_order: Vec<ViewCallKey> = Vec::new();
+        for vc in &plan.view_calls {
+            let call_iir = IirId(vc.call_expr_raw);
+            if vc.observe_local.index() >= ctx.unit.locals.len()
+                || !call_iir.is_some()
+                || call_iir.index() >= ctx.unit.ops.len()
+            {
+                return None;
+            }
+            let ret_ty = self.strip_computation_wrapper(ctx.unit.tys[call_iir.index()].core);
+            if ctx.unit.drop_glues.iter().any(|g| g.ty == ret_ty) {
+                return None;
+            }
+            if vc.returns_optional() {
+                if let TermData::Optional(inner) = self.fcu.pool.view(ret_ty)
+                    && ctx.unit.drop_glues.iter().any(|g| g.ty == inner)
+                {
+                    return None;
+                }
+            }
+            let steps: Vec<CompactPlaceStep> = plan_ref.place_steps(vc.place_extra).collect();
+            let key: ViewCallKey = (steps, vc.kind, vc.key);
+            if !view_calls.contains_key(&key) {
+                view_call_order.push(key.clone());
+                view_calls.insert(
+                    key,
+                    ValidatedViewCall {
+                        observe_local: vc.observe_local,
+                        call_iir,
+                        ret_ty,
+                        returns_optional: vc.returns_optional(),
+                    },
+                );
+            }
+        }
+
         // 1. Validate every arm's `PatId` tree and collect `SymId -> LocalIdx` maps.
         let mut arm_bindings: Vec<FxHashMap<fcu::SymId, LocalIdx>> = Vec::with_capacity(arms.len());
         let mut arm_locals: Vec<Vec<LocalIdx>> = Vec::with_capacity(arms.len());
@@ -310,7 +426,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         // 2. Traverse reachable DAG nodes, validating every switch, place, error tag, and binding.
-        let plan_ref = plan.as_ref();
         let exhaustive = plan.flags.contains(MatchPlanFlags::EXHAUSTIVE);
         let mut visited: FxHashSet<u32> = FxHashSet::default();
         let mut reachable_nodes: Vec<u32> = Vec::new();
@@ -395,6 +510,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         bindings_raw,
                         root_eff,
                         &err_env,
+                        &view_calls,
                     ) {
                         return None;
                     }
@@ -428,6 +544,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         bindings_raw,
                         root_eff,
                         &err_env,
+                        &view_calls,
                     ) {
                         return None;
                     }
@@ -455,6 +572,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         bindings_raw,
                         root_eff,
                         &err_env,
+                        &view_calls,
                     ) {
                         return None;
                     }
@@ -473,7 +591,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 CompactDagNodeView::Switch { place_extra, kind } => {
                     let place_steps: Vec<CompactPlaceStep> =
                         plan_ref.place_steps(place_extra).collect();
-                    let place_ty = self.resolve_dag_place_type(root_eff, &place_steps, &err_env)?;
+                    let place_ty =
+                        self.resolve_dag_place_type(root_eff, &place_steps, &err_env, &view_calls)?;
                     match kind {
                         CompactSwitchView::Bool { on_false, on_true } => {
                             if !matches!(
@@ -637,9 +756,58 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 needs_trap_bb = true;
                             }
                         }
-                        CompactSwitchView::ListLen { .. }
-                        | CompactSwitchView::Case { .. }
-                        | CompactSwitchView::Unknown(_) => return None,
+                        CompactSwitchView::ListLen { default, .. } => {
+                            let vc = view_calls.get(&(
+                                place_steps.clone(),
+                                view_call_kind::LIST_LEN,
+                                0,
+                            ))?;
+                            let (signed, _width) = self.dag_int_layout(vc.ret_ty)?;
+                            if signed {
+                                return None;
+                            }
+                            let cases = kind.list_len_cases()?;
+                            for c in cases {
+                                stack.push((c.target, err_env.clone(), effective_bound.clone()));
+                            }
+                            if let Some(def) = default {
+                                stack.push((def, err_env, effective_bound));
+                            } else if exhaustive {
+                                needs_unreach_bb = true;
+                            } else {
+                                needs_trap_bb = true;
+                            }
+                        }
+                        CompactSwitchView::Case {
+                            id,
+                            is_predicate,
+                            on_miss,
+                            on_hit,
+                        } => {
+                            let vc =
+                                view_calls.get(&(place_steps.clone(), view_call_kind::CASE, id))?;
+                            if is_predicate {
+                                if vc.returns_optional
+                                    || !matches!(
+                                        self.fcu.pool.view(vc.ret_ty),
+                                        TermData::Primitive(Primitive::Bool)
+                                    )
+                                {
+                                    return None;
+                                }
+                            } else {
+                                if !vc.returns_optional {
+                                    return None;
+                                }
+                                match self.fcu.pool.view(vc.ret_ty) {
+                                    TermData::Optional(inner) if inner != TermId::NEVER => {}
+                                    _ => return None,
+                                }
+                            }
+                            stack.push((on_miss, err_env.clone(), effective_bound.clone()));
+                            stack.push((on_hit, err_env, effective_bound));
+                        }
+                        CompactSwitchView::Unknown(_) => return None,
                     }
                 }
                 CompactDagNodeView::Unknown(_) => return None,
@@ -655,6 +823,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             reachable_nodes,
             reachable_arms,
             node_err_tys,
+            view_calls,
+            view_call_order,
             needs_trap_bb,
             needs_unreach_bb,
         })
@@ -694,7 +864,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return false;
                 }
                 let Some(sym) = lmeta.name.get() else {
-                    return false;
+                    // Synthetic unnamed local (from range or by-value custom view desugaring):
+                    // not a user binding, recurse into `inner`.
+                    return if inner.is_some() {
+                        self.validate_arm_pattern_for_dag(unit, inner, ty, bindings, locals)
+                    } else {
+                        true
+                    };
                 };
                 if let Some(&prev) = bindings.get(&sym) {
                     if prev != local {
@@ -868,28 +1044,43 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 true
             }
-            // When `MatchPlanFlags::STRUCTURAL_EXACT` is set, the only `PatView::Guard` inside an
-            // arm pattern is `fcu_elab`'s synthetic range-check desugaring (`1..=9`, `'a'..='z'`),
-            // whose exact interval tests are already compiled into `Switch::Int` / `Switch::Char`.
-            PatView::Guard { pattern, .. } => {
-                let is_scalar = self.dag_int_layout(ty).is_some()
-                    || matches!(self.fcu.pool.view(ty), TermData::Primitive(Primitive::Char));
-                if !is_scalar {
+            // When `MatchPlanFlags::STRUCTURAL_EXACT` is set, `Observe` / `Guard` / `Then` inside
+            // an arm pattern come solely from lossless range desugarings and qualified pure/stable
+            // custom pattern views whose checks are compiled into `CompactMatchPlan`.
+            PatView::Observe { local, inner } => {
+                if local.index() >= unit.locals.len()
+                    || unit.locals[local.index()].name.get().is_some()
+                {
                     return false;
                 }
-                match unit.patterns.view(pattern) {
-                    PatView::Binding { local, inner } => {
-                        local.index() < unit.locals.len()
-                            && unit.locals[local.index()].name.get().is_none()
-                            && (inner.is_none()
-                                || matches!(unit.patterns.view(inner), PatView::Wild))
-                    }
-                    _ => false,
+                if inner.is_some() {
+                    self.validate_arm_pattern_for_dag(unit, inner, ty, bindings, locals)
+                } else {
+                    true
                 }
             }
-            PatView::Then { .. }
-            | PatView::Observe { .. }
-            | PatView::Remap { .. }
+            PatView::Guard { pattern, .. } => {
+                self.validate_arm_pattern_for_dag(unit, pattern, ty, bindings, locals)
+            }
+            PatView::Then { first, next, .. } => {
+                if !self.validate_arm_pattern_for_dag(unit, first, ty, bindings, locals) {
+                    return false;
+                }
+                if next.is_some() {
+                    let Some(&(_, val_iir)) = unit.pat_exprs.iter().find(|&&(p, _)| p == pat)
+                    else {
+                        return false;
+                    };
+                    if !val_iir.is_some() || val_iir.index() >= unit.tys.len() {
+                        return false;
+                    }
+                    let next_ty = unit.tys[val_iir.index()].core;
+                    self.validate_arm_pattern_for_dag(unit, next, next_ty, bindings, locals)
+                } else {
+                    true
+                }
+            }
+            PatView::Remap { .. }
             | PatView::TypeTuple(_)
             | PatView::NominalType { .. }
             | PatView::NormalForm { .. }
@@ -898,6 +1089,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_dag_bindings(
         &self,
         unit: &IirUnit,
@@ -906,6 +1098,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         bindings_raw: &[u32],
         root_ty: TermId,
         err_env: &[(Vec<CompactPlaceStep>, TermId)],
+        view_calls: &FxHashMap<ViewCallKey, ValidatedViewCall>,
     ) -> bool {
         let plan_ref = plan.as_ref();
         for b in decode_bindings(bindings_raw) {
@@ -916,7 +1109,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 return false;
             }
             let steps: Vec<CompactPlaceStep> = plan_ref.place_steps(b.place_extra).collect();
-            let Some(place_ty) = self.resolve_dag_place_type(root_ty, &steps, err_env) else {
+            let Some(place_ty) = self.resolve_dag_place_type(root_ty, &steps, err_env, view_calls)
+            else {
                 return false;
             };
             let local_ty = self.strip_computation_wrapper(unit.locals[local.index()].ty.core);
@@ -933,6 +1127,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         root_ty: TermId,
         steps: &[CompactPlaceStep],
         err_env: &[(Vec<CompactPlaceStep>, TermId)],
+        view_calls: &FxHashMap<ViewCallKey, ValidatedViewCall>,
     ) -> Option<TermId> {
         let mut cur = self.strip_computation_wrapper(root_ty);
         for (si, &step) in steps.iter().enumerate() {
@@ -940,11 +1135,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             if matches!(self.fcu.pool.view(cur), TermData::Pointer(_)) {
                 return None;
             }
+            let prefix = steps[..si].to_vec();
             cur = match step {
                 CompactPlaceStep::TupleField(idx) => self.project_field_term(cur, idx)?,
                 CompactPlaceStep::RecordField(sym) => {
-                    let (_, fty) = self.resolve_record_field(cur, sym)?;
-                    fty
+                    if let Some(vc) = view_calls
+                        .get(&(prefix.clone(), view_call_kind::STRUCT_FIELD, sym.0))
+                        .or_else(|| view_calls.get(&(prefix, view_call_kind::MAP_FIELD, sym.0)))
+                    {
+                        vc.ret_ty
+                    } else {
+                        let (_, fty) = self.resolve_record_field(cur, sym)?;
+                        fty
+                    }
                 }
                 CompactPlaceStep::OptionalInner => match self.fcu.pool.view(cur) {
                     TermData::Optional(inner) if inner != TermId::NEVER => inner,
@@ -961,11 +1164,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if errors.len() == 1 {
                         errors[0]
                     } else {
-                        let prefix = &steps[..si];
                         err_env
                             .iter()
                             .rev()
-                            .find(|(p, _)| p.as_slice() == prefix)
+                            .find(|(p, _)| *p == prefix)
                             .map(|(_, t)| *t)?
                     }
                 }
@@ -1006,15 +1208,89 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         &semantic_pool::TermKey::Primitive(Primitive::BitVec(hi - lo)),
                     )
                 }
-                CompactPlaceStep::ListElem(_)
-                | CompactPlaceStep::ListRest(_)
-                | CompactPlaceStep::CasePayload(_) => return None,
+                CompactPlaceStep::ListElem(idx) => {
+                    view_calls
+                        .get(&(prefix, view_call_kind::LIST_ELEM, idx))?
+                        .ret_ty
+                }
+                CompactPlaceStep::ListRest(start) => {
+                    view_calls
+                        .get(&(prefix, view_call_kind::LIST_REST, start))?
+                        .ret_ty
+                }
+                CompactPlaceStep::CasePayload(case_id) => {
+                    let vc = view_calls.get(&(prefix, view_call_kind::CASE, case_id))?;
+                    if vc.returns_optional {
+                        match self.fcu.pool.view(vc.ret_ty) {
+                            TermData::Optional(inner) if inner != TermId::NEVER => inner,
+                            _ => return None,
+                        }
+                    } else {
+                        vc.ret_ty
+                    }
+                }
             };
         }
         Some(self.strip_computation_wrapper(cur))
     }
 
-    // ── Place & Binding Emission (100% Dominated Within Current BB) ──────────
+    // ── Place, Lazy-Cached View Calls & Binding Emission ─────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dag_view_call(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        view_caches: &FxHashMap<ViewCallKey, DagViewCacheSlot>,
+        key: &ViewCallKey,
+        place_val: LlvmValId,
+    ) -> Result<(LlvmValId, TermId), EmitError> {
+        let Some(&slot) = view_caches.get(key) else {
+            return Err(EmitError::MalformedUnit(
+                "missing validated DAG custom-view cache slot".into(),
+            ));
+        };
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+        let one_i8 = self.sink.const_int(i8_ty, 1, false);
+        let flg = self.sink.build_load(i8_ty, slot.flag_slot, "dag_vc_f");
+        let is_cached = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, flg, zero_i8, "dag_vc_hit");
+
+        let eval_lbl = self.fresh_label("dag_vc_eval");
+        let cont_lbl = self.fresh_label("dag_vc_cont");
+        let eval_bb = self.sink.append_block(ctx.func, &eval_lbl);
+        let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+        self.sink.build_cond_br(is_cached, cont_bb, eval_bb);
+
+        self.sink.position_at_end(eval_bb);
+        ctx.current_bb = eval_bb;
+        ctx.terminated = false;
+        let obs = slot.info.observe_local;
+        if obs.index() < ctx.local_slots.len() {
+            self.sink
+                .build_store(place_val, ctx.local_slots[obs.index()]);
+        }
+        let computed = self.emit_inst(ctx, slot.info.call_iir)?;
+        if !ctx.terminated {
+            if !self.is_void_term(slot.info.ret_ty) {
+                self.sink.build_store(computed, slot.val_slot);
+            }
+            self.sink.build_store(one_i8, slot.flag_slot);
+            self.sink.build_br(cont_bb);
+        }
+
+        self.sink.position_at_end(cont_bb);
+        ctx.current_bb = cont_bb;
+        ctx.terminated = false;
+        let out_val = if self.is_void_term(slot.info.ret_ty) {
+            self.sink.const_null(slot.val_ll_ty)
+        } else {
+            self.sink
+                .build_load(slot.val_ll_ty, slot.val_slot, "dag_vc_v")
+        };
+        Ok((out_val, slot.info.ret_ty))
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_dag_bindings(
@@ -1022,6 +1298,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         ctx: &mut FnEmitCtx<'_>,
         plan: &CompactMatchPlan,
         spec: &ValidatedDagPlan,
+        view_caches: &FxHashMap<ViewCallKey, DagViewCacheSlot>,
         node_idx: u32,
         arm_index: usize,
         bindings_raw: &[u32],
@@ -1034,11 +1311,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx,
                 plan,
                 spec,
+                view_caches,
                 node_idx,
                 b.place_extra,
                 scrut_val,
                 scrut_ty_term,
             )?;
+            if ctx.terminated {
+                return Ok(());
+            }
             if local.index() < ctx.local_slots.len() {
                 self.sink.build_store(val, ctx.local_slots[local.index()]);
             }
@@ -1049,9 +1330,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     #[allow(clippy::too_many_arguments)]
     fn emit_dag_place(
         &mut self,
-        _ctx: &mut FnEmitCtx<'_>,
+        ctx: &mut FnEmitCtx<'_>,
         plan: &CompactMatchPlan,
         spec: &ValidatedDagPlan,
+        view_caches: &FxHashMap<ViewCallKey, DagViewCacheSlot>,
         node_idx: u32,
         place_extra: ExtraIdx,
         scrut_val: LlvmValId,
@@ -1063,6 +1345,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         for (si, &step) in steps.iter().enumerate() {
             cur_ty = self.strip_computation_wrapper(cur_ty);
+            let prefix = steps[..si].to_vec();
             match step {
                 CompactPlaceStep::TupleField(idx) => {
                     let next_ty = self.project_field_term(cur_ty, idx).ok_or_else(|| {
@@ -1072,12 +1355,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     cur_ty = next_ty;
                 }
                 CompactPlaceStep::RecordField(sym) => {
-                    let (fidx, next_ty) =
-                        self.resolve_record_field(cur_ty, sym).ok_or_else(|| {
-                            EmitError::MalformedUnit("DAG RecordField unresolved".into())
-                        })?;
-                    cur_val = self.sink.build_extract_value(cur_val, fidx, "dag_rf");
-                    cur_ty = next_ty;
+                    let struct_key = (prefix.clone(), view_call_kind::STRUCT_FIELD, sym.0);
+                    let map_key = (prefix, view_call_kind::MAP_FIELD, sym.0);
+                    if view_caches.contains_key(&struct_key) {
+                        let (v, t) =
+                            self.emit_dag_view_call(ctx, view_caches, &struct_key, cur_val)?;
+                        cur_val = v;
+                        cur_ty = t;
+                    } else if view_caches.contains_key(&map_key) {
+                        let (v, t) =
+                            self.emit_dag_view_call(ctx, view_caches, &map_key, cur_val)?;
+                        cur_val = v;
+                        cur_ty = t;
+                    } else {
+                        let (fidx, next_ty) =
+                            self.resolve_record_field(cur_ty, sym).ok_or_else(|| {
+                                EmitError::MalformedUnit("DAG RecordField unresolved".into())
+                            })?;
+                        cur_val = self.sink.build_extract_value(cur_val, fidx, "dag_rf");
+                        cur_ty = next_ty;
+                    }
                 }
                 CompactPlaceStep::OptionalInner => {
                     let TermData::Optional(inner_ty) = self.fcu.pool.view(cur_ty) else {
@@ -1191,12 +1488,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         &semantic_pool::TermKey::Primitive(Primitive::BitVec(width)),
                     );
                 }
-                CompactPlaceStep::ListElem(_)
-                | CompactPlaceStep::ListRest(_)
-                | CompactPlaceStep::CasePayload(_) => {
-                    return Err(EmitError::MalformedUnit(
-                        "unexpected unsupported place step in validated DAG".into(),
-                    ));
+                CompactPlaceStep::ListElem(idx) => {
+                    let key = (prefix, view_call_kind::LIST_ELEM, idx);
+                    let (v, t) = self.emit_dag_view_call(ctx, view_caches, &key, cur_val)?;
+                    cur_val = v;
+                    cur_ty = t;
+                }
+                CompactPlaceStep::ListRest(start) => {
+                    let key = (prefix, view_call_kind::LIST_REST, start);
+                    let (v, t) = self.emit_dag_view_call(ctx, view_caches, &key, cur_val)?;
+                    cur_val = v;
+                    cur_ty = t;
+                }
+                CompactPlaceStep::CasePayload(case_id) => {
+                    let key = (prefix, view_call_kind::CASE, case_id);
+                    let returns_opt = view_caches
+                        .get(&key)
+                        .is_some_and(|s| s.info.returns_optional);
+                    let (mut v, mut t) =
+                        self.emit_dag_view_call(ctx, view_caches, &key, cur_val)?;
+                    if returns_opt {
+                        let TermData::Optional(inner_ty) = self.fcu.pool.view(t) else {
+                            return Err(EmitError::MalformedUnit(
+                                "DAG CasePayload on non-Optional".into(),
+                            ));
+                        };
+                        if !self.fcu.has_option_case_impl(inner_ty) {
+                            v = self.sink.build_extract_value(v, 1, "dag_case_pay");
+                        }
+                        t = inner_ty;
+                    }
+                    cur_val = v;
+                    cur_ty = t;
                 }
             }
         }
@@ -1253,6 +1576,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
         plan: &CompactMatchPlan,
+        view_caches: &FxHashMap<ViewCallKey, DagViewCacheSlot>,
+        place_steps: &[CompactPlaceStep],
         place_val: LlvmValId,
         place_ty: TermId,
         kind: CompactSwitchView<'_>,
@@ -1521,9 +1846,76 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     def_bb,
                 );
             }
-            CompactSwitchView::ListLen { .. }
-            | CompactSwitchView::Case { .. }
-            | CompactSwitchView::Unknown(_) => {
+            CompactSwitchView::ListLen { default, .. } => {
+                let key = (place_steps.to_vec(), view_call_kind::LIST_LEN, 0);
+                let (len_val, len_ty_term) =
+                    self.emit_dag_view_call(ctx, view_caches, &key, place_val)?;
+                let (_, width) = self.dag_int_layout(len_ty_term).ok_or_else(|| {
+                    EmitError::MalformedUnit("DAG ListLen on non-integer length".into())
+                })?;
+                let len_ll_ty = self.lower_type(len_ty_term);
+                let cases = kind
+                    .list_len_cases()
+                    .ok_or_else(|| EmitError::MalformedUnit("malformed ListLen cases".into()))?;
+                let def_bb = resolve_default(default);
+
+                let mut point_cases: Vec<(LlvmValId, LlvmBlockId)> = Vec::new();
+                let mut range_cases: Vec<(Option<u128>, Option<u128>, LlvmBlockId)> = Vec::new();
+                for c in cases {
+                    let target_bb = node_bbs[&c.target];
+                    if c.max_inclusive == Some(c.min) {
+                        let cv = self.const_int_u128(len_ll_ty, width, c.min as u128);
+                        point_cases.push((cv, target_bb));
+                    } else {
+                        let lo_opt = if c.min == 0 {
+                            None
+                        } else {
+                            Some(c.min as u128)
+                        };
+                        let hi_opt = c.max_inclusive.map(|m| m as u128);
+                        range_cases.push((lo_opt, hi_opt, target_bb));
+                    }
+                }
+                self.emit_int_points_and_ranges(
+                    ctx,
+                    len_val,
+                    len_ll_ty,
+                    width,
+                    false,
+                    &point_cases,
+                    &range_cases,
+                    def_bb,
+                );
+            }
+            CompactSwitchView::Case {
+                id,
+                is_predicate,
+                on_miss,
+                on_hit,
+            } => {
+                let key = (place_steps.to_vec(), view_call_kind::CASE, id);
+                let (res_val, res_ty) =
+                    self.emit_dag_view_call(ctx, view_caches, &key, place_val)?;
+                if is_predicate {
+                    self.sink
+                        .build_cond_br(res_val, node_bbs[&on_hit], node_bbs[&on_miss]);
+                } else {
+                    let TermData::Optional(inner_ty) = self.fcu.pool.view(res_ty) else {
+                        return Err(EmitError::MalformedUnit(
+                            "DAG Case switch on non-Optional".into(),
+                        ));
+                    };
+                    let is_some = if self.fcu.has_option_case_impl(inner_ty) {
+                        let inner_ll = self.lower_type(inner_ty);
+                        self.emit_option_case_is_some(ctx, res_val, inner_ty, inner_ll)?
+                    } else {
+                        self.sink.build_extract_value(res_val, 0, "dag_case_tag")
+                    };
+                    self.sink
+                        .build_cond_br(is_some, node_bbs[&on_hit], node_bbs[&on_miss]);
+                }
+            }
+            CompactSwitchView::Unknown(_) => {
                 return Err(EmitError::MalformedUnit(
                     "unexpected unsupported switch kind in validated DAG".into(),
                 ));

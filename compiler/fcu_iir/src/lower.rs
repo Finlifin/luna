@@ -675,7 +675,7 @@ impl<'a> UnitLowerer<'a> {
         self.unit.effect_row = self.subst_term_concrete(shifted_eff);
 
         // 5. Lower patterns & match_plans (substituting concrete types).
-        self.lower_patterns_and_match_plans();
+        self.lower_patterns_and_match_plans()?;
 
         // 6. Lower expression DAG rooted at `body.root`.
         if self.body.root.is_some() {
@@ -1043,7 +1043,7 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
-    fn lower_patterns_and_match_plans(&mut self) {
+    fn lower_patterns_and_match_plans(&mut self) -> Result<(), DiagId> {
         let mut pat_store = self.body.patterns.to_owned();
         for i in 0..pat_store.ops.len() {
             match pat_store.ops[i] {
@@ -1093,6 +1093,15 @@ impl<'a> UnitLowerer<'a> {
                 for cv in &mut mp.case_views {
                     cv.payload_type = self.subst_term_concrete(cv.payload_type);
                 }
+                for vc in &mut mp.view_calls {
+                    let body_expr = body_ir::ExprId(vc.call_expr_raw);
+                    if body_expr.is_some() && body_expr.index() < self.body.ops.len() {
+                        let lowered_iir = self.lower_expr(body_expr)?;
+                        vc.call_expr_raw = lowered_iir.0;
+                    } else {
+                        vc.call_expr_raw = IirId::NONE.0;
+                    }
+                }
                 // Concretize generic `"E{term_id}"` error tags in `Switch::Error` nodes.
                 for node in &mp.dag_nodes {
                     if node.tag == body_ir::dag_tag::SWITCH
@@ -1126,6 +1135,7 @@ impl<'a> UnitLowerer<'a> {
                 self.unit.match_plans.push(mp);
             }
         }
+        Ok(())
     }
 
     // ── Type & Environment Substitution Helpers ──────────────────────────────

@@ -365,6 +365,23 @@ impl<'a> VerifyCtx<'a> {
         }
         for (i, mp) in u.match_plans.iter().enumerate() {
             self.check_type_ref(&format!("match_plan[{i}].scrutinee_ty"), mp.scrutinee_ty);
+            for vc in &mp.view_calls {
+                if vc.observe_local.index() >= u.locals.len() {
+                    self.errors.push(IirVerifyError::InvalidLocal {
+                        inst: IirId::NONE,
+                        local: vc.observe_local,
+                        local_count: u.locals.len(),
+                    });
+                }
+                let ci = IirId(vc.call_expr_raw);
+                if ci.is_some() && ci.index() >= u.ops.len() {
+                    self.errors.push(IirVerifyError::InvalidInstRef {
+                        location: format!("match_plan[{i}].view_calls"),
+                        target: ci,
+                        inst_count: u.ops.len(),
+                    });
+                }
+            }
         }
         for p_idx in 0..u.patterns.ops.len() {
             let pid = body_ir::PatId(p_idx as u32);
