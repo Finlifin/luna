@@ -1789,6 +1789,20 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     ),
                 );
             }
+            if tm_sig.safety_level == fcu::SafetyLevel::Verified
+                && im_sig.safety_level != fcu::SafetyLevel::Verified
+            {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` must be declared `verified` to satisfy trait `{trait_name}`"
+                    ),
+                );
+            }
             if tm_is_pure && !im_is_pure {
                 fcu.diags.emit(
                     unit,
@@ -1927,6 +1941,31 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                         }
                     }
                 }
+            }
+
+            // 2b. Runtime `requires` precondition behavioral-subtyping conformance (`Issue 0158`):
+            //     By Liskov substitution (`trait_requires => impl_requires`), an `impl` method may
+            //     repeat or weaken the trait method's runtime `requires` preconditions, but may NOT
+            //     strengthen or add new runtime `requires` preconditions not implied by the trait.
+            if let (Some((im_file, im_item)), Some((tm_file, tm_item))) =
+                (exec.load_decl_hir(fcu, im), exec.load_decl_hir(fcu, tm))
+                && let (Some(im_hir_sig), Some(tm_hir_sig)) =
+                    (item_fn_sig(&im_item), item_fn_sig(&tm_item))
+                && !im_hir_sig.clause_constraints.is_empty()
+                && !impl_runtime_requires_implied_by_trait(
+                    &im_file, im_hir_sig, &tm_file, tm_hir_sig,
+                )
+            {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` has stricter `requires` precondition than declared in trait `{trait_name}`"
+                    ),
+                );
             }
 
             if im_params.len() != tm_params.len() {
@@ -2429,4 +2468,568 @@ fn type_satisfies_copy_or_clone(
         }
         _ => false,
     }
+}
+
+fn item_fn_sig(item: &crate::hir_repr::OwnedItem) -> Option<&crate::hir_repr::OwnedFnSig> {
+    match &item.kind {
+        crate::hir_repr::OwnedItemKind::Fn(sig, _)
+        | crate::hir_repr::OwnedItemKind::FnDeclaration(sig)
+        | crate::hir_repr::OwnedItemKind::Case(sig, _) => Some(sig),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CanonCmpOp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonReq {
+    Param(usize),
+    Int(i128),
+    Bool(bool),
+    Null,
+    Ident(String),
+    Deref(Box<CanonReq>),
+    Proj(Box<CanonReq>, String),
+    Not(Box<CanonReq>),
+    Neg(Box<CanonReq>),
+    Cmp(CanonCmpOp, Box<CanonReq>, Box<CanonReq>),
+    And(Box<CanonReq>, Box<CanonReq>),
+    Or(Box<CanonReq>, Box<CanonReq>),
+    Arith(u8, Box<CanonReq>, Box<CanonReq>),
+    Call(Box<CanonReq>, Vec<CanonReq>),
+    Opaque(u32),
+}
+
+fn parse_req_int_lit(s: &str) -> Option<i128> {
+    let cleaned: String = s.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = cleaned
+        .strip_prefix("0b")
+        .or_else(|| cleaned.strip_prefix("0B"))
+    {
+        i128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = cleaned
+        .strip_prefix("0o")
+        .or_else(|| cleaned.strip_prefix("0O"))
+    {
+        i128::from_str_radix(oct, 8).ok()
+    } else {
+        cleaned.parse::<i128>().ok()
+    }
+}
+
+fn req_expr_mentions_runtime_param_or_lit(
+    file: &crate::hir_repr::OwnedFileHir,
+    expr_id: crate::hir_repr::OwnedExprId,
+    param_names: &[&str],
+    depth: u32,
+) -> bool {
+    use crate::hir_repr::{OwnedArg, OwnedExprKind, OwnedLit};
+    if expr_id.is_none() || depth > 32 {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::SelfValue => param_names.contains(&"self"),
+        OwnedExprKind::UnresolvedIdent(n)
+        | OwnedExprKind::ResolvedLocal(n, _)
+        | OwnedExprKind::ResolvedFnParam(n, _) => param_names.contains(&n.as_str()),
+        OwnedExprKind::Path { segments, .. } if segments.len() == 1 => {
+            param_names.contains(&segments[0].name.as_str())
+        }
+        OwnedExprKind::Lit(
+            OwnedLit::Integer(_) | OwnedLit::Float(_) | OwnedLit::Bool(_) | OwnedLit::Char(_),
+        )
+        | OwnedExprKind::Null => true,
+        OwnedExprKind::LiteralConversion { literal, .. } => {
+            req_expr_mentions_runtime_param_or_lit(file, *literal, param_names, depth + 1)
+        }
+        OwnedExprKind::Binary(_, l, r) => {
+            req_expr_mentions_runtime_param_or_lit(file, *l, param_names, depth + 1)
+                || req_expr_mentions_runtime_param_or_lit(file, *r, param_names, depth + 1)
+        }
+        OwnedExprKind::Unary(_, inner)
+        | OwnedExprKind::Deref(inner)
+        | OwnedExprKind::Ref(inner)
+        | OwnedExprKind::Projection(inner, _)
+        | OwnedExprKind::Cast(inner, _) => {
+            req_expr_mentions_runtime_param_or_lit(file, *inner, param_names, depth + 1)
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+            req_expr_mentions_runtime_param_or_lit(file, *head, param_names, depth + 1)
+                || args.iter().any(|a| {
+                    let e = match a {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    req_expr_mentions_runtime_param_or_lit(file, e, param_names, depth + 1)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_type_level_requires_atom(
+    file: &crate::hir_repr::OwnedFileHir,
+    expr_id: crate::hir_repr::OwnedExprId,
+    param_names: &[&str],
+    depth: u32,
+) -> bool {
+    use crate::hir_repr::{OwnedBinOp, OwnedExprKind, OwnedUnOp};
+    if expr_id.is_none() || depth > 32 {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::TraitBound(..) => true,
+        OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
+            is_type_level_requires_atom(file, *inner, param_names, depth + 1)
+        }
+        OwnedExprKind::Binary(OwnedBinOp::Or, l, r) => {
+            is_type_level_requires_atom(file, *l, param_names, depth + 1)
+                && is_type_level_requires_atom(file, *r, param_names, depth + 1)
+        }
+        OwnedExprKind::Binary(OwnedBinOp::Eq | OwnedBinOp::Ne, l, r) => {
+            !req_expr_mentions_runtime_param_or_lit(file, *l, param_names, 0)
+                && !req_expr_mentions_runtime_param_or_lit(file, *r, param_names, 0)
+        }
+        OwnedExprKind::Binary(
+            OwnedBinOp::Lt(_) | OwnedBinOp::Gt(_) | OwnedBinOp::Le | OwnedBinOp::Ge,
+            l,
+            r,
+        ) => {
+            // Comptime layout queries like `Type.size_of(Self) > 0usize` have a `Type.*` head
+            // and mention no runtime parameters.
+            let has_type_layout_head =
+                |eid: crate::hir_repr::OwnedExprId| match &file.expr(eid).kind {
+                    OwnedExprKind::Application(h, _) => matches!(
+                        &file.expr(*h).kind,
+                        OwnedExprKind::Projection(_, name)
+                            if matches!(
+                                name.as_str(),
+                                "size_of" | "align_of" | "stride_of" | "bit_width_of"
+                            )
+                    ),
+                    _ => false,
+                };
+            (has_type_layout_head(*l) || has_type_layout_head(*r))
+                && !req_expr_mentions_runtime_param_only(file, *l, param_names, 0)
+                && !req_expr_mentions_runtime_param_only(file, *r, param_names, 0)
+        }
+        OwnedExprKind::Application(_, _) => {
+            !req_expr_mentions_runtime_param_or_lit(file, expr_id, param_names, 0)
+        }
+        _ => false,
+    }
+}
+
+fn req_expr_mentions_runtime_param_only(
+    file: &crate::hir_repr::OwnedFileHir,
+    expr_id: crate::hir_repr::OwnedExprId,
+    param_names: &[&str],
+    depth: u32,
+) -> bool {
+    use crate::hir_repr::{OwnedArg, OwnedExprKind};
+    if expr_id.is_none() || depth > 32 {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::SelfValue => param_names.contains(&"self"),
+        OwnedExprKind::UnresolvedIdent(n)
+        | OwnedExprKind::ResolvedLocal(n, _)
+        | OwnedExprKind::ResolvedFnParam(n, _) => param_names.contains(&n.as_str()),
+        OwnedExprKind::Path { segments, .. } if segments.len() == 1 => {
+            param_names.contains(&segments[0].name.as_str())
+        }
+        OwnedExprKind::Binary(_, l, r) => {
+            req_expr_mentions_runtime_param_only(file, *l, param_names, depth + 1)
+                || req_expr_mentions_runtime_param_only(file, *r, param_names, depth + 1)
+        }
+        OwnedExprKind::Unary(_, inner)
+        | OwnedExprKind::Deref(inner)
+        | OwnedExprKind::Ref(inner)
+        | OwnedExprKind::Projection(inner, _)
+        | OwnedExprKind::Cast(inner, _) => {
+            req_expr_mentions_runtime_param_only(file, *inner, param_names, depth + 1)
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+            req_expr_mentions_runtime_param_only(file, *head, param_names, depth + 1)
+                || args.iter().any(|a| {
+                    let e = match a {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    req_expr_mentions_runtime_param_only(file, e, param_names, depth + 1)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_req_expr(
+    file: &crate::hir_repr::OwnedFileHir,
+    expr_id: crate::hir_repr::OwnedExprId,
+    param_names: &[&str],
+    depth: u32,
+) -> CanonReq {
+    use crate::hir_repr::{OwnedArg, OwnedBinOp, OwnedExprKind, OwnedLit, OwnedUnOp};
+    if expr_id.is_none() || depth > 32 {
+        return CanonReq::Opaque(expr_id.0);
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::SelfValue => param_names
+            .iter()
+            .position(|&p| p == "self")
+            .map_or_else(|| CanonReq::Ident("self".to_string()), CanonReq::Param),
+        OwnedExprKind::UnresolvedIdent(n)
+        | OwnedExprKind::ResolvedLocal(n, _)
+        | OwnedExprKind::ResolvedFnParam(n, _) => param_names
+            .iter()
+            .position(|&p| p == n.as_str())
+            .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param),
+        OwnedExprKind::Path { segments, .. } if segments.len() == 1 => {
+            let n = &segments[0].name;
+            param_names
+                .iter()
+                .position(|&p| p == n.as_str())
+                .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param)
+        }
+        OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
+            parse_req_int_lit(s).map_or_else(|| CanonReq::Opaque(expr_id.0), CanonReq::Int)
+        }
+        OwnedExprKind::Lit(OwnedLit::Bool(b)) => CanonReq::Bool(*b),
+        OwnedExprKind::LiteralConversion { literal, .. } => {
+            canonicalize_req_expr(file, *literal, param_names, depth + 1)
+        }
+        OwnedExprKind::Null => CanonReq::Null,
+        OwnedExprKind::Deref(inner) => CanonReq::Deref(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
+        OwnedExprKind::Projection(base, field) => CanonReq::Proj(
+            Box::new(canonicalize_req_expr(file, *base, param_names, depth + 1)),
+            field.clone(),
+        ),
+        OwnedExprKind::Unary(OwnedUnOp::Neg, inner) => {
+            match canonicalize_req_expr(file, *inner, param_names, depth + 1) {
+                CanonReq::Int(v) => v
+                    .checked_neg()
+                    .map_or_else(|| CanonReq::Neg(Box::new(CanonReq::Int(v))), CanonReq::Int),
+                other => CanonReq::Neg(Box::new(other)),
+            }
+        }
+        OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
+            match canonicalize_req_expr(file, *inner, param_names, depth + 1) {
+                CanonReq::Bool(b) => CanonReq::Bool(!b),
+                CanonReq::Not(x) => *x,
+                CanonReq::Cmp(op, l, r) => CanonReq::Cmp(op.negate(), l, r),
+                other => CanonReq::Not(Box::new(other)),
+            }
+        }
+        OwnedExprKind::Binary(op, l, r) => {
+            let cl = canonicalize_req_expr(file, *l, param_names, depth + 1);
+            let cr = canonicalize_req_expr(file, *r, param_names, depth + 1);
+            match op {
+                OwnedBinOp::And => CanonReq::And(Box::new(cl), Box::new(cr)),
+                OwnedBinOp::Or => CanonReq::Or(Box::new(cl), Box::new(cr)),
+                OwnedBinOp::Eq
+                | OwnedBinOp::Ne
+                | OwnedBinOp::Lt(_)
+                | OwnedBinOp::Le
+                | OwnedBinOp::Gt(_)
+                | OwnedBinOp::Ge => {
+                    let cmp = match op {
+                        OwnedBinOp::Eq => CanonCmpOp::Eq,
+                        OwnedBinOp::Ne => CanonCmpOp::Ne,
+                        OwnedBinOp::Lt(_) => CanonCmpOp::Lt,
+                        OwnedBinOp::Le => CanonCmpOp::Le,
+                        OwnedBinOp::Gt(_) => CanonCmpOp::Gt,
+                        OwnedBinOp::Ge => CanonCmpOp::Ge,
+                        _ => unreachable!(),
+                    };
+                    // Normalize `Int op NonInt` -> `NonInt flip(op) Int` and sort commutative ops.
+                    if matches!(cl, CanonReq::Int(_)) && !matches!(cr, CanonReq::Int(_)) {
+                        CanonReq::Cmp(cmp.flip(), Box::new(cr), Box::new(cl))
+                    } else if matches!(cmp, CanonCmpOp::Eq | CanonCmpOp::Ne) && cr < cl {
+                        CanonReq::Cmp(cmp, Box::new(cr), Box::new(cl))
+                    } else {
+                        CanonReq::Cmp(cmp, Box::new(cl), Box::new(cr))
+                    }
+                }
+                OwnedBinOp::Add(_) => {
+                    if cr < cl {
+                        CanonReq::Arith(1, Box::new(cr), Box::new(cl))
+                    } else {
+                        CanonReq::Arith(1, Box::new(cl), Box::new(cr))
+                    }
+                }
+                OwnedBinOp::Sub(_) => CanonReq::Arith(2, Box::new(cl), Box::new(cr)),
+                OwnedBinOp::Mul(_) => {
+                    if cr < cl {
+                        CanonReq::Arith(3, Box::new(cr), Box::new(cl))
+                    } else {
+                        CanonReq::Arith(3, Box::new(cl), Box::new(cr))
+                    }
+                }
+                OwnedBinOp::Div(_) => CanonReq::Arith(4, Box::new(cl), Box::new(cr)),
+                OwnedBinOp::Rem(_) => CanonReq::Arith(5, Box::new(cl), Box::new(cr)),
+                OwnedBinOp::Implies => {
+                    CanonReq::Or(Box::new(CanonReq::Not(Box::new(cl))), Box::new(cr))
+                }
+            }
+        }
+        OwnedExprKind::Application(head, args) => {
+            let ch = canonicalize_req_expr(file, *head, param_names, depth + 1);
+            let cargs = args
+                .iter()
+                .map(|a| {
+                    let e = match a {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    canonicalize_req_expr(file, e, param_names, depth + 1)
+                })
+                .collect();
+            CanonReq::Call(Box::new(ch), cargs)
+        }
+        _ => CanonReq::Opaque(expr_id.0),
+    }
+}
+
+fn collect_runtime_req_atoms(
+    file: &crate::hir_repr::OwnedFileHir,
+    fn_sig: &crate::hir_repr::OwnedFnSig,
+) -> Vec<CanonReq> {
+    use crate::hir_repr::{OwnedBinOp, OwnedClauseConstraintKind, OwnedExprKind};
+    let param_names: smallvec::SmallVec<[&str; 8]> =
+        fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    let mut out = Vec::new();
+    fn split_and(
+        file: &crate::hir_repr::OwnedFileHir,
+        expr_id: crate::hir_repr::OwnedExprId,
+        param_names: &[&str],
+        out: &mut Vec<CanonReq>,
+        depth: u32,
+    ) {
+        if expr_id.is_none() || depth > 32 {
+            return;
+        }
+        if let OwnedExprKind::Binary(OwnedBinOp::And, l, r) = &file.expr(expr_id).kind {
+            split_and(file, *l, param_names, out, depth + 1);
+            split_and(file, *r, param_names, out, depth + 1);
+            return;
+        }
+        if is_type_level_requires_atom(file, expr_id, param_names, 0) {
+            return;
+        }
+        out.push(canonicalize_req_expr(file, expr_id, param_names, 0));
+    }
+    for c in &fn_sig.clause_constraints {
+        if let OwnedClauseConstraintKind::Requires(e) = c.kind {
+            split_and(file, e, &param_names, &mut out, 0);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct ParamIntBound {
+    min: Option<i128>,
+    max: Option<i128>,
+    neq: smallvec::SmallVec<[i128; 4]>,
+}
+
+impl ParamIntBound {
+    fn tighten_min(&mut self, v: i128) {
+        self.min = Some(self.min.map_or(v, |cur| cur.max(v)));
+    }
+
+    fn tighten_max(&mut self, v: i128) {
+        self.max = Some(self.max.map_or(v, |cur| cur.min(v)));
+    }
+
+    fn is_contradictory(&self) -> bool {
+        if let (Some(lo), Some(hi)) = (self.min, self.max) {
+            if lo > hi {
+                return true;
+            }
+            if lo == hi && self.neq.contains(&lo) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn canon_req_implied(
+    req: &CanonReq,
+    trait_atoms: &[CanonReq],
+    bounds: &[ParamIntBound],
+    rels: &[(usize, CanonCmpOp, usize)],
+    contradictory: bool,
+) -> bool {
+    if contradictory || matches!(req, CanonReq::Bool(true)) {
+        return true;
+    }
+    if trait_atoms.contains(req) {
+        return true;
+    }
+    match req {
+        CanonReq::And(a, b) => {
+            canon_req_implied(a, trait_atoms, bounds, rels, contradictory)
+                && canon_req_implied(b, trait_atoms, bounds, rels, contradictory)
+        }
+        CanonReq::Or(a, b) => {
+            canon_req_implied(a, trait_atoms, bounds, rels, contradictory)
+                || canon_req_implied(b, trait_atoms, bounds, rels, contradictory)
+        }
+        CanonReq::Cmp(op, lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
+            (CanonReq::Param(idx), CanonReq::Int(k)) => {
+                let Some(b) = bounds.get(*idx) else {
+                    return false;
+                };
+                match op {
+                    CanonCmpOp::Ge => b.min.is_some_and(|lo| lo >= *k),
+                    CanonCmpOp::Gt => k
+                        .checked_add(1)
+                        .is_some_and(|k1| b.min.is_some_and(|lo| lo >= k1)),
+                    CanonCmpOp::Le => b.max.is_some_and(|hi| hi <= *k),
+                    CanonCmpOp::Lt => k
+                        .checked_sub(1)
+                        .is_some_and(|k1| b.max.is_some_and(|hi| hi <= k1)),
+                    CanonCmpOp::Eq => b.min == Some(*k) && b.max == Some(*k),
+                    CanonCmpOp::Ne => {
+                        b.neq.contains(k)
+                            || b.min.is_some_and(|lo| lo > *k)
+                            || b.max.is_some_and(|hi| hi < *k)
+                    }
+                }
+            }
+            (CanonReq::Param(i), CanonReq::Param(j)) => rels.iter().any(|&(ti, top, tj)| {
+                let eff_op = if ti == *i && tj == *j {
+                    Some(top)
+                } else if ti == *j && tj == *i {
+                    Some(top.flip())
+                } else {
+                    None
+                };
+                eff_op.is_some_and(|e| match op {
+                    CanonCmpOp::Eq => e == CanonCmpOp::Eq,
+                    CanonCmpOp::Ne => matches!(e, CanonCmpOp::Ne | CanonCmpOp::Lt | CanonCmpOp::Gt),
+                    CanonCmpOp::Lt => e == CanonCmpOp::Lt,
+                    CanonCmpOp::Le => matches!(e, CanonCmpOp::Lt | CanonCmpOp::Le | CanonCmpOp::Eq),
+                    CanonCmpOp::Gt => e == CanonCmpOp::Gt,
+                    CanonCmpOp::Ge => matches!(e, CanonCmpOp::Gt | CanonCmpOp::Ge | CanonCmpOp::Eq),
+                })
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn impl_runtime_requires_implied_by_trait(
+    im_file: &crate::hir_repr::OwnedFileHir,
+    im_sig: &crate::hir_repr::OwnedFnSig,
+    tm_file: &crate::hir_repr::OwnedFileHir,
+    tm_sig: &crate::hir_repr::OwnedFnSig,
+) -> bool {
+    let im_atoms = collect_runtime_req_atoms(im_file, im_sig);
+    if im_atoms.is_empty() {
+        return true;
+    }
+    let tm_atoms = collect_runtime_req_atoms(tm_file, tm_sig);
+    let param_count = im_sig.params.len().max(tm_sig.params.len());
+    let mut bounds: Vec<ParamIntBound> =
+        (0..param_count).map(|_| ParamIntBound::default()).collect();
+    let mut rels: Vec<(usize, CanonCmpOp, usize)> = Vec::new();
+    let mut contradictory = false;
+    for atom in &tm_atoms {
+        match atom {
+            CanonReq::Bool(false) => contradictory = true,
+            CanonReq::Cmp(op, lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
+                (CanonReq::Param(idx), CanonReq::Int(k)) => {
+                    if let Some(b) = bounds.get_mut(*idx) {
+                        match op {
+                            CanonCmpOp::Ge => b.tighten_min(*k),
+                            CanonCmpOp::Gt => {
+                                if let Some(k1) = k.checked_add(1) {
+                                    b.tighten_min(k1);
+                                }
+                            }
+                            CanonCmpOp::Le => b.tighten_max(*k),
+                            CanonCmpOp::Lt => {
+                                if let Some(k1) = k.checked_sub(1) {
+                                    b.tighten_max(k1);
+                                }
+                            }
+                            CanonCmpOp::Eq => {
+                                b.tighten_min(*k);
+                                b.tighten_max(*k);
+                            }
+                            CanonCmpOp::Ne => {
+                                if !b.neq.contains(k) {
+                                    b.neq.push(*k);
+                                }
+                            }
+                        }
+                    }
+                }
+                (CanonReq::Param(i), CanonReq::Param(j)) => rels.push((*i, *op, *j)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if bounds.iter().any(ParamIntBound::is_contradictory) {
+        contradictory = true;
+    }
+    im_atoms
+        .iter()
+        .all(|req| canon_req_implied(req, &tm_atoms, &bounds, &rels, contradictory))
 }

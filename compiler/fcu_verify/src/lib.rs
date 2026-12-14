@@ -47,8 +47,10 @@ pub use memory_effects::{MemoryEffectOutput, verify_memory_effects};
 pub use provider::{
     CalleeContractView, CalleeOracle, DEFAULT_MAX_LOOP_ROUNDS, DEFAULT_MAX_SCC_ROUNDS,
     FcuVerifyProvider, VerifyBodyProvider, VerifyOptions, collect_direct_callees,
-    default_is_copy_type, default_needs_drop_type, estimate_type_size_bytes,
-    extract_direct_callee_decl, extract_result_rows, inspect_fn_signature,
-    resolve_body_contract_header, type_contains_str, type_is_enum, type_is_pointer,
+    default_is_copy_type, default_is_copy_type_with_tid, default_is_linear_type,
+    default_is_linear_type_with_tid, default_needs_drop_type, default_needs_drop_type_with_tid,
+    estimate_type_size_bytes, extract_direct_callee_decl, extract_result_rows,
+    inspect_fn_signature, resolve_body_contract_header, type_contains_str, type_is_enum,
+    type_is_pointer,
 };
 pub use scc::{PrivateScc, discover_private_scc, run_scc_kleene_fixpoint};

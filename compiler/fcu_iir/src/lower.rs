@@ -3449,7 +3449,7 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn term_needs_drop_lower(&self, ty: TermId) -> bool {
-        term_needs_drop_iir(self.fcu, ty, 0)
+        term_needs_drop_iir_with_tid(self.fcu, self.tid, ty, 0)
     }
 
     fn pat_moves_non_copy(&self, pat: body_ir::PatId) -> bool {
@@ -5777,6 +5777,7 @@ impl<'a> UnitLowerer<'a> {
             ExprView::DynCall {
                 receiver,
                 interface,
+                interface_arguments,
                 member,
                 by_value_receiver,
                 arguments,
@@ -5788,6 +5789,37 @@ impl<'a> UnitLowerer<'a> {
                 let mut args: SmallVec<[IirId; 8]> = SmallVec::with_capacity(arguments.len());
                 for a in arguments.iter() {
                     args.push(self.lower_expr(a.value)?);
+                }
+                // Issue 0156: Emit `IirOp::RuntimeCheck` guards at safe non-`verified` `DynCall`
+                // sites against the trait method's executable `requires` preconditions, binding
+                // non-literal arguments once so side effects are not duplicated.
+                let mut guard_prep: SmallVec<[IirId; 8]> = SmallVec::new();
+                if self.body.header.safety() != Some(body_ir::SafetyLevel::Verified)
+                    && self.body.header.safety() != Some(body_ir::SafetyLevel::Unsafe)
+                    && self.unsafe_depth == 0
+                    && !is_flow_check_elided(self.flow_elisions, expr_id.0)
+                {
+                    let iface_args_vec: SmallVec<[TermId; 4]> = self
+                        .fcu
+                        .pool
+                        .term_slice(interface_arguments)
+                        .iter()
+                        .map(|&a| self.subst_term_concrete(a))
+                        .collect();
+                    let iface_args = if iface_args_vec.is_empty() {
+                        ExtraSlice::EMPTY
+                    } else {
+                        self.fcu.pool.alloc_term_slice(self.tid, &iface_args_vec)
+                    };
+                    let dyn_callee_key = MonoKey::new(member, iface_args, RuntimeEnvShapeId::EMPTY);
+                    self.emit_callee_precondition_guards(
+                        dyn_callee_key,
+                        &[],
+                        true,
+                        &mut args,
+                        &mut guard_prep,
+                        span,
+                    );
                 }
                 if !by_value_receiver
                     && !recv_is_place
@@ -5819,6 +5851,17 @@ impl<'a> UnitLowerer<'a> {
                         ty,
                         span,
                     );
+                    let guarded_call = if guard_prep.is_empty() {
+                        call_id
+                    } else {
+                        let g_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.push(guard_prep.len() as u32);
+                        for s in guard_prep {
+                            self.unit.extra.push(s.0);
+                        }
+                        self.unit
+                            .push_inst(IirOp::Block, pack2(call_id.0, g_extra), ty, span)
+                    };
                     let drop_id = self.unit.push_inst(
                         IirOp::DropTraitObject,
                         pack2(tmp.0, interface.0),
@@ -5829,7 +5872,7 @@ impl<'a> UnitLowerer<'a> {
                     self.unit.extra.extend_from_slice(&[1, drop_id.0]);
                     let scoped_call = self.unit.push_inst(
                         IirOp::CleanupScope,
-                        pack2(call_id.0, scope_extra),
+                        pack2(guarded_call.0, scope_extra),
                         ty,
                         span,
                     );
@@ -5852,9 +5895,21 @@ impl<'a> UnitLowerer<'a> {
                     for a in args {
                         self.unit.extra.push(a.0);
                     }
-                    Ok(self
+                    let call_id = self
                         .unit
-                        .push_inst(IirOp::DynCall, pack2(recv.0, extra_idx), ty, span))
+                        .push_inst(IirOp::DynCall, pack2(recv.0, extra_idx), ty, span);
+                    if guard_prep.is_empty() {
+                        Ok(call_id)
+                    } else {
+                        let blk_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.push(guard_prep.len() as u32);
+                        for s in guard_prep {
+                            self.unit.extra.push(s.0);
+                        }
+                        Ok(self
+                            .unit
+                            .push_inst(IirOp::Block, pack2(call_id.0, blk_extra), ty, span))
+                    }
                 }
             }
 
@@ -7687,6 +7742,7 @@ impl<'a> UnitLowerer<'a> {
                 self.emit_callee_precondition_guards(
                     callee_key,
                     &ct_mask,
+                    false,
                     &mut final_args,
                     &mut guard_prep,
                     span,
@@ -7806,6 +7862,7 @@ impl<'a> UnitLowerer<'a> {
         &mut self,
         callee_key: MonoKey,
         ct_mask: &[bool],
+        skip_first_runtime_param: bool,
         args: &mut SmallVec<[IirId; 8]>,
         guard_prep: &mut SmallVec<[IirId; 8]>,
         span: SourceRange,
@@ -7829,6 +7886,7 @@ impl<'a> UnitLowerer<'a> {
         let param_count = (callee_body.header.param_count as usize).min(callee_body.locals.len());
         let mut param_to_arg: SmallVec<[Option<usize>; 8]> = SmallVec::with_capacity(param_count);
         let mut rt_idx = 0usize;
+        let mut skipped_self = false;
         for i in 0..param_count {
             let loc = callee_body.locals[i];
             let is_ct = ct_mask.get(i).copied().unwrap_or(false)
@@ -7836,6 +7894,9 @@ impl<'a> UnitLowerer<'a> {
                 || loc.flags.contains(LocalFlags::ENV_PARAM)
                 || self.is_comptime_erased_type(loc.ty.core);
             if is_ct {
+                param_to_arg.push(None);
+            } else if skip_first_runtime_param && !skipped_self {
+                skipped_self = true;
                 param_to_arg.push(None);
             } else if rt_idx < args.len() {
                 param_to_arg.push(Some(rt_idx));
@@ -9164,8 +9225,234 @@ fn is_rvalue_temp_body_expr(body: BodyIrRef<'_>, expr: ExprId) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DropTermBinding<'a> {
+    Closed(TermId),
+    InEnv(TermId, &'a [DropTermBinding<'a>]),
+}
+
+fn drop_binding_term_and_env<'a>(b: DropTermBinding<'a>) -> (TermId, &'a [DropTermBinding<'a>]) {
+    match b {
+        DropTermBinding::Closed(t) => (t, &[]),
+        DropTermBinding::InEnv(t, env) => (t, env),
+    }
+}
+
+fn drop_binding_child<'a>(t: TermId, env: &'a [DropTermBinding<'a>]) -> DropTermBinding<'a> {
+    if env.is_empty() {
+        DropTermBinding::Closed(t)
+    } else {
+        DropTermBinding::InEnv(t, env)
+    }
+}
+
+fn flatten_drop_env_for_trait(fcu: &Fcu, env: &[DropTermBinding<'_>]) -> SmallVec<[TermId; 8]> {
+    env.iter()
+        .map(|&b| {
+            let mut cur = b;
+            for _ in 0..16 {
+                let (t, e) = drop_binding_term_and_env(cur);
+                if let TermData::Bound { index, .. } = fcu.pool.view(t) {
+                    if let Some(&next) = e.get(index as usize) {
+                        cur = next;
+                        continue;
+                    }
+                }
+                return t;
+            }
+            drop_binding_term_and_env(cur).0
+        })
+        .collect()
+}
+
+/// Issue 0157: Zero-interning recursive `Bound`-substituting `needs_drop` check used when no
+/// worker `ThreadId` is available (e.g. during parallel LLVM emission).
 pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
-    if depth > 16 || ty == TermId::VOID || ty == TermId::NEVER || ty == TermId::ANY_TYPE {
+    term_needs_drop_iir_binding(fcu, DropTermBinding::Closed(ty), depth)
+}
+
+fn term_needs_drop_iir_binding(fcu: &Fcu, binding: DropTermBinding<'_>, depth: usize) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    let (ty, env) = drop_binding_term_and_env(binding);
+    if ty == TermId::VOID || ty == TermId::NEVER || ty == TermId::ANY_TYPE {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Bound { index, .. } => {
+            if let Some(&resolved) = env.get(index as usize) {
+                term_needs_drop_iir_binding(fcu, resolved, depth + 1)
+            } else {
+                false
+            }
+        }
+        TermData::Primitive(semantic_pool::Primitive::Continuation)
+        | TermData::TraitObject { .. } => true,
+        TermData::Nominal { decl, args } => {
+            if let Some(drop_tr) = fcu.protocols.drop_trait {
+                let has_drop = if env.is_empty() {
+                    fcu.type_satisfies_trait_impl(drop_tr, ty)
+                } else {
+                    let flat_env = flatten_drop_env_for_trait(fcu, env);
+                    fcu.type_satisfies_trait_impl_with_env(drop_tr, ty, &flat_env)
+                };
+                if has_drop {
+                    return true;
+                }
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let child_env: SmallVec<[DropTermBinding<'_>; 8]> = args
+                    .into_iter()
+                    .map(|a| {
+                        if let TermData::Bound { index, .. } = fcu.pool.view(a) {
+                            env.get(index as usize)
+                                .copied()
+                                .unwrap_or(DropTermBinding::Closed(a))
+                        } else {
+                            drop_binding_child(a, env)
+                        }
+                    })
+                    .collect();
+                match hdr.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        for chunk in words.chunks_exact(2) {
+                            let raw_ft = TermId(chunk[1]);
+                            if raw_ft != ty
+                                && term_needs_drop_iir_binding(
+                                    fcu,
+                                    drop_binding_child(raw_ft, &child_env),
+                                    depth + 1,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(hdr.variants);
+                        if !words.is_empty() {
+                            let vcount = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..vcount {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let fcount = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..fcount {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let raw_ft = TermId(words[cursor + 1]);
+                                    cursor += 2;
+                                    if raw_ft != ty
+                                        && term_needs_drop_iir_binding(
+                                            fcu,
+                                            drop_binding_child(raw_ft, &child_env),
+                                            depth + 1,
+                                        )
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| term_needs_drop_iir_binding(fcu, drop_binding_child(e, env), depth + 1)),
+        TermData::Record(fields) => fields.into_iter().any(|(_, ft)| {
+            term_needs_drop_iir_binding(fcu, drop_binding_child(ft, env), depth + 1)
+        }),
+        TermData::Optional(inner) => {
+            term_needs_drop_iir_binding(fcu, drop_binding_child(inner, env), depth + 1)
+        }
+        TermData::ErrorResult { errors, result } => {
+            term_needs_drop_iir_binding(fcu, drop_binding_child(result, env), depth + 1)
+                || errors.into_iter().any(|e| {
+                    term_needs_drop_iir_binding(fcu, drop_binding_child(e, env), depth + 1)
+                })
+        }
+        TermData::Closure { environment, .. } => environment
+            .into_iter()
+            .any(|e| term_needs_drop_iir_binding(fcu, drop_binding_child(e, env), depth + 1)),
+        TermData::ContextualClosure { signature, context } => {
+            matches!(fcu.pool.view(signature), TermData::TraitObject { .. })
+                || match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                        elems.into_iter().any(|e| {
+                            term_needs_drop_iir_binding(fcu, drop_binding_child(e, env), depth + 1)
+                        })
+                    }
+                    _ => false,
+                }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            match classify_builtin_nf_head(fcu, head) {
+                Some(
+                    BuiltinNfLayoutKind::ManuallyDropStorage
+                    | BuiltinNfLayoutKind::MaybeUninitStorage
+                    | BuiltinNfLayoutKind::SimdStorage
+                    | BuiltinNfLayoutKind::List,
+                ) => false,
+                Some(BuiltinNfLayoutKind::Array) => {
+                    let len = arg_vec
+                        .get(1)
+                        .and_then(|&t| {
+                            let resolved_len = match fcu.pool.view(t) {
+                                TermData::Bound { index, .. } => env
+                                    .get(index as usize)
+                                    .map(|&b| drop_binding_term_and_env(b).0)
+                                    .unwrap_or(t),
+                                _ => t,
+                            };
+                            match fcu.pool.view(resolved_len) {
+                                TermData::ValInt(bi) => bi.to_u64(),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(0);
+                    len > 0
+                        && arg_vec.first().is_some_and(|&elem| {
+                            term_needs_drop_iir_binding(
+                                fcu,
+                                drop_binding_child(elem, env),
+                                depth + 1,
+                            )
+                        })
+                }
+                Some(BuiltinNfLayoutKind::Tuple) => {
+                    let mut elems = SmallVec::<[TermId; 8]>::new();
+                    for a in arg_vec {
+                        collect_tuple_nf_elems_iir(fcu, a, &mut elems, 0);
+                    }
+                    elems.into_iter().any(|e| {
+                        term_needs_drop_iir_binding(fcu, drop_binding_child(e, env), depth + 1)
+                    })
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Issue 0157: Exact recursive `subst_term`-backed `needs_drop` check for IIR lowering.
+pub(crate) fn term_needs_drop_iir_with_tid(
+    fcu: &Fcu,
+    tid: ThreadId,
+    ty: TermId,
+    depth: usize,
+) -> bool {
+    if depth > 24 || ty == TermId::VOID || ty == TermId::NEVER || ty == TermId::ANY_TYPE {
         return false;
     }
     match fcu.pool.view(ty) {
@@ -9179,12 +9466,11 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
             }
             if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
-                let resolve = |ft: TermId| -> TermId {
-                    match fcu.pool.view(ft) {
-                        TermData::Bound { index, .. } => {
-                            arg_vec.get(index as usize).copied().unwrap_or(ft)
-                        }
-                        _ => ft,
+                let resolve = |raw_ft: TermId| -> TermId {
+                    if arg_vec.is_empty() {
+                        raw_ft
+                    } else {
+                        subst_term(&fcu.pool, tid, raw_ft, 0, &arg_vec)
                     }
                 };
                 match hdr.kind {
@@ -9192,7 +9478,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                         let words = fcu.pool.extra_slice(hdr.fields);
                         for chunk in words.chunks_exact(2) {
                             let ft = resolve(TermId(chunk[1]));
-                            if ft != ty && term_needs_drop_iir(fcu, ft, depth + 1) {
+                            if ft != ty && term_needs_drop_iir_with_tid(fcu, tid, ft, depth + 1) {
                                 return true;
                             }
                         }
@@ -9214,7 +9500,9 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                                     }
                                     let ft = resolve(TermId(words[cursor + 1]));
                                     cursor += 2;
-                                    if ft != ty && term_needs_drop_iir(fcu, ft, depth + 1) {
+                                    if ft != ty
+                                        && term_needs_drop_iir_with_tid(fcu, tid, ft, depth + 1)
+                                    {
                                         return true;
                                     }
                                 }
@@ -9228,23 +9516,26 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         }
         TermData::Tuple(elems) => elems
             .into_iter()
-            .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
-        TermData::Optional(inner) => term_needs_drop_iir(fcu, inner, depth + 1),
+            .any(|e| term_needs_drop_iir_with_tid(fcu, tid, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .into_iter()
+            .any(|(_, ft)| term_needs_drop_iir_with_tid(fcu, tid, ft, depth + 1)),
+        TermData::Optional(inner) => term_needs_drop_iir_with_tid(fcu, tid, inner, depth + 1),
         TermData::ErrorResult { errors, result } => {
-            term_needs_drop_iir(fcu, result, depth + 1)
+            term_needs_drop_iir_with_tid(fcu, tid, result, depth + 1)
                 || errors
                     .into_iter()
-                    .any(|e| term_needs_drop_iir(fcu, e, depth + 1))
+                    .any(|e| term_needs_drop_iir_with_tid(fcu, tid, e, depth + 1))
         }
         TermData::Closure { environment, .. } => environment
             .into_iter()
-            .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
+            .any(|e| term_needs_drop_iir_with_tid(fcu, tid, e, depth + 1)),
         TermData::ContextualClosure { signature, context } => {
             matches!(fcu.pool.view(signature), TermData::TraitObject { .. })
                 || match fcu.pool.view(context) {
                     TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
                         .into_iter()
-                        .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
+                        .any(|e| term_needs_drop_iir_with_tid(fcu, tid, e, depth + 1)),
                     _ => false,
                 }
         }
@@ -9266,9 +9557,9 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                         })
                         .unwrap_or(0);
                     len > 0
-                        && arg_vec
-                            .first()
-                            .is_some_and(|&elem| term_needs_drop_iir(fcu, elem, depth + 1))
+                        && arg_vec.first().is_some_and(|&elem| {
+                            term_needs_drop_iir_with_tid(fcu, tid, elem, depth + 1)
+                        })
                 }
                 Some(BuiltinNfLayoutKind::Tuple) => {
                     let mut elems = SmallVec::<[TermId; 8]>::new();
@@ -9277,7 +9568,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                     }
                     elems
                         .into_iter()
-                        .any(|e| term_needs_drop_iir(fcu, e, depth + 1))
+                        .any(|e| term_needs_drop_iir_with_tid(fcu, tid, e, depth + 1))
                 }
                 None => false,
             }

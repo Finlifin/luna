@@ -582,7 +582,7 @@ pub fn elaborate_open_instance(
     let contract_ret_ty = elab
         .expected_return_ty
         .unwrap_or_else(|| TypeRef::from_closed(inst_ret));
-    exec.elaborate_fn_contracts(&mut elab, &file, fn_sig, contract_ret_ty);
+    exec.elaborate_fn_contracts(&mut elab, &file, fn_sig, contract_ret_ty, true);
 
     // Elaborate the body directly into flat SoA `BodyIr`!
     elab.modal

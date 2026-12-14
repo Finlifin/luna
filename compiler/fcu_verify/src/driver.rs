@@ -167,7 +167,7 @@ fn verify_decl_claimed(
     // 3. Acyclic or interface-boundary function: single-pass verification!
     let key = VerifyKey::Decl(decl);
     let body_opt = provider.body_for(pt, key)?;
-    let Some(body_arc) = body_opt else {
+    let Some(body_arc) = body_opt.filter(|b| b.root.is_some()) else {
         // Re-check in case a racing SCC leader published and dropped this body in `check_mode`.
         if let Some(&published) = pt.fcu.decls.verify_summaries.get(decl.0) {
             return if !published.is_none() {
@@ -254,7 +254,7 @@ fn verify_instance_claimed(
         .key(inst_id)
         .map_or(DeclId(0), |k| k.owner);
 
-    let Some(body_arc) = provider.body_for(pt, key)? else {
+    let Some(body_arc) = provider.body_for(pt, key)?.filter(|b| b.root.is_some()) else {
         let meta = provider.resolve_meta(pt.fcu, owner_decl);
         let sig = provider.resolve_decl_sig(pt, owner_decl);
         let contract = provider.resolve_contract(pt, owner_decl);

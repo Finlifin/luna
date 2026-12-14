@@ -12,6 +12,7 @@ use fcu::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
+use smallvec::SmallVec;
 
 use crate::codec::{
     AffineParamDisposition, FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry,
@@ -501,13 +502,82 @@ pub(crate) fn is_nominal_volatile_ty(fcu: &Fcu, mut ty: TermId) -> bool {
     false
 }
 
+/// Linked lexical binding environment for resolving `TermData::Bound { index, .. }` across
+/// arbitrary generic wrapper nesting levels without mutating or interning into `SemanticPool`
+/// (Issue 0157).
+#[derive(Clone, Copy)]
+pub(crate) struct BoundEnv<'a> {
+    pub(crate) args: &'a [TermId],
+    pub(crate) parent: Option<&'a BoundEnv<'a>>,
+}
+
+/// Resolve a chain of top-level `TermData::Bound` variables against `env`, returning the
+/// innermost non-`Bound` term together with the environment in which its own free `Bound`
+/// variables live.
+pub(crate) fn resolve_bound_in_env<'a>(
+    fcu: &Fcu,
+    mut ty: TermId,
+    mut env: Option<&'a BoundEnv<'a>>,
+) -> (TermId, Option<&'a BoundEnv<'a>>) {
+    for _ in 0..32 {
+        let Some(cur) = env else {
+            break;
+        };
+        let TermData::Bound { index, .. } = fcu.pool.view(ty) else {
+            break;
+        };
+        let Some(&resolved) = cur.args.get(index as usize) else {
+            break;
+        };
+        ty = resolved;
+        env = cur.parent;
+    }
+    (ty, env)
+}
+
+/// Check whether `ty` (whose free `Bound` variables live in `env`) satisfies `trait_decl`.
+pub(crate) fn satisfies_trait_in_env(
+    fcu: &Fcu,
+    trait_decl: DeclId,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    proven_copy_rigids: &[TermId],
+    proven_linear_rigids: &[TermId],
+) -> bool {
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    let Some(e) = env else {
+        return fcu
+            .find_matching_trait_impl(trait_decl, ty, proven_copy_rigids, proven_linear_rigids)
+            .is_some();
+    };
+    if e.parent.is_none() && proven_copy_rigids.is_empty() && proven_linear_rigids.is_empty() {
+        return fcu.type_satisfies_trait_impl_with_env(trait_decl, ty, e.args);
+    }
+    let flat_args: SmallVec<[TermId; 8]> = e
+        .args
+        .iter()
+        .map(|&a| resolve_bound_in_env(fcu, a, e.parent).0)
+        .collect();
+    fcu.type_satisfies_trait_impl_with_env(trait_decl, ty, &flat_args)
+}
+
 /// Returns `true` if `ty` is a volatile nominal (`^attrs.mem.volatile` struct/newtype)
 /// or transitively contains a field-level `^attrs.mem.volatile` member.
 /// Aligned with `fcu_iir::llvm_emit::term_contains_volatile`.
 pub(crate) fn type_contains_volatile(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    type_contains_volatile_env(fcu, ty, None, depth)
+}
+
+fn type_contains_volatile_env(
+    fcu: &Fcu,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
     if depth > 8 {
         return false;
     }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
     match fcu.pool.view(ty) {
         TermData::Nominal { decl, args } => {
             if fcu.decls.has_any_volatile_field(&fcu.pool, decl) {
@@ -519,16 +589,20 @@ pub(crate) fn type_contains_volatile(fcu: &Fcu, ty: TermId, depth: u32) -> bool 
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
                 )
             {
+                let child_env = if args.is_empty() {
+                    None
+                } else {
+                    Some(BoundEnv {
+                        args: &args,
+                        parent: env,
+                    })
+                };
                 let words = fcu.pool.extra_slice(hdr.fields);
                 for chunk in words.chunks_exact(2) {
                     let raw_ft = TermId(chunk[1]);
-                    let ft = match fcu.pool.view(raw_ft) {
-                        TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(raw_ft)
-                        }
-                        _ => raw_ft,
-                    };
-                    if ft != ty && type_contains_volatile(fcu, ft, depth + 1) {
+                    if raw_ft != ty
+                        && type_contains_volatile_env(fcu, raw_ft, child_env.as_ref(), depth + 1)
+                    {
                         return true;
                     }
                 }
@@ -536,23 +610,23 @@ pub(crate) fn type_contains_volatile(fcu: &Fcu, ty: TermId, depth: u32) -> bool 
             false
         }
         TermData::Optional(inner) | TermData::Lift(inner) => {
-            type_contains_volatile(fcu, inner, depth + 1)
+            type_contains_volatile_env(fcu, inner, env, depth + 1)
         }
         TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| type_contains_volatile(fcu, e, depth + 1)),
+            .any(|&e| type_contains_volatile_env(fcu, e, env, depth + 1)),
         TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, fty)| type_contains_volatile(fcu, fty, depth + 1)),
+            .any(|&(_, fty)| type_contains_volatile_env(fcu, fty, env, depth + 1)),
         TermData::ErrorResult { errors, result } => {
-            type_contains_volatile(fcu, result, depth + 1)
+            type_contains_volatile_env(fcu, result, env, depth + 1)
                 || errors
                     .iter()
-                    .any(|&e| type_contains_volatile(fcu, e, depth + 1))
+                    .any(|&e| type_contains_volatile_env(fcu, e, env, depth + 1))
         }
         TermData::NormalForm { args, .. } => args
             .iter()
-            .any(|&a| type_contains_volatile(fcu, a, depth + 1)),
+            .any(|&a| type_contains_volatile_env(fcu, a, env, depth + 1)),
         _ => false,
     }
 }
@@ -692,12 +766,12 @@ pub trait VerifyBodyProvider: Sync {
 
     /// Classify whether `ty` satisfies `Copy` (false => affine `Once` by default, `AGENTS.md` §5).
     fn is_copy_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
-        default_is_copy_type(pt.fcu, ty)
+        default_is_copy_type_with_tid(pt, ty)
     }
 
     /// Classify whether `ty` requires non-trivial cleanup (`Drop` glue) when going out of scope.
     fn needs_drop_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
-        default_needs_drop_type(pt.fcu, ty)
+        default_needs_drop_type_with_tid(pt, ty)
     }
 
     /// Fetch declaration metadata for `decl`.
@@ -855,7 +929,7 @@ impl VerifyBodyProvider for FcuVerifyProvider {
         if self.non_copy_types.contains(&ty) {
             return false;
         }
-        default_is_copy_type(pt.fcu, ty)
+        default_is_copy_type_with_tid(pt, ty)
     }
 
     fn needs_drop_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
@@ -865,7 +939,7 @@ impl VerifyBodyProvider for FcuVerifyProvider {
         if self.copy_types.contains(&ty) {
             return false;
         }
-        default_needs_drop_type(pt.fcu, ty)
+        default_needs_drop_type_with_tid(pt, ty)
     }
 
     fn instance_body_handle(&self, _fcu: &Fcu, id: OpenInstanceId) -> Option<BodyIrHandle> {
@@ -924,13 +998,20 @@ impl VerifyBodyProvider for FcuVerifyProvider {
 ///
 /// Every non-`Copy` type is affine (`Once`) by default (`AGENTS.md` §5: `impl Once for T where T {}`).
 pub fn default_is_copy_type(fcu: &Fcu, ty: TermId) -> bool {
-    default_is_copy_rec(fcu, ty, 0)
+    default_is_copy_rec(fcu, ty, None, 0)
 }
 
-fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+/// Full-substitution `Copy` classification using `PerThread::tid` so arbitrary nested generic
+/// wrapper fields instantiate cleanly before trait-impl lookup (Issue 0157).
+pub fn default_is_copy_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> bool {
+    default_is_copy_tid_rec(pt, ty, 0)
+}
+
+fn default_is_copy_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
     if depth > 32 {
         return false;
     }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
     match fcu.pool.view(ty) {
         TermData::Primitive(Primitive::Continuation) => false,
         TermData::Primitive(_)
@@ -964,26 +1045,130 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
             sort: semantic_pool::Sort::ComptimeValue,
             ..
         } => true,
-        TermData::Optional(inner) => default_is_copy_rec(fcu, inner, depth + 1),
-        TermData::Computation { result, .. } => default_is_copy_rec(fcu, result, depth + 1),
+        TermData::Optional(inner) => default_is_copy_rec(fcu, inner, env, depth + 1),
+        TermData::Computation { result, .. } => default_is_copy_rec(fcu, result, env, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
-            .all(|&e| default_is_copy_rec(fcu, e, depth + 1)),
+            .all(|&e| default_is_copy_rec(fcu, e, env, depth + 1)),
         TermData::Record(fields) => fields
             .iter()
-            .all(|&(_, fty)| default_is_copy_rec(fcu, fty, depth + 1)),
+            .all(|&(_, fty)| default_is_copy_rec(fcu, fty, env, depth + 1)),
         TermData::ErrorResult { errors, result } => {
-            default_is_copy_rec(fcu, result, depth + 1)
+            default_is_copy_rec(fcu, result, env, depth + 1)
                 && errors
                     .iter()
-                    .all(|&e| default_is_copy_rec(fcu, e, depth + 1))
+                    .all(|&e| default_is_copy_rec(fcu, e, env, depth + 1))
         }
         TermData::Nominal { .. } => {
-            if default_is_linear_rec(fcu, ty, depth + 1) {
+            if default_is_linear_rec(fcu, ty, env, depth + 1) {
                 return false;
             }
             if let Some(copy_trait) = fcu.protocols.copy_trait {
-                if fcu
+                if satisfies_trait_in_env(fcu, copy_trait, ty, env, &[], &[]) {
+                    return true;
+                }
+            }
+            false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                let (arg0, arg0_env) = resolve_bound_in_env(fcu, args[0], env);
+                match fcu.pool.view(arg0) {
+                    TermData::ValTuple(elems) => {
+                        return elems
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, arg0_env, depth + 1));
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        return parts
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, arg0_env, depth + 1));
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        return fields
+                            .iter()
+                            .all(|&e| default_is_copy_rec(fcu, e, arg0_env, depth + 1));
+                    }
+                    _ => {}
+                }
+            }
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&e| default_is_copy_rec(fcu, e, env, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let fcu = pt.fcu;
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => false,
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. }
+        | TermData::DomainMarker(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::Rigid {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        }
+        | TermData::Bound {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        } => true,
+        TermData::Optional(inner) => default_is_copy_tid_rec(pt, inner, depth + 1),
+        TermData::Computation { result, .. } => default_is_copy_tid_rec(pt, result, depth + 1),
+        TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+            es.into_iter()
+                .all(|e| default_is_copy_tid_rec(pt, e, depth + 1))
+        }
+        TermData::Record(fields) => {
+            let fts: SmallVec<[TermId; 8]> = fields.iter().map(|&(_, ft)| ft).collect();
+            fts.into_iter()
+                .all(|ft| default_is_copy_tid_rec(pt, ft, depth + 1))
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
+            default_is_copy_tid_rec(pt, result, depth + 1)
+                && errs
+                    .into_iter()
+                    .all(|e| default_is_copy_tid_rec(pt, e, depth + 1))
+        }
+        TermData::Nominal { .. } => {
+            if default_is_linear_tid_rec(pt, ty, &[], depth + 1) {
+                return false;
+            }
+            if let Some(copy_trait) = pt.fcu.protocols.copy_trait {
+                if pt
+                    .fcu
                     .find_matching_trait_impl(copy_trait, ty, &[], &[])
                     .is_some()
                 {
@@ -996,28 +1181,35 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
             if args.len() == 1 {
                 match fcu.pool.view(args[0]) {
                     TermData::ValTuple(elems) => {
-                        return elems
-                            .iter()
-                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                        let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+                        return es
+                            .into_iter()
+                            .all(|e| default_is_copy_tid_rec(pt, e, depth + 1));
                     }
                     TermData::ValListConcat { parts, .. } => {
-                        return parts
-                            .iter()
-                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                        let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
+                        return ps
+                            .into_iter()
+                            .all(|e| default_is_copy_tid_rec(pt, e, depth + 1));
                     }
                     TermData::ValNominal {
                         variant: None,
                         fields,
                         ..
                     } => {
-                        return fields
-                            .iter()
-                            .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                        let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
+                        return fs
+                            .into_iter()
+                            .all(|e| default_is_copy_tid_rec(pt, e, depth + 1));
                     }
                     _ => {}
                 }
             }
-            !args.is_empty() && args.iter().all(|&e| default_is_copy_rec(fcu, e, depth + 1))
+            let as_: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+            !as_.is_empty()
+                && as_
+                    .into_iter()
+                    .all(|e| default_is_copy_tid_rec(pt, e, depth + 1))
         }
         _ => false,
     }
@@ -1029,53 +1221,91 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
 /// contains a linear field/element/payload (struct, enum, newtype, tuple,
 /// record, optional, error result, or fixed array).
 pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
-    default_is_linear_rec(fcu, ty, 0)
+    default_is_linear_rec(fcu, ty, None, 0)
 }
 
-fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+/// Full-substitution `is_linear` classification using `PerThread::tid` so arbitrary nested
+/// generic wrapper fields (`OptWrap<Lin>`, `TupWrap<Lin>`, `EnumWrap<Lin>`, multi-level wrappers)
+/// instantiate recursively before `Linear` checking (Issue 0157).
+pub fn default_is_linear_type_with_tid(
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    proven_linear_rigids: &[TermId],
+) -> bool {
+    default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0)
+}
+
+fn error_row_term_is_linear(
+    fcu: &Fcu,
+    errors: TermId,
+    env: Option<&BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
+    let (errors, env) = resolve_bound_in_env(fcu, errors, env);
+    match fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| error_row_term_is_linear(fcu, p, env, depth + 1)),
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => fields
+            .iter()
+            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
+        _ => false,
+    }
+}
+
+fn default_is_linear_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
     if depth > 24 {
         return false;
     }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
     match fcu.pool.view(ty) {
         TermData::Primitive(_) | TermData::Pointer(_) => false,
-        TermData::Optional(inner) => default_is_linear_rec(fcu, inner, depth + 1),
+        TermData::Optional(inner) => default_is_linear_rec(fcu, inner, env, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| default_is_linear_rec(fcu, e, depth + 1)),
+            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
         TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, fty)| default_is_linear_rec(fcu, fty, depth + 1)),
+            .any(|&(_, fty)| default_is_linear_rec(fcu, fty, env, depth + 1)),
         TermData::ErrorResult { errors, result } => {
-            default_is_linear_rec(fcu, result, depth + 1)
+            default_is_linear_rec(fcu, result, env, depth + 1)
                 || errors
                     .iter()
-                    .any(|&e| default_is_linear_rec(fcu, e, depth + 1))
+                    .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            default_is_linear_rec(fcu, result, env, depth + 1)
+                || error_row_term_is_linear(fcu, errors, env, depth + 1)
         }
         TermData::Nominal { decl, args } => {
             if let Some(linear_trait) = fcu.protocols.linear_trait {
-                if fcu
-                    .find_matching_trait_impl(linear_trait, ty, &[], &[])
-                    .is_some()
-                {
+                if satisfies_trait_in_env(fcu, linear_trait, ty, env, &[], &[]) {
                     return true;
                 }
             }
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let resolve_field_ty = |fty: TermId| -> TermId {
-                    match fcu.pool.view(fty) {
-                        TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(fty)
-                        }
-                        _ => fty,
-                    }
+                let child_env = if args.is_empty() {
+                    None
+                } else {
+                    Some(BoundEnv {
+                        args: &args,
+                        parent: env,
+                    })
                 };
                 match nh.kind {
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let fw = fcu.pool.extra_slice(nh.fields);
                         let mut i = 0;
                         while i + 1 < fw.len() {
-                            let fty = resolve_field_ty(TermId(fw[i + 1]));
-                            if default_is_linear_rec(fcu, fty, depth + 1) {
+                            let fty = TermId(fw[i + 1]);
+                            if default_is_linear_rec(fcu, fty, child_env.as_ref(), depth + 1) {
                                 return true;
                             }
                             i += 2;
@@ -1096,9 +1326,14 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                                     if cursor + 2 > words.len() {
                                         break;
                                     }
-                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    let fty = TermId(words[cursor + 1]);
                                     cursor += 2;
-                                    if default_is_linear_rec(fcu, fty, depth + 1) {
+                                    if default_is_linear_rec(
+                                        fcu,
+                                        fty,
+                                        child_env.as_ref(),
+                                        depth + 1,
+                                    ) {
                                         return true;
                                     }
                                 }
@@ -1112,16 +1347,17 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                match fcu.pool.view(args[0]) {
+                let (arg0, arg0_env) = resolve_bound_in_env(fcu, args[0], env);
+                match fcu.pool.view(arg0) {
                     TermData::ValTuple(elems) => {
                         return elems
                             .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
                     }
                     TermData::ValListConcat { parts, .. } => {
                         return parts
                             .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
                     }
                     TermData::ValNominal {
                         variant: None,
@@ -1130,13 +1366,185 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     } => {
                         return fields
                             .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
                     }
                     _ => {}
                 }
             }
             args.iter()
-                .any(|&e| default_is_linear_rec(fcu, e, depth + 1))
+                .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn error_row_term_is_linear_tid(
+    pt: &mut PerThread<'_>,
+    errors: TermId,
+    proven_linear_rigids: &[TermId],
+    depth: u32,
+) -> bool {
+    match pt.fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+            es.into_iter()
+                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
+        }
+        TermData::ValListConcat { parts, .. } => {
+            let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
+            ps.into_iter()
+                .any(|p| error_row_term_is_linear_tid(pt, p, proven_linear_rigids, depth + 1))
+        }
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => {
+            let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
+            fs.into_iter()
+                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn default_is_linear_tid_rec(
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    proven_linear_rigids: &[TermId],
+    depth: u32,
+) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    if proven_linear_rigids.contains(&ty) {
+        return true;
+    }
+    let fcu = pt.fcu;
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_) | TermData::Pointer(_) => false,
+        TermData::Optional(inner) => {
+            default_is_linear_tid_rec(pt, inner, proven_linear_rigids, depth + 1)
+        }
+        TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+            es.into_iter()
+                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
+        }
+        TermData::Record(fields) => {
+            let fts: SmallVec<[TermId; 8]> = fields.iter().map(|&(_, ft)| ft).collect();
+            fts.into_iter()
+                .any(|ft| default_is_linear_tid_rec(pt, ft, proven_linear_rigids, depth + 1))
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
+            default_is_linear_tid_rec(pt, result, proven_linear_rigids, depth + 1)
+                || errs
+                    .into_iter()
+                    .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            default_is_linear_tid_rec(pt, result, proven_linear_rigids, depth + 1)
+                || error_row_term_is_linear_tid(pt, errors, proven_linear_rigids, depth + 1)
+        }
+        TermData::Nominal { decl, args } => {
+            if let Some(linear_trait) = fcu.protocols.linear_trait {
+                if fcu
+                    .find_matching_trait_impl(linear_trait, ty, &[], proven_linear_rigids)
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+            let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let raw_fields: SmallVec<[TermId; 8]> = fcu
+                            .pool
+                            .extra_slice(nh.fields)
+                            .chunks_exact(2)
+                            .map(|c| TermId(c[1]))
+                            .collect();
+                        for raw_ft in raw_fields {
+                            let fty = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if default_is_linear_tid_rec(pt, fty, proven_linear_rigids, depth + 1) {
+                                return true;
+                            }
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        let mut raw_fields: SmallVec<[TermId; 8]> = SmallVec::new();
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    raw_fields.push(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                }
+                            }
+                        }
+                        for raw_ft in raw_fields {
+                            let fty = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if default_is_linear_tid_rec(pt, fty, proven_linear_rigids, depth + 1) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                match fcu.pool.view(args[0]) {
+                    TermData::ValTuple(elems) => {
+                        let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+                        return es.into_iter().any(|e| {
+                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
+                        });
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
+                        return ps.into_iter().any(|e| {
+                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
+                        });
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
+                        return fs.into_iter().any(|e| {
+                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let as_: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+            as_.into_iter()
+                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
         }
         _ => false,
     }
@@ -1144,58 +1552,92 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
 
 /// Default `needs_drop` classification over `SemanticPool` + `Fcu::impl_index`.
 pub fn default_needs_drop_type(fcu: &Fcu, ty: TermId) -> bool {
-    default_needs_drop_rec(fcu, ty, 0)
+    default_needs_drop_rec(fcu, ty, None, 0)
 }
 
-fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+/// Full-substitution `needs_drop` classification using `PerThread::tid` so arbitrary nested
+/// generic wrapper fields (`BinaryHeap<T>`, `HoldOpt<MutexGuard<T>>`, `GenHolder<Vec<T, A, a>>`,
+/// `BoxWrap<T>`, `Outer<Mid<T>>`) instantiate recursively before `Drop` lookup (Issue 0157).
+pub fn default_needs_drop_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> bool {
+    default_needs_drop_tid_rec(pt, ty, 0)
+}
+
+fn error_row_term_needs_drop(
+    fcu: &Fcu,
+    errors: TermId,
+    env: Option<&BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
+    let (errors, env) = resolve_bound_in_env(fcu, errors, env);
+    match fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .any(|&p| error_row_term_needs_drop(fcu, p, env, depth + 1)),
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => fields
+            .iter()
+            .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
+        _ => true,
+    }
+}
+
+fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
     if depth > 32 {
         return true;
     }
-    if default_is_copy_rec(fcu, ty, depth) {
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    if default_is_copy_rec(fcu, ty, env, depth) {
         return false;
     }
     match fcu.pool.view(ty) {
         TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
         TermData::Primitive(_) | TermData::Pointer(_) => false,
-        TermData::Optional(inner) => default_needs_drop_rec(fcu, inner, depth + 1),
+        TermData::Optional(inner) => default_needs_drop_rec(fcu, inner, env, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+            .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
         TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, fty)| default_needs_drop_rec(fcu, fty, depth + 1)),
+            .any(|&(_, fty)| default_needs_drop_rec(fcu, fty, env, depth + 1)),
         TermData::ErrorResult { errors, result } => {
-            default_needs_drop_rec(fcu, result, depth + 1)
+            default_needs_drop_rec(fcu, result, env, depth + 1)
                 || errors
                     .iter()
-                    .any(|&e| default_needs_drop_rec(fcu, e, depth + 1))
+                    .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            default_needs_drop_rec(fcu, result, env, depth + 1)
+                || error_row_term_needs_drop(fcu, errors, env, depth + 1)
         }
         TermData::Nominal { decl, args } => {
             if let Some(drop_trait) = fcu.protocols.drop_trait {
-                if fcu
-                    .find_matching_trait_impl(drop_trait, ty, &[], &[])
-                    .is_some()
-                {
+                if satisfies_trait_in_env(fcu, drop_trait, ty, env, &[], &[]) {
                     return true;
                 }
             }
             // Without an explicit `impl Drop`, a nominal struct/newtype/enum requires drop glue
             // only if at least one of its fields or variant payloads requires drop.
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let resolve_field_ty = |fty: TermId| -> TermId {
-                    match fcu.pool.view(fty) {
-                        TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(fty)
-                        }
-                        _ => fty,
-                    }
+                let child_env = if args.is_empty() {
+                    None
+                } else {
+                    Some(BoundEnv {
+                        args: &args,
+                        parent: env,
+                    })
                 };
                 match nh.kind {
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(nh.fields);
                         for pair in words.chunks_exact(2) {
-                            let fty = resolve_field_ty(TermId(pair[1]));
-                            if default_needs_drop_rec(fcu, fty, depth + 1) {
+                            let fty = TermId(pair[1]);
+                            if default_needs_drop_rec(fcu, fty, child_env.as_ref(), depth + 1) {
                                 return true;
                             }
                         }
@@ -1216,9 +1658,14 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                                     if cursor + 2 > words.len() {
                                         break;
                                     }
-                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    let fty = TermId(words[cursor + 1]);
                                     cursor += 2;
-                                    if default_needs_drop_rec(fcu, fty, depth + 1) {
+                                    if default_needs_drop_rec(
+                                        fcu,
+                                        fty,
+                                        child_env.as_ref(),
+                                        depth + 1,
+                                    ) {
                                         return true;
                                     }
                                 }
@@ -1234,15 +1681,213 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::Closure { environment, .. } => environment
             .iter()
-            .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+            .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
+        TermData::ContextualClosure { signature, context } => {
+            let (sig_res, _) = resolve_bound_in_env(fcu, signature, env);
+            if matches!(fcu.pool.view(sig_res), TermData::TraitObject { .. }) {
+                return true;
+            }
+            let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
+            match fcu.pool.view(ctx_res) {
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                    .iter()
+                    .any(|&e| default_needs_drop_rec(fcu, e, ctx_env, depth + 1)),
+                _ => false,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let head_name = fcu
+                .decls
+                .meta(head)
+                .map(|m| fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            match head_name {
+                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
+                "Array" => {
+                    let len = args
+                        .get(1)
+                        .and_then(|&t| {
+                            let (t_res, _) = resolve_bound_in_env(fcu, t, env);
+                            match fcu.pool.view(t_res) {
+                                TermData::ValInt(bi) => bi.to_u64(),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(1);
+                    len > 0
+                        && args
+                            .first()
+                            .is_some_and(|&elem| default_needs_drop_rec(fcu, elem, env, depth + 1))
+                }
+                "Tuple" => args.iter().any(|&a| {
+                    let (a_res, a_env) = resolve_bound_in_env(fcu, a, env);
+                    match fcu.pool.view(a_res) {
+                        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                            .iter()
+                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
+                        TermData::ValListConcat { parts, .. } => parts
+                            .iter()
+                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
+                        TermData::ValNominal {
+                            variant: None,
+                            fields,
+                            ..
+                        } => fields
+                            .iter()
+                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
+                        _ => default_needs_drop_rec(fcu, a_res, a_env, depth + 1),
+                    }
+                }),
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+fn error_row_term_needs_drop_tid(pt: &mut PerThread<'_>, errors: TermId, depth: u32) -> bool {
+    match pt.fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+            es.into_iter()
+                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+        }
+        TermData::ValListConcat { parts, .. } => {
+            let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
+            ps.into_iter()
+                .any(|p| error_row_term_needs_drop_tid(pt, p, depth + 1))
+        }
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => {
+            let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
+            fs.into_iter()
+                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+        }
+        _ => true,
+    }
+}
+
+fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    if default_is_copy_tid_rec(pt, ty, depth) {
+        return false;
+    }
+    let fcu = pt.fcu;
+    match fcu.pool.view(ty) {
+        TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
+        TermData::Primitive(_) | TermData::Pointer(_) => false,
+        TermData::Optional(inner) => default_needs_drop_tid_rec(pt, inner, depth + 1),
+        TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+            es.into_iter()
+                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+        }
+        TermData::Record(fields) => {
+            let fts: SmallVec<[TermId; 8]> = fields.iter().map(|&(_, ft)| ft).collect();
+            fts.into_iter()
+                .any(|ft| default_needs_drop_tid_rec(pt, ft, depth + 1))
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
+            default_needs_drop_tid_rec(pt, result, depth + 1)
+                || errs
+                    .into_iter()
+                    .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            default_needs_drop_tid_rec(pt, result, depth + 1)
+                || error_row_term_needs_drop_tid(pt, errors, depth + 1)
+        }
+        TermData::Nominal { decl, args } => {
+            if let Some(drop_trait) = fcu.protocols.drop_trait {
+                if fcu
+                    .find_matching_trait_impl(drop_trait, ty, &[], &[])
+                    .is_some()
+                {
+                    return true;
+                }
+            }
+            let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let raw_fields: SmallVec<[TermId; 8]> = fcu
+                            .pool
+                            .extra_slice(nh.fields)
+                            .chunks_exact(2)
+                            .map(|c| TermId(c[1]))
+                            .collect();
+                        for raw_ft in raw_fields {
+                            let fty = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if default_needs_drop_tid_rec(pt, fty, depth + 1) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        let mut raw_fields: SmallVec<[TermId; 8]> = SmallVec::new();
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    raw_fields.push(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                }
+                            }
+                        }
+                        for raw_ft in raw_fields {
+                            let fty = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if default_needs_drop_tid_rec(pt, fty, depth + 1) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        TermData::Closure { environment, .. } => {
+            let env_es: SmallVec<[TermId; 8]> = environment.iter().copied().collect();
+            env_es
+                .into_iter()
+                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+        }
         TermData::ContextualClosure { signature, context } => {
             if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
                 return true;
             }
             match fcu.pool.view(context) {
-                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
-                    .iter()
-                    .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                    let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+                    es.into_iter()
+                        .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+                }
                 _ => false,
             }
         }
@@ -1262,27 +1907,34 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                             _ => None,
                         })
                         .unwrap_or(1);
-                    len > 0
-                        && args
-                            .first()
-                            .is_some_and(|&elem| default_needs_drop_rec(fcu, elem, depth + 1))
+                    let elem = args.first().copied();
+                    len > 0 && elem.is_some_and(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
                 }
-                "Tuple" => args.iter().any(|&a| match fcu.pool.view(a) {
-                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
-                        .iter()
-                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
-                    TermData::ValListConcat { parts, .. } => parts
-                        .iter()
-                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
-                    TermData::ValNominal {
-                        variant: None,
-                        fields,
-                        ..
-                    } => fields
-                        .iter()
-                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
-                    _ => default_needs_drop_rec(fcu, a, depth + 1),
-                }),
+                "Tuple" => {
+                    let as_: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+                    as_.into_iter().any(|a| match pt.fcu.pool.view(a) {
+                        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
+                            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
+                            es.into_iter()
+                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+                        }
+                        TermData::ValListConcat { parts, .. } => {
+                            let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
+                            ps.into_iter()
+                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+                        }
+                        TermData::ValNominal {
+                            variant: None,
+                            fields,
+                            ..
+                        } => {
+                            let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
+                            fs.into_iter()
+                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
+                        }
+                        _ => default_needs_drop_tid_rec(pt, a, depth + 1),
+                    })
+                }
                 _ => false,
             }
         }

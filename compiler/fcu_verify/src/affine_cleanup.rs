@@ -5133,16 +5133,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if direct_linear && (0..field_count).any(|i| !moved_fields.contains(&(i as u32))) {
                     return true;
                 }
+                let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
                 for i in 0..field_count {
                     if moved_fields.contains(&(i as u32)) {
                         continue;
                     }
                     let raw_ft = TermId(fw[i * 2 + 1]);
-                    let ft = match fcu.pool.view(raw_ft) {
-                        semantic_pool::TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(raw_ft)
-                        }
-                        _ => raw_ft,
+                    let ft = if arg_vec.is_empty() {
+                        raw_ft
+                    } else {
+                        semantic_pool::subst_term(&fcu.pool, self.pt.tid, raw_ft, 0, &arg_vec)
                     };
                     if is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0) {
                         return true;
@@ -5617,12 +5617,18 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let nh = fcu.decls.nominals.get(decl.0)?;
                 let fw = fcu.pool.extra_slice(nh.fields);
                 let raw_ft = TermId(*fw.get(idx * 2 + 1)?);
-                Some(match fcu.pool.view(raw_ft) {
-                    semantic_pool::TermData::Bound { index, .. } => {
-                        args.get(index as usize).copied().unwrap_or(raw_ft)
-                    }
-                    _ => raw_ft,
-                })
+                if args.is_empty() {
+                    Some(raw_ft)
+                } else {
+                    let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
+                    Some(semantic_pool::subst_term(
+                        &fcu.pool,
+                        self.pt.tid,
+                        raw_ft,
+                        0,
+                        &arg_vec,
+                    ))
+                }
             }
             _ => None,
         }
@@ -6441,50 +6447,80 @@ fn collect_linear_rigids_from_capabilities(
 }
 
 fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], depth: u32) -> bool {
-    if depth > 12 {
+    is_linear_with_proven_rigids_env(fcu, ty, proven, None, depth)
+}
+
+fn is_linear_with_proven_rigids_env(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    proven: &[TermId],
+    env: Option<&crate::provider::BoundEnv<'_>>,
+    depth: u32,
+) -> bool {
+    if depth > 24 {
         return false;
     }
+    let (ty, env) = crate::provider::resolve_bound_in_env(fcu, ty, env);
     if proven.contains(&ty) {
         return true;
     }
-    if crate::provider::default_is_linear_type(fcu, ty) {
+    if env.is_none() && crate::provider::default_is_linear_type(fcu, ty) {
         return true;
     }
     match fcu.pool.view(ty) {
         semantic_pool::TermData::Optional(inner) => {
-            is_linear_with_proven_rigids(fcu, inner, proven, depth + 1)
+            is_linear_with_proven_rigids_env(fcu, inner, proven, env, depth + 1)
         }
         semantic_pool::TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1)),
+            .any(|&e| is_linear_with_proven_rigids_env(fcu, e, proven, env, depth + 1)),
         semantic_pool::TermData::Record(fields) => fields
             .iter()
-            .any(|&(_, ft)| is_linear_with_proven_rigids(fcu, ft, proven, depth + 1)),
+            .any(|&(_, ft)| is_linear_with_proven_rigids_env(fcu, ft, proven, env, depth + 1)),
         semantic_pool::TermData::ErrorResult { errors, result } => {
-            is_linear_with_proven_rigids(fcu, result, proven, depth + 1)
+            is_linear_with_proven_rigids_env(fcu, result, proven, env, depth + 1)
                 || errors
                     .iter()
-                    .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1))
+                    .any(|&e| is_linear_with_proven_rigids_env(fcu, e, proven, env, depth + 1))
         }
-        semantic_pool::TermData::DeferredErrorResult { result, .. } => {
-            is_linear_with_proven_rigids(fcu, result, proven, depth + 1)
+        semantic_pool::TermData::DeferredErrorResult { errors, result } => {
+            is_linear_with_proven_rigids_env(fcu, result, proven, env, depth + 1) || {
+                let (e_res, e_env) = crate::provider::resolve_bound_in_env(fcu, errors, env);
+                match fcu.pool.view(e_res) {
+                    semantic_pool::TermData::ValTuple(elems)
+                    | semantic_pool::TermData::Tuple(elems) => elems.iter().any(|&e| {
+                        is_linear_with_proven_rigids_env(fcu, e, proven, e_env, depth + 1)
+                    }),
+                    semantic_pool::TermData::ValListConcat { parts, .. } => {
+                        parts.iter().any(|&e| {
+                            is_linear_with_proven_rigids_env(fcu, e, proven, e_env, depth + 1)
+                        })
+                    }
+                    semantic_pool::TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => fields.iter().any(|&e| {
+                        is_linear_with_proven_rigids_env(fcu, e, proven, e_env, depth + 1)
+                    }),
+                    _ => false,
+                }
+            }
         }
         semantic_pool::TermData::Nominal { decl, args } => {
-            if fcu
-                .protocols
-                .linear_trait
-                .is_some_and(|lt| fcu.find_matching_trait_impl(lt, ty, &[], proven).is_some())
-            {
+            if fcu.protocols.linear_trait.is_some_and(|lt| {
+                crate::provider::satisfies_trait_in_env(fcu, lt, ty, env, &[], proven)
+            }) {
                 return true;
             }
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let resolve_field_ty = |fty: TermId| -> TermId {
-                    match fcu.pool.view(fty) {
-                        semantic_pool::TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(fty)
-                        }
-                        _ => fty,
-                    }
+                let child_env = if args.is_empty() {
+                    None
+                } else {
+                    Some(crate::provider::BoundEnv {
+                        args: &args,
+                        parent: env,
+                    })
                 };
                 match nh.kind {
                     fcu::DeclKind::Struct
@@ -6493,10 +6529,11 @@ fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], d
                         let fw = fcu.pool.extra_slice(nh.fields);
                         let mut i = 0;
                         while i + 1 < fw.len() {
-                            if is_linear_with_proven_rigids(
+                            if is_linear_with_proven_rigids_env(
                                 fcu,
-                                resolve_field_ty(TermId(fw[i + 1])),
+                                TermId(fw[i + 1]),
                                 proven,
+                                child_env.as_ref(),
                                 depth + 1,
                             ) {
                                 return true;
@@ -6519,9 +6556,15 @@ fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], d
                                     if cursor + 2 > words.len() {
                                         break;
                                     }
-                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    let fty = TermId(words[cursor + 1]);
                                     cursor += 2;
-                                    if is_linear_with_proven_rigids(fcu, fty, proven, depth + 1) {
+                                    if is_linear_with_proven_rigids_env(
+                                        fcu,
+                                        fty,
+                                        proven,
+                                        child_env.as_ref(),
+                                        depth + 1,
+                                    ) {
                                         return true;
                                     }
                                 }
@@ -6535,14 +6578,32 @@ fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], d
         }
         semantic_pool::TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                if let semantic_pool::TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1));
+                let (arg0, arg0_env) = crate::provider::resolve_bound_in_env(fcu, args[0], env);
+                match fcu.pool.view(arg0) {
+                    semantic_pool::TermData::ValTuple(elems) => {
+                        return elems.iter().any(|&e| {
+                            is_linear_with_proven_rigids_env(fcu, e, proven, arg0_env, depth + 1)
+                        });
+                    }
+                    semantic_pool::TermData::ValListConcat { parts, .. } => {
+                        return parts.iter().any(|&e| {
+                            is_linear_with_proven_rigids_env(fcu, e, proven, arg0_env, depth + 1)
+                        });
+                    }
+                    semantic_pool::TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } => {
+                        return fields.iter().any(|&e| {
+                            is_linear_with_proven_rigids_env(fcu, e, proven, arg0_env, depth + 1)
+                        });
+                    }
+                    _ => {}
                 }
             }
             args.iter()
-                .any(|&a| is_linear_with_proven_rigids(fcu, a, proven, depth + 1))
+                .any(|&a| is_linear_with_proven_rigids_env(fcu, a, proven, env, depth + 1))
         }
         _ => false,
     }

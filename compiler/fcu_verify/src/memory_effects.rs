@@ -1264,9 +1264,12 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
     /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
     effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
-    /// Stack of full `ViewDep` sets captured/borrowed by active `EffectHandle` computations,
-    /// propagated onto `catch k: builtin.Continuation` (Issue 0043 Defect C).
-    effect_comp_dep_sets: Vec<DepSet>,
+    /// Stack of `(deps, may_have_suspended)` pairs captured/borrowed by active `EffectHandle`
+    /// computations, propagated onto `catch k: builtin.Continuation` (Issue 0043 Defect C &
+    /// Issue 0155). Once `may_have_suspended` becomes `true`, any subsequent read or write of an
+    /// outer stack local records that local's `ResourceNodeId` because the outlined continuation
+    /// accesses outer locals via raw pointers into the enclosing function's stack frame.
+    effect_comp_dep_sets: Vec<(DepSet, bool)>,
     /// Stack of active `async` `EffectHandle` structured concurrency scopes:
     /// `(handled_async_ops, pinned_request_arg_deps)`. Unawaited `async effect` requests pin
     /// their argument dependencies until the enclosing handler scope drains (Issue 0049 Defect A).
@@ -1799,8 +1802,49 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if self.effect_comp_dep_sets.is_empty() || deps.is_empty() {
             return;
         }
-        for set in &mut self.effect_comp_dep_sets {
+        for (set, _) in &mut self.effect_comp_dep_sets {
             union_deps(set, deps);
+        }
+    }
+
+    fn mark_comp_may_suspend(&mut self) {
+        for (_, suspended) in &mut self.effect_comp_dep_sets {
+            *suspended = true;
+        }
+    }
+
+    /// Issue 0155: after a `Capturing` `EffectHandle` computation may have suspended, any
+    /// direct read or mutation of an outer local accesses the enclosing function's stack slot
+    /// through `env_frame`. Record a `DepStrength::Alive` dependency on `local_nodes[local]`
+    /// so returning or outliving that stack frame via `catch k: builtin.Continuation` is
+    /// rejected with `E7306` / `E7302`.
+    fn record_comp_local_node(&mut self, state: &TwoGraphState, local: LocalIdx, expr: ExprId) {
+        if self.effect_comp_dep_sets.is_empty()
+            || !self.effect_comp_dep_sets.iter().any(|(_, s)| *s)
+        {
+            return;
+        }
+        let Some(&nid) = state.local_nodes.get(local.index()) else {
+            return;
+        };
+        let Some(node) = state.nodes.get(nid.0 as usize) else {
+            return;
+        };
+        let dep = ViewDep {
+            node: nid,
+            generation: node.generation,
+            interior_generation: None,
+            rebind_generation: None,
+            layout_epoch: node.layout_epoch,
+            field: FootprintEntry::WHOLE_SLOT,
+            strength: DepStrength::Alive,
+            origin_expr: expr,
+            indirect_deref: false,
+        };
+        for (set, suspended) in &mut self.effect_comp_dep_sets {
+            if *suspended {
+                insert_dep(set, dep.clone());
+            }
         }
     }
 
@@ -3368,6 +3412,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             // ── Locals ──────────────────────────────────────────────────────
             ExprView::Local(local) => {
+                self.record_comp_local_node(state, local, expr);
                 let deps = state
                     .local_deps
                     .get(local.index())
@@ -3518,6 +3563,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::AssignLocal { root, value } => {
                 let val_deps = self.eval_expr(state, value);
+                self.record_comp_local_node(state, root, expr);
                 if !state.diverged {
                     state.clear_path_fact(root);
                     // Whole-enum overwrite invalidates all prior `LayoutStable` payload views AND
@@ -3599,6 +3645,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::AssignPlace { place, value } => {
                 let val_deps = self.eval_expr(state, value);
+                self.record_comp_local_node(state, place.root, expr);
                 if !state.diverged {
                     self.check_scheduled_drops_at_expr(state, expr);
                     self.check_no_borrowing_callable_escape(
@@ -3655,12 +3702,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     then_state.set_path_fact(cond_local, cond_val);
                     else_state.set_path_fact(cond_local, !cond_val);
                 }
+                let pre_comp_susp: SmallVec<[bool; 4]> =
+                    self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
                 let then_deps = self.eval_expr(&mut then_state, then_branch);
+                let then_comp_susp: SmallVec<[bool; 4]> =
+                    self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
+                for ((_, s), &p) in self
+                    .effect_comp_dep_sets
+                    .iter_mut()
+                    .zip(pre_comp_susp.iter())
+                {
+                    *s = p;
+                }
                 let else_deps = if else_branch.is_some() {
                     self.eval_expr(&mut else_state, else_branch)
                 } else {
                     DepSet::new()
                 };
+                for ((_, s), &t) in self
+                    .effect_comp_dep_sets
+                    .iter_mut()
+                    .zip(then_comp_susp.iter())
+                {
+                    *s |= t;
+                }
                 match (then_state.diverged, else_state.diverged) {
                     (true, true) => {
                         state.diverged = true;
@@ -3722,9 +3787,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 } else {
                     None
                 };
+                let pre_match_susp: SmallVec<[bool; 4]> =
+                    self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
+                let mut any_arm_susp = pre_match_susp.clone();
                 for arm in arms {
                     if fallthrough_state.diverged {
                         break;
+                    }
+                    for ((_, s), &p) in self
+                        .effect_comp_dep_sets
+                        .iter_mut()
+                        .zip(pre_match_susp.iter())
+                    {
+                        *s = p;
                     }
                     let has_pat_expr = pattern_has_embedded_expr(self.body, arm.pattern);
                     let pat_irrefutable =
@@ -3776,6 +3851,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         slot.clear();
                     }
                     let arm_deps = self.eval_expr(&mut arm_state, arm.body);
+                    for (acc, &(_, s)) in any_arm_susp
+                        .iter_mut()
+                        .zip(self.effect_comp_dep_sets.iter())
+                    {
+                        *acc |= s;
+                    }
                     self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
                     if !arm_state.diverged {
                         let valid_flags = snapshot_dep_validity(&arm_state, &arm_deps);
@@ -3788,6 +3869,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
 
+                for ((_, s), &acc) in self
+                    .effect_comp_dep_sets
+                    .iter_mut()
+                    .zip(any_arm_susp.iter())
+                {
+                    *s = acc;
+                }
                 let mut merged_deps = DepSet::new();
                 if let Some(s) = merged_state {
                     *state = s;
@@ -4603,7 +4691,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     env_deps.push(ed);
                 }
-                self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &env_deps)
+                let call_deps =
+                    self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &env_deps);
+                self.mark_comp_may_suspend();
+                call_deps
             }
 
             ExprView::CallSimple { callee, arguments } => {
@@ -4613,7 +4704,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     arg_exprs.push(arg);
                     arg_deps.push(self.eval_expr(state, arg));
                 }
-                self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &[])
+                let call_deps = self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &[]);
+                self.mark_comp_may_suspend();
+                call_deps
             }
 
             ExprView::DynCall {
@@ -4655,6 +4748,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     arg_deps.push(adeps);
                 }
+                self.mark_comp_may_suspend();
                 let member_meta = self.provider.resolve_meta(self.pt.fcu, member);
                 let member_sig = self.provider.resolve_decl_sig(self.pt, member);
                 let member_is_pure = member_meta
@@ -5320,6 +5414,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if !arg_deps.is_empty() {
                     self.record_comp_deps(&arg_deps);
                 }
+                self.mark_comp_may_suspend();
                 if !self
                     .output
                     .observed_effects
@@ -5918,7 +6013,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let pre_comp_state = state.clone();
                 self.active_handler_frames.push(frame_nid);
                 self.effect_comp_borrowed.push(FxHashSet::default());
-                self.effect_comp_dep_sets.push(DepSet::new());
+                self.effect_comp_dep_sets.push((DepSet::new(), false));
                 let mut res = self.eval_expr(state, computation);
                 let comp_diverged = state.diverged;
                 if comp_diverged {
@@ -5926,7 +6021,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 self.active_handler_frames.pop();
                 let comp_borrowed = self.effect_comp_borrowed.pop().unwrap_or_default();
-                let raw_comp_deps = self.effect_comp_dep_sets.pop().unwrap_or_default();
+                let (raw_comp_deps, _) = self.effect_comp_dep_sets.pop().unwrap_or_default();
+                self.mark_comp_may_suspend();
                 if pushed_async_scope && let Some((_, pinned_deps)) = self.active_async_scopes.pop()
                 {
                     // Issue 0049 Defect A: every unawaited `async effect` task drains here at
@@ -5946,10 +6042,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // a `Capturing` handler arm catches the effect and returns normally!
                 if has_capturing {
                     let mut comp_deps = DepSet::new();
+                    let param_and_env = self.body.header.param_count as usize
+                        + self.body.header.env_param_count as usize;
                     for dep in &raw_comp_deps {
-                        if dep.node.0 < pre_comp_node_count {
-                            insert_dep(&mut comp_deps, dep.clone());
+                        if dep.node.0 >= pre_comp_node_count {
+                            continue;
                         }
+                        // Issue 0155: `TwoGraphState::new` pre-allocates `local_nodes` for ALL
+                        // `body.locals` (both outer locals AND locals declared inside
+                        // `computation`). Only attach `ResourceOrigin::Local(loc)` when `loc`
+                        // genuinely belongs to an enclosing scope (parameter/env or already in
+                        // `pre_comp_state.scopes`), never for locals declared inside `computation`.
+                        if let Some(ResourceOrigin::Local(loc)) =
+                            state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+                        {
+                            let is_outer = loc.index() < param_and_env
+                                || pre_comp_state
+                                    .scopes
+                                    .iter()
+                                    .any(|frame| frame.contains(&loc));
+                            if !is_outer {
+                                continue;
+                            }
+                        }
+                        insert_dep(&mut comp_deps, dep.clone());
                     }
                     for &enclosing_nid in &self.active_handler_frames {
                         insert_dep(
@@ -6313,7 +6429,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     &mut self.active_closure_param_nodes,
                     closure_param_nodes.iter().copied().collect(),
                 );
+                let prev_comp_susp: SmallVec<[bool; 4]> =
+                    self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
+                self.mark_comp_may_suspend();
                 let clos_ret_deps = self.eval_expr(&mut closure_state, body);
+                for ((_, s), &p) in self
+                    .effect_comp_dep_sets
+                    .iter_mut()
+                    .zip(prev_comp_susp.iter())
+                {
+                    *s = p;
+                }
                 if !closure_state.diverged {
                     self.check_no_borrowing_callable_escape(
                         &closure_state,
@@ -6606,13 +6732,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 DepSet::new()
             }
 
-            ExprView::BitAssign { value, .. } => {
+            ExprView::BitAssign { place, value, .. } => {
                 self.eval_expr(state, value);
+                self.record_comp_local_node(state, place.root, expr);
                 DepSet::new()
             }
 
-            ExprView::BitUpdate { value, .. } => {
+            ExprView::BitUpdate { place, value, .. } => {
                 self.eval_expr(state, value);
+                self.record_comp_local_node(state, place.root, expr);
                 DepSet::new()
             }
 

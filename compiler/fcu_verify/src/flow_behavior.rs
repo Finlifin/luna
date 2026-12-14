@@ -2827,13 +2827,18 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
             ExprView::DynCall {
                 receiver,
+                member,
                 arguments,
                 ..
             } => {
                 self.walk_expr(env, receiver);
+                let mut arg_exprs: SmallVec<[ExprId; 8]> = SmallVec::new();
+                arg_exprs.push(receiver);
                 for arg in arguments.iter() {
                     self.walk_expr(env, arg.value);
+                    arg_exprs.push(arg.value);
                 }
+                self.check_callee_preconditions(env, expr, member, &arg_exprs);
                 self.havoc_address_taken(env);
                 self.havoc_active_handler_locals(env);
                 WalkResult {
@@ -3617,11 +3622,15 @@ pub fn verify_flow_and_certify_summary(
 
     // Check postconditions (`ensures`) across EVERY reachable return path, binding any
     // named return-value local (`-> result: T`) to each return path's abstract value.
-    let postconds: Vec<ExprId> = body
-        .contracts
-        .postconditions_slice(body.extra)
-        .iter()
-        .collect();
+    // Skip bodyless contract-only declarations (`body.root.is_none()`, e.g. abstract trait methods).
+    let postconds: Vec<ExprId> = if body.root.is_some() {
+        body.contracts
+            .postconditions_slice(body.extra)
+            .iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     for post in postconds {
         checker.walk_expr(&mut env, post);
 
@@ -3703,14 +3712,16 @@ pub fn verify_flow_and_certify_summary(
             .as_ref()
             .is_some_and(|ms| prove_measures_well_founded(&entry_env_for_dec, ms))
     };
-    for dec in dec_clauses {
-        checker.walk_expr(&mut env, dec);
-        if !self_dec_proven && safety_level == SafetyLevel::Verified {
-            checker.emit_error(
-                dec,
-                diag_code::UNPROVEN_PREDICATE,
-                "verified function `decreases` termination clause cannot be statically proven",
-            );
+    if body.root.is_some() {
+        for dec in dec_clauses {
+            checker.walk_expr(&mut env, dec);
+            if !self_dec_proven && safety_level == SafetyLevel::Verified {
+                checker.emit_error(
+                    dec,
+                    diag_code::UNPROVEN_PREDICATE,
+                    "verified function `decreases` termination clause cannot be statically proven",
+                );
+            }
         }
     }
 

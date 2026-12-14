@@ -931,7 +931,7 @@ impl FcuElabExecutor {
             }
             OwnedItemKind::Case(s, b) => (s, *b),
             OwnedItemKind::FnDeclaration(fn_sig) => {
-                return self.elaborate_case_arm_fn_declaration_body(
+                let case_handle = self.elaborate_case_arm_fn_declaration_body(
                     pt,
                     decl,
                     unit,
@@ -940,12 +940,35 @@ impl FcuElabExecutor {
                     fn_sig,
                     meta.as_ref(),
                     sig_data,
-                );
+                )?;
+                if case_handle != BodyIrHandle::NONE.0 {
+                    return Ok(case_handle);
+                }
+                let has_contract_pred = fn_sig.clause_constraints.iter().any(|c| {
+                    matches!(
+                        c.kind,
+                        OwnedClauseConstraintKind::Requires(_)
+                            | OwnedClauseConstraintKind::Ensures(_)
+                            | OwnedClauseConstraintKind::Decreases(_)
+                    )
+                });
+                if fn_sig.modifiers.is_spec || !has_contract_pred {
+                    return Ok(BodyIrHandle::NONE.0);
+                }
+                (fn_sig, crate::hir_repr::OwnedBodyId::NONE)
             }
             _ => return Ok(BodyIrHandle::NONE.0),
         };
 
-        if body_id.is_none() {
+        let has_contract_pred = fn_sig.clause_constraints.iter().any(|c| {
+            matches!(
+                c.kind,
+                OwnedClauseConstraintKind::Requires(_)
+                    | OwnedClauseConstraintKind::Ensures(_)
+                    | OwnedClauseConstraintKind::Decreases(_)
+            )
+        });
+        if body_id.is_none() && (fn_sig.modifiers.is_spec || !has_contract_pred) {
             return Ok(BodyIrHandle::NONE.0);
         }
 
@@ -1081,12 +1104,24 @@ impl FcuElabExecutor {
         // Allocate function parameters synchronized across `LocalTable` and `BodyIrBuilder`,
         // instantiating `Bound(1, i)` clause vars (inside the opened `Function` binder) to their
         // definition-side `Rigid` terms.
-        let owned_body = file.body(body_id);
+        let param_entries: smallvec::SmallVec<[(&str, u32); 8]> = if body_id.is_none() {
+            fn_sig
+                .params
+                .iter()
+                .map(|fp| (fp.name.as_str(), fp.local_id))
+                .collect()
+        } else {
+            file.body(body_id)
+                .params
+                .iter()
+                .map(|bp| (bp.name.as_str(), bp.local_id))
+                .collect()
+        };
         // For free `comptime fn`s whose inputs are clause parameters (e.g. `pub comptime fn SoaTuple() -> Type where ...Ts: meta.List<Type>`),
         // expose each clause parameter as a `BodyIr` `Param` local so `ComptimeVm` binds call arguments directly.
         if phase == FunctionPhase::Comptime
             && parent_clauses.is_empty()
-            && owned_body.params.is_empty()
+            && param_entries.is_empty()
             && !fn_sig.clause_params.is_empty()
         {
             for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
@@ -1109,9 +1144,9 @@ impl FcuElabExecutor {
             }
         }
         let mut dep_param_rigids: smallvec::SmallVec<[TermId; 8]> =
-            smallvec::SmallVec::with_capacity(owned_body.params.len());
+            smallvec::SmallVec::with_capacity(param_entries.len());
         let mut has_dep_rigid = false;
-        for (idx, bp) in owned_body.params.iter().enumerate() {
+        for (idx, &(param_name, param_local_id)) in param_entries.iter().enumerate() {
             let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
             let mut pty = if rigid_terms.is_empty() {
                 raw_pty
@@ -1121,12 +1156,12 @@ impl FcuElabExecutor {
             if has_dep_rigid {
                 pty = semantic_pool::subst_term(elab.pool(), elab.tid(), pty, 0, &dep_param_rigids);
             }
-            let name_sym = elab.intern_sym(&bp.name);
+            let name_sym = elab.intern_sym(param_name);
             let is_ct_param = fn_sig.params.get(idx).is_some_and(|fp| fp.ty.is_comptime());
             let loc = elab.alloc_param(
                 TypeRef::from_closed(pty),
                 is_ct_param,
-                bp.local_id,
+                param_local_id,
                 OptSymId::some(name_sym),
             );
             if is_ct_param {
@@ -1696,9 +1731,19 @@ impl FcuElabExecutor {
             }
         }
 
-        self.elaborate_fn_contracts(&mut elab, &file, fn_sig, TypeRef::from_closed(inst_ret_ty));
+        self.elaborate_fn_contracts(
+            &mut elab,
+            &file,
+            fn_sig,
+            TypeRef::from_closed(inst_ret_ty),
+            !body_id.is_none(),
+        );
 
-        let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        let root_expr = if body_id.is_none() {
+            ExprId::NONE
+        } else {
+            elaborate_body_in_unit(self, &mut elab, &file, body_id)?
+        };
         if let Some(first_diag) = elab.had_body_error {
             elab.flush_warnings();
             return Err(ElabError::Failed(first_diag));
@@ -1708,7 +1753,17 @@ impl FcuElabExecutor {
         elab.flush_warnings();
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
 
-        let body_ir = Arc::new(elab.body.finish(root_expr));
+        let body_ir = elab.body.finish(root_expr);
+        if body_id.is_none()
+            && body_ir.contracts.preconditions.is_empty()
+            && body_ir.contracts.postconditions.is_empty()
+            && body_ir.contracts.decreases.is_empty()
+            && body_ir.contracts.outcomes.is_none()
+            && body_ir.contracts.result_reachability.is_empty()
+        {
+            return Ok(BodyIrHandle::NONE.0);
+        }
+        let body_ir = Arc::new(body_ir);
         let handle = elab.pt.fcu.body_store.insert(body_ir);
         elab.pt.fcu.decls.bodies.set(decl.0, handle);
         Ok(handle.0)
@@ -3100,7 +3155,13 @@ impl FcuElabExecutor {
         };
         elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
 
-        self.elaborate_fn_contracts(&mut elab, &file, fn_sig, TypeRef::new(inst_ret_ty, ret_env));
+        self.elaborate_fn_contracts(
+            &mut elab,
+            &file,
+            fn_sig,
+            TypeRef::new(inst_ret_ty, ret_env),
+            true,
+        );
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
         if let Some(first_diag) = elab.had_body_error {
@@ -3126,6 +3187,7 @@ impl FcuElabExecutor {
         file: &OwnedFileHir,
         fn_sig: &crate::hir_repr::OwnedFnSig,
         ret_ty: TypeRef,
+        include_outcomes: bool,
     ) {
         let prev_spec_modal = elab.modal;
         elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
@@ -3180,12 +3242,17 @@ impl FcuElabExecutor {
                     }
                 }
                 OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
+                    if include_outcomes
+                        && let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None)
+                    {
                         elab.body
                             .set_outcomes_unconditional(ir, UnitElab::to_range(c.span));
                     }
                 }
                 OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                    if !include_outcomes {
+                        continue;
+                    }
                     let mut compact = Vec::with_capacity(cases.len());
                     for oc in cases {
                         let cond = match oc.condition {

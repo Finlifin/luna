@@ -1400,12 +1400,24 @@ fn extract_type_clauses(
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Eq, l, r) => {
             let left = eval_type_expr(exec, pt, file, *l, scope)?;
             let right = eval_type_expr(exec, pt, file, *r, scope)?;
-            out.push(ClauseItem::TypeEq { left, right });
+            if left != TermId::ANY_TYPE
+                && right != TermId::ANY_TYPE
+                && pt.fcu.pool.sort(left) != Sort::Runtime
+                && pt.fcu.pool.sort(right) != Sort::Runtime
+            {
+                out.push(ClauseItem::TypeEq { left, right });
+            }
         }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Ne, l, r) => {
             let left = eval_type_expr(exec, pt, file, *l, scope)?;
             let right = eval_type_expr(exec, pt, file, *r, scope)?;
-            out.push(ClauseItem::TypeNeq { left, right });
+            if left != TermId::ANY_TYPE
+                && right != TermId::ANY_TYPE
+                && pt.fcu.pool.sort(left) != Sort::Runtime
+                && pt.fcu.pool.sort(right) != Sort::Runtime
+            {
+                out.push(ClauseItem::TypeNeq { left, right });
+            }
         }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
             extract_type_clauses(exec, pt, file, *l, scope, out)?;
@@ -1430,12 +1442,24 @@ fn extract_type_clauses(
                 OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Eq, l, r) => {
                     let left = eval_type_expr(exec, pt, file, *l, scope)?;
                     let right = eval_type_expr(exec, pt, file, *r, scope)?;
-                    out.push(ClauseItem::TypeNeq { left, right });
+                    if left != TermId::ANY_TYPE
+                        && right != TermId::ANY_TYPE
+                        && pt.fcu.pool.sort(left) != Sort::Runtime
+                        && pt.fcu.pool.sort(right) != Sort::Runtime
+                    {
+                        out.push(ClauseItem::TypeNeq { left, right });
+                    }
                 }
                 OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Ne, l, r) => {
                     let left = eval_type_expr(exec, pt, file, *l, scope)?;
                     let right = eval_type_expr(exec, pt, file, *r, scope)?;
-                    out.push(ClauseItem::TypeEq { left, right });
+                    if left != TermId::ANY_TYPE
+                        && right != TermId::ANY_TYPE
+                        && pt.fcu.pool.sort(left) != Sort::Runtime
+                        && pt.fcu.pool.sort(right) != Sort::Runtime
+                    {
+                        out.push(ClauseItem::TypeEq { left, right });
+                    }
                 }
                 _ => {
                     let pred = eval_type_expr(exec, pt, file, *inner, scope)?;
