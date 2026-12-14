@@ -87,9 +87,12 @@ pub struct PipelineId {
     raw: u64,
 }
 
-derive Clone, Copy, Eq, Debug, OptionCase for BufferId;
-derive Clone, Copy, Eq, Debug, OptionCase for TextureId;
-derive Clone, Copy, Eq, Debug, OptionCase for PipelineId;
+derive Clone, Copy, Eq, Debug for BufferId;
+unsafe derive OptionCase for BufferId;
+derive Clone, Copy, Eq, Debug for TextureId;
+unsafe derive OptionCase for TextureId;
+derive Clone, Copy, Eq, Debug for PipelineId;
+unsafe derive OptionCase for PipelineId;
 
 pure fn handle_bits(index: u32, generation: u32) -> u64 {
     let nonzero = generation.max(1u32);

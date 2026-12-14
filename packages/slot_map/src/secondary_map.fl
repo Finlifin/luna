@@ -18,7 +18,7 @@ derive Copy, Clone, Eq, Debug for SparseSlot;
 
 -- Only odd generations are live. Generation zero can encode an absent
 -- sparse entry without losing a valid dense position.
-impl OptionCase for SparseSlot {
+unsafe impl OptionCase for SparseSlot {
     fn option_case_is_some(*self) -> bool = self.generation.* != 0u32;
     unsafe fn option_case_null() -> Self = SparseSlot { generation: 0u32, dense_idx: 0u32 }
 }

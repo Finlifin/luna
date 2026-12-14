@@ -8,13 +8,13 @@ use types.{VkApiVersion, VkErr, VkInstance, VkResultRaw, vk_check}
 
 typealias PfnVkGetInstanceProcAddr =
     ^attrs.abi(.c)
-    fn(VkInstance, c.ConstPtr<c.c_char>) -> ?c.ConstPtr<c.void>;
+    fn(?VkInstance, c.ConstPtr<c.c_char>) -> ?c.ConstPtr<c.void>;
 typealias PfnVkEnumerateInstanceVersion =
     ^attrs.abi(.c)
     fn(*u32) -> VkResultRaw;
 typealias PfnVkCreateInstance =
     ^attrs.abi(.c)
-    fn(*VkInstanceCreateInfo, ?c.ConstPtr<c.void>, *VkInstance) -> VkResultRaw;
+    fn(*VkInstanceCreateInfo, ?c.ConstPtr<c.void>, *?VkInstance) -> VkResultRaw;
 typealias PfnVkDestroyInstance =
     ^attrs.abi(.c)
     fn(VkInstance, ?c.ConstPtr<c.void>) -> void;
@@ -77,12 +77,12 @@ impl VkLoader {
 
         -- vkCreateInstance reads `app_info` synchronously before this call returns.
         var create_info = VkInstanceCreateInfo.new(c.ConstPtr<VkApplicationInfo>.from_flurry_ptr(app_info.ref));
-        var instance = VkInstance.null_handle();
+        var instance: ?VkInstance = null;
         let create_fn = self.create_instance_fn.*;
         let res = create_fn(create_info.ref, null, instance.ref);
         vk_check(res)!;
-        return error VkErr.InitializationFailed while instance.is_null();
-        VkInstanceGuard { handle: instance, destroy_fn: self.destroy_instance_fn.* }
+        let handle? = instance else { return error VkErr.InitializationFailed; }
+        VkInstanceGuard { handle: handle, destroy_fn: self.destroy_instance_fn.* }
     }
 }
 
@@ -102,11 +102,7 @@ impl VkInstanceGuard {
 
 impl Drop for VkInstanceGuard {
     fn drop(*self) {
-        let h = self.handle.*;
-        if not h.is_null() {
-            self.handle.* = VkInstance.null_handle();
-            let destroy = self.destroy_fn.*;
-            destroy(h, null);
-        }
+        let destroy = self.destroy_fn.*;
+        destroy(self.handle.*, null);
     }
 }

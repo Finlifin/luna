@@ -30,10 +30,12 @@ pub struct WlDisplay {
     raw: u64,
 }
 
-derive Clone, Copy, Eq, Debug, OptionCase for WlDisplay;
+derive Clone, Copy, Eq, Debug for WlDisplay;
+unsafe derive OptionCase for WlDisplay;
 
 impl WlDisplay {
-    pub pure fn from_raw(raw: u64) -> Self {
+    pub pure fn from_raw(raw: u64) -> ?Self {
+        return null while raw == 0u64;
         WlDisplay { raw: raw }
     }
 
@@ -130,11 +132,9 @@ impl WaylandClient {
             return active;
         }
         let f = self.connect_fn.*;
-        let raw = f(0usize);
-        if raw == 0u64 {
+        let d? = WlDisplay.from_raw(f(0usize)) else {
             return error WindowErr.DisplayUnavailable;
         }
-        let d = WlDisplay.from_raw(raw);
         self.display.* = d;
         d
     }

@@ -14,7 +14,7 @@ impl Send for Idx<Tag> where Tag {}
 
 impl Sync for Idx<Tag> where Tag {}
 
-impl OptionCase for Idx<Tag> where Tag {
+unsafe impl OptionCase for Idx<Tag> where Tag {
     fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
     unsafe fn option_case_null() -> Self = Idx<Tag> { raw: u32.MAX }
 }

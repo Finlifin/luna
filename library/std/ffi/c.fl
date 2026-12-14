@@ -68,7 +68,7 @@ impl Eq for Ptr<T> where T: Type {
     }
 }
 
-impl OptionCase for Ptr<T> where T: Type {
+unsafe impl OptionCase for Ptr<T> where T: Type {
     fn option_case_is_some(*self) -> bool {
         self.raw.* != 0usize
     }
@@ -155,7 +155,7 @@ impl Eq for ConstPtr<T> where T: Type {
     }
 }
 
-impl OptionCase for ConstPtr<T> where T: Type {
+unsafe impl OptionCase for ConstPtr<T> where T: Type {
     fn option_case_is_some(*self) -> bool {
         self.raw.* != 0usize
     }

@@ -26,6 +26,8 @@ test silver_window_packed_flags_niche_and_input_resampler {
     check(Type.size_of(WaylandExtensionRegistry) == 1usize);
     check(Type.size_of(?WindowId) == 4usize);
     check(Type.size_of(?WlDisplay) == 8usize);
+    check(WlDisplay.from_raw(0u64) matches null);
+    check(WlDisplay.from_raw(1u64) matches _?);
 
     -- 1000Hz pointer resampling to exact VSync timestamp
     var resampler = InputResampler.new();

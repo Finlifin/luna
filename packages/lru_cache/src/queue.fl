@@ -10,7 +10,7 @@ struct NodeId {
 
 derive Copy, Clone, Eq for NodeId;
 
-impl OptionCase for NodeId {
+unsafe impl OptionCase for NodeId {
     fn option_case_is_some(*self) -> bool = self.index.* != usize.MAX;
     unsafe fn option_case_null() -> Self = NodeId { index: usize.MAX }
 }

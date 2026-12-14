@@ -4026,7 +4026,7 @@ struct Handle {
 
 derive Clone, Copy, Eq for Handle;
 
-impl OptionCase for Handle {
+unsafe impl OptionCase for Handle {
     fn option_case_is_some(*self) -> bool {
         self.id.* != 0xFFFF_FFFFu32
     }
@@ -4041,7 +4041,8 @@ struct StrId {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, OptionCase for StrId;
+derive Clone, Copy, Eq for StrId;
+unsafe derive OptionCase for StrId;
 
 -- 3. Abstract `case` member declaration inside a `trait` body
 trait TaggedView {
@@ -4940,7 +4941,7 @@ struct Handle {
     raw: u32,
 }
 
-impl OptionCase for Handle {
+unsafe impl OptionCase for Handle {
     fn option_case_is_some(*self) -> bool {
         self.raw.* != 0xFFFF_FFFFu32
     }
@@ -5331,4 +5332,48 @@ pub fn main() -> i32 {
         ir.contains("{ i8, [1 x i64] }"),
         "expected PayU64 to use `{{ i8, [1 x i64] }}` in LLVM IR"
     );
+}
+
+#[test]
+fn option_case_requires_explicit_unsafe_evidence() {
+    let template = r#"
+struct Id { raw: u32 }
+unsafe impl OptionCase for Id {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u32 }
+    unsafe fn option_case_null() -> Self { Id { raw: 0u32 } }
+}
+fn main() -> bool { let n: ?Id = null; n matches null }
+"#;
+    assert_rejects_semantic(
+        "option_case_safe_impl",
+        &template.replace("unsafe impl", "impl"),
+        &["requires `unsafe impl`"],
+    );
+    assert_rejects_semantic(
+        "option_case_safe_null",
+        &template.replace("unsafe fn", "fn"),
+        &["unsafe fn` boundary"],
+    );
+}
+
+#[test]
+fn option_case_external_handles() {
+    for name in ["vk_kit", "silver_window"] {
+        let case = TempCase::new(name);
+        let entry = repo_root().join("packages").join(name).join("src/lib.fl");
+        let report = luna::fcu_driver::test_path_fcu(
+            &entry,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            &case.root,
+            FcuBuildOptions {
+                jobs: 2,
+                include_dev_dependencies: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(report.failed_tests, 0, "{name}: {:?}", report.cases);
+        assert!(report.passed_tests > 0, "{name}");
+    }
 }

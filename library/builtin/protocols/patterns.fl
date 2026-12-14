@@ -360,11 +360,11 @@ pub trait StableVariantPatternView :- VariantPatternView {}
     elide its discriminant tag and match C ABI nullable layout (e.g. `?c.Ptr<T>`,
     `?c.ConstPtr<T>`, `?NonNull<T>`).
 
-    Once abstract `case some(...)` declarations are supported inside `trait`
-    bodies (see `issues/0010`), `OptionCase` will also expose `case some`
-    directly as a required trait case member.
+    Every valid Self must test present. The sentinel must test
+    absent and may only inhabit optional storage. Inspection must be pure,
+    deterministic and valid for both representations, including during Drop.
 -}
-pub trait OptionCase {
+pub unsafe trait OptionCase {
     fn option_case_is_some(*self) -> bool;
     unsafe fn option_case_null() -> Self;
 }
