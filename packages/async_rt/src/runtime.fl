@@ -1350,8 +1350,8 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                 if slot.has_cont.* {
                     slot.has_cont.* = false;
                     let k = unsafe { slot.cont.assume_init_read() }
-                    let resumer = state.resume_on_pool.*;
-                    let outcome = resumer(state.pool_ptr.*, k)#;
+                    var out_buf = StepOutcome.done;
+                    let _ = unsafe { k.resume_raw(0, out_buf.ref.addr()) }
                     anc_opt match {
                         _? => {
                             let _ = unsafe { ev_swap_ancestor(prev_anc) }
@@ -1359,7 +1359,14 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                         null => {},
                     }
                     state.current_task.* = prev_cur;
-                    handle_step_outcome(state, tid, outcome);
+                    task_slot_ptr_checked(state, tid) match {
+                        s_after? => {
+                            if s_after.state.* == TASK_STATE_RUNNING {
+                                handle_step_outcome(state, tid, StepOutcome.done);
+                            }
+                        },
+                        null => {},
+                    }
                 } else {
                     let entry_fn = slot.entry_fn.*;
                     let ctx_arg = slot.ctx_arg.*;

@@ -2771,6 +2771,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_cond_br(cur_nn, check_owner_bb, no_cont_bb);
 
         self.sink.position_at_end(check_owner_bb);
+        let cur_n_p = self.cont_field(cur, F_OWN_COUNT, "cur_n_p");
+        let cur_n = self
+            .sink
+            .build_load_aligned(self.t.i64_ty, cur_n_p, 8, "cur_n");
+        let cur_is_raw = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, cur_n, zero64, "cur_is_raw");
+        let check_owns_bb = self.sink.append_block(f, "check_owns");
+        self.sink
+            .build_cond_br(cur_is_raw, save_bb, check_owns_bb);
+
+        self.sink.position_at_end(check_owns_bb);
         let owns = self.sink.build_call(
             self.fns.owns_handler,
             &[cur, handler_fn, handler_env],
@@ -3738,6 +3750,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_load_aligned(self.t.ptr_ty, root_slot, 8, "root");
         let st_run = self.sink.const_int(self.t.i32_ty, STATUS_RUNNING, false);
         self.sink.build_store_aligned(st_run, status_p, 4);
+        // An escaped continuation resumed via `resume_raw` has left its original
+        // handler stack frame, so its old `F_OWN_HANDLERS` slice is no longer live.
+        // Mark it as a raw-resumed boundary (`own_count = 0`) so any unhandled
+        // capturing effect suspends directly back to this `resume_raw` dispatch loop.
+        let oh_p = self.cont_field(cont, F_OWN_HANDLERS, "oh_p");
+        self.sink.build_store_aligned(null_p, oh_p, 8);
+        let oc_p = self.cont_field(cont, F_OWN_COUNT, "oc_p");
+        self.sink.build_store_aligned(zero64, oc_p, 8);
         let _ = self
             .sink
             .build_call(self.fns.rebind_cont, &[cont, root], self.t.void_ty, "");
