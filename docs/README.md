@@ -190,6 +190,8 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 |------|------|
 | [BitVec 代数与程序合成](program-synthesis/bitvec-algebra.md) | 定宽值、切片与回写、转换、基准降码与等价优化 |
 | [匹配自动机与位向量合成](program-synthesis/matching-automata.md) | 从有序匹配推导首事件、有限窗口与块扫描，分析机械优化和后验搜索的边界 |
+| [Tensor 代数与静态融合合成](program-synthesis/tensor-algebra.md) | 静态形状代数、张量 IR、已验证融合重写律（TF-R1..TF-R7）、收缩代价模型与 `Unknown` 回退 |
+| [Combinator 代数与流融合合成](program-synthesis/combinator-algebra.md) | 推送式 `#emit_item` 与 CMTT 流融合、组合子重写律（CF-R1..CF-R6）、资源守恒与 `Unknown` 回退 |
 
 ## 代码风格与工程实践
 

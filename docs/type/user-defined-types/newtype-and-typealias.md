@@ -350,20 +350,24 @@ fn use(value:Wrapped(false)) -> bool {
 
 
 ```flurry
-newtype Flags<a:bool,b:bool> = bool;
+newtype Flags<a: bool, b: bool> = bool;
 
-comptime fn packet(pointer:*bool) -> Tuple<bool, bool> {
-    pointer.* = not pointer.*;
-    (pointer.*,not pointer.*)
+struct FlagState { value: bool }
+
+impl FlagState {
+    comptime fn packet(self) -> Tuple<bool, bool> {
+        self.value = not self.value;
+        (self.value, not self.value)
+    }
 }
 
 comptime fn Selected() -> Type {
-    var flag=false;
-    Flags<...packet(flag.ref)>
+    var flag = FlagState { value: false };
+    Flags<...flag.packet()>
 }
 ```
 
-`Selected()` 返回 `Flags<true,false>`；展开不会重复调用 `packet`。包宽度不匹配、字段值域不匹配和非 tuple 展开均被拒绝。
+`Selected()` 返回 `Flags<true, false>`；展开不会重复调用 `packet`，且通过 comptime `self` 值引用就地更新 `flag` 而无需指针。包宽度不匹配、字段值域不匹配和非 tuple 展开均被拒绝。
 
 
 ```flurry

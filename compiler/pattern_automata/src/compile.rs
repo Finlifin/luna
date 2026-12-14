@@ -7,12 +7,13 @@ use crate::bitvec::{
 };
 use crate::decision::{
     Binding, DagBuilder, DagNode, DecisionDag, LenInterval, NodeId, Place, PlaceStep, SwitchKind,
-    coalesce_bit_cases, coalesce_char_cases, coalesce_int_cases, coalesce_len_cases,
+    coalesce_bit_cases, coalesce_char_cases, coalesce_float_cases, coalesce_int_cases,
+    coalesce_len_cases,
 };
 use crate::pattern::{
-    CharInterval, CompileBudget, CompileError, EnumType, ErrorRowType, ErrorTag, IntInterval,
-    IntLit, IntType, MatchArm, Pattern, PatternMatrix, RangeBound, TypeDesc, VariantPayloadPattern,
-    VariantPayloadType, VariantTag,
+    CharInterval, CompileBudget, CompileError, EnumType, ErrorRowType, ErrorTag, FloatInterval,
+    FloatLit, IntInterval, IntLit, IntType, MatchArm, Pattern, PatternMatrix, RangeBound, TypeDesc,
+    VariantPayloadPattern, VariantPayloadType, VariantTag,
 };
 use crate::sexpr;
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,9 @@ pub enum MissingWitness {
     Bool(bool),
     Char(char),
     Int(IntLit),
+    Float(FloatLit),
+    Str(String),
+    Symbol(String),
     OptionalNull,
     OptionalPresent(Box<MissingWitness>),
     ErrorOk(Box<MissingWitness>),
@@ -93,6 +97,9 @@ impl MissingWitness {
             Self::Bool(b) => Value::Bool(*b),
             Self::Char(c) => Value::Char(*c),
             Self::Int(lit) => Value::Int(*lit),
+            Self::Float(lit) => Value::Float(*lit),
+            Self::Str(s) => Value::Str(s.clone()),
+            Self::Symbol(s) => Value::Symbol(s.clone()),
             Self::OptionalNull => Value::OptionalNull,
             Self::OptionalPresent(inner) => Value::OptionalPresent(Box::new(inner.to_value()?)),
             Self::ErrorOk(inner) => Value::ErrorOk(Box::new(inner.to_value()?)),
@@ -152,6 +159,17 @@ impl fmt::Display for MissingWitness {
                 f.write_str(")")
             }
             Self::Int(lit) => write!(f, "{lit}"),
+            Self::Float(lit) => write!(f, "{lit}"),
+            Self::Str(s) => {
+                f.write_str("(str ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
+            Self::Symbol(s) => {
+                f.write_str("(symbol ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
             Self::OptionalNull => f.write_str("(null)"),
             Self::OptionalPresent(inner) => write!(f, "(present {inner})"),
             Self::ErrorOk(inner) => write!(f, "(ok {inner})"),
@@ -368,6 +386,10 @@ fn pattern_has_any_bindings(pat: &Pattern) -> bool {
         | Pattern::CharRange { .. }
         | Pattern::Int(_)
         | Pattern::IntRange { .. }
+        | Pattern::Float(_)
+        | Pattern::FloatRange { .. }
+        | Pattern::Str(_)
+        | Pattern::Symbol(_)
         | Pattern::OptionalNull => false,
         Pattern::Bind { .. } => true,
         Pattern::OptionalPresent(inner)
@@ -573,6 +595,9 @@ impl Compiler {
                     self.specialize_int(cols, rows, col_idx, col.place, int_ty)
                 }
                 TypeDesc::Char => self.specialize_char(cols, rows, col_idx, col.place),
+                TypeDesc::Float(_) => self.specialize_float(cols, rows, col_idx, col.place),
+                TypeDesc::Str => self.specialize_str(cols, rows, col_idx, col.place),
+                TypeDesc::Symbol => self.specialize_symbol(cols, rows, col_idx, col.place),
                 TypeDesc::List(elem_ty) => {
                     self.specialize_list(cols, rows, col_idx, col.place, *elem_ty)
                 }
@@ -1181,6 +1206,199 @@ impl Compiler {
             SwitchKind::Char {
                 cases,
                 default: gap_target,
+            },
+        )
+    }
+
+    fn specialize_float(
+        &mut self,
+        mut cols: Vec<Column>,
+        rows: Vec<Row>,
+        col_idx: usize,
+        place: Place,
+    ) -> Result<NodeId, CompileError> {
+        let expanded = expand_or_at_col_for_intervals(&cols, rows, col_idx, &mut self.builder)?;
+        cols.remove(col_idx);
+
+        let mut row_specs: Vec<(Row, Option<Vec<FloatInterval>>)> =
+            Vec::with_capacity(expanded.len());
+        let mut all_intervals = Vec::new();
+        let mut default_rows = Vec::new();
+
+        for mut row in expanded {
+            let pat = match row.pats.remove(col_idx) {
+                ColPattern::Pattern(p) => p,
+                ColPattern::BitSlice(_) => unreachable!(),
+            };
+            match extract_float_intervals(&pat)? {
+                None => {
+                    default_rows.push(row.clone());
+                    row_specs.push((row, None));
+                }
+                Some(ivs) => {
+                    all_intervals.extend(ivs.iter().copied());
+                    row_specs.push((row, Some(ivs)));
+                }
+            }
+        }
+
+        // `NaN` NEVER matches any float literal or range, so `default_target` is always required.
+        let default_target = self.compile_matrix(cols.clone(), default_rows)?;
+        let partition = FloatInterval::partition_all(&all_intervals);
+        let mut explicit_cases: Vec<(FloatInterval, NodeId)> = Vec::new();
+
+        for elem_iv in partition {
+            let mut matched_explicit = false;
+            let mut sub_rows = Vec::new();
+            for (row, opt_ivs) in &row_specs {
+                match opt_ivs {
+                    None => sub_rows.push(row.clone()),
+                    Some(ivs) => {
+                        if ivs.iter().any(|r| r.contains_interval(elem_iv)) {
+                            matched_explicit = true;
+                            sub_rows.push(row.clone());
+                        }
+                    }
+                }
+            }
+            if matched_explicit {
+                let target = self.compile_matrix(cols.clone(), sub_rows)?;
+                if target != default_target {
+                    explicit_cases.push((elem_iv, target));
+                }
+            }
+        }
+
+        let cases = coalesce_float_cases(explicit_cases);
+        self.builder.switch(
+            place,
+            SwitchKind::Float {
+                cases,
+                default: Some(default_target),
+            },
+        )
+    }
+
+    fn specialize_str(
+        &mut self,
+        mut cols: Vec<Column>,
+        rows: Vec<Row>,
+        col_idx: usize,
+        place: Place,
+    ) -> Result<NodeId, CompileError> {
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
+        cols.remove(col_idx);
+
+        let mut distinct = BTreeSet::new();
+        let mut row_specs: Vec<(Row, Option<String>)> = Vec::with_capacity(expanded.len());
+        let mut default_rows = Vec::new();
+
+        for mut row in expanded {
+            let pat = match row.pats.remove(col_idx) {
+                ColPattern::Pattern(p) => p,
+                ColPattern::BitSlice(_) => unreachable!(),
+            };
+            match pat {
+                Pattern::Wild => {
+                    default_rows.push(row.clone());
+                    row_specs.push((row, None));
+                }
+                Pattern::Str(lit) => {
+                    distinct.insert(lit.clone());
+                    row_specs.push((row, Some(lit)));
+                }
+                other => {
+                    return Err(CompileError::TypeMismatch {
+                        expected: "str".to_string(),
+                        found: other.to_string(),
+                    });
+                }
+            }
+        }
+
+        // `str` has an infinite domain, so the default branch is always present.
+        let default_target = self.compile_matrix(cols.clone(), default_rows)?;
+        let mut cases = BTreeMap::new();
+        for lit in distinct {
+            let mut sub_rows = Vec::new();
+            for (row, opt_lit) in &row_specs {
+                if opt_lit.as_ref().is_none_or(|s| s == &lit) {
+                    sub_rows.push(row.clone());
+                }
+            }
+            let target = self.compile_matrix(cols.clone(), sub_rows)?;
+            if target != default_target {
+                cases.insert(lit, target);
+            }
+        }
+
+        self.builder.switch(
+            place,
+            SwitchKind::Str {
+                cases,
+                default: Some(default_target),
+            },
+        )
+    }
+
+    fn specialize_symbol(
+        &mut self,
+        mut cols: Vec<Column>,
+        rows: Vec<Row>,
+        col_idx: usize,
+        place: Place,
+    ) -> Result<NodeId, CompileError> {
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
+        cols.remove(col_idx);
+
+        let mut distinct = BTreeSet::new();
+        let mut row_specs: Vec<(Row, Option<String>)> = Vec::with_capacity(expanded.len());
+        let mut default_rows = Vec::new();
+
+        for mut row in expanded {
+            let pat = match row.pats.remove(col_idx) {
+                ColPattern::Pattern(p) => p,
+                ColPattern::BitSlice(_) => unreachable!(),
+            };
+            match pat {
+                Pattern::Wild => {
+                    default_rows.push(row.clone());
+                    row_specs.push((row, None));
+                }
+                Pattern::Symbol(sym) => {
+                    distinct.insert(sym.clone());
+                    row_specs.push((row, Some(sym)));
+                }
+                other => {
+                    return Err(CompileError::TypeMismatch {
+                        expected: "symbol".to_string(),
+                        found: other.to_string(),
+                    });
+                }
+            }
+        }
+
+        // `Symbol` has an infinite interned domain, so the default branch is always present.
+        let default_target = self.compile_matrix(cols.clone(), default_rows)?;
+        let mut cases = BTreeMap::new();
+        for sym in distinct {
+            let mut sub_rows = Vec::new();
+            for (row, opt_sym) in &row_specs {
+                if opt_sym.as_ref().is_none_or(|s| s == &sym) {
+                    sub_rows.push(row.clone());
+                }
+            }
+            let target = self.compile_matrix(cols.clone(), sub_rows)?;
+            if target != default_target {
+                cases.insert(sym, target);
+            }
+        }
+
+        self.builder.switch(
+            place,
+            SwitchKind::Symbol {
+                cases,
+                default: Some(default_target),
             },
         )
     }
@@ -1894,6 +2112,32 @@ fn extract_char_intervals(pat: &Pattern) -> Result<Option<Vec<CharInterval>>, Co
     }
 }
 
+fn extract_float_intervals(pat: &Pattern) -> Result<Option<Vec<FloatInterval>>, CompileError> {
+    match pat {
+        Pattern::Wild => Ok(None),
+        Pattern::Float(lit) => Ok(Some(FloatInterval::point(*lit).into_iter().collect())),
+        Pattern::FloatRange { start, end } => Ok(Some(
+            FloatInterval::from_bounds(*start, *end)
+                .into_iter()
+                .collect(),
+        )),
+        Pattern::Or(alts) => {
+            let mut merged = Vec::new();
+            for alt in alts {
+                match extract_float_intervals(alt)? {
+                    None => return Ok(None),
+                    Some(ivs) => merged.extend(ivs),
+                }
+            }
+            Ok(Some(merged))
+        }
+        other => Err(CompileError::TypeMismatch {
+            expected: "float".to_string(),
+            found: other.to_string(),
+        }),
+    }
+}
+
 struct NormalizedListRow {
     row: Row,
     rest_binds: Vec<(String, usize)>,
@@ -2086,7 +2330,8 @@ fn select_column(cols: &[Column], rows: &[Row]) -> usize {
 fn is_interval_column(domain: &ColDomain) -> bool {
     matches!(
         domain,
-        ColDomain::Typed(TypeDesc::Int(_) | TypeDesc::Char) | ColDomain::AlignedBitSlice { .. }
+        ColDomain::Typed(TypeDesc::Int(_) | TypeDesc::Char | TypeDesc::Float(_))
+            | ColDomain::AlignedBitSlice { .. }
     )
 }
 
@@ -2119,7 +2364,13 @@ fn estimated_branching(col: &Column, rows: &[Row], col_idx: usize) -> isize {
             }
         }
         ColDomain::Typed(
-            TypeDesc::Int(_) | TypeDesc::Char | TypeDesc::List(_) | TypeDesc::EndlessList(_),
+            TypeDesc::Int(_)
+            | TypeDesc::Char
+            | TypeDesc::Float(_)
+            | TypeDesc::Str
+            | TypeDesc::Symbol
+            | TypeDesc::List(_)
+            | TypeDesc::EndlessList(_),
         ) => {
             let count = rows.iter().filter(|r| !r.pats[col_idx].is_wild()).count();
             (count as isize) + 1
@@ -2133,6 +2384,9 @@ enum WitnessConstraint {
     Bool(bool),
     Int(IntLit),
     Char(char),
+    Float(FloatLit),
+    Str(String),
+    Symbol(String),
     OptionalNull,
     OptionalPresent,
     ErrorOk,
@@ -2536,6 +2790,130 @@ fn collect_witness_dfs(
                         }
                     }
                 }
+                SwitchKind::Float { cases, default } => {
+                    if let Some(def) = default
+                        && can_fail[def.0]
+                    {
+                        let covered: Vec<FloatInterval> = cases.iter().map(|(iv, _)| *iv).collect();
+                        let rep = FloatInterval::first_uncovered_or_nan(&covered);
+                        let prev = constraints.insert(place.clone(), WitnessConstraint::Float(rep));
+                        collect_witness_dfs(
+                            dag,
+                            *def,
+                            root_ty,
+                            can_fail,
+                            constraints,
+                            known_types,
+                            witnesses,
+                            seen,
+                            max_witnesses,
+                            search_budget,
+                        );
+                        restore_constraint(constraints, place, prev);
+                    }
+                    for (iv, child) in cases {
+                        if can_fail[child.0]
+                            && let Some(rep) = iv.representative()
+                        {
+                            let prev =
+                                constraints.insert(place.clone(), WitnessConstraint::Float(rep));
+                            collect_witness_dfs(
+                                dag,
+                                *child,
+                                root_ty,
+                                can_fail,
+                                constraints,
+                                known_types,
+                                witnesses,
+                                seen,
+                                max_witnesses,
+                                search_budget,
+                            );
+                            restore_constraint(constraints, place, prev);
+                        }
+                    }
+                }
+                SwitchKind::Str { cases, default } => {
+                    if let Some(def) = default
+                        && can_fail[def.0]
+                    {
+                        let rep = first_uncovered_str(cases);
+                        let prev = constraints.insert(place.clone(), WitnessConstraint::Str(rep));
+                        collect_witness_dfs(
+                            dag,
+                            *def,
+                            root_ty,
+                            can_fail,
+                            constraints,
+                            known_types,
+                            witnesses,
+                            seen,
+                            max_witnesses,
+                            search_budget,
+                        );
+                        restore_constraint(constraints, place, prev);
+                    }
+                    for (lit, child) in cases {
+                        if can_fail[child.0] {
+                            let prev = constraints
+                                .insert(place.clone(), WitnessConstraint::Str(lit.clone()));
+                            collect_witness_dfs(
+                                dag,
+                                *child,
+                                root_ty,
+                                can_fail,
+                                constraints,
+                                known_types,
+                                witnesses,
+                                seen,
+                                max_witnesses,
+                                search_budget,
+                            );
+                            restore_constraint(constraints, place, prev);
+                        }
+                    }
+                }
+                SwitchKind::Symbol { cases, default } => {
+                    if let Some(def) = default
+                        && can_fail[def.0]
+                    {
+                        let rep = first_uncovered_symbol(cases);
+                        let prev =
+                            constraints.insert(place.clone(), WitnessConstraint::Symbol(rep));
+                        collect_witness_dfs(
+                            dag,
+                            *def,
+                            root_ty,
+                            can_fail,
+                            constraints,
+                            known_types,
+                            witnesses,
+                            seen,
+                            max_witnesses,
+                            search_budget,
+                        );
+                        restore_constraint(constraints, place, prev);
+                    }
+                    for (sym, child) in cases {
+                        if can_fail[child.0] {
+                            let prev = constraints
+                                .insert(place.clone(), WitnessConstraint::Symbol(sym.clone()));
+                            collect_witness_dfs(
+                                dag,
+                                *child,
+                                root_ty,
+                                can_fail,
+                                constraints,
+                                known_types,
+                                witnesses,
+                                seen,
+                                max_witnesses,
+                                search_budget,
+                            );
+                            restore_constraint(constraints, place, prev);
+                        }
+                    }
+                }
                 SwitchKind::ListLen { cases, default } => {
                     for (iv, child) in cases {
                         if can_fail[child.0] {
@@ -2844,6 +3222,9 @@ fn materialize_witness(
             Some(WitnessConstraint::Bool(b)) => MissingWitness::Bool(*b),
             Some(WitnessConstraint::Int(lit)) => MissingWitness::Int(*lit),
             Some(WitnessConstraint::Char(ch)) => MissingWitness::Char(*ch),
+            Some(WitnessConstraint::Float(lit)) => MissingWitness::Float(*lit),
+            Some(WitnessConstraint::Str(s)) => MissingWitness::Str(s.clone()),
+            Some(WitnessConstraint::Symbol(s)) => MissingWitness::Symbol(s.clone()),
             Some(WitnessConstraint::OptionalNull) => MissingWitness::OptionalNull,
             Some(WitnessConstraint::OptionalPresent) => {
                 let inner_ty = match ty {
@@ -2967,6 +3348,31 @@ fn materialize_witness(
     }
 }
 
+fn first_uncovered_str(cases: &BTreeMap<String, NodeId>) -> String {
+    if !cases.contains_key("") {
+        return String::new();
+    }
+    let mut idx = 0usize;
+    loop {
+        let candidate = format!("_unmatched_{idx}");
+        if !cases.contains_key(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn first_uncovered_symbol(cases: &BTreeMap<String, NodeId>) -> String {
+    let mut idx = 0usize;
+    loop {
+        let candidate = format!("_unmatched_{idx}");
+        if !cases.contains_key(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
 fn default_witness(ty: &TypeDesc) -> MissingWitness {
     match ty {
         TypeDesc::Bool => MissingWitness::Bool(false),
@@ -2974,6 +3380,9 @@ fn default_witness(ty: &TypeDesc) -> MissingWitness {
         TypeDesc::Int(it) => {
             MissingWitness::Int(IntInterval::domain_for(*it).representative(it.is_signed()))
         }
+        TypeDesc::Float(_) => MissingWitness::Float(FloatLit::ZERO),
+        TypeDesc::Str => MissingWitness::Str(String::new()),
+        TypeDesc::Symbol => MissingWitness::Symbol("_unmatched_0".to_string()),
         TypeDesc::Optional(_) => MissingWitness::OptionalNull,
         TypeDesc::ErrorRow(row) => MissingWitness::ErrorOk(Box::new(default_witness(&row.ok_type))),
         TypeDesc::Enum(en) => {
@@ -3192,6 +3601,16 @@ fn intersect_patterns(
                 .iter()
                 .any(|&x| ivs_b.iter().any(|&y| int_intervals_overlap(x, y))))
         }
+        (
+            Pattern::Float(_) | Pattern::FloatRange { .. },
+            Pattern::Float(_) | Pattern::FloatRange { .. },
+        ) => {
+            let ivs_a = extract_float_intervals(a)?.unwrap_or_default();
+            let ivs_b = extract_float_intervals(b)?.unwrap_or_default();
+            Ok(ivs_a.iter().any(|&x| ivs_b.iter().any(|&y| x.overlaps(y))))
+        }
+        (Pattern::Str(x), Pattern::Str(y)) => Ok(x == y),
+        (Pattern::Symbol(x), Pattern::Symbol(y)) => Ok(x == y),
         (Pattern::OptionalNull, Pattern::OptionalNull) => Ok(true),
         (Pattern::OptionalNull, Pattern::OptionalPresent(_))
         | (Pattern::OptionalPresent(_), Pattern::OptionalNull) => Ok(false),

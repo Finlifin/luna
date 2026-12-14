@@ -185,49 +185,55 @@ fn toggled_twice() -> bool {
 }
 ~~~
 
-两次调用操作同一闭包环境，所以结果为 true。若分别写两个 lambda，各自按值捕获 flag，它们不会因此共享 flag 的存储。通过外部指针建立共享状态属于另一种依赖，不能用上述快照替代。
+两次调用操作同一闭包环境，所以结果为 true。若分别写两个 lambda，各自按值捕获 flag，它们不会因此共享 flag 的存储。comptime 阶段不存在源语言指针；需要在跨函数调用中就地更新调用方数据时，使用 comptime 方法的 `self` 值引用语义，而不通过 `*T`、`.ref` 或 `.*` 建立指针别名。
 
-当前实现支持 comptime 内部的临时标量指针：局部取址、字段指针投影、读写，以及同阶段函数和闭包间的指针传递。例如：
+comptime 阶段全面禁用源语言指针类型及操作（`*T`、`*self`、`.ref`、`.*`），解释器内部以 `ComptimeSlots` 维护局部与接收者存储身份，不向源码暴露地址或指针值。方法声明中的 `self` 在 comptime 方法上按值引用传递，无需额外声明 runtime `Copy`/`Clone` 协议即可读取并就地更新调用方对象：
 
 ```flurry
-comptime fn set(target: *bool, value: bool) {
-    target.* = value;
+struct Cell { value: bool }
+
+impl Cell {
+    comptime fn set(self, next: bool) {
+        self.value = next;
+    }
 }
 
 comptime fn compute() -> bool {
-    let cell = false;
-    let pointer = cell.ref;
-    set(pointer, true);
-    cell
+    var cell = Cell { value: false };
+    cell.set(true);
+    cell.value
 }
 ```
 
-这里的 intrinsic 标量也包括仅编译时的任意精度 Integer 和精确 Float。它们可以在 comptime 局部存储中取址、读取和更新，不需要因为解释器使用大数表示就额外声明 Copy：
+仅编译时的任意精度 `Integer` 和精确 `Float` 同样可以在 comptime 局部存储与结构体字段中读取和更新，不需要因为解释器使用大数表示而声明 runtime `Copy`：
 
 ```flurry
-comptime fn increment(value: *Integer) { value.* = value.* + 1; }
+struct Counter { value: Integer }
+
+impl Counter {
+    comptime fn increment(self) {
+        self.value = self.value + 1;
+    }
+}
+
 comptime fn count() -> Integer {
-    var value: Integer = 1000000000000000000000000000000000000000000;
-    increment(value.ref);
-    value
+    var counter = Counter { value: 1000000000000000000000000000000000000000000 };
+    counter.increment();
+    counter.value
 }
 ```
 
-大数复制与运算继续消耗执行预算；这不允许 Integer、Float 或指向它们的指针作为 runtime 存储，也不允许临时存储指针逃逸到物化结果。
+大数复制与运算继续消耗执行预算；这不允许 `Integer`、`Float` 或活动值引用逃逸到 runtime 存储或物化常量中。
 
-指针使用解释器的存储身份，不暴露宿主地址，也不持有存储所有权。离开作用域后访问该存储会在 comptime invocation 中报告失效指针；失败后的下一次 invocation 仍可正常执行。结果物化继续拒绝存储指针，包括闭包捕获中的指针，因此不能把临时存储带入 runtime 常量。intrinsic 标量及指针值可直接传送。聚合值的指针读取与替换要求同时绑定 Copy 和 Drop 协议，并取得具体的 Copy 能力、表示及清理合法性证据；不能仅凭字段都是标量便默认可复制。更一般的存储提升和非 Copy 传送仍未完成。这些支持不取消 pure、阶段边界或现有资源契约的检查。
+值引用仅在当前 comptime 方法调用期间共享调用方存储身份，不暴露宿主地址，也不允许脱离作用域存活。`let` 接收者可读并更新字段，但不能在方法内对 `self` 做整值重绑定；`var` 接收者允许整值替换。结果物化和闭包快照继续拒绝活动值引用与 runtime 指针，因此无法把 comptime 临时存储身份带入 runtime 常量。
 
-编译期内置 `meta.List<T>` 的不可变数据表示另有专门的读写路径，不要求 runtime Copy。通过指针读取取得独立列表值，替换列表槽位不会改变先前读出的列表或已经传入遍历函数的输入。此路径核验可信 List 声明身份、元素域及完整的不可变数据准入条件；`List<Type>` 和嵌套列表也适用。读写及验证都受 invocation 预算限制，写入前的验证失败保留原槽位。这里不允许列表夹带存储指针，也不授予任何 runtime 复制能力。
+编译期内置 `meta.List<T>` 遵循同一套无指针值与值引用语义，不要求 runtime `Copy`。按值读取取得独立列表快照，替换原槽位或经 `self` 方法（如 `append`）更新调用方列表不会改变先前已读出的独立列表值。`List<Type>` 和嵌套列表均适用；读写及验证受 invocation 预算限制，写入前校验失败时保留原槽位，且不授予任何 runtime 复制能力。
 
-聚合传送的资源证据使用独立、不可变的声明与布局快照，不把 Drop 等 runtime 方法体引入 comptime 执行包。嵌套字段逐项检查：外层声明 Copy 不能掩盖缺少 Copy 的子对象或非平凡清理责任。普通常量结果与 Type 结果的 invocation 都使用该证据，证明开销计入求值预算。未绑定协议或证据不成立时，受需的 invocation 拒绝执行传送；原始解释器也不会自行猜测协议身份。
+包含 `Type` 字段的聚合结构（如 `struct Schema { word: Type }`）可在 comptime 按值或经 `self` 值引用读取与更新，保留字段的 `Type` 身份；先前单独读出的 `Type` 值不会随原结构字段的后续修改而改变。这不授予 `Type` 自动 runtime `Copy`，也不允许把 `Type` 或含 `Type` 字段的结构带入 runtime 存储。
 
-包含 Type 字段的 schema 同样逐项检查。仅为 `struct Schema {word: Type}` 声明 Copy 不够；Type 自身也须有明确的 Copy 能力。两者的证据和清理检查成立后，可以在 comptime 通过指针复制整个 schema，复制保留字段的 Type 身份。先前单独取得的 Type 值不会随 schema 字段的后续修改而改变。这不授予 Type 自动 Copy，也不允许把 Type 或该 schema 带入 runtime 存储。
+泛型 comptime 函数与方法在实例化后的 invocation 中检查具体类型的结构、纯度与预算契约，不允许通过泛型参数引入 `*T` 或 `p.*` 等 comptime 指针操作。声明中的 `comptime fn` 若在签名或方法接收者中出现 `*self`、指针形参，或在函数体中执行 `.ref` / `.*`，均在编译期与 `ComptimeVm` 中直接拒绝。
 
-泛型 comptime 函数可以先形成 `p.*` 读取和写回，在 invocation 中使用实例化后的类型检查资源证据。例如 `comptime fn read(p:*T)->T where T :- Copy {p.*}` 不要求定义时就知道 T 的字段布局。类型约束不能替代具体的表示与清理检查；即使泛型外层满足 Copy，内部字段承担 Drop 责任时也不能复制。诊断保留证据失败原因，以区分协议未绑定、具体类型缺少 Copy 和清理责任不满足等情况。
-
-证据查询直接消耗当前 invocation 的剩余预算，扣除后才执行传送和后续表达式。读取还需支付实际复制表示的开销。复制包含指针字段的聚合值保留这些指针的目标身份，不会复制目标存储或延长它的寿命；目标失效后仍不可访问，含指针的聚合值也不能借助 Copy 逃逸到物化常量中。
-
-指针上的 BitVec 写回也可以在 comptime 执行。求值先固定目标指针，再按顺序计算选择范围和右值，最后读取仍需保留的位并写回；因此范围表达式重新绑定指针变量不会改变已选定目标，右值对原存储其它位的更新也不会丢失。空范围仍求值右值。宽度、边界、表示合法性和目标寿命继续检查，提前 return 不执行后续右值或写入。
+`var` 绑定、结构体字段及 `self` 值引用上的 `BitVec` 切片写回同样可在 comptime 执行。求值先固定目标槽位，再按源码顺序计算选择范围和右值，最后保留未选中位并提交写回；空范围仍求值右值。宽度、边界与表示合法性继续检查，提前 `return` 不执行后续右值或写入。
 
 ## 语法
 
