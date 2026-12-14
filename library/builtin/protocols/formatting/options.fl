@@ -18,17 +18,17 @@ use protocols.staging.Splice;
 -}
 pub struct FormatOptions {
     -- 0 = dec, 1 = hex, 2 = HEX, 3 = oct, 4 = bin
-    radix: u8,
-    alt: bool,
+    pub radix: u8,
+    pub alt: bool,
     -- 0 = minus (default), 1 = plus, 2 = space
-    sign: u8,
+    pub sign: u8,
     -- 0 = default/none, 1 = left, 2 = center, 3 = right
-    align: u8,
-    has_len: bool,
-    len: u32,
-    placeholder: char,
-    has_precision: bool,
-    precision: u32,
+    pub align: u8,
+    pub has_len: bool,
+    pub len: u32,
+    pub placeholder: char,
+    pub has_precision: bool,
+    pub precision: u32,
 }
 
 impl Clone for FormatOptions {
@@ -82,9 +82,9 @@ pub pure comptime fn default_format_options() -> FormatOptions {
 }
 
 pub struct PadCounts {
-    left: u32,
-    zero_pad: u32,
-    right: u32,
+    pub left: u32,
+    pub zero_pad: u32,
+    pub right: u32,
 }
 
 impl Clone for PadCounts {

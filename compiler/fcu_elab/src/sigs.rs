@@ -1424,10 +1424,9 @@ fn extract_type_clauses(
             // signatures in this scope can resolve inherent `comptime fn` methods (e.g. `Tup.ElementType(i)`).
             if let OwnedExprKind::Application(callee, args) = &file.expr(expr_id).kind
                 && args.len() == 1
-                && matches!(
-                    &file.expr(*callee).kind,
-                    OwnedExprKind::Projection(_, name) if name == "is_tuple"
-                )
+                && crate::ptc_bridge::resolve_type_predicate_callee_in_scope(
+                    exec, pt, file, scope, *callee,
+                ) == Some("is_tuple")
             {
                 let arg_expr = match args[0] {
                     OwnedArg::Positional(e)
@@ -1449,11 +1448,11 @@ fn extract_type_clauses(
             if let TermData::ComptimeCall { decl, args, .. } = pt.fcu.pool.view(pred) {
                 let mut args_it = args.into_iter();
                 if let (Some(subj_term), None) = (args_it.next(), args_it.next()) {
-                    let is_tuple_pred = pt
-                        .fcu
-                        .decls
-                        .meta(decl)
-                        .is_some_and(|m| pt.fcu.pool.try_sym_str(m.name) == Some("is_tuple"));
+                    let is_tuple_pred =
+                        crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl)
+                            && pt.fcu.decls.meta(decl).is_some_and(|m| {
+                                pt.fcu.pool.try_sym_str(m.name) == Some("is_tuple")
+                            });
                     if is_tuple_pred {
                         if let Some(tuple_decl) = lookup_builtin_tuple_decl(pt.fcu, pt.tid) {
                             scope
@@ -7022,6 +7021,7 @@ pub(crate) fn validate_item_attrs(
         if !is_builtin_pkg && !crate::nominals::is_attr_eval_active(decl) {
             let inf_bump = semantic_pool::BumpArena::new();
             let (ct_body, attr_ty, mut staged) = {
+                let decl_module = pt.fcu.decls.meta(decl).map_or(file.module, |m| m.module);
                 let mut elab = crate::unit_elab::UnitElab::new(
                     pt,
                     &inf_bump,
@@ -7029,7 +7029,7 @@ pub(crate) fn validate_item_attrs(
                     decl,
                     file.pkg,
                     file.file_id,
-                    file.module,
+                    decl_module,
                     body_ir::FunctionPhase::Comptime,
                     body_ir::SafetyLevel::Safe,
                     body_ir::ContractBoundary::Private,

@@ -10,7 +10,7 @@
 //! - Priming referenced nominal headers before `FcuPtcWorld` queries so `HasKind`, `HasField`,
 //!   and `NotSized` always observe complete `NominalHeaderData`.
 
-use fcu::{DeclId, OptTermId, Sort, SymId, TermId, TypeRef};
+use fcu::{AnalUnit, DeclId, DeclKind, OptTermId, PerThread, Sort, SymId, TermId, TypeRef};
 use fcu_ptc::{
     Atom, Budget as PtcBudget, CmpOp, CompatibilityDomain, FcuPtcWorld, Formula, MatchDomain,
     MatchPattern, QueryOutcome, TypeKind,
@@ -22,17 +22,526 @@ use smallvec::SmallVec;
 
 use crate::executor::FcuElabExecutor;
 use crate::exprs::{
-    current_type_scope, eval_type_in_elab, is_closed_concrete_term_rec,
-    resolve_intrinsic_canonical_name, split_numeric_suffix,
+    current_type_scope, eval_type_in_elab, is_closed_concrete_term_rec, split_numeric_suffix,
 };
 use crate::hir_repr::{
     OwnedArg, OwnedBinOp, OwnedExprId, OwnedExprKind, OwnedFileHir, OwnedLit, OwnedPatId,
-    OwnedPatternKind, OwnedUnOp,
+    OwnedPathSegment, OwnedPatternKind, OwnedUnOp,
 };
-use crate::sigs::{eval_trait_application, eval_type_expr, resolve_expr_to_decl};
+use crate::sigs::{
+    TypeEvalScope, eval_trait_application, eval_type_expr, lookup_module_or_prelude_export,
+    resolve_expr_to_decl,
+};
 use crate::unit_elab::UnitElab;
 
 const MAX_PTC_LOWER_DEPTH: u32 = 16;
+
+/// Canonical compiler-builtin layout query kind recognized for PTC / comptime folding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PtcLayoutQuery {
+    SizeOf,
+    AlignOf,
+    StrideOf,
+    BitWidthOf,
+}
+
+/// Returns `true` iff `decl` is declared inside the canonical `builtin` package.
+pub(crate) fn is_builtin_package_decl(fcu: &fcu::Fcu, decl: DeclId) -> bool {
+    let Some(meta) = fcu.decls.meta(decl) else {
+        return false;
+    };
+    let Some(pkg_sym) = fcu.packages.package_name(meta.pkg) else {
+        return false;
+    };
+    fcu.pool.try_sym_str(pkg_sym) == Some("builtin")
+}
+
+/// Strictly resolve a dotted module/package path (`a.b.c`) to its `DeclId` WITHOUT
+/// falling back to a bare tail-name lookup in prelude/current module.
+fn resolve_module_path_strict(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    segments: &[&str],
+) -> Option<DeclId> {
+    if segments.is_empty() {
+        return None;
+    }
+    if segments.len() == 1 {
+        let sym = pt.fcu.pool.intern_sym(pt.tid, segments[0]);
+        return lookup_module_or_prelude_export(pt, file.module, file.pkg, sym);
+    }
+    let root_sym = pt.fcu.pool.intern_sym(pt.tid, segments[0]);
+    let mut cur_mod = pt
+        .fcu
+        .packages
+        .find_by_name(root_sym)
+        .map(|(_, root_mod)| root_mod)
+        .or_else(|| {
+            let mut cur = Some(file.module);
+            while let Some(m) = cur {
+                if let Some(child) = pt.fcu.modules.find_child(m, root_sym) {
+                    return Some(child);
+                }
+                cur = pt.fcu.modules.parent(m);
+            }
+            None
+        })?;
+    for mid in &segments[1..segments.len() - 1] {
+        let mid_sym = pt.fcu.pool.intern_sym(pt.tid, mid);
+        cur_mod = pt.fcu.modules.find_child(cur_mod, mid_sym)?;
+    }
+    let leaf_sym = pt.fcu.pool.intern_sym(pt.tid, segments[segments.len() - 1]);
+    pt.fcu.modules.lookup_export(cur_mod, leaf_sym)
+}
+
+/// Collect a pure dotted module/package path chain (`a.b.c`, length >= 2).
+/// Rejects chains anchored at non-module declarations (e.g. `Checker.size_of` where
+/// `Checker` is a user struct/enum/typealias/fn/const).
+fn collect_dotted_ident_chain<'a>(
+    fcu: &fcu::Fcu,
+    file: &'a OwnedFileHir,
+    mut expr_id: OwnedExprId,
+) -> Option<SmallVec<[&'a str; 4]>> {
+    let mut segs: SmallVec<[&'a str; 4]> = SmallVec::new();
+    loop {
+        match &file.expr(expr_id).kind {
+            OwnedExprKind::Projection(base, field) => {
+                segs.push(field.as_str());
+                expr_id = *base;
+            }
+            OwnedExprKind::UnresolvedIdent(root) => {
+                segs.push(root.as_str());
+                break;
+            }
+            OwnedExprKind::ResolvedDef { def_id, name, .. } => {
+                if let Some(decl) = file.resolve_def(def_id.0, def_id.1) {
+                    if !fcu
+                        .decls
+                        .meta(decl)
+                        .is_some_and(|m| m.kind == DeclKind::Module)
+                    {
+                        return None;
+                    }
+                }
+                segs.push(name.as_str());
+                break;
+            }
+            OwnedExprKind::Path { segments, res } => {
+                if let Some((p, i)) = res {
+                    if let Some(decl) = file.resolve_def(*p, *i) {
+                        if !fcu
+                            .decls
+                            .meta(decl)
+                            .is_some_and(|m| m.kind == DeclKind::Module)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                if segments.is_empty() || segments.iter().any(|s| !s.args.is_empty()) {
+                    return None;
+                }
+                for s in segments.iter().rev() {
+                    segs.push(s.name.as_str());
+                }
+                break;
+            }
+            _ => return None,
+        }
+    }
+    segs.reverse();
+    (segs.len() >= 2).then_some(segs)
+}
+
+fn decl_evaluates_to_builtin_type(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+) -> bool {
+    let Some(meta) = pt.fcu.decls.meta(decl) else {
+        return false;
+    };
+    match meta.kind {
+        DeclKind::TypeAlias => {
+            if pt.active_unit == AnalUnit::alias_def(decl) {
+                return false;
+            }
+            pt.ensure_alias_def(decl, exec)
+                .is_ok_and(|alias| alias.target_ty == TermId::TYPE)
+        }
+        DeclKind::Const => {
+            if pt.active_unit == AnalUnit::const_val(decl) {
+                return false;
+            }
+            pt.ensure_const_val(decl, exec)
+                .is_ok_and(|cv| cv.val == TermId::TYPE)
+        }
+        _ => false,
+    }
+}
+
+fn path_prefix_is_builtin_type_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    scope: &TypeEvalScope,
+    prefix: &[OwnedPathSegment],
+) -> bool {
+    if prefix.is_empty() || prefix.iter().any(|s| !s.args.is_empty()) {
+        return false;
+    }
+    if prefix.len() == 1 {
+        let name = prefix[0].name.as_str();
+        if let Some(t) = scope.lookup_clause_param(name, None) {
+            return t == TermId::TYPE;
+        }
+        let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+        if let Some(decl) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
+            return decl_evaluates_to_builtin_type(exec, pt, decl);
+        }
+        return name == "Type";
+    }
+    let seg_strs: SmallVec<[&str; 4]> = prefix.iter().map(|s| s.name.as_str()).collect();
+    if let Some(decl) = resolve_module_path_strict(pt, file, &seg_strs) {
+        return decl_evaluates_to_builtin_type(exec, pt, decl);
+    }
+    if seg_strs.as_slice() == ["builtin", "Type"] {
+        let builtin_sym = pt.fcu.pool.intern_sym(pt.tid, "builtin");
+        return pt.fcu.packages.find_by_name(builtin_sym).is_none();
+    }
+    false
+}
+
+fn path_prefix_is_builtin_type_in_elab(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    prefix: &[OwnedPathSegment],
+) -> bool {
+    if prefix.is_empty() || prefix.iter().any(|s| !s.args.is_empty()) {
+        return false;
+    }
+    if prefix.len() == 1 {
+        let sym = elab.intern_sym(&prefix[0].name);
+        if let Some(loc) = elab.locals.lookup_name(sym) {
+            return elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val)
+                == Some(TermId::TYPE);
+        }
+    }
+    let scope = current_type_scope(elab);
+    path_prefix_is_builtin_type_in_scope(exec, elab.pt, file, &scope, prefix)
+}
+
+fn expr_is_builtin_type_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    scope: &TypeEvalScope,
+    expr_id: OwnedExprId,
+) -> bool {
+    if expr_id.is_none() {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::TyType => true,
+        OwnedExprKind::Builtin(b) => b == "Type",
+        OwnedExprKind::ResolvedDef { def_id, .. } => file
+            .resolve_def(def_id.0, def_id.1)
+            .is_some_and(|d| decl_evaluates_to_builtin_type(exec, pt, d)),
+        OwnedExprKind::ResolvedClauseParam(name, did) => {
+            scope.lookup_clause_param(name, Some(*did)) == Some(TermId::TYPE)
+        }
+        OwnedExprKind::UnresolvedIdent(name) => {
+            if let Some(t) = scope.lookup_clause_param(name, None) {
+                return t == TermId::TYPE;
+            }
+            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+            if let Some(decl) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
+                return decl_evaluates_to_builtin_type(exec, pt, decl);
+            }
+            name == "Type"
+        }
+        OwnedExprKind::Path { segments, res } => {
+            if let Some((p, i)) = res {
+                return file
+                    .resolve_def(*p, *i)
+                    .is_some_and(|d| decl_evaluates_to_builtin_type(exec, pt, d));
+            }
+            path_prefix_is_builtin_type_in_scope(exec, pt, file, scope, segments)
+        }
+        OwnedExprKind::Projection(..) => {
+            let Some(segs) = collect_dotted_ident_chain(pt.fcu, file, expr_id) else {
+                return false;
+            };
+            if let Some(decl) = resolve_module_path_strict(pt, file, &segs) {
+                return decl_evaluates_to_builtin_type(exec, pt, decl);
+            }
+            if segs.as_slice() == ["builtin", "Type"] {
+                let builtin_sym = pt.fcu.pool.intern_sym(pt.tid, "builtin");
+                return pt.fcu.packages.find_by_name(builtin_sym).is_none();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_builtin_type_in_elab(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> bool {
+    if expr_id.is_none() {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
+            let sym = elab.intern_sym(name);
+            let Some(loc) = elab
+                .locals
+                .lookup_hir(*hid)
+                .filter(|&l| {
+                    elab.locals
+                        .get(l)
+                        .and_then(|s| s.name.get())
+                        .is_none_or(|n| n == sym)
+                })
+                .or_else(|| elab.locals.lookup_name(sym))
+            else {
+                return false;
+            };
+            elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val) == Some(TermId::TYPE)
+        }
+        OwnedExprKind::UnresolvedIdent(name) => {
+            let sym = elab.intern_sym(name);
+            if let Some(loc) = elab.locals.lookup_name(sym) {
+                return elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val)
+                    == Some(TermId::TYPE);
+            }
+            let scope = current_type_scope(elab);
+            expr_is_builtin_type_in_scope(exec, elab.pt, file, &scope, expr_id)
+        }
+        _ => {
+            let scope = current_type_scope(elab);
+            expr_is_builtin_type_in_scope(exec, elab.pt, file, &scope, expr_id)
+        }
+    }
+}
+
+/// If `callee` refers to a canonical `Type.predicates.<pred>` compiler predicate
+/// (with the base receiver resolving to `TermId::TYPE`), returns `Some(pred_name)`.
+///
+/// User-defined types/modules/methods such as `Checker.is_struct`, `Foo.eq`,
+/// `MyMod.predicates.is_int`, or a shadowed `struct Type {}` return `None`.
+pub(crate) fn resolve_type_predicate_callee<'a>(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &'a OwnedFileHir,
+    callee: OwnedExprId,
+) -> Option<&'a str> {
+    if callee.is_none() {
+        return None;
+    }
+    match &file.expr(callee).kind {
+        OwnedExprKind::Projection(pred_recv, pred_name) => match &file.expr(*pred_recv).kind {
+            OwnedExprKind::Projection(type_base, ns)
+                if ns == "predicates"
+                    && expr_is_builtin_type_in_elab(exec, elab, file, *type_base) =>
+            {
+                Some(pred_name.as_str())
+            }
+            OwnedExprKind::Path { segments, res }
+                if res.is_none()
+                    && segments.len() >= 2
+                    && segments
+                        .last()
+                        .is_some_and(|s| s.name == "predicates" && s.args.is_empty())
+                    && path_prefix_is_builtin_type_in_elab(
+                        exec,
+                        elab,
+                        file,
+                        &segments[..segments.len() - 1],
+                    ) =>
+            {
+                Some(pred_name.as_str())
+            }
+            _ => None,
+        },
+        OwnedExprKind::Path { segments, res }
+            if res.is_none()
+                && segments.len() >= 3
+                && segments[segments.len() - 2].name == "predicates"
+                && segments[segments.len() - 2].args.is_empty()
+                && segments[segments.len() - 1].args.is_empty()
+                && path_prefix_is_builtin_type_in_elab(
+                    exec,
+                    elab,
+                    file,
+                    &segments[..segments.len() - 2],
+                ) =>
+        {
+            Some(segments[segments.len() - 1].name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Signature-elaboration counterpart to [`resolve_type_predicate_callee`] using
+/// `PerThread` + `TypeEvalScope` (without a `UnitElab`).
+pub(crate) fn resolve_type_predicate_callee_in_scope<'a>(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &'a OwnedFileHir,
+    scope: &TypeEvalScope,
+    callee: OwnedExprId,
+) -> Option<&'a str> {
+    if callee.is_none() {
+        return None;
+    }
+    match &file.expr(callee).kind {
+        OwnedExprKind::Projection(pred_recv, pred_name) => match &file.expr(*pred_recv).kind {
+            OwnedExprKind::Projection(type_base, ns)
+                if ns == "predicates"
+                    && expr_is_builtin_type_in_scope(exec, pt, file, scope, *type_base) =>
+            {
+                Some(pred_name.as_str())
+            }
+            OwnedExprKind::Path { segments, res }
+                if res.is_none()
+                    && segments.len() >= 2
+                    && segments
+                        .last()
+                        .is_some_and(|s| s.name == "predicates" && s.args.is_empty())
+                    && path_prefix_is_builtin_type_in_scope(
+                        exec,
+                        pt,
+                        file,
+                        scope,
+                        &segments[..segments.len() - 1],
+                    ) =>
+            {
+                Some(pred_name.as_str())
+            }
+            _ => None,
+        },
+        OwnedExprKind::Path { segments, res }
+            if res.is_none()
+                && segments.len() >= 3
+                && segments[segments.len() - 2].name == "predicates"
+                && segments[segments.len() - 2].args.is_empty()
+                && segments[segments.len() - 1].args.is_empty()
+                && path_prefix_is_builtin_type_in_scope(
+                    exec,
+                    pt,
+                    file,
+                    scope,
+                    &segments[..segments.len() - 2],
+                ) =>
+        {
+            Some(segments[segments.len() - 1].name.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn layout_query_from_type_method(name: &str) -> Option<PtcLayoutQuery> {
+    match name {
+        "size_of" => Some(PtcLayoutQuery::SizeOf),
+        "align_of" => Some(PtcLayoutQuery::AlignOf),
+        "stride_of" => Some(PtcLayoutQuery::StrideOf),
+        "bit_width_of" => Some(PtcLayoutQuery::BitWidthOf),
+        _ => None,
+    }
+}
+
+fn layout_query_from_builtin_decl(fcu: &fcu::Fcu, decl: DeclId) -> Option<PtcLayoutQuery> {
+    if !is_builtin_package_decl(fcu, decl) {
+        return None;
+    }
+    match fcu.cold_meta.decl_path(decl)?.as_str() {
+        "builtin.mem.raw.size_of" | "builtin.mem.size_of" => Some(PtcLayoutQuery::SizeOf),
+        "builtin.mem.raw.align_of" | "builtin.mem.align_of" => Some(PtcLayoutQuery::AlignOf),
+        "builtin.mem.raw.stride_of" | "builtin.mem.stride_of" => Some(PtcLayoutQuery::StrideOf),
+        _ => None,
+    }
+}
+
+/// If `callee` refers to a canonical builtin layout query (`Type.{size_of,align_of,
+/// stride_of,bit_width_of}` or `builtin.mem.raw.{size_of,align_of,stride_of}`),
+/// returns its [`PtcLayoutQuery`].
+///
+/// User-defined functions/methods such as `my_size_of`, `fn size_of`, `Foo.size_of`,
+/// or `my_mod.align_of` always return `None`.
+pub(crate) fn resolve_layout_query_callee(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    callee: OwnedExprId,
+) -> Option<PtcLayoutQuery> {
+    if callee.is_none() {
+        return None;
+    }
+    match &file.expr(callee).kind {
+        OwnedExprKind::Projection(base, name) => {
+            if let Some(q) = layout_query_from_type_method(name)
+                && expr_is_builtin_type_in_elab(exec, elab, file, *base)
+            {
+                return Some(q);
+            }
+            let segs = collect_dotted_ident_chain(elab.pt.fcu, file, callee)?;
+            let decl = resolve_module_path_strict(elab.pt, file, &segs)?;
+            layout_query_from_builtin_decl(elab.pt.fcu, decl)
+        }
+        OwnedExprKind::ResolvedDef { def_id, .. } => {
+            let decl = file.resolve_def(def_id.0, def_id.1)?;
+            layout_query_from_builtin_decl(elab.pt.fcu, decl)
+        }
+        OwnedExprKind::UnresolvedIdent(name) => {
+            let sym = elab.intern_sym(name);
+            if elab.locals.lookup_name(sym).is_some()
+                || elab.clause_scope.iter().any(|c| c.0 == sym)
+            {
+                return None;
+            }
+            let decl = lookup_module_or_prelude_export(elab.pt, file.module, file.pkg, sym)?;
+            layout_query_from_builtin_decl(elab.pt.fcu, decl)
+        }
+        OwnedExprKind::Path { segments, res } => {
+            if let Some((p, i)) = res {
+                let decl = file.resolve_def(*p, *i)?;
+                return layout_query_from_builtin_decl(elab.pt.fcu, decl);
+            }
+            if segments.is_empty() || segments.iter().any(|s| !s.args.is_empty()) {
+                return None;
+            }
+            if segments.len() == 1 {
+                let sym = elab.intern_sym(&segments[0].name);
+                if elab.locals.lookup_name(sym).is_some()
+                    || elab.clause_scope.iter().any(|c| c.0 == sym)
+                {
+                    return None;
+                }
+                let decl = lookup_module_or_prelude_export(elab.pt, file.module, file.pkg, sym)?;
+                return layout_query_from_builtin_decl(elab.pt.fcu, decl);
+            }
+            if let Some(q) = layout_query_from_type_method(&segments[segments.len() - 1].name)
+                && path_prefix_is_builtin_type_in_elab(
+                    exec,
+                    elab,
+                    file,
+                    &segments[..segments.len() - 1],
+                )
+            {
+                return Some(q);
+            }
+            let seg_strs: SmallVec<[&str; 4]> = segments.iter().map(|s| s.name.as_str()).collect();
+            let decl = resolve_module_path_strict(elab.pt, file, &seg_strs)?;
+            layout_query_from_builtin_decl(elab.pt.fcu, decl)
+        }
+        _ => None,
+    }
+}
 
 /// Single authoritative mapping from `Type.predicates.*` names to `fcu_ptc::TypeKind`.
 pub(crate) fn predicate_name_to_type_kind(name: &str) -> Option<TypeKind> {
@@ -213,18 +722,14 @@ pub(crate) fn eval_ptc_value_term(
             (cv.val != TermId::ANY_TYPE).then_some(cv.val)
         }
         OwnedExprKind::Application(callee, args) => {
-            let canon = resolve_intrinsic_canonical_name(file, *callee)?;
-            let is_size = canon.ends_with("size_of");
-            let is_align = canon.ends_with("align_of");
-            let is_stride = canon.ends_with("stride_of");
-            let is_bit_width = canon.ends_with("bit_width_of");
-            if !(is_size || is_align || is_stride || is_bit_width) {
+            if args.len() != 1 {
                 return None;
             }
+            let query = resolve_layout_query_callee(exec, elab, file, *callee)?;
             let arg0 = args.first().map(extract_arg_expr)?;
             let scope = current_type_scope(elab);
             let ty = eval_type_in_elab(exec, elab, file, arg0, &scope)?;
-            if is_bit_width {
+            if query == PtcLayoutQuery::BitWidthOf {
                 if let TermData::Primitive(Primitive::BitVec(w)) = elab.pool().view(ty) {
                     return Some(intern_i128(elab, i128::from(w)));
                 }
@@ -240,18 +745,15 @@ pub(crate) fn eval_ptc_value_term(
             let mut world = crate::nominals::FcuLayoutWorld { pt: elab.pt, exec };
             let mut fuel = 128usize;
             let layout = semantic_pool::compute_layout(&mut world, ty, &mut fuel).ok()?;
-            let val: i128 = if is_size {
-                i128::from(layout.size)
-            } else if is_align {
-                i128::from(layout.align)
-            } else if is_stride {
-                i128::from(
+            let val: i128 = match query {
+                PtcLayoutQuery::SizeOf => i128::from(layout.size),
+                PtcLayoutQuery::AlignOf => i128::from(layout.align),
+                PtcLayoutQuery::StrideOf => i128::from(
                     semantic_pool::TypeLayoutQuery::StrideOf
                         .select(layout)
                         .ok()?,
-                )
-            } else {
-                i128::from(layout.size).checked_mul(8)?
+                ),
+                PtcLayoutQuery::BitWidthOf => i128::from(layout.size).checked_mul(8)?,
             };
             Some(intern_i128(elab, val))
         }
@@ -270,8 +772,10 @@ fn extract_bit_width_of_arg(
     let OwnedExprKind::Application(callee, args) = &file.expr(expr_id).kind else {
         return None;
     };
-    let canon = resolve_intrinsic_canonical_name(file, *callee)?;
-    if !canon.ends_with("bit_width_of") {
+    if args.len() != 1
+        || resolve_layout_query_callee(exec, elab, file, *callee)
+            != Some(PtcLayoutQuery::BitWidthOf)
+    {
         return None;
     }
     let arg0 = args.first().map(extract_arg_expr)?;
@@ -711,11 +1215,7 @@ pub(crate) fn lower_hir_expr_to_ptc_formula(
             Some(Formula::matches(MatchDomain::Value, val_subj, mp))
         }
         OwnedExprKind::Application(callee, args) => {
-            let pred_name = match &file.expr(*callee).kind {
-                OwnedExprKind::Projection(_, name) => Some(name.as_str()),
-                OwnedExprKind::Path { segments, .. } => segments.last().map(|s| s.name.as_str()),
-                _ => None,
-            }?;
+            let pred_name = resolve_type_predicate_callee(exec, elab, file, *callee)?;
             lower_type_predicate_call_to_ptc(exec, elab, file, pred_name, args, depth + 1)
         }
         _ => None,

@@ -653,18 +653,3 @@ pub(crate) fn helper(fcu: &Fcu, u: &IirUnit, helper: Helper<'_>) -> String {
     preview(fcu, &fcu.pool.term_slice(u.key.type_args), &mut av);
     path.finish(tag, leaf, &av, full_digest(node(role, &fields)))
 }
-
-pub(crate) fn dynamic_drop(fcu: &Fcu, interface: DeclId) -> Result<String, crate::EmitError> {
-    let m = fcu
-        .decls
-        .meta(interface)
-        .ok_or_else(|| crate::EmitError::MalformedUnit("missing dynamic drop interface".into()))?;
-    let mut path = View::default();
-    let mut owner = parts(fcu, interface, &mut path);
-    path.segment('T', fcu.pool.sym_str(m.name));
-    owner.push(decl_digest(fcu, interface));
-    let mut args = View::default();
-    args.arguments(0);
-    let digest = full_digest(node("dyn-drop", &[target(fcu), node("owner", &owner)]));
-    Ok(path.finish('D', "drop", &args, digest))
-}

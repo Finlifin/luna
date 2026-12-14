@@ -1152,12 +1152,17 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
-        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
-            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
-                .iter()
-                .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
-            _ => false,
-        },
+        TermData::ContextualClosure { signature, context } => {
+            if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
+                return true;
+            }
+            match fcu.pool.view(context) {
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                    .iter()
+                    .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+                _ => false,
+            }
+        }
         TermData::NormalForm { head, args, .. } => {
             let head_name = fcu
                 .decls

@@ -2803,6 +2803,7 @@ mod capturing_tests {
             interface_args: ExtraSlice::EMPTY,
             subject_ty: TermId::U32,
             env_shape: RuntimeEnvShapeId::EMPTY,
+            owns_payload: false,
         });
         let errs = verify_iir_unit(&fcu, &bad_vt_iface)
             .expect_err("must reject non-Trait interface in vtable");
@@ -2823,6 +2824,7 @@ mod capturing_tests {
             interface_args: ExtraSlice::EMPTY,
             subject_ty: rigid_ty,
             env_shape: RuntimeEnvShapeId::EMPTY,
+            owns_payload: false,
         });
         let errs = verify_iir_unit(&fcu, &bad_vt_subj)
             .expect_err("must reject unresolved Rigid subject_ty in vtable");

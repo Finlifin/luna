@@ -3367,3 +3367,236 @@ fn contextual_trait_object_physical_layout_matches_bare_and_captures_env() {
         "contextual %c dyn Trait capturing 1 runtime pointer must lower to {{ ptr, ptr, ptr }}"
     );
 }
+
+#[test]
+fn issue_0060_and_0061_trait_method_effect_abi_and_vtable_ownership_key() {
+    use fcu::{
+        DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData, ExtraSlice, Fcu, PackageEntry,
+        PackageFlags, PackageId, SafetyLevel, ThreadId,
+    };
+    use fcu_iir::{DynVtableKey, MonoWorklist, RuntimeEnvShapeId};
+    use semantic_pool::{EffectOpRef, ParamSpec, Sort, TermId, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let module = fcu
+        .modules
+        .add_module(PackageId(0), None, true, fcu.pool.intern_sym(tid, "app"));
+    let pkg = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: fcu.pool.intern_sym(tid, "app"),
+        semantic_id: 1,
+        flags: PackageFlags::IS_PRIMARY,
+        merkle_key: [0; 32],
+        root_module: module,
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+
+    let alloc_decl_nosig = |name: &str, path: &str, kind: DeclKind, flags: DeclFlags, h: u8| {
+        let d = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg,
+            kind,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module,
+            flags,
+            hir_item: 0,
+            name: fcu.pool.intern_sym(tid, name),
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128([h; 16]),
+        });
+        fcu.cold_meta.set_decl_path(d, path.to_string());
+        d
+    };
+
+    // Direct-passing effect op + capturing effect op.
+    let dp_eff = alloc_decl_nosig(
+        "get_bias",
+        "app.get_bias",
+        DeclKind::EffectOp,
+        DeclFlags::IS_PUBLIC | DeclFlags::IS_DIRECT_PASSING,
+        1,
+    );
+    let cap_eff = alloc_decl_nosig(
+        "add_bias",
+        "app.add_bias",
+        DeclKind::EffectOp,
+        DeclFlags::IS_PUBLIC,
+        2,
+    );
+    let cap_eff_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[
+                ParamSpec {
+                    ty: TermId::I32,
+                    sort: Sort::Runtime,
+                },
+                ParamSpec {
+                    ty: TermId::CONTINUATION,
+                    sort: Sort::Runtime,
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    fcu.decls.sigs.publish(
+        cap_eff.0,
+        DeclSigData {
+            sig: cap_eff_sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+
+    let tr = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Worker",
+        "app.Worker",
+        DeclKind::Trait,
+        DeclAttrBits::empty(),
+    );
+    let m_dp = alloc_decl_nosig(
+        "work_dp",
+        "app.Worker.work_dp",
+        DeclKind::Method,
+        DeclFlags::IS_PUBLIC,
+        3,
+    );
+    let m_cap = alloc_decl_nosig(
+        "work_cap",
+        "app.Worker.work_cap",
+        DeclKind::Method,
+        DeclFlags::IS_PUBLIC,
+        4,
+    );
+
+    let self_ptr = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::I32));
+    let dp_comp = fcu.pool.intern_term(
+        tid,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: dp_eff,
+                args: &[],
+            }],
+            result: TermId::I32,
+        },
+    );
+    let cap_comp = fcu.pool.intern_term(
+        tid,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: cap_eff,
+                args: &[],
+            }],
+            result: TermId::I32,
+        },
+    );
+    let params = [
+        ParamSpec {
+            ty: self_ptr,
+            sort: Sort::Runtime,
+        },
+        ParamSpec {
+            ty: TermId::I32,
+            sort: Sort::Runtime,
+        },
+    ];
+    let dp_fn_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &params,
+            result: dp_comp,
+        },
+    );
+    let cap_fn_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &params,
+            result: cap_comp,
+        },
+    );
+    fcu.decls.sigs.publish(
+        m_dp.0,
+        DeclSigData {
+            sig: dp_fn_ty,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+    fcu.decls.sigs.publish(
+        m_cap.0,
+        DeclSigData {
+            sig: cap_fn_ty,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+
+    let (dp_slots, dp_ctx) = fcu_iir::unit::trait_method_effect_abi(&fcu, m_dp, &[]);
+    assert_eq!(
+        dp_slots.len(),
+        1,
+        "direct_passing trait method must require 1 evidence slot"
+    );
+    assert_eq!(dp_slots[0].op_decl, dp_eff);
+    assert!(
+        !dp_ctx,
+        "direct_passing trait method must not take exec_ctx"
+    );
+
+    let (cap_slots, cap_ctx) = fcu_iir::unit::trait_method_effect_abi(&fcu, m_cap, &[]);
+    assert!(
+        cap_slots.is_empty(),
+        "capturing trait method resolves evidence via exec_ctx"
+    );
+    assert!(cap_ctx, "capturing trait method must require exec_ctx");
+
+    // Verify `DynVtableKey` distinguishes borrowed (`owns_payload: false`) vs owned (`owns_payload: true`).
+    let mut wl = MonoWorklist::new();
+    let borrowed = DynVtableKey {
+        interface: tr,
+        interface_args: ExtraSlice::EMPTY,
+        subject_ty: TermId::I32,
+        env_shape: RuntimeEnvShapeId::EMPTY,
+        owns_payload: false,
+    };
+    let owned = DynVtableKey {
+        owns_payload: true,
+        ..borrowed
+    };
+    assert!(wl.record_vtable(&fcu.pool, borrowed));
+    assert!(
+        wl.record_vtable(&fcu.pool, owned),
+        "owned and borrowed vtables for same (interface, subject) must stay distinct"
+    );
+    assert!(!wl.record_vtable(&fcu.pool, owned));
+    assert_eq!(wl.vtables().len(), 2);
+}

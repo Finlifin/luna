@@ -748,6 +748,10 @@ pub struct DynVtableKey {
     pub interface_args: ExtraSlice,
     pub subject_ty: TermId,
     pub env_shape: RuntimeEnvShapeId,
+    /// `true` when constructed by value (`x.dyn(Trait)`, owning the payload and
+    /// populating vtable slot 0 with drop glue); `false` for borrowed views
+    /// (`x.ref.dyn(Trait)`, where vtable slot 0 is always `null`).
+    pub owns_payload: bool,
 }
 
 /// Concrete destructor / drop glue root discovered from `FnVerificationSummary::cleanup_sites`.
@@ -786,7 +790,7 @@ pub struct MonoWorklist {
     drop_glues: Vec<DropGlueRoot>,
     seen_drops: FxHashSet<(u64, RuntimeEnvShapeId)>,
     vtables: Vec<DynVtableKey>,
-    seen_vtables: FxHashSet<(DeclId, SmallVec<[u64; 4]>, u64, RuntimeEnvShapeId)>,
+    seen_vtables: FxHashSet<(DeclId, SmallVec<[u64; 4]>, u64, RuntimeEnvShapeId, bool)>,
 }
 
 impl MonoWorklist {
@@ -833,10 +837,13 @@ impl MonoWorklist {
             .map(|&t| pool.stable_hash(t))
             .collect();
         let subj_hash = pool.stable_hash(key.subject_ty);
-        if self
-            .seen_vtables
-            .insert((key.interface, arg_hashes, subj_hash, key.env_shape))
-        {
+        if self.seen_vtables.insert((
+            key.interface,
+            arg_hashes,
+            subj_hash,
+            key.env_shape,
+            key.owns_payload,
+        )) {
             self.vtables.push(key);
             true
         } else {

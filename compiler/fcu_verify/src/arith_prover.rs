@@ -198,6 +198,11 @@ impl Interval {
     }
 
     #[inline]
+    pub fn is_proven_not_neg_one(self) -> bool {
+        !self.is_empty() && (self.lo > Bound::Finite(-1) || self.hi < Bound::Finite(-1))
+    }
+
+    #[inline]
     pub fn is_proven_nonneg(self) -> bool {
         !self.is_empty() && self.lo >= Bound::Finite(0)
     }
@@ -370,14 +375,26 @@ pub fn primitive_int_domain(fcu: &Fcu, ty: TermId) -> Option<Interval> {
         Primitive::I8 => Some(Interval::finite(i8::MIN as i128, i8::MAX as i128)),
         Primitive::I16 => Some(Interval::finite(i16::MIN as i128, i16::MAX as i128)),
         Primitive::I32 => Some(Interval::finite(i32::MIN as i128, i32::MAX as i128)),
-        Primitive::I64 | Primitive::Isize => {
-            Some(Interval::finite(i64::MIN as i128, i64::MAX as i128))
+        Primitive::I64 => Some(Interval::finite(i64::MIN as i128, i64::MAX as i128)),
+        Primitive::Isize => {
+            if fcu.target_pointer_bits == 32 {
+                Some(Interval::finite(i32::MIN as i128, i32::MAX as i128))
+            } else {
+                Some(Interval::finite(i64::MIN as i128, i64::MAX as i128))
+            }
         }
         Primitive::I128 => Some(Interval::finite(i128::MIN, i128::MAX)),
         Primitive::U8 => Some(Interval::finite(0, u8::MAX as i128)),
         Primitive::U16 => Some(Interval::finite(0, u16::MAX as i128)),
         Primitive::U32 => Some(Interval::finite(0, u32::MAX as i128)),
-        Primitive::U64 | Primitive::Usize => Some(Interval::finite(0, u64::MAX as i128)),
+        Primitive::U64 => Some(Interval::finite(0, u64::MAX as i128)),
+        Primitive::Usize => {
+            if fcu.target_pointer_bits == 32 {
+                Some(Interval::finite(0, u32::MAX as i128))
+            } else {
+                Some(Interval::finite(0, u64::MAX as i128))
+            }
+        }
         Primitive::U128 => Some(Interval::new(Bound::Finite(0), Bound::PosInf)),
         Primitive::SizedInt { signed, width } => {
             if width == 0 {
@@ -427,15 +444,14 @@ pub fn primitive_safe_arith_domain(fcu: &Fcu, ty: TermId) -> Option<Interval> {
     };
     match p {
         Primitive::Isize => {
-            // Host pointer width in luna is 64-bit; on 32-bit targets `i32` bounds apply.
-            if cfg!(target_pointer_width = "32") {
+            if fcu.target_pointer_bits == 32 {
                 Some(Interval::finite(i32::MIN as i128, i32::MAX as i128))
             } else {
                 Some(Interval::finite(i64::MIN as i128, i64::MAX as i128))
             }
         }
         Primitive::Usize => {
-            if cfg!(target_pointer_width = "32") {
+            if fcu.target_pointer_bits == 32 {
                 Some(Interval::finite(0, u32::MAX as i128))
             } else {
                 Some(Interval::finite(0, u64::MAX as i128))
@@ -654,6 +670,7 @@ pub struct ArithEnv {
     intervals: FxHashMap<LocalIdx, Interval>,
     bool_vals: FxHashMap<LocalIdx, bool>,
     non_zero: FxHashSet<LocalIdx>,
+    not_neg_one: FxHashSet<LocalIdx>,
     /// Relational upper bounds `(u, v) -> c` representing `u - v <= c`.
     diff_upper: FxHashMap<(LocalIdx, LocalIdx), i128>,
     /// Active locals currently participating in `diff_upper` (capped at `MAX_DBM_VARS`).
@@ -717,6 +734,11 @@ impl ArithEnv {
     }
 
     #[inline]
+    pub fn is_local_not_neg_one(&self, local: LocalIdx) -> bool {
+        self.not_neg_one.contains(&local) || self.interval_of(local).is_proven_not_neg_one()
+    }
+
+    #[inline]
     pub fn diff_bound(&self, u: LocalIdx, v: LocalIdx) -> Option<i128> {
         if u == v {
             return Some(0);
@@ -754,6 +776,23 @@ impl ArithEnv {
         }
     }
 
+    pub fn set_local_not_neg_one(&mut self, local: LocalIdx) {
+        if self.unreachable {
+            return;
+        }
+        let iv = self.interval_of(local);
+        if iv.as_exact() == Some(-1) {
+            self.unreachable = true;
+            return;
+        }
+        self.not_neg_one.insert(local);
+        if iv.lo == Bound::Finite(-1) {
+            self.tighten_interval(local, Interval::new(Bound::Finite(0), iv.hi));
+        } else if iv.hi == Bound::Finite(-1) {
+            self.tighten_interval(local, Interval::new(iv.lo, Bound::Finite(-2)));
+        }
+    }
+
     /// Intersect `local`'s interval with `bound`, propagating to any directly related DBM locals.
     pub fn tighten_interval(&mut self, local: LocalIdx, bound: Interval) {
         if self.unreachable {
@@ -773,8 +812,15 @@ impl ArithEnv {
             self.unreachable = true;
             return;
         }
+        if next.as_exact() == Some(-1) && self.not_neg_one.contains(&local) {
+            self.unreachable = true;
+            return;
+        }
         if next.is_proven_nonzero() {
             self.non_zero.insert(local);
+        }
+        if next.is_proven_not_neg_one() {
+            self.not_neg_one.insert(local);
         }
 
         // Propagate new bounds along existing difference constraints involving `local`.
@@ -938,6 +984,9 @@ impl ArithEnv {
         if self.is_local_nonzero(orig) {
             self.non_zero.insert(snap);
         }
+        if self.is_local_not_neg_one(orig) {
+            self.not_neg_one.insert(snap);
+        }
         self.add_diff_upper(snap, orig, 0);
         self.add_diff_upper(orig, snap, 0);
     }
@@ -952,8 +1001,12 @@ impl ArithEnv {
         self.intervals.insert(local, dom);
         self.bool_vals.remove(&local);
         self.non_zero.remove(&local);
+        self.not_neg_one.remove(&local);
         if dom.is_proven_nonzero() {
             self.non_zero.insert(local);
+        }
+        if dom.is_proven_not_neg_one() {
+            self.not_neg_one.insert(local);
         }
         self.diff_upper
             .retain(|&(u, v), _| u != local && v != local);
@@ -1009,8 +1062,12 @@ impl ArithEnv {
             self.intervals.insert(dst, new_iv);
             self.bool_vals.remove(&dst);
             self.non_zero.remove(&dst);
+            self.not_neg_one.remove(&dst);
             if val.is_nonzero || new_iv.is_proven_nonzero() {
                 self.non_zero.insert(dst);
+            }
+            if val.is_not_neg_one || new_iv.is_proven_not_neg_one() {
+                self.not_neg_one.insert(dst);
             }
             return;
         }
@@ -1031,8 +1088,12 @@ impl ArithEnv {
             self.intervals.insert(dst, new_iv);
             self.bool_vals.remove(&dst);
             self.non_zero.remove(&dst);
+            self.not_neg_one.remove(&dst);
             if val.is_nonzero || new_iv.is_proven_nonzero() {
                 self.non_zero.insert(dst);
+            }
+            if val.is_not_neg_one || new_iv.is_proven_not_neg_one() {
+                self.not_neg_one.insert(dst);
             }
             for (z, c) in old_upper {
                 if let Some(dec_c) = c.checked_sub(1) {
@@ -1053,6 +1114,9 @@ impl ArithEnv {
         }
         if val.is_nonzero || new_iv.is_proven_nonzero() {
             self.non_zero.insert(dst);
+        }
+        if val.is_not_neg_one || new_iv.is_proven_not_neg_one() {
+            self.not_neg_one.insert(dst);
         }
         if !mentions_dst {
             if let Some(ref lin) = val.lin {
@@ -1244,12 +1308,14 @@ impl ArithEnv {
         if iv.lo >= Bound::Finite(1) || iv.hi <= Bound::Finite(-1) {
             return Some(false);
         }
-        if expr.constant == 0
-            && expr.terms.len() == 1
-            && (expr.terms[0].1 == 1 || expr.terms[0].1 == -1)
-            && self.is_local_nonzero(expr.terms[0].0)
-        {
-            return Some(false);
+        if expr.terms.len() == 1 && (expr.terms[0].1 == 1 || expr.terms[0].1 == -1) {
+            let (v, a) = expr.terms[0];
+            if expr.constant == 0 && self.is_local_nonzero(v) {
+                return Some(false);
+            }
+            if expr.constant == a && self.is_local_not_neg_one(v) {
+                return Some(false);
+            }
         }
         None
     }
@@ -1382,6 +1448,9 @@ impl ArithEnv {
                 if expr.constant == 0 {
                     self.set_local_nonzero(v);
                 } else if let Some(excluded) = expr.constant.checked_mul(-a) {
+                    if excluded == -1 {
+                        self.set_local_not_neg_one(v);
+                    }
                     let iv = self.interval_of(v);
                     if iv.lo == Bound::Finite(excluded)
                         && let Some(lo1) = excluded.checked_add(1)
@@ -1434,6 +1503,14 @@ impl ArithEnv {
         for &k in &other.non_zero {
             if self.interval_of(k).is_proven_nonzero() {
                 self.non_zero.insert(k);
+            }
+        }
+
+        // Join not-neg-one (keep locals proven `!= -1` in BOTH branches).
+        self.not_neg_one.retain(|&k| other.is_local_not_neg_one(k));
+        for &k in &other.not_neg_one {
+            if self.interval_of(k).is_proven_not_neg_one() {
+                self.not_neg_one.insert(k);
             }
         }
 
@@ -1499,6 +1576,7 @@ pub struct ArithVal {
     pub lin: Option<LinExpr>,
     pub bool_val: Option<bool>,
     pub is_nonzero: bool,
+    pub is_not_neg_one: bool,
     /// If `Some(src)`, this value is proven strictly less than `src` (`val <= src - 1`) in `Z`.
     pub strict_less_than: Option<LocalIdx>,
 }
@@ -1520,6 +1598,7 @@ impl ArithVal {
             lin: None,
             bool_val: None,
             is_nonzero: domain.is_proven_nonzero(),
+            is_not_neg_one: domain.is_proven_not_neg_one(),
             strict_less_than: None,
         }
     }
@@ -1530,6 +1609,7 @@ impl ArithVal {
             lin: Some(LinExpr::constant(v)),
             bool_val: None,
             is_nonzero: v != 0,
+            is_not_neg_one: v != -1,
             strict_less_than: None,
         }
     }
@@ -1540,6 +1620,7 @@ impl ArithVal {
             lin: None,
             bool_val: Some(b),
             is_nonzero: false,
+            is_not_neg_one: false,
             strict_less_than: None,
         }
     }
@@ -1582,6 +1663,7 @@ pub fn eval_expr_arith(
                 lin,
                 bool_val: env.bool_of(l),
                 is_nonzero: env.is_local_nonzero(l) || iv.is_proven_nonzero(),
+                is_not_neg_one: env.is_local_not_neg_one(l) || iv.is_proven_not_neg_one(),
                 strict_less_than: None,
             }
         }
@@ -1599,6 +1681,7 @@ pub fn eval_expr_arith(
                 lin: None,
                 bool_val: b,
                 is_nonzero: false,
+                is_not_neg_one: false,
                 strict_less_than: None,
             }
         }
@@ -1616,6 +1699,7 @@ pub fn eval_expr_arith(
                     lin,
                     bool_val: None,
                     is_nonzero: iv_inner.is_nonzero || refined_iv.is_proven_nonzero(),
+                    is_not_neg_one: refined_iv.is_proven_not_neg_one(),
                     strict_less_than: None,
                 }
             } else {
@@ -1636,6 +1720,7 @@ pub fn eval_expr_arith(
                         lin: None,
                         bool_val: b,
                         is_nonzero: false,
+                        is_not_neg_one: false,
                         strict_less_than: None,
                     };
                 }
@@ -1663,6 +1748,7 @@ pub fn eval_expr_arith(
                             lin: lin_sum,
                             bool_val: None,
                             is_nonzero: bounded.is_proven_nonzero(),
+                            is_not_neg_one: bounded.is_proven_not_neg_one(),
                             strict_less_than: None,
                         }
                     } else {
@@ -1693,6 +1779,7 @@ pub fn eval_expr_arith(
                             lin: lin_diff,
                             bool_val: None,
                             is_nonzero: bounded.is_proven_nonzero(),
+                            is_not_neg_one: bounded.is_proven_not_neg_one(),
                             strict_less_than: None,
                         }
                     } else {
@@ -1727,6 +1814,7 @@ pub fn eval_expr_arith(
                             bool_val: None,
                             is_nonzero: (lv.is_nonzero && rv.is_nonzero)
                                 || bounded.is_proven_nonzero(),
+                            is_not_neg_one: bounded.is_proven_not_neg_one(),
                             strict_less_than: None,
                         }
                     } else {
@@ -1754,6 +1842,7 @@ pub fn eval_expr_arith(
                             lin,
                             bool_val: None,
                             is_nonzero: div_iv.is_proven_nonzero(),
+                            is_not_neg_one: div_iv.is_proven_not_neg_one(),
                             strict_less_than: strict_less,
                         }
                     } else if let (Some(a), Some(b)) =
@@ -1778,11 +1867,15 @@ pub fn eval_expr_arith(
                             lin,
                             bool_val: None,
                             is_nonzero: rem_iv.is_proven_nonzero(),
+                            is_not_neg_one: rem_iv.is_proven_not_neg_one(),
                             strict_less_than: None,
                         }
                     } else if let (Some(a), Some(b)) =
                         (lv.interval.as_exact(), rv.interval.as_exact())
                         && b != 0
+                        && !(ty_dom.lo < Bound::Finite(0)
+                            && Bound::Finite(a) == ty_dom.lo
+                            && b == -1)
                         && let Some(r) = a.checked_rem(b)
                     {
                         ArithVal::constant_int(r)
@@ -1805,6 +1898,8 @@ pub fn eval_expr_arith(
                         lin: inner.lin,
                         bool_val: inner.bool_val,
                         is_nonzero: inner.is_nonzero,
+                        is_not_neg_one: inner.is_not_neg_one
+                            || inner.interval.intersect(ty_dom).is_proven_not_neg_one(),
                         strict_less_than: inner.strict_less_than,
                     }
                 } else {
@@ -2185,6 +2280,8 @@ fn refine_local_against_interval(env: &mut ArithEnv, local: LocalIdx, cmp: CmpOp
         CmpOp::Ne => {
             if rhs.as_exact() == Some(0) {
                 env.set_local_nonzero(local);
+            } else if rhs.as_exact() == Some(-1) {
+                env.set_local_not_neg_one(local);
             }
         }
         CmpOp::Le => env.tighten_interval(local, Interval::new(Bound::NegInf, rhs.hi)),

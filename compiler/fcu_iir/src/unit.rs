@@ -1640,6 +1640,22 @@ impl IirUnit {
                         }
                     }
                 }
+                IirOp::DynCall => {
+                    if let Some(IirInstView::DynCall {
+                        receiver, member, ..
+                    }) = self.inst_view(IirId(i as u32))
+                    {
+                        let recv_ty = self
+                            .tys
+                            .get(receiver.index())
+                            .map_or(TermId::ANY_TYPE, |t| t.core);
+                        let iface_args = trait_object_interface_args(fcu, recv_ty);
+                        let (_, takes_ctx) = trait_method_effect_abi(fcu, member, &iface_args);
+                        if takes_ctx {
+                            return true;
+                        }
+                    }
+                }
                 IirOp::Intrinsic => {
                     if let Some(IirInstView::Intrinsic {
                         family, variant, ..
@@ -2570,7 +2586,13 @@ impl IirUnit {
         h.update_u32(self.vtables.len() as u32);
         for vt in &self.vtables {
             hash_decl_stable(fcu, vt.interface, &mut h);
+            let iface_args = fcu.pool.term_slice(vt.interface_args);
+            h.update_u32(iface_args.len() as u32);
+            for arg in iface_args {
+                crate::mono::hash_term_canonical(fcu, arg, &mut h);
+            }
             crate::mono::hash_term_canonical(fcu, vt.subject_ty, &mut h);
+            h.update_u8(u8::from(vt.owns_payload));
         }
 
         h.update_u32(self.nominals.len() as u32);
@@ -3271,6 +3293,17 @@ impl EvidenceSlot {
 /// alongside `exec_ctx` would be unused on the callee side and force redundant
 /// `flurry_ev_lookup` traversals at every call site.
 pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot> {
+    collect_evidence_slots_with_args(fcu, effect_row, &[])
+}
+
+/// Extract the canonically sorted, deduplicated list of `Direct` / `DirectPassing`
+/// evidence slots required by `effect_row`, substituting top-level `Bound(index)`
+/// arguments against `iface_args` (used for generic trait method signatures).
+pub fn collect_evidence_slots_with_args(
+    fcu: &Fcu,
+    effect_row: TermId,
+    iface_args: &[TermId],
+) -> Vec<EvidenceSlot> {
     if effect_row_needs_exec_ctx(fcu, effect_row) {
         return Vec::new();
     }
@@ -3280,9 +3313,24 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
         if !matches!(abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
             continue;
         }
+        let op_args_hash = if iface_args.is_empty() || op.args.is_empty() {
+            hash_effect_arguments(fcu, &op.args)
+        } else {
+            let resolved: SmallVec<[TermId; 4]> = op
+                .args
+                .iter()
+                .map(|&a| match fcu.pool.view(a) {
+                    semantic_pool::TermData::Bound { index, .. } => {
+                        iface_args.get(index as usize).copied().unwrap_or(a)
+                    }
+                    _ => a,
+                })
+                .collect();
+            hash_effect_arguments(fcu, &resolved)
+        };
         let slot = EvidenceSlot {
             op_decl: op.decl,
-            op_args_hash: hash_effect_arguments(fcu, &op.args),
+            op_args_hash,
             abi,
         };
         if !slots.contains(&slot) {
@@ -3297,6 +3345,84 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
         (digest.finalize(), slot.op_args_hash)
     });
     slots
+}
+
+/// Returns the trait `DeclId` if `ty` is a bare `dyn Trait` (`TermData::TraitObject`)
+/// or a contextual `%c dyn Trait` (`TermData::ContextualClosure { signature: TraitObject, .. }`).
+pub fn trait_object_interface(fcu: &Fcu, ty: TermId) -> Option<DeclId> {
+    match fcu.pool.view(ty) {
+        semantic_pool::TermData::TraitObject { interface, .. } => Some(interface),
+        semantic_pool::TermData::ContextualClosure { signature, .. } => {
+            match fcu.pool.view(signature) {
+                semantic_pool::TermData::TraitObject { interface, .. } => Some(interface),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract concrete trait interface arguments from a bare `dyn Trait<Args...>` or
+/// contextual `%c dyn Trait<Args...>` term.
+pub fn trait_object_interface_args(fcu: &Fcu, ty: TermId) -> SmallVec<[TermId; 4]> {
+    match fcu.pool.view(ty) {
+        semantic_pool::TermData::TraitObject { args, .. } => args.into_iter().collect(),
+        semantic_pool::TermData::ContextualClosure { signature, .. } => {
+            match fcu.pool.view(signature) {
+                semantic_pool::TermData::TraitObject { args, .. } => args.into_iter().collect(),
+                _ => SmallVec::new(),
+            }
+        }
+        _ => SmallVec::new(),
+    }
+}
+
+/// Canonical vtable method thunk effect ABI for a trait method declaration `member_decl`
+/// instantiated with `iface_args`.
+///
+/// Returns `(evidence_slots, takes_exec_ctx)` matching `collect_evidence_slots` and
+/// `callable_type_takes_exec_ctx`, used as the single source of truth by both
+/// `vtable_method_thunk_sig` / `emit_vtable_thunk` and `IirInstView::DynCall`.
+pub fn trait_method_effect_abi(
+    fcu: &Fcu,
+    member_decl: DeclId,
+    iface_args: &[TermId],
+) -> (Vec<EvidenceSlot>, bool) {
+    let Some(sig_data) = fcu.decls.sigs.get(member_decl.0) else {
+        return (Vec::new(), false);
+    };
+    let mut fn_ty = sig_data.sig;
+    for _ in 0..4 {
+        match fcu.pool.view(fn_ty) {
+            semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::AbiFunction { inner, .. } => fn_ty = inner,
+            _ => break,
+        }
+    }
+    let semantic_pool::TermData::Function { params, result, .. } = fcu.pool.view(fn_ty) else {
+        return (Vec::new(), false);
+    };
+    let method_eff_row = match fcu.pool.view(result) {
+        semantic_pool::TermData::Computation { .. } => result,
+        _ => TermId::EMPTY_ROW,
+    };
+    let ev_slots = collect_evidence_slots_with_args(fcu, method_eff_row, iface_args);
+    let takes_ctx = effect_row_needs_exec_ctx(fcu, method_eff_row)
+        || params
+            .into_iter()
+            .skip(1)
+            .filter(|p| p.sort == semantic_pool::Sort::Runtime)
+            .any(|p| {
+                let pty = match fcu.pool.view(p.ty) {
+                    semantic_pool::TermData::Bound { index, .. } => {
+                        iface_args.get(index as usize).copied().unwrap_or(p.ty)
+                    }
+                    _ => p.ty,
+                };
+                type_carries_continuation(fcu, pty)
+            });
+    (ev_slots, takes_ctx)
 }
 
 /// Returns `true` iff `ty` (directly or through by-value struct/enum/tuple/optional/error fields)

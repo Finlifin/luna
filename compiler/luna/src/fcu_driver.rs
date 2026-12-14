@@ -3818,80 +3818,143 @@ fn synthesize_drop_glue_unit(
                 stmts.push(if_inst);
             }
         }
-        TermData::ContextualClosure { context, .. } => {
-            let cap_vec: Vec<TermId> = match fcu.pool.view(context) {
-                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
-                    elems.into_iter().collect()
+        TermData::TraitObject { interface, .. } => {
+            let val_tr = TypeRef::new(root.ty, ptr_env);
+            let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+            let val = unit.push_inst(
+                IirOp::ReadPtr,
+                base_ptr.0 as u64,
+                val_tr,
+                SourceRange::DUMMY,
+            );
+            let tmp_local = LocalIdx(unit.locals.len() as u32);
+            unit.locals.push(IirLocalMeta {
+                ty: val_tr,
+                name: fcu::OptSymId::NONE,
+                flags: body_ir::LocalFlags::empty(),
+                scope_depth: 0,
+            });
+            let init_tmp = unit.push_inst(
+                IirOp::Let,
+                body_ir::pack2(tmp_local.0, val.0),
+                void_tr,
+                SourceRange::DUMMY,
+            );
+            let drop_dyn = unit.push_inst(
+                IirOp::DropTraitObject,
+                body_ir::pack2(tmp_local.0, interface.0),
+                void_tr,
+                SourceRange::DUMMY,
+            );
+            stmts.push(init_tmp);
+            stmts.push(drop_dyn);
+        }
+        TermData::ContextualClosure { signature, context } => {
+            if let TermData::TraitObject { interface, .. } = fcu.pool.view(signature) {
+                let val_tr = TypeRef::new(root.ty, ptr_env);
+                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let val = unit.push_inst(
+                    IirOp::ReadPtr,
+                    base_ptr.0 as u64,
+                    val_tr,
+                    SourceRange::DUMMY,
+                );
+                let tmp_local = LocalIdx(unit.locals.len() as u32);
+                unit.locals.push(IirLocalMeta {
+                    ty: val_tr,
+                    name: fcu::OptSymId::NONE,
+                    flags: body_ir::LocalFlags::empty(),
+                    scope_depth: 0,
+                });
+                let init_tmp = unit.push_inst(
+                    IirOp::Let,
+                    body_ir::pack2(tmp_local.0, val.0),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                let drop_dyn = unit.push_inst(
+                    IirOp::DropTraitObject,
+                    body_ir::pack2(tmp_local.0, interface.0),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(init_tmp);
+                stmts.push(drop_dyn);
+            } else {
+                let cap_vec: Vec<TermId> = match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                        elems.into_iter().collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let mut cap_drops: Vec<fcu_iir::IirId> = Vec::new();
+                for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
+                    if term_needs_drop_shallow(fcu, ct) {
+                        let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                        let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let cptr = unit.push_inst(
+                            IirOp::PtrAnonField,
+                            body_ir::pack2(base_ptr.0, (ci + 1) as u32),
+                            TypeRef::from_closed(cptr_ty),
+                            SourceRange::DUMMY,
+                        );
+                        cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                    }
                 }
-                _ => Vec::new(),
-            };
-            let mut cap_drops: Vec<fcu_iir::IirId> = Vec::new();
-            for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
-                if term_needs_drop_shallow(fcu, ct) {
-                    let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                if !cap_drops.is_empty() {
+                    let usize_ptr_ty = fcu
+                        .pool
+                        .intern_term(pt.tid, &TermKey::Pointer(TermId::USIZE));
                     let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                    let cptr = unit.push_inst(
+                    let fn_slot_ptr = unit.push_inst(
                         IirOp::PtrAnonField,
-                        body_ir::pack2(base_ptr.0, (ci + 1) as u32),
-                        TypeRef::from_closed(cptr_ty),
+                        body_ir::pack2(base_ptr.0, 0),
+                        TypeRef::from_closed(usize_ptr_ty),
                         SourceRange::DUMMY,
                     );
-                    cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                    let fn_word = unit.push_inst(
+                        IirOp::ReadPtr,
+                        fn_slot_ptr.0 as u64,
+                        TypeRef::from_closed(TermId::USIZE),
+                        SourceRange::DUMMY,
+                    );
+                    let zero_word = unit.push_inst(
+                        IirOp::LitU64,
+                        0,
+                        TypeRef::from_closed(TermId::USIZE),
+                        SourceRange::DUMMY,
+                    );
+                    let cmp_extra = unit.extra.len() as u32;
+                    unit.extra.extend_from_slice(&[fn_word.0, zero_word.0]);
+                    let is_live = unit.push_inst(
+                        IirOp::ScalarCmp,
+                        body_ir::pack_sub(fcu_iir::ScalarCmpOp::Ne as u8, cmp_extra),
+                        TypeRef::from_closed(TermId::BOOL),
+                        SourceRange::DUMMY,
+                    );
+                    let drop_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                    let blk_extra = unit.extra.len() as u32;
+                    unit.extra.push(cap_drops.len() as u32);
+                    for s in cap_drops {
+                        unit.extra.push(s.0);
+                    }
+                    let drop_blk = unit.push_inst(
+                        IirOp::Block,
+                        body_ir::pack2(drop_nop.0, blk_extra),
+                        void_tr,
+                        SourceRange::DUMMY,
+                    );
+                    let else_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                    let if_extra = unit.extra.len() as u32;
+                    unit.extra.extend_from_slice(&[drop_blk.0, else_nop.0]);
+                    let if_inst = unit.push_inst(
+                        IirOp::If,
+                        body_ir::pack2(is_live.0, if_extra),
+                        void_tr,
+                        SourceRange::DUMMY,
+                    );
+                    stmts.push(if_inst);
                 }
-            }
-            if !cap_drops.is_empty() {
-                let usize_ptr_ty = fcu
-                    .pool
-                    .intern_term(pt.tid, &TermKey::Pointer(TermId::USIZE));
-                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                let fn_slot_ptr = unit.push_inst(
-                    IirOp::PtrAnonField,
-                    body_ir::pack2(base_ptr.0, 0),
-                    TypeRef::from_closed(usize_ptr_ty),
-                    SourceRange::DUMMY,
-                );
-                let fn_word = unit.push_inst(
-                    IirOp::ReadPtr,
-                    fn_slot_ptr.0 as u64,
-                    TypeRef::from_closed(TermId::USIZE),
-                    SourceRange::DUMMY,
-                );
-                let zero_word = unit.push_inst(
-                    IirOp::LitU64,
-                    0,
-                    TypeRef::from_closed(TermId::USIZE),
-                    SourceRange::DUMMY,
-                );
-                let cmp_extra = unit.extra.len() as u32;
-                unit.extra.extend_from_slice(&[fn_word.0, zero_word.0]);
-                let is_live = unit.push_inst(
-                    IirOp::ScalarCmp,
-                    body_ir::pack_sub(fcu_iir::ScalarCmpOp::Ne as u8, cmp_extra),
-                    TypeRef::from_closed(TermId::BOOL),
-                    SourceRange::DUMMY,
-                );
-                let drop_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
-                let blk_extra = unit.extra.len() as u32;
-                unit.extra.push(cap_drops.len() as u32);
-                for s in cap_drops {
-                    unit.extra.push(s.0);
-                }
-                let drop_blk = unit.push_inst(
-                    IirOp::Block,
-                    body_ir::pack2(drop_nop.0, blk_extra),
-                    void_tr,
-                    SourceRange::DUMMY,
-                );
-                let else_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
-                let if_extra = unit.extra.len() as u32;
-                unit.extra.extend_from_slice(&[drop_blk.0, else_nop.0]);
-                let if_inst = unit.push_inst(
-                    IirOp::If,
-                    body_ir::pack2(is_live.0, if_extra),
-                    void_tr,
-                    SourceRange::DUMMY,
-                );
-                stmts.push(if_inst);
             }
         }
         TermData::Optional(inner) => {
@@ -4279,7 +4342,8 @@ fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
-        TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
+        TermData::Primitive(semantic_pool::Primitive::Continuation)
+        | TermData::TraitObject { .. } => true,
         TermData::Nominal { decl, args } => {
             if let Some(drop_tr) = fcu.protocols.drop_trait {
                 if !fcu
@@ -4352,12 +4416,15 @@ fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         TermData::Closure { environment, .. } => environment
             .into_iter()
             .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
-        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
-            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
-                .into_iter()
-                .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
-            _ => false,
-        },
+        TermData::ContextualClosure { signature, context } => {
+            matches!(fcu.pool.view(signature), TermData::TraitObject { .. })
+                || match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                        .into_iter()
+                        .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
+                    _ => false,
+                }
+        }
         TermData::NormalForm { head, args, .. } => {
             let head_name = fcu
                 .decls

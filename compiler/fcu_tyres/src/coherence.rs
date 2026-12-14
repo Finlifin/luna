@@ -25,7 +25,7 @@ use crate::codec::{
     ClauseItem, DecodedImplClauses, ParamDecl, decode_impl_clauses, decode_param_decls,
 };
 use crate::error::{Budget, COHERENCE_OVERLAP_CODE, CoherenceConflict, OwnershipError, QueryPhase};
-use crate::matching::{compute_structural_precision, is_builtin_type_head, type_head_key_of_term};
+use crate::matching::{compute_impl_head_precision, is_builtin_type_head, type_head_key_of_term};
 use crate::ptc_bridge::PtcOracle;
 use crate::unify::{UnifyOptions, freeze_type_ref, unify_with_ptc};
 
@@ -584,13 +584,14 @@ pub fn check_bucket_coherence(
         };
         let params_a = decode_param_decls(pool, hdr_a.type_params);
         let clauses_a = decode_impl_clauses(pool, hdr_a.clauses);
-        let prec_a = match compute_structural_precision(pool, hdr_a.subject, budget) {
-            Ok(p) => p.depth,
-            Err(_) => {
-                report.conflicts.push(CoherenceConflict::BudgetExhausted);
-                return report;
-            }
-        };
+        let prec_a =
+            match compute_impl_head_precision(pool, hdr_a.subject, &clauses_a.trait_args, budget) {
+                Ok(p) => p,
+                Err(_) => {
+                    report.conflicts.push(CoherenceConflict::BudgetExhausted);
+                    return report;
+                }
+            };
 
         for &decl_b in &impl_decls[(i + 1)..] {
             if decl_a == decl_b {
@@ -615,8 +616,13 @@ pub fn check_bucket_coherence(
                 continue;
             }
 
-            let prec_b = match compute_structural_precision(pool, hdr_b.subject, budget) {
-                Ok(p) => p.depth,
+            let prec_b = match compute_impl_head_precision(
+                pool,
+                hdr_b.subject,
+                &clauses_b.trait_args,
+                budget,
+            ) {
+                Ok(p) => p,
                 Err(_) => {
                     report.conflicts.push(CoherenceConflict::BudgetExhausted);
                     return report;

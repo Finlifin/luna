@@ -10,8 +10,8 @@ use object.Object;
     source Map.
 -}
 pub struct MapEntry where K, V {
-    key: K,
-    value: V,
+    pub key: K,
+    pub value: V,
 }
 
 {-

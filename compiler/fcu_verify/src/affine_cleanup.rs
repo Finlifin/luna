@@ -345,9 +345,16 @@ struct AffineChecker<'a, 'fcu> {
     /// Used at `ExprView::EffectResume` to emit tail-resume arm-scope cleanup sites (Issue 0043A)
     /// and enforce multi-shot outer local move checks (Issue 0048).
     capturing_handler_frames: Vec<(usize, Vec<LocalTrack>, SmallVec<[LocalIdx; 4]>)>,
-    /// Active `Linear` `DirectPassing` ops installed by enclosing `EffectHandle`s or declared on
-    /// this function's own effect row (`(op_decl, site_expr, is_fn_entry)`), checked at exit/return (Issue 0034).
-    active_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId, bool); 2]>,
+    /// Function-entry `Linear` `DirectPassing` ops declared on this function's own effect row
+    /// (`(op_decl, site_expr)`), checked at function exit / `return` / early error exit (Issue 0034).
+    entry_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId); 2]>,
+    /// Stack of enclosing `EffectHandle` `DirectPassing` frames:
+    /// `(handler_scope_depth, installed_slots)` where each slot is
+    /// `(op_decl, prev_dp_state, is_linear, install_site)` (Issues 0034 & 0068).
+    active_dp_handler_frames: Vec<(
+        usize,
+        SmallVec<[(fcu::DeclId, Option<InitState>, bool, ExprId); 2]>,
+    )>,
     /// Nesting depth of `ExprView::UnsafeScope` (Issue 0040 Defect A).
     unsafe_depth: u32,
     last_expr_is_oneshot_closure: bool,
@@ -1426,6 +1433,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     .map(|f| f.entry_scope_depth);
                 if let Some(depth) = target_depth {
                     let mut exit_state = state.clone();
+                    self.unwind_dp_frames_for_jump(
+                        &mut exit_state,
+                        depth,
+                        expr,
+                        "before breaking out of loop",
+                    );
                     while exit_state.scopes.len() > depth {
                         self.exit_top_scope(&mut exit_state, expr);
                     }
@@ -1447,6 +1460,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     .map(|f| f.entry_scope_depth);
                 if let Some(depth) = target_depth {
                     let mut cont_state = state.clone();
+                    self.unwind_dp_frames_for_jump(
+                        &mut cont_state,
+                        depth,
+                        expr,
+                        "before continuing loop",
+                    );
                     while cont_state.scopes.len() > depth {
                         self.exit_top_scope(&mut cont_state, expr);
                     }
@@ -2139,13 +2158,56 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::DynCast {
                 value,
+                subject,
+                by_pointer,
                 env_arguments,
                 ..
             } => {
+                // Issue 0061: erasing a `Linear` concrete type into a non-linear `dyn Trait`
+                // by value silently discards its linear consumption obligation (`E7409`).
+                if !by_pointer {
+                    let val_ty = if value.is_some() && value.index() < self.body.node_count() {
+                        self.body.ty(value).core
+                    } else {
+                        TermId::VOID
+                    };
+                    if is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        subject.core,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) || is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        val_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "cannot erase `Linear` value into non-linear `dyn` trait object by value; consume the linear value explicitly or borrow it via `.ref.dyn(...)`",
+                        );
+                    }
+                }
                 if let Some(bt) = self.check_expr(state, value) {
                     state.release_borrow_target(bt);
                 }
                 for e in env_arguments.iter() {
+                    if e.is_some() && e.index() < self.body.node_count() {
+                        let ety = self.body.ty(e).core;
+                        if is_linear_with_proven_rigids(
+                            self.pt.fcu,
+                            ety,
+                            &self.proven_linear_rigids,
+                            0,
+                        ) {
+                            self.emit_error(
+                                e,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                "cannot capture `Linear` value into `dyn` trait object environment",
+                            );
+                        }
+                    }
                     if let Some(bt) = self.check_expr(state, e) {
                         state.release_borrow_target(bt);
                     }
@@ -2155,10 +2217,106 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::DynCall {
                 receiver,
+                by_value_receiver,
                 arguments,
                 ..
             } => {
-                if let Some(bt) = self.check_expr(state, receiver) {
+                let mut recv_borrow: Option<BorrowTarget> = None;
+                if !by_value_receiver {
+                    // `*self` trait method dispatch borrows the trait-object receiver without
+                    // moving it, so `p: dyn Trait` remains live for subsequent calls and scope-exit
+                    // `DropTraitObject` cleanup (Issue 0061).
+                    if let Some((local, field_opt)) = self.resolve_root_local(receiver) {
+                        if let Some(track) = state.locals.get(local.index()) {
+                            match &track.state {
+                                InitState::Uninitialized => {
+                                    self.emit_error(
+                                        receiver,
+                                        diag_code::USE_BEFORE_INIT,
+                                        format!(
+                                            "cannot call method on uninitialized local %{}",
+                                            local.0
+                                        ),
+                                    );
+                                }
+                                InitState::Moved { .. } | InitState::MaybeMoved { .. } => {
+                                    self.emit_error(
+                                        receiver,
+                                        diag_code::USE_AFTER_MOVE,
+                                        format!("cannot call method on moved local %{}", local.0),
+                                    );
+                                }
+                                InitState::PartialMoved {
+                                    moved_fields,
+                                    maybe_moved_fields,
+                                    ..
+                                } => {
+                                    if let Some(f) = field_opt {
+                                        if moved_fields.contains(&f)
+                                            || maybe_moved_fields.iter().any(|&(mf, _)| mf == f)
+                                        {
+                                            self.emit_error(
+                                                receiver,
+                                                diag_code::USE_AFTER_MOVE,
+                                                format!(
+                                                    "cannot call method on moved field {} of local %{}",
+                                                    f, local.0
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        self.emit_error(
+                                            receiver,
+                                            diag_code::PARTIAL_MOVE_USE,
+                                            format!(
+                                                "cannot call method on partially moved local %{}",
+                                                local.0
+                                            ),
+                                        );
+                                    }
+                                }
+                                InitState::Live => {}
+                            }
+                        }
+                        let is_mut = self
+                            .body
+                            .locals
+                            .get(local.index())
+                            .is_some_and(|m| m.flags.contains(LocalFlags::MUTABLE));
+                        state.acquire_borrow(local, is_mut, field_opt, expr);
+                        self.record_param_use(
+                            local,
+                            if is_mut {
+                                AffineParamDisposition::BorrowMut
+                            } else {
+                                AffineParamDisposition::BorrowRead
+                            },
+                        );
+                        recv_borrow = Some(BorrowTarget {
+                            owner: local,
+                            is_mut,
+                            field: field_opt,
+                        });
+                    } else {
+                        if let Some(bt) = self.check_expr(state, receiver) {
+                            recv_borrow = Some(bt);
+                        }
+                        if receiver.is_some() && receiver.index() < self.body.node_count() {
+                            let rty = self.body.ty(receiver).core;
+                            if !is_copy_with_proven_rigids(
+                                self.pt,
+                                rty,
+                                self.provider,
+                                &self.proven_copy_rigids,
+                                0,
+                            ) && self.provider.needs_drop_type(self.pt, rty)
+                            {
+                                self.has_implicit_drop = true;
+                                self.record_drop_root(rty);
+                            }
+                        }
+                    }
+                } else if let Some(bt) = self.check_expr(state, receiver) {
                     state.release_borrow_target(bt);
                 }
                 for arg in arguments.iter() {
@@ -2166,6 +2324,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         state.release_borrow_target(bt);
                     }
                 }
+                if let Some(bt) = recv_borrow {
+                    state.release_borrow_target(bt);
+                }
+                self.mark_live_drops_across_unwind(state);
                 if self.body.ty(expr).core == TermId::NEVER {
                     state.diverged = true;
                 }
@@ -2365,12 +2527,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                // Phase 1 (Issues 0034 & 0048): `DirectPassing` handlers evaluate ONCE at
+                // Phase 1 (Issues 0034, 0048 & 0068): `DirectPassing` handlers evaluate ONCE at
                 // installation time BEFORE `computation`, mutating `state` (so moves of outer
-                // non-Copy locals propagate) and installing affine/linear/drop tracking slots.
-                let mut installed_dp_slots: SmallVec<
-                    [(fcu::DeclId, Option<InitState>, bool, ExprId); 2],
-                > = SmallVec::new();
+                // non-Copy locals propagate) and installing affine/linear/drop tracking slots
+                // tagged with this handler's scope depth so `break`/`continue`/`return`/diverging
+                // later arms check and unwind them accurately.
+                let handler_scope_depth = state.scopes.len();
+                self.active_dp_handler_frames
+                    .push((handler_scope_depth, SmallVec::new()));
                 let mut has_non_dp = false;
                 for h in handlers.iter() {
                     if h.abi != body_ir::EffectAbi::DirectPassing {
@@ -2393,6 +2557,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             state.release_borrow_target(bt);
                         }
                         self.exit_top_scope(state, arm.body);
+                        if state.diverged {
+                            break;
+                        }
+                    }
+                    if state.diverged {
+                        break;
                     }
                     let op_args_slice: SmallVec<[TermId; 8]> =
                         self.pt.fcu.pool.term_slice(h.operation.arguments);
@@ -2419,55 +2589,42 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             self.record_drop_root(ret_ty);
                         }
                         let prev = state.set_dp_slot(h.operation.declaration, InitState::Live);
-                        installed_dp_slots.push((
-                            h.operation.declaration,
-                            prev,
-                            is_lin,
-                            install_site,
-                        ));
-                        if is_lin {
-                            self.active_linear_dp_ops.push((
-                                h.operation.declaration,
-                                install_site,
-                                false,
-                            ));
+                        if let Some((_, frame_slots)) = self.active_dp_handler_frames.last_mut() {
+                            frame_slots.push((h.operation.declaration, prev, is_lin, install_site));
                         }
                     }
                 }
 
                 // Phase 2: evaluate handled computation.
-                if has_non_dp {
+                if has_non_dp && !state.diverged {
                     self.mark_live_drops_across_unwind(state);
                 }
                 let pre_comp_state = state.clone();
-                self.check_expr(state, computation);
+                if !state.diverged {
+                    self.check_expr(state, computation);
+                }
 
-                // Phase 3 (Issue 0034 DP34-C): verify installed `Linear` `DirectPassing` slots
-                // were consumed on every non-diverging path, and restore shadowed slots.
+                // Phase 3 (Issue 0034 DP34-C & Issue 0068): pop this handler's DP frame, verify
+                // installed `Linear` `DirectPassing` slots were consumed on non-diverging exit,
+                // and restore shadowed slots.
+                let installed_dp_slots = self
+                    .active_dp_handler_frames
+                    .pop()
+                    .map(|(_, slots)| slots)
+                    .unwrap_or_default();
                 for (op_decl, prev, is_lin, install_site) in installed_dp_slots.into_iter().rev() {
-                    if is_lin {
-                        if let Some(pos) = self
-                            .active_linear_dp_ops
-                            .iter()
-                            .rposition(|&(d, _, is_fn)| d == op_decl && !is_fn)
-                        {
-                            self.active_linear_dp_ops.remove(pos);
-                        }
-                        if !state.diverged
-                            && !matches!(
-                                state.dp_slot_state(op_decl),
-                                Some(InitState::Moved { .. })
-                            )
-                        {
-                            let op_name = self.decl_short_name(op_decl);
-                            self.emit_error(
-                                install_site,
-                                diag_code::LINEAR_NOT_CONSUMED,
-                                format!(
-                                    "`Linear` direct_passing effect `{op_name}` must be consumed exactly once before handler exit"
-                                ),
-                            );
-                        }
+                    if is_lin
+                        && !state.diverged
+                        && !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. }))
+                    {
+                        let op_name = self.decl_short_name(op_decl);
+                        self.emit_error(
+                            install_site,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            format!(
+                                "`Linear` direct_passing effect `{op_name}` must be consumed exactly once before handler exit"
+                            ),
+                        );
                     }
                     state.restore_dp_slot(op_decl, prev);
                 }
@@ -4253,20 +4410,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         let start = min_depth.min(scopes.len());
         // Even inside a direct effect handler arm (where outer `Drop` cleanup is handled by the
         // outer frame), returning from the enclosing function abandons any live outer `Linear`
-        // locals, so we MUST still enforce `E7409` on `scopes[..start]`.
-        let active_lin_dp = self.active_linear_dp_ops.clone();
-        for (op_decl, _site, _is_fn) in active_lin_dp {
-            if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
-                let op_name = self.decl_short_name(op_decl);
-                self.emit_error(
-                    return_expr,
-                    diag_code::LINEAR_NOT_CONSUMED,
-                    format!(
-                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before returning)"
-                    ),
-                );
-            }
-        }
+        // locals or `Linear` `DirectPassing` slots, so we MUST still enforce `E7409`.
+        self.check_dp_frames_on_full_exit(state, return_expr, "before returning");
         for frame in scopes[..start].iter().rev() {
             for &local in frame.locals.iter().rev() {
                 let idx = local.index();
@@ -4397,20 +4542,91 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
-    fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId) {
-        let active_lin_dp = self.active_linear_dp_ops.clone();
-        for (op_decl, _site, _is_fn) in active_lin_dp {
-            if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
+    fn unwind_dp_frames_for_jump(
+        &mut self,
+        exit_state: &mut FlowState,
+        target_depth: usize,
+        jump_expr: ExprId,
+        context: &str,
+    ) {
+        let frames = self.active_dp_handler_frames.clone();
+        for (frame_depth, slots) in frames.into_iter().rev() {
+            if frame_depth <= target_depth {
+                break;
+            }
+            for (op_decl, prev, is_lin, _site) in slots.into_iter().rev() {
+                if is_lin
+                    && !matches!(
+                        exit_state.dp_slot_state(op_decl),
+                        Some(InitState::Moved { .. })
+                    )
+                {
+                    let op_name = self.decl_short_name(op_decl);
+                    self.emit_error(
+                        jump_expr,
+                        diag_code::LINEAR_NOT_CONSUMED,
+                        format!(
+                            "`Linear` direct_passing effect `{op_name}` must be consumed exactly once ({context})"
+                        ),
+                    );
+                }
+                exit_state.restore_dp_slot(op_decl, prev);
+            }
+        }
+    }
+
+    fn check_dp_frames_on_full_exit(
+        &mut self,
+        state: &FlowState,
+        exit_expr: ExprId,
+        context: &str,
+    ) {
+        let mut check_state = state.clone();
+        let frames = self.active_dp_handler_frames.clone();
+        for (_depth, slots) in frames.into_iter().rev() {
+            for (op_decl, prev, is_lin, _site) in slots.into_iter().rev() {
+                if is_lin
+                    && !matches!(
+                        check_state.dp_slot_state(op_decl),
+                        Some(InitState::Moved { .. })
+                    )
+                {
+                    let op_name = self.decl_short_name(op_decl);
+                    self.emit_error(
+                        exit_expr,
+                        diag_code::LINEAR_NOT_CONSUMED,
+                        format!(
+                            "`Linear` direct_passing effect `{op_name}` must be consumed exactly once ({context})"
+                        ),
+                    );
+                }
+                check_state.restore_dp_slot(op_decl, prev);
+            }
+        }
+        let entry_lin_dp = self.entry_linear_dp_ops.clone();
+        for (op_decl, _site) in entry_lin_dp {
+            if !matches!(
+                check_state.dp_slot_state(op_decl),
+                Some(InitState::Moved { .. })
+            ) {
                 let op_name = self.decl_short_name(op_decl);
                 self.emit_error(
                     exit_expr,
                     diag_code::LINEAR_NOT_CONSUMED,
                     format!(
-                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before early error/optional propagation)"
+                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once ({context})"
                     ),
                 );
             }
         }
+    }
+
+    fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId) {
+        self.check_dp_frames_on_full_exit(
+            state,
+            exit_expr,
+            "before early error/optional propagation",
+        );
         for frame in state.scopes.iter().rev() {
             for &local in frame.locals.iter().rev() {
                 let idx = local.index();
@@ -4708,7 +4924,7 @@ pub fn verify_affine_and_cleanup(
     // Issue 0034: seed active non-Copy `DirectPassing` slots from this function's declared
     // effect row so multiple requests inside the function (`take_two`) emit `E7401` and
     // unconsumed `Linear` `DirectPassing` effects (`unused`) emit `E7409`.
-    let mut active_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId, bool); 2]> = SmallVec::new();
+    let mut entry_linear_dp_ops: SmallVec<[(fcu::DeclId, ExprId); 2]> = SmallVec::new();
     let fn_effect_row = provider
         .resolve_decl_sig(pt, body.header.decl)
         .map(|sig| crate::provider::inspect_fn_signature(pt.fcu, sig.sig).2)
@@ -4742,7 +4958,7 @@ pub fn verify_affine_and_cleanup(
                     if !is_cp {
                         state.set_dp_slot(op_decl, InitState::Live);
                         if is_lin {
-                            active_linear_dp_ops.push((op_decl, body.root, true));
+                            entry_linear_dp_ops.push((op_decl, body.root));
                         }
                     }
                 }
@@ -4785,7 +5001,8 @@ pub fn verify_affine_and_cleanup(
         active_handler_continuations: Vec::new(),
         effect_handler_min_scope_depth: Vec::new(),
         capturing_handler_frames: Vec::new(),
-        active_linear_dp_ops,
+        entry_linear_dp_ops,
+        active_dp_handler_frames: Vec::new(),
         unsafe_depth: 0,
         last_expr_is_oneshot_closure: false,
         last_expr_is_linear_closure: false,
@@ -4798,8 +5015,8 @@ pub fn verify_affine_and_cleanup(
         checker.check_expr(&mut state, body.root);
     }
     if !state.diverged {
-        let entry_lin_dp = checker.active_linear_dp_ops.clone();
-        for (op_decl, site, _) in entry_lin_dp {
+        let entry_lin_dp = checker.entry_linear_dp_ops.clone();
+        for (op_decl, site) in entry_lin_dp {
             if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
                 let op_name = checker.decl_short_name(op_decl);
                 checker.emit_error(

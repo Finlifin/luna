@@ -598,6 +598,7 @@ impl FcuElabExecutor {
         }
 
         // Elaborate initializer into a self-contained comptime `BodyIr` inside stack-local `UnitElab`.
+        let decl_module = pt.fcu.decls.meta(decl).map_or(file.module, |m| m.module);
         let inf_bump = semantic_pool::BumpArena::new();
         let (ct_body, init_ty, mut staged_synth) = {
             let mut elab = UnitElab::new(
@@ -607,7 +608,7 @@ impl FcuElabExecutor {
                 decl,
                 file.pkg,
                 file.file_id,
-                file.module,
+                decl_module,
                 FunctionPhase::Comptime,
                 SafetyLevel::Safe,
                 ContractBoundary::Private,
@@ -621,7 +622,7 @@ impl FcuElabExecutor {
             elab.flush_warnings();
             let staged = std::mem::replace(
                 &mut elab.staged_synth,
-                StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
+                StagedSynthDefs::new(unit, file.pkg, file.file_id, decl_module),
             );
             (Arc::new(elab.body.finish(root_e)), init_ty, staged)
         };
@@ -726,6 +727,7 @@ impl FcuElabExecutor {
                 label: item.name.clone(),
             });
 
+        let decl_module = pt.fcu.decls.meta(decl).map_or(file.module, |m| m.module);
         let init_val = if let Some(init_expr) = init {
             let inf_bump = semantic_pool::BumpArena::new();
             let (ct_body, mut staged) = {
@@ -736,7 +738,7 @@ impl FcuElabExecutor {
                     decl,
                     file.pkg,
                     file.file_id,
-                    file.module,
+                    decl_module,
                     FunctionPhase::Comptime,
                     SafetyLevel::Safe,
                     ContractBoundary::Private,
@@ -753,7 +755,7 @@ impl FcuElabExecutor {
                 elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,
-                    StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
+                    StagedSynthDefs::new(unit, file.pkg, file.file_id, decl_module),
                 );
                 (Arc::new(elab.body.finish(root)), staged)
             };
@@ -824,6 +826,7 @@ impl FcuElabExecutor {
         let OwnedItemKind::ComptimeBlock(body_id) = &item.kind else {
             return Ok(decl.0);
         };
+        let decl_module = pt.fcu.decls.meta(decl).map_or(file.module, |m| m.module);
         let inf_bump = semantic_pool::BumpArena::new();
         let (ct_body, mut staged) = {
             let mut elab = UnitElab::new(
@@ -833,7 +836,7 @@ impl FcuElabExecutor {
                 decl,
                 file.pkg,
                 file.file_id,
-                file.module,
+                decl_module,
                 FunctionPhase::Comptime,
                 SafetyLevel::Safe,
                 ContractBoundary::Private,
@@ -845,7 +848,7 @@ impl FcuElabExecutor {
             elab.flush_warnings();
             let staged = std::mem::replace(
                 &mut elab.staged_synth,
-                StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
+                StagedSynthDefs::new(unit, file.pkg, file.file_id, decl_module),
             );
             (Arc::new(elab.body.finish(root)), staged)
         };
@@ -971,6 +974,7 @@ impl FcuElabExecutor {
         let type_param_decls = decode_param_decls(&pt.fcu.pool, sig_data.type_params);
         let (param_tys, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
 
+        let decl_module = meta.map_or(file.module, |m| m.module);
         let inf_bump = semantic_pool::BumpArena::new();
         let mut elab = UnitElab::new(
             pt,
@@ -979,7 +983,7 @@ impl FcuElabExecutor {
             decl,
             file.pkg,
             file.file_id,
-            file.module,
+            decl_module,
             phase,
             safety,
             boundary,
@@ -2062,6 +2066,7 @@ impl FcuElabExecutor {
         });
 
         let (param_tys, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
+        let decl_module = meta.map_or(file.module, |m| m.module);
         let inf_bump = semantic_pool::BumpArena::new();
         let mut elab = UnitElab::new(
             pt,
@@ -2070,7 +2075,7 @@ impl FcuElabExecutor {
             decl,
             file.pkg,
             file.file_id,
-            file.module,
+            decl_module,
             phase,
             safety,
             boundary,
@@ -2324,6 +2329,11 @@ impl FcuElabExecutor {
             _ => return Ok(BodyIrHandle::NONE.0),
         };
 
+        let tpl_module = pt
+            .fcu
+            .decls
+            .meta(tpl_decl)
+            .map_or(tpl_file.module, |m| m.module);
         let inf_bump = semantic_pool::BumpArena::new();
         let mut elab = UnitElab::new(
             pt,
@@ -2332,7 +2342,7 @@ impl FcuElabExecutor {
             decl,
             tpl_file.pkg,
             tpl_file.file_id,
-            tpl_file.module,
+            tpl_module,
             FunctionPhase::Runtime,
             SafetyLevel::Safe,
             ContractBoundary::Private,
@@ -2524,6 +2534,7 @@ impl FcuElabExecutor {
         let type_param_decls = decode_param_decls(&pt.fcu.pool, sig_data.type_params);
         let (param_tys, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
 
+        let decl_module = meta.map_or(file.module, |m| m.module);
         let unit = AnalUnit::fn_body(decl);
         let inf_bump = semantic_pool::BumpArena::new();
         let mut elab = UnitElab::new(
@@ -2533,7 +2544,7 @@ impl FcuElabExecutor {
             decl,
             file.pkg,
             file.file_id,
-            file.module,
+            decl_module,
             phase,
             safety,
             boundary,

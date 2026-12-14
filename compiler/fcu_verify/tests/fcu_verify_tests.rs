@@ -953,7 +953,7 @@ fn flow_elision_stack_bound_text_gate_and_row_separation() {
     let p_d = b.push_param(tr(TermId::I64), OptSymId::NONE, false);
     let d1 = b.emit_local(p_d, tr(TermId::I64), SPAN);
     let zero = b.emit_lit_i64(0, tr(TermId::I64), SPAN);
-    let cond = b.emit_int_binary(IntegerOp::NotEqual, d1, zero, tr(TermId::BOOL), SPAN);
+    let cond = b.emit_int_binary(IntegerOp::Greater, d1, zero, tr(TermId::BOOL), SPAN);
     let a1 = b.emit_local(p_a, tr(TermId::I64), SPAN);
     let d2 = b.emit_local(p_d, tr(TermId::I64), SPAN);
     let div_expr = b.emit_int_binary(IntegerOp::DivideTrunc, a1, d2, tr(TermId::I64), SPAN);
@@ -3586,7 +3586,7 @@ fn snd_05_05_verified_fn_rejects_unproven_obligations_and_accepts_proven() {
         Some(diag_code::UNPROVEN_PREDICATE)
     );
 
-    // 3. `verified fn` with `requires b != 0`, `a / b`, `ensures true` MUST succeed!
+    // 3. `verified fn` with `requires b > 0`, `a / b`, `ensures true` MUST succeed!
     let ok_verified = alloc_fn_decl(
         &fcu,
         ModuleId(0),
@@ -3606,8 +3606,8 @@ fn snd_05_05_verified_fn_rejects_unproven_obligations_and_accepts_proven() {
     let p_b = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
     let b_pre = b.emit_local(p_b, tr(TermId::I32), SPAN);
     let zero = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
-    let ne = b.emit_int_binary(IntegerOp::NotEqual, b_pre, zero, tr(TermId::BOOL), SPAN);
-    b.set_preconditions(&[ne]);
+    let gt = b.emit_int_binary(IntegerOp::Greater, b_pre, zero, tr(TermId::BOOL), SPAN);
+    b.set_preconditions(&[gt]);
     let ok_true = b.emit_lit_bool(true, tr(TermId::BOOL), SPAN);
     b.set_postconditions(&[ok_true]);
     let a_use = b.emit_local(p_a, tr(TermId::I32), SPAN);

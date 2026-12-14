@@ -17244,14 +17244,8 @@ fn eval_type_refinement_pred(
             })
         }
         OwnedExprKind::Application(callee, args) => {
-            if let OwnedExprKind::Projection(pred_recv, pred_name) = &file.expr(*callee).kind
-                && let OwnedExprKind::Projection(type_base, ns) = &file.expr(*pred_recv).kind
-                && ns == "predicates"
-                && matches!(
-                    &file.expr(*type_base).kind,
-                    OwnedExprKind::UnresolvedIdent(n) | OwnedExprKind::ResolvedDef { name: n, .. }
-                        if n == "Type"
-                )
+            if let Some(pred_name) =
+                crate::ptc_bridge::resolve_type_predicate_callee(exec, elab, file, *callee)
             {
                 let mut scope = crate::sigs::TypeEvalScope::new();
                 scope.self_ty = Some(itself_ty);
@@ -17279,7 +17273,7 @@ fn eval_type_refinement_pred(
                     OwnedExprKind::TySelf => itself_ty,
                     _ => eval_type_expr(exec, elab.pt, file, first_arg, &scope).ok()?,
                 };
-                return match pred_name.as_str() {
+                return match pred_name {
                     "is_struct" => Some(matches!(
                         elab.pool().view(target_t),
                         TermData::Nominal { decl, .. }
@@ -19127,8 +19121,9 @@ fn is_module_within_subtree(
     false
 }
 
-/// Enforce `hir::Visibility::Private` on struct field reads, writes, constructions, and
-/// destructuring patterns across modules (`docs/code-organization/visibility.md`).
+/// Enforce three-tier struct field visibility (`Package = 0`, `Public = 1`, `Private = 2`)
+/// on struct field reads, writes, constructions, and destructuring patterns
+/// (`docs/code-organization/visibility.md`).
 pub(crate) fn check_struct_field_visibility(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -19151,19 +19146,49 @@ pub(crate) fn check_struct_field_visibility(
             }
             _ => None,
         });
-    if field_vis != Some(2) {
-        return Ok(());
+    match field_vis {
+        Some(0) => {
+            // Package visibility (default): accessible only inside the declaring package.
+            if elab.pkg == meta.pkg {
+                return Ok(());
+            }
+            let struct_name = elab.pool().sym_str(meta.name).to_string();
+            let pkg_name = elab
+                .pt
+                .fcu
+                .packages
+                .package_name(meta.pkg)
+                .and_then(|s| elab.pool().try_sym_str(s))
+                .map(str::to_string);
+            let msg = match pkg_name {
+                Some(pkg) => format!(
+                    "field `{field_name}` of struct `{struct_name}` is package-private to package `{pkg}`"
+                ),
+                None => {
+                    format!("field `{field_name}` of struct `{struct_name}` is package-private")
+                }
+            };
+            let diag = elab.emit_error(span, Some(2271), msg);
+            Err(ElabError::Failed(diag))
+        }
+        Some(2) => {
+            // Private visibility: accessible only inside the declaring module and its submodules.
+            if elab.pkg == meta.pkg
+                && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module)
+            {
+                return Ok(());
+            }
+            let struct_name = elab.pool().sym_str(meta.name).to_string();
+            let diag = elab.emit_error(
+                span,
+                Some(2271),
+                format!("field `{field_name}` of struct `{struct_name}` is private"),
+            );
+            Err(ElabError::Failed(diag))
+        }
+        // `Some(1)` (`Public`) or `None` (synthetic / non-struct) is accessible.
+        _ => Ok(()),
     }
-    if elab.pkg == meta.pkg && is_module_within_subtree(elab.pt.fcu, elab.module, meta.module) {
-        return Ok(());
-    }
-    let struct_name = elab.pool().sym_str(meta.name).to_string();
-    let diag = elab.emit_error(
-        span,
-        Some(2271),
-        format!("field `{field_name}` of struct `{struct_name}` is private"),
-    );
-    Err(ElabError::Failed(diag))
 }
 
 /// Resolve a field projection step `(index, owner, field_core, anon_sym)` on a value type.
@@ -23520,29 +23545,36 @@ fn try_eval_comptime_u64(
             }
         }
         OwnedExprKind::Application(callee, args) => {
-            if let Some(name) = resolve_intrinsic_canonical_name(file, *callee) {
-                if name.ends_with("size_of") || name.ends_with("align_of") {
-                    if let Some(OwnedArg::Positional(ae)) = args.first() {
-                        let scope = current_type_scope(elab);
-                        if let Ok(ty) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
-                            if is_closed_concrete_term_rec(elab.pool(), ty, 0, true)
-                                || matches!(
-                                    elab.pool().view(ty),
-                                    TermData::Pointer(_) | TermData::Tuple(_)
-                                )
+            if args.len() == 1
+                && let Some(query) =
+                    crate::ptc_bridge::resolve_layout_query_callee(exec, elab, file, *callee)
+                && matches!(
+                    query,
+                    crate::ptc_bridge::PtcLayoutQuery::SizeOf
+                        | crate::ptc_bridge::PtcLayoutQuery::AlignOf
+                )
+            {
+                if let Some(OwnedArg::Positional(ae)) = args.first() {
+                    let scope = current_type_scope(elab);
+                    if let Ok(ty) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
+                        if is_closed_concrete_term_rec(elab.pool(), ty, 0, true)
+                            || matches!(
+                                elab.pool().view(ty),
+                                TermData::Pointer(_) | TermData::Tuple(_)
+                            )
+                        {
+                            let mut world = crate::nominals::FcuLayoutWorld { pt: elab.pt, exec };
+                            let mut fuel = 128usize;
+                            if let Ok(layout) =
+                                semantic_pool::compute_layout(&mut world, ty, &mut fuel)
                             {
-                                let mut world =
-                                    crate::nominals::FcuLayoutWorld { pt: elab.pt, exec };
-                                let mut fuel = 128usize;
-                                if let Ok(layout) =
-                                    semantic_pool::compute_layout(&mut world, ty, &mut fuel)
-                                {
-                                    return Some(if name.ends_with("size_of") {
-                                        layout.size
-                                    } else {
+                                return Some(match query {
+                                    crate::ptc_bridge::PtcLayoutQuery::SizeOf => layout.size,
+                                    crate::ptc_bridge::PtcLayoutQuery::AlignOf => {
                                         layout.align as u64
-                                    });
-                                }
+                                    }
+                                    _ => unreachable!(),
+                                });
                             }
                         }
                     }
@@ -25100,12 +25132,9 @@ pub(crate) fn apply_occurrence_refinement(
             }
         }
         OwnedExprKind::Application(callee, args) => {
-            let pred_name = match &file.expr(*callee).kind {
-                OwnedExprKind::Projection(_, name) => Some(name.as_str()),
-                OwnedExprKind::Path { segments, .. } => segments.last().map(|s| s.name.as_str()),
-                _ => None,
-            };
-            let Some(pred) = pred_name else {
+            let Some(pred) =
+                crate::ptc_bridge::resolve_type_predicate_callee(exec, elab, file, *callee)
+            else {
                 return;
             };
             let arg_expr = |idx: usize| -> Option<OwnedExprId> {

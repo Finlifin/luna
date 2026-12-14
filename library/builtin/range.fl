@@ -109,7 +109,7 @@ pub struct RangeFrom
 where
     Idx: Type,
 {
-    start: Idx,
+    pub start: Idx,
 }
 
 impl Clone for RangeFrom<Idx> where Idx :- Clone {
@@ -144,7 +144,7 @@ pub struct RangeTo
 where
     Idx: Type,
 {
-    end: Idx,
+    pub end: Idx,
 }
 
 impl Clone for RangeTo<Idx> where Idx :- Clone {
@@ -179,7 +179,7 @@ pub struct RangeToInclusive
 where
     Idx: Type,
 {
-    end: Idx,
+    pub end: Idx,
 }
 
 impl Clone for RangeToInclusive<Idx> where Idx :- Clone {
@@ -214,8 +214,8 @@ pub struct Range
 where
     Idx: Type,
 {
-    start: Idx,
-    end: Idx,
+    pub start: Idx,
+    pub end: Idx,
 }
 
 impl Range<Idx> where Idx: Type {

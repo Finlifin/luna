@@ -421,6 +421,10 @@ struct ResourceNode {
     layout_inval_expr: ExprId,
     decl_expr: ExprId,
     is_enum: bool,
+    /// When `Some(depth)`, this node represents a lexical-block/loop-iteration-scoped stack
+    /// backing slot (e.g., by-value `x.dyn(Trait)` `dyn_box`) that cannot escape into any
+    /// destination at a shallower scope depth (`< depth`).
+    scoped_stack_depth: Option<u32>,
     contains: SmallVec<[ResourceNodeId; 4]>,
 }
 
@@ -530,6 +534,9 @@ struct TwoGraphState {
     local_slot_layout_deps: Vec<DepSet>,
     /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
     scopes: Vec<SmallVec<[LocalIdx; 8]>>,
+    /// Parallel scope stack tracking block/loop-iteration-scoped synthetic stack nodes
+    /// (e.g., by-value `x.dyn(Trait)` backing slots) killed at scope exit after local dropck.
+    scoped_nodes: Vec<SmallVec<[ResourceNodeId; 4]>>,
     /// Maps `LocalIdx` -> its own `ResourceNodeId` in $G_R$.
     local_nodes: Vec<ResourceNodeId>,
     /// Maps static `DeclId` -> its `ResourceNodeId`.
@@ -564,6 +571,7 @@ impl TwoGraphState {
                 layout_inval_expr: ExprId::NONE,
                 decl_expr: ExprId::NONE,
                 is_enum,
+                scoped_stack_depth: None,
                 contains: SmallVec::new(),
             });
             id
@@ -679,6 +687,7 @@ impl TwoGraphState {
             local_deps,
             local_slot_layout_deps,
             scopes: vec![SmallVec::new()],
+            scoped_nodes: vec![SmallVec::new()],
             local_nodes,
             static_nodes: FxHashMap::default(),
             initialized_statics: FxHashSet::default(),
@@ -704,9 +713,37 @@ impl TwoGraphState {
             layout_inval_expr: ExprId::NONE,
             decl_expr: expr,
             is_enum: false,
+            scoped_stack_depth: None,
             contains: SmallVec::new(),
         });
         self.stmt_temps.push(id);
+        id
+    }
+
+    /// Allocate a lexical-block/loop-iteration-scoped synthetic stack node (e.g. for by-value
+    /// `x.dyn(Trait)` `dyn_box` storage) tied to the current top scope frame rather than the
+    /// current statement alone.
+    fn alloc_scoped_stack_node(&mut self, expr: ExprId) -> ResourceNodeId {
+        let depth = self.scopes.len() as u32;
+        let id = ResourceNodeId(self.nodes.len() as u32);
+        self.nodes.push(ResourceNode {
+            origin: ResourceOrigin::Temporary(expr),
+            alive: AliveState::Alive,
+            generation: 0,
+            gen_bump_expr: ExprId::NONE,
+            interior_generation: 0,
+            interior_gen_bump_expr: ExprId::NONE,
+            reallocated: false,
+            layout_epoch: 0,
+            layout_inval_expr: ExprId::NONE,
+            decl_expr: expr,
+            is_enum: false,
+            scoped_stack_depth: Some(depth),
+            contains: SmallVec::new(),
+        });
+        if let Some(top) = self.scoped_nodes.last_mut() {
+            top.push(id);
+        }
         id
     }
 
@@ -731,6 +768,7 @@ impl TwoGraphState {
             layout_inval_expr: ExprId::NONE,
             decl_expr: expr,
             is_enum: false,
+            scoped_stack_depth: None,
             contains: SmallVec::new(),
         });
         id
@@ -753,6 +791,7 @@ impl TwoGraphState {
             layout_inval_expr: ExprId::NONE,
             decl_expr: ExprId::NONE,
             is_enum: false,
+            scoped_stack_depth: None,
             contains: SmallVec::new(),
         });
         self.static_nodes.insert(decl, id);
@@ -829,6 +868,7 @@ impl TwoGraphState {
 
     fn push_scope(&mut self) {
         self.scopes.push(SmallVec::new());
+        self.scoped_nodes.push(SmallVec::new());
     }
 
     fn declare_local(&mut self, local: LocalIdx, decl_expr: ExprId) {
@@ -1404,6 +1444,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(frame) = state.scopes.pop() else {
             return;
         };
+        let scoped_frame = state.scoped_nodes.pop().unwrap_or_default();
         for &local in frame.iter().rev() {
             let idx = local.index();
             let is_cont = self
@@ -1445,6 +1486,69 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             if let Some(&nid) = state.local_nodes.get(idx) {
                 state.kill_node(nid, exit_expr, KillReason::ScopeExit);
+            }
+        }
+        for nid in scoped_frame.into_iter().rev() {
+            state.kill_node(nid, exit_expr, KillReason::ScopeExit);
+        }
+    }
+
+    fn local_scope_depth(state: &TwoGraphState, local: LocalIdx) -> u32 {
+        for (i, frame) in state.scopes.iter().enumerate() {
+            if frame.contains(&local) {
+                return (i + 1) as u32;
+            }
+        }
+        0
+    }
+
+    /// Reject storing a lexical-block/loop-iteration-scoped synthetic stack backing slot
+    /// (such as by-value `x.dyn(Trait)`) into a destination at a shallower scope depth (`E7306`).
+    fn check_scoped_stack_escape(
+        &mut self,
+        state: &TwoGraphState,
+        deps: &DepSet,
+        dst_scope_depth: u32,
+        assign_expr: ExprId,
+        dst_desc: &str,
+    ) {
+        let assign_span = self.expr_span(assign_expr);
+        for dep in deps {
+            let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                continue;
+            };
+            let Some(node_depth) = node.scoped_stack_depth else {
+                continue;
+            };
+            if node_depth > dst_scope_depth
+                && self.try_mark_reported(diag_code::LOCAL_ADDRESS_ESCAPE, assign_expr, dep.node.0)
+            {
+                let mut notes = Vec::new();
+                if let Some(dsp) = self.valid_expr_span(node.decl_expr)
+                    && dsp != assign_span
+                {
+                    self.push_note_span(
+                        &mut notes,
+                        dsp,
+                        "stack-backed `dyn` trait object created here does not outlive its enclosing block or loop iteration"
+                            .to_string(),
+                    );
+                }
+                self.push_help(
+                    &mut notes,
+                    format!(
+                        "help: keep by-value `.dyn(...)` within its enclosing block/iteration, or store the value in an allocator-backed container before assigning into {dst_desc}"
+                    ),
+                );
+                self.emit_error_with_notes(
+                    assign_expr,
+                    None,
+                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                    format!(
+                        "cannot store stack-backed `dyn` trait object into outer {dst_desc}: backing stack slot does not outlive its enclosing block or loop iteration"
+                    ),
+                    notes,
+                );
             }
         }
     }
@@ -1499,11 +1603,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             TermData::Record(fields) | TermData::ValRecord(fields) => fields
                 .iter()
                 .any(|&(_, fty)| self.type_drop_derefs_stored_pointer_rec(fty, depth + 1, visited)),
+            TermData::TraitObject { .. } => true,
             TermData::Closure { environment, .. } => environment
                 .iter()
                 .any(|&e| self.type_drop_derefs_stored_pointer_rec(e, depth + 1, visited)),
-            TermData::ContextualClosure { context, .. } => {
-                self.type_drop_derefs_stored_pointer_rec(context, depth + 1, visited)
+            TermData::ContextualClosure { signature, context } => {
+                matches!(
+                    self.pt.fcu.pool.view(signature),
+                    TermData::TraitObject { .. }
+                ) || self.type_drop_derefs_stored_pointer_rec(context, depth + 1, visited)
             }
             TermData::NormalForm { args, .. } => args
                 .iter()
@@ -2764,6 +2872,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
                     state.declare_local(binding, expr);
+                    let dst_depth = Self::local_scope_depth(state, binding);
+                    let dst_desc = self.describe_resource(ResourceOrigin::Local(binding));
+                    self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(binding.index()) {
                         *slot = val_deps;
                     }
@@ -2852,6 +2963,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         }
                     }
+                    let dst_depth = Self::local_scope_depth(state, root);
+                    let dst_desc = self.describe_resource(ResourceOrigin::Local(root));
+                    self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(root.index()) {
                         *slot = val_deps;
                     }
@@ -2876,6 +2990,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             state.bump_interior_generation(nid, expr);
                         }
                     }
+                    let dst_depth = Self::local_scope_depth(state, place.root);
+                    let dst_desc = self.describe_resource(ResourceOrigin::Local(place.root));
+                    self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
                         union_deps(slot, &val_deps);
                     }
@@ -3354,10 +3471,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if let ResourceOrigin::GlobalStatic(decl) = origin {
                             state.initialized_statics.insert(decl);
                         }
-                        if let ResourceOrigin::Local(loc) = origin
-                            && let Some(slot) = state.local_deps.get_mut(loc.index())
-                        {
-                            union_deps(slot, &val_deps);
+                        if let ResourceOrigin::Local(loc) = origin {
+                            let dst_depth = Self::local_scope_depth(state, loc);
+                            let dst_desc = self.describe_resource(origin);
+                            self.check_scoped_stack_escape(
+                                state, &val_deps, dst_depth, expr, &dst_desc,
+                            );
+                            if let Some(slot) = state.local_deps.get_mut(loc.index()) {
+                                union_deps(slot, &val_deps);
+                            }
                         }
                         if is_enum
                             && dep.strength != DepStrength::LayoutStable
@@ -5001,8 +5123,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 cap_deps
             }
 
-            ExprView::UnaryConv { operand: e, .. } | ExprView::DynCast { value: e, .. } => {
-                self.eval_expr(state, e)
+            ExprView::UnaryConv { operand: e, .. } => self.eval_expr(state, e),
+
+            ExprView::DynCast {
+                value: e,
+                by_pointer,
+                env_arguments,
+                ..
+            } => {
+                let mut deps = self.eval_expr(state, e);
+                for ea in env_arguments.iter() {
+                    let edeps = self.eval_expr(state, ea);
+                    union_deps(&mut deps, &edeps);
+                }
+                // Issue 0061: by-value `x.dyn(Trait)` (`by_pointer == false`) packs a stack-allocated
+                // `dyn_box` slot whose lifetime is bounded by the enclosing lexical block/loop
+                // iteration, so it cannot escape the function or outlive a loop iteration (`E7306`).
+                if !by_pointer {
+                    let nid = state.alloc_scoped_stack_node(expr);
+                    insert_dep(
+                        &mut deps,
+                        ViewDep {
+                            node: nid,
+                            generation: 0,
+                            interior_generation: None,
+                            layout_epoch: 0,
+                            field: FootprintEntry::WHOLE_SLOT,
+                            strength: DepStrength::Alive,
+                            origin_expr: expr,
+                            indirect_deref: false,
+                        },
+                    );
+                    self.record_comp_deps(&deps);
+                }
+                deps
             }
 
             // ── Arithmetic, Logic, BitVec & Misc ────────────────────────────
@@ -8301,17 +8455,23 @@ fn type_may_carry_view_inner(
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
-        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
-            TermData::ClosureContextValue(elems)
-            | TermData::Tuple(elems)
-            | TermData::ValTuple(elems) => elems
-                .iter()
-                .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
-            TermData::Record(fields) | TermData::ValRecord(fields) => fields
-                .iter()
-                .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited)),
-            _ => false,
-        },
+        TermData::ContextualClosure { signature, context } => {
+            if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
+                true
+            } else {
+                match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems)
+                    | TermData::Tuple(elems)
+                    | TermData::ValTuple(elems) => elems
+                        .iter()
+                        .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited)),
+                    TermData::Record(fields) | TermData::ValRecord(fields) => fields
+                        .iter()
+                        .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited)),
+                    _ => false,
+                }
+            }
+        }
         TermData::Nominal { decl, args } => {
             if fcu.protocols.async_handle_type == Some(decl)
                 || fcu
@@ -9247,17 +9407,25 @@ fn type_can_hold_pointer_or_view_inner(
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
-        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
-            TermData::ClosureContextValue(elems)
-            | TermData::Tuple(elems)
-            | TermData::ValTuple(elems) => elems
-                .iter()
-                .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
-            TermData::Record(fields) | TermData::ValRecord(fields) => fields
-                .iter()
-                .any(|&(_, fty)| type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited)),
-            _ => false,
-        },
+        TermData::ContextualClosure { signature, context } => {
+            if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
+                true
+            } else {
+                match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems)
+                    | TermData::Tuple(elems)
+                    | TermData::ValTuple(elems) => elems
+                        .iter()
+                        .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited)),
+                    TermData::Record(fields) | TermData::ValRecord(fields) => {
+                        fields.iter().any(|&(_, fty)| {
+                            type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited)
+                        })
+                    }
+                    _ => false,
+                }
+            }
+        }
         TermData::Nominal { decl, args } => {
             let mut holds = fcu.protocols.async_handle_type == Some(decl)
                 || fcu

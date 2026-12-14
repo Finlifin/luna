@@ -5954,11 +5954,70 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .sink
                     .build_gep(ptr_ty, vtable_ptr, &[slot_off], "vt_slot");
                 let fn_ptr = self.sink.build_load(ptr_ty, fn_slot_ptr, "vt_fn");
-                let mut call_args = Vec::with_capacity(2 + args.len());
+                let iface_args = crate::unit::trait_object_interface_args(self.fcu, recv_ty_core);
+                let (dyn_ev_slots, dyn_takes_ctx) =
+                    crate::unit::trait_method_effect_abi(self.fcu, member, &iface_args);
+                let ev_count: usize = dyn_ev_slots.iter().map(|s| s.param_count()).sum();
+                let mut call_args =
+                    Vec::with_capacity(2 + args.len() + ev_count + usize::from(dyn_takes_ctx));
                 call_args.push(data_ptr);
                 call_args.push(env_ptr);
                 for a in args {
                     call_args.push(self.emit_inst(ctx, a)?);
+                }
+                if !dyn_ev_slots.is_empty() {
+                    let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
+                    for slot in &dyn_ev_slots {
+                        let key = (slot.op_decl, slot.op_args_hash);
+                        let active_ev = if prefer_ctx_ev {
+                            None
+                        } else {
+                            ctx.active_evidence.get(&key).copied()
+                        };
+                        match (slot.abi, active_ev) {
+                            (
+                                EffectAbi::DirectPassing,
+                                Some(ActiveEvidence::DirectPassing { val_ptr }),
+                            ) => {
+                                call_args.push(val_ptr);
+                            }
+                            (
+                                EffectAbi::Direct,
+                                Some(ActiveEvidence::Direct { fn_ptr, env_ptr }),
+                            ) => {
+                                call_args.push(fn_ptr);
+                                call_args.push(env_ptr);
+                            }
+                            (EffectAbi::DirectPassing, _) => {
+                                if let Some(exec_ctx) = ctx.exec_ctx {
+                                    let op_key =
+                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                                    let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
+                                    call_args.push(val_ptr);
+                                } else {
+                                    call_args.push(self.sink.const_null(ptr_ty));
+                                }
+                            }
+                            (EffectAbi::Direct, _) => {
+                                if let Some(exec_ctx) = ctx.exec_ctx {
+                                    let op_key =
+                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                                    let (fn_opt, env_ptr) =
+                                        self.emit_ev_lookup(exec_ctx, op_key, true);
+                                    call_args.push(fn_opt.expect("ev fn"));
+                                    call_args.push(env_ptr);
+                                } else {
+                                    let null_p = self.sink.const_null(ptr_ty);
+                                    call_args.push(null_p);
+                                    call_args.push(null_p);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if dyn_takes_ctx {
+                    call_args.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
                 }
                 let ret_is_void = self.is_void_term(inst_ty_term);
                 let call_ret_ty = if ret_is_void {
@@ -5973,7 +6032,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     call_ret_ty,
                     if ret_is_void { "" } else { "dyn_call" },
                 );
-                if ctx.may_direct_abort_unwind && !ctx.terminated {
+                if inst_ty_term == TermId::NEVER {
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                } else if ctx.may_direct_abort_unwind && !ctx.terminated {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 if ret_is_void {
@@ -7976,7 +8038,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     smallvec::SmallVec::new();
                 if let Some(IirInstView::CleanupScope { drops, .. }) = ctx.unit.inst_view(val) {
                     for d in drops {
-                        if let Some(IirInstView::DropCall { local, .. }) = ctx.unit.inst_view(d) {
+                        if let Some(
+                            IirInstView::DropCall { local, .. }
+                            | IirInstView::DropTraitObject { local, .. },
+                        ) = ctx.unit.inst_view(d)
+                        {
                             if !already_dropped.contains(&local) {
                                 already_dropped.push(local);
                             }
@@ -8049,13 +8115,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::DropCall {
                 local,
+                drop_ty,
                 drop_glue_idx,
                 action,
-                ..
             } => {
                 // OSDCU Move/Drop-Exactly-Once: clear live bit BEFORE invoking drop glue
                 // so a panic/abort/suspend inside `Drop.drop` can never double-drop `local`.
                 self.emit_osdc_clear_drop_live(ctx, local, None);
+                if crate::unit::trait_object_interface(self.fcu, drop_ty).is_some() {
+                    let loc_ty_core = ctx.unit.locals[local.index()].ty.core;
+                    let slot = ctx.local_slots[local.index()];
+                    let done_bb =
+                        self.emit_drop_trait_object_from_slot(ctx.func, slot, loc_ty_core);
+                    ctx.current_bb = done_bb;
+                    return Ok(self.sink.const_null(inst_ty));
+                }
                 if let Some(cr) = &ctx.capturing_resume
                     && cr.k_local == Some(local)
                 {
@@ -8097,13 +8171,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.build_call(fid, &call_args, void_ty, "drop_call"))
             }
             IirInstView::DropCallPtr {
-                ptr, drop_glue_idx, ..
+                ptr,
+                drop_ty,
+                drop_glue_idx,
+                ..
             } => {
                 let partial = Self::extract_partial_drop_target(ctx.unit, ptr);
                 if let Some((p_local, p_fidx)) = partial {
                     self.emit_osdc_clear_drop_live(ctx, p_local, Some(p_fidx));
                 }
                 let slot = self.emit_inst(ctx, ptr)?;
+                if crate::unit::trait_object_interface(self.fcu, drop_ty).is_some() {
+                    let done_bb = self.emit_drop_trait_object_from_slot(ctx.func, slot, drop_ty);
+                    ctx.current_bb = done_bb;
+                    return Ok(self.sink.const_null(inst_ty));
+                }
                 let fid = self.drop_callee(ctx.unit, drop_glue_idx)?;
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
                 let ptr_env = ctx
@@ -8134,36 +8216,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::DropTraitObject { local, .. } => {
                 self.emit_osdc_clear_drop_live(ctx, local, None);
-                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
                 let loc_ty_core = ctx.unit.locals[local.index()].ty.core;
-                let loc_llvm_ty = self.lower_type(loc_ty_core);
                 let slot = ctx.local_slots[local.index()];
-                let fat_val = self.sink.build_load(loc_llvm_ty, slot, "dyn_drop_val");
-                let data_ptr = self.sink.build_extract_value(fat_val, 0, "dyn_drop_data");
-                let vtable_ptr = self.sink.build_extract_value(fat_val, 1, "dyn_drop_vt");
-                let env_ptr = self.pack_dyn_env_ptr(fat_val, loc_ty_core, ptr_ty, i64_ty);
-                let drop_fn_ptr = self.sink.build_load(ptr_ty, vtable_ptr, "dyn_drop_fn");
-                let null_p = self.sink.const_null(ptr_ty);
-                let has_drop =
-                    self.sink
-                        .build_icmp(LlvmCmpPred::Ne, drop_fn_ptr, null_p, "has_dyn_drop");
-                let call_lbl = self.fresh_label("dyn_drop_call");
-                let done_lbl = self.fresh_label("dyn_drop_done");
-                let call_bb = self.sink.append_block(ctx.func, &call_lbl);
-                let done_bb = self.sink.append_block(ctx.func, &done_lbl);
-                self.sink.build_cond_br(has_drop, call_bb, done_bb);
-                self.sink.position_at_end(call_bb);
-                let _ = self.sink.build_indirect_call_with_cc(
-                    drop_fn_ptr,
-                    CallConv::FlurryFast,
-                    &[data_ptr, env_ptr],
-                    void_ty,
-                    "",
-                );
-                self.sink.build_br(done_bb);
-                self.sink.position_at_end(done_bb);
+                let done_bb = self.emit_drop_trait_object_from_slot(ctx.func, slot, loc_ty_core);
                 ctx.current_bb = done_bb;
                 Ok(self.sink.const_null(inst_ty))
             }
@@ -10517,7 +10572,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if ctx.terminated {
                     break;
                 }
-                if let Some(IirInstView::DropCall { local, .. }) = ctx.unit.inst_view(drop_inst) {
+                if let Some(
+                    IirInstView::DropCall { local, .. }
+                    | IirInstView::DropTraitObject { local, .. },
+                ) = ctx.unit.inst_view(drop_inst)
+                {
                     if skip_local == Some(local) || already_dropped.contains(&local) {
                         continue;
                     }
@@ -11026,12 +11085,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 None,
                 RawOsdcDropKind::DropCall { drop_glue_idx },
             )),
-            IirInstView::DropTraitObject { local, interface } => Some((
-                local,
-                None,
-                None,
-                RawOsdcDropKind::DropTraitObject { interface },
-            )),
+            IirInstView::DropTraitObject { local, .. } => {
+                let local_ty_core = unit.locals.get(local.index())?.ty.core;
+                Some((
+                    local,
+                    None,
+                    None,
+                    RawOsdcDropKind::DropTraitObject { local_ty_core },
+                ))
+            }
             IirInstView::DropCallPtr {
                 ptr, drop_glue_idx, ..
             } => {
@@ -11372,8 +11434,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         env_sources,
                     }
                 }
-                RawOsdcDropKind::DropTraitObject { interface } => {
-                    OsdcDropKind::DropTraitObject { interface }
+                RawOsdcDropKind::DropTraitObject { local_ty_core } => {
+                    OsdcDropKind::DropTraitObject { local_ty_core }
                 }
             };
 
@@ -11639,21 +11701,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     let _ = self.sink.build_call(fid, &call_args, void_ty, "");
                 }
-                OsdcDropKind::DropTraitObject { interface } => {
-                    let sym = crate::symbol::dynamic_drop(self.fcu, *interface)?;
-                    let fid = if let Some(&existing) = self.fn_cache.get(&sym) {
-                        existing
-                    } else {
-                        let decl = self.sink.declare_external_fn(
-                            &sym,
-                            CallConv::FlurryFast,
-                            &[ptr_ty],
-                            void_ty,
-                        );
-                        self.fn_cache.insert(sym, decl);
-                        decl
-                    };
-                    let _ = self.sink.build_call(fid, &[slot_ptr], void_ty, "");
+                OsdcDropKind::DropTraitObject { local_ty_core } => {
+                    let _ = self.emit_drop_trait_object_from_slot(f, slot_ptr, *local_ty_core);
                 }
             }
             self.sink.build_br(next_bb);
@@ -11679,6 +11728,43 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     // ── Trait-Object (`dyn Trait` & `%c dyn Trait`) Vtable & Thunk Emission ──
+
+    fn emit_drop_trait_object_from_slot(
+        &mut self,
+        func: LlvmFnId,
+        slot: LlvmValId,
+        loc_ty_core: TermId,
+    ) -> LlvmBlockId {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let loc_llvm_ty = self.lower_type(loc_ty_core);
+        let fat_val = self.sink.build_load(loc_llvm_ty, slot, "dyn_drop_val");
+        let data_ptr = self.sink.build_extract_value(fat_val, 0, "dyn_drop_data");
+        let vtable_ptr = self.sink.build_extract_value(fat_val, 1, "dyn_drop_vt");
+        let env_ptr = self.pack_dyn_env_ptr(fat_val, loc_ty_core, ptr_ty, i64_ty);
+        let drop_fn_ptr = self.sink.build_load(ptr_ty, vtable_ptr, "dyn_drop_fn");
+        let null_p = self.sink.const_null(ptr_ty);
+        let has_drop = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, drop_fn_ptr, null_p, "has_dyn_drop");
+        let call_lbl = self.fresh_label("dyn_drop_call");
+        let done_lbl = self.fresh_label("dyn_drop_done");
+        let call_bb = self.sink.append_block(func, &call_lbl);
+        let done_bb = self.sink.append_block(func, &done_lbl);
+        self.sink.build_cond_br(has_drop, call_bb, done_bb);
+        self.sink.position_at_end(call_bb);
+        let _ = self.sink.build_indirect_call_with_cc(
+            drop_fn_ptr,
+            CallConv::FlurryFast,
+            &[data_ptr, env_ptr],
+            void_ty,
+            "",
+        );
+        self.sink.build_br(done_bb);
+        self.sink.position_at_end(done_bb);
+        done_bb
+    }
 
     fn pack_dyn_env_ptr(
         &mut self,
@@ -11714,7 +11800,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
     fn vtable_symbol_digest(&self, vt: crate::mono::DynVtableKey) -> String {
         let mut h = flurry_hash::Sha256::new();
-        h.update(b"FLURRY_VT_V1");
+        h.update(b"FLURRY_VT_V2");
         crate::mono::hash_decl_canonical(self.fcu, vt.interface, &mut h);
         let iface_args = self.fcu.pool.term_slice(vt.interface_args);
         h.update(&(iface_args.len() as u32).to_le_bytes());
@@ -11729,6 +11815,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             h.update(&[s.kind as u8]);
             crate::mono::hash_term_canonical(self.fcu, s.carrier_ty, &mut h);
         }
+        h.update(&[u8::from(vt.owns_payload)]);
         let hex = flurry_hash::hex_encode(&h.finalize());
         hex[..32].to_string()
     }
@@ -11738,7 +11825,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         interface: DeclId,
         interface_args: fcu::ExtraSlice,
         member_decl: DeclId,
-    ) -> Result<(Vec<LlvmTypeId>, LlvmTypeId, bool, bool), EmitError> {
+    ) -> Result<VtableMethodThunkSig, EmitError> {
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
         let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
         let Some(sig_data) = self.fcu.decls.sigs.get(member_decl.0) else {
@@ -11767,10 +11854,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 member_decl.0
             )));
         };
-        let iface_env: Vec<SubstTerm> = self
+        let iface_args_vec: smallvec::SmallVec<[TermId; 4]> = self
             .fcu
             .pool
             .term_slice(interface_args)
+            .iter()
+            .copied()
+            .collect();
+        let iface_env: Vec<SubstTerm> = iface_args_vec
             .iter()
             .map(|&t| SubstTerm {
                 term: t,
@@ -11780,26 +11871,48 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let by_value_self = params
             .first()
             .is_some_and(|p| !matches!(self.fcu.pool.view(p.ty), TermData::Pointer(_)));
-        let mut thunk_params = Vec::with_capacity(2 + params.len().saturating_sub(1));
+        let (ev_slots, takes_exec_ctx) =
+            crate::unit::trait_method_effect_abi(self.fcu, member_decl, &iface_args_vec);
+        let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
+        let mut thunk_params = Vec::with_capacity(
+            2 + params.len().saturating_sub(1) + ev_param_count + usize::from(takes_exec_ctx),
+        );
         thunk_params.push(ptr_ty); // %data
         thunk_params.push(ptr_ty); // %env_ptr
+        let mut explicit_param_count = 0usize;
         for p in params.iter().skip(1) {
             if p.sort != fcu::Sort::Runtime {
                 continue;
             }
             let phys = lower_term_with_subst(self.fcu, p.ty, &iface_env, 0);
             thunk_params.push(self.intern_physical_type(&phys));
+            explicit_param_count += 1;
+        }
+        for _ in 0..ev_param_count {
+            thunk_params.push(ptr_ty);
+        }
+        if takes_exec_ctx {
+            thunk_params.push(ptr_ty);
         }
         let ret_resolved = resolve_in_env(self.fcu, ret, &iface_env);
-        let ret_is_void = self.is_void_term(ret_resolved.term);
+        let phys_ret = lower_term_with_subst(self.fcu, ret_resolved.term, &ret_resolved.env, 0);
+        let ret_is_void =
+            matches!(phys_ret, PhysicalLlvmType::Void) || self.is_void_term(ret_resolved.term);
         let ret_ty = if ret_is_void {
             void_ty
         } else {
-            let phys = lower_term_with_subst(self.fcu, ret_resolved.term, &ret_resolved.env, 0);
-            self.intern_physical_type(&phys)
+            self.intern_physical_type(&phys_ret)
         };
         let _ = interface;
-        Ok((thunk_params, ret_ty, ret_is_void, by_value_self))
+        Ok(VtableMethodThunkSig {
+            param_tys: thunk_params,
+            explicit_param_count,
+            ev_slots,
+            takes_exec_ctx,
+            ret_ty,
+            ret_is_void,
+            by_value_self,
+        })
     }
 
     fn get_or_emit_vtable(
@@ -11818,8 +11931,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let methods = crate::unit::trait_vtable_methods(self.fcu, vt.interface);
         let mut slot_ptrs = Vec::with_capacity(1 + methods.len());
 
-        // Slot 0: drop thunk (or null if subject does not need Drop).
-        if let Some(dg_idx) = drop_glue_idx {
+        // Slot 0: drop thunk only for owned trait objects (`x.dyn(Trait)`) whose
+        // concrete subject needs Drop; borrowed views (`x.ref.dyn(Trait)`) always get null.
+        if vt.owns_payload
+            && let Some(dg_idx) = drop_glue_idx
+        {
             let drop_sym = format!("__flurry_vt_{digest}_drop");
             let drop_fn = self.sink.declare_external_fn(
                 &drop_sym,
@@ -11842,22 +11958,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         // Slots 1..=N: runtime trait method thunks in deterministic declaration order.
         for (mi, &member_decl) in methods.iter().enumerate() {
             if let Some(&callee_idx) = method_callees.get(mi) {
-                let (param_tys, ret_ty, ret_is_void, by_value_self) =
+                let sig =
                     self.vtable_method_thunk_sig(vt.interface, vt.interface_args, member_decl)?;
                 let m_sym = format!("__flurry_vt_{digest}_m{mi}");
-                let m_fn =
-                    self.sink
-                        .declare_external_fn(&m_sym, CallConv::FlurryFast, &param_tys, ret_ty);
+                let m_fn = self.sink.declare_external_fn(
+                    &m_sym,
+                    CallConv::FlurryFast,
+                    &sig.param_tys,
+                    sig.ret_ty,
+                );
                 if self.emitted_vtable_thunks.insert(m_sym.clone()) {
                     self.pending_vtable_thunks.push(PendingVtableThunk::Method {
                         symbol: m_sym,
                         subject_ty: vt.subject_ty,
                         env_shape: vt.env_shape,
                         callee_idx,
-                        param_tys,
-                        ret_ty,
-                        ret_is_void,
-                        by_value_self,
+                        param_tys: sig.param_tys,
+                        explicit_param_count: sig.explicit_param_count,
+                        thunk_ev_slots: sig.ev_slots,
+                        thunk_takes_ctx: sig.takes_exec_ctx,
+                        ret_ty: sig.ret_ty,
+                        ret_is_void: sig.ret_is_void,
+                        by_value_self: sig.by_value_self,
                     });
                 }
                 slot_ptrs.push(self.sink.fn_ptr_val(m_fn));
@@ -11924,6 +12046,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 env_shape,
                 callee_idx,
                 param_tys,
+                explicit_param_count,
+                thunk_ev_slots,
+                thunk_takes_ctx,
                 ret_ty,
                 ret_is_void,
                 by_value_self,
@@ -11944,8 +12069,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let mut call_args = Vec::with_capacity(param_tys.len() + 2);
                 call_args.push(self_arg);
-                for pi in 2..param_tys.len() {
-                    call_args.push(self.sink.fn_param(thunk_fn, pi as u32));
+                for pi in 0..*explicit_param_count {
+                    call_args.push(self.sink.fn_param(thunk_fn, (2 + pi) as u32));
                 }
                 let shape = crate::mono::resolve_runtime_env_shape(*env_shape);
                 for slot in shape.physical_slots() {
@@ -11960,7 +12085,42 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     };
                     call_args.push(arg_val);
                 }
-                // Match any trailing evidence / exec_ctx params on the concrete impl method.
+                // Bind the trailing effect evidence and `exec_ctx` parameters received
+                // by the trait-method thunk, then forward them to the concrete impl method.
+                let mut next_param = (2 + *explicit_param_count) as u32;
+                let mut thunk_ev_map: FxHashMap<(DeclId, u64), ActiveEvidence> =
+                    FxHashMap::default();
+                for slot in thunk_ev_slots {
+                    match slot.abi {
+                        EffectAbi::DirectPassing => {
+                            let val_ptr = self.sink.fn_param(thunk_fn, next_param);
+                            next_param += 1;
+                            thunk_ev_map.insert(
+                                (slot.op_decl, slot.op_args_hash),
+                                ActiveEvidence::DirectPassing { val_ptr },
+                            );
+                        }
+                        EffectAbi::Direct => {
+                            let ev_fn_ptr = self.sink.fn_param(thunk_fn, next_param);
+                            let ev_env_ptr = self.sink.fn_param(thunk_fn, next_param + 1);
+                            next_param += 2;
+                            thunk_ev_map.insert(
+                                (slot.op_decl, slot.op_args_hash),
+                                ActiveEvidence::Direct {
+                                    fn_ptr: ev_fn_ptr,
+                                    env_ptr: ev_env_ptr,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                let thunk_exec_ctx = if *thunk_takes_ctx {
+                    Some(self.sink.fn_param(thunk_fn, next_param))
+                } else {
+                    None
+                };
+
                 let callee_eff_row = unit
                     .callee_effect_rows
                     .get(*callee_idx as usize)
@@ -11968,8 +12128,43 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .unwrap_or(TermId::EMPTY_ROW);
                 let callee_ev_slots = crate::unit::collect_evidence_slots(self.fcu, callee_eff_row);
                 for ev_slot in &callee_ev_slots {
-                    for _ in 0..ev_slot.param_count() {
-                        call_args.push(self.sink.const_null(ptr_ty));
+                    let key = (ev_slot.op_decl, ev_slot.op_args_hash);
+                    match (ev_slot.abi, thunk_ev_map.get(&key).copied()) {
+                        (
+                            EffectAbi::DirectPassing,
+                            Some(ActiveEvidence::DirectPassing { val_ptr }),
+                        ) => {
+                            call_args.push(val_ptr);
+                        }
+                        (EffectAbi::Direct, Some(ActiveEvidence::Direct { fn_ptr, env_ptr })) => {
+                            call_args.push(fn_ptr);
+                            call_args.push(env_ptr);
+                        }
+                        (EffectAbi::DirectPassing, _) => {
+                            if let Some(exec_ctx) = thunk_exec_ctx {
+                                let op_key = self
+                                    .effect_op_key_hashed(ev_slot.op_decl, ev_slot.op_args_hash);
+                                let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
+                                call_args.push(val_ptr);
+                            } else {
+                                call_args.push(self.sink.const_null(ptr_ty));
+                            }
+                        }
+                        (EffectAbi::Direct, _) => {
+                            if let Some(exec_ctx) = thunk_exec_ctx {
+                                let op_key = self
+                                    .effect_op_key_hashed(ev_slot.op_decl, ev_slot.op_args_hash);
+                                let (fn_opt, ev_env_ptr) =
+                                    self.emit_ev_lookup(exec_ctx, op_key, true);
+                                call_args.push(fn_opt.expect("ev fn"));
+                                call_args.push(ev_env_ptr);
+                            } else {
+                                let null_p = self.sink.const_null(ptr_ty);
+                                call_args.push(null_p);
+                                call_args.push(null_p);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if unit
@@ -11978,7 +12173,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .copied()
                     .unwrap_or(false)
                 {
-                    call_args.push(self.sink.const_null(ptr_ty));
+                    call_args.push(thunk_exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
                 }
                 let callee_sym = format!("callee_{callee_idx}");
                 let fid = if let Some(&f) = self.fn_cache.get(&callee_sym) {
@@ -12536,7 +12731,7 @@ enum RawOsdcDropKind {
         drop_glue_idx: u32,
     },
     DropTraitObject {
-        interface: DeclId,
+        local_ty_core: TermId,
     },
 }
 
@@ -12562,7 +12757,7 @@ enum OsdcDropKind {
         env_sources: Vec<DropEnvSource>,
     },
     DropTraitObject {
-        interface: DeclId,
+        local_ty_core: TermId,
     },
 }
 
@@ -12593,6 +12788,16 @@ struct PendingOsdcThunk {
     items: Vec<OsdcDropItem>,
 }
 
+struct VtableMethodThunkSig {
+    param_tys: Vec<LlvmTypeId>,
+    explicit_param_count: usize,
+    ev_slots: Vec<crate::unit::EvidenceSlot>,
+    takes_exec_ctx: bool,
+    ret_ty: LlvmTypeId,
+    ret_is_void: bool,
+    by_value_self: bool,
+}
+
 enum PendingVtableThunk {
     Drop {
         symbol: String,
@@ -12605,6 +12810,9 @@ enum PendingVtableThunk {
         env_shape: crate::mono::RuntimeEnvShapeId,
         callee_idx: u32,
         param_tys: Vec<LlvmTypeId>,
+        explicit_param_count: usize,
+        thunk_ev_slots: Vec<crate::unit::EvidenceSlot>,
+        thunk_takes_ctx: bool,
         ret_ty: LlvmTypeId,
         ret_is_void: bool,
         by_value_self: bool,

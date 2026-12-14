@@ -14,6 +14,7 @@ use fcu::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
+use smallvec::SmallVec;
 
 use crate::affine_cleanup::AffineCleanupOutput;
 use crate::arith_prover::{
@@ -266,6 +267,7 @@ fn join_arith_vals(a: &ArithVal, b: &ArithVal) -> ArithVal {
             None
         },
         is_nonzero: a.is_nonzero && b.is_nonzero,
+        is_not_neg_one: a.is_not_neg_one && b.is_not_neg_one,
         strict_less_than: if a.strict_less_than == b.strict_less_than {
             a.strict_less_than
         } else {
@@ -725,11 +727,269 @@ fn expr_is_unconditional_break(body: BodyIrRef<'_>, expr: ExprId, target_loop: L
     }
 }
 
+/// Returns `true` iff `expr` is a side-effect-free pure arithmetic/boolean expression
+/// (contains no assignments, calls, effects, blocks with statements, or control flow).
+fn expr_is_pure_arith(body: BodyIrRef<'_>, expr: ExprId) -> bool {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        if e.is_none() || e.index() >= body.node_count() {
+            continue;
+        }
+        match body.expr_view(e) {
+            ExprView::LitBool(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::Local(_)
+            | ExprView::Unit => {}
+            ExprView::Not(a)
+            | ExprView::IntNeg(a)
+            | ExprView::FloatNeg(a)
+            | ExprView::UnaryConv { operand: a, .. } => {
+                stack.push(a);
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right) => {
+                stack.push(left);
+                stack.push(right);
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
+                if statements.is_empty() && result.is_some() =>
+            {
+                stack.push(result);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `expr` contains any (possibly nested) `Continue(target_loop)` edge.
+fn expr_may_continue_loop(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalIdx) -> bool {
+    let mut stack = vec![expr];
+    while let Some(e) = stack.pop() {
+        if e.is_none() || e.index() >= body.node_count() {
+            continue;
+        }
+        match body.expr_view(e) {
+            ExprView::Continue(id) => {
+                if id == target_loop {
+                    return true;
+                }
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                if result.is_some() {
+                    stack.push(result);
+                }
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                if else_branch.is_some() {
+                    stack.push(else_branch);
+                }
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                stack.push(value);
+                for arm in ExprView::match_arms(arms_raw) {
+                    if arm.guard.is_some() {
+                        stack.push(arm.guard);
+                    }
+                    stack.push(arm.body);
+                }
+            }
+            ExprView::Loop { body: inner, .. } => {
+                stack.push(inner);
+            }
+            ExprView::Let { value, .. }
+            | ExprView::AssignLocal { value, .. }
+            | ExprView::AssignPlace { value, .. }
+            | ExprView::BitAssign { value, .. }
+            | ExprView::BitUpdate { value, .. }
+            | ExprView::Return(value)
+            | ExprView::Discard(value)
+            | ExprView::OptionalPresent(value)
+            | ExprView::ErrorConvert { value, .. }
+            | ExprView::EffectResume(value)
+            | ExprView::EffectRun {
+                computation: value, ..
+            }
+            | ExprView::EffectComputation { body: value, .. }
+            | ExprView::UnsafeScope(value)
+            | ExprView::IntNeg(value)
+            | ExprView::FloatNeg(value)
+            | ExprView::Not(value)
+            | ExprView::UnaryConv { operand: value, .. }
+            | ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::NamedField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. }
+            | ExprView::ReadPtr(value)
+            | ExprView::AddressOf(value)
+            | ExprView::ConstAddress { value, .. }
+            | ExprView::AssertReachability { value, .. }
+            | ExprView::EmitDiagnostic(value)
+            | ExprView::BitSlice { value, .. }
+            | ExprView::TextQuery { subject: value, .. }
+            | ExprView::Predicate {
+                condition: value, ..
+            } => {
+                if value.is_some() {
+                    stack.push(value);
+                }
+            }
+            ExprView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                stack.push(value);
+                if guard.is_some() {
+                    stack.push(guard);
+                }
+                if otherwise.is_some() {
+                    stack.push(otherwise);
+                }
+            }
+            ExprView::WritePtr { pointer, value }
+            | ExprView::BitWritePtr { pointer, value, .. } => {
+                stack.push(pointer);
+                stack.push(value);
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::TemplateEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right)
+            | ExprView::BitIndex(left, right)
+            | ExprView::BitConcat(left, right) => {
+                stack.push(left);
+                stack.push(right);
+            }
+            ExprView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            ExprView::Tuple(items)
+            | ExprView::Array(items)
+            | ExprView::AnonRecord(items)
+            | ExprView::Record { fields: items, .. }
+            | ExprView::Variant { fields: items, .. }
+            | ExprView::EffectRequest {
+                arguments: items, ..
+            }
+            | ExprView::Intrinsic { inputs: items, .. } => {
+                for it in items.iter() {
+                    stack.push(it);
+                }
+            }
+            ExprView::Object(entries) => {
+                for ent in entries.iter() {
+                    stack.push(ent.value);
+                }
+            }
+            ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+                for ea in env_arguments.iter() {
+                    stack.push(ea);
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprView::DynCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                stack.push(receiver);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+            }
+            ExprView::DynCast {
+                value,
+                env_arguments,
+                ..
+            } => {
+                stack.push(value);
+                for ea in env_arguments.iter() {
+                    stack.push(ea);
+                }
+            }
+            ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                stack.push(computation);
+                for h in handlers.iter() {
+                    for arm in h.arms() {
+                        if arm.guard.is_some() {
+                            stack.push(arm.guard);
+                        }
+                        stack.push(arm.body);
+                    }
+                }
+            }
+            ExprView::Closure { captures, .. } => {
+                for cap in captures.iter() {
+                    stack.push(cap.initializer);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 struct LoopHeaderInfo {
     /// Leading exit guard `if cond { break :L; }` -> `(guard_cond, continue_truth)`.
     /// For `while c { ... }` lowered as `if !c { break :L; }`, `guard_cond` is `!c` and
     /// `continue_truth` is `false` (so refining `(guard_cond, false)` refines `c == true`!).
     leading_guard: Option<(ExprId, bool)>,
+    /// Index in `stmts` immediately after a recognized pure `leading_guard` (1 if recognized, else 0).
+    start_idx: usize,
     /// Top-level `invariant` predicate nodes `(pred_expr, condition_expr)` at the start of the loop.
     invariants: Vec<(ExprId, ExprId)>,
     /// First top-level `decreases` predicate node `(pred_expr, measure_expr, stmt_index)` if valid.
@@ -757,6 +1017,7 @@ fn inspect_loop_header(
             then_branch,
             else_branch,
         } = body.expr_view(first)
+        && expr_is_pure_arith(body, condition)
     {
         if expr_is_unconditional_break(body, then_branch, identity)
             && expr_is_noop(body, else_branch)
@@ -765,13 +1026,15 @@ fn inspect_loop_header(
             start_idx = 1;
         } else if !expr_is_noop(body, else_branch)
             && expr_is_unconditional_break(body, else_branch, identity)
+            && expr_is_noop(body, then_branch)
         {
             leading_guard = Some((condition, true));
             start_idx = 1;
         }
     }
 
-    // Collect top-level `invariant` and `decreases` clauses appearing before any mutation or `continue`.
+    // Collect top-level `invariant` and `decreases` clauses appearing before any `continue`
+    // (including nested `continue` inside `if`/`match`/blocks) or mutation of the measure.
     let mut modified_prefix = FxHashSet::default();
     let mut dummy_addr = FxHashSet::default();
     let mut dummy_def = FxHashSet::default();
@@ -800,8 +1063,10 @@ fn inspect_loop_header(
                     }
                 }
             }
-            ExprView::Continue(id) if id == identity => break,
             _ => {
+                if expr_may_continue_loop(body, stmt, identity) {
+                    break;
+                }
                 scan_expr_locals(
                     body,
                     stmt,
@@ -815,6 +1080,7 @@ fn inspect_loop_header(
 
     LoopHeaderInfo {
         leading_guard,
+        start_idx,
         invariants,
         decreases,
         stmts,
@@ -842,6 +1108,9 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     text_regions: Vec<TextRegionEntry>,
     /// Locals whose address is taken anywhere in the function (conservatively havoc'd on ptr writes/calls).
     address_taken_locals: FxHashSet<LocalIdx>,
+    /// Stack of locals mutated by enclosing `EffectHandle` handler arms; havoc'd at every
+    /// `EffectRequest` and call inside the handled computation so stale pre-handler facts never survive.
+    active_handler_modified: Vec<SmallVec<[LocalIdx; 4]>>,
     /// Active loop frames for `Break`/`Continue` environment collection.
     loop_stack: Vec<LoopFlowFrame>,
     /// Reachable explicit `Return(val)` paths for `ensures` checking.
@@ -903,6 +1172,14 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
     fn havoc_address_taken(&self, env: &mut ArithEnv) {
         for &loc in &self.address_taken_locals {
             env.havoc_local(loc);
+        }
+    }
+
+    fn havoc_active_handler_locals(&self, env: &mut ArithEnv) {
+        for frame in &self.active_handler_modified {
+            for &loc in frame {
+                env.havoc_local(loc);
+            }
         }
     }
 
@@ -1397,7 +1674,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
         // 3. Sound well-founded `decreases` termination proof across every reachable back-edge.
         let mut loop_proven_terminates = false;
-        if let Some((dec_pred_e, dec_measure_e, dec_stmt_idx)) = header.decreases {
+        if let Some((dec_pred_e, dec_measure_e, _dec_stmt_idx)) = header.decreases {
             let mut dec_env = havoc_env.clone();
             for &(_, cond) in &active_header_invs {
                 refine_env_with_expr(self.pt.fcu, self.body, &mut dec_env, cond, true);
@@ -1445,12 +1722,15 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 };
 
                 if let Some(before_measures) = before_measures {
-                    let rest_stmts = if dec_stmt_idx + 1 < header.stmts.len() {
-                        &header.stmts[(dec_stmt_idx + 1)..]
+                    // Probe the entire loop body starting right after the pure leading guard
+                    // (never skipping prefix statements before `decreases`) so EVERY reachable
+                    // back-edge to the loop header is verified against `before_measures`.
+                    let body_stmts = if header.start_idx < header.stmts.len() {
+                        &header.stmts[header.start_idx..]
                     } else {
                         &[]
                     };
-                    let back_edges = self.probe_loop_back_edges(identity, dec_env, rest_stmts);
+                    let back_edges = self.probe_loop_back_edges(identity, dec_env, body_stmts);
                     // On EVERY reachable back-edge `be`:
                     //   (a) iteration-start measure `before_measures >= 0` (well-founded in `N`), AND
                     //   (b) `after_measures <_{lex} before_measures` in mathematical `Z`!
@@ -1618,11 +1898,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 then_branch,
                 else_branch,
             } => {
-                self.walk_expr(env, condition);
+                let cond_res = self.walk_expr(env, condition);
                 let mut then_env = env.clone();
-                refine_env_with_expr(self.pt.fcu, self.body, &mut then_env, condition, true);
                 let mut else_env = env.clone();
-                refine_env_with_expr(self.pt.fcu, self.body, &mut else_env, condition, false);
+                let pure_cond = expr_is_pure_arith(self.body, condition);
+                if cond_res.arith.bool_val == Some(false) {
+                    then_env.mark_unreachable();
+                } else if pure_cond {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut then_env, condition, true);
+                }
+                if cond_res.arith.bool_val == Some(true) {
+                    else_env.mark_unreachable();
+                } else if pure_cond {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut else_env, condition, false);
+                }
 
                 let base_text = if self.text_active {
                     self.text_origins.clone()
@@ -1874,8 +2163,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::IntBinary { op, left, right } => {
-                self.walk_expr(env, left);
-                self.walk_expr(env, right);
+                let l_res = self.walk_expr(env, left);
+                let r_res = self.walk_expr(env, right);
                 if !self.in_probe
                     && !env.is_unreachable()
                     && matches!(
@@ -1885,13 +2174,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             | IntegerOp::WrappingDivideTrunc
                     )
                 {
-                    let rv = eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        right,
-                        EvalMode::RuntimeChecked,
-                    );
+                    let lv = &l_res.arith;
+                    let rv = &r_res.arith;
+                    let op_ty = if left.is_some() && left.index() < self.body.node_count() {
+                        self.body.ty(left).core
+                    } else {
+                        self.body.ty(expr).core
+                    };
+                    let signed_min =
+                        if matches!(op, IntegerOp::DivideTrunc | IntegerOp::RemainderTrunc) {
+                            primitive_int_domain(self.pt.fcu, op_ty).and_then(|dom| match dom.lo {
+                                Bound::Finite(min_v) if min_v < 0 => Some(min_v),
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                    let divisor_nonzero = rv.is_nonzero || rv.interval.is_proven_nonzero();
+                    let no_signed_overflow = match signed_min {
+                        None => true,
+                        Some(min_v) => {
+                            rv.is_not_neg_one
+                                || rv.interval.is_proven_not_neg_one()
+                                || lv.interval.lo > Bound::Finite(min_v)
+                        }
+                    };
                     if rv.interval.as_exact() == Some(0) {
                         self.emit_error(
                             expr,
@@ -1899,9 +2206,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             "integer division or remainder by constant zero",
                         );
                         self.clears_no_trap = true;
-                    } else if rv.is_nonzero || rv.interval.is_proven_nonzero() {
-                        self.flow_elisions.set(expr.0);
-                    } else {
+                    } else if !divisor_nonzero {
                         self.clears_no_trap = true;
                         if self.safety_level == SafetyLevel::Verified {
                             self.emit_error(
@@ -1910,45 +2215,70 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                                 "verified function integer division or remainder requires a statically proven non-zero divisor",
                             );
                         }
+                    } else if !no_signed_overflow {
+                        self.clears_no_trap = true;
+                        let constant_min_neg1 = signed_min.is_some_and(|min_v| {
+                            lv.interval.as_exact() == Some(min_v)
+                                && rv.interval.as_exact() == Some(-1)
+                        });
+                        if constant_min_neg1 {
+                            self.emit_error(
+                                expr,
+                                diag_code::UNPROVEN_DIV_BY_ZERO,
+                                "signed integer division or remainder overflows (`MIN / -1` or `MIN % -1`)",
+                            );
+                        } else if self.safety_level == SafetyLevel::Verified {
+                            self.emit_error(
+                                expr,
+                                diag_code::UNPROVEN_DIV_BY_ZERO,
+                                "verified function signed integer division or remainder requires proving either `dividend != MIN` or `divisor != -1`",
+                            );
+                        }
+                    } else {
+                        self.flow_elisions.set(expr.0);
                     }
                 }
+                let arith = if expr_is_pure_arith(self.body, expr) {
+                    eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked)
+                } else {
+                    ArithVal::unknown_with_domain(expr_dom)
+                };
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith,
                 }
             }
 
             ExprView::IntNeg(inner) => {
                 self.walk_expr(env, inner);
+                let arith = if expr_is_pure_arith(self.body, expr) {
+                    eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked)
+                } else {
+                    ArithVal::unknown_with_domain(expr_dom)
+                };
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith,
                 }
             }
 
             ExprView::Not(inner) => {
-                self.walk_expr(env, inner);
+                let inner_res = self.walk_expr(env, inner);
+                let arith = if expr_is_pure_arith(self.body, expr) {
+                    eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked)
+                } else {
+                    ArithVal {
+                        interval: Interval::TOP,
+                        lin: None,
+                        bool_val: inner_res.arith.bool_val.map(|b| !b),
+                        is_nonzero: false,
+                        is_not_neg_one: false,
+                        strict_less_than: None,
+                    }
+                };
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith,
                 }
             }
 
@@ -2117,6 +2447,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     self.check_direct_self_call(env, &arg_exprs);
                 }
                 self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
                 let text = if self.text_active
                     && type_contains_str(self.pt.fcu, self.body.ty(expr).core)
                 {
@@ -2149,6 +2480,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     self.check_direct_self_call(env, &arg_exprs);
                 }
                 self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
                 let text = if self.text_active
                     && type_contains_str(self.pt.fcu, self.body.ty(expr).core)
                 {
@@ -2171,6 +2503,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     self.walk_expr(env, inp);
                 }
                 self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
                 WalkResult {
                     text: TextOriginSet::default(),
                     arith: ArithVal::unknown_with_domain(expr_dom),
@@ -2187,6 +2520,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     self.walk_expr(env, arg.value);
                 }
                 self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
                 WalkResult {
                     text: TextOriginSet::default(),
                     arith: ArithVal::unknown_with_domain(expr_dom),
@@ -2270,16 +2604,39 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
             }
 
+            ExprView::EffectResume(e) | ExprView::EffectRun { computation: e, .. } => {
+                let r = self.walk_expr(env, e);
+                self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
+
+            ExprView::DynCast {
+                value: e,
+                env_arguments,
+                ..
+            } => {
+                let mut r = self.walk_expr(env, e);
+                for ea in env_arguments.iter() {
+                    let o = self.walk_expr(env, ea);
+                    r.text.join(&o.text);
+                }
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
+
             ExprView::Discard(e)
             | ExprView::OptionalPresent(e)
             | ExprView::ErrorConvert { value: e, .. }
-            | ExprView::EffectResume(e)
-            | ExprView::EffectRun { computation: e, .. }
             | ExprView::EffectComputation { body: e, .. }
             | ExprView::FloatNeg(e)
             | ExprView::AddressOf(e)
             | ExprView::AssertReachability { value: e, .. }
-            | ExprView::DynCast { value: e, .. }
             | ExprView::ConstAddress { value: e, .. }
             | ExprView::EmitDiagnostic(e) => {
                 let r = self.walk_expr(env, e);
@@ -2299,36 +2656,104 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::And(left, right) => {
-                self.walk_expr(env, left);
+                let l_res = self.walk_expr(env, left);
+                let pure_left = expr_is_pure_arith(self.body, left);
+                let mut short_env = env.clone();
                 let mut r_env = env.clone();
-                refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, true);
-                self.walk_expr(&mut r_env, right);
+                if l_res.arith.bool_val == Some(true) {
+                    short_env.mark_unreachable();
+                } else if pure_left {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut short_env, left, false);
+                }
+                if l_res.arith.bool_val == Some(false) {
+                    r_env.mark_unreachable();
+                } else if pure_left {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, true);
+                }
+                let base_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
+                let r_res = self.walk_expr(&mut r_env, right);
+                if self.text_active {
+                    join_text_origin_slots(&mut self.text_origins, &base_text);
+                }
+                let bool_val = match (short_env.is_unreachable(), r_env.is_unreachable()) {
+                    (false, true) => Some(false),
+                    (true, false) => r_res.arith.bool_val,
+                    (false, false) => {
+                        if r_res.arith.bool_val == Some(false) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    (true, true) => None,
+                };
+                short_env.join_with(&r_env);
+                *env = short_env;
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith: ArithVal {
+                        interval: Interval::TOP,
+                        lin: None,
+                        bool_val,
+                        is_nonzero: false,
+                        is_not_neg_one: false,
+                        strict_less_than: None,
+                    },
                 }
             }
 
             ExprView::Or(left, right) => {
-                self.walk_expr(env, left);
+                let l_res = self.walk_expr(env, left);
+                let pure_left = expr_is_pure_arith(self.body, left);
+                let mut short_env = env.clone();
                 let mut r_env = env.clone();
-                refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, false);
-                self.walk_expr(&mut r_env, right);
+                if l_res.arith.bool_val == Some(false) {
+                    short_env.mark_unreachable();
+                } else if pure_left {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut short_env, left, true);
+                }
+                if l_res.arith.bool_val == Some(true) {
+                    r_env.mark_unreachable();
+                } else if pure_left {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, false);
+                }
+                let base_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
+                let r_res = self.walk_expr(&mut r_env, right);
+                if self.text_active {
+                    join_text_origin_slots(&mut self.text_origins, &base_text);
+                }
+                let bool_val = match (short_env.is_unreachable(), r_env.is_unreachable()) {
+                    (false, true) => Some(true),
+                    (true, false) => r_res.arith.bool_val,
+                    (false, false) => {
+                        if r_res.arith.bool_val == Some(true) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    (true, true) => None,
+                };
+                short_env.join_with(&r_env);
+                *env = short_env;
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith: ArithVal {
+                        interval: Interval::TOP,
+                        lin: None,
+                        bool_val,
+                        is_nonzero: false,
+                        is_not_neg_one: false,
+                        strict_less_than: None,
+                    },
                 }
             }
 
@@ -2388,6 +2813,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     res.join(&o.text);
                 }
                 self.havoc_address_taken(env);
+                self.havoc_active_handler_locals(env);
                 WalkResult {
                     text: res,
                     arith: ArithVal::unknown_with_domain(expr_dom),
@@ -2399,18 +2825,120 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                let mut res = self.walk_expr(env, computation).text;
+                // Pre-scan all handler arms for locals they mutate so any `EffectRequest` or
+                // call inside `computation` havocs them immediately, and pre-scan `computation`
+                // so handler arms start from a sound havoc'd entry environment rather than stale
+                // post-computation facts.
+                let mut handler_mod_set = FxHashSet::default();
+                let mut handler_addr_set = FxHashSet::default();
+                let mut handler_def_set = FxHashSet::default();
                 for h in handlers.iter() {
                     for arm in h.arms() {
-                        let mut arm_env = env.clone();
+                        if arm.guard.is_some() {
+                            scan_expr_locals(
+                                self.body,
+                                arm.guard,
+                                &mut handler_mod_set,
+                                &mut handler_addr_set,
+                                &mut handler_def_set,
+                            );
+                        }
+                        scan_expr_locals(
+                            self.body,
+                            arm.body,
+                            &mut handler_mod_set,
+                            &mut handler_addr_set,
+                            &mut handler_def_set,
+                        );
+                    }
+                }
+                let mut comp_mod_set = FxHashSet::default();
+                let mut comp_addr_set = FxHashSet::default();
+                let mut comp_def_set = FxHashSet::default();
+                scan_expr_locals(
+                    self.body,
+                    computation,
+                    &mut comp_mod_set,
+                    &mut comp_addr_set,
+                    &mut comp_def_set,
+                );
+
+                let mut handler_frame: SmallVec<[LocalIdx; 4]> =
+                    handler_mod_set.iter().copied().collect();
+                for &loc in &handler_addr_set {
+                    if !handler_frame.contains(&loc) {
+                        handler_frame.push(loc);
+                    }
+                }
+
+                let pre_env = env.clone();
+                let pre_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
+
+                self.active_handler_modified.push(handler_frame.clone());
+                let mut res = self.walk_expr(env, computation).text;
+                self.active_handler_modified.pop();
+
+                let mut merged_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
+
+                // Handler arms may run at any suspension point inside `computation` (and may
+                // re-enter multiple times), so build a sound arm-entry env from `pre_env` with
+                // computation-modified, handler-modified, and address-taken locals havoc'd.
+                let mut arm_entry_env = pre_env;
+                for &loc in &comp_mod_set {
+                    arm_entry_env.havoc_local(loc);
+                }
+                for &loc in &handler_frame {
+                    arm_entry_env.havoc_local(loc);
+                }
+                self.havoc_address_taken(&mut arm_entry_env);
+
+                // Join computation exit env with every handler-arm exit env (covering both
+                // normal completion and aborting/direct-returning arms) and havoc handler-mutated
+                // locals so no stale pre-handler facts survive after `EffectHandle`.
+                let mut post_env = env.clone();
+                for &loc in &handler_frame {
+                    post_env.havoc_local(loc);
+                }
+                self.havoc_address_taken(&mut post_env);
+
+                for h in handlers.iter() {
+                    for arm in h.arms() {
+                        let mut arm_env = arm_entry_env.clone();
+                        if self.text_active {
+                            self.text_origins = pre_text.clone();
+                        }
                         if arm.guard.is_some() {
                             self.walk_expr(&mut arm_env, arm.guard);
+                            if expr_is_pure_arith(self.body, arm.guard) {
+                                refine_env_with_expr(
+                                    self.pt.fcu,
+                                    self.body,
+                                    &mut arm_env,
+                                    arm.guard,
+                                    true,
+                                );
+                            }
                         }
                         let o = self.walk_expr(&mut arm_env, arm.body);
                         res.join(&o.text);
+                        if self.text_active {
+                            join_text_origin_slots(&mut merged_text, &self.text_origins);
+                        }
+                        post_env.join_with(&arm_env);
                     }
                 }
-                self.havoc_address_taken(env);
+                *env = post_env;
+                if self.text_active {
+                    self.text_origins = merged_text;
+                }
                 WalkResult {
                     text: res,
                     arith: ArithVal::unknown_with_domain(expr_dom),
@@ -2698,6 +3226,7 @@ pub fn verify_flow_and_certify_summary(
         text_origins,
         text_regions: mem.callee_text_regions.clone(),
         address_taken_locals,
+        active_handler_modified: Vec::new(),
         loop_stack: Vec::new(),
         return_paths: Vec::new(),
         proven_predicates: FxHashSet::default(),

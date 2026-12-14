@@ -217,16 +217,29 @@ fn align_up(offset: u64, align: u64) -> u64 {
 }
 
 /// Flatten a `PhysicalLlvmType` into leaf scalar atoms with exact C byte offsets for `ptr_bits`.
-/// Returns `(size, align, unaligned_field_found)`.
+#[derive(Clone, Copy, Debug)]
+struct FlattenInfo {
+    size: u64,
+    align: u64,
+    unaligned: bool,
+    truncated: bool,
+}
+
+/// Flatten a [`PhysicalLlvmType`] into scalar leaves for register classification.
 fn flatten_physical_type(
     ty: &PhysicalLlvmType,
     base_offset: u64,
     ptr_bits: u32,
     out: &mut Vec<LeafAtom>,
-) -> (u64, u64, bool) {
+) -> FlattenInfo {
     let ptr_bytes = (ptr_bits as u64).div_ceil(8).max(1);
     match ty {
-        PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => (0, 1, false),
+        PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => FlattenInfo {
+            size: 0,
+            align: 1,
+            unaligned: false,
+            truncated: false,
+        },
         PhysicalLlvmType::Int(bits) => {
             let (bytes, align) = physical_type_size_align(ty, ptr_bits);
             if *bits > 64 && bytes == 16 {
@@ -241,14 +254,24 @@ fn flatten_physical_type(
                     size: 8,
                     kind: LeafKind::Integer,
                 });
-                (16, align, base_offset % align != 0)
+                FlattenInfo {
+                    size: 16,
+                    align,
+                    unaligned: base_offset % align != 0,
+                    truncated: false,
+                }
             } else {
                 out.push(LeafAtom {
                     offset: base_offset,
                     size: bytes,
                     kind: LeafKind::Integer,
                 });
-                (bytes, align, base_offset % align != 0)
+                FlattenInfo {
+                    size: bytes,
+                    align,
+                    unaligned: base_offset % align != 0,
+                    truncated: false,
+                }
             }
         }
         PhysicalLlvmType::Ptr | PhysicalLlvmType::FnPtr => {
@@ -257,7 +280,12 @@ fn flatten_physical_type(
                 size: ptr_bytes,
                 kind: LeafKind::Integer,
             });
-            (ptr_bytes, ptr_bytes, base_offset % ptr_bytes != 0)
+            FlattenInfo {
+                size: ptr_bytes,
+                align: ptr_bytes,
+                unaligned: base_offset % ptr_bytes != 0,
+                truncated: false,
+            }
         }
         PhysicalLlvmType::Float16 => {
             out.push(LeafAtom {
@@ -265,7 +293,12 @@ fn flatten_physical_type(
                 size: 2,
                 kind: LeafKind::Float16,
             });
-            (2, 2, base_offset % 2 != 0)
+            FlattenInfo {
+                size: 2,
+                align: 2,
+                unaligned: base_offset % 2 != 0,
+                truncated: false,
+            }
         }
         PhysicalLlvmType::BFloat16 => {
             out.push(LeafAtom {
@@ -273,7 +306,12 @@ fn flatten_physical_type(
                 size: 2,
                 kind: LeafKind::BFloat16,
             });
-            (2, 2, base_offset % 2 != 0)
+            FlattenInfo {
+                size: 2,
+                align: 2,
+                unaligned: base_offset % 2 != 0,
+                truncated: false,
+            }
         }
         PhysicalLlvmType::Float32 => {
             out.push(LeafAtom {
@@ -281,7 +319,12 @@ fn flatten_physical_type(
                 size: 4,
                 kind: LeafKind::Float32,
             });
-            (4, 4, base_offset % 4 != 0)
+            FlattenInfo {
+                size: 4,
+                align: 4,
+                unaligned: base_offset % 4 != 0,
+                truncated: false,
+            }
         }
         PhysicalLlvmType::Float64 => {
             out.push(LeafAtom {
@@ -289,20 +332,39 @@ fn flatten_physical_type(
                 size: 8,
                 kind: LeafKind::Float64,
             });
-            (8, 8, base_offset % 8 != 0)
+            FlattenInfo {
+                size: 8,
+                align: 8,
+                unaligned: base_offset % 8 != 0,
+                truncated: false,
+            }
         }
         PhysicalLlvmType::Array { elem, len } => {
             let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
             let elem_stride = align_up(elem_sz, elem_al);
+            let align = elem_al.max(1);
+            let total_size = elem_stride.saturating_mul(*len);
             let mut unaligned = false;
-            if *len <= 32 {
+            let mut truncated = false;
+            if *len == 0 || elem_sz == 0 {
+                // Zero-sized arrays contribute no scalar leaves and are not truncated.
+            } else if *len <= 32 {
                 for i in 0..*len {
-                    let (_, _, u) =
+                    let info =
                         flatten_physical_type(elem, base_offset + i * elem_stride, ptr_bits, out);
-                    unaligned |= u;
+                    unaligned |= info.unaligned;
+                    truncated |= info.truncated;
                 }
+            } else {
+                unaligned = base_offset % align != 0;
+                truncated = true;
             }
-            (elem_stride * len, elem_al.max(1), unaligned)
+            FlattenInfo {
+                size: total_size,
+                align,
+                unaligned,
+                truncated,
+            }
         }
         PhysicalLlvmType::Vector { elem, len } => {
             let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
@@ -316,7 +378,9 @@ fn flatten_physical_type(
                     .clamp(elem_al.max(1), 64)
             };
             let size = align_up(total, align);
-            if total <= 16 {
+            let truncated = if total == 0 {
+                false
+            } else if total <= 16 {
                 let n8 = total.div_ceil(8);
                 for i in 0..n8 {
                     out.push(LeafAtom {
@@ -325,13 +389,22 @@ fn flatten_physical_type(
                         kind: LeafKind::Vector,
                     });
                 }
+                false
+            } else {
+                true
+            };
+            FlattenInfo {
+                size,
+                align,
+                unaligned: base_offset % align != 0,
+                truncated,
             }
-            (size, align, base_offset % align != 0)
         }
         PhysicalLlvmType::Struct { fields, packed } => {
             let mut offset = 0u64;
             let mut max_align = 1u64;
             let mut unaligned = false;
+            let mut truncated = false;
             for f in fields {
                 if let PhysicalLlvmType::Alignment(a) = f {
                     max_align = max_align.max(*a as u64);
@@ -342,8 +415,9 @@ fn flatten_physical_type(
                     offset = align_up(offset, fal);
                     max_align = max_align.max(fal);
                 }
-                let (_, _, u) = flatten_physical_type(f, base_offset + offset, ptr_bits, out);
-                unaligned |= u;
+                let info = flatten_physical_type(f, base_offset + offset, ptr_bits, out);
+                unaligned |= info.unaligned;
+                truncated |= info.truncated;
                 offset += fsz;
             }
             let total_size = if *packed {
@@ -352,7 +426,12 @@ fn flatten_physical_type(
                 align_up(offset, max_align)
             };
             let total_align = if *packed { 1 } else { max_align };
-            (total_size, total_align, unaligned)
+            FlattenInfo {
+                size: total_size,
+                align: total_align,
+                unaligned,
+                truncated,
+            }
         }
     }
 }
@@ -392,11 +471,24 @@ pub fn classify_physical_aggregate(
 ) -> CAbiClass {
     let ptr_bits = target.pointer_bits();
     let mut leaves = Vec::new();
-    let (total_size, total_align, unaligned) =
-        flatten_physical_type(phys, 0, ptr_bits, &mut leaves);
+    let info = flatten_physical_type(phys, 0, ptr_bits, &mut leaves);
+    let total_size = info.size;
+    let total_align = info.align;
+    let unaligned = info.unaligned;
 
-    if total_size == 0 || leaves.is_empty() {
+    if total_size == 0 {
         return CAbiClass::Direct;
+    }
+
+    // Oversized arrays (`len > 32` non-empty elements) and oversized SIMD vectors (`> 16B`)
+    // truncate leaf flattening; they always exceed register-passing limits across all C ABI
+    // targets and MUST pass/return indirectly rather than falling into `Direct`.
+    if info.truncated {
+        return CAbiClass::Indirect {
+            size: total_size,
+            align: total_align.max(1),
+            byval: matches!(target, CAbiTarget::SysVAmd64 | CAbiTarget::Generic32),
+        };
     }
 
     match target {
@@ -662,10 +754,11 @@ mod tests {
             packed: true,
         };
         let mut leaves = Vec::new();
-        let (sz, al, unaligned) = flatten_physical_type(&packed_9, 0, 64, &mut leaves);
-        assert_eq!(sz, 9);
-        assert_eq!(al, 1);
-        assert!(unaligned);
+        let info = flatten_physical_type(&packed_9, 0, 64, &mut leaves);
+        assert_eq!(info.size, 9);
+        assert_eq!(info.align, 1);
+        assert!(info.unaligned);
+        assert!(!info.truncated);
     }
 
     #[test]
@@ -932,6 +1025,178 @@ mod tests {
         assert_eq!(
             classify_physical_aggregate(&wrap_f64, CAbiTarget::Aapcs64, true),
             CAbiClass::Direct
+        );
+    }
+
+    #[test]
+    fn issue_0065_oversized_array_and_simd_vector_classify_indirect() {
+        let targets = [
+            (CAbiTarget::SysVAmd64, true),
+            (CAbiTarget::Win64, false),
+            (CAbiTarget::Aapcs64, false),
+            (CAbiTarget::Generic32, true),
+        ];
+
+        // 1. 64-byte fixed array struct `{ [64 x i8] }` (len > 32) -> Indirect on all 4 targets.
+        let buf64 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Array {
+                elem: Box::new(PhysicalLlvmType::Int(8)),
+                len: 64,
+            }],
+            packed: false,
+        };
+        for (target, expected_byval) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&buf64, target, true),
+                CAbiClass::Indirect {
+                    size: 64,
+                    align: 1,
+                    byval: expected_byval,
+                },
+                "buf64 must be Indirect on {target:?}"
+            );
+        }
+
+        // 2. Boundary 33-byte fixed array struct `{ [33 x i8] }` -> Indirect on all 4 targets.
+        let buf33 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Array {
+                elem: Box::new(PhysicalLlvmType::Int(8)),
+                len: 33,
+            }],
+            packed: false,
+        };
+        for (target, expected_byval) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&buf33, target, true),
+                CAbiClass::Indirect {
+                    size: 33,
+                    align: 1,
+                    byval: expected_byval,
+                },
+                "buf33 must be Indirect on {target:?}"
+            );
+        }
+
+        // 3. Mixed `{ [64 x i8], i8 }` (65B) must NOT misclassify from the single trailing leaf.
+        let buf64_plus_u8 = PhysicalLlvmType::Struct {
+            fields: vec![
+                PhysicalLlvmType::Array {
+                    elem: Box::new(PhysicalLlvmType::Int(8)),
+                    len: 64,
+                },
+                PhysicalLlvmType::Int(8),
+            ],
+            packed: false,
+        };
+        for (target, expected_byval) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&buf64_plus_u8, target, false),
+                CAbiClass::Indirect {
+                    size: 65,
+                    align: 1,
+                    byval: expected_byval,
+                },
+                "buf64_plus_u8 must be Indirect on {target:?}"
+            );
+        }
+
+        // 4. 32-byte AVX vector struct `{ <4 x f64> }` (> 16B) -> Indirect on all 4 targets.
+        let vec32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Vector {
+                elem: Box::new(PhysicalLlvmType::Float64),
+                len: 4,
+            }],
+            packed: false,
+        };
+        for (target, expected_byval) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&vec32, target, true),
+                CAbiClass::Indirect {
+                    size: 32,
+                    align: 32,
+                    byval: expected_byval,
+                },
+                "vec32 must be Indirect on {target:?}"
+            );
+        }
+
+        // 5. 64-byte AVX-512 vector struct `{ <64 x i8> }` (> 16B) -> Indirect on all 4 targets.
+        let vec64 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Vector {
+                elem: Box::new(PhysicalLlvmType::Int(8)),
+                len: 64,
+            }],
+            packed: false,
+        };
+        for (target, expected_byval) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&vec64, target, true),
+                CAbiClass::Indirect {
+                    size: 64,
+                    align: 64,
+                    byval: expected_byval,
+                },
+                "vec64 must be Indirect on {target:?}"
+            );
+        }
+
+        // 6. Genuine zero-sized structs (empty struct & zero-sized element array) stay Direct.
+        let empty = PhysicalLlvmType::Struct {
+            fields: vec![],
+            packed: false,
+        };
+        let zst_arr = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Array {
+                elem: Box::new(PhysicalLlvmType::Void),
+                len: 64,
+            }],
+            packed: false,
+        };
+        for (target, _) in targets {
+            assert_eq!(
+                classify_physical_aggregate(&empty, target, false),
+                CAbiClass::Direct
+            );
+            assert_eq!(
+                classify_physical_aggregate(&zst_arr, target, true),
+                CAbiClass::Direct
+            );
+        }
+
+        // 7. Small non-truncated 16B array `{ [4 x f32] }` keeps HFA on AAPCS64 and Coerced on SysV.
+        let arr4_f32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Array {
+                elem: Box::new(PhysicalLlvmType::Float32),
+                len: 4,
+            }],
+            packed: false,
+        };
+        assert_eq!(
+            classify_physical_aggregate(&arr4_f32, CAbiTarget::SysVAmd64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float64, PhysicalLlvmType::Float64],
+                size: 16,
+                align: 4,
+            }
+        );
+        assert_eq!(
+            classify_physical_aggregate(&arr4_f32, CAbiTarget::Aapcs64, true),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Array {
+                    elem: Box::new(PhysicalLlvmType::Float32),
+                    len: 4,
+                }],
+                size: 16,
+                align: 4,
+            }
+        );
+        assert_eq!(
+            classify_physical_aggregate(&arr4_f32, CAbiTarget::Win64, true),
+            CAbiClass::Indirect {
+                size: 16,
+                align: 4,
+                byval: false,
+            }
         );
     }
 }

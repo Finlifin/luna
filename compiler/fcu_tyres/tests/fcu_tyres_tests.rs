@@ -3125,3 +3125,384 @@ fn wave2a_closure_structural_send_sync_propagation_and_user_trait_isolation() {
         CapabilityOutcome::Unsatisfied
     );
 }
+
+// ── Issue 0064: Multi-Parameter Trait Coherence & Precision over Full Head ──
+
+#[test]
+fn multiparam_trait_precision_accepts_specialization_and_rejects_equal_depth_overlap() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let trait_convert = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Convert",
+    );
+    let struct_box = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Box",
+    );
+
+    let bound_0 = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let bound_1 = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 1,
+            sort: Sort::Type,
+        },
+    );
+    let box_t = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_box,
+            args: &[bound_0],
+        },
+    );
+    let box_i32 = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_box,
+            args: &[TermId::I32],
+        },
+    );
+
+    let mut budget = Budget::default();
+
+    // Direct precision invariants for `compute_impl_head_precision`:
+    // Zero-arg trait matches `compute_structural_precision`.
+    assert_eq!(
+        compute_impl_head_precision(pool, TermId::I32, &[], &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, bound_0, &[], &mut budget).unwrap(),
+        0
+    );
+    // 1-arg trait: `(subject, trait_arg)` forms a root relation node.
+    assert_eq!(
+        compute_impl_head_precision(pool, TermId::I32, &[bound_0], &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, TermId::I32, &[TermId::I32], &mut budget).unwrap(),
+        2
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, bound_0, &[TermId::I32], &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, bound_0, &[bound_0], &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, bound_0, &[bound_1], &mut budget).unwrap(),
+        1
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, TermId::I32, &[box_t], &mut budget).unwrap(),
+        2
+    );
+    assert_eq!(
+        compute_impl_head_precision(pool, TermId::I32, &[box_i32], &mut budget).unwrap(),
+        3
+    );
+
+    // Repro 1 (Issue 0064):
+    //   impl Convert<T> for i32 where T: Type   -> full head (i32, T), prec 1
+    //   impl Convert<i32> for i32               -> full head (i32, i32), prec 2
+    // MUST be accepted as OrderedSpecialization (previously falsely rejected!).
+    let impl_i32_to_t = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_convert_i32_t",
+    );
+    fcu.decls.impls.publish(
+        impl_i32_to_t.0,
+        ImplHeaderData {
+            trait_decl: trait_convert,
+            subject: TermId::I32,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: encode_clauses(pool, tid, &[ClauseItem::TraitArg(bound_0)]),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let impl_i32_to_i32 = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_convert_i32_i32",
+    );
+    fcu.decls.impls.publish(
+        impl_i32_to_i32.0,
+        ImplHeaderData {
+            trait_decl: trait_convert,
+            subject: TermId::I32,
+            type_params: ExtraSlice::EMPTY,
+            clauses: encode_clauses(pool, tid, &[ClauseItem::TraitArg(TermId::I32)]),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let mut no_ptc = NoPtcOracle;
+    let spec_coh = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_i32_to_t, impl_i32_to_i32],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        spec_coh.is_coherent(),
+        "Convert<i32> for i32 must legally specialize Convert<T> for i32; conflicts: {:?}",
+        spec_coh.conflicts
+    );
+    assert!(matches!(
+        spec_coh.assessments.as_slice(),
+        [(
+            _,
+            _,
+            PairAssessment::OrderedSpecialization {
+                more_specific,
+                less_specific,
+                high_precision: 2,
+                low_precision: 1,
+            }
+        )] if *more_specific == impl_i32_to_i32 && *less_specific == impl_i32_to_t
+    ));
+
+    // Selection on `(i32, Convert<i32>)` MUST pick `impl_i32_to_i32`,
+    // `(i32, Convert<u64>)` MUST pick `impl_i32_to_t`,
+    // and `(i32, Convert<?M>)` MUST stay `Pending`!
+    fcu.impl_index.publish_bucket(
+        trait_convert,
+        type_head_key_of_term(pool, TermId::I32),
+        vec![impl_i32_to_t, impl_i32_to_i32],
+    );
+    fcu.impl_index.freeze();
+
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let mut pt = PerThread::new(&fcu, tid);
+    let overlay = LocalImplOverlay::new();
+    let mounts = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &mounts);
+    let caps = CapabilityEnv::new();
+
+    let q_i32 = arena.frozen(TypeRef::from_closed(TermId::I32));
+    let q_u64 = arena.frozen(TypeRef::from_closed(TermId::U64));
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_convert,
+        q_i32,
+        &[q_i32],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(sel) => {
+            assert_eq!(sel.impl_decl, impl_i32_to_i32);
+            assert_eq!(sel.precision, 2);
+        }
+        other => panic!("expected impl_i32_to_i32 selected, got {other:?}"),
+    }
+
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_convert,
+        q_i32,
+        &[q_u64],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(sel) => {
+            assert_eq!(sel.impl_decl, impl_i32_to_t);
+            assert_eq!(sel.precision, 1);
+        }
+        other => panic!("expected impl_i32_to_t selected, got {other:?}"),
+    }
+
+    let meta_arg = arena.fresh_meta(Sort::Type, false);
+    let q_meta = arena.meta_term(meta_arg);
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_convert,
+        q_i32,
+        &[q_meta],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Pending { blocked_on, .. } => {
+            assert!(blocked_on.contains(&meta_arg));
+        }
+        other => panic!(
+            "expected Pending when higher-precision trait-arg impl is unresolved, got {other:?}"
+        ),
+    }
+
+    // Repro 2 (Issue 0064):
+    //   impl Convert<i32> for T where T: Type   -> full head (T, i32), prec 1
+    //   impl Convert<U> for i32 where U: Type   -> full head (i32, U), prec 1
+    // MUST be rejected by coherence with COHERENCE_OVERLAP at precision 1,
+    // AND selection on `(i32, Convert<i32>)` MUST return Ambiguous!
+    let fcu2 = Fcu::new(1);
+    let (pkg2, mod2) = add_pkg(&fcu2, "app", PackageFlags::IS_PRIMARY);
+    let pool2 = &fcu2.pool;
+    let trait_conv2 = add_decl(
+        &fcu2,
+        pkg2,
+        mod2,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Convert",
+    );
+    let b0_2 = pool2.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+
+    let impl_t_to_i32 = add_decl(
+        &fcu2,
+        pkg2,
+        mod2,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_convert_t_i32",
+    );
+    fcu2.decls.impls.publish(
+        impl_t_to_i32.0,
+        ImplHeaderData {
+            trait_decl: trait_conv2,
+            subject: b0_2,
+            type_params: encode_param_decls(pool2, tid, &[ParamDecl::ty()]),
+            clauses: encode_clauses(pool2, tid, &[ClauseItem::TraitArg(TermId::I32)]),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let impl_i32_to_u = add_decl(
+        &fcu2,
+        pkg2,
+        mod2,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_convert_i32_u",
+    );
+    fcu2.decls.impls.publish(
+        impl_i32_to_u.0,
+        ImplHeaderData {
+            trait_decl: trait_conv2,
+            subject: TermId::I32,
+            type_params: encode_param_decls(pool2, tid, &[ParamDecl::ty()]),
+            clauses: encode_clauses(pool2, tid, &[ClauseItem::TraitArg(b0_2)]),
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let overlap_coh = check_bucket_coherence(
+        &fcu2,
+        tid,
+        &[impl_t_to_i32, impl_i32_to_u],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        !overlap_coh.is_coherent(),
+        "Convert<i32> for T and Convert<U> for i32 have equal full-head precision 1 and MUST fail coherence!"
+    );
+    assert!(matches!(
+        overlap_coh.conflicts.as_slice(),
+        [CoherenceConflict::Overlap {
+            code: COHERENCE_OVERLAP_CODE,
+            precision: 1,
+            ..
+        }]
+    ));
+
+    fcu2.impl_index
+        .publish_blankets(trait_conv2, vec![impl_t_to_i32]);
+    fcu2.impl_index.publish_bucket(
+        trait_conv2,
+        type_head_key_of_term(pool2, TermId::I32),
+        vec![impl_i32_to_u],
+    );
+    fcu2.impl_index.freeze();
+
+    let bump2 = BumpArena::new();
+    let mut arena2 = InferenceArena::new(&bump2);
+    let mut pt2 = PerThread::new(&fcu2, tid);
+    let q_i32_2 = arena2.frozen(TypeRef::from_closed(TermId::I32));
+    match select_impl(
+        &mut pt2,
+        &mut arena2,
+        &qctx,
+        &caps,
+        trait_conv2,
+        q_i32_2,
+        &[q_i32_2],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Ambiguous {
+            code,
+            precision: 1,
+            candidates,
+            ..
+        } => {
+            assert_eq!(code, COHERENCE_OVERLAP_CODE);
+            assert_eq!(candidates.len(), 2);
+        }
+        other => panic!("expected Ambiguous COHERENCE_OVERLAP at precision 1, got {other:?}"),
+    }
+}

@@ -74,8 +74,8 @@ pub use impl_select::{
 };
 pub use matching::{
     HeadMatchResult, StructuralHead, StructuralKey, StructuralPrecision,
-    compute_structural_precision, is_builtin_type_head, match_impl_head, match_signature,
-    type_head_key_of_infer, type_head_key_of_term,
+    compute_impl_head_precision, compute_structural_precision, is_builtin_type_head,
+    match_impl_head, match_signature, type_head_key_of_infer, type_head_key_of_term,
 };
 pub use obligations::{
     Obligation, ObligationCheckpoint, ObligationError, ObligationId, ObligationQueue,

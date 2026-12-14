@@ -273,7 +273,7 @@ impl fmt::Display for IirUnitDisplay<'_> {
             for s in &shape.slots {
                 write!(f, " (slot {} {})", s.hole_id, s.kind.sexpr_name())?;
             }
-            f.write_str(")))")?;
+            write!(f, ")) (owns-payload {}))", vt.owns_payload)?;
         }
         f.write_str(") (nominals")?;
         for &nom in &u.nominals {
@@ -1485,6 +1485,7 @@ mod tests {
             interface_args: ExtraSlice::EMPTY,
             subject_ty: TermId::I32,
             env_shape: RuntimeEnvShapeId::EMPTY,
+            owns_payload: false,
         });
         unit.nominals.push(TermId::U64);
         unit.callsite_behaviors.push(CallsiteBehaviorEntry {

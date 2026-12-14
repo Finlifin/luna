@@ -2157,17 +2157,35 @@ impl<'a> UnitLowerer<'a> {
     fn register_vtable(&mut self, vt: DynVtableKey) -> u32 {
         let pool = &self.fcu.pool;
         let subj_h = pool.stable_hash(vt.subject_ty);
+        let arg_hashes: SmallVec<[u64; 4]> = pool
+            .term_slice(vt.interface_args)
+            .iter()
+            .map(|&a| pool.stable_hash(a))
+            .collect();
         for (i, existing) in self.unit.vtables.iter().enumerate() {
             if existing.interface == vt.interface
                 && existing.env_shape == vt.env_shape
+                && existing.owns_payload == vt.owns_payload
                 && pool.stable_hash(existing.subject_ty) == subj_h
             {
-                return i as u32;
+                let existing_args = pool.term_slice(existing.interface_args);
+                if existing_args.len() == arg_hashes.len()
+                    && existing_args
+                        .iter()
+                        .zip(arg_hashes.iter())
+                        .all(|(&ea, &ah)| pool.stable_hash(ea) == ah)
+                {
+                    return i as u32;
+                }
             }
         }
         self.dispatch_hasher.update(b"VTABLE");
         crate::mono::hash_decl_canonical(self.fcu, vt.interface, &mut self.dispatch_hasher);
+        for arg in pool.term_slice(vt.interface_args) {
+            crate::mono::hash_term_canonical(self.fcu, arg, &mut self.dispatch_hasher);
+        }
         crate::mono::hash_term_canonical(self.fcu, vt.subject_ty, &mut self.dispatch_hasher);
+        self.dispatch_hasher.update(&[u8::from(vt.owns_payload)]);
         let idx = self.unit.vtables.len() as u32;
         self.unit.vtables.push(vt);
         idx
@@ -2342,7 +2360,15 @@ impl<'a> UnitLowerer<'a> {
                         TypeRef::from_closed(TermId::VOID),
                         span,
                     );
-                    (drop_id, glue_idx)
+                    (drop_id, Some(glue_idx))
+                } else if let Some(iface) = crate::unit::trait_object_interface(self.fcu, drop_ty) {
+                    let drop_id = self.unit.push_inst(
+                        IirOp::DropTraitObject,
+                        pack2(site.local.0, iface.0),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    (drop_id, None)
                 } else {
                     let drop_env_shape = self.infer_env_shape_for_type(local_tr);
                     let glue_idx =
@@ -2357,7 +2383,12 @@ impl<'a> UnitLowerer<'a> {
                         TypeRef::from_closed(TermId::VOID),
                         span,
                     );
-                    (drop_id, glue_idx)
+                    (drop_id, Some(glue_idx))
+                };
+                let ret_drop_ty = if glue_idx.is_some() {
+                    OptTermId::some(drop_ty)
+                } else {
+                    OptTermId::NONE
                 };
                 if let Some(&flag_loc) = self.drop_flags.get(&(site.local.0, site.field_index)) {
                     let cond = self.unit.push_inst(
@@ -2380,9 +2411,9 @@ impl<'a> UnitLowerer<'a> {
                         TypeRef::from_closed(TermId::VOID),
                         span,
                     );
-                    (if_id, OptTermId::some(drop_ty), Some(glue_idx))
+                    (if_id, ret_drop_ty, glue_idx)
                 } else {
-                    (drop_id, OptTermId::some(drop_ty), Some(glue_idx))
+                    (drop_id, ret_drop_ty, glue_idx)
                 }
             }
             CleanupActionKind::ConsumeClosureEnv => {
@@ -2463,6 +2494,15 @@ impl<'a> UnitLowerer<'a> {
                         span,
                     );
                     return (drop_id, OptTermId::some(drop_ty), Some(glue_idx));
+                }
+                if let Some(iface) = crate::unit::trait_object_interface(self.fcu, drop_ty) {
+                    let drop_id = self.unit.push_inst(
+                        IirOp::DropTraitObject,
+                        pack2(site.local.0, iface.0),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    return (drop_id, OptTermId::NONE, None);
                 }
                 let drop_env_shape = self.infer_env_shape_for_type(local_tr);
                 let glue_idx = self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
@@ -2624,6 +2664,14 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn emit_temp_local_drop(&mut self, local: LocalIdx, ty: TypeRef, span: SourceRange) -> IirId {
+        if let Some(iface) = crate::unit::trait_object_interface(self.fcu, ty.core) {
+            return self.unit.push_inst(
+                IirOp::DropTraitObject,
+                pack2(local.0, iface.0),
+                TypeRef::from_closed(TermId::VOID),
+                span,
+            );
+        }
         let drop_env_shape = if max_runtime_hole_index(&self.fcu.pool, ty.core, 0).is_some() {
             self.infer_env_shape_for_type(ty)
         } else {
@@ -2640,6 +2688,21 @@ impl<'a> UnitLowerer<'a> {
             TypeRef::from_closed(TermId::VOID),
             span,
         )
+    }
+
+    fn is_borrowed_place_expr(&self, mut expr: ExprId) -> bool {
+        for _ in 0..32 {
+            match self.body.expr_view(expr) {
+                ExprView::Local(_) | ExprView::ReadPtr(_) => return true,
+                ExprView::Field { value, .. }
+                | ExprView::AnonField { value, .. }
+                | ExprView::NamedField { value, .. } => {
+                    expr = value;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Lower a (possibly nested) value-projection chain (`Field` / `AnonField` / `NamedField`).
@@ -4753,11 +4816,13 @@ impl<'a> UnitLowerer<'a> {
                     .collect();
                 let iface_args = self.fcu.pool.alloc_term_slice(self.tid, &iface_args_vec);
                 let env_shape = self.infer_env_shape_for_type(concrete_subj);
+                let owns_payload = !by_pointer;
                 let vtable_idx = self.register_vtable(DynVtableKey {
                     interface,
                     interface_args: iface_args,
                     subject_ty: concrete_subj.core,
                     env_shape,
+                    owns_payload,
                 });
                 let mut env_args: SmallVec<[IirId; 2]> = SmallVec::new();
                 for ea in env_arguments.iter() {
@@ -4864,13 +4929,14 @@ impl<'a> UnitLowerer<'a> {
                         method_callees.push(callee_idx);
                     }
                 }
-                let drop_glue_opt = if term_needs_drop_iir(self.fcu, concrete_subj.core, 0) {
-                    let dg_idx =
-                        self.register_drop_glue(DropGlueRoot::new(concrete_subj.core, env_shape));
-                    dg_idx + 1
-                } else {
-                    0
-                };
+                let drop_glue_opt =
+                    if owns_payload && term_needs_drop_iir(self.fcu, concrete_subj.core, 0) {
+                        let dg_idx = self
+                            .register_drop_glue(DropGlueRoot::new(concrete_subj.core, env_shape));
+                        dg_idx + 1
+                    } else {
+                        0
+                    };
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[
                     vtable_idx,
@@ -4897,24 +4963,80 @@ impl<'a> UnitLowerer<'a> {
                 arguments,
                 ..
             } => {
+                let recv_is_place = self.is_borrowed_place_expr(receiver);
                 let recv = self.lower_expr(receiver)?;
+                let recv_ty = self.unit.tys[recv.index()];
                 let mut args: SmallVec<[IirId; 8]> = SmallVec::with_capacity(arguments.len());
                 for a in arguments.iter() {
                     args.push(self.lower_expr(a.value)?);
                 }
-                let extra_idx = self.unit.extra.len() as u32;
-                self.unit.extra.extend_from_slice(&[
-                    interface.0,
-                    member.0,
-                    by_value_receiver as u32,
-                    args.len() as u32,
-                ]);
-                for a in args {
-                    self.unit.extra.push(a.0);
+                if !by_value_receiver
+                    && !recv_is_place
+                    && crate::unit::trait_object_interface(self.fcu, recv_ty.core).is_some()
+                {
+                    let tmp = self.alloc_temp_local(recv_ty);
+                    let let_id = self.unit.push_inst(
+                        IirOp::Let,
+                        pack2(tmp.0, recv.0),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    let loc_recv =
+                        self.unit
+                            .push_inst(IirOp::Local, tmp.0 as u64, recv_ty, span);
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[
+                        interface.0,
+                        member.0,
+                        by_value_receiver as u32,
+                        args.len() as u32,
+                    ]);
+                    for a in args {
+                        self.unit.extra.push(a.0);
+                    }
+                    let call_id = self.unit.push_inst(
+                        IirOp::DynCall,
+                        pack2(loc_recv.0, extra_idx),
+                        ty,
+                        span,
+                    );
+                    let drop_id = self.unit.push_inst(
+                        IirOp::DropTraitObject,
+                        pack2(tmp.0, interface.0),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    let scope_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                    let scoped_call = self.unit.push_inst(
+                        IirOp::CleanupScope,
+                        pack2(call_id.0, scope_extra),
+                        ty,
+                        span,
+                    );
+                    let blk_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[1, let_id.0]);
+                    Ok(self.unit.push_inst(
+                        IirOp::Block,
+                        pack2(scoped_call.0, blk_extra),
+                        ty,
+                        span,
+                    ))
+                } else {
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[
+                        interface.0,
+                        member.0,
+                        by_value_receiver as u32,
+                        args.len() as u32,
+                    ]);
+                    for a in args {
+                        self.unit.extra.push(a.0);
+                    }
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::DynCall, pack2(recv.0, extra_idx), ty, span))
                 }
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::DynCall, pack2(recv.0, extra_idx), ty, span))
             }
 
             // --- D. Aggregates, fields & closures ---
@@ -7015,7 +7137,8 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
-        TermData::Primitive(semantic_pool::Primitive::Continuation) => true,
+        TermData::Primitive(semantic_pool::Primitive::Continuation)
+        | TermData::TraitObject { .. } => true,
         TermData::Nominal { decl, args } => {
             if let Some(drop_tr) = fcu.protocols.drop_trait {
                 if !fcu
@@ -7088,12 +7211,15 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         TermData::Closure { environment, .. } => environment
             .into_iter()
             .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
-        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
-            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
-                .into_iter()
-                .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
-            _ => false,
-        },
+        TermData::ContextualClosure { signature, context } => {
+            matches!(fcu.pool.view(signature), TermData::TraitObject { .. })
+                || match fcu.pool.view(context) {
+                    TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                        .into_iter()
+                        .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
+                    _ => false,
+                }
+        }
         TermData::NormalForm { head, args, .. } => {
             let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
             match classify_builtin_nf_head(fcu, head) {

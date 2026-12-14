@@ -181,6 +181,39 @@ pub fn compute_structural_precision(
     Ok(StructuralPrecision { depth, key })
 }
 
+/// Compute the Flurry uniform-depth structural precision over a **full trait impl head**
+/// `(subject, trait_args...)` per `docs/traits/coherence.md#L50` &
+/// `docs/traits/implementation-resolution.md#L63`.
+///
+/// - When `trait_args.is_empty()`, reduces identically to [`compute_structural_precision`].
+/// - When `trait_args` is non-empty, treats the full relation `(subject, trait_args...)`
+///   as a root constructor whose children are `subject` and every trait argument at
+///   distance `1`:
+///   - `impl Convert<T> for i32` -> open `T` at depth `1` -> precision `1`
+///   - `impl Convert<i32> for i32` -> closed leaves at depth `1` -> precision `2`
+///   - `impl Convert<i32> for T` vs `impl Convert<U> for i32` -> both precision `1` (`COHERENCE_OVERLAP`)
+///   - `impl Convert<T> for T` vs `impl Convert<U> for T` -> both precision `1` (repeated var never increases precision)
+pub fn compute_impl_head_precision(
+    pool: &SemanticPool,
+    subject: TermId,
+    trait_args: &[TermId],
+    budget: &mut Budget,
+) -> Result<u32, BudgetExhausted> {
+    if trait_args.is_empty() {
+        return Ok(compute_structural_precision(pool, subject, budget)?.depth);
+    }
+    let mut min_open: Option<u32> = None;
+    let mut max_leaf: u32 = 0;
+    measure_depths(pool, subject, 1, &mut min_open, &mut max_leaf, budget)?;
+    for &arg in trait_args {
+        measure_depths(pool, arg, 1, &mut min_open, &mut max_leaf, budget)?;
+    }
+    Ok(match min_open {
+        Some(d) => d,
+        None => max_leaf.saturating_add(1),
+    })
+}
+
 fn measure_depths(
     pool: &SemanticPool,
     term: TermId,
@@ -622,8 +655,8 @@ pub fn match_impl_head<'bump>(
     ptc: &mut dyn PtcOracle,
     budget: &mut Budget,
 ) -> HeadMatchResult {
-    let precision = match compute_structural_precision(pool, impl_subject, budget) {
-        Ok(p) => p.depth,
+    let precision = match compute_impl_head_precision(pool, impl_subject, impl_trait_args, budget) {
+        Ok(p) => p,
         Err(_) => return HeadMatchResult::Excluded(UnifyError::BudgetExhausted),
     };
 

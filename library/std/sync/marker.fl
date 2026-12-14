@@ -1,6 +1,5 @@
 use collections.hash_map.HashMap;
 use collections.hash_set.HashSet;
-use collections.slice.Slice;
 use collections.vec.Vec;
 use collections.vec_deque.VecDeque;
 use fs.file.File;
@@ -27,8 +26,9 @@ use time.duration.Duration;
     Note: Compiler auto-derivation of `Send`/`Sync` for user structs/enums
     is not yet landed in `HEAD`, so core primitives and standard library types
     provide explicit implementations here. `builtin.Continuation`,
-    `TypedContinuation`, and lock guards intentionally do NOT implement
-    `Send` or `Sync`.
+    `TypedContinuation`, lock guards, raw pointers `*T`, and `builtin.Slice<T>`
+    (which is `Copy` and safely mutable, like `*T`) intentionally do NOT
+    implement `Send` or `Sync`.
 -}
 pub trait Send {}
 
@@ -126,9 +126,6 @@ impl Sync for fn() -> T where T {}
 
 impl Send for fn(A) -> T where A, T {}
 impl Sync for fn(A) -> T where A, T {}
-
-impl Send for Slice<T> where T :- Sync {}
-impl Sync for Slice<T> where T :- Sync {}
 
 -- ── Standard Library Core Types ──────────────────────────────────────────────
 

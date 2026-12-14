@@ -1653,6 +1653,7 @@ fn eval_attr_expr_via_vm(
     let owner = owner_decl.unwrap_or(DeclId(0));
     let inf_bump = semantic_pool::BumpArena::new();
     let (ct_body, mut staged) = {
+        let decl_module = pt.fcu.decls.meta(owner).map_or(file.module, |m| m.module);
         let mut elab = crate::unit_elab::UnitElab::new(
             pt,
             &inf_bump,
@@ -1660,7 +1661,7 @@ fn eval_attr_expr_via_vm(
             owner,
             file.pkg,
             file.file_id,
-            file.module,
+            decl_module,
             body_ir::FunctionPhase::Comptime,
             body_ir::SafetyLevel::Safe,
             body_ir::ContractBoundary::Private,

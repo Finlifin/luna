@@ -319,6 +319,19 @@ pub fn ingest_packages_into(
                         }
                     }
 
+                    // Assign distinct child `ModuleId`s to inline `mod foo { ... }` blocks and
+                    // propagate each owner's lexical module to its nested impl/trait/struct/fn
+                    // children so `private` visibility boundaries work identically for inline
+                    // modules and file-based submodules (`docs/code-organization/visibility.md`).
+                    let owner_module_id = compute_file_owner_modules(
+                        fcu,
+                        pkg_id,
+                        mod_id,
+                        file_in.hir,
+                        &raw_owners,
+                        &owner_parent_raw,
+                    );
+
                     // Pre-assign DeclIds for every owner in this file in item order!
                     let mut local_owner_to_decl: FxHashMap<u32, DeclId> = FxHashMap::default();
                     let mut ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> =
@@ -398,12 +411,17 @@ pub fn ingest_packages_into(
                             &canonical_path,
                         );
 
+                        let item_mod_id = owner_module_id
+                            .get(&ow.def_id.raw())
+                            .copied()
+                            .unwrap_or(mod_id);
+
                         let meta = DeclMeta {
                             pkg: pkg_id,
                             kind,
                             boundary,
                             file: file_id,
-                            module: mounted_target_mod.unwrap_or(mod_id),
+                            module: mounted_target_mod.unwrap_or(item_mod_id),
                             flags,
                             hir_item: item_idx as u32,
                             name: name_sym,
@@ -456,13 +474,13 @@ pub fn ingest_packages_into(
                                 .or_else(|| file_in.hir.derive_name(ow))
                         {
                             let named_sym = fcu.pool.intern_sym(ThreadId::MAIN, &named.to_string());
-                            fcu.modules.insert_export(mod_id, named_sym, decl_id);
+                            fcu.modules.insert_export(item_mod_id, named_sym, decl_id);
                         } else if !matches!(kind, DeclKind::Impl | DeclKind::Module)
                             && !is_fn_case_arm
                         {
-                            fcu.modules.insert_export(mod_id, name_sym, decl_id);
+                            fcu.modules.insert_export(item_mod_id, name_sym, decl_id);
                             if kind == DeclKind::Trait {
-                                fcu.modules.add_exported_trait(mod_id, decl_id);
+                                fcu.modules.add_exported_trait(item_mod_id, decl_id);
                                 if is_public {
                                     fcu.modules.add_exported_trait(root_mod, decl_id);
                                 }
@@ -1092,6 +1110,14 @@ fn collect_hir_expr_child_items(
     }
 }
 
+fn ensure_child_module(fcu: &Fcu, pkg: PackageId, parent: ModuleId, name: &str) -> ModuleId {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    if let Some(existing) = fcu.modules.find_child(parent, sym) {
+        return existing;
+    }
+    fcu.modules.add_module(pkg, Some(parent), false, sym)
+}
+
 fn ensure_module_chain(
     fcu: &Fcu,
     pkg: PackageId,
@@ -1106,13 +1132,149 @@ fn ensure_module_chain(
         if let Some(&existing) = cache.get(&cur_path) {
             parent = existing;
         } else {
-            let sym = fcu.pool.intern_sym(ThreadId::MAIN, seg);
-            let m = fcu.modules.add_module(pkg, Some(parent), false, sym);
+            let m = ensure_child_module(fcu, pkg, parent, seg);
             cache.insert(cur_path.clone(), m);
             parent = m;
         }
     }
     parent
+}
+
+fn assign_inline_mod_tree<'hir>(
+    fcu: &Fcu,
+    pkg: PackageId,
+    hir: &hir::Package<'hir>,
+    owner: hir::OwnerId,
+    enclosing_mod: ModuleId,
+    owner_module_id: &mut FxHashMap<u32, ModuleId>,
+    visited: &mut FxHashSet<u32>,
+) {
+    let raw = owner.def_id.raw();
+    if !visited.insert(raw) {
+        return;
+    }
+    let Some(item) = hir.item(owner) else {
+        return;
+    };
+    if owner == hir.root_mod {
+        owner_module_id.insert(raw, enclosing_mod);
+        if let hir::ItemKind::Mod(m) = &item.kind {
+            for &child in &m.items {
+                assign_inline_mod_tree(
+                    fcu,
+                    pkg,
+                    hir,
+                    child,
+                    enclosing_mod,
+                    owner_module_id,
+                    visited,
+                );
+            }
+        }
+        return;
+    }
+    if let hir::ItemKind::Mod(m) = &item.kind {
+        let mod_name = item.ident.name.to_string();
+        let child_mod = ensure_child_module(fcu, pkg, enclosing_mod, &mod_name);
+        owner_module_id.insert(raw, child_mod);
+        for &child in &m.items {
+            assign_inline_mod_tree(fcu, pkg, hir, child, child_mod, owner_module_id, visited);
+        }
+    } else {
+        owner_module_id.insert(raw, enclosing_mod);
+    }
+}
+
+fn compute_file_owner_modules<'hir>(
+    fcu: &Fcu,
+    pkg: PackageId,
+    file_mod: ModuleId,
+    hir: &hir::Package<'hir>,
+    raw_owners: &[hir::OwnerId],
+    owner_parent_raw: &FxHashMap<u32, u32>,
+) -> FxHashMap<u32, ModuleId> {
+    let mut owner_module_id: FxHashMap<u32, ModuleId> = FxHashMap::default();
+    let mut visited: FxHashSet<u32> = FxHashSet::default();
+
+    if hir.root_mod != hir::OwnerId::INVALID {
+        assign_inline_mod_tree(
+            fcu,
+            pkg,
+            hir,
+            hir.root_mod,
+            file_mod,
+            &mut owner_module_id,
+            &mut visited,
+        );
+    }
+
+    // Handle any inline `mod` not directly reachable from `hir.root_mod` (e.g. a local
+    // `mod` nested inside a function body or synthetic HIR packages without `root_mod`).
+    let mut child_of_mod: FxHashSet<u32> = FxHashSet::default();
+    for &ow in raw_owners {
+        if let Some(item) = hir.item(ow)
+            && let hir::ItemKind::Mod(m) = &item.kind
+        {
+            for &ch in &m.items {
+                child_of_mod.insert(ch.def_id.raw());
+            }
+        }
+    }
+    for &ow in raw_owners {
+        let raw = ow.def_id.raw();
+        if visited.contains(&raw) || child_of_mod.contains(&raw) {
+            continue;
+        }
+        if let Some(item) = hir.item(ow)
+            && matches!(item.kind, hir::ItemKind::Mod(_))
+        {
+            let mut enclosing = file_mod;
+            let mut cur = owner_parent_raw.get(&raw).copied();
+            for _ in 0..64 {
+                let Some(p) = cur else {
+                    break;
+                };
+                if let Some(&pm) = owner_module_id.get(&p) {
+                    enclosing = pm;
+                    break;
+                }
+                cur = owner_parent_raw.get(&p).copied();
+            }
+            assign_inline_mod_tree(
+                fcu,
+                pkg,
+                hir,
+                ow,
+                enclosing,
+                &mut owner_module_id,
+                &mut visited,
+            );
+        }
+    }
+
+    // Propagate lexical modules to nested children (`impl` methods, `trait` items,
+    // `struct`/`enum` nested items, local fns/impls inside bodies).
+    for &ow in raw_owners {
+        let raw = ow.def_id.raw();
+        if owner_module_id.contains_key(&raw) {
+            continue;
+        }
+        let mut resolved = file_mod;
+        let mut cur = owner_parent_raw.get(&raw).copied();
+        for _ in 0..64 {
+            let Some(p) = cur else {
+                break;
+            };
+            if let Some(&pm) = owner_module_id.get(&p) {
+                resolved = pm;
+                break;
+            }
+            cur = owner_parent_raw.get(&p).copied();
+        }
+        owner_module_id.insert(raw, resolved);
+    }
+
+    owner_module_id
 }
 
 fn classify_hir_item(
