@@ -14,6 +14,7 @@ pure fn hex_nibble_lower(n: BitVec<4>) -> u8 {
     if v < 10u8 { 48u8.wrapping_add(v) } else { 87u8.wrapping_add(v) }
 }
 
+^inline_always
 pub fn write_bytes(out: *Vec<u8, .A = A, .allocator = alloc>, s: str) -> !JsonErr void
 where
     A: Type,
@@ -27,6 +28,7 @@ where
     }
 }
 
+^inline_always
 pub fn write_byte(out: *Vec<u8, .A = A, .allocator = alloc>, b: u8) -> !JsonErr void
 where
     A: Type,
@@ -37,6 +39,31 @@ where
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
+}
+
+^inline_always
+pub fn write_json_field_key(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    key: str,
+    leading_comma: bool,
+) -> !JsonErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let klen = key.len();
+    let extra = if leading_comma { 4usize } else { 3usize };
+    out.reserve(klen.wrapping_add(extra)) match {
+        _! => {},
+        error _ => return error JsonErr.OutOfMemory,
+    }
+    if leading_comma {
+        write_byte(out, 0x2Cu8)!;
+    }
+    write_byte(out, 0x22u8)!;
+    write_bytes(out, key)!;
+    write_bytes(out, "\":")
 }
 
 pub fn write_json_str(out: *Vec<u8, .A = A, .allocator = alloc>, s: str) -> !JsonErr void
@@ -128,6 +155,7 @@ where
     write_byte(out, 0x22u8)
 }
 
+^inline_always
 pub fn write_json_num(comptime T: Type, out: *Vec<u8, .A = A, .allocator = alloc>, v: *T) -> !JsonErr void
 where
     requires T :- Copy,
@@ -135,46 +163,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var tmp: Array<u8, 32> =
-        [
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-        ];
-    let n = unsafe { write_num_ptr(tmp.as_ptr(), v.*) }
-    return error JsonErr.InvalidFloat while n == 0usize;
-    let sl = unsafe { Slice<u8>.from_raw_parts(tmp.as_ptr().addr(), n) }
-    out.extend_from_slice(sl) match {
+    let val = v.*;
+    out.reserve(32usize) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
+    let old_len = out.len();
+    let dst = unsafe { out.as_ptr().padding_add(old_len) };
+    let n = unsafe { write_num_ptr(dst, val) }
+    return error JsonErr.InvalidFloat while n == 0usize;
+    unsafe { out.set_len(old_len.wrapping_add(n)) }
 }

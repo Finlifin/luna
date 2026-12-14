@@ -75,6 +75,9 @@ enum BufferBase {
 struct ParsedByteLoop {
     label: LocalIdx,
     cursor: CursorKind,
+    /// Optional secondary predicate from `while rem > 0 and extra_guard { ... }`
+    /// that breaks out of the loop when false.
+    extra_guard: Option<IirId>,
     /// Body statements executed after the leading header bound check passes.
     body_stmts: Vec<IirId>,
     /// Final tail expression of the loop body (executed after `body_stmts`).
@@ -217,6 +220,7 @@ struct ScanIirEval<'a> {
     cursor_assigned: bool,
     mutated_other_local: bool,
     had_side_effect: bool,
+    depended_on_rem: bool,
     observed_base_id: Option<u32>,
     max_read_offset: Option<u32>,
     /// Symbolic per-byte domain constraints for Mode 2 (`b_0..b_3`).
@@ -229,12 +233,21 @@ impl<'a> ScanIirEval<'a> {
     fn eval_root_unit(
         &mut self,
         unit: &IirUnit,
+        extra_guard: Option<IirId>,
         stmts: &[IirId],
         tail: IirId,
         init_locals: Vec<EvalVal>,
         skip_stmt_idx: Option<usize>,
     ) -> EvalFlow {
         let mut locals = init_locals;
+        if let Some(eg) = extra_guard {
+            match self.eval_inst(unit, eg, &mut locals, 0, true) {
+                EvalFlow::Normal(v) if v.as_bool() == Some(true) => {}
+                EvalFlow::Normal(v) if v.as_bool() == Some(false) => return EvalFlow::BreakLoop,
+                EvalFlow::Normal(_) => return EvalFlow::Event,
+                other => return other,
+            }
+        }
         for (idx, &s) in stmts.iter().enumerate() {
             if skip_stmt_idx == Some(idx) {
                 continue;
@@ -1315,6 +1328,12 @@ impl<'a> ScanIirEval<'a> {
         };
         match (lv, rv) {
             (EvalVal::RemMinus(d), EvalVal::Int { bits, .. }) => {
+                let trivial_nonempty = d == 0
+                    && ((op == ScalarCmpOp::Gt && bits == 0)
+                        || (op == ScalarCmpOp::Ge && bits == 1));
+                if !trivial_nonempty {
+                    self.depended_on_rem = true;
+                }
                 let lhs = (probe_rem as i64).saturating_sub(d).max(0) as u128;
                 let b = cmp_unsigned(op, lhs, bits);
                 EvalFlow::Normal(EvalVal::Int {
@@ -1324,6 +1343,12 @@ impl<'a> ScanIirEval<'a> {
                 })
             }
             (EvalVal::Int { bits, .. }, EvalVal::RemMinus(d)) => {
+                let trivial_nonempty = d == 0
+                    && ((op == ScalarCmpOp::Lt && bits == 0)
+                        || (op == ScalarCmpOp::Le && bits == 1));
+                if !trivial_nonempty {
+                    self.depended_on_rem = true;
+                }
                 let rhs = (probe_rem as i64).saturating_sub(d).max(0) as u128;
                 let b = cmp_unsigned(op, bits, rhs);
                 EvalFlow::Normal(EvalVal::Int {
@@ -2047,12 +2072,22 @@ fn sym_bits_min_max(
 // Loop Analysis + Mode 1 / Mode 2 Extraction + LLVM `<16 x i8>` Emission
 // ============================================================================
 
+/// Proven pure-break Mode 1 fast path metadata (every stop byte is a pure `break` with
+/// zero side effects, enabling direct exit on SIMD hit, a compact scalar `< 16` tail,
+/// and a 1-byte scalar fast peel for sparse-continue loops).
+struct PureBreakFastPath {
+    scalar_cont_plan: ByteClassifierPlan,
+    max_cont_byte: Option<u8>,
+    peel_sparse: bool,
+}
+
 /// Synthesized SIMD loop optimization plan.
 enum SimdByteLoopPlan {
     /// Mode 1: Universal 16-byte SIMD first-event scanner.
     FirstEvent {
         cursor: CursorKind,
         stop_plan: ByteClassifierPlan,
+        pure_break: Option<PureBreakFastPath>,
     },
     /// Mode 2a: Mechanically synthesized & product-proven 3-table 16-byte SIMD block validator
     /// (Proposal 0008 §3: `prev_hi[p>>4] & prev_lo[p&15] & curr_hi[x>>4]`).
@@ -2121,9 +2156,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         };
 
         match plan {
-            SimdByteLoopPlan::FirstEvent { cursor, stop_plan } => {
-                let res =
-                    self.emit_first_event_simd_loop(ctx, label, body, inst_ty, cursor, &stop_plan)?;
+            SimdByteLoopPlan::FirstEvent {
+                cursor,
+                stop_plan,
+                pure_break,
+            } => {
+                let res = self.emit_first_event_simd_loop(
+                    ctx,
+                    label,
+                    body,
+                    inst_ty,
+                    cursor,
+                    &stop_plan,
+                    pure_break.as_ref(),
+                )?;
                 Ok(Some(res))
             }
             SimdByteLoopPlan::ThreeTable { cursor, validator } => {
@@ -2159,6 +2205,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let mut stop_set = ByteSet::empty();
         let mut saw_read_ahead = false;
         let mut observed_base: Option<u32> = None;
+        let mut all_stops_pure_break = true;
+        let mut any_depended_on_rem = false;
+        let mut stop_bases: Option<u32> = None;
 
         for b0 in 0..=255u8 {
             let mut eval = ScanIirEval {
@@ -2174,6 +2223,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 cursor_assigned: false,
                 mutated_other_local: false,
                 had_side_effect: false,
+                depended_on_rem: false,
                 observed_base_id: None,
                 max_read_offset: None,
                 sym_domains: [ByteSet::full(); 4],
@@ -2181,15 +2231,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             };
             let flow = eval.eval_root_unit(
                 unit,
+                parsed.extra_guard,
                 &parsed.body_stmts,
                 parsed.body_tail,
                 init_locals.clone(),
                 parsed.inner_skip_loop_idx,
             );
+            if eval.depended_on_rem {
+                any_depended_on_rem = true;
+            }
             match flow {
                 EvalFlow::Bail => return None,
                 EvalFlow::ReadAhead => {
                     saw_read_ahead = true;
+                    all_stops_pure_break = false;
                     stop_set.insert(b0);
                 }
                 EvalFlow::Normal(_) | EvalFlow::ContinueLoop => {
@@ -2212,10 +2267,33 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             return None;
                         }
                     } else {
+                        all_stops_pure_break = false;
                         stop_set.insert(b0);
                     }
                 }
-                EvalFlow::BreakLoop | EvalFlow::Event | EvalFlow::ReturnVal(_) => {
+                EvalFlow::BreakLoop => {
+                    if eval.had_side_effect
+                        || eval.mutated_other_local
+                        || eval.cursor_assigned
+                        || eval.depended_on_rem
+                        || eval.max_read_offset != Some(0)
+                    {
+                        all_stops_pure_break = false;
+                    } else if let Some(bid) = eval.observed_base_id {
+                        if let Some(prev) = stop_bases {
+                            if prev != bid {
+                                all_stops_pure_break = false;
+                            }
+                        } else {
+                            stop_bases = Some(bid);
+                        }
+                    } else {
+                        all_stops_pure_break = false;
+                    }
+                    stop_set.insert(b0);
+                }
+                EvalFlow::Event | EvalFlow::ReturnVal(_) => {
+                    all_stops_pure_break = false;
                     stop_set.insert(b0);
                 }
             }
@@ -2280,9 +2358,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return None;
         }
 
+        let pure_break =
+            if all_stops_pure_break && !any_depended_on_rem && stop_bases == observed_base {
+                let scalar_cont_plan = synthesize_byte_classifier(continue_set, false);
+                if scalar_cont_plan.verify_exhaustive(continue_set)
+                    && scalar_cont_plan.vector_op_cost() <= 10
+                {
+                    let max_cont_byte = continue_set.iter().last().filter(|&m| m < 255);
+                    Some(PureBreakFastPath {
+                        scalar_cont_plan,
+                        max_cont_byte,
+                        peel_sparse: continue_set.count() <= 64,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         Some(SimdByteLoopPlan::FirstEvent {
             cursor: resolved_cursor,
             stop_plan,
+            pure_break,
         })
     }
 
@@ -2323,6 +2421,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 cursor_assigned: false,
                 mutated_other_local: false,
                 had_side_effect: false,
+                depended_on_rem: false,
                 observed_base_id: None,
                 max_read_offset: None,
                 sym_domains: dom,
@@ -2330,6 +2429,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             };
             let flow = eval.eval_root_unit(
                 unit,
+                parsed.extra_guard,
                 &parsed.body_stmts,
                 parsed.body_tail,
                 init_locals.clone(),
@@ -2702,12 +2802,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         collect_mutated_locals_in_subtree(unit, body, &mut mutated_in_loop);
 
-        let cursor =
-            self.extract_cursor_from_guard(ctx, guard_cond, &addr_taken, &mutated_in_loop)?;
+        let (cursor, extra_guard) = if let Some(c) =
+            self.extract_cursor_from_guard(ctx, guard_cond, &addr_taken, &mutated_in_loop)
+        {
+            (c, None)
+        } else if let Some(IirInstView::And(lhs, rhs)) = unit.inst_view(guard_cond)
+            && let Some(c) = self.extract_cursor_from_guard(ctx, lhs, &addr_taken, &mutated_in_loop)
+        {
+            (c, Some(rhs))
+        } else {
+            return None;
+        };
 
         // Check for optional leading inner pure skip loop (e.g. `validate_utf8_raw`'s 8-byte ASCII loop).
         let mut inner_skip_loop_idx = None;
-        if let Some(&first_s) = body_stmts.first() {
+        if extra_guard.is_none()
+            && let Some(&first_s) = body_stmts.first()
+        {
             let s_inner = match unit.inst_view(first_s) {
                 Some(IirInstView::Discard(e)) => e,
                 _ => first_s,
@@ -2720,6 +2831,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Some(ParsedByteLoop {
             label,
             cursor,
+            extra_guard,
             body_stmts,
             body_tail,
             inner_skip_loop_idx,
@@ -2905,6 +3017,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     cursor_assigned: false,
                     mutated_other_local: false,
                     had_side_effect: false,
+                    depended_on_rem: false,
                     observed_base_id: None,
                     max_read_offset: None,
                     sym_domains: [ByteSet::full(); 4],
@@ -3262,8 +3375,77 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    /// Loads `(cur_ptr: ptr, has_byte: i1)` checking strictly `rem >= 1` (`p < end` / `i < len`).
+    fn emit_cursor_has_byte(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        cursor: CursorKind,
+    ) -> (LlvmValId, LlvmValId) {
+        let ptr_bits = self.fcu.target_pointer_bits;
+        let usize_ty = self.sink.define_type(LlvmTypeDesc::Int(ptr_bits));
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+
+        match cursor {
+            CursorKind::Pointer {
+                cursor: c_loc,
+                end: e_loc,
+            } => {
+                let p_val = self
+                    .sink
+                    .build_load(ptr_ty, ctx.local_slots[c_loc.index()], "sc1_p");
+                let e_val = self
+                    .sink
+                    .build_load(ptr_ty, ctx.local_slots[e_loc.index()], "sc1_e");
+                let p_int = self.sink.build_ptr_to_int(p_val, usize_ty, "sc1_pi");
+                let e_int = self.sink.build_ptr_to_int(e_val, usize_ty, "sc1_ei");
+                let has_1 = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ult, p_int, e_int, "sc1_lt");
+                (p_val, has_1)
+            }
+            CursorKind::Index {
+                cursor: c_loc,
+                len: l_loc,
+                base,
+            } => {
+                let i_val = self
+                    .sink
+                    .build_load(usize_ty, ctx.local_slots[c_loc.index()], "sc1_i");
+                let l_val =
+                    self.sink
+                        .build_load(usize_ty, ctx.local_slots[l_loc.index()], "sc1_len");
+                let has_1 = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ult, i_val, l_val, "sc1_lt");
+                let base_ptr = match base {
+                    BufferBase::PtrLocal(b_loc) => {
+                        self.sink
+                            .build_load(ptr_ty, ctx.local_slots[b_loc.index()], "sc1_base")
+                    }
+                    BufferBase::SliceLocal(s_loc) => {
+                        let s_ty = self.lower_type(ctx.unit.locals[s_loc.index()].ty.core);
+                        let p_field = self.sink.build_struct_gep(
+                            s_ty,
+                            ctx.local_slots[s_loc.index()],
+                            0,
+                            "sc1_sp",
+                        );
+                        let raw_addr = self.sink.build_load(usize_ty, p_field, "sc1_saddr");
+                        self.sink.build_int_to_ptr(raw_addr, ptr_ty, "sc1_base")
+                    }
+                };
+                let cur_ptr = self.sink.build_gep(i8_ty, base_ptr, &[i_val], "sc1_ptr");
+                (cur_ptr, has_1)
+            }
+        }
+    }
+
     /// Mode 1: Emits a `<16 x i8>` SIMD first-event fast-scan preamble inside the loop header,
-    /// jumping straight into the original scalar loop body at the exact first stop byte.
+    /// jumping straight into the original scalar loop body at the exact first stop byte (or
+    /// directly to `exit_bb` with a sparse-continue 1-byte peel when every stop byte is a
+    /// proven pure `break`).
+    #[allow(clippy::too_many_arguments)]
     fn emit_first_event_simd_loop(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -3272,6 +3454,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         inst_ty: LlvmTypeId,
         cursor: CursorKind,
         stop_plan: &ByteClassifierPlan,
+        pure_break: Option<&PureBreakFastPath>,
     ) -> Result<LlvmValId, EmitError> {
         let ptr_bits = self.fcu.target_pointer_bits;
         let usize_ty = self.sink.define_type(LlvmTypeDesc::Int(ptr_bits));
@@ -3296,7 +3479,46 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let scalar_bb = self.sink.append_block(ctx.func, &scalar_lbl);
         let exit_bb = self.sink.append_block(ctx.func, &exit_lbl);
 
-        self.sink.build_br(hdr_bb);
+        // Optional 1-byte scalar peel for sparse-continue pure-break loops (e.g. `skip_ws` on
+        // compact JSON): exits in 2 scalar instructions when byte 0 is already a stop byte!
+        if let Some(pb) = pure_break
+            && pb.peel_sparse
+        {
+            let peel_load_lbl = self.fresh_label("simd_peel_ld");
+            let peel_adv_lbl = self.fresh_label("simd_peel_adv");
+            let peel_load_bb = self.sink.append_block(ctx.func, &peel_load_lbl);
+            let peel_adv_bb = self.sink.append_block(ctx.func, &peel_adv_lbl);
+
+            let (cur_ptr, has_1) = self.emit_cursor_has_byte(ctx, cursor);
+            self.sink.build_cond_br(has_1, peel_load_bb, exit_bb);
+
+            self.sink.position_at_end(peel_load_bb);
+            ctx.current_bb = peel_load_bb;
+            let b0 = self.sink.build_load(i8_ty, cur_ptr, "sc_peel_b0");
+            if let Some(mc) = pb.max_cont_byte {
+                let peel_chk_lbl = self.fresh_label("simd_peel_chk");
+                let peel_chk_bb = self.sink.append_block(ctx.func, &peel_chk_lbl);
+                let mc_v = self.sink.const_int(i8_ty, mc as u64, false);
+                let le_max = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ule, b0, mc_v, "sc_peel_le");
+                self.sink.build_cond_br(le_max, peel_chk_bb, exit_bb);
+
+                self.sink.position_at_end(peel_chk_bb);
+                ctx.current_bb = peel_chk_bb;
+            }
+            let is_cont = self.emit_byte_classifier_scalar(b0, &pb.scalar_cont_plan);
+            self.sink.build_cond_br(is_cont, peel_adv_bb, exit_bb);
+
+            self.sink.position_at_end(peel_adv_bb);
+            ctx.current_bb = peel_adv_bb;
+            let c1 = self.sink.const_int(usize_ty, 1, false);
+            self.emit_cursor_advance(ctx, cursor, c1);
+            self.sink.build_br(hdr_bb);
+        } else {
+            self.sink.build_br(hdr_bb);
+        }
+
         self.sink.position_at_end(hdr_bb);
         ctx.current_bb = hdr_bb;
         ctx.terminated = false;
@@ -3325,7 +3547,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.emit_cursor_advance(ctx, cursor, c16);
         self.sink.build_br(hdr_bb);
 
-        // Hit inside 16-byte block: advance by exact `cttz(mask16)` and enter original scalar body
+        // Hit inside 16-byte block: advance by exact `cttz(mask16)` and either exit directly
+        // (proven pure-break stop set) or enter original scalar body.
         self.sink.position_at_end(hit_bb);
         ctx.current_bb = hit_bb;
         let first_off = self.sink.build_intrinsic_named(
@@ -3340,18 +3563,44 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             "sc_cttz",
         );
         self.emit_cursor_advance(ctx, cursor, first_off);
-        self.sink.build_br(scalar_bb);
+        if pure_break.is_some() {
+            self.sink.build_br(exit_bb);
+        } else {
+            self.sink.build_br(scalar_bb);
+        }
 
-        // Original scalar loop body (handles event or `< 16` tail; loops back to `hdr_bb`!)
+        // Scalar tail / fallback loop body.
         self.sink.position_at_end(scalar_bb);
         ctx.current_bb = scalar_bb;
         ctx.terminated = false;
-        ctx.loop_targets.insert(label, (hdr_bb, exit_bb));
-        let _ = self.emit_inst(ctx, body)?;
-        ctx.loop_targets.remove(&label);
+        if let Some(pb) = pure_break {
+            let tail_ld_lbl = self.fresh_label("simd_tail_ld");
+            let tail_adv_lbl = self.fresh_label("simd_tail_adv");
+            let tail_ld_bb = self.sink.append_block(ctx.func, &tail_ld_lbl);
+            let tail_adv_bb = self.sink.append_block(ctx.func, &tail_adv_lbl);
 
-        if !ctx.terminated {
-            self.sink.build_br(hdr_bb);
+            let (cur_ptr, has_1) = self.emit_cursor_has_byte(ctx, cursor);
+            self.sink.build_cond_br(has_1, tail_ld_bb, exit_bb);
+
+            self.sink.position_at_end(tail_ld_bb);
+            ctx.current_bb = tail_ld_bb;
+            let b = self.sink.build_load(i8_ty, cur_ptr, "sc_tail_b");
+            let is_cont = self.emit_byte_classifier_scalar(b, &pb.scalar_cont_plan);
+            self.sink.build_cond_br(is_cont, tail_adv_bb, exit_bb);
+
+            self.sink.position_at_end(tail_adv_bb);
+            ctx.current_bb = tail_adv_bb;
+            let c1 = self.sink.const_int(usize_ty, 1, false);
+            self.emit_cursor_advance(ctx, cursor, c1);
+            self.sink.build_br(scalar_bb);
+        } else {
+            ctx.loop_targets.insert(label, (hdr_bb, exit_bb));
+            let _ = self.emit_inst(ctx, body)?;
+            ctx.loop_targets.remove(&label);
+
+            if !ctx.terminated {
+                self.sink.build_br(hdr_bb);
+            }
         }
 
         self.sink.position_at_end(exit_bb);

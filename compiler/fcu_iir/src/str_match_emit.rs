@@ -53,7 +53,18 @@ struct MatchedStrIfItem {
     matched_local: LocalIdx,
     key_local: LocalIdx,
     lit_bytes: Vec<u8>,
+    /// Leading pure `Let` bindings inside the enclosing `inline for` / `inline if` block that
+    /// must run inside the matched arm block before `then_br`.
+    prelude_stmts: Vec<IirId>,
     then_br: IirId,
+}
+
+/// Reachable arm body with optional pure prelude statements executed right before `body`.
+#[derive(Clone)]
+struct StrArmBody {
+    arm_idx: usize,
+    prelude: Vec<IirId>,
+    body: IirId,
 }
 
 impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
@@ -156,19 +167,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
 
         // Collect all reachable arm indices so each arm body is emitted exactly once.
-        let mut arm_bodies: Vec<(usize, IirId)> = Vec::new();
+        let mut arm_bodies: Vec<StrArmBody> = Vec::new();
         let mut seen_arms: FxHashSet<usize> = FxHashSet::default();
         for e in &entries {
             for &(ai, _, _) in &e.targets {
                 if seen_arms.insert(ai) {
-                    arm_bodies.push((ai, arms[ai].body));
+                    arm_bodies.push(StrArmBody {
+                        arm_idx: ai,
+                        prelude: Vec::new(),
+                        body: arms[ai].body,
+                    });
                 }
             }
         }
         if let StrFallback::Arm { arm_idx, .. } = fallback
             && seen_arms.insert(arm_idx)
         {
-            arm_bodies.push((arm_idx, arms[arm_idx].body));
+            arm_bodies.push(StrArmBody {
+                arm_idx,
+                prelude: Vec::new(),
+                body: arms[arm_idx].body,
+            });
         }
 
         let res = self.emit_str_dispatch_dag(
@@ -197,20 +216,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if !self.str_dispatch_enabled() || !else_br.is_some() {
             return Ok(None);
         }
-        let Some((key_local, first_lit)) = self.extract_local_str_eq_lit(ctx.unit, cond) else {
+        let Some((key_local, first_lit)) = self.extract_local_str_eq_lit(ctx, cond, None) else {
             return Ok(None);
         };
 
         let mut entries: Vec<StrDispatchEntry> = Vec::new();
         let mut lit_seen: FxHashSet<Vec<u8>> = FxHashSet::default();
-        let mut arm_bodies: Vec<(usize, IirId)> = Vec::new();
+        let mut arm_bodies: Vec<StrArmBody> = Vec::new();
 
         lit_seen.insert(first_lit.clone());
         entries.push(StrDispatchEntry {
             bytes: first_lit,
             targets: vec![(0, IirId::NONE, None)],
         });
-        arm_bodies.push((0, then_br));
+        arm_bodies.push(StrArmBody {
+            arm_idx: 0,
+            prelude: Vec::new(),
+            body: then_br,
+        });
 
         let mut cur_else = else_br;
         while cur_else.is_some() {
@@ -223,7 +246,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             else {
                 break;
             };
-            let Some((loc, lit)) = self.extract_local_str_eq_lit(ctx.unit, ec) else {
+            let Some((loc, lit)) = self.extract_local_str_eq_lit(ctx, ec, None) else {
                 break;
             };
             if loc != key_local {
@@ -235,7 +258,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     bytes: lit,
                     targets: vec![(arm_idx, IirId::NONE, None)],
                 });
-                arm_bodies.push((arm_idx, et));
+                arm_bodies.push(StrArmBody {
+                    arm_idx,
+                    prelude: Vec::new(),
+                    body: et,
+                });
             }
             cur_else = ee;
         }
@@ -268,7 +295,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
     /// Hook 3: Emits a `Block { stmts, result }` while lifting any contiguous run of `>= 2`
     /// `if not matched and key_s == "lit" { matched = true; ... }` statements (such as
-    /// `inline for` reflection field dispatchers) into a static string dispatch DAG.
+    /// `inline for` reflection field dispatchers, including nested `inline if` / `const` blocks
+    /// and trailing unit-typed `result` items) into a static string dispatch DAG.
     pub(super) fn emit_block_with_str_dispatch_runs(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -276,19 +304,37 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         result: IirId,
         inst_ty: LlvmTypeId,
     ) -> Result<LlvmValId, EmitError> {
-        let can_lift = self.str_dispatch_enabled() && stmts.len() >= 2;
+        let include_result = self.str_dispatch_enabled()
+            && result.is_some()
+            && self.extract_matched_str_if_item(ctx, result).is_some();
+        let total_len = stmts.len() + usize::from(include_result);
+        let can_lift = self.str_dispatch_enabled() && total_len >= 2;
+        let item_at = |idx: usize| -> IirId {
+            if idx < stmts.len() {
+                stmts[idx]
+            } else {
+                result
+            }
+        };
+
         let mut i = 0usize;
-        while i < stmts.len() {
+        while i < total_len {
             if ctx.terminated {
                 break;
             }
-            if can_lift && let Some(first) = self.extract_matched_str_if_item(ctx.unit, stmts[i]) {
+            if can_lift && let Some(first) = self.extract_matched_str_if_item(ctx, item_at(i)) {
                 let mut run = vec![first.clone()];
                 let mut seen_lits: FxHashSet<Vec<u8>> = FxHashSet::default();
                 seen_lits.insert(first.lit_bytes.clone());
                 let mut j = i + 1;
-                while j < stmts.len() {
-                    let Some(next) = self.extract_matched_str_if_item(ctx.unit, stmts[j]) else {
+                let mut last_matched_end = j;
+                while j < total_len {
+                    let candidate = item_at(j);
+                    if self.is_empty_unit_branch(ctx.unit, candidate) {
+                        j += 1;
+                        continue;
+                    }
+                    let Some(next) = self.extract_matched_str_if_item(ctx, candidate) else {
                         break;
                     };
                     if next.matched_local != first.matched_local
@@ -303,19 +349,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     run.push(next);
                     j += 1;
+                    last_matched_end = j;
                 }
 
                 if run.len() >= 2 {
                     self.emit_matched_str_run(ctx, &run)?;
-                    i = j;
+                    i = last_matched_end;
                     continue;
                 }
             }
-            let _ = self.emit_inst(ctx, stmts[i])?;
+            let _ = self.emit_inst(ctx, item_at(i))?;
             i += 1;
         }
 
-        if !ctx.terminated && result.is_some() {
+        if !ctx.terminated && result.is_some() && !include_result {
             self.emit_inst(ctx, result)
         } else if !ctx.terminated {
             Ok(self.sink.const_null(inst_ty))
@@ -361,7 +408,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 bytes: item.lit_bytes.clone(),
                 targets: vec![(idx, IirId::NONE, None)],
             });
-            arm_bodies.push((idx, item.then_br));
+            arm_bodies.push(StrArmBody {
+                arm_idx: idx,
+                prelude: item.prelude_stmts.clone(),
+                body: item.then_br,
+            });
         }
 
         let _ = self.emit_str_dispatch_dag(
@@ -391,7 +442,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         ctx: &mut FnEmitCtx<'_>,
         scrut_val: LlvmValId,
         entries: &[StrDispatchEntry],
-        arm_bodies: &[(usize, IirId)],
+        arm_bodies: &[StrArmBody],
         fallback: StrFallback,
         inst_ty_term: TermId,
         inst_ty: LlvmTypeId,
@@ -408,7 +459,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         // Allocate one shared basic block per unique arm body.
         let mut arm_bbs: FxHashMap<usize, LlvmBlockId> = FxHashMap::default();
-        for &(ai, _) in arm_bodies {
+        for ab in arm_bodies {
+            let ai = ab.arm_idx;
             let lbl = self.fresh_label(&format!("str_arm{ai}"));
             arm_bbs.insert(ai, self.sink.append_block(ctx.func, &lbl));
         }
@@ -452,14 +504,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         // Emit each reachable arm body ONCE and collect incoming PHI values.
         let mut incoming: Vec<(LlvmValId, LlvmBlockId)> = Vec::new();
-        for &(ai, body_inst) in arm_bodies {
-            let Some(&bb) = arm_bbs.get(&ai) else {
+        for ab in arm_bodies {
+            let Some(&bb) = arm_bbs.get(&ab.arm_idx) else {
                 continue;
             };
             self.sink.position_at_end(bb);
             ctx.current_bb = bb;
             ctx.terminated = false;
-            let val = self.emit_inst(ctx, body_inst)?;
+            for &ps in &ab.prelude {
+                if ctx.terminated {
+                    break;
+                }
+                let _ = self.emit_inst(ctx, ps)?;
+            }
+            if ctx.terminated {
+                continue;
+            }
+            let val = self.emit_inst(ctx, ab.body)?;
             if !ctx.terminated {
                 let end_bb = ctx.current_bb;
                 self.sink.build_br(merge_bb);
@@ -961,7 +1022,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         id
     }
 
-    fn extract_str_const_bytes(&self, unit: &IirUnit, id: IirId) -> Option<Vec<u8>> {
+    fn extract_str_const_bytes(
+        &self,
+        ctx: &FnEmitCtx<'_>,
+        id: IirId,
+        local_consts: Option<&FxHashMap<LocalIdx, Vec<u8>>>,
+        depth: usize,
+    ) -> Option<Vec<u8>> {
+        if depth > 4 {
+            return None;
+        }
+        let unit = ctx.unit;
         let id = self.unwrap_transparent_expr(unit, id);
         match unit.inst_view(id)? {
             IirInstView::LitStr(sym) => Some(self.fcu.pool.sym_str(sym).as_bytes().to_vec()),
@@ -969,6 +1040,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 TermData::ValString(sym) => Some(self.fcu.pool.sym_str(sym).as_bytes().to_vec()),
                 _ => None,
             },
+            IirInstView::Local(loc) => {
+                if let Some(map) = local_consts
+                    && let Some(bytes) = map.get(&loc)
+                {
+                    return Some(bytes.clone());
+                }
+                if let Some(&def_id) = ctx.immutable_locals.pure_defs.get(&loc) {
+                    return self.extract_str_const_bytes(ctx, def_id, local_consts, depth + 1);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -985,7 +1067,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         matches!(self.fcu.pool.view(ty), TermData::Primitive(Primitive::Str)).then_some(loc)
     }
 
-    fn extract_local_str_eq_lit(&self, unit: &IirUnit, id: IirId) -> Option<(LocalIdx, Vec<u8>)> {
+    fn extract_local_str_eq_lit(
+        &self,
+        ctx: &FnEmitCtx<'_>,
+        id: IirId,
+        local_consts: Option<&FxHashMap<LocalIdx, Vec<u8>>>,
+    ) -> Option<(LocalIdx, Vec<u8>)> {
+        let unit = ctx.unit;
         let id = self.unwrap_transparent_expr(unit, id);
         let (left, right) = match unit.inst_view(id)? {
             IirInstView::IntBinary {
@@ -1000,16 +1088,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => (left, right),
             _ => return None,
         };
-        if let (Some(loc), Some(lit)) = (
-            self.extract_str_local(unit, left),
-            self.extract_str_const_bytes(unit, right),
-        ) {
+        let l_const = self.extract_str_const_bytes(ctx, left, local_consts, 0);
+        let r_const = self.extract_str_const_bytes(ctx, right, local_consts, 0);
+        if l_const.is_none()
+            && let (Some(loc), Some(lit)) = (self.extract_str_local(unit, left), r_const.clone())
+        {
             return Some((loc, lit));
         }
-        if let (Some(lit), Some(loc)) = (
-            self.extract_str_const_bytes(unit, left),
-            self.extract_str_local(unit, right),
-        ) {
+        if r_const.is_none()
+            && let (Some(lit), Some(loc)) = (l_const, self.extract_str_local(unit, right))
+        {
             return Some((loc, lit));
         }
         None
@@ -1030,8 +1118,116 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         )
     }
 
-    fn extract_matched_str_if_item(&self, unit: &IirUnit, stmt: IirId) -> Option<MatchedStrIfItem> {
+    fn is_pure_prelude_value(&self, unit: &IirUnit, id: IirId, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        let id = self.unwrap_transparent_expr(unit, id);
+        match unit.inst_view(id) {
+            Some(
+                IirInstView::Unit
+                | IirInstView::LitBool(_)
+                | IirInstView::LitChar(_)
+                | IirInstView::LitF16(_)
+                | IirInstView::LitBf16(_)
+                | IirInstView::LitF32(_)
+                | IirInstView::LitF64(_)
+                | IirInstView::LitI64(_)
+                | IirInstView::LitU64(_)
+                | IirInstView::LitStr(_)
+                | IirInstView::LitSym(_)
+                | IirInstView::LitConstTerm(_)
+                | IirInstView::Local(_)
+                | IirInstView::FnRef { .. }
+                | IirInstView::StaticAddr(_)
+                | IirInstView::OptionalAbsent,
+            ) => true,
+            Some(IirInstView::OptionalPresent(inner))
+            | Some(IirInstView::UnaryConv { operand: inner, .. }) => {
+                self.is_pure_prelude_value(unit, inner, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_matched_str_if_item(
+        &self,
+        ctx: &FnEmitCtx<'_>,
+        stmt: IirId,
+    ) -> Option<MatchedStrIfItem> {
+        let mut prelude_stmts = Vec::new();
+        let mut local_consts = FxHashMap::default();
+        self.extract_matched_str_if_item_rec(ctx, stmt, &mut prelude_stmts, &mut local_consts, 0)
+    }
+
+    fn extract_matched_str_if_item_rec(
+        &self,
+        ctx: &FnEmitCtx<'_>,
+        stmt: IirId,
+        prelude_stmts: &mut Vec<IirId>,
+        local_consts: &mut FxHashMap<LocalIdx, Vec<u8>>,
+        depth: usize,
+    ) -> Option<MatchedStrIfItem> {
+        if depth > 8 {
+            return None;
+        }
+        let unit = ctx.unit;
         let id = self.unwrap_transparent_expr(unit, stmt);
+        if let Some(IirInstView::Block { ref stmts, result }) = unit.inst_view(id) {
+            let mut items: Vec<IirId> = stmts
+                .iter()
+                .copied()
+                .filter(|&s| !self.is_empty_unit_branch(unit, s))
+                .collect();
+            if !self.is_empty_unit_branch(unit, result) {
+                items.push(result);
+            }
+            let last = items.pop()?;
+            for s in items {
+                let su = self.unwrap_transparent_expr(unit, s);
+                match unit.inst_view(su)? {
+                    IirInstView::Let { binding, value }
+                        if self.is_pure_prelude_value(unit, value, 0) =>
+                    {
+                        if let Some(bytes) =
+                            self.extract_str_const_bytes(ctx, value, Some(local_consts), 0)
+                        {
+                            local_consts.insert(binding, bytes);
+                        }
+                        prelude_stmts.push(su);
+                    }
+                    IirInstView::LetPattern {
+                        pattern,
+                        value,
+                        guard,
+                        otherwise,
+                    } if !guard.is_some()
+                        && !otherwise.is_some()
+                        && self.is_pure_prelude_value(unit, value, 0) =>
+                    {
+                        if let PatView::Binding { local, inner } = unit.patterns.view(pattern)
+                            && (!inner.is_some()
+                                || matches!(unit.patterns.view(inner), PatView::Wild))
+                            && let Some(bytes) =
+                                self.extract_str_const_bytes(ctx, value, Some(local_consts), 0)
+                        {
+                            local_consts.insert(local, bytes);
+                        }
+                        prelude_stmts.push(su);
+                    }
+                    _ if self.is_pure_prelude_value(unit, su, 0) => {}
+                    _ => return None,
+                }
+            }
+            return self.extract_matched_str_if_item_rec(
+                ctx,
+                last,
+                prelude_stmts,
+                local_consts,
+                depth + 1,
+            );
+        }
+
         let IirInstView::If {
             cond,
             then_br,
@@ -1044,10 +1240,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return None;
         }
 
-        // Expect `not matched and key_s == "lit"`.
+        // Expect `not matched and key_s == "lit"` (either `And` or short-circuit `If`).
         let cond = self.unwrap_transparent_expr(unit, cond);
-        let IirInstView::And(lhs, rhs) = unit.inst_view(cond)? else {
-            return None;
+        let (lhs, rhs) = match unit.inst_view(cond)? {
+            IirInstView::And(l, r) => (l, r),
+            IirInstView::If {
+                cond: ic,
+                then_br: it,
+                else_br: ie,
+            } if matches!(
+                unit.inst_view(self.unwrap_transparent_expr(unit, ie)),
+                Some(IirInstView::LitBool(false))
+                    | Some(IirInstView::LitConstTerm(TermId::VAL_FALSE))
+            ) =>
+            {
+                (ic, it)
+            }
+            _ => return None,
         };
         let lhs = self.unwrap_transparent_expr(unit, lhs);
         let IirInstView::Not(not_inner) = unit.inst_view(lhs)? else {
@@ -1065,7 +1274,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return None;
         }
 
-        let (key_local, lit_bytes) = self.extract_local_str_eq_lit(unit, rhs)?;
+        let (key_local, lit_bytes) = self.extract_local_str_eq_lit(ctx, rhs, Some(local_consts))?;
+
+        // Ensure none of the prelude statements overwrite or take address of `matched_local` or `key_local`.
+        for &ps in prelude_stmts.iter() {
+            if self.subtree_assigns_local(unit, ps, matched_local)
+                || self.subtree_assigns_local(unit, ps, key_local)
+                || self.subtree_takes_address_of(unit, ps, matched_local)
+                || self.subtree_takes_address_of(unit, ps, key_local)
+            {
+                return None;
+            }
+        }
 
         // Verify `then_br` unconditionally sets `matched = true` first and never reassigns
         // `matched` (so skipping subsequent `if not matched` items is 100% semantically exact).
@@ -1081,6 +1301,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             matched_local,
             key_local,
             lit_bytes,
+            prelude_stmts: prelude_stmts.clone(),
             then_br,
         })
     }
@@ -1091,7 +1312,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         then_br: IirId,
         matched_local: LocalIdx,
     ) -> bool {
-        let unwrapped = self.unwrap_transparent_expr(unit, then_br);
+        // Peel transparent wrappers AND `CleanupScope` (keeping the full `then_br` intact when emitting).
+        let mut unwrapped = then_br;
+        for _ in 0..8 {
+            unwrapped = self.unwrap_transparent_expr(unit, unwrapped);
+            if let Some(IirInstView::CleanupScope { body, .. }) = unit.inst_view(unwrapped) {
+                unwrapped = body;
+            } else {
+                break;
+            }
+        }
         let first_stmt = match unit.inst_view(unwrapped) {
             Some(IirInstView::Block { ref stmts, result }) => {
                 if let Some(&s0) = stmts.first() {
@@ -1166,6 +1396,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     stack.push(else_br);
                 }
                 IirInstView::Loop { body, .. }
+                | IirInstView::CleanupScope { body, .. }
                 | IirInstView::UnsafeScope(body)
                 | IirInstView::Discard(body)
                 | IirInstView::Not(body)

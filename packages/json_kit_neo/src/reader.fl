@@ -1,5 +1,5 @@
 use attrs.compilation.inline_always;
-use fast_num.{NumParseErr, parse_f64_ptr, parse_int_ptr}
+use fast_num.{NumParseErr, parse_f64_ptr, parse_int_ptr, parse_json_number_dom}
 use grammar.{
     JsonByte,
     JsonDelimByte,
@@ -123,6 +123,7 @@ impl JsonReader {
         self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
     }
 
+    ^inline_always
     pub fn try_consume_byte(*self, target: u8) -> bool {
         self.skip_ws();
         let b? = self.peek_byte() else { return false; }
@@ -280,15 +281,72 @@ impl JsonReader {
         val
     }
 
+    ^inline_always
     pub fn read_int(*self, comptime T: Type) -> !JsonErr T {
+        self.skip_ws();
+        let start = self.cur.*;
+        let end = self.end.*;
+        unsafe { parse_int_ptr(T, start, end) } match {
+            ok! => {
+                let (val, next_ptr) = ok;
+                if unsafe { end.byte_diff(next_ptr) } == 0usize or is_json_delim(unsafe { next_ptr.* }) {
+                    let span_len = unsafe { next_ptr.byte_diff(start) };
+                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+                    return val;
+                }
+            },
+            error _ => {},
+        }
         let (num_end, is_float) = self.scan_number_span()!;
         return error JsonErr.TypeMismatch while is_float;
         self.read_int_in_span(T, num_end)
     }
 
+    ^inline_always
     pub fn read_f64(*self) -> !JsonErr f64 {
+        self.skip_ws();
+        let start = self.cur.*;
+        let end = self.end.*;
+        unsafe { parse_f64_ptr(start, end) } match {
+            ok! => {
+                let (val, next_ptr) = ok;
+                if unsafe { end.byte_diff(next_ptr) } == 0usize or is_json_delim(unsafe { next_ptr.* }) {
+                    let span_len = unsafe { next_ptr.byte_diff(start) };
+                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+                    return val;
+                }
+            },
+            error _ => {},
+        }
         let (num_end, _) = self.scan_number_span()!;
         self.read_f64_in_span(num_end)
+    }
+
+    ^inline_always
+    pub fn read_dom_number(*self) -> !JsonErr Tuple<bool, u64> {
+        self.skip_ws();
+        let start = self.cur.*;
+        let end = self.end.*;
+        unsafe { parse_json_number_dom(start, end) } match {
+            ok! => {
+                let (is_float, bits, next_ptr) = ok;
+                if unsafe { end.byte_diff(next_ptr) } == 0usize or is_json_delim(unsafe { next_ptr.* }) {
+                    let span_len = unsafe { next_ptr.byte_diff(start) };
+                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+                    return (is_float, bits);
+                }
+            },
+            error _ => {},
+        }
+        let (num_end, is_float) = self.scan_number_span()!;
+        if not is_float {
+            self.read_int_in_span(i64, num_end) match {
+                iv! => return (false, iv'bitvec.as(u64)),
+                error _ => {},
+            }
+        }
+        let fv = self.read_f64_in_span(num_end)!;
+        (true, fv.to_bits())
     }
 
     -- Reads a JSON string into zero-copy `JsonStr` (borrows directly if no escapes!).

@@ -77,6 +77,8 @@ where
 fn parse_node_into(
     reader: *JsonReader,
     doc: *JsonDoc<.A = A, .allocator = alloc>,
+    scratch_children: *Vec<usize, .A = A, .allocator = alloc>,
+    scratch_entries: *Vec<JsonField, .A = A, .allocator = alloc>,
     depth: usize,
     max_depth: usize,
 ) -> !JsonErr usize
@@ -101,15 +103,12 @@ where
             push_node(doc, JsonNode.str_val(si))
         },
         .minus? or .zero? or .digit_nz? => {
-            let (num_end, is_float) = reader.scan_number_span()!;
-            if not is_float {
-                reader.read_int_in_span(i64, num_end) match {
-                    iv! => return push_node(doc, JsonNode.int_val(iv)),
-                    error _ => {},
-                }
+            let (is_float, bits) = reader.read_dom_number()!;
+            if is_float {
+                push_node(doc, JsonNode.float_val(f64.from_bits(bits)))
+            } else {
+                push_node(doc, JsonNode.int_val(bits'bitvec.as(i64)))
             }
-            let fv = reader.read_f64_in_span(num_end)!;
-            push_node(doc, JsonNode.float_val(fv))
         },
         .lbracket? => {
             return error JsonErr.DepthLimitExceeded while depth >= max_depth;
@@ -117,22 +116,28 @@ where
             if reader.try_consume_byte(0x5Du8) {
                 return push_node(doc, JsonNode.array_val(0usize, 0usize));
             }
-            var local_ids = Vec<usize, .A = A, .allocator = alloc>.new();
+            let base = scratch_children.len();
             let next_depth = depth.wrapping_add(1usize);
             while true {
-                let child = parse_node_into(reader, doc, next_depth, max_depth)!;
-                local_ids.push(child) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                let child = parse_node_into(
+                    reader,
+                    doc,
+                    scratch_children,
+                    scratch_entries,
+                    next_depth,
+                    max_depth,
+                )!;
+                scratch_children.push(child) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
                 break while not reader.try_consume_byte(0x2Cu8);
             }
             reader.expect_byte(0x5Du8)!;
             let start = doc.children.len();
-            let count = local_ids.len();
-            var i: usize = 0usize;
-            while i < count {
-                let cid? = local_ids.get(i) else { break; };
-                doc.children.push(cid) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
-                i = i.wrapping_add(1usize);
-            }
+            let total = scratch_children.len();
+            let count = total.wrapping_sub(base);
+            let sc_slice = scratch_children.as_slice();
+            let sl? = sc_slice.ref.slice(base, total) else { return error JsonErr.SyntaxError; };
+            doc.children.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            scratch_children.truncate(base);
             push_node(doc, JsonNode.array_val(start, count))
         },
         .lbrace? => {
@@ -141,14 +146,21 @@ where
             if reader.try_consume_byte(0x7Du8) {
                 return push_node(doc, JsonNode.object_val(0usize, 0usize));
             }
-            var local_fields = Vec<JsonField, .A = A, .allocator = alloc>.new();
+            let base = scratch_entries.len();
             let next_depth = depth.wrapping_add(1usize);
             while true {
                 let key = reader.read_json_str<.A = A, .allocator = alloc>()!;
                 let ki = push_str(doc, key)!;
                 reader.expect_byte(0x3Au8)!;
-                let vn = parse_node_into(reader, doc, next_depth, max_depth)!;
-                local_fields.push(JsonField { key_idx: ki, val_node: vn }) match {
+                let vn = parse_node_into(
+                    reader,
+                    doc,
+                    scratch_children,
+                    scratch_entries,
+                    next_depth,
+                    max_depth,
+                )!;
+                scratch_entries.push(JsonField { key_idx: ki, val_node: vn }) match {
                     _! => {},
                     error _ => return error JsonErr.OutOfMemory,
                 }
@@ -156,16 +168,50 @@ where
             }
             reader.expect_byte(0x7Du8)!;
             let start = doc.entries.len();
-            let count = local_fields.len();
-            var i: usize = 0usize;
-            while i < count {
-                let f? = local_fields.get(i) else { break; };
-                doc.entries.push(f) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
-                i = i.wrapping_add(1usize);
-            }
+            let total = scratch_entries.len();
+            let count = total.wrapping_sub(base);
+            let se_slice = scratch_entries.as_slice();
+            let sl? = se_slice.ref.slice(base, total) else { return error JsonErr.SyntaxError; };
+            doc.entries.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            scratch_entries.truncate(base);
             push_node(doc, JsonNode.object_val(start, count))
         },
         _ => error JsonErr.SyntaxError,
+    }
+}
+
+fn new_doc_with_hint(input_len: usize) -> !JsonErr JsonDoc<.A = A, .allocator = allocator>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    let est_nodes = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(3u32) };
+    let est_strings = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(4u32) };
+    let est_children = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(4u32) };
+    let est_entries = if input_len < 64usize { 8usize } else { input_len.wrapping_shr(5u32) };
+    let nodes = Vec<JsonNode, .A = A, .allocator = allocator>.with_capacity(est_nodes) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    let strings = Vec<JsonStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(est_strings) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    let children = Vec<usize, .A = A, .allocator = allocator>.with_capacity(est_children) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    let entries = Vec<JsonField, .A = A, .allocator = allocator>.with_capacity(est_entries) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    JsonDoc<.A = A, .allocator = allocator> {
+        nodes: nodes,
+        strings: strings,
+        children: children,
+        entries: entries,
+        root: 0usize,
     }
 }
 
@@ -179,14 +225,23 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var reader = JsonReader.from_str(input);
-    var doc = JsonDoc<.A = A, .allocator = allocator> {
-        nodes: Vec<JsonNode, .A = A, .allocator = allocator>.new(),
-        strings: Vec<JsonStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new(),
-        children: Vec<usize, .A = A, .allocator = allocator>.new(),
-        entries: Vec<JsonField, .A = A, .allocator = allocator>.new(),
-        root: 0usize,
+    var doc = new_doc_with_hint<.A = A, .allocator = allocator>(input.len())!;
+    var scratch_children = Vec<usize, .A = A, .allocator = allocator>.with_capacity(64usize) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
     };
-    let root = parse_node_into(reader.ref, doc.ref, 0usize, max_depth)!;
+    var scratch_entries = Vec<JsonField, .A = A, .allocator = allocator>.with_capacity(64usize) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    let root = parse_node_into(
+        reader.ref,
+        doc.ref,
+        scratch_children.ref,
+        scratch_entries.ref,
+        0usize,
+        max_depth,
+    )!;
     reader.expect_eof()!;
     doc.root = root;
     doc
@@ -202,14 +257,23 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var reader = JsonReader.from_slice(input)!;
-    var doc = JsonDoc<.A = A, .allocator = allocator> {
-        nodes: Vec<JsonNode, .A = A, .allocator = allocator>.new(),
-        strings: Vec<JsonStr<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new(),
-        children: Vec<usize, .A = A, .allocator = allocator>.new(),
-        entries: Vec<JsonField, .A = A, .allocator = allocator>.new(),
-        root: 0usize,
+    var doc = new_doc_with_hint<.A = A, .allocator = allocator>(input.len())!;
+    var scratch_children = Vec<usize, .A = A, .allocator = allocator>.with_capacity(64usize) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
     };
-    let root = parse_node_into(reader.ref, doc.ref, 0usize, max_depth)!;
+    var scratch_entries = Vec<JsonField, .A = A, .allocator = allocator>.with_capacity(64usize) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    let root = parse_node_into(
+        reader.ref,
+        doc.ref,
+        scratch_children.ref,
+        scratch_entries.ref,
+        0usize,
+        max_depth,
+    )!;
     reader.expect_eof()!;
     doc.root = root;
     doc
@@ -284,7 +348,9 @@ where
     }
 
     pub fn to_json_string(*self) -> !JsonErr String {
-        var buf = Vec<u8>.with_capacity(64usize) match {
+        let est = self.nodes.len().wrapping_mul(16usize);
+        let cap = if est < 256usize { 256usize } else { est };
+        var buf = Vec<u8>.with_capacity(cap) match {
             v! => v,
             error _ => return error JsonErr.OutOfMemory,
         };

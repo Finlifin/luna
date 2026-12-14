@@ -209,6 +209,30 @@ pub fn dispatch_matched_run(k: str) -> i32 {
     out
 }
 
+struct DemoRecord {
+    lat: f64,
+    lon: f64,
+    label: str,
+}
+
+fn dispatch_inline_for_reflection(key_s: str) -> i32 {
+    const field_names = meta.reflection.struct_field_names(DemoRecord);
+    const field_count = field_names.len();
+    var matched = false;
+    var out = -1i32;
+    inline for i in 0..field_count {
+        const sym: Symbol = field_names[i];
+        inline if Type.predicates.has_field(DemoRecord, sym) {
+            const key_name: str = sym'tag_name;
+            if not matched and key_s == key_name {
+                matched = true;
+                out = i.as(i32).wrapping_add(10i32);
+            }
+        }
+    }
+    out
+}
+
 pub fn main() -> i32 {
     if dispatch_match("", false) != 1i32 { return 1i32; }
     if dispatch_match("a", false) != 2i32 { return 2i32; }
@@ -247,6 +271,11 @@ pub fn main() -> i32 {
     if dispatch_matched_run("states") != 104i32 { return 43i32; }
     if dispatch_matched_run("created_at") != 105i32 { return 44i32; }
     if dispatch_matched_run("unknown") != -99i32 { return 45i32; }
+
+    if dispatch_inline_for_reflection("lat") != 10i32 { return 50i32; }
+    if dispatch_inline_for_reflection("lon") != 11i32 { return 51i32; }
+    if dispatch_inline_for_reflection("label") != 12i32 { return 52i32; }
+    if dispatch_inline_for_reflection("other") != -1i32 { return 53i32; }
     0i32
 }
 "#;
@@ -290,6 +319,14 @@ fn static_string_key_dispatch_ir_native_and_fallback() {
             && mrun_ir.contains("load i64, ptr")
             && !mrun_ir.contains("@memcmp"),
         "expected lifted matched-run string dispatch DAG in `dispatch_matched_run`:\n{mrun_ir}"
+    );
+
+    let refl_ir = extract_fn_ir(&ir_o0, "dispatch_inline_for_reflection");
+    assert!(
+        refl_ir.contains("switch i64")
+            && refl_ir.contains("switch i8")
+            && !refl_ir.contains("@memcmp"),
+        "expected lifted inline-for reflection string dispatch DAG in `dispatch_inline_for_reflection`:\n{refl_ir}"
     );
 
     // 3. Native execution at O0, O2, and forced fallback parity!

@@ -7894,6 +7894,61 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.const_int(i1_ty, 0, false))
     }
 
+    fn emit_str_eq(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        l: LlvmValId,
+        r: LlvmValId,
+        name: &str,
+    ) -> Result<LlvmValId, EmitError> {
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        let ptr_bits = self.fcu.target_pointer_bits;
+        let usize_ty = self.sink.define_type(LlvmTypeDesc::Int(ptr_bits));
+        let l_len = self.sink.build_extract_value(l, 1, "sl_len");
+        let r_len = self.sink.build_extract_value(r, 1, "sr_len");
+        let len_eq = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, l_len, r_len, "slen_eq");
+
+        let entry_bb = ctx.current_bb;
+        let len_ok_lbl = self.fresh_label("streq_len_ok");
+        let cmp_lbl = self.fresh_label("streq_cmp");
+        let done_lbl = self.fresh_label("streq_done");
+        let len_ok_bb = self.sink.append_block(ctx.func, &len_ok_lbl);
+        let cmp_bb = self.sink.append_block(ctx.func, &cmp_lbl);
+        let done_bb = self.sink.append_block(ctx.func, &done_lbl);
+
+        self.sink.build_cond_br(len_eq, len_ok_bb, done_bb);
+
+        self.sink.position_at_end(len_ok_bb);
+        ctx.current_bb = len_ok_bb;
+        let zero = self.sink.const_int(usize_ty, 0, false);
+        let is_empty = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, l_len, zero, "slen_zero");
+        self.sink.build_cond_br(is_empty, done_bb, cmp_bb);
+
+        self.sink.position_at_end(cmp_bb);
+        ctx.current_bb = cmp_bb;
+        let bytes_eq = self.sink.build_str_eq(l, r, "sbeq");
+        let cmp_end_bb = ctx.current_bb;
+        self.sink.build_br(done_bb);
+
+        self.sink.position_at_end(done_bb);
+        ctx.current_bb = done_bb;
+        let false_v = self.sink.const_int(i1_ty, 0, false);
+        let true_v = self.sink.const_int(i1_ty, 1, false);
+        Ok(self.sink.build_phi(
+            i1_ty,
+            &[
+                (false_v, entry_bb),
+                (true_v, len_ok_bb),
+                (bytes_eq, cmp_end_bb),
+            ],
+            name,
+        ))
+    }
+
     fn emit_term_eq(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -7906,7 +7961,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return Ok(self.sink.const_int(i1_ty, 1, false));
         }
         match self.fcu.pool.view(ty_term) {
-            TermData::Primitive(Primitive::Str) => Ok(self.sink.build_str_eq(l, r, "streq")),
+            TermData::Primitive(Primitive::Str) => self.emit_str_eq(ctx, l, r, "streq"),
             TermData::Optional(inner_t) => {
                 if inner_t == TermId::NEVER {
                     return Ok(self.sink.const_int(i1_ty, 1, false));
@@ -8742,7 +8797,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.fcu.pool.view(eff_ty_term),
                     TermData::Primitive(Primitive::Str)
                 ) {
-                    self.sink.build_str_eq(cmp_val, lit_val, "pat_streq")
+                    self.emit_str_eq(ctx, cmp_val, lit_val, "pat_streq")?
                 } else if is_float_term(self.fcu, eff_ty_term) {
                     self.sink
                         .build_icmp(LlvmCmpPred::Oeq, cmp_val, lit_val, "pat_feq")
