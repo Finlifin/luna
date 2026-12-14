@@ -1,9 +1,10 @@
 {-
-    Linux kernel `io_uring` ABI definitions (6.x uapi/linux/io_uring.h) and
-    `uring_rt` error taxonomy. Zero libc dependency — invokes raw Linux x86-64
-    syscalls via `std.os.linux`.
+    Linux kernel `io_uring` ABI definitions (6.x uapi/linux/io_uring.h),
+    strong-typed C-ABI enums, type-safe bitflags, and `uring_rt` error
+    taxonomy. Zero libc dependency — invokes raw Linux x86-64 syscalls via
+    `std.os.linux`.
 -}
-use builtin.mem.{ptr_addr, raw_read, raw_write};
+use builtin.math.{bit_and, bit_or}
 use std.prelude.*;
 
 pub enum UringErr {
@@ -19,68 +20,163 @@ pub enum UringErr {
 
 derive Clone, Copy, Eq, Debug for UringErr;
 
--- ── io_uring_setup flags ─────────────────────────────────────────────────────
-pub const IORING_SETUP_COOP_TASKRUN: u32 = 256u32;      -- 1 << 8
-pub const IORING_SETUP_SINGLE_ISSUER: u32 = 4096u32;    -- 1 << 12
-pub const IORING_SETUP_DEFER_TASKRUN: u32 = 8192u32;    -- 1 << 13
+-- ── Kernel ABI Bitflags & Enums ──────────────────────────────────────────────
+pure comptime fn ct_bit32(shift: u32) -> u32 {
+    var val = 1u32;
+    var i = 0u32;
+    while i < shift {
+        val = val * 2u32;
+        i += 1u32;
+    }
+    val
+}
 
--- ── io_uring feature bits ────────────────────────────────────────────────────
-pub const IORING_FEAT_SINGLE_MMAP: u32 = 1u32;
+pure comptime fn ct_bit8(shift: u32) -> u8 {
+    var val = 1u8;
+    var i = 0u32;
+    while i < shift {
+        val = val * 2u8;
+        i += 1u32;
+    }
+    val
+}
 
--- ── io_uring_enter flags ─────────────────────────────────────────────────────
-pub const IORING_ENTER_GETEVENTS: u32 = 1u32;
-pub const IORING_ENTER_EXT_ARG: u32 = 8u32;
+pub struct SetupFlagsTag {}
 
--- ── io_uring_register opcodes ────────────────────────────────────────────────
-pub const IORING_REGISTER_PBUF_RING: u32 = 22u32;
-pub const IORING_UNREGISTER_PBUF_RING: u32 = 23u32;
+pub struct FeatFlagsTag {}
 
--- ── mmap offsets ─────────────────────────────────────────────────────────────
-pub const IORING_OFF_SQ_RING: i64 = 0;
-pub const IORING_OFF_CQ_RING: i64 = 134217728;  -- 0x08000000
-pub const IORING_OFF_SQES: i64 = 268435456;     -- 0x10000000
+pub struct EnterFlagsTag {}
 
--- ── SQE opcodes ──────────────────────────────────────────────────────────────
-pub const IORING_OP_NOP: u8 = 0u8;
-pub const IORING_OP_READV: u8 = 1u8;
-pub const IORING_OP_WRITEV: u8 = 2u8;
-pub const IORING_OP_POLL_ADD: u8 = 6u8;
-pub const IORING_OP_POLL_REMOVE: u8 = 7u8;
-pub const IORING_OP_ACCEPT: u8 = 13u8;
-pub const IORING_OP_ASYNC_CANCEL: u8 = 14u8;
-pub const IORING_OP_CONNECT: u8 = 16u8;
-pub const IORING_OP_CLOSE: u8 = 19u8;
-pub const IORING_OP_READ: u8 = 22u8;
-pub const IORING_OP_WRITE: u8 = 23u8;
-pub const IORING_OP_SEND: u8 = 26u8;
-pub const IORING_OP_RECV: u8 = 27u8;
+pub struct CqeFlagsTag {}
 
--- ── SQE / CQE flags ──────────────────────────────────────────────────────────
-pub const IOSQE_BUFFER_SELECT: u8 = 32u8;       -- 1 << 5
-pub const IORING_ACCEPT_MULTISHOT: u16 = 1u16;
-pub const IORING_RECV_MULTISHOT: u16 = 2u16;
-pub const IORING_CQE_F_BUFFER: u32 = 1u32;
-pub const IORING_CQE_F_MORE: u32 = 2u32;
-pub const IORING_CQE_BUFFER_SHIFT: u32 = 16u32;
+pub struct UringFlags32 where Tag: Type {
+    bits: u32,
+}
 
--- ── Common Linux errnos (positive values) ────────────────────────────────────
-pub const EAGAIN: i64 = 11;
-pub const EINTR: i64 = 4;
-pub const EPERM: i64 = 1;
-pub const ENOSYS: i64 = 38;
-pub const EINVAL: i64 = 22;
-pub const EACCES: i64 = 13;
-pub const EINPROGRESS: i64 = 115;
-pub const ECANCELED: i64 = 125;
-pub const ETIME: i64 = 62;
-pub const EFD_CLOEXEC: i32 = 524288;
-pub const EFD_NONBLOCK: i32 = 2048;
+impl Clone for UringFlags32<Tag> where Tag: Type {
+    fn clone(*self) -> Self {
+        UringFlags32<Tag> { bits: self.bits.* }
+    }
+}
+
+impl Copy for UringFlags32<Tag> where Tag: Type {}
+
+impl Eq for UringFlags32<Tag> where Tag: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.bits.* == other.bits.*
+    }
+}
+
+impl UringFlags32<Tag> where Tag: Type {
+    pub pure fn empty() -> Self {
+        UringFlags32<Tag> { bits: 0u32 }
+    }
+
+    pub pure fn from_raw(bits: u32) -> Self {
+        UringFlags32<Tag> { bits: bits }
+    }
+
+    pub pure fn raw_bits(self) -> u32 = self.bits;
+    pub pure fn with(self, other: Self) -> Self = UringFlags32<Tag> { bits: bit_or(self.bits, other.bits) }
+    pub pure fn contains(self, other: Self) -> bool = bit_and(self.bits, other.bits) == other.bits;
+}
+
+pub typealias IoUringSetupFlags = UringFlags32<SetupFlagsTag>;
+pub typealias IoUringFeatFlags = UringFlags32<FeatFlagsTag>;
+pub typealias IoUringEnterFlags = UringFlags32<EnterFlagsTag>;
+pub typealias IoUringCqeFlags = UringFlags32<CqeFlagsTag>;
+
+impl IoUringSetupFlags {
+    pub const COOP_TASKRUN: Self = UringFlags32<SetupFlagsTag> { bits: ct_bit32(8u32) }
+    pub const SINGLE_ISSUER: Self = UringFlags32<SetupFlagsTag> { bits: ct_bit32(12u32) }
+    pub const DEFER_TASKRUN: Self = UringFlags32<SetupFlagsTag> { bits: ct_bit32(13u32) }
+}
+
+impl IoUringFeatFlags {
+    pub const SINGLE_MMAP: Self = UringFlags32<FeatFlagsTag> { bits: ct_bit32(0u32) }
+}
+
+impl IoUringEnterFlags {
+    pub const GETEVENTS: Self = UringFlags32<EnterFlagsTag> { bits: ct_bit32(0u32) }
+    pub const EXT_ARG: Self = UringFlags32<EnterFlagsTag> { bits: ct_bit32(3u32) }
+}
+
+impl IoUringCqeFlags {
+    pub const BUFFER: Self = UringFlags32<CqeFlagsTag> { bits: ct_bit32(0u32) }
+    pub const MORE: Self = UringFlags32<CqeFlagsTag> { bits: ct_bit32(1u32) }
+}
+
+pub struct IoSqeFlags {
+    bits: u8,
+}
+
+derive Clone, Copy, Eq for IoSqeFlags;
+
+impl IoSqeFlags {
+    pub const BUFFER_SELECT: Self = IoSqeFlags { bits: ct_bit8(5u32) }
+
+    pub pure fn empty() -> Self {
+        IoSqeFlags { bits: 0u8 }
+    }
+
+    pub pure fn with(self, other: Self) -> Self = IoSqeFlags { bits: bit_or(self.bits, other.bits) }
+}
+
+^attrs.layout.base_type(u32)
+pub enum IoUringRegisterOp {
+    register_pbuf_ring = 22,
+    unregister_pbuf_ring = 23,
+}
+
+derive Clone, Copy, Eq, Debug for IoUringRegisterOp;
+
+^attrs.layout.base_type(i64)
+pub enum IoUringMmapOffset {
+    sq_ring = 0,
+    cq_ring = 0x0800_0000,
+    sqes = 0x1000_0000,
+}
+
+derive Clone, Copy, Eq, Debug for IoUringMmapOffset;
+
+^attrs.layout.base_type(u8)
+pub enum IoUringOp {
+    nop = 0,
+    readv = 1,
+    writev = 2,
+    poll_add = 6,
+    poll_remove = 7,
+    accept = 13,
+    async_cancel = 14,
+    connect = 16,
+    close = 19,
+    read = 22,
+    write = 23,
+    send = 26,
+    recv = 27,
+}
+
+derive Clone, Copy, Eq, Debug for IoUringOp;
+
+^attrs.layout.base_type(i64)
+pub enum LinuxErrno {
+    eperm = 1,
+    eintr = 4,
+    eagain = 11,
+    enomem = 12,
+    eacces = 13,
+    einval = 22,
+    enosys = 38,
+    etime = 62,
+    einprogress = 115,
+    ecanceled = 125,
+}
+
+derive Clone, Copy, Eq, Debug for LinuxErrno;
 
 -- ── Exact Kernel ABI Structs ─────────────────────────────────────────────────
 
-{-
-    `struct io_sqring_offsets` (40 bytes).
--}
+{- `struct io_sqring_offsets` (40 bytes). -}
 pub struct IoSqringOffsets {
     head: u32,
     tail: u32,
@@ -96,17 +192,15 @@ pub struct IoSqringOffsets {
 derive Clone, Copy for IoSqringOffsets;
 
 impl IoSqringOffsets {
-    pub pure fn head(self) -> u32 { self.head }
-    pub pure fn tail(self) -> u32 { self.tail }
-    pub pure fn ring_mask(self) -> u32 { self.ring_mask }
-    pub pure fn ring_entries(self) -> u32 { self.ring_entries }
-    pub pure fn flags(self) -> u32 { self.flags }
-    pub pure fn array(self) -> u32 { self.array }
+    pub pure fn head(self) -> u32 = self.head;
+    pub pure fn tail(self) -> u32 = self.tail;
+    pub pure fn ring_mask(self) -> u32 = self.ring_mask;
+    pub pure fn ring_entries(self) -> u32 = self.ring_entries;
+    pub pure fn flags(self) -> u32 = self.flags;
+    pub pure fn array(self) -> u32 = self.array;
 }
 
-{-
-    `struct io_cqring_offsets` (40 bytes).
--}
+{- `struct io_cqring_offsets` (40 bytes). -}
 pub struct IoCqringOffsets {
     head: u32,
     tail: u32,
@@ -122,23 +216,21 @@ pub struct IoCqringOffsets {
 derive Clone, Copy for IoCqringOffsets;
 
 impl IoCqringOffsets {
-    pub pure fn head(self) -> u32 { self.head }
-    pub pure fn tail(self) -> u32 { self.tail }
-    pub pure fn ring_mask(self) -> u32 { self.ring_mask }
-    pub pure fn ring_entries(self) -> u32 { self.ring_entries }
-    pub pure fn cqes(self) -> u32 { self.cqes }
+    pub pure fn head(self) -> u32 = self.head;
+    pub pure fn tail(self) -> u32 = self.tail;
+    pub pure fn ring_mask(self) -> u32 = self.ring_mask;
+    pub pure fn ring_entries(self) -> u32 = self.ring_entries;
+    pub pure fn cqes(self) -> u32 = self.cqes;
 }
 
-{-
-    `struct io_uring_params` (120 bytes).
--}
+{- `struct io_uring_params` (120 bytes). -}
 pub struct IoUringParams {
     sq_entries: u32,
     cq_entries: u32,
-    flags: u32,
+    flags: IoUringSetupFlags,
     sq_thread_cpu: u32,
     sq_thread_idle: u32,
-    features: u32,
+    features: IoUringFeatFlags,
     wq_fd: u32,
     resv0: u32,
     resv1: u32,
@@ -150,17 +242,17 @@ pub struct IoUringParams {
 derive Clone, Copy for IoUringParams;
 
 impl IoUringParams {
-    pub fn zeroed(flags: u32) -> Self {
-        var p = unsafe { builtin.mem.zeroed(IoUringParams) };
+    pub fn zeroed(flags: IoUringSetupFlags) -> Self {
+        var p = unsafe { builtin.mem.zeroed(IoUringParams) }
         p.flags = flags;
         p
     }
 
-    pub pure fn sq_entries(self) -> u32 { self.sq_entries }
-    pub pure fn cq_entries(self) -> u32 { self.cq_entries }
-    pub pure fn features(self) -> u32 { self.features }
-    pub pure fn sq_off(self) -> IoSqringOffsets { self.sq_off }
-    pub pure fn cq_off(self) -> IoCqringOffsets { self.cq_off }
+    pub pure fn sq_entries(self) -> u32 = self.sq_entries;
+    pub pure fn cq_entries(self) -> u32 = self.cq_entries;
+    pub pure fn features(self) -> IoUringFeatFlags = self.features;
+    pub pure fn sq_off(self) -> IoSqringOffsets = self.sq_off;
+    pub pure fn cq_off(self) -> IoCqringOffsets = self.cq_off;
 }
 
 {-
@@ -168,8 +260,8 @@ impl IoUringParams {
     Uses explicit fixed-width fields matching the x86-64 Linux kernel ABI.
 -}
 pub struct IoUringSqe {
-    opcode: u8,
-    flags: u8,
+    opcode: IoUringOp,
+    flags: IoSqeFlags,
     ioprio: u16,
     fd: i32,
     off_or_addr2: u64,
@@ -191,38 +283,69 @@ impl IoUringSqe {
         unsafe { builtin.mem.zeroed(IoUringSqe) }
     }
 
-    pub fn set_opcode(*self, op: u8) { self.opcode.* = op; }
-    pub fn set_flags(*self, fl: u8) { self.flags.* = fl; }
-    pub fn set_ioprio(*self, prio: u16) { self.ioprio.* = prio; }
-    pub fn set_fd(*self, fd: i32) { self.fd.* = fd; }
-    pub fn set_off(*self, v: u64) { self.off_or_addr2.* = v; }
-    pub fn set_addr(*self, v: u64) { self.addr.* = v; }
-    pub fn set_len(*self, v: u32) { self.len.* = v; }
-    pub fn set_op_flags(*self, v: u32) { self.op_flags.* = v; }
-    pub fn set_user_data(*self, v: u64) { self.user_data.* = v; }
-    pub fn set_buf_group(*self, bgid: u16) { self.buf_index.* = bgid; }
+    pub fn set_opcode(*self, op: IoUringOp) {
+        self.opcode.* = op;
+    }
+
+    pub fn set_flags(*self, fl: IoSqeFlags) {
+        self.flags.* = fl;
+    }
+
+    pub fn set_ioprio(*self, prio: u16) {
+        self.ioprio.* = prio;
+    }
+
+    pub fn set_fd(*self, fd: i32) {
+        self.fd.* = fd;
+    }
+
+    pub fn set_off(*self, v: u64) {
+        self.off_or_addr2.* = v;
+    }
+
+    pub fn set_addr(*self, v: u64) {
+        self.addr.* = v;
+    }
+
+    pub fn set_len(*self, v: u32) {
+        self.len.* = v;
+    }
+
+    pub fn set_op_flags(*self, v: u32) {
+        self.op_flags.* = v;
+    }
+
+    pub fn set_user_data(*self, v: u64) {
+        self.user_data.* = v;
+    }
+
+    pub fn set_buf_group(*self, bgid: u16) {
+        self.buf_index.* = bgid;
+    }
 }
 
-{-
-    `struct io_uring_cqe` (16 bytes).
--}
+{- `struct io_uring_cqe` (16 bytes). -}
 pub struct IoUringCqe {
     user_data: u64,
     res: i32,
-    flags: u32,
+    flags: IoUringCqeFlags,
 }
 
 derive Clone, Copy for IoUringCqe;
 
 impl IoUringCqe {
-    pub pure fn user_data(self) -> u64 { self.user_data }
-    pub pure fn res(self) -> i32 { self.res }
-    pub pure fn flags(self) -> u32 { self.flags }
+    pub pure fn user_data(self) -> u64 = self.user_data;
+    pub pure fn res(self) -> i32 = self.res;
+    pub pure fn flags(self) -> IoUringCqeFlags = self.flags;
 }
 
-{-
-    `struct io_uring_buf_reg` (40 bytes) for `IORING_REGISTER_PBUF_RING`.
--}
+impl IoUringCqeFlags {
+    pub pure fn buffer_id(self) -> ?u16 {
+        if self.contains(IoUringCqeFlags.BUFFER) { self.bits'bitvec[16..32].as(u16) } else { null }
+    }
+}
+
+{- `struct io_uring_buf_reg` (40 bytes) for `IoUringRegisterOp.register_pbuf_ring`. -}
 pub struct IoUringBufReg {
     ring_addr: u64,
     ring_entries: u32,
@@ -237,15 +360,7 @@ derive Clone, Copy for IoUringBufReg;
 
 impl IoUringBufReg {
     pub fn new(ring_addr: u64, ring_entries: u32, bgid: u16) -> Self {
-        IoUringBufReg {
-            ring_addr: ring_addr,
-            ring_entries: ring_entries,
-            bgid: bgid,
-            flags: 0u16,
-            resv0: 0u64,
-            resv1: 0u64,
-            resv2: 0u64,
-        }
+        IoUringBufReg { ring_addr: ring_addr, ring_entries: ring_entries, bgid: bgid, flags: 0u16, resv0: 0u64, resv1: 0u64, resv2: 0u64 }
     }
 }
 
@@ -264,18 +379,13 @@ derive Clone, Copy for IoUringBuf;
 
 impl IoUringBuf {
     pub fn new(addr: u64, len: u32, bid: u16) -> Self {
-        IoUringBuf {
-            addr: addr,
-            len: len,
-            bid: bid,
-            resv: 0u16,
-        }
+        IoUringBuf { addr: addr, len: len, bid: bid, resv: 0u16 }
     }
 }
 
 {-
     `struct __kernel_timespec` (16 bytes) and `struct io_uring_getevents_arg` (24 bytes)
-    for timed `io_uring_enter(..., IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, ...)`.
+    for timed `io_uring_enter(..., GETEVENTS | EXT_ARG, ...)`.
 -}
 pub struct KernelTimespec {
     tv_sec: i64,
@@ -286,10 +396,7 @@ derive Clone, Copy for KernelTimespec;
 
 impl KernelTimespec {
     pub fn from_nanos(ns: u64) -> Self {
-        KernelTimespec {
-            tv_sec: (ns / 1_000_000_000u64).as(i64),
-            tv_nsec: (ns % 1_000_000_000u64).as(i64),
-        }
+        KernelTimespec { tv_sec: (ns / 1_000_000_000u64).as(i64), tv_nsec: (ns % 1_000_000_000u64).as(i64) }
     }
 }
 
@@ -304,11 +411,6 @@ derive Clone, Copy for IoUringGetEventsArg;
 
 impl IoUringGetEventsArg {
     pub fn with_timeout(ts_addr: u64) -> Self {
-        IoUringGetEventsArg {
-            sigmask: 0u64,
-            sigmask_sz: 0u32,
-            pad: 0u32,
-            ts: ts_addr,
-        }
+        IoUringGetEventsArg { sigmask: 0u64, sigmask_sz: 0u32, pad: 0u32, ts: ts_addr }
     }
 }

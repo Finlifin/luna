@@ -3,30 +3,16 @@
     and non-blocking `AsyncTcpListener` / `AsyncTcpStream` built on top of `IoReactor`
     and `async_rt`'s generational `TaskArena`, 4-level timing wheel, and OSDCU unwinding.
 -}
-use async_rt.{BoundedRuntime, LocalRuntime, TaskTreeSnapshot};
-use builtin.math.{bit_and, bit_or, wrapping_add, wrapping_shl, wrapping_shr};
-use builtin.mem.{align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of};
-use builtin.{AsyncRuntime, AsyncRuntimeOps, Slice};
-use reactor.{
-    CoreWakeHandle,
-    IoBackendKind,
-    IoReactor,
-    IoWaitGuard,
-    IoWaitNode,
-    OP_ACCEPT,
-    OP_CONNECT,
-    OP_POLL_READ,
-    OP_POLL_WRITE,
-    OP_RECV,
-    OP_RECV_PBUF,
-    OP_SEND,
-    OP_WRITEV,
-};
+use async_rt.{BoundedRuntime, LocalRuntime, TaskTreeSnapshot}
+use builtin.math.bit_or;
+use builtin.mem.{align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of}
+use builtin.{AsyncRuntime, AsyncRuntimeOps, Slice}
+use reactor.{CoreWakeHandle, IoBackendKind, IoOpKind, IoReactor, IoWaitGuard, IoWaitNode}
 use std.io.IoSlice;
-use std.mem.{Allocator, Layout, RawBlock, SystemAllocator};
+use std.mem.{Allocator, Layout, RawBlock, SystemAllocator}
 use std.os.linux;
 use std.prelude.*;
-use sys.{ECANCELED, UringErr};
+use sys.{LinuxErrno, UringErr}
 
 ^attrs.effects.direct_passing
 pub effect enum UringContextOps {
@@ -34,16 +20,15 @@ pub effect enum UringContextOps {
 }
 
 -- ── Low-Level Reactor Box Allocation & Poller Callback ───────────────────────
-
 fn alloc_reactor_box(ring_entries: u32, force_epoll: bool) -> !UringErr usize {
     let r = IoReactor.new(ring_entries, force_epoll)!;
     let layout = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) match {
         l? => l,
         null => builtin.control.runtime_abort(),
-    };
+    }
     let block = SystemAllocator.default.allocate(layout)! {
         _ => builtin.control.runtime_abort(),
-    };
+    }
     let addr = block.address();
     unsafe {
         raw_write(addr, r);
@@ -55,15 +40,13 @@ fn free_reactor_box(addr: usize) {
     if addr == 0 {
         return;
     }
-    let _ = unsafe { raw_read(IoReactor, addr) };
+    let _ = unsafe { raw_read(IoReactor, addr) }
     let layout = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) match {
         l? => l,
         null => return,
-    };
+    }
     unsafe {
-        SystemAllocator
-            .default
-            .deallocate(RawBlock.from_raw_parts(addr, layout));
+        SystemAllocator.default.deallocate(RawBlock.from_raw_parts(addr, layout));
     }
 }
 
@@ -71,12 +54,11 @@ fn reactor_poll_callback(reactor_addr: usize, max_wait_ns: u64) -> bool {
     if reactor_addr == 0 {
         return false;
     }
-    let reactor = unsafe { raw_ptr(IoReactor, reactor_addr) };
+    let reactor = unsafe { raw_ptr(IoReactor, reactor_addr) }
     reactor.poll_once(max_wait_ns)
 }
 
 -- ── UringRuntime (GuardedStackPool + IoReactor) ──────────────────────────────
-
 pub struct UringRuntime {
     inner: LocalRuntime,
     reactor_addr: usize,
@@ -87,10 +69,7 @@ impl UringRuntime {
         let r_addr = alloc_reactor_box(ring_entries, force_epoll)!;
         var rt = LocalRuntime.new();
         rt.set_io_poller(r_addr, reactor_poll_callback);
-        UringRuntime {
-            inner: rt,
-            reactor_addr: r_addr,
-        }
+        UringRuntime { inner: rt, reactor_addr: r_addr }
     }
 
     pub fn new() -> !UringErr Self {
@@ -102,17 +81,17 @@ impl UringRuntime {
     }
 
     pub fn backend(*self) -> IoBackendKind {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.backend()
     }
 
     pub fn has_pbuf_ring(*self) -> bool {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.has_pbuf_ring()
     }
 
     pub fn wake_handle(*self) -> CoreWakeHandle {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         CoreWakeHandle.from_raw_fd(r.event_fd())
     }
 
@@ -121,27 +100,27 @@ impl UringRuntime {
     }
 
     pub fn active_io_ops(*self) -> usize {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.active_ops()
     }
 
     pub fn total_io_submitted(*self) -> u64 {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.total_submitted()
     }
 
     pub fn total_io_completed(*self) -> u64 {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.total_completed()
     }
 
     pub fn total_io_cancelled(*self) -> u64 {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.total_cancelled()
     }
 
     pub fn cross_core_wakes(*self) -> u64 {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.cross_core_wakes()
     }
 
@@ -149,26 +128,22 @@ impl UringRuntime {
         self.inner.snapshot()
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps #UringContextOps R) -> R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps #UringContextOps R) -> R where R, c: Type.vars.Closure {
         let r_addr = self.reactor_addr.*;
-        self.inner.block_on(|| -> #AsyncRuntimeOps R {
-            body()# {
-                UringContextOps.reactor_ctx() => r_addr,
-            }
-        })
+        self
+            .inner
+            .block_on(
+                || -> #AsyncRuntimeOps R {
+                    body()# {
+                        UringContextOps.reactor_ctx() => r_addr,
+                    }
+                },
+            )
     }
 }
 
 impl AsyncRuntime for UringRuntime {
-    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
     }
 }
@@ -183,48 +158,40 @@ impl Drop for UringRuntime {
 }
 
 -- ── UringBoundedRuntime<slot_bytes> (1M Concurrency Slab Pool + IoReactor) ───
-
-pub struct UringBoundedRuntime
-where
-    slot_bytes: usize,
-{
+pub struct UringBoundedRuntime where slot_bytes: usize {
     inner: BoundedRuntime<slot_bytes>,
     reactor_addr: usize,
 }
 
-impl UringBoundedRuntime<slot_bytes>
-where
-    slot_bytes: usize,
-{
+impl UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
     pub fn with_config(ring_entries: u32, slots_per_slab: usize, force_epoll: bool) -> !UringErr Self {
         let r_addr = alloc_reactor_box(ring_entries, force_epoll)!;
         var rt = BoundedRuntime<slot_bytes>.with_slots_per_slab(slots_per_slab, false);
         rt.set_io_poller(r_addr, reactor_poll_callback);
-        UringBoundedRuntime<slot_bytes> {
-            inner: rt,
-            reactor_addr: r_addr,
-        }
+        UringBoundedRuntime<slot_bytes> { inner: rt, reactor_addr: r_addr }
     }
 
+    const DEFAULT_BOUNDED_POOL_BYTES: usize = 16usize * 1024usize * 1024usize;
+
     pub fn new() -> !UringErr Self {
-        let raw_slots = 16777216usize / slot_bytes;
-        let slots = if raw_slots < 64usize { 64usize } else { raw_slots };
+        let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
         Self.with_config(256u32, slots, false)
     }
 
     pub fn new_epoll() -> !UringErr Self {
-        let raw_slots = 16777216usize / slot_bytes;
-        let slots = if raw_slots < 64usize { 64usize } else { raw_slots };
+        let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
         Self.with_config(256u32, slots, true)
     }
 
     pub fn backend(*self) -> IoBackendKind {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.backend()
     }
 
     pub fn wake_handle(*self) -> CoreWakeHandle {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         CoreWakeHandle.from_raw_fd(r.event_fd())
     }
 
@@ -233,7 +200,7 @@ where
     }
 
     pub fn active_io_ops(*self) -> usize {
-        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+        let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
         r.active_ops()
     }
 
@@ -245,37 +212,27 @@ where
         self.inner.snapshot()
     }
 
-    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps #UringContextOps R) -> R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+    pub fn block_on(*self, body: %c fn() -> #AsyncRuntimeOps #UringContextOps R) -> R where R, c: Type.vars.Closure {
         let r_addr = self.reactor_addr.*;
-        self.inner.block_on(|| -> #AsyncRuntimeOps R {
-            body()# {
-                UringContextOps.reactor_ctx() => r_addr,
-            }
-        })
+        self
+            .inner
+            .block_on(
+                || -> #AsyncRuntimeOps R {
+                    body()# {
+                        UringContextOps.reactor_ctx() => r_addr,
+                    }
+                },
+            )
     }
 }
 
-impl AsyncRuntime for UringBoundedRuntime<slot_bytes>
-where
-    slot_bytes: usize,
-{
-    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+impl AsyncRuntime for UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
     }
 }
 
-impl Drop for UringBoundedRuntime<slot_bytes>
-where
-    slot_bytes: usize,
-{
+impl Drop for UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
     fn drop(*self) {
         self.inner.set_io_poller(0, reactor_poll_callback);
         let addr = self.reactor_addr.*;
@@ -285,17 +242,15 @@ where
 }
 
 -- ── Stack-Resident Async I/O Operations (Zero Heap Allocations) ──────────────
-
 fn run_io_wait_on(reactor_addr: usize, node: *IoWaitNode) -> #AsyncRuntimeOps !UringErr i64 {
     if reactor_addr == 0 {
         return error UringErr.Closed;
     }
-    let reactor = unsafe { raw_ptr(IoReactor, reactor_addr) };
+    let reactor = unsafe { raw_ptr(IoReactor, reactor_addr) }
     let immediate = reactor.submit_op(node);
     if not immediate {
-        let node_addr = unsafe { ptr_addr(node) };
         let wnode_addr = node.wnode_addr();
-        var guard = IoWaitGuard.new(reactor_addr, node_addr);
+        var guard = IoWaitGuard.new(reactor, node);
         AsyncRuntimeOps.park_wait_node(wnode_addr)#;
         guard.disarm();
     }
@@ -305,7 +260,7 @@ fn run_io_wait_on(reactor_addr: usize, node: *IoWaitNode) -> #AsyncRuntimeOps !U
     let res = node.result.*;
     if res < 0 {
         let errno = 0 - res;
-        if errno == ECANCELED {
+        if errno == LinuxErrno.ecanceled.as(i64) {
             return error UringErr.Cancelled;
         }
         return error UringErr.Os(errno);
@@ -314,61 +269,34 @@ fn run_io_wait_on(reactor_addr: usize, node: *IoWaitNode) -> #AsyncRuntimeOps !U
 }
 
 pub fn async_accept_on(reactor_addr: usize, listener_fd: i32) -> #AsyncRuntimeOps !UringErr i32 {
-    var peer = unsafe { builtin.mem.zeroed(Array<u8, 16>) };
+    var peer = unsafe { builtin.mem.zeroed(Array<u8, 16>) }
     var peer_len: u32 = 16u32;
-    var node = IoWaitNode.new(
-        OP_ACCEPT,
-        listener_fd,
-        0,
-        0,
-        unsafe { ptr_addr(peer.ref) },
-        unsafe { ptr_addr(peer_len.ref) },
-    );
+    var node = IoWaitNode.new(IoOpKind.accept, listener_fd, 0, 0, unsafe { ptr_addr(peer.ref) }, unsafe { ptr_addr(peer_len.ref) });
     let fd = run_io_wait_on(reactor_addr, node.ref)#!;
     fd.as(i32)
 }
 
-pub fn async_recv_on(
-    reactor_addr: usize,
-    fd: i32,
-    buf_addr: usize,
-    len: usize,
-) -> #AsyncRuntimeOps !UringErr usize {
-    var node = IoWaitNode.new(OP_RECV, fd, buf_addr, len, 0, 0);
+pub fn async_recv_on(reactor_addr: usize, fd: i32, buf_addr: usize, len: usize) -> #AsyncRuntimeOps !UringErr usize {
+    var node = IoWaitNode.new(IoOpKind.recv, fd, buf_addr, len, 0, 0);
     let n = run_io_wait_on(reactor_addr, node.ref)#!;
     n.as(usize)
 }
 
-pub fn async_send_on(
-    reactor_addr: usize,
-    fd: i32,
-    buf_addr: usize,
-    len: usize,
-) -> #AsyncRuntimeOps !UringErr usize {
-    var node = IoWaitNode.new(OP_SEND, fd, buf_addr, len, 0, 0);
+pub fn async_send_on(reactor_addr: usize, fd: i32, buf_addr: usize, len: usize) -> #AsyncRuntimeOps !UringErr usize {
+    var node = IoWaitNode.new(IoOpKind.send, fd, buf_addr, len, 0, 0);
     let n = run_io_wait_on(reactor_addr, node.ref)#!;
     n.as(usize)
 }
 
-pub fn async_writev_on(
-    reactor_addr: usize,
-    fd: i32,
-    iovs_addr: usize,
-    iovcnt: usize,
-) -> #AsyncRuntimeOps !UringErr usize {
-    var node = IoWaitNode.new(OP_WRITEV, fd, iovs_addr, iovcnt, 0, 0);
+pub fn async_writev_on(reactor_addr: usize, fd: i32, iovs_addr: usize, iovcnt: usize) -> #AsyncRuntimeOps !UringErr usize {
+    var node = IoWaitNode.new(IoOpKind.writev, fd, iovs_addr, iovcnt, 0, 0);
     let n = run_io_wait_on(reactor_addr, node.ref)#!;
     n.as(usize)
 }
 
-pub fn async_connect_ipv4_on(
-    reactor_addr: usize,
-    fd: i32,
-    ip: Array<u8, 4>,
-    port: u16,
-) -> #AsyncRuntimeOps !UringErr void {
+pub fn async_connect_ipv4_on(reactor_addr: usize, fd: i32, ip: Array<u8, 4>, port: u16) -> #AsyncRuntimeOps !UringErr void {
     var sa = encode_sockaddr_in(ip, port);
-    var node = IoWaitNode.new(OP_CONNECT, fd, 0, 0, unsafe { ptr_addr(sa.ref) }, 16usize);
+    var node = IoWaitNode.new(IoOpKind.connect, fd, 0, 0, unsafe { ptr_addr(sa.ref) }, 16usize);
     let _ = run_io_wait_on(reactor_addr, node.ref)#!;
 }
 
@@ -394,7 +322,6 @@ pub fn async_writev(fd: i32, iovs_addr: usize, iovcnt: usize) -> #AsyncRuntimeOp
 }
 
 -- ── Zero-Per-Conn-Buffer PBUF_RING Lease ─────────────────────────────────────
-
 pub struct PbufLease {
     reactor_addr: usize,
     data_addr: usize,
@@ -404,16 +331,24 @@ pub struct PbufLease {
 }
 
 impl PbufLease {
-    pub fn data_addr(*self) -> usize { self.data_addr.* }
-    pub fn len(*self) -> usize { self.len.* }
-    pub fn is_pbuf(*self) -> bool { self.is_pbuf.* }
+    pub fn data_addr(*self) -> usize {
+        self.data_addr.*
+    }
+
+    pub fn len(*self) -> usize {
+        self.len.*
+    }
+
+    pub fn is_pbuf(*self) -> bool {
+        self.is_pbuf.*
+    }
 }
 
 impl Drop for PbufLease {
     fn drop(*self) {
         if self.is_pbuf.* and self.reactor_addr.* != 0 {
             self.is_pbuf.* = false;
-            let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) };
+            let r = unsafe { raw_ptr(IoReactor, self.reactor_addr.*) }
             r.pbuf_recycle(self.bid.*);
         }
     }
@@ -424,53 +359,26 @@ impl Drop for PbufLease {
     `io_uring` (0 bytes of per-connection read buffer while idle), falling back
     transparently to `fallback_buf_addr[0..fallback_len]` on `epoll`.
 -}
-pub fn async_recv_pbuf_on(
-    reactor_addr: usize,
-    fd: i32,
-    fallback_buf_addr: usize,
-    fallback_len: usize,
-) -> #AsyncRuntimeOps !UringErr PbufLease {
-    var node = IoWaitNode.new(OP_RECV_PBUF, fd, fallback_buf_addr, fallback_len, 0, 0);
+pub fn async_recv_pbuf_on(reactor_addr: usize, fd: i32, fallback_buf_addr: usize, fallback_len: usize) -> #AsyncRuntimeOps !UringErr PbufLease {
+    var node = IoWaitNode.new(IoOpKind.recv_pbuf, fd, fallback_buf_addr, fallback_len, 0, 0);
     let n = run_io_wait_on(reactor_addr, node.ref)#!;
     node.pbuf_id() match {
         bid? => {
-            let r = unsafe { raw_ptr(IoReactor, reactor_addr) };
-            PbufLease {
-                reactor_addr: reactor_addr,
-                data_addr: r.pbuf_addr(bid),
-                len: n.as(usize),
-                bid: bid,
-                is_pbuf: true,
-            }
+            let r = unsafe { raw_ptr(IoReactor, reactor_addr) }
+            PbufLease { reactor_addr: reactor_addr, data_addr: r.pbuf_addr(bid), len: n.as(usize), bid: bid, is_pbuf: true }
         },
-        null => PbufLease {
-            reactor_addr: reactor_addr,
-            data_addr: fallback_buf_addr,
-            len: n.as(usize),
-            bid: 0u16,
-            is_pbuf: false,
-        },
+        null => PbufLease { reactor_addr: reactor_addr, data_addr: fallback_buf_addr, len: n.as(usize), bid: 0u16, is_pbuf: false },
     }
 }
 
 -- ── IPv4 Sockaddr Encoding & High-Level Async TCP Wrappers ───────────────────
-
 fn encode_sockaddr_in(ip: Array<u8, 4>, port: u16) -> Array<u8, 16> {
-    let port_hi = wrapping_shr(port, 8u32)'bitvec[0..8].as(u8);
-    let port_lo = bit_and(port, 255u16)'bitvec[0..8].as(u8);
-    [
-        2u8, 0u8,
-        port_hi, port_lo,
-        ip[0].*, ip[1].*, ip[2].*, ip[3].*,
-        0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8,
-    ]
+    let port_bits = port'bitvec;
+    [2u8, 0u8, port_bits[8..16].as(u8), port_bits[0..8].as(u8), ip[0].*, ip[1].*, ip[2].*, ip[3].*, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 }
 
 fn decode_sockaddr_port(buf: Array<u8, 16>) -> u16 {
-    let hi = wrapping_shl(buf[2].*.as(u16), 8u32);
-    let lo = buf[3].*.as(u16);
-    bit_or(hi, lo)
+    (buf[2].*'bitvec ++ buf[3].*'bitvec).as(u16)
 }
 
 pub struct AsyncTcpListener {
@@ -480,10 +388,7 @@ pub struct AsyncTcpListener {
 
 impl AsyncTcpListener {
     pub fn bind_ipv4(ip: Array<u8, 4>, port: u16, reuse_port: bool, backlog: i32) -> !UringErr Self {
-        let sflags = bit_or(
-            linux.SOCK_STREAM,
-            bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC),
-        );
+        let sflags = bit_or(linux.SOCK_STREAM, bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC));
         let fd_raw = linux.socket(linux.AF_INET.as(i32), sflags, 0);
         if linux.is_syscall_err(fd_raw) {
             return error UringErr.Os(0 - fd_raw);
@@ -491,29 +396,13 @@ impl AsyncTcpListener {
         let fd = fd_raw.as(i32);
 
         var one: i32 = 1;
-        let _ = unsafe {
-            linux.setsockopt(
-                fd,
-                linux.SOL_SOCKET,
-                linux.SO_REUSEADDR,
-                ptr_addr(one.ref),
-                4u32,
-            )
-        };
+        let _ = unsafe { linux.setsockopt(fd, linux.SOL_SOCKET, linux.SO_REUSEADDR, ptr_addr(one.ref), 4u32) }
         if reuse_port {
-            let _ = unsafe {
-                linux.setsockopt(
-                    fd,
-                    linux.SOL_SOCKET,
-                    linux.SO_REUSEPORT,
-                    ptr_addr(one.ref),
-                    4u32,
-                )
-            };
+            let _ = unsafe { linux.setsockopt(fd, linux.SOL_SOCKET, linux.SO_REUSEPORT, ptr_addr(one.ref), 4u32) }
         }
 
         let sa = encode_sockaddr_in(ip, port);
-        let brc = unsafe { linux.bind(fd, ptr_addr(sa.ref), 16u32) };
+        let brc = unsafe { linux.bind(fd, ptr_addr(sa.ref), 16u32) }
         if linux.is_syscall_err(brc) {
             let _ = linux.close(fd);
             return error UringErr.Os(0 - brc);
@@ -524,23 +413,23 @@ impl AsyncTcpListener {
             return error UringErr.Os(0 - lrc);
         }
 
-        var bound_sa = unsafe { builtin.mem.zeroed(Array<u8, 16>) };
+        var bound_sa = unsafe { builtin.mem.zeroed(Array<u8, 16>) }
         var bound_len: u32 = 16u32;
-        let _ = unsafe {
-            linux.getsockname(fd, ptr_addr(bound_sa.ref), ptr_addr(bound_len.ref))
-        };
-        AsyncTcpListener {
-            fd: fd,
-            local_port: decode_sockaddr_port(bound_sa),
-        }
+        let _ = unsafe { linux.getsockname(fd, ptr_addr(bound_sa.ref), ptr_addr(bound_len.ref)) }
+        AsyncTcpListener { fd: fd, local_port: decode_sockaddr_port(bound_sa) }
     }
 
     pub fn bind_loopback_reuseport(port: u16) -> !UringErr Self {
         Self.bind_ipv4([127u8, 0u8, 0u8, 1u8], port, true, 4096)
     }
 
-    pub fn raw_fd(*self) -> i32 { self.fd.* }
-    pub fn local_port(*self) -> u16 { self.local_port.* }
+    pub fn raw_fd(*self) -> i32 {
+        self.fd.*
+    }
+
+    pub fn local_port(*self) -> u16 {
+        self.local_port.*
+    }
 
     pub fn accept_on(*self, reactor_addr: usize) -> #AsyncRuntimeOps !UringErr AsyncTcpStream {
         let cfd = async_accept_on(reactor_addr, self.fd.*)#!;
@@ -573,15 +462,8 @@ impl AsyncTcpStream {
         AsyncTcpStream { fd: fd }
     }
 
-    pub fn connect_ipv4_on(
-        reactor_addr: usize,
-        ip: Array<u8, 4>,
-        port: u16,
-    ) -> #AsyncRuntimeOps !UringErr Self {
-        let sflags = bit_or(
-            linux.SOCK_STREAM,
-            bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC),
-        );
+    pub fn connect_ipv4_on(reactor_addr: usize, ip: Array<u8, 4>, port: u16) -> #AsyncRuntimeOps !UringErr Self {
+        let sflags = bit_or(linux.SOCK_STREAM, bit_or(linux.SOCK_NONBLOCK, linux.SOCK_CLOEXEC));
         let fd_raw = linux.socket(linux.AF_INET.as(i32), sflags, 0);
         if linux.is_syscall_err(fd_raw) {
             return error UringErr.Os(0 - fd_raw);
@@ -592,8 +474,8 @@ impl AsyncTcpStream {
                 let _ = linux.close(fd);
                 return error e;
             },
-        };
-        var stream = AsyncTcpStream { fd: fd };
+        }
+        var stream = AsyncTcpStream { fd: fd }
         let _ = stream.set_nodelay(true);
         stream
     }
@@ -603,19 +485,13 @@ impl AsyncTcpStream {
         Self.connect_ipv4_on(r, ip, port)#
     }
 
-    pub fn raw_fd(*self) -> i32 { self.fd.* }
+    pub fn raw_fd(*self) -> i32 {
+        self.fd.*
+    }
 
     pub fn set_nodelay(*self, enabled: bool) -> !UringErr void {
-        var val: i32 = if enabled { 1 } else { 0 };
-        let rc = unsafe {
-            linux.setsockopt(
-                self.fd.*,
-                linux.IPPROTO_TCP,
-                linux.TCP_NODELAY,
-                ptr_addr(val.ref),
-                4u32,
-            )
-        };
+        var val: i32 = if enabled { 1 } else { 0 }
+        let rc = unsafe { linux.setsockopt(self.fd.*, linux.IPPROTO_TCP, linux.TCP_NODELAY, ptr_addr(val.ref), 4u32) }
         if linux.is_syscall_err(rc) {
             return error UringErr.Os(0 - rc);
         }
@@ -630,12 +506,7 @@ impl AsyncTcpStream {
         self.read_on(r, buf_addr, len)#
     }
 
-    pub fn read_pbuf_on(
-        *self,
-        reactor_addr: usize,
-        fallback_buf_addr: usize,
-        fallback_len: usize,
-    ) -> #AsyncRuntimeOps !UringErr PbufLease {
+    pub fn read_pbuf_on(*self, reactor_addr: usize, fallback_buf_addr: usize, fallback_len: usize) -> #AsyncRuntimeOps !UringErr PbufLease {
         async_recv_pbuf_on(reactor_addr, self.fd.*, fallback_buf_addr, fallback_len)#
     }
 
@@ -651,7 +522,7 @@ impl AsyncTcpStream {
     pub fn write_all_on(*self, reactor_addr: usize, buf_addr: usize, len: usize) -> #AsyncRuntimeOps !UringErr void {
         var off: usize = 0;
         while off < len {
-            let n = async_send_on(reactor_addr, self.fd.*, wrapping_add(buf_addr, off), len - off)#!;
+            let n = async_send_on(reactor_addr, self.fd.*, buf_addr +% off, len - off)#!;
             if n == 0 {
                 return error UringErr.Closed;
             }
@@ -664,11 +535,7 @@ impl AsyncTcpStream {
         self.write_all_on(r, buf_addr, len)#
     }
 
-    pub fn write_vectored_on(
-        *self,
-        reactor_addr: usize,
-        iovs: Slice<IoSlice>,
-    ) -> #AsyncRuntimeOps !UringErr usize {
+    pub fn write_vectored_on(*self, reactor_addr: usize, iovs: Slice<IoSlice>) -> #AsyncRuntimeOps !UringErr usize {
         if iovs.len() == 0 {
             return 0;
         }
