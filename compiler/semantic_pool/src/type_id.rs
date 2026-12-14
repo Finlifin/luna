@@ -2,8 +2,8 @@
 //! [`SemanticPool`] + [`TypeIdWorld`] (`TypeRef` input, zero `nir::Package`).
 //!
 //! Enforces `01-semantic-pool.md` §7.3:
-//! - Any non-empty `TypeRef.env` (non-global runtime dependency) is strictly
-//!   rejected with [`TypeIdError::NonGlobalRuntimeOrigin`].
+//! - Global origins and projections can fill runtime holes. Local or abstract
+//!   origins are rejected with [`TypeIdError::NonGlobalRuntimeOrigin`].
 //! - Canonical global singletons (`RawTag::RUNTIME_GLOBAL`, e.g.
 //!   `std.mem.DefaultAllocator.default`) mix `global_runtime_origin_digest` into
 //!   the SHA-256 stream so default-allocator containers have stable cross-unit ABI IDs.
@@ -13,6 +13,7 @@
 use crate::handles::{DeclId, GlobalRuntimeId, RuntimeEnvId, Sort, SymId, TermId, TypeRef};
 use crate::hash::Sha256;
 use crate::layout::{LayoutError, NicheScalar, compute_layout_and_niche};
+use crate::runtime_env::RuntimeAtomKind;
 use crate::term::{Primitive, TermData};
 use crate::worlds::{PackedMode, TypeIdWorld, VariantShape};
 use smallvec::SmallVec;
@@ -201,7 +202,7 @@ impl From<LayoutError> for TypeIdError {
 
 /// Compute the deterministic 128-bit Merkle ABI `type_id` for `ty_ref`.
 ///
-/// Rejects any non-empty `ty_ref.env` (`NonGlobalRuntimeOrigin`) so call-site local
+/// Rejects non-global bindings (`NonGlobalRuntimeOrigin`) so call-site local
 /// runtime-dependent types can never falsely receive a cross-unit ABI fingerprint.
 pub fn compute_type_id(
     world: &mut impl TypeIdWorld,
@@ -211,9 +212,6 @@ pub fn compute_type_id(
     if world.target().is_none() {
         return Err(TypeIdError::MissingTarget);
     }
-    if ty_ref.env != RuntimeEnvId::EMPTY {
-        return Err(TypeIdError::NonGlobalRuntimeOrigin(ty_ref.env));
-    }
     if world.pool().sort(ty_ref.core) != Sort::Type {
         return Err(TypeIdError::NotAType(ty_ref.core));
     }
@@ -221,14 +219,43 @@ pub fn compute_type_id(
         world,
         fuel,
         visiting: SmallVec::new(),
+        runtime_args: SmallVec::new(),
     };
+    // Resolve binding identities in dependency order. Neither an environment
+    // index nor its local numbering can contribute to a public fingerprint.
+    for atom in engine.world.pool().env_atoms(ty_ref.env) {
+        engine.charge(1)?;
+        let digest = match atom.as_entry() {
+            RuntimeAtomKind::Global(origin) => engine.global_digest(origin)?,
+            RuntimeAtomKind::Field {
+                base_index,
+                field_index,
+            } => {
+                let base = engine
+                    .runtime_args
+                    .get(base_index as usize)
+                    .ok_or(TypeIdError::NonGlobalRuntimeOrigin(ty_ref.env))?;
+                field_digest(base, field_index)
+            }
+            _ => return Err(TypeIdError::NonGlobalRuntimeOrigin(ty_ref.env)),
+        };
+        engine.runtime_args.push(digest);
+    }
     let digest = engine.type_digest(ty_ref.core, 0)?;
     Ok(digest_to_non_zero_u128(digest))
+}
+
+fn field_digest(base: &[u8; 32], index: u32) -> [u8; 32] {
+    let mut d = CanonicalDigest::new(b"runtime-field");
+    d.digest32(base);
+    d.u32(index);
+    d.finish()
 }
 
 struct MerkleEngine<'a, W: TypeIdWorld> {
     world: &'a mut W,
     fuel: &'a mut usize,
+    runtime_args: SmallVec<[[u8; 32]; 4]>,
     visiting: SmallVec<[TermId; 16]>,
 }
 
@@ -382,10 +409,17 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 self.hash_layout_and_niche(ty, &mut d)?;
                 let res_d = self.type_digest(result, depth + 1)?;
                 d.digest32(&res_d);
-                d.usize(errors.len());
-                for &e in &errors {
-                    let ed = self.type_digest(e, depth + 1)?;
-                    d.digest32(&ed);
+                // The pool already removes equal labels, but its ordering can depend on
+                // session-local declaration numbers. Order the complete Merkle children
+                // for the ABI, without using digest equality to merge semantic labels.
+                let mut labels = SmallVec::<[[u8; 32]; 4]>::with_capacity(errors.len());
+                for error in errors {
+                    labels.push(self.type_digest(error, depth + 1)?);
+                }
+                labels.sort_unstable();
+                d.usize(labels.len());
+                for label in &labels {
+                    d.digest32(label);
                 }
                 Ok(d.finish())
             }
@@ -643,24 +677,37 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
         }
     }
 
+    fn global_digest(&mut self, origin: GlobalRuntimeId) -> Result<[u8; 32], TypeIdError> {
+        let origin_digest = self
+            .world
+            .global_runtime_origin_digest(origin)
+            .ok_or(TypeIdError::MissingGlobalRuntimeDigest(origin))?;
+        let mut d = CanonicalDigest::new(b"runtime-global");
+        d.digest32(&origin_digest);
+        Ok(d.finish())
+    }
+
     fn runtime_arg_digest(&mut self, term: TermId, depth: usize) -> Result<[u8; 32], TypeIdError> {
+        if depth >= MAX_TYPE_ID_DEPTH {
+            return Err(TypeIdError::BudgetExhausted);
+        }
         match self.world.pool().view(term) {
-            TermData::RuntimeGlobal(origin) => {
-                let origin_digest = self
-                    .world
-                    .global_runtime_origin_digest(origin)
-                    .ok_or(TypeIdError::MissingGlobalRuntimeDigest(origin))?;
-                let mut d = CanonicalDigest::new(b"runtime-global");
-                d.digest32(&origin_digest);
-                Ok(d.finish())
-            }
+            TermData::RuntimeGlobal(origin) => self.global_digest(origin),
             TermData::RuntimeField { base, field_index } => {
-                let bd = self.runtime_arg_digest(base, depth + 1)?;
-                let mut d = CanonicalDigest::new(b"runtime-field");
-                d.digest32(&bd);
-                d.u32(field_index);
-                Ok(d.finish())
+                self.charge(1)?;
+                Ok(field_digest(
+                    &self.runtime_arg_digest(base, depth + 1)?,
+                    field_index,
+                ))
             }
+            TermData::Hole {
+                index,
+                sort: Sort::Runtime,
+            } => self
+                .runtime_args
+                .get(index as usize)
+                .copied()
+                .ok_or(TypeIdError::OpenGeneric(term)),
             TermData::Hole { .. } | TermData::Bound { .. } | TermData::Rigid { .. } => {
                 Err(TypeIdError::OpenGeneric(term))
             }
