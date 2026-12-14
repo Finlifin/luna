@@ -343,6 +343,7 @@ fn compute_owner_hash(
     header.u8(def_kind_tag(DefKind::from_item_kind(&item.kind)));
     header.str(&item.ident.name);
     header.bool(package.is_public(owner));
+    header.bool(package.is_private(owner));
     if let Some(def_id) = package.owner_definition(owner) {
         header.u8(1);
         header.def_id(def_id);
@@ -1076,6 +1077,11 @@ impl<'a> HashCtx<'a> {
     fn hash_field_def(&mut self, field: &FieldDef<'_>) {
         self.tag(b"field-def");
         self.str(&field.ident.name);
+        self.u8(match self.package.field_visibility(field.hir_id) {
+            crate::Visibility::Package => 0,
+            crate::Visibility::Public => 1,
+            crate::Visibility::Private => 2,
+        });
         self.hash_expr(field.ty);
         self.opt(field.default, HashCtx::hash_expr);
     }

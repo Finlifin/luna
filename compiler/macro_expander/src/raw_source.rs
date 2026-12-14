@@ -270,6 +270,29 @@ fn scan_raw_balanced_braces(
     let mut depth = 1usize;
     while pos < len && depth > 0 {
         match bytes[pos] {
+            b'-' if bytes.get(pos + 1) == Some(&b'-') => {
+                pos = skip_line_comment(src, pos);
+                continue;
+            }
+            b'{' if bytes.get(pos + 1) == Some(&b'-') => {
+                if let Some(end) = try_skip_closed_block_comment(src, pos) {
+                    pos = end;
+                    continue;
+                }
+                depth += 1;
+            }
+            b'"' => {
+                if let Some(end) = try_skip_closed_raw_string_literal(src, pos) {
+                    pos = end;
+                    continue;
+                }
+            }
+            b'\'' => {
+                if let Some(end) = try_skip_char_literal(src, pos) {
+                    pos = end;
+                    continue;
+                }
+            }
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -289,6 +312,56 @@ fn scan_raw_balanced_braces(
             base_pos + BytePos((open_brace + 1).min(len) as u32),
         ),
     ))
+}
+
+/// Skip a nested Flurry block comment `{- ... -}` only when it is properly closed before EOF.
+/// Returning `None` for unclosed `{-` preserves raw-source payloads that contain literal `{- ... }`.
+fn try_skip_closed_block_comment(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = start + 2;
+    let mut depth = 1usize;
+    while pos < len && depth > 0 {
+        if bytes[pos] == b'{' && bytes.get(pos + 1) == Some(&b'-') {
+            depth += 1;
+            pos += 2;
+        } else if bytes[pos] == b'-' && bytes.get(pos + 1) == Some(&b'}') {
+            depth -= 1;
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    (depth == 0).then_some(pos)
+}
+
+/// Skip a closed double-quoted string literal `"..."` on a single line (handling `\\` and `\"`
+/// escapes) inside Mode 4 raw balanced braces. Returning `None` when no closing `"` exists before
+/// newline preserves verbatim raw text with stray quotes (e.g. `@builtin.str.raw`).
+fn try_skip_closed_raw_string_literal(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = start + 1;
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'"' {
+            return Some(pos + 1);
+        }
+        if b == b'\n' {
+            return None;
+        }
+        if b == b'\\' {
+            pos += 1;
+            if pos < len {
+                let step = src[pos..].chars().next().map_or(1, char::len_utf8);
+                pos += step;
+            }
+            continue;
+        }
+        let step = src[pos..].chars().next().map_or(1, char::len_utf8);
+        pos += step;
+    }
+    None
 }
 
 fn skip_block_comment(src: &str, start: usize) -> usize {
@@ -382,8 +455,8 @@ fn skip_string_literal(src: &str, start: usize) -> usize {
         if b == b'\\' {
             pos += 1;
             if pos < len {
-                let ch = src[pos..].chars().next().unwrap();
-                pos += ch.len_utf8();
+                let step = src[pos..].chars().next().map_or(1, char::len_utf8);
+                pos += step;
             }
             continue;
         }
@@ -391,8 +464,8 @@ fn skip_string_literal(src: &str, start: usize) -> usize {
             pos = skip_string_interpolation(src, pos + 2);
             continue;
         }
-        let ch = src[pos..].chars().next().unwrap();
-        pos += ch.len_utf8();
+        let step = src[pos..].chars().next().map_or(1, char::len_utf8);
+        pos += step;
     }
     pos
 }

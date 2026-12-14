@@ -1798,4 +1798,51 @@ impl fmt::Display for CompileError {
     }
 }
 
+impl CompileError {
+    /// Returns `true` when pattern compilation aborted because the step or DAG-node budget was
+    /// exhausted before exhaustiveness/reachability/disjointness could be decided.
+    pub fn is_budget_exceeded(&self) -> bool {
+        matches!(self, Self::BudgetExceeded { .. })
+    }
+
+    /// Format a human-readable compiler diagnostic message describing this pattern-compilation
+    /// error (distinct from [`fmt::Display`], which emits the canonical S-expression form).
+    pub fn diagnostic_message(&self) -> String {
+        match self {
+            Self::BudgetExceeded {
+                steps_used,
+                nodes_created,
+                budget,
+            } => format!(
+                "pattern compilation budget exceeded (steps {steps_used}/{}, nodes {nodes_created}/{}); \
+                 cannot verify exhaustiveness or reachability — simplify or split the nested match patterns",
+                budget.max_steps, budget.max_nodes
+            ),
+            Self::InconsistentOrBindings { expected, found } => format!(
+                "inconsistent bindings across `or` pattern alternatives (expected {:?}, found {:?})",
+                expected, found
+            ),
+            Self::EmptyOrPattern => "empty `or` pattern has no alternatives".to_string(),
+            Self::DuplicateBinding { name } => {
+                format!("duplicate pattern binding `{name}` in the same pattern branch")
+            }
+            Self::InvalidBitVecWidth { expected, found } => format!(
+                "BitVec pattern width mismatch: expected {expected} bits, found {found} bits"
+            ),
+            Self::TypeMismatch { expected, found } => {
+                format!("pattern type mismatch: expected {expected}, found {found}")
+            }
+            Self::UnknownField { field } => {
+                format!("unknown field `{field}` in struct or variant record pattern")
+            }
+            Self::UnknownVariant { enum_name, tag } => {
+                format!("unknown variant `{tag}` for enum `{enum_name}`")
+            }
+            Self::UnknownErrorTag { tag } => {
+                format!("unknown error tag `{tag}` in closed error row")
+            }
+        }
+    }
+}
+
 impl std::error::Error for CompileError {}

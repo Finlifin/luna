@@ -1695,13 +1695,19 @@ impl WorkspaceRequest {
             OutputFormat::Jsonl => {
                 let summary_evt = anar::json::JsonValue::object([
                     ("kind", anar::json::JsonValue::from("workspace_end")),
-                    ("ok", anar::json::JsonValue::from(failed_packages.is_empty())),
+                    (
+                        "ok",
+                        anar::json::JsonValue::from(failed_packages.is_empty()),
+                    ),
                     ("passed_packages", anar::json::JsonValue::from(passed_pkgs)),
                     ("total_packages", anar::json::JsonValue::from(total_pkgs)),
                     ("passed", anar::json::JsonValue::from(total_passed_tests)),
                     ("failed", anar::json::JsonValue::from(total_failures)),
                     ("filtered_out", anar::json::JsonValue::from(total_filtered)),
-                    ("duration_ms", anar::json::JsonValue::Float((elapsed_ms * 100.0).round() / 100.0)),
+                    (
+                        "duration_ms",
+                        anar::json::JsonValue::Float((elapsed_ms * 100.0).round() / 100.0),
+                    ),
                 ]);
                 let _ = writeln!(io::stdout().lock(), "{}", summary_evt.to_json_string());
             }
@@ -1778,6 +1784,12 @@ impl WorkspaceRequest {
                 let (entry, sysroot, cache_dir, jobs) =
                     self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
                 let target = self.options.build_targets.effective_fcu_target();
+                let build_ctx = crate::fcu_driver::FlimgBuildContext::from_cli(
+                    &self.options.build_modes,
+                    &self.options.build_targets,
+                    fcu_opt_level(self.effective_opt_level(pkg)),
+                    &self.options.debug,
+                );
                 let _materialized = if !self.options.overlays.is_empty() {
                     Some(crate::agent::overlay::materialize_overlay_workspace(
                         &entry,
@@ -1790,12 +1802,13 @@ impl WorkspaceRequest {
                     .as_ref()
                     .map(|m| m.effective_entry.as_path())
                     .unwrap_or(entry.as_path());
-                let report = crate::fcu_driver::check_path_fcu_for_target(
+                let report = crate::fcu_driver::check_path_fcu_with_context(
                     effective_entry,
                     &sysroot,
                     &cache_dir,
                     jobs,
                     Some(&target),
+                    &build_ctx,
                 )?;
                 let opts = &self.options.output_options;
                 if opts.format != crate::agent::format::OutputFormat::Text {
@@ -1835,7 +1848,7 @@ impl WorkspaceRequest {
                 let target_name = graph.target_name.clone();
                 let entry = graph.primary_node().selected_entry.clone();
                 let sysroot = self.resolve_pkg_sysroot(pkg)?;
-                let cache_dir = self.options.incremental.effective_cache_dir();
+                let cache_dir = self.options.incremental.acquire_cache_dir();
                 let jobs = self.options.incremental.effective_jobs();
                 let out_path = match &self.options.output {
                     Some(p) => p.clone(),
@@ -1844,7 +1857,7 @@ impl WorkspaceRequest {
                 let effective_opt = self.effective_opt_level(pkg);
                 let opt_level = fcu_opt_level(effective_opt);
                 let fcu_opts = FcuBuildOptions {
-            debug:self.options.debug.clone(),
+                    debug: self.options.debug.clone(),
                     opt_level,
                     lto_mode: fcu_default_lto_mode(opt_level),
                     jobs,
@@ -1852,6 +1865,14 @@ impl WorkspaceRequest {
                     target_triple: self.options.build_targets.effective_llvm_triple(),
                     target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
+                    build_mode: self
+                        .options
+                        .build_modes
+                        .default_mode
+                        .clone()
+                        .or_else(|| self.release.then(|| "release".to_string()))
+                        .or_else(|| pkg.build_mode.clone()),
+                    package_build_modes: self.options.build_modes.package_modes.clone(),
                     entry_fn: Some(entry_fn.clone()),
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()
@@ -1960,6 +1981,14 @@ impl WorkspaceRequest {
                     target_triple: self.options.build_targets.effective_llvm_triple(),
                     target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
+                    build_mode: self
+                        .options
+                        .build_modes
+                        .default_mode
+                        .clone()
+                        .or_else(|| self.release.then(|| "release".to_string()))
+                        .or_else(|| pkg.build_mode.clone()),
+                    package_build_modes: self.options.build_modes.package_modes.clone(),
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()
                 };
@@ -2104,14 +2133,30 @@ impl WorkspaceRequest {
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
             verify_modules: true,
+            target_triple: self.options.build_targets.effective_llvm_triple(),
+            target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            build_mode: self
+                .options
+                .build_modes
+                .default_mode
+                .clone()
+                .or_else(|| self.release.then(|| "release".to_string()))
+                .or_else(|| pkg.build_mode.clone()),
+            package_build_modes: self.options.build_modes.package_modes.clone(),
             entry_fn: None,
             filter,
             list_only,
             include_dev_dependencies: true,
             ..FcuBuildOptions::default()
         };
-        test_path_fcu(effective_entry, &sysroot, &cache_dir, &test_out_dir, fcu_opts)
+        test_path_fcu(
+            effective_entry,
+            &sysroot,
+            &cache_dir,
+            &test_out_dir,
+            fcu_opts,
+        )
     }
 
     fn effective_opt_level(&self, pkg: &PackageManifest) -> Option<OptimizationLevel> {
@@ -2202,7 +2247,7 @@ impl RunRequest {
         .ok_or_else(|| {
             "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".to_string()
         })?;
-        let cache_dir = self.options.incremental.effective_cache_dir();
+        let cache_dir = self.options.incremental.acquire_cache_dir();
         let jobs = self.options.incremental.effective_jobs();
         let effective_opt = if self.explicit_opt_level {
             self.optimization
@@ -2221,7 +2266,17 @@ impl RunRequest {
             lto_mode: fcu_default_lto_mode(opt_level),
             jobs,
             verify_modules: true,
+            target_triple: self.options.build_targets.effective_llvm_triple(),
+            target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            build_mode: self
+                .options
+                .build_modes
+                .default_mode
+                .clone()
+                .or_else(|| self.release.then(|| "release".to_string()))
+                .or_else(|| pkg.build_mode.clone()),
+            package_build_modes: self.options.build_modes.package_modes.clone(),
             include_dev_dependencies: include_dev,
             ..FcuBuildOptions::default()
         };
@@ -2239,7 +2294,7 @@ impl RunRequest {
         .ok_or_else(|| {
             "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".to_string()
         })?;
-        let cache_dir = self.options.incremental.effective_cache_dir();
+        let cache_dir = self.options.incremental.acquire_cache_dir();
         let jobs = self.options.incremental.effective_jobs();
         let optimization = if self.explicit_opt_level {
             self.optimization
@@ -2261,7 +2316,16 @@ impl RunRequest {
             lto_mode: fcu_default_lto_mode(opt_level),
             jobs,
             verify_modules: true,
+            target_triple: self.options.build_targets.effective_llvm_triple(),
+            target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            build_mode: self
+                .options
+                .build_modes
+                .default_mode
+                .clone()
+                .or_else(|| self.release.then(|| "release".to_string())),
+            package_build_modes: self.options.build_modes.package_modes.clone(),
             ..FcuBuildOptions::default()
         };
         build_path_fcu(input, &sysroot, &cache_dir, &tmp_bin, fcu_opts)?;

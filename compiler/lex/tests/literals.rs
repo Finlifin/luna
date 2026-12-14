@@ -522,3 +522,27 @@ fn token_kind_symbol_names_round_trip_and_lex_as_identifiers() {
         );
     }
 }
+
+#[test]
+fn emoji_start_identifiers_are_rejected_per_lexical_spec() {
+    for src in ["🚀", "😀foo", "☀bar", "✂baz", "let 🚀 = 1;"] {
+        let (toks, _, errs) = lex::lex(src, BytePos(0));
+        assert!(
+            !errs.is_empty(),
+            "expected lex error for emoji-start identifier in `{src}`, got tokens: {toks:?}"
+        );
+        assert!(
+            !toks.iter().any(|t| {
+                t.kind == TokenKind::Id
+                    && src[t.from..t.to]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_alphabetic() && c != '_')
+            }),
+            "emoji must not lex as Id in `{src}`: {toks:?}"
+        );
+    }
+    // Alphabetic and underscore-prefixed identifiers remain valid.
+    assert_eq!(tokens("_helper"), vec![(TokenKind::Id, "_helper")]);
+    assert_eq!(tokens("alpha_1"), vec![(TokenKind::Id, "alpha_1")]);
+}

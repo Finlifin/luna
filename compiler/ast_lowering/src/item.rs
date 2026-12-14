@@ -40,10 +40,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// (or statement) inside the root module.
     pub fn lower_file_scope(&mut self, root_node: NodeIndex) {
         let Some((kind, span, children)) = self.ast.get_node(root_node) else {
-            unreachable!(
-                "expected FileScope as root node, but no such node index {:?}",
-                root_node
+            self.emit_malformed(
+                &format!("expected FileScope as root node, got invalid node index {root_node}"),
+                Span::default(),
             );
+            return;
         };
 
         if kind != NodeKind::FileScope {
@@ -122,7 +123,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     fn lower_top_level_node_inner(&mut self, node: NodeIndex) -> OwnerId {
         let Some((kind, span, children)) = self.ast.get_node(node) else {
-            unreachable!("invalid top-level node: no such node index {:?}", node);
+            let fallback_span = Span::default();
+            self.emit_malformed(
+                &format!("invalid top-level node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         match kind {
@@ -132,14 +138,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::FunctionTemplateDef => {
                 // Consume the marker at the function entry, before lowering
                 // its signature or body. Nested declarations do not inherit it.
+                let Some(&inner_node) = children.first() else {
+                    self.emit_malformed("malformed function template definition", span);
+                    return self.make_error_item(span);
+                };
                 let saved_template = std::mem::replace(&mut self.pending_function_template, true);
-                let owner = self.lower_top_level_node(children[0]);
+                let owner = self.lower_top_level_node(inner_node);
                 self.pending_function_template = saved_template;
-                let mut item = self
-                    .package
-                    .item(owner)
-                    .expect("lowered template item")
-                    .clone();
+                let Some(mut item) = self.package.item(owner).cloned() else {
+                    self.emit_malformed("lowered function template item missing", span);
+                    return owner;
+                };
                 match &mut item.kind {
                     ItemKind::Fn(signature, _) | ItemKind::FnDeclaration(signature) => {
                         if signature.modifiers.is_comptime {
@@ -153,7 +162,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     _ => self
                         .emit_malformed("function template requires a function declaration", span),
                 }
-                let mut info = self.package.owner(owner).expect("template owner").clone();
+                let Some(mut info) = self.package.owner(owner).cloned() else {
+                    self.emit_malformed("lowered function template owner missing", span);
+                    return owner;
+                };
                 info.node = OwnerNode::Item(self.arena.alloc_item(item));
                 self.package.insert_owner(owner, info);
                 self.package
@@ -422,26 +434,36 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::StaticDef => self.lower_static_def(node),
 
             NodeKind::Pub => {
-                if self.ast.get_node_kind(children[0]) == Some(NodeKind::ImplUse) {
+                let Some(&inner_node) = children.first() else {
+                    self.emit_malformed("missing declaration after `pub`", span);
+                    return self.make_error_item(span);
+                };
+                if self.ast.get_node_kind(inner_node) == Some(NodeKind::ImplUse) {
                     self.emit_malformed(
                         "visibility modifier is not allowed on `impl use`; mounted implementations follow their type or trait",
                         span,
                     );
-                    return self.lower_impl_use(children[0]);
+                    return self.lower_impl_use(inner_node);
                 }
-                let owner = self.lower_top_level_node(children[0]);
+                let owner = self.lower_top_level_node(inner_node);
                 self.package.mark_public(owner);
                 owner
             }
             NodeKind::Private => {
-                if self.ast.get_node_kind(children[0]) == Some(NodeKind::ImplUse) {
+                let Some(&inner_node) = children.first() else {
+                    self.emit_malformed("missing declaration after `private`", span);
+                    return self.make_error_item(span);
+                };
+                if self.ast.get_node_kind(inner_node) == Some(NodeKind::ImplUse) {
                     self.emit_malformed(
                         "visibility modifier is not allowed on `impl use`; mounted implementations follow their type or trait",
                         span,
                     );
-                    return self.lower_impl_use(children[0]);
+                    return self.lower_impl_use(inner_node);
                 }
-                self.lower_top_level_node(children[0])
+                let owner = self.lower_top_level_node(inner_node);
+                self.package.mark_private(owner);
+                owner
             }
 
             other => {
@@ -518,7 +540,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         for node in nodes {
                             let mut segments = Vec::new();
                             let kind = walk(ctx, node, &mut segments);
-                            let span = ctx.ast.get_span(node).unwrap();
+                            let span = ctx.ast.get_span(node).unwrap_or_default();
                             paths.push(UsePath {
                                 path: hir::common::Path {
                                     anchor: hir::common::PathAnchor::Local,
@@ -553,9 +575,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_use_statement(&mut self, node: NodeIndex) -> OwnerId {
-        let span = self.ast.get_span(node).unwrap();
+        let span = self.ast.get_span(node).unwrap_or_default();
         let owner_id = self.package.alloc_owner_id();
-        let use_path = self.lower_use_path_node(self.ast.get_children(node)[0], span);
+        let Some(&path_node) = self.ast.get_children(node).first() else {
+            self.emit_malformed("malformed `use` statement", span);
+            return self.make_error_item(span);
+        };
+        let use_path = self.lower_use_path_node(path_node, span);
         let item = self.arena.alloc_item(Item {
             owner_id,
             ident: Ident::new(Symbol::intern("<use>"), span),
@@ -573,9 +599,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_impl_use(&mut self, node: NodeIndex) -> OwnerId {
-        let span = self.ast.get_span(node).unwrap();
+        let span = self.ast.get_span(node).unwrap_or_default();
         let owner_id = self.package.alloc_owner_id();
-        let use_path = self.lower_use_path_node(self.ast.get_children(node)[0], span);
+        let Some(&path_node) = self.ast.get_children(node).first() else {
+            self.emit_malformed("malformed `impl use` statement", span);
+            return self.make_error_item(span);
+        };
+        let use_path = self.lower_use_path_node(path_node, span);
         let mut expanded = Vec::new();
         fn collect<'h, 'a, 'r: 'a>(
             ctx: &mut LoweringContext<'h, 'a, 'r>,
@@ -715,8 +745,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_test_template_instance(&mut self, node: NodeIndex) -> OwnerId {
-        let span = self.ast.get_span(node).unwrap();
+        let span = self.ast.get_span(node).unwrap_or_default();
         let children = self.ast.get_children(node);
+        if children.len() < 3 {
+            self.emit_malformed("malformed test template instance", span);
+            return self.make_error_item(span);
+        }
         let owner_id = self.package.alloc_owner_id();
         let previous_owner = self.current_owner;
         self.current_owner = owner_id;
@@ -824,7 +858,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         effect: Option<EffectModifiers>,
     ) -> OwnerId {
         let Some((kind, span, children)) = self.ast.get_node(node) else {
-            unreachable!("invalid function node or no such node index {:?}", node);
+            let fallback_span = Span::default();
+            self.emit_malformed(
+                &format!("invalid function node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -1232,10 +1271,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     ///   (id, type_params, return_type, clauses, body)
     fn lower_normal_form_head_def(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::NormalFormHeadDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!(
-                "not a valid normal form def node or no such node index {:?}",
-                node
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid normal form head node index {node}"),
+                fallback_span,
             );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -1342,10 +1383,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// Lower `StructDef`: a, N, b  (id, clauses, body)
     fn lower_struct_def(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::StructDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!(
-                "not a valid struct def node or no such node index {:?}",
-                node
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid struct definition node index {node}"),
+                fallback_span,
             );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -1540,6 +1583,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         fields.push(field);
                     }
                 }
+                Some(NodeKind::Pub | NodeKind::Private)
+                    if self.ast.get_children(elem).first().is_some_and(|inner| {
+                        self.ast.get_node_kind(*inner) == Some(NodeKind::StructField)
+                    }) =>
+                {
+                    if let Some(field) = self.lower_struct_field(elem) {
+                        fields.push(field);
+                    }
+                }
                 Some(
                     NodeKind::Function
                     | NodeKind::CaseDef
@@ -1631,7 +1683,16 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         }
                         cursor = parts[1];
                     }
-                    if self.ast.get_node_kind(cursor) == Some(NodeKind::StructField) {
+                    let is_struct_field_target = match self.ast.get_node_kind(cursor) {
+                        Some(NodeKind::StructField) => true,
+                        Some(NodeKind::Pub | NodeKind::Private) => {
+                            self.ast.get_children(cursor).first().is_some_and(|inner| {
+                                self.ast.get_node_kind(*inner) == Some(NodeKind::StructField)
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_struct_field_target {
                         self.package.pending_semantics.push((
                             span,
                             if has_set_true {
@@ -1667,7 +1728,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 _ => {
                     self.package.pending_semantics.push((
                         self.ast.get_span(elem).unwrap_or_default(),
-                        "unsupported struct body entry or field visibility".into(),
+                        "unsupported struct body entry".into(),
                     ));
                 }
             }
@@ -1676,7 +1737,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         (fields, nested_items)
     }
 
-    /// Lower a single struct field: `id : type (= default)?`
+    /// Lower a single struct field: `(pub | private)? id : type (= default)?`
     fn lower_struct_field(&mut self, node: NodeIndex) -> Option<FieldDef<'hir>> {
         let (target, attributes) = self.peel_member_attributes(node);
         if target != node {
@@ -1685,16 +1746,28 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 "struct field attribute".into(),
             ));
         }
-        let node = target;
-        let Some((NodeKind::StructField, span, children)) = self.ast.get_node(node) else {
-            unreachable!(
-                "not a valid struct field node or no such node index {:?}",
-                node
+        let (visibility, field_node) = match self.ast.get_node(target) {
+            Some((NodeKind::Pub, _, vis_children)) => (
+                hir::Visibility::Public,
+                vis_children.first().copied().unwrap_or(0),
+            ),
+            Some((NodeKind::Private, _, vis_children)) => (
+                hir::Visibility::Private,
+                vis_children.first().copied().unwrap_or(0),
+            ),
+            _ => (hir::Visibility::Package, target),
+        };
+        let (field_node, inner_attributes) = self.peel_member_attributes(field_node);
+        let Some((NodeKind::StructField, span, children)) = self.ast.get_node(field_node) else {
+            self.emit_invalid_struct_field(
+                &format!("expected struct field node, got index {field_node}"),
+                self.ast.get_span(node).unwrap_or_default(),
             );
+            return None;
         };
 
         // StructField: a, b, c  (id, type, default)
-        if children.is_empty() {
+        if children.len() < 3 {
             self.emit_invalid_struct_field("missing children", span);
             return None;
         }
@@ -1721,7 +1794,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             default,
             span,
         };
-        for expression in attributes.into_iter().rev() {
+        self.package.set_field_visibility(field.hir_id, visibility);
+        for expression in inner_attributes
+            .into_iter()
+            .rev()
+            .chain(attributes.into_iter().rev())
+        {
             let value = self.lower_expr(ExprContext::Attribute, expression);
             let value = self.arena.alloc_expr(value);
             self.package
@@ -1741,7 +1819,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// Lower `EnumDef`: a, N, b  (id, clauses, body)
     fn lower_effect_group(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::EffectEnumDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!("not a valid enum def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid effect group node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -1806,7 +1889,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     fn lower_enum_def(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::EnumDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!("not a valid enum def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid enum definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -2065,7 +2153,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
         let node = target;
         let Some((kind, span, children)) = self.ast.get_node(node) else {
-            unreachable!("invalid enum variant node: no such node index {:?}", node);
+            self.emit_malformed(
+                &format!("invalid enum variant node index {node}"),
+                Span::default(),
+            );
+            return None;
         };
 
         let variant = match kind {
@@ -2174,10 +2266,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// Lower `TraitDef`: a, b, N, c  (id, super_trait, clauses, body)
     fn lower_trait_def(&mut self, node: NodeIndex, comptime_only: bool) -> OwnerId {
         let Some((NodeKind::TraitDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!(
-                "not a valid trait def node or no such node index {:?}",
-                node
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid trait definition node index {node}"),
+                fallback_span,
             );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -2338,7 +2432,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let Some((kind @ (NodeKind::ImplDef | NodeKind::NamedImplDef), span, children)) =
             self.ast.get_node(node)
         else {
-            unreachable!("invalid impl def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid impl definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let (explicit_name, type_node, clauses_multi, body_node) = if kind == NodeKind::NamedImplDef
@@ -2418,10 +2517,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let Some((kind @ (NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef), span, children)) =
             self.ast.get_node(node)
         else {
-            unreachable!(
-                "invalid impl trait def node or no such node index {:?}",
-                node
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid impl trait definition node index {node}"),
+                fallback_span,
             );
+            return self.make_error_item(fallback_span);
         };
 
         let (explicit_name, trait_node, type_node, clauses_multi, body_node) =
@@ -2518,7 +2619,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         node: NodeIndex,
         phase: ImplementationPhase,
     ) -> OwnerId {
-        let (kind, span, children) = self.ast.get_node(node).expect("derive node");
+        let Some((kind, span, children)) = self.ast.get_node(node) else {
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(&format!("invalid derive node index {node}"), fallback_span);
+            return self.make_error_item(fallback_span);
+        };
         let (explicit_name, trait_nodes, type_node, clauses_node): (
             Option<Ident>,
             Vec<NodeIndex>,
@@ -2605,7 +2710,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     fn lower_associated(&mut self, node: NodeIndex) -> OwnerId {
-        let (_, span, children) = self.ast.get_node(node).unwrap();
+        let Some((_, span, children)) = self.ast.get_node(node) else {
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid associated declaration node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
+        };
         let owner_id = self.package.alloc_owner_id();
         let previous_owner = self.current_owner;
         let previous_scope = self.file_scope;
@@ -2684,7 +2796,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let Some((kind @ (NodeKind::TypealiasDef | NodeKind::NewtypeDef), span, children)) =
             self.ast.get_node(node)
         else {
-            unreachable!("invalid type alias node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid typealias/newtype node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -2745,7 +2862,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     /// Lower `ModuleDef`: a, b  (id, body)
     fn lower_module_def(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::ModuleDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!("invalid module def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid module definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -2830,10 +2952,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
         let node = target;
         let Some((kind, span, children)) = self.ast.get_node(node) else {
-            unreachable!(
-                "invalid function parameter node: no such node index {:?}",
-                node
+            self.emit_malformed(
+                &format!("invalid function parameter node index {node}"),
+                Span::default(),
             );
+            return None;
         };
 
         let parameter = match kind {
@@ -3089,7 +3212,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let Some((NodeKind::ConstDef | NodeKind::ConstDecl, span, children)) =
             self.ast.get_node(node)
         else {
-            unreachable!("invalid const def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid const definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];
@@ -3142,7 +3270,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     fn lower_static_def(&mut self, node: NodeIndex) -> OwnerId {
         let Some((NodeKind::StaticDef, span, children)) = self.ast.get_node(node) else {
-            unreachable!("invalid static def node or no such node index {:?}", node);
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid static definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
         };
 
         let id_node = children[0];

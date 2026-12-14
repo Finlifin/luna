@@ -744,3 +744,54 @@ fn builtin_str_raw_aligned_skips_first_blank_line_dedents_and_keeps_closing_newl
     assert_eq!(err_gen.kind, MacroErrorKind::HandlerExecutionError);
     assert_eq!(err_gen.kind.error_code(), 3015);
 }
+
+#[test]
+fn mode4_raw_balanced_braces_ignore_braces_inside_strings_chars_and_comments() {
+    use macro_expander::raw_source::scan_static_raw_macro_delimiter;
+    use rustc_span::BytePos;
+
+    let cases = [
+        (r#"{ "unbalanced }" }"#, r#" "unbalanced }" "#),
+        (
+            r#"{ "escaped \" } still string" + "{" }"#,
+            r#" "escaped \" } still string" + "{" "#,
+        ),
+        (r#"{ '}' + '{' }"#, r#" '}' + '{' "#),
+        (
+            "{\n    -- line comment with } and {\n    ok\n}",
+            "\n    -- line comment with } and {\n    ok\n",
+        ),
+        (
+            "{ {- block comment with } and {- nested } -} -} body }",
+            " {- block comment with } and {- nested } -} -} body ",
+        ),
+    ];
+    for (input, expected_body) in cases {
+        let span = scan_static_raw_macro_delimiter(input, 0, BytePos(0))
+            .unwrap_or_else(|e| panic!("failed to scan `{input}`: {e:?}"));
+        assert_eq!(
+            &input[span.content_start..span.content_end],
+            expected_body,
+            "mismatch for `{input}`"
+        );
+        assert_eq!(span.close_end, input.len(), "premature close for `{input}`");
+    }
+
+    // End-to-end Mode 4 built-in `@builtin.str.raw` with unbalanced `}` inside string & comments.
+    let src = r#"
+const A = @builtin.str.raw { "unbalanced }" };
+const B = @builtin.str.raw {
+    -- comment with }
+    {- nested {- } -} comment -}
+    value
+};
+"#;
+    let expanded = run_expand_builtins(src).unwrap();
+    assert!(expanded.expanded);
+    let str_tokens: Vec<_> = expanded
+        .tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Str)
+        .collect();
+    assert_eq!(str_tokens.len(), 2);
+}

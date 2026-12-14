@@ -699,9 +699,9 @@ impl DagBuilder {
         }
     }
 
-    /// Charge one specialization step against `budget`.
-    pub fn charge_step(&mut self) -> Result<(), CompileError> {
-        self.steps_used = self.steps_used.saturating_add(1);
+    /// Charge `n` specialization/row-expansion work units against `budget`.
+    pub fn charge_steps(&mut self, n: usize) -> Result<(), CompileError> {
+        self.steps_used = self.steps_used.saturating_add(n);
         if self.steps_used > self.budget.max_steps {
             return Err(CompileError::BudgetExceeded {
                 steps_used: self.steps_used,
@@ -710,6 +710,11 @@ impl DagBuilder {
             });
         }
         Ok(())
+    }
+
+    /// Charge one specialization step against `budget`.
+    pub fn charge_step(&mut self) -> Result<(), CompileError> {
+        self.charge_steps(1)
     }
 
     /// Current step counter.

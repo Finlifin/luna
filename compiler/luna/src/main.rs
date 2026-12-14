@@ -323,9 +323,15 @@ fn resolve_bare_sysroot(options: &cli::Options) -> Result<PathBuf, String> {
 
 fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
-    let cache_dir = options.incremental.effective_cache_dir();
+    let cache_dir = options.incremental.acquire_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let target = options.build_targets.effective_fcu_target();
+    let build_ctx = luna::fcu_driver::FlimgBuildContext::from_cli(
+        &options.build_modes,
+        &options.build_targets,
+        fcu_iir::OptimizationLevel::O0,
+        &options.debug,
+    );
     let _materialized = if !options.overlays.is_empty() {
         Some(luna::agent::overlay::materialize_overlay_workspace(
             &options.input,
@@ -338,12 +344,13 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
         .as_ref()
         .map(|m| m.effective_entry.as_path())
         .unwrap_or(options.input.as_path());
-    let report = luna::fcu_driver::check_path_fcu_for_target(
+    let report = luna::fcu_driver::check_path_fcu_with_context(
         effective_entry,
         &sysroot,
         &cache_dir,
         jobs,
         Some(&target),
+        &build_ctx,
     )?;
     if options.output_options.format != OutputFormat::Text {
         let rendered = render_check_report(&report, &options.output_options);
@@ -401,7 +408,7 @@ fn run_fcu_build(
     protocols: Option<(String, String)>,
 ) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
-    let cache_dir = options.incremental.effective_cache_dir();
+    let cache_dir = options.incremental.acquire_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let opt_level = fcu_opt_level(optimization);
     let explicit_entry = (entry != "main").then(|| entry.to_string());
@@ -419,6 +426,8 @@ fn run_fcu_build(
             target_triple: options.build_targets.effective_llvm_triple(),
             target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
+            build_mode: options.build_modes.default_mode.clone(),
+            package_build_modes: options.build_modes.package_modes.clone(),
             entry_fn: explicit_entry,
             copy_protocol,
             drop_protocol,
@@ -482,6 +491,8 @@ fn run_fcu_build(
             target_triple: options.build_targets.effective_llvm_triple(),
             target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
+            build_mode: options.build_modes.default_mode.clone(),
+            package_build_modes: options.build_modes.package_modes.clone(),
             entry_fn: explicit_entry,
             copy_protocol,
             drop_protocol,
@@ -514,6 +525,8 @@ fn run_fcu_build(
         target_triple: options.build_targets.effective_llvm_triple(),
         target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
+        build_mode: options.build_modes.default_mode.clone(),
+        package_build_modes: options.build_modes.package_modes.clone(),
         entry_fn: Some(entry.to_string()),
         copy_protocol,
         drop_protocol,
@@ -531,7 +544,7 @@ fn run_fcu_test(
     protocols: Option<(String, String)>,
 ) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
-    let cache_dir = options.incremental.effective_cache_dir();
+    let cache_dir = options.incremental.acquire_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let (copy_protocol, drop_protocol) = protocols
         .map(|(c, d)| (Some(c), Some(d)))
@@ -552,6 +565,8 @@ fn run_fcu_test(
         target_triple: options.build_targets.effective_llvm_triple(),
         target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
+        build_mode: options.build_modes.default_mode.clone(),
+        package_build_modes: options.build_modes.package_modes.clone(),
         entry_fn: None,
         filter,
         list_only,
@@ -650,9 +665,14 @@ fn run_query(cmd: QueryCommand) -> Result<(), String> {
             sysroot,
             overlays,
         } => {
-            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
-                .ok()
-                .flatten();
+            let sr = resolve_sysroot(
+                sysroot.as_deref(),
+                false,
+                SysrootContext::Package,
+                Some(&root),
+            )
+            .ok()
+            .flatten();
             let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
             let guard = overlays.apply_to_analyzer(&mut analyzer);
             let res = query_symbol(&mut analyzer, &root, &pattern, max_results);
@@ -672,10 +692,18 @@ fn run_query(cmd: QueryCommand) -> Result<(), String> {
             overlays,
         } => {
             let (file, line, col) = parse_file_line_col_cli(&target)?;
-            let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
-                .ok()
-                .flatten();
+            let root = file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let sr = resolve_sysroot(
+                sysroot.as_deref(),
+                false,
+                SysrootContext::Package,
+                Some(&root),
+            )
+            .ok()
+            .flatten();
             let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
             let json = query_def(&mut analyzer, &file, line, col, &overlays)?;
             let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
@@ -693,9 +721,14 @@ fn run_query(cmd: QueryCommand) -> Result<(), String> {
             sysroot,
             overlays,
         } => {
-            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
-                .ok()
-                .flatten();
+            let sr = resolve_sysroot(
+                sysroot.as_deref(),
+                false,
+                SysrootContext::Package,
+                Some(&root),
+            )
+            .ok()
+            .flatten();
             let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
             let json = query_refs(&mut analyzer, &root, &target, max_results, &overlays)?;
             let text = if format == OutputFormat::Json || format == OutputFormat::Jsonl {
@@ -714,9 +747,14 @@ fn run_query(cmd: QueryCommand) -> Result<(), String> {
             cache_dir,
             overlays,
         } => {
-            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
-                .ok()
-                .flatten();
+            let sr = resolve_sysroot(
+                sysroot.as_deref(),
+                false,
+                SysrootContext::Package,
+                Some(&root),
+            )
+            .ok()
+            .flatten();
             let cd = default_cache_dir(cache_dir.as_deref());
             let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
             let json = query_impls(
@@ -743,10 +781,18 @@ fn run_query(cmd: QueryCommand) -> Result<(), String> {
             overlays,
         } => {
             let (file, line, col) = parse_file_line_col_cli(&target)?;
-            let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            let sr = resolve_sysroot(sysroot.as_deref(), false, SysrootContext::Package, Some(&root))
-                .ok()
-                .flatten();
+            let root = file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let sr = resolve_sysroot(
+                sysroot.as_deref(),
+                false,
+                SysrootContext::Package,
+                Some(&root),
+            )
+            .ok()
+            .flatten();
             let cd = default_cache_dir(cache_dir.as_deref());
             let mut analyzer = create_oneshot_analyzer(&root, sr.as_deref());
             let json = query_type(
@@ -849,7 +895,10 @@ fn run_refactor_rename(
     overlays: &luna::agent::overlay::FileOverlays,
 ) -> Result<(), String> {
     let (file, line, col) = parse_file_line_col_cli(target)?;
-    let root = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let root = file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let sr = resolve_sysroot(sysroot, false, SysrootContext::Package, Some(&root))
         .ok()
         .flatten();

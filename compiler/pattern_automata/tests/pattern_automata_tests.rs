@@ -2190,3 +2190,62 @@ fn patterns_overlap_checks_exact_structural_and_case_intersections() {
     assert!(!patterns_overlap(&TypeDesc::Any, &case_1_pos, &case_1_neg, budget).unwrap());
     assert!(patterns_overlap(&TypeDesc::Any, &case_1_pos, &case_2, budget).unwrap());
 }
+
+#[test]
+fn compile_arms_and_patterns_overlap_emit_structured_budget_exceeded_diagnostic() {
+    // Tiny budget forces `BudgetExceeded` on a multi-arm tuple match and on overlap checking.
+    let ty = TypeDesc::Tuple(vec![TypeDesc::Bool, TypeDesc::Bool, TypeDesc::Bool]);
+    let arms = vec![
+        MatchArm::new(
+            0,
+            Pattern::Tuple(vec![Pattern::Bool(true), Pattern::Wild, Pattern::Wild]),
+            false,
+        )
+        .unwrap(),
+        MatchArm::new(
+            1,
+            Pattern::Tuple(vec![Pattern::Wild, Pattern::Bool(true), Pattern::Wild]),
+            false,
+        )
+        .unwrap(),
+        MatchArm::new(
+            2,
+            Pattern::Tuple(vec![Pattern::Wild, Pattern::Wild, Pattern::Bool(true)]),
+            false,
+        )
+        .unwrap(),
+    ];
+    let tiny = CompileBudget {
+        max_steps: 2,
+        max_nodes: 2,
+        max_witnesses: 4,
+    };
+    let err = pattern_automata::compile_arms(ty.clone(), arms.clone(), tiny)
+        .expect_err("expected BudgetExceeded error instead of silent skip");
+    assert!(
+        err.is_budget_exceeded(),
+        "expected BudgetExceeded, got {err}"
+    );
+    let sexpr = err.to_string();
+    assert!(
+        sexpr.starts_with("(compile-error budget-exceeded "),
+        "{sexpr}"
+    );
+    let msg = err.diagnostic_message();
+    assert!(msg.contains("budget exceeded"), "{msg}");
+    assert!(msg.contains("exhaustiveness"), "{msg}");
+
+    let overlap_err = patterns_overlap(
+        &ty,
+        &arms[0].pattern,
+        &arms[1].pattern,
+        CompileBudget {
+            max_steps: 1,
+            max_nodes: 1,
+            max_witnesses: 1,
+        },
+    )
+    .expect_err("expected BudgetExceeded from patterns_overlap");
+    assert!(overlap_err.is_budget_exceeded());
+    assert!(overlap_err.diagnostic_message().contains("budget exceeded"));
+}

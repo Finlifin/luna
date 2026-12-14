@@ -2,20 +2,15 @@ use super::error::{LexError, LexResult};
 use super::token::{Index, OpPostfix, Token, TokenKind};
 use rustc_span::BytePos;
 
-/// Check if a character can be the start of an identifier
+/// Check if a character can be the start of an identifier.
+/// Per `docs/basics/lexical.md`, identifiers start with a letter or `_` (never emoji/symbols).
 fn is_identifier_start(c: char) -> bool {
-    c.is_alphabetic()
-        || c == '_'
-        || matches!(
-            c,
-            // Unicode symbols and emoji
-            '\u{1F000}'..='\u{1F9FF}' | '\u{2600}'..='\u{26FF}' | '\u{2700}'..='\u{27BF}'
-        )
+    c.is_alphabetic() || c == '_'
 }
 
-/// Check if a character can be a continuation of an identifier
+/// Check if a character can be a continuation of an identifier.
 fn is_identifier_continue(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || is_identifier_start(c)
+    c.is_alphanumeric() || c == '_'
 }
 
 pub struct Lexer<'a> {

@@ -868,9 +868,23 @@ impl Parser<'_> {
         })
     }
 
-    // id: type_expr (= default_value_expr)?
+    // (pub | private)? id: type_expr (= default_value_expr)?
     fn try_struct_field(&mut self) -> ParseResult {
-        self.scoped_with_expected_prefix(&[TokenKind::Id, TokenKind::Colon], |p| {
+        let vis_kind = if self.peek(&[TokenKind::Pub, TokenKind::Id, TokenKind::Colon]) {
+            Some(NodeKind::Pub)
+        } else if self.peek(&[TokenKind::Private, TokenKind::Id, TokenKind::Colon]) {
+            Some(NodeKind::Private)
+        } else if self.peek(&[TokenKind::Id, TokenKind::Colon]) {
+            None
+        } else {
+            return Ok(0);
+        };
+        self.scoped(|p| {
+            let vis_start = p.next_token_span().lo();
+            if vis_kind.is_some() {
+                p.eat_tokens(1);
+            }
+            let field_start = p.next_token_span().lo();
             let id = p.try_id()?;
 
             if !p.eat_token(TokenKind::Colon) {
@@ -904,11 +918,24 @@ impl Parser<'_> {
                 0
             };
 
-            Ok(NodeBuilder::new(NodeKind::StructField, p.current_span())
-                .add_single_child(id)
-                .add_single_child(ty)
-                .add_single_child(default_value)
-                .build(&mut p.ast))
+            let end_hi = p.current_span().hi();
+            let field = NodeBuilder::new(
+                NodeKind::StructField,
+                rustc_span::Span::new(field_start, end_hi),
+            )
+            .add_single_child(id)
+            .add_single_child(ty)
+            .add_single_child(default_value)
+            .build(&mut p.ast);
+            if let Some(vis) = vis_kind {
+                Ok(
+                    NodeBuilder::new(vis, rustc_span::Span::new(vis_start, end_hi))
+                        .add_single_child(field)
+                        .build(&mut p.ast),
+                )
+            } else {
+                Ok(field)
+            }
         })
     }
 

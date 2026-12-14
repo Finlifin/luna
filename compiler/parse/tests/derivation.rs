@@ -179,3 +179,69 @@ fn multi_trait_derive_parses_traits_trailing_comma_and_per_trait_strategies() {
     assert!(declaration("derive for Record;").is_err());
     assert!(declaration("derive Copy, , Clone for Record;").is_err());
 }
+
+#[test]
+fn reserved_and_contextual_keywords_escape_in_member_and_path_positions() {
+    let keywords = [
+        "static", "inline", "case", "catch", "atomic", "spec", "verified", "ghost", "move",
+        "opaque", "opens", "extend", "axiom", "lemma", "Fn",
+    ];
+    for kw in keywords {
+        // Qualified member projection and attribute path.
+        let proj = format!("attrs.mem.{kw}");
+        let (ast, root) = declaration(&proj).unwrap_or_else(|e| panic!("{proj}: {e}"));
+        assert_eq!(ast.get_node_kind(root), Some(NodeKind::ExprStatement));
+        let proj_node = ast.get_children(root)[0];
+        assert_eq!(ast.get_node_kind(proj_node), Some(NodeKind::Projection));
+        let member_node = ast.get_children(proj_node)[1];
+        assert_eq!(
+            ast.decode_id_symbol(member_node),
+            Some(lex::Symbol::intern(kw)),
+            "member symbol must preserve `{kw}`"
+        );
+
+        // Qualified import path + grouped import with alias.
+        for use_stmt in [
+            format!("use attrs.mem.{kw} as aliased_member"),
+            format!("use attrs.mem.{{{kw} as aliased_member}}"),
+            format!("pub use attrs.mem.{kw} as pub_aliased"),
+        ] {
+            declaration(&use_stmt).unwrap_or_else(|e| panic!("{use_stmt}: {e}"));
+        }
+
+        // Ordinary alias/binding target remains rejected for reserved/keyword spellings.
+        let bad_alias = format!("use attrs.mem.{kw} as {kw}");
+        assert!(
+            declaration(&bad_alias).is_err(),
+            "keyword `{kw}` must remain rejected as import alias: {bad_alias}"
+        );
+    }
+}
+
+#[test]
+fn struct_fields_accept_pub_and_private_visibility_modifiers() {
+    let src = r#"
+        struct Encapsulated {
+            pub visible: i32,
+            private secret: i32 = 1,
+            package_local: i32,
+        }
+    "#;
+    let (ast, root) = declaration(src).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ast.get_node_kind(root), Some(NodeKind::StructDef));
+    let block = ast.get_children(root)[2];
+    let elems_node = ast.get_children(block)[0];
+    let elems = ast.get_multi_child_slice(elems_node).unwrap();
+    assert_eq!(elems.len(), 3);
+    assert_eq!(ast.get_node_kind(elems[0]), Some(NodeKind::Pub));
+    assert_eq!(
+        ast.get_node_kind(ast.get_children(elems[0])[0]),
+        Some(NodeKind::StructField)
+    );
+    assert_eq!(ast.get_node_kind(elems[1]), Some(NodeKind::Private));
+    assert_eq!(
+        ast.get_node_kind(ast.get_children(elems[1])[0]),
+        Some(NodeKind::StructField)
+    );
+    assert_eq!(ast.get_node_kind(elems[2]), Some(NodeKind::StructField));
+}

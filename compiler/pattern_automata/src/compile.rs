@@ -417,7 +417,7 @@ impl Compiler {
         cols: Vec<Column>,
         mut rows: Vec<Row>,
     ) -> Result<NodeId, CompileError> {
-        self.builder.charge_step()?;
+        self.builder.charge_steps(rows.len().max(1))?;
 
         if rows.is_empty() {
             // An uninhabited column (such as a zero-variant closed enum or product containing one)
@@ -524,7 +524,7 @@ impl Compiler {
                 ColPattern::BitSlice(_) => false,
             })
         {
-            let expanded = expand_or_at_col(&cols, rows, col_idx);
+            let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
             if let Some((case_id, is_predicate, payload_ty)) =
                 expanded.iter().find_map(|row| match &row.pats[col_idx] {
                     ColPattern::Pattern(Pattern::Case {
@@ -595,7 +595,7 @@ impl Compiler {
         place: &Place,
         elem_tys: &[TypeDesc],
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
         let new_cols: Vec<Column> = elem_tys
             .iter()
             .enumerate()
@@ -637,7 +637,7 @@ impl Compiler {
         place: &Place,
         field_tys: &BTreeMap<String, TypeDesc>,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
         let field_names: Vec<String> = field_tys.keys().cloned().collect();
         let new_cols: Vec<Column> = field_tys
             .iter()
@@ -681,7 +681,7 @@ impl Compiler {
         col_idx: usize,
         place: Place,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
         cols.remove(col_idx);
 
         let mut false_rows = Vec::new();
@@ -721,7 +721,7 @@ impl Compiler {
         place: Place,
         inner_ty: TypeDesc,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
 
         let mut null_cols = cols.clone();
         null_cols.remove(col_idx);
@@ -781,7 +781,7 @@ impl Compiler {
         place: Place,
         row_ty: &ErrorRowType,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
 
         let mut all_tags: BTreeMap<ErrorTag, TypeDesc> = row_ty.error_tags.clone();
         for row in &expanded {
@@ -907,7 +907,7 @@ impl Compiler {
         place: Place,
         enum_ty: &EnumType,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
 
         let mut all_variants: BTreeMap<VariantTag, VariantPayloadType> = enum_ty
             .variants
@@ -1059,7 +1059,7 @@ impl Compiler {
         place: Place,
         int_ty: IntType,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col_for_intervals(&cols, rows, col_idx);
+        let expanded = expand_or_at_col_for_intervals(&cols, rows, col_idx, &mut self.builder)?;
         cols.remove(col_idx);
         let domain = IntInterval::domain_for(int_ty);
 
@@ -1127,7 +1127,7 @@ impl Compiler {
         col_idx: usize,
         place: Place,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col_for_intervals(&cols, rows, col_idx);
+        let expanded = expand_or_at_col_for_intervals(&cols, rows, col_idx, &mut self.builder)?;
         cols.remove(col_idx);
 
         let mut row_specs: Vec<(Row, Option<Vec<CharInterval>>)> =
@@ -1195,7 +1195,7 @@ impl Compiler {
     ) -> Result<NodeId, CompileError> {
         // Expand top-level `Or` and peel outer `Bind`s before normalizing list patterns so
         // alternatives like `([1] as xs) or ([2] as xs)` preserve bindings across branches.
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
 
         let mut normalized_rows = Vec::with_capacity(expanded.len());
         for row in expanded {
@@ -1350,7 +1350,7 @@ impl Compiler {
         place: Place,
         elem_ty: TypeDesc,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
 
         let mut normalized_rows = Vec::with_capacity(expanded.len());
         for row in expanded {
@@ -1443,7 +1443,7 @@ impl Compiler {
         place: Place,
         width: u32,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
         let mut bit_rows = Vec::with_capacity(expanded.len());
 
         for row in &expanded {
@@ -1650,7 +1650,7 @@ impl Compiler {
         rows: Vec<Row>,
         col_idx: usize,
     ) -> Result<NodeId, CompileError> {
-        let expanded = expand_or_at_col(&cols, rows, col_idx);
+        let expanded = expand_or_at_col(&cols, rows, col_idx, &mut self.builder)?;
         cols.remove(col_idx);
         let mut next_rows = Vec::with_capacity(expanded.len());
         for mut row in expanded {
@@ -1772,7 +1772,12 @@ fn prune_subsumed_rows(rows: &mut Vec<Row>) {
     *rows = keep;
 }
 
-fn expand_or_at_col(cols: &[Column], rows: Vec<Row>, col_idx: usize) -> Vec<Row> {
+fn expand_or_at_col(
+    cols: &[Column],
+    rows: Vec<Row>,
+    col_idx: usize,
+    builder: &mut DagBuilder,
+) -> Result<Vec<Row>, CompileError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut stack = vec![row];
@@ -1782,6 +1787,7 @@ fn expand_or_at_col(cols: &[Column], rows: Vec<Row>, col_idx: usize) -> Vec<Row>
                 simplify_trivial_or_in_place(pat);
             }
             if let ColPattern::Pattern(Pattern::Or(alts)) = cur.pats[col_idx].clone() {
+                builder.charge_steps(alts.len().max(1))?;
                 for alt in alts.into_iter().rev() {
                     let mut cloned = cur.clone();
                     cloned.pats[col_idx] = ColPattern::Pattern(alt);
@@ -1792,13 +1798,18 @@ fn expand_or_at_col(cols: &[Column], rows: Vec<Row>, col_idx: usize) -> Vec<Row>
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Variant of `expand_or_at_col` for integer/char intervals: when an `Or` branch is a pure
 /// interval/literal with no inner `Bind`s, keep the `Or` intact on the single row so
 /// interval extraction handles `(1 or 2 or 3)` without row duplication.
-fn expand_or_at_col_for_intervals(cols: &[Column], rows: Vec<Row>, col_idx: usize) -> Vec<Row> {
+fn expand_or_at_col_for_intervals(
+    cols: &[Column],
+    rows: Vec<Row>,
+    col_idx: usize,
+    builder: &mut DagBuilder,
+) -> Result<Vec<Row>, CompileError> {
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         if let ColPattern::Pattern(pat) = &mut row.pats[col_idx] {
@@ -1808,12 +1819,12 @@ fn expand_or_at_col_for_intervals(cols: &[Column], rows: Vec<Row>, col_idx: usiz
         if let ColPattern::Pattern(pat) = &row.pats[col_idx]
             && pattern_has_nested_bindings(pat)
         {
-            out.extend(expand_or_at_col(cols, vec![row], col_idx));
+            out.extend(expand_or_at_col(cols, vec![row], col_idx, builder)?);
         } else {
             out.push(row);
         }
     }
-    out
+    Ok(out)
 }
 
 fn pattern_has_nested_bindings(pat: &Pattern) -> bool {
@@ -3381,13 +3392,20 @@ fn normalize_list_pattern_branches(pat: &Pattern) -> Result<Vec<Pattern>, Compil
     };
     let mut normalized = Vec::new();
     normalize_list_row(row, 0, &Place::root(), &mut normalized)?;
-    Ok(normalized
+    normalized
         .into_iter()
-        .map(|entry| match entry.row.pats.into_iter().next().unwrap() {
-            ColPattern::Pattern(p) => p,
-            ColPattern::BitSlice(_) => unreachable!(),
+        .map(|entry| match entry.row.pats.into_iter().next() {
+            Some(ColPattern::Pattern(p)) => Ok(p),
+            Some(ColPattern::BitSlice(_)) => Err(CompileError::TypeMismatch {
+                expected: "list pattern".to_string(),
+                found: "bit-slice column".to_string(),
+            }),
+            None => Err(CompileError::TypeMismatch {
+                expected: "list pattern".to_string(),
+                found: "empty normalized pattern row".to_string(),
+            }),
         })
-        .collect())
+        .collect()
 }
 
 fn intersect_list_patterns(

@@ -48,6 +48,7 @@ pub use idx::{Idx, IndexVec};
 pub use item::{
     Configuration, DefKind, DeriveRequest, DeriveTarget, EnumDef, FieldDef, FnSig, ImplDef,
     ImplementationPhase, Item, ItemKind, ModDef, NFSig, StructDef, TraitDef, Variant, VariantKind,
+    Visibility,
 };
 pub use node::Node;
 pub use owner::{OwnerInfo, OwnerNode, OwnerNodes, ParentedNode};
@@ -133,6 +134,12 @@ pub struct Package<'hir> {
     pub named_derives: std::collections::HashMap<OwnerId, Symbol>,
     /// DOD side table recording owners declared with public visibility (`pub`).
     pub public_owners: std::collections::HashSet<OwnerId>,
+    /// DOD side table recording owners declared with explicit `private` visibility
+    /// (distinct from default package-wide visibility).
+    pub private_owners: std::collections::HashSet<OwnerId>,
+    /// DOD side table recording explicit field visibility (`pub` / `private`) keyed by
+    /// `FieldDef.hir_id`. Absent entries have default [`Visibility::Package`].
+    pub field_visibilities: std::collections::BTreeMap<HirId, Visibility>,
     /// DOD provenance table mapping each HIR item owner to its owning module ID
     /// (`0` denotes unknown/default).
     pub owner_modules: std::collections::HashMap<OwnerId, u32>,
@@ -181,6 +188,8 @@ impl<'hir> Package<'hir> {
             named_impls: std::collections::HashMap::new(),
             named_derives: std::collections::HashMap::new(),
             public_owners: std::collections::HashSet::new(),
+            private_owners: std::collections::HashSet::new(),
+            field_visibilities: std::collections::BTreeMap::new(),
             owner_modules: std::collections::HashMap::new(),
             module_parents: std::collections::HashMap::new(),
             package_root_modules: std::collections::HashSet::new(),
@@ -217,7 +226,47 @@ impl<'hir> Package<'hir> {
 
     /// Mark `owner` as publicly exported (`pub`).
     pub fn mark_public(&mut self, owner: OwnerId) {
+        self.private_owners.remove(&owner);
         self.public_owners.insert(owner);
+    }
+
+    /// Returns `true` if `owner` is recorded as having explicit `private` visibility.
+    pub fn is_private(&self, owner: OwnerId) -> bool {
+        self.private_owners.contains(&owner)
+    }
+
+    /// Mark `owner` as explicitly module-private (`private`).
+    pub fn mark_private(&mut self, owner: OwnerId) {
+        self.public_owners.remove(&owner);
+        self.private_owners.insert(owner);
+    }
+
+    /// Return the three-tier visibility recorded for `owner`.
+    pub fn visibility(&self, owner: OwnerId) -> Visibility {
+        if self.public_owners.contains(&owner) {
+            Visibility::Public
+        } else if self.private_owners.contains(&owner) {
+            Visibility::Private
+        } else {
+            Visibility::Package
+        }
+    }
+
+    /// Return the three-tier visibility recorded for a struct/variant field `HirId`.
+    pub fn field_visibility(&self, field: HirId) -> Visibility {
+        self.field_visibilities
+            .get(&field)
+            .copied()
+            .unwrap_or(Visibility::Package)
+    }
+
+    /// Record explicit visibility for a struct/variant field `HirId`.
+    pub fn set_field_visibility(&mut self, field: HirId, visibility: Visibility) {
+        if visibility == Visibility::Package {
+            self.field_visibilities.remove(&field);
+        } else {
+            self.field_visibilities.insert(field, visibility);
+        }
     }
 
     /// Return the owning module ID for `owner`, or `0` if unset/default.

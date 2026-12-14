@@ -2963,8 +2963,24 @@ pub fn compile_match_plan_opts(
         structural_exact = false;
     }
     let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
-    let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
-        return MatchPlanIdx::NONE;
+    let output = match compile_arms(type_desc, pa_arms, CompileBudget::default()) {
+        Ok(output) => output,
+        Err(err) => {
+            if !elab.undo.in_speculative_probe()
+                && !elab.in_symbolic_inline_fallback
+                && !matches!(err, pattern_automata::CompileError::TypeMismatch { .. })
+            {
+                elab.emit_error(
+                    match_span,
+                    Some(2304),
+                    format!(
+                        "cannot verify match exhaustiveness/reachability: {}",
+                        err.diagnostic_message()
+                    ),
+                );
+            }
+            return MatchPlanIdx::NONE;
+        }
     };
 
     if check_exhaustive && !output.is_exhaustive && !elab.undo.in_speculative_probe() {
@@ -3032,36 +3048,68 @@ pub fn compile_case_fn_match_plan(
     }
     let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector.as_ref());
     let mut reported_overlap = vec![false; pa_arms.len()];
-    if !elab.undo.in_speculative_probe() {
+    if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
         for i in 0..pa_arms.len() {
             for j in (i + 1)..pa_arms.len() {
-                if matches!(
-                    pattern_automata::patterns_overlap(
-                        &type_desc,
-                        &pa_arms[i].pattern,
-                        &pa_arms[j].pattern,
-                        CompileBudget::default(),
-                    ),
-                    Ok(true)
+                match pattern_automata::patterns_overlap(
+                    &type_desc,
+                    &pa_arms[i].pattern,
+                    &pa_arms[j].pattern,
+                    CompileBudget::default(),
                 ) {
-                    reported_overlap[j] = true;
-                    let sp = arm_spans.get(j).copied().unwrap_or(fn_span);
-                    elab.emit_error(
-                        sp,
-                        Some(2303),
-                        format!(
-                            "overlapping `case` arms in pattern function: arm #{} overlaps with arm #{} (declaration order does not establish pattern priority)",
-                            j + 1,
-                            i + 1
-                        ),
-                    );
+                    Ok(true) => {
+                        reported_overlap[j] = true;
+                        let sp = arm_spans.get(j).copied().unwrap_or(fn_span);
+                        elab.emit_error(
+                            sp,
+                            Some(2303),
+                            format!(
+                                "overlapping `case` arms in pattern function: arm #{} overlaps with arm #{} (declaration order does not establish pattern priority)",
+                                j + 1,
+                                i + 1
+                            ),
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        if !matches!(err, pattern_automata::CompileError::TypeMismatch { .. }) {
+                            reported_overlap[j] = true;
+                            let sp = arm_spans.get(j).copied().unwrap_or(fn_span);
+                            elab.emit_error(
+                                sp,
+                                Some(2304),
+                                format!(
+                                    "cannot prove disjointness between `case` arm #{} and arm #{}: {}",
+                                    i + 1,
+                                    j + 1,
+                                    err.diagnostic_message()
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
-    let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
-        return MatchPlanIdx::NONE;
+    let output = match compile_arms(type_desc, pa_arms, CompileBudget::default()) {
+        Ok(output) => output,
+        Err(err) => {
+            if !elab.undo.in_speculative_probe()
+                && !elab.in_symbolic_inline_fallback
+                && !matches!(err, pattern_automata::CompileError::TypeMismatch { .. })
+            {
+                elab.emit_error(
+                    fn_span,
+                    Some(2304),
+                    format!(
+                        "cannot verify pattern function exhaustiveness/disjointness: {}",
+                        err.diagnostic_message()
+                    ),
+                );
+            }
+            return MatchPlanIdx::NONE;
+        }
     };
 
     if !output.is_exhaustive && !elab.undo.in_speculative_probe() {

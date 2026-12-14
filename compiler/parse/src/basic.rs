@@ -184,21 +184,8 @@ impl Parser<'_> {
         let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
             return Ok(NodeBuilder::new(NodeKind::Str, span).build(&mut self.ast));
         };
-        let is_interp_start = |ch: char| {
-            ch.is_alphabetic()
-                || matches!(
-                    ch,
-                    '{' | '_' | '\u{1F000}'..='\u{1F9FF}' | '\u{2600}'..='\u{26FF}' | '\u{2700}'..='\u{27BF}'
-                )
-        };
-        let is_id_cont = |ch: char| {
-            ch.is_alphanumeric()
-                || ch == '_'
-                || matches!(
-                    ch,
-                    '\u{1F000}'..='\u{1F9FF}' | '\u{2600}'..='\u{26FF}' | '\u{2700}'..='\u{27BF}'
-                )
-        };
+        let is_interp_start = |ch: char| ch.is_alphabetic() || matches!(ch, '{' | '_');
+        let is_id_cont = |ch: char| ch.is_alphanumeric() || ch == '_';
 
         let inner_base = span.lo().0 + 1;
         let mut interp_exprs: Vec<NodeIndex> = Vec::new();
@@ -360,9 +347,93 @@ impl Parser<'_> {
         })
     }
 
-    /// Reserved spellings accepted only as qualified member components.
+    /// Tokens accepted as qualified member/path components (after `.` or inside `use p.{...}`),
+    /// covering ordinary identifiers, reserved spellings (`docs/basics/lexical.md:36-42`), and
+    /// contextual modifier/attribute keywords that do not conflict with postfix-dot expressions
+    /// (`.use`, `.ref`, `.await`, `.dyn`, `.as`).
+    pub(crate) fn is_member_id_token(kind: TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Id
+                // Reserved keywords (`docs/basics/lexical.md:36-38`)
+                | TokenKind::FnCap
+                | TokenKind::Axiom
+                | TokenKind::Extend
+                | TokenKind::Ghost
+                | TokenKind::Lemma
+                | TokenKind::Opaque
+                | TokenKind::Opens
+                | TokenKind::Static
+                // Contextual / attribute / member keywords (`GAP-01-07`)
+                | TokenKind::Inline
+                | TokenKind::Case
+                | TokenKind::Catch
+                | TokenKind::Atomic
+                | TokenKind::Spec
+                | TokenKind::Verified
+                | TokenKind::Pure
+                | TokenKind::Unsafe
+                | TokenKind::Comptime
+                | TokenKind::Defer
+                | TokenKind::Test
+                | TokenKind::Template
+                | TokenKind::Async
+                | TokenKind::Derive
+                | TokenKind::Effect
+                | TokenKind::Typealias
+                | TokenKind::Newtype
+                | TokenKind::Const
+                | TokenKind::Mod
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Union
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Assoc
+                | TokenKind::Define
+                | TokenKind::Error
+                | TokenKind::Lift
+                | TokenKind::Implicit
+                | TokenKind::Outcomes
+                | TokenKind::Predicate
+                | TokenKind::Refines
+                | TokenKind::Requires
+                | TokenKind::Ensures
+                | TokenKind::Decreases
+                | TokenKind::Invariant
+                | TokenKind::Asserts
+                | TokenKind::Assumes
+                | TokenKind::Forall
+                | TokenKind::Exists
+                | TokenKind::Handles
+                | TokenKind::Matches
+                | TokenKind::KwQuote
+                | TokenKind::Resume
+                | TokenKind::When
+                | TokenKind::Where
+                | TokenKind::Lambda
+        )
+    }
+
+    /// Reserved and contextual spellings accepted as qualified member components.
     pub(crate) fn try_member_id(&mut self) -> ParseResult {
-        self.try_id()
+        let next = self.peek_next_token();
+        if next.kind == TokenKind::Id {
+            return self.try_id();
+        }
+        if !Self::is_member_id_token(next.kind) {
+            return Ok(0);
+        }
+        self.scoped(|p| {
+            let sym = lex::Symbol::intern(next.kind.lexme());
+            let (hi, lo) = sym.to_raw_parts();
+            let result = Ok(NodeBuilder::new(NodeKind::Id, p.next_token_span())
+                .add_single_child(hi)
+                .add_single_child(lo)
+                .build(&mut p.ast));
+            p.eat_tokens(1);
+            result
+        })
     }
 
     // symbol -> . id

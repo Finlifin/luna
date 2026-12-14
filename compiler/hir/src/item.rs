@@ -14,6 +14,18 @@ use crate::expr::Expr;
 use crate::hir_id::{HirId, OwnerId};
 use crate::{ClauseParam, Pattern};
 
+/// Three-tier declaration visibility per `docs/code-organization/visibility.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Visibility {
+    /// Default: accessible throughout the declaring package.
+    #[default]
+    Package,
+    /// `pub`: globally accessible (subject to path reachability).
+    Public,
+    /// `private`: accessible only within the declaring module and its submodules.
+    Private,
+}
+
 /// A single top-level HIR item (function, struct, enum, …).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item<'hir> {

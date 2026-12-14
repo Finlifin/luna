@@ -348,3 +348,83 @@ fn populates_pattern_fn_arm_modules_for_open_fn_locality() {
     }
     assert!(checked_root && checked_eval);
 }
+
+#[test]
+fn preserves_three_tier_item_and_struct_field_visibility_in_hir() {
+    let arena = HirArena::new();
+    let src = r#"
+        pub struct Data {
+            pub open_field: Num,
+            private hidden_field: Num,
+            pkg_field: Num,
+        }
+        pub struct Num {}
+        pub fn vis_pub() -> Num { Num {} }
+        private fn vis_private() -> Num { Num {} }
+        fn vis_package() -> Num { Num {} }
+    "#;
+    let package = lower_files(&arena, &[("lib.fl", src)]);
+
+    let pub_owner = find_owner_by_name(&package, "vis_pub");
+    let priv_owner = find_owner_by_name(&package, "vis_private");
+    let pkg_owner = find_owner_by_name(&package, "vis_package");
+
+    assert_eq!(package.visibility(pub_owner), hir::Visibility::Public);
+    assert_eq!(package.visibility(priv_owner), hir::Visibility::Private);
+    assert_eq!(package.visibility(pkg_owner), hir::Visibility::Package);
+    assert!(package.is_public(pub_owner) && !package.is_private(pub_owner));
+    assert!(package.is_private(priv_owner) && !package.is_public(priv_owner));
+    assert!(!package.is_public(pkg_owner) && !package.is_private(pkg_owner));
+
+    // Struct field visibility must be preserved without rejecting field visibility.
+    assert!(
+        !package
+            .pending_semantics
+            .iter()
+            .any(|(_, msg)| msg.contains("field visibility")),
+        "field visibility must not be rejected: {:?}",
+        package.pending_semantics
+    );
+    let data_owner = find_owner_by_name(&package, "Data");
+    let ItemKind::Struct(struct_def) = &package.item(data_owner).unwrap().kind else {
+        panic!("expected Struct item");
+    };
+    assert_eq!(struct_def.fields.len(), 3);
+    assert_eq!(
+        package.field_visibility(struct_def.fields[0].hir_id),
+        hir::Visibility::Public
+    );
+    assert_eq!(
+        package.field_visibility(struct_def.fields[1].hir_id),
+        hir::Visibility::Private
+    );
+    assert_eq!(
+        package.field_visibility(struct_def.fields[2].hir_id),
+        hir::Visibility::Package
+    );
+
+    let sexpr = package.to_string();
+    assert!(sexpr.contains("(public-owners"), "{sexpr}");
+    assert!(sexpr.contains("(private-owners"), "{sexpr}");
+    assert!(sexpr.contains("(field-visibilities"), "{sexpr}");
+
+    // Changing field visibility changes the struct's HIR header hash.
+    let src_changed = r#"
+        pub struct Data {
+            private open_field: Num,
+            private hidden_field: Num,
+            pkg_field: Num,
+        }
+        pub struct Num {}
+        pub fn vis_pub() -> Num { Num {} }
+        private fn vis_private() -> Num { Num {} }
+        fn vis_package() -> Num { Num {} }
+    "#;
+    let package2 = lower_files(&arena, &[("lib.fl", src_changed)]);
+    let data_owner2 = find_owner_by_name(&package2, "Data");
+    assert_ne!(
+        hash_item(&package, data_owner).unwrap().header_hash,
+        hash_item(&package2, data_owner2).unwrap().header_hash,
+        "field visibility change must invalidate HIR struct header hash"
+    );
+}

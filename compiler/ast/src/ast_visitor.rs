@@ -340,50 +340,55 @@ pub trait AstVisitor {
             match kind.node_type() {
                 NodeType::NoChild => self.visit_no_child(ast, node_index, kind, source_map),
                 NodeType::SingleChild => {
-                    let children = ast.get_children(node_index);
-                    let child_index = children[0];
+                    let child_index = ast.get_children(node_index).first().copied().unwrap_or(0);
                     self.visit_single_child(ast, node_index, kind, child_index, source_map)
                 }
                 NodeType::DoubleChildren => {
                     let children = ast.get_children(node_index);
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
                     self.visit_double_children(
                         ast,
                         node_index,
                         kind,
-                        [children[0], children[1]],
+                        [child(0), child(1)],
                         source_map,
                     )
                 }
                 NodeType::TripleChildren => {
                     let children = ast.get_children(node_index);
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
                     self.visit_triple_children(
                         ast,
                         node_index,
                         kind,
-                        [children[0], children[1], children[2]],
+                        [child(0), child(1), child(2)],
                         source_map,
                     )
                 }
                 NodeType::QuadrupleChildren => {
                     let children = ast.get_children(node_index);
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
                     self.visit_quadruple_children(
                         ast,
                         node_index,
                         kind,
-                        [children[0], children[1], children[2], children[3]],
+                        [child(0), child(1), child(2), child(3)],
                         source_map,
                     )
                 }
                 NodeType::MultiChildren => {
-                    let elements = ast.get_children(node_index)[0];
-                    let child_nodes = ast.get_multi_child_slice(elements).unwrap();
+                    let elements = ast.get_children(node_index).first().copied().unwrap_or(0);
+                    let child_nodes = ast.get_multi_child_slice(elements).unwrap_or(&[]);
                     self.visit_multi_children(ast, node_index, kind, child_nodes, source_map)
                 }
                 NodeType::SingleWithMultiChildren => {
                     let children = ast.get_children(node_index);
-                    let first_child = children[0];
-                    let multi_children_node = children[1];
-                    let multi_children = ast.get_multi_child_slice(multi_children_node).unwrap();
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let first_child = child(0);
+                    let multi_children_node = child(1);
+                    let multi_children = ast
+                        .get_multi_child_slice(multi_children_node)
+                        .unwrap_or(&[]);
                     self.visit_single_with_multi_children(
                         ast,
                         node_index,
@@ -395,10 +400,13 @@ pub trait AstVisitor {
                 }
                 NodeType::DoubleWithMultiChildren => {
                     let children = ast.get_children(node_index);
-                    let first_child = children[0];
-                    let second_child = children[1];
-                    let multi_children_node = children[2];
-                    let multi_children = ast.get_multi_child_slice(multi_children_node).unwrap();
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let first_child = child(0);
+                    let second_child = child(1);
+                    let multi_children_node = child(2);
+                    let multi_children = ast
+                        .get_multi_child_slice(multi_children_node)
+                        .unwrap_or(&[]);
                     self.visit_double_with_multi_children(
                         ast,
                         node_index,
@@ -410,11 +418,14 @@ pub trait AstVisitor {
                 }
                 NodeType::TripleWithMultiChildren => {
                     let children = ast.get_children(node_index);
-                    let first_child = children[0];
-                    let second_child = children[1];
-                    let third_child = children[2];
-                    let multi_children_node = children[3];
-                    let multi_children = ast.get_multi_child_slice(multi_children_node).unwrap();
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let first_child = child(0);
+                    let second_child = child(1);
+                    let third_child = child(2);
+                    let multi_children_node = child(3);
+                    let multi_children = ast
+                        .get_multi_child_slice(multi_children_node)
+                        .unwrap_or(&[]);
                     self.visit_triple_with_multi_children(
                         ast,
                         node_index,
@@ -428,14 +439,15 @@ pub trait AstVisitor {
                 // Complex children patterns
                 NodeType::FunctionDefChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let params_node = child(1);
+                    let return_type = child(2);
+                    let clauses_node = child(3);
+                    let body = child(4);
 
-                    let params = ast.get_multi_child_slice(params_node).unwrap();
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let params = ast.get_multi_child_slice(params_node).unwrap_or(&[]);
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_function_def(
                         ast,
@@ -452,14 +464,15 @@ pub trait AstVisitor {
 
                 NodeType::NormalFormHeadDefChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let type_params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let type_params_node = child(1);
+                    let return_type = child(2);
+                    let clauses_node = child(3);
+                    let body = child(4);
 
-                    let type_params = ast.get_multi_child_slice(type_params_node).unwrap();
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let type_params = ast.get_multi_child_slice(type_params_node).unwrap_or(&[]);
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_diamond_function_def(
                         ast,
@@ -476,14 +489,15 @@ pub trait AstVisitor {
 
                 NodeType::AlgebraicEffectChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let params_node = child(1);
+                    let return_type = child(2);
+                    let clauses_node = child(3);
+                    let body = child(4);
 
-                    let params = ast.get_multi_child_slice(params_node).unwrap();
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let params = ast.get_multi_child_slice(params_node).unwrap_or(&[]);
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_effect_def(
                         ast,
@@ -500,23 +514,25 @@ pub trait AstVisitor {
 
                 NodeType::TypeDefChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let clauses_node = children[1];
-                    let body = children[2];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let clauses_node = child(1);
+                    let body = child(2);
 
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_type_def(ast, node_index, kind, id, clauses, body, source_map)
                 }
 
                 NodeType::TraitDefChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let super_trait = children[1];
-                    let clauses_node = children[2];
-                    let body = children[3];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let super_trait = child(1);
+                    let clauses_node = child(2);
+                    let body = child(3);
 
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_trait_def(
                         ast,
@@ -532,12 +548,13 @@ pub trait AstVisitor {
 
                 NodeType::ImplTraitDefChildren | NodeType::ExtendTraitDefChildren => {
                     let children = ast.get_children(node_index);
-                    let trait_expr = children[0];
-                    let type_expr = children[1];
-                    let clauses_node = children[2];
-                    let body = children[3];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let trait_expr = child(0);
+                    let type_expr = child(1);
+                    let clauses_node = child(2);
+                    let body = child(3);
 
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_impl_trait_def(
                         ast, node_index, kind, trait_expr, type_expr, clauses, body, source_map,
@@ -546,12 +563,13 @@ pub trait AstVisitor {
 
                 NodeType::NamedImplDefChildren => {
                     let children = ast.get_children(node_index);
-                    let name = children[0];
-                    let type_expr = children[1];
-                    let clauses_node = children[2];
-                    let body = children[3];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let name = child(0);
+                    let type_expr = child(1);
+                    let clauses_node = child(2);
+                    let body = child(3);
 
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_named_impl_def(
                         ast, node_index, kind, name, type_expr, clauses, body, source_map,
@@ -560,13 +578,14 @@ pub trait AstVisitor {
 
                 NodeType::NamedImplTraitDefChildren => {
                     let children = ast.get_children(node_index);
-                    let name = children[0];
-                    let trait_expr = children[1];
-                    let type_expr = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let name = child(0);
+                    let trait_expr = child(1);
+                    let type_expr = child(2);
+                    let clauses_node = child(3);
+                    let body = child(4);
 
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_named_impl_trait_def(
                         ast, node_index, kind, name, trait_expr, type_expr, clauses, body,
@@ -576,12 +595,13 @@ pub trait AstVisitor {
 
                 NodeType::DeriveDefChildren => {
                     let children = ast.get_children(node_index);
-                    let traits_node = children[0];
-                    let type_expr = children[1];
-                    let clauses_node = children[2];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let traits_node = child(0);
+                    let type_expr = child(1);
+                    let clauses_node = child(2);
 
-                    let traits = ast.get_multi_child_slice(traits_node).unwrap();
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let traits = ast.get_multi_child_slice(traits_node).unwrap_or(&[]);
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_derive_def(
                         ast, node_index, kind, traits, type_expr, clauses, source_map,
@@ -590,11 +610,12 @@ pub trait AstVisitor {
 
                 NodeType::TypeAliasChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let type_params_node = children[1];
-                    let type_expr = children[2];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let type_params_node = child(1);
+                    let type_expr = child(2);
 
-                    let type_params = ast.get_multi_child_slice(type_params_node).unwrap();
+                    let type_params = ast.get_multi_child_slice(type_params_node).unwrap_or(&[]);
 
                     self.visit_type_alias(
                         ast,
@@ -609,14 +630,15 @@ pub trait AstVisitor {
 
                 NodeType::AssocDeclChildren => {
                     let children = ast.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let type_expr = children[2];
-                    let default_expr = children[3];
-                    let clauses_node = children[4];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let id = child(0);
+                    let params_node = child(1);
+                    let type_expr = child(2);
+                    let default_expr = child(3);
+                    let clauses_node = child(4);
 
-                    let params = ast.get_multi_child_slice(params_node).unwrap();
-                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap();
+                    let params = ast.get_multi_child_slice(params_node).unwrap_or(&[]);
+                    let clauses = ast.get_multi_child_slice(clauses_node).unwrap_or(&[]);
 
                     self.visit_assoc_decl(
                         ast,
@@ -634,21 +656,23 @@ pub trait AstVisitor {
                 NodeType::FnTypeChildren => {
                     // flags_u32 (raw bitmask), N(parameter_types)
                     let children = ast.get_children(node_index);
-                    let _flags = children[0]; // raw u32, not a real node
-                    let params_node = children[1];
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
+                    let _flags = child(0); // raw u32, not a real node
+                    let params_node = child(1);
 
-                    let params = ast.get_multi_child_slice(params_node).unwrap();
+                    let params = ast.get_multi_child_slice(params_node).unwrap_or(&[]);
 
                     self.visit_fn_type(ast, node_index, kind, _flags, params, source_map)
                 }
 
                 NodeType::PostfixBinaryChildren => {
                     let children = ast.get_children(node_index);
+                    let child = |i: usize| children.get(i).copied().unwrap_or(0);
                     self.visit_double_children(
                         ast,
                         node_index,
                         kind,
-                        [children[0], children[1]],
+                        [child(0), child(1)],
                         source_map,
                     )
                 }
@@ -712,21 +736,19 @@ impl AstVisitor for SExpressionVisitor {
         kind: NodeKind,
         source_map: &SourceMap,
     ) -> Self::Output {
-        let source_file = source_map.lookup_source_file(ast.get_span(node_index).unwrap().lo());
-
-        let source_content = match &source_file.src {
-            Some(content) => content.as_str(),
-            None => {
-                eprintln!("Error: Source file content not available");
-                return "<invalid source>".to_string();
+        struct Leaf<'a>(NodeKind, &'a str);
+        impl std::fmt::Display for Leaf<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                crate::format_leaf_snippet(self.0, self.1, f)
             }
-        };
-
-        let byte_start =
-            (ast.get_span(node_index).unwrap().lo().0 - source_file.start_pos.0) as usize;
-        let byte_end =
-            (ast.get_span(node_index).unwrap().hi().0 - source_file.start_pos.0) as usize;
-        format!("({} {})", kind, source_content[byte_start..byte_end].trim())
+        }
+        ast.get_span(node_index)
+            .and_then(|span| {
+                crate::with_safe_source_slice(span, source_map, |snippet| {
+                    Leaf(kind, snippet.trim()).to_string()
+                })
+            })
+            .unwrap_or_else(|| format!("({kind} <invalid source>)"))
     }
 
     fn visit_single_child(

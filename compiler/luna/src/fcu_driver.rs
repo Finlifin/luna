@@ -106,6 +106,82 @@ impl FcuCheckReport {
     }
 }
 
+/// Build-context parameters hashed into `.flimg` Merkle cache keys so switching
+/// build modes, optimization levels, target triples, target CPUs, or debug/release
+/// flags invalidates cached `.flimg` images cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlimgBuildContext {
+    pub build_mode: String,
+    pub package_build_modes: BTreeMap<String, String>,
+    pub opt_level: OptimizationLevel,
+    pub target_triple: Option<String>,
+    pub target_cpu: Option<String>,
+    pub debug: crate::debug_info::DebugOptions,
+}
+
+impl Default for FlimgBuildContext {
+    fn default() -> Self {
+        Self {
+            build_mode: "debug".to_string(),
+            package_build_modes: BTreeMap::new(),
+            opt_level: OptimizationLevel::O0,
+            target_triple: None,
+            target_cpu: None,
+            debug: crate::debug_info::DebugOptions::default(),
+        }
+    }
+}
+
+impl FlimgBuildContext {
+    pub fn from_build_options(options: &FcuBuildOptions) -> Self {
+        let build_mode = options.build_mode.clone().unwrap_or_else(|| {
+            match options.opt_level {
+                OptimizationLevel::O0 => "debug",
+                _ => "release",
+            }
+            .to_string()
+        });
+        Self {
+            build_mode,
+            package_build_modes: options.package_build_modes.clone(),
+            opt_level: options.opt_level,
+            target_triple: options.target_triple.clone(),
+            target_cpu: options.target_cpu.clone(),
+            debug: options.debug.clone(),
+        }
+    }
+
+    pub fn from_cli(
+        modes: &crate::build_context::ModeOptions,
+        targets: &crate::build_context::TargetOptions,
+        opt_level: OptimizationLevel,
+        debug: &crate::debug_info::DebugOptions,
+    ) -> Self {
+        let build_mode = modes.default_mode.clone().unwrap_or_else(|| {
+            match opt_level {
+                OptimizationLevel::O0 => "debug",
+                _ => "release",
+            }
+            .to_string()
+        });
+        Self {
+            build_mode,
+            package_build_modes: modes.package_modes.clone(),
+            opt_level,
+            target_triple: targets.effective_llvm_triple(),
+            target_cpu: targets.target_cpu.clone(),
+            debug: debug.clone(),
+        }
+    }
+
+    fn effective_mode_for<'a>(&'a self, pkg_name: &str) -> &'a str {
+        self.package_build_modes
+            .get(pkg_name)
+            .map(String::as_str)
+            .unwrap_or(self.build_mode.as_str())
+    }
+}
+
 /// Options for pure-FCU native build (`build_path_fcu`) and test (`test_path_fcu`).
 #[derive(Clone, Debug)]
 pub struct FcuBuildOptions {
@@ -117,6 +193,8 @@ pub struct FcuBuildOptions {
     pub target_triple: Option<String>,
     pub target_spec: Option<FcuTargetSpec>,
     pub target_cpu: Option<String>,
+    pub build_mode: Option<String>,
+    pub package_build_modes: BTreeMap<String, String>,
     pub entry_fn: Option<String>,
     pub filter: Option<String>,
     pub list_only: bool,
@@ -137,6 +215,8 @@ impl Default for FcuBuildOptions {
             target_triple: None,
             target_spec: None,
             target_cpu: None,
+            build_mode: None,
+            package_build_modes: BTreeMap::new(),
             entry_fn: None,
             filter: None,
             list_only: false,
@@ -290,7 +370,7 @@ pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
     }
     let ast = parser.finalize();
     if emit_ast {
-        return Ok(format!("{ast:#?}\n"));
+        return Ok(format!("{}\n", ast.display(&source_map)));
     }
     let mut vfs = vfs::Vfs::new(
         "dump",
@@ -395,6 +475,7 @@ pub fn prepare_fcu_inspect_snapshot(
     jobs: usize,
     include_bodies: bool,
 ) -> Result<FcuInspectSnapshot, String> {
+    let build_ctx = FlimgBuildContext::default();
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -404,6 +485,7 @@ pub fn prepare_fcu_inspect_snapshot(
         false,
         None,
         &FcuTargetSpec::host(),
+        &build_ctx,
         false,
     )?;
     Ok(FcuInspectSnapshot {
@@ -425,6 +507,7 @@ pub fn invoke_comptime_entry_fcu(
     jobs: usize,
     entry_name: &str,
 ) -> Result<String, String> {
+    let build_ctx = FlimgBuildContext::default();
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -434,6 +517,7 @@ pub fn invoke_comptime_entry_fcu(
         false,
         None,
         &FcuTargetSpec::host(),
+        &build_ctx,
         false,
     )?;
     if sess.error_count > 0 {
@@ -554,11 +638,40 @@ pub fn check_path_fcu_for_target(
     jobs: usize,
     target: Option<&FcuTargetSpec>,
 ) -> Result<FcuCheckReport, String> {
+    check_path_fcu_with_context(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        target,
+        &FlimgBuildContext::default(),
+    )
+}
+
+/// Check a Flurry source file or package (`entry`) with explicit target and build context
+/// (build mode, optimization level, target triple/CPU, debug options).
+pub fn check_path_fcu_with_context(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    target: Option<&FcuTargetSpec>,
+    build_ctx: &FlimgBuildContext,
+) -> Result<FcuCheckReport, String> {
     let t_total = Instant::now();
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
     let sess = prepare_fcu_session(
-        entry, sysroot, cache_dir, jobs, false, false, None, eff_target, false,
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        false,
+        false,
+        None,
+        eff_target,
+        build_ctx,
+        build_ctx.debug.enabled(),
     )?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
@@ -639,6 +752,7 @@ fn prepare_fcu_session(
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
     debug_sources: bool,
 ) -> Result<PreparedFcuSession, String> {
     match prepare_fcu_session_once(
@@ -650,6 +764,7 @@ fn prepare_fcu_session(
         include_dev_dependencies,
         protocol_overrides,
         target,
+        build_ctx,
         debug_sources,
         false,
     ) {
@@ -666,6 +781,7 @@ fn prepare_fcu_session(
                 include_dev_dependencies,
                 protocol_overrides,
                 target,
+                build_ctx,
                 debug_sources,
                 true,
             )
@@ -690,6 +806,7 @@ fn prepare_fcu_session_once(
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
     target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
     debug_sources: bool,
     verify_all_flimg_chunks: bool,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
@@ -718,7 +835,14 @@ fn prepare_fcu_session_once(
     let t_disc = Instant::now();
     let graph = discover_fcu_package_graph(entry, sysroot, include_dev_dependencies)?;
     let pkg_sources = discover_and_hash_package_sources(&graph, effective_jobs)?;
-    let pkg_merkles = compute_package_merkle_keys(&graph, &pkg_sources, target);
+    let lang_items_digest = hash_language_items_conf(sysroot);
+    let pkg_merkles = compute_package_merkle_keys(
+        &graph,
+        &pkg_sources,
+        target,
+        build_ctx,
+        lang_items_digest.as_ref(),
+    )?;
     let upstream_count = graph.packages.len().saturating_sub(1);
     let primary_idx = upstream_count;
     let upstream_resolve_key = compute_upstream_resolve_key(&graph, &pkg_merkles, upstream_count);
@@ -1487,6 +1611,7 @@ pub fn build_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
+    let build_ctx = FlimgBuildContext::from_build_options(&options);
     let mut sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1496,6 +1621,7 @@ pub fn build_path_fcu(
         options.include_dev_dependencies,
         protos,
         &target_spec,
+        &build_ctx,
         options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
@@ -1732,6 +1858,7 @@ pub fn emit_artifact_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
+    let build_ctx = FlimgBuildContext::from_build_options(&options);
     let mut sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1741,6 +1868,7 @@ pub fn emit_artifact_path_fcu(
         options.include_dev_dependencies,
         protos,
         &target_spec,
+        &build_ctx,
         options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
@@ -1793,6 +1921,7 @@ pub fn dump_iir_path_fcu(
     cache_dir: &Path,
     jobs: usize,
 ) -> Result<String, String> {
+    let build_ctx = FlimgBuildContext::default();
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1802,6 +1931,7 @@ pub fn dump_iir_path_fcu(
         false,
         None,
         &FcuTargetSpec::host(),
+        &build_ctx,
         false,
     )?;
     if sess.error_count > 0 {
@@ -1832,6 +1962,7 @@ pub fn test_path_fcu(
         .as_deref()
         .zip(options.drop_protocol.as_deref());
     let target_spec = options.resolved_target_spec();
+    let build_ctx = FlimgBuildContext::from_build_options(&options);
     let mut sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1841,6 +1972,7 @@ pub fn test_path_fcu(
         true,
         protos,
         &target_spec,
+        &build_ctx,
         options.debug.enabled(),
     )?;
     sess.fcu.cold_meta.link_target = options.target_triple.clone();
@@ -3191,11 +3323,14 @@ fn synthesize_drop_glue_unit(
                                                 let fptr_ty = fcu
                                                     .pool
                                                     .intern_term(pt.tid, &TermKey::Pointer(ft));
-                                                let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
-                                                    ptr_env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
+                                                let fptr_env =
+                                                    if max_runtime_hole_in_term(&fcu.pool, ft, 0)
+                                                        .is_some()
+                                                    {
+                                                        ptr_env
+                                                    } else {
+                                                        fcu::RuntimeEnvId::EMPTY
+                                                    };
                                                 let base_ptr = unit.push_inst(
                                                     IirOp::Local,
                                                     0,
@@ -3221,7 +3356,11 @@ fn synthesize_drop_glue_unit(
                                                         ptr_tr,
                                                         SourceRange::DUMMY,
                                                     );
-                                                    let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+                                                    let fptr_env = if max_runtime_hole_in_term(
+                                                        &fcu.pool, ft, 0,
+                                                    )
+                                                    .is_some()
+                                                    {
                                                         ptr_env
                                                     } else {
                                                         fcu::RuntimeEnvId::EMPTY
@@ -3282,11 +3421,14 @@ fn synthesize_drop_glue_unit(
                                             ptr_tr,
                                             SourceRange::DUMMY,
                                         );
-                                        let tup_env = if max_runtime_hole_in_term(&fcu.pool, tup_term, 0).is_some() {
-                                            ptr_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
+                                        let tup_env =
+                                            if max_runtime_hole_in_term(&fcu.pool, tup_term, 0)
+                                                .is_some()
+                                            {
+                                                ptr_env
+                                            } else {
+                                                fcu::RuntimeEnvId::EMPTY
+                                            };
                                         let pay_ptr = unit.push_inst(
                                             IirOp::PtrAnonField,
                                             body_ir::pack2(bptr.0, 1),
@@ -3299,11 +3441,14 @@ fn synthesize_drop_glue_unit(
                                                 let fptr_ty = fcu
                                                     .pool
                                                     .intern_term(pt.tid, &TermKey::Pointer(ft));
-                                                let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
-                                                    ptr_env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
+                                                let fptr_env =
+                                                    if max_runtime_hole_in_term(&fcu.pool, ft, 0)
+                                                        .is_some()
+                                                    {
+                                                        ptr_env
+                                                    } else {
+                                                        fcu::RuntimeEnvId::EMPTY
+                                                    };
                                                 let fptr = unit.push_inst(
                                                     IirOp::PtrAnonField,
                                                     body_ir::pack2(pay_ptr.0, fi as u32),
@@ -3732,12 +3877,11 @@ fn synthesize_drop_glue_unit(
                     for (i, et) in elems.into_iter().enumerate().rev() {
                         if term_needs_drop_shallow(fcu, et) {
                             let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
-                            let eptr_env =
-                                if max_runtime_hole_in_term(&fcu.pool, et, 0).is_some() {
-                                    ptr_env
-                                } else {
-                                    fcu::RuntimeEnvId::EMPTY
-                                };
+                            let eptr_env = if max_runtime_hole_in_term(&fcu.pool, et, 0).is_some() {
+                                ptr_env
+                            } else {
+                                fcu::RuntimeEnvId::EMPTY
+                            };
                             let base_ptr =
                                 unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
                             let eptr = unit.push_inst(
@@ -4726,13 +4870,95 @@ fn discover_and_hash_package_sources(
     )
 }
 
+fn hash_language_items_conf(sysroot: &Path) -> Option<[u8; 32]> {
+    let conf_path = sysroot.join("language-items.conf");
+    fs::read(&conf_path)
+        .ok()
+        .map(|bytes| Sha256::digest(&bytes))
+}
+
+fn opt_level_tag(opt: OptimizationLevel) -> u8 {
+    match opt {
+        OptimizationLevel::O0 => 0,
+        OptimizationLevel::O1 => 1,
+        OptimizationLevel::O2 => 2,
+        OptimizationLevel::O3 => 3,
+    }
+}
+
+fn debug_level_tag(level: crate::debug_info::DebugLevel) -> u8 {
+    match level {
+        crate::debug_info::DebugLevel::None => 0,
+        crate::debug_info::DebugLevel::Lines => 1,
+        crate::debug_info::DebugLevel::Full => 2,
+    }
+}
+
+fn hash_len_prefixed_bytes(h: &mut Sha256, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+fn hash_build_context(
+    h: &mut Sha256,
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+    pkg_mode: Option<&str>,
+    lang_items_digest: Option<&[u8; 32]>,
+) {
+    h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
+    h.update(&target.pointer_bits.to_le_bytes());
+    hash_len_prefixed_bytes(h, target.arch.as_bytes());
+    hash_len_prefixed_bytes(h, target.os.as_bytes());
+    let effective_triple = build_ctx
+        .target_triple
+        .clone()
+        .unwrap_or_else(|| target.canonical_llvm_triple());
+    hash_len_prefixed_bytes(h, effective_triple.as_bytes());
+    if let Some(cpu) = &build_ctx.target_cpu {
+        h.update(&[1u8]);
+        hash_len_prefixed_bytes(h, cpu.as_bytes());
+    } else {
+        h.update(&[0u8]);
+    }
+    h.update(&[opt_level_tag(build_ctx.opt_level)]);
+    h.update(&[
+        debug_level_tag(build_ctx.debug.level),
+        u8::from(build_ctx.debug.separate),
+    ]);
+    if let Some(mode) = pkg_mode {
+        hash_len_prefixed_bytes(h, mode.as_bytes());
+    } else {
+        hash_len_prefixed_bytes(h, build_ctx.build_mode.as_bytes());
+        h.update(&(build_ctx.package_build_modes.len() as u32).to_le_bytes());
+        for (pkg, mode) in &build_ctx.package_build_modes {
+            hash_len_prefixed_bytes(h, pkg.as_bytes());
+            hash_len_prefixed_bytes(h, mode.as_bytes());
+        }
+    }
+    if let Some(digest) = lang_items_digest {
+        h.update(&[1u8]);
+        h.update(digest);
+    } else {
+        h.update(&[0u8]);
+    }
+}
+
 fn compute_package_merkle_keys(
     graph: &FcuPackageGraph,
     sources: &[PackageSources],
     target: &FcuTargetSpec,
-) -> Vec<[u8; 32]> {
+    build_ctx: &FlimgBuildContext,
+    lang_items_digest: Option<&[u8; 32]>,
+) -> Result<Vec<[u8; 32]>, String> {
     let n = graph.packages.len();
     let mut keys = vec![[0u8; 32]; n];
+    let res_id_to_idx: HashMap<u32, usize> = graph
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.resolution_id, i))
+        .collect();
 
     // Joint input hash for `{builtin, meta, attrs}` core SCC so mutual dependencies stay acyclic.
     let mut sorted_features = target.features.clone();
@@ -4740,23 +4966,24 @@ fn compute_package_merkle_keys(
     let hash_target_features = |h: &mut Sha256| {
         h.update(&(sorted_features.len() as u32).to_le_bytes());
         for (k, v) in &sorted_features {
-            h.update(k.as_bytes());
+            hash_len_prefixed_bytes(h, k.as_bytes());
             h.update(&[u8::from(*v)]);
         }
     };
     let mut scc_hasher = Sha256::new();
-    scc_hasher.update(b"flurry-fcu-core-scc-v3:");
-    scc_hasher.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
-    scc_hasher.update(&target.pointer_bits.to_le_bytes());
-    scc_hasher.update(target.arch.as_bytes());
-    scc_hasher.update(&[0u8]);
-    scc_hasher.update(target.os.as_bytes());
-    scc_hasher.update(&[0u8]);
+    scc_hasher.update(b"flurry-fcu-core-scc-v4:");
+    hash_build_context(&mut scc_hasher, target, build_ctx, None, lang_items_digest);
     hash_target_features(&mut scc_hasher);
     for (idx, pkg) in graph.packages.iter().enumerate() {
         if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
-            scc_hasher.update(pkg.name.as_bytes());
-            scc_hasher.update(&[0u8]);
+            hash_len_prefixed_bytes(&mut scc_hasher, pkg.name.as_bytes());
+            scc_hasher.update(&pkg.identity.to_le_bytes());
+            if let Some(version) = graph.versions.get(&pkg.name) {
+                scc_hasher.update(&[1u8]);
+                hash_len_prefixed_bytes(&mut scc_hasher, version.as_bytes());
+            } else {
+                scc_hasher.update(&[0u8]);
+            }
             hash_pkg_files(&mut scc_hasher, &sources[idx]);
         }
     }
@@ -4765,40 +4992,58 @@ fn compute_package_merkle_keys(
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v4:");
-        h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
-        h.update(&target.pointer_bits.to_le_bytes());
-        h.update(target.arch.as_bytes());
-        h.update(&[0u8]);
-        h.update(target.os.as_bytes());
-        h.update(&[0u8]);
+        h.update(b"flurry-fcu-pkg-merkle-v5:");
+        hash_build_context(
+            &mut h,
+            target,
+            build_ctx,
+            Some(build_ctx.effective_mode_for(&pkg.name)),
+            lang_items_digest,
+        );
         hash_target_features(&mut h);
-        h.update(pkg.name.as_bytes());
-        h.update(&[0u8]);
+        hash_len_prefixed_bytes(&mut h, pkg.name.as_bytes());
+        h.update(&pkg.identity.to_le_bytes());
+        if let Some(version) = graph.versions.get(&pkg.name) {
+            h.update(&[1u8]);
+            hash_len_prefixed_bytes(&mut h, version.as_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
 
         if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
             h.update(&core_scc_digest);
         } else {
             hash_pkg_files(&mut h, &sources[idx]);
-            let mut dep_entries: Vec<(&str, [u8; 32])> = graph
+            let mut dep_entries: Vec<(&str, [u8; 32])> = Vec::new();
+            for e in graph
                 .dependencies
                 .iter()
                 .filter(|e| e.requester == pkg.resolution_id)
-                .filter_map(|e| {
-                    let prov_idx = e.provider as usize;
-                    (prov_idx < idx).then_some((e.alias.as_str(), keys[prov_idx]))
-                })
-                .collect();
+            {
+                let Some(&prov_idx) = res_id_to_idx.get(&e.provider) else {
+                    return Err(format!(
+                        "internal error: package '{}' depends on unknown provider id {}",
+                        pkg.name, e.provider
+                    ));
+                };
+                if prov_idx >= idx {
+                    return Err(format!(
+                        "internal error: non-topological dependency edge from '{}' (idx {}) to '{}' (idx {})",
+                        pkg.name, idx, graph.packages[prov_idx].name, prov_idx
+                    ));
+                }
+                dep_entries.push((e.alias.as_str(), keys[prov_idx]));
+            }
             dep_entries.sort_by_key(|(alias, _)| *alias);
+            h.update(&(dep_entries.len() as u32).to_le_bytes());
             for (alias, dep_key) in dep_entries {
-                h.update(alias.as_bytes());
-                h.update(&[0u8]);
+                hash_len_prefixed_bytes(&mut h, alias.as_bytes());
                 h.update(&dep_key);
             }
         }
         keys[idx] = h.finalize();
     }
-    keys
+    Ok(keys)
 }
 
 fn hash_pkg_files(h: &mut Sha256, src: &PackageSources) {
@@ -4810,9 +5055,11 @@ fn hash_pkg_files(h: &mut Sha256, src: &PackageSources) {
     sorted.sort_by_key(|(p, _)| *p);
     h.update(&(sorted.len() as u32).to_le_bytes());
     for (p, sha) in sorted {
-        let norm = p.to_string_lossy().replace('\\', "/");
-        h.update(norm.as_bytes());
-        h.update(&[0u8]);
+        let components: Vec<&std::ffi::OsStr> = p.iter().collect();
+        h.update(&(components.len() as u32).to_le_bytes());
+        for comp in components {
+            hash_len_prefixed_bytes(h, comp.as_encoded_bytes());
+        }
         h.update(&sha);
     }
 }

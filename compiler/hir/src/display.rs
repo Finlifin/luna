@@ -359,6 +359,25 @@ impl Display for Package<'_> {
                 write!(f, " {}", Owner(owner))?;
             }
         }
+        if !self.private_owners.is_empty() {
+            f.write_str(") (private-owners")?;
+            let mut items: Vec<_> = self.private_owners.iter().copied().collect();
+            items.sort_unstable_by_key(|owner| owner.def_id.raw());
+            for owner in items {
+                write!(f, " {}", Owner(owner))?;
+            }
+        }
+        if !self.field_visibilities.is_empty() {
+            f.write_str(") (field-visibilities")?;
+            for (field_id, vis) in &self.field_visibilities {
+                let tag = match vis {
+                    crate::Visibility::Package => "package",
+                    crate::Visibility::Public => "pub",
+                    crate::Visibility::Private => "private",
+                };
+                write!(f, " (field-vis {} {tag})", Id(*field_id))?;
+            }
+        }
         if !self.owner_modules.is_empty() {
             f.write_str(") (owner-modules")?;
             let mut items: Vec<_> = self.owner_modules.iter().collect();

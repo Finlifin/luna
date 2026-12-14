@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::fmt::{self, Display};
 
 pub mod ast_visitor;
 pub mod hash;
@@ -377,19 +377,19 @@ pub enum NodeKind {
     RangeFromTo,          // a, b
     RangeFromToInclusive, // a, b
 
-    Add,        // a, b
-    Sub,        // a, b
-    Mul,        // a, b
-    Div,        // a, b
-    Mod,        // a, b
-    PostfixAdd, // a, b, postfix_u32
-    PostfixSub, // a, b, postfix_u32
-    PostfixMul, // a, b, postfix_u32
-    PostfixDiv, // a, b, postfix_u32
-    PostfixRem, // a, b, postfix_u32
-    PostfixLt,  // a, b, postfix_u32
-    PostfixGt,  // a, b, postfix_u32
-    BoolEq,     // a, b
+    Add,         // a, b
+    Sub,         // a, b
+    Mul,         // a, b
+    Div,         // a, b
+    Mod,         // a, b
+    PostfixAdd,  // a, b, postfix_u32
+    PostfixSub,  // a, b, postfix_u32
+    PostfixMul,  // a, b, postfix_u32
+    PostfixDiv,  // a, b, postfix_u32
+    PostfixRem,  // a, b, postfix_u32
+    PostfixLt,   // a, b, postfix_u32
+    PostfixGt,   // a, b, postfix_u32
+    BoolEq,      // a, b
     BoolNotEq,   // a, b
     BoolAnd,     // a, b
     BoolOr,      // a, b
@@ -1355,7 +1355,7 @@ impl NodeKind {
             NamedDeriveDef => NodeType::TripleWithMultiChildren,                // a, b, c, N
             TypealiasDef | NewtypeDef => NodeType::TypeAliasChildren,           // a, N, b
             AssocDecl => NodeType::AssocDeclChildren,                           // a, N, b, c, N
-            FnType => NodeType::FnTypeChildren, // flags_u32, N
+            FnType => NodeType::FnTypeChildren,                                 // flags_u32, N
             PostfixAdd | PostfixSub | PostfixMul | PostfixDiv | PostfixRem | PostfixLt
             | PostfixGt => NodeType::PostfixBinaryChildren, // lhs, rhs, postfix_u32
             ProjectionMultiPath
@@ -1418,483 +1418,402 @@ impl Ast {
         if node_index == 0 {
             return None;
         }
-        if let Some(span) = self.get_span(node_index) {
-            // let span = span.with_lo(self.start_pos + span.lo());
-            let source_file = source_map.lookup_source_file(span.lo());
-            if let Some(content) = &source_file.src {
-                let byte_start = (span.lo().0 - source_file.start_pos.0) as usize;
-                let byte_end = (span.hi().0 - source_file.start_pos.0) as usize;
-                Some(content[byte_start..byte_end].trim().to_string())
-            } else {
-                eprintln!("Error: Source file content not available");
-                None
-            }
-        } else {
-            None
-        }
+        let span = self.get_span(node_index)?;
+        with_safe_source_slice(span, source_map, |s| s.trim().to_string())
     }
 
-    // TODO: 记得改进unwarp
+    /// Return a context-carrying `Display` adapter for the entire AST formatted as a
+    /// properly escaped Lisp-style S-expression.
+    pub fn display<'a>(&'a self, source_map: &'a SourceMap) -> AstDisplay<'a> {
+        AstDisplay::new(self, source_map)
+    }
+
+    /// Return a context-carrying `Display` adapter for a single AST subtree formatted as a
+    /// properly escaped Lisp-style S-expression.
+    pub fn display_node<'a>(
+        &'a self,
+        node_index: NodeIndex,
+        source_map: &'a SourceMap,
+    ) -> AstDisplay<'a> {
+        AstDisplay::subtree(self, node_index, source_map)
+    }
+
     pub fn dump_to_s_expression(&self, node_index: NodeIndex, source_map: &SourceMap) -> String {
-        if node_index == 0 {
-            return "(<invalid node>)".to_string();
-        }
-        if let Some(kind) = self.get_node_kind(node_index) {
-            match kind.node_type() {
-                NodeType::NoChild => {
-                    let source_file =
-                        source_map.lookup_source_file(self.get_span(node_index).unwrap().lo());
+        self.display_node(node_index, source_map).to_string()
+    }
 
-                    let source_content = match &source_file.src {
-                        Some(content) => content.as_str(),
-                        None => {
-                            eprintln!("Error: Source file content not available");
-                            return "<invalid source>".to_string();
-                        }
-                    };
-
-                    let byte_start = (self.get_span(node_index).unwrap().lo().0
-                        - source_file.start_pos.0) as usize;
-                    let byte_end = (self.get_span(node_index).unwrap().hi().0
-                        - source_file.start_pos.0) as usize;
-                    let snippet = source_content[byte_start..byte_end].trim();
-                    if matches!(
-                        kind,
-                        NodeKind::TokenBufferToken | NodeKind::TokenBufferDollar
-                    ) {
-                        format!("({} {:?})", kind, snippet)
-                    } else {
-                        format!("({} {})", kind, snippet)
-                    }
-                }
-                NodeType::SingleChild => {
-                    let children = self.get_children(node_index);
-                    let child_index = children[0];
-                    format!(
-                        "({} {})",
-                        kind,
-                        self.dump_to_s_expression(child_index, source_map)
-                    )
-                }
-                NodeType::DoubleChildren => {
-                    let children = self.get_children(node_index);
-                    format!(
-                        "({} {} {})",
-                        kind,
-                        self.dump_to_s_expression(children[0], source_map),
-                        self.dump_to_s_expression(children[1], source_map)
-                    )
-                }
-                NodeType::TripleChildren => {
-                    let children = self.get_children(node_index);
-                    format!(
-                        "({} {} {} {})",
-                        kind,
-                        self.dump_to_s_expression(children[0], source_map),
-                        self.dump_to_s_expression(children[1], source_map),
-                        self.dump_to_s_expression(children[2], source_map)
-                    )
-                }
-                NodeType::QuadrupleChildren => {
-                    let children = self.get_children(node_index);
-                    format!(
-                        "({} {} {} {} {})",
-                        kind,
-                        self.dump_to_s_expression(children[0], source_map),
-                        self.dump_to_s_expression(children[1], source_map),
-                        self.dump_to_s_expression(children[2], source_map),
-                        self.dump_to_s_expression(children[3], source_map)
-                    )
-                }
-                NodeType::MultiChildren => {
-                    let elements = self.get_children(node_index)[0];
-                    let child_nodes = self.get_multi_child_slice(elements).unwrap();
-                    let children_str = child_nodes
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!("({} {})", kind, children_str)
-                }
-                NodeType::SingleWithMultiChildren => {
-                    let children = self.get_children(node_index);
-                    let first_child = children[0];
-                    let multi_children_node = children[1];
-                    let multi_children = self.get_multi_child_slice(multi_children_node).unwrap();
-                    let multi_children_str = multi_children
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!(
-                        "({} {} {})",
-                        kind,
-                        self.dump_to_s_expression(first_child, source_map),
-                        multi_children_str
-                    )
-                }
-                NodeType::DoubleWithMultiChildren => {
-                    let children = self.get_children(node_index);
-                    let first_child = children[0];
-                    let second_child = children[1];
-                    let multi_children_node = children[2];
-                    let multi_children = self.get_multi_child_slice(multi_children_node).unwrap();
-                    let multi_children_str = multi_children
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!(
-                        "({} {} {} {})",
-                        kind,
-                        self.dump_to_s_expression(first_child, source_map),
-                        self.dump_to_s_expression(second_child, source_map),
-                        multi_children_str
-                    )
-                }
-                NodeType::TripleWithMultiChildren => {
-                    let children = self.get_children(node_index);
-                    let first_child = children[0];
-                    let second_child = children[1];
-                    let third_child = children[2];
-                    let multi_children_node = children[3];
-                    let multi_children = self.get_multi_child_slice(multi_children_node).unwrap();
-                    let multi_children_str = multi_children
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!(
-                        "({} {} {} {} {})",
-                        kind,
-                        self.dump_to_s_expression(first_child, source_map),
-                        self.dump_to_s_expression(second_child, source_map),
-                        self.dump_to_s_expression(third_child, source_map),
-                        multi_children_str
-                    )
-                }
-
-                // Complex children patterns
-                NodeType::FunctionDefChildren => {
-                    // a, N, b, N, c (id, params, return_type, clauses, body)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
-
-                    let params = self.get_multi_child_slice(params_node).unwrap();
-                    let params_str = params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} [{}] {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        params_str,
-                        self.dump_to_s_expression(return_type, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::NormalFormHeadDefChildren => {
-                    // a, N, b, N, c (id, type_params, return_type, clauses, body)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let type_params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
-
-                    let type_params = self.get_multi_child_slice(type_params_node).unwrap();
-                    let type_params_str = type_params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} <{}> {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        type_params_str,
-                        self.dump_to_s_expression(return_type, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::AlgebraicEffectChildren => {
-                    // a, N, b, N, c (id, params, return_type, clauses, body)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let return_type = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
-
-                    let params = self.get_multi_child_slice(params_node).unwrap();
-                    let params_str = params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} [{}] {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        params_str,
-                        self.dump_to_s_expression(return_type, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::TypeDefChildren => {
-                    // a, N, b (id, clauses, body)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let clauses_node = children[1];
-                    let body = children[2];
-
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::TraitDefChildren => {
-                    // a, b, N, c (id, super_trait, clauses, body)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let super_trait = children[1];
-                    let clauses_node = children[2];
-                    let body = children[3];
-
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        self.dump_to_s_expression(super_trait, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::ImplTraitDefChildren
-                | NodeType::NamedImplDefChildren
-                | NodeType::ExtendTraitDefChildren => {
-                    // a, b, N, c (trait/name, type, clauses, body)
-                    let children = self.get_children(node_index);
-                    let first = children[0];
-                    let second = children[1];
-                    let clauses_node = children[2];
-                    let body = children[3];
-
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(first, source_map),
-                        self.dump_to_s_expression(second, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::NamedImplTraitDefChildren => {
-                    // a, b, c, N, d (name, trait, type, clauses, body)
-                    let children = self.get_children(node_index);
-                    let name = children[0];
-                    let trait_expr = children[1];
-                    let type_expr = children[2];
-                    let clauses_node = children[3];
-                    let body = children[4];
-
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} {} {} [{}] {})",
-                        kind,
-                        self.dump_to_s_expression(name, source_map),
-                        self.dump_to_s_expression(trait_expr, source_map),
-                        self.dump_to_s_expression(type_expr, source_map),
-                        clauses_str,
-                        self.dump_to_s_expression(body, source_map)
-                    )
-                }
-
-                NodeType::TypeAliasChildren => {
-                    // a, N, b (id, type_params, type)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let type_params_node = children[1];
-                    let type_expr = children[2];
-
-                    let type_params = self.get_multi_child_slice(type_params_node).unwrap();
-                    let type_params_str = type_params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} <{}> {})",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        type_params_str,
-                        self.dump_to_s_expression(type_expr, source_map)
-                    )
-                }
-
-                NodeType::FnTypeChildren => {
-                    // flags_u32, N (modifier_flags, parameter_types)
-                    let children = self.get_children(node_index);
-                    let flags = children[0]; // raw u32 bitmask, NOT a node index
-                    let params_node = children[1];
-
-                    let mods_str = fn_mod_flags_to_string(flags);
-                    let params = self.get_multi_child_slice(params_node).unwrap();
-                    let params_str = params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    if !mods_str.is_empty() {
-                        format!("(FnType [{}] [{}])", mods_str, params_str)
-                    } else {
-                        format!("(FnType [{}])", params_str)
-                    }
-                }
-
-                NodeType::PostfixBinaryChildren => {
-                    let children = self.get_children(node_index);
-                    let lhs = self.dump_to_s_expression(children[0], source_map);
-                    let rhs = self.dump_to_s_expression(children[1], source_map);
-                    let postfix = OpPostfix::from_u32(children[2]);
-                    format!("({:?} {:?} {} {})", kind, postfix.as_str(), lhs, rhs)
-                }
-
-                NodeType::DeriveDefChildren => {
-                    // N, a, N (traits, type, clauses)
-                    let children = self.get_children(node_index);
-                    let traits_node = children[0];
-                    let type_expr = children[1];
-                    let clauses_node = children[2];
-
-                    let traits = self.get_multi_child_slice(traits_node).unwrap();
-                    let traits_str = traits
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} [{}] {} [{}])",
-                        kind,
-                        traits_str,
-                        self.dump_to_s_expression(type_expr, source_map),
-                        clauses_str
-                    )
-                }
-
-                NodeType::AssocDeclChildren => {
-                    // a, N, b, c, N (id, params, type, default, clauses)
-                    let children = self.get_children(node_index);
-                    let id = children[0];
-                    let params_node = children[1];
-                    let type_expr = children[2];
-                    let default_expr = children[3];
-                    let clauses_node = children[4];
-
-                    let params = self.get_multi_child_slice(params_node).unwrap();
-                    let params_str = params
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let clauses = self.get_multi_child_slice(clauses_node).unwrap();
-                    let clauses_str = clauses
-                        .iter()
-                        .map(|&child_index| self.dump_to_s_expression(child_index, source_map))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    format!(
-                        "({} {} <{}> {} {} [{}])",
-                        kind,
-                        self.dump_to_s_expression(id, source_map),
-                        params_str,
-                        self.dump_to_s_expression(type_expr, source_map),
-                        self.dump_to_s_expression(default_expr, source_map),
-                        clauses_str
-                    )
-                }
+    fn fmt_s_expression_list(
+        &self,
+        nodes: &[NodeIndex],
+        source_map: &SourceMap,
+        depth: usize,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        for (idx, &child_index) in nodes.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(" ")?;
             }
-        } else {
-            format!("Invalid node index: {}", node_index)
+            self.fmt_s_expression(child_index, source_map, depth + 1, f)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fmt_s_expression(
+        &self,
+        node_index: NodeIndex,
+        source_map: &SourceMap,
+        depth: usize,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        const MAX_SEXPR_DEPTH: usize = 1024;
+        if depth > MAX_SEXPR_DEPTH {
+            return f.write_str("(<depth limit exceeded>)");
+        }
+        if node_index == 0 {
+            return f.write_str("(<invalid node>)");
+        }
+        let Some(kind) = self.get_node_kind(node_index) else {
+            return f.write_str("(<invalid node>)");
+        };
+        let children = self.get_children(node_index);
+        let child = |i: usize| children.get(i).copied().unwrap_or(0);
+        match kind.node_type() {
+            NodeType::NoChild => {
+                let Some(res) = self.get_span(node_index).and_then(|span| {
+                    with_safe_source_slice(span, source_map, |snippet| {
+                        format_leaf_snippet(kind, snippet.trim(), f)
+                    })
+                }) else {
+                    return write!(f, "({kind} <invalid source>)");
+                };
+                res
+            }
+            NodeType::SingleChild => {
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::DoubleChildren => {
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::TripleChildren => {
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::QuadrupleChildren => {
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(3), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::MultiChildren => {
+                let child_nodes = self.get_multi_child_slice(child(0)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression_list(child_nodes, source_map, depth, f)?;
+                f.write_str(")")
+            }
+            NodeType::SingleWithMultiChildren => {
+                let multi_children = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression_list(multi_children, source_map, depth, f)?;
+                f.write_str(")")
+            }
+            NodeType::DoubleWithMultiChildren => {
+                let multi_children = self.get_multi_child_slice(child(2)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression_list(multi_children, source_map, depth, f)?;
+                f.write_str(")")
+            }
+            NodeType::TripleWithMultiChildren => {
+                let multi_children = self.get_multi_child_slice(child(3)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression_list(multi_children, source_map, depth, f)?;
+                f.write_str(")")
+            }
+            NodeType::FunctionDefChildren => {
+                let params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                let clauses = self.get_multi_child_slice(child(3)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(params, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(4), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::NormalFormHeadDefChildren => {
+                let type_params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                let clauses = self.get_multi_child_slice(child(3)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" <")?;
+                self.fmt_s_expression_list(type_params, source_map, depth, f)?;
+                f.write_str("> ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(4), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::AlgebraicEffectChildren => {
+                let params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                let clauses = self.get_multi_child_slice(child(3)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(params, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(4), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::TypeDefChildren => {
+                let clauses = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::TraitDefChildren => {
+                let clauses = self.get_multi_child_slice(child(2)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(3), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::ImplTraitDefChildren
+            | NodeType::NamedImplDefChildren
+            | NodeType::ExtendTraitDefChildren => {
+                let clauses = self.get_multi_child_slice(child(2)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(3), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::NamedImplTraitDefChildren => {
+                let clauses = self.get_multi_child_slice(child(3)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(4), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::TypeAliasChildren => {
+                let type_params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" <")?;
+                self.fmt_s_expression_list(type_params, source_map, depth, f)?;
+                f.write_str("> ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::FnTypeChildren => {
+                let flags = child(0);
+                let mods_str = fn_mod_flags_to_string(flags);
+                let params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                if !mods_str.is_empty() {
+                    write!(f, "(FnType [{mods_str}] [")?;
+                } else {
+                    f.write_str("(FnType [")?;
+                }
+                self.fmt_s_expression_list(params, source_map, depth, f)?;
+                f.write_str("])")
+            }
+            NodeType::PostfixBinaryChildren => {
+                let postfix = OpPostfix::from_u32(child(2));
+                write!(f, "({kind:?} ")?;
+                write_sexpr_quoted(f, postfix.as_str())?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(")")
+            }
+            NodeType::DeriveDefChildren => {
+                let traits = self.get_multi_child_slice(child(0)).unwrap_or(&[]);
+                let clauses = self.get_multi_child_slice(child(2)).unwrap_or(&[]);
+                write!(f, "({kind} [")?;
+                self.fmt_s_expression_list(traits, source_map, depth, f)?;
+                f.write_str("] ")?;
+                self.fmt_s_expression(child(1), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("])")
+            }
+            NodeType::AssocDeclChildren => {
+                let params = self.get_multi_child_slice(child(1)).unwrap_or(&[]);
+                let clauses = self.get_multi_child_slice(child(4)).unwrap_or(&[]);
+                write!(f, "({kind} ")?;
+                self.fmt_s_expression(child(0), source_map, depth + 1, f)?;
+                f.write_str(" <")?;
+                self.fmt_s_expression_list(params, source_map, depth, f)?;
+                f.write_str("> ")?;
+                self.fmt_s_expression(child(2), source_map, depth + 1, f)?;
+                f.write_str(" ")?;
+                self.fmt_s_expression(child(3), source_map, depth + 1, f)?;
+                f.write_str(" [")?;
+                self.fmt_s_expression_list(clauses, source_map, depth, f)?;
+                f.write_str("])")
+            }
         }
     }
+}
+
+/// Context-carrying `Display` adapter rendering an [`Ast`] (or subtree) as a
+/// properly escaped Lisp-style S-expression per `AGENTS.md` §5.
+pub struct AstDisplay<'a> {
+    ast: &'a Ast,
+    root: NodeIndex,
+    source_map: &'a SourceMap,
+}
+
+impl<'a> AstDisplay<'a> {
+    pub fn new(ast: &'a Ast, source_map: &'a SourceMap) -> Self {
+        Self {
+            ast,
+            root: ast.root,
+            source_map,
+        }
+    }
+
+    pub fn subtree(ast: &'a Ast, root: NodeIndex, source_map: &'a SourceMap) -> Self {
+        Self {
+            ast,
+            root,
+            source_map,
+        }
+    }
+}
+
+impl fmt::Display for AstDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.ast.fmt_s_expression(self.root, self.source_map, 0, f)
+    }
+}
+
+/// Safely inspect the UTF-8 source slice for `span` without panicking on missing
+/// source text, dummy spans, out-of-range offsets, or non-UTF-8 boundaries.
+pub(crate) fn with_safe_source_slice<R>(
+    span: Span,
+    source_map: &SourceMap,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
+    let source_file = source_map.lookup_source_file(span.lo());
+    let content = source_file.src.as_deref()?;
+    let byte_start = span.lo().0.checked_sub(source_file.start_pos.0)? as usize;
+    let byte_end = span.hi().0.checked_sub(source_file.start_pos.0)? as usize;
+    if byte_start <= byte_end
+        && byte_end <= content.len()
+        && content.is_char_boundary(byte_start)
+        && content.is_char_boundary(byte_end)
+    {
+        Some(f(&content[byte_start..byte_end]))
+    } else {
+        None
+    }
+}
+
+/// Write a double-quoted, S-expression-safe escaped string literal.
+pub(crate) fn write_sexpr_quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    f.write_str("\"")?;
+    for ch in text.chars() {
+        match ch {
+            '\\' => f.write_str("\\\\")?,
+            '"' => f.write_str("\\\"")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '\0' => f.write_str("\\0")?,
+            c if c.is_control() => write!(f, "\\u{{{:x}}}", c as u32)?,
+            c => write!(f, "{c}")?,
+        }
+    }
+    f.write_str("\"")
+}
+
+/// Returns `true` when an S-expression atom must be quoted to remain unambiguously parseable.
+fn needs_sexpr_quoting(kind: NodeKind, snippet: &str) -> bool {
+    if matches!(
+        kind,
+        NodeKind::Str | NodeKind::Char | NodeKind::TokenBufferToken | NodeKind::TokenBufferDollar
+    ) {
+        return true;
+    }
+    snippet.is_empty()
+        || snippet.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ';' | '\\')
+        })
+}
+
+/// Format a leaf AST node `(Kind payload)` with proper S-expression escaping.
+pub(crate) fn format_leaf_snippet(
+    kind: NodeKind,
+    snippet: &str,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    write!(f, "({kind} ")?;
+    if needs_sexpr_quoting(kind, snippet) {
+        write_sexpr_quoted(f, snippet)?;
+    } else {
+        f.write_str(snippet)?;
+    }
+    f.write_str(")")
 }
 
 #[cfg(test)]
@@ -1945,5 +1864,76 @@ mod tests {
         );
         assert_eq!(ast.get_span(dummy), Some(rustc_span::DUMMY_SP));
         assert_eq!(ast.get_span(root), Some(Span::new(BytePos(0), BytePos(20))));
+    }
+
+    #[test]
+    fn ast_display_escapes_string_and_char_leaves_and_survives_malformed_nodes() {
+        let sm = SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+        let src = "\"hello ) \\\"world\\\"\\n\" ')'";
+        let sf = sm.new_source_file(rustc_span::FileName::Custom("sexpr.fl".into()), src.into());
+        let base = sf.start_pos;
+        let str_end = src.find(" ')'").unwrap() as u32;
+        let char_start = str_end + 1;
+        let char_end = src.len() as u32;
+
+        let mut ast = Ast::new(base);
+        let str_node = NodeBuilder::new(
+            NodeKind::Str,
+            Span::new(base + BytePos(0), base + BytePos(str_end)),
+        )
+        .build(&mut ast);
+        let char_node = NodeBuilder::new(
+            NodeKind::Char,
+            Span::new(base + BytePos(char_start), base + BytePos(char_end)),
+        )
+        .build(&mut ast);
+        // Malformed node with dummy/out-of-range span and invalid multi-child pointer.
+        let bad_leaf = NodeBuilder::new(NodeKind::Id, Span::new(BytePos(9999), BytePos(10005)))
+            .build(&mut ast);
+        let root = NodeBuilder::new(
+            NodeKind::FileScope,
+            Span::new(base + BytePos(0), base + BytePos(char_end)),
+        )
+        .add_multiple_children(vec![str_node, char_node, bad_leaf, 999_999])
+        .build(&mut ast);
+        ast.root = root;
+
+        let rendered = format!("{}", ast.display(&sm));
+        let visited = crate::ast_visitor::dump_ast_to_s_expression(&ast, root, &sm);
+        assert_eq!(rendered, visited);
+        assert!(rendered.contains("(Str \""), "{rendered}");
+        assert!(rendered.contains("(Char \"')'\")"), "{rendered}");
+        assert!(rendered.contains("(Id <invalid source>)"), "{rendered}");
+
+        // Verify S-expression parentheses are strictly balanced outside string literals.
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for ch in rendered.chars() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_string = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        assert!(depth >= 0, "unbalanced `)` in S-expression: {rendered}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !in_string,
+            "unterminated string in S-expression: {rendered}"
+        );
+        assert_eq!(depth, 0, "unbalanced S-expression: {rendered}");
     }
 }
