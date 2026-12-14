@@ -19,3 +19,18 @@
 [设计说明](../docs/program-verification/lean-osl.md)解释模型和编译器的接入边界。[VC](Flurry/VC.lean) 对全称保证与存在见证分别生成 Lean 命题。[Gradual](Flurry/Gradual.lean) 把静态证明或带正确性证明的动态判定器转换成执行计划。[Slice](Flurry/Slice.lean) 展示了边界检查与空间权限如何共同保证一次读取。
 
 在 Lean 中导入 `Flurry`，执行 `#print Flurry.vc_split` 可查看整个多出口规则，执行 `#print axioms Flurry.gradual_sound` 可检查证明依赖。
+
+## 渐近成本
+
+[Cost](Flurry/Cost.lean) 从相同轨迹导出预算和紧确最坏成本。[Segment](Flurry/Segment.lean) 将切片区间表示为逐格分离合取。[Scan](Flurry/Scan.lean) 对首个零值查找同时证明结果、访问范围、堆保持和最坏事件数。可重点检查 `Scan.search_contract`、`Scan.erase_search`、`Scan.worst_case`、`Scan.framed_scan` 与 `Scan.linear`。
+
+在 `formal/` 目录运行以下例子，可直接比较同一输入的两条轨迹。长度 3 的切片全部为 1，所以两者都交付缺失。
+
+~~~sh
+lake env lean --stdin <<'LEAN'
+import Flurry
+open Flurry Flurry.Scan
+#eval (run (program .checked 3) (ones 3)).map fun o => (o.exit, o.trace)
+#eval (run (program .certified 3) (ones 3)).map fun o => (o.exit, o.trace)
+LEAN
+~~~

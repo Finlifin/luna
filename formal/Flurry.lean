@@ -1,2 +1,2 @@
 import Flurry.Examples
-import Flurry.Slice
+import Flurry.Scan
