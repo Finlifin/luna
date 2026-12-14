@@ -1,14 +1,14 @@
 use builtin.fmt.{ByteWriter, Debug}
 use collections.hash_map.{HashMap, HashMapIter}
 use hash.sip.RandomState;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 
 {-
-    Hash-indexed set HashSet<T, .S, .A, .allocator> and consuming iterator
-    HashSetIter<T, .A, .allocator>, structurally backed by
-    HashMap<T, void, .S = S, .A = A, .allocator = allocator>.
+    Hash-indexed set `HashSet<T, .S, .A, .allocator>` and consuming iterator
+    `HashSetIter<T, .A, .allocator>`, structurally backed by
+    `HashMap<T, void, .S = S, .A = A, .allocator = allocator>`.
 
-    Inherits structural affine Drop, zero-sized value array optimization, and
+    Inherits structural affine `Drop`, zero-sized value array optimization, and
     runtime-dependent allocator delivery with zero overhead for globals.
 -}
 pub struct HashSet
@@ -33,14 +33,16 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        HashSet<T, .S = S, .A = A, .allocator = alloc> {
-            raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.new(),
-        }
+        HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.new() }
     }
 
-    pub fn with_capacity(capacity: usize) -> !AllocErr Self {
-        let map = HashMap<T, void, .S = S, .A = A, .allocator = alloc>.with_capacity(capacity)!;
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+        let map = HashMap<T, void, .S = S, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: map }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 }
 
@@ -53,9 +55,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn default() -> Self {
-        HashSet<T, .S = S, .A = A, .allocator = alloc>.new()
-    }
+    fn default() -> Self = HashSet<T, .S = S, .A = A, .allocator = alloc>.new();
 }
 
 impl HashSet<T, .S = S, .A = A, .allocator = alloc>
@@ -68,41 +68,36 @@ where
     quote alloc: lift *A,
 {
     pub fn with_hasher(hash_builder: S) -> Self {
-        HashSet<T, .S = S, .A = A, .allocator = alloc> {
-            raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.with_hasher(hash_builder),
-        }
+        HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: HashMap<T, void, .S = S, .A = A, .allocator = alloc>.with_hasher(hash_builder) }
     }
 
-    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> !AllocErr Self {
-        let map = HashMap<T, void, .S = S, .A = A, .allocator = alloc>.with_capacity_and_hasher(
-            capacity,
-            hash_builder,
-        )!;
+    pub fn try_with_capacity_and_hasher(capacity: usize, hash_builder: S) -> !AllocErr Self {
+        let map = HashMap<T, void, .S = S, .A = A, .allocator = alloc>.try_with_capacity_and_hasher(capacity, hash_builder)!;
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: map }
     }
 
-    pub fn hasher(*self) -> &self *S {
-        self.raw_map.hasher()
+    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity_and_hasher(capacity, hash_builder))
     }
 
-    pub fn len(*self) -> usize {
-        self.raw_map.len()
-    }
+    pub fn hasher(*self) -> &self *S = self.raw_map.hasher();
 
-    pub fn capacity(*self) -> usize {
-        self.raw_map.capacity()
-    }
+    pub fn len(*self) -> usize = self.raw_map.len();
 
-    pub fn is_empty(*self) -> bool {
-        self.raw_map.is_empty()
-    }
+    pub fn capacity(*self) -> usize = self.raw_map.capacity();
+
+    pub fn is_empty(*self) -> bool = self.raw_map.is_empty();
 
     pub fn clear(*self) {
         self.raw_map.clear();
     }
 
-    pub fn reserve(*self, additional: usize) -> !AllocErr void {
-        self.raw_map.reserve(additional)
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        self.raw_map.try_reserve(additional)
+    }
+
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.try_reserve(additional))
     }
 }
 
@@ -116,34 +111,23 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn insert(*self, value: T) -> !AllocErr bool {
-        let prev = self.raw_map.insert(value, ())!;
+    pub fn try_insert(*self, value: T) -> !AllocErr bool {
+        let prev = self.raw_map.try_insert(value, ())!;
         prev.is_none()
     }
 
-    pub fn remove(*self, value: T) -> bool {
-        self.raw_map.remove(value).is_some()
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.try_insert(value))
     }
 
-    pub fn contains_ref(*self, value: *T) -> bool {
-        self.raw_map.contains_key_ref(value)
-    }
+    pub fn remove(*self, value: T) -> bool = self.raw_map.remove(value).is_some();
 
-    pub fn contains(*self, value: T) -> bool {
-        self.raw_map.contains_key(value)
-    }
-}
+    pub fn remove_ref(*self, value: *T) -> bool = self.raw_map.remove_ref(value).is_some();
 
-impl HashSet<T, .S = S, .A = A, .allocator = alloc>
-where
-    T :- Eq + Hash + Clone,
-    S: Type,
-    requires S :- BuildHasher,
-    requires S.HasherTy :- Hasher,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
+    pub fn contains_ref(*self, value: *T) -> bool = self.raw_map.contains_key_ref(value);
+
+    pub fn contains(*self, value: T) -> bool = self.raw_map.contains_key(value);
+
     pub fn is_subset(*self, other: *HashSet<T, .S = OS, .A = B, .allocator = other_alloc>) -> bool
     where
         OS: Type,
@@ -153,21 +137,15 @@ where
         requires B :- Allocator,
         quote other_alloc: lift *B,
     {
-        if self.raw_map.len() > other.raw_map.len() {
-            return false;
-        }
+        return false while self.raw_map.len() > other.raw_map.len();
         let cap = self.raw_map.bucket_count();
-        var i: usize = 0;
-        while i < cap {
-            self.raw_map.clone_key_at(i) match {
-                elem? => {
-                    if not other.raw_map.contains_key(elem) {
-                        return false;
-                    }
+        for i in 0usize..cap {
+            self.raw_map.key_ptr_at(i) match {
+                k_ptr? => {
+                    return false while not other.raw_map.contains_key_ref(k_ptr);
                 },
                 null => {},
             }
-            i = i + 1;
         }
         true
     }
@@ -182,17 +160,13 @@ where
         quote other_alloc: lift *B,
     {
         let cap = self.raw_map.bucket_count();
-        var i: usize = 0;
-        while i < cap {
-            self.raw_map.clone_key_at(i) match {
-                elem? => {
-                    if other.raw_map.contains_key(elem) {
-                        return false;
-                    }
+        for i in 0usize..cap {
+            self.raw_map.key_ptr_at(i) match {
+                k_ptr? => {
+                    return false while other.raw_map.contains_key_ref(k_ptr);
                 },
                 null => {},
             }
-            i = i + 1;
         }
         true
     }
@@ -214,6 +188,10 @@ where
     pub fn try_clone(*self) -> &self.try_clone_view() !AllocErr Self {
         let cloned = self.raw_map.try_clone()!;
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: cloned }
+    }
+
+    pub fn clone(*self) -> &self.try_clone_view() !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(self.try_clone())
     }
 }
 
@@ -239,10 +217,7 @@ where
     inline fn iterate(self) -> #emit_item<T> void {
         var iter = self;
         while true {
-            let (elem, _) = iter.raw_iter.next_entry() match {
-                found? => found,
-                null => break,
-            }
+            let (elem, _)? = iter.raw_iter.next_entry() else { break; }
             emit_item(elem)#;
         }
     }
@@ -260,9 +235,7 @@ where
     assoc Iter: Type = HashSetIter<T, .A = A, .allocator = alloc>;
 
     fn into_iter(self) -> HashSetIter<T, .A = A, .allocator = alloc> {
-        HashSetIter<T, .A = A, .allocator = alloc> {
-            raw_iter: self.raw_map.into_iter(),
-        }
+        HashSetIter<T, .A = A, .allocator = alloc> { raw_iter: self.raw_map.into_iter() }
     }
 }
 
@@ -289,7 +262,5 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn as_ref(*self) -> *HashMap<T, void, .S = S, .A = A, .allocator = alloc> {
-        self.raw_map
-    }
+    fn as_ref(*self) -> *HashMap<T, void, .S = S, .A = A, .allocator = alloc> = self.raw_map;
 }
