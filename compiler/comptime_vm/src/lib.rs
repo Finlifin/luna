@@ -46,6 +46,7 @@ pub use cmtt::{
     splice_body_fragment, splice_pattern_fragment, validate_pattern_runtime_interface,
     validate_runtime_interface,
 };
+pub use comptime_runtime::invoke::HostSandboxConfig;
 pub use cont::{
     BytecodeActivation, HostObserve, HostReply, HostRequest, ResumeAction, SuspendedVmFrame,
     VmStepOutcome,
@@ -69,8 +70,9 @@ pub use slots::{
     SlotRefMeta, SlotsCheckpoint,
 };
 pub use synth::{
-    STAGED_DECL_BIT, StagedImplDef, StagedLocalDef, StagedMethodDef, StagedNominalDef,
-    StagedSynthDefs, SynthCheckpoint, SynthCommit, SynthDeclKey, SynthDeclKind, SynthFieldSpec,
+    STAGED_DECL_BIT, StagedFunctionDef, StagedImplDef, StagedLocalDef, StagedMethodDef,
+    StagedModuleDef, StagedNominalDef, StagedSynthDefs, StagedTraitAssocSpec, StagedTraitDef,
+    StagedTypeAliasDef, SynthCheckpoint, SynthCommit, SynthDeclKey, SynthDeclKind, SynthFieldSpec,
     SynthVariantSpec, decode_nominal_fields, decode_nominal_variants, encode_synth_fields,
     encode_synth_variants, is_staged_decl,
 };
@@ -79,4 +81,7 @@ pub use value::{
     ArenaObjKind, CodeHandleId, ComptimeVal, NarrowKind, SlotRefId, VmVal, VmValTag, layout,
 };
 pub use vm::{CLOSURE_STORE_TAG, ComptimeVm, ExecutionTier, LiveClosure, comptime_intrinsic};
-pub use world::{ComptimeHost, ComptimeServices, FcuComptimeHost, type_head_key_for_term};
+pub use world::{
+    ComptimeHost, ComptimeServices, FcuComptimeHost, IirFuncSnapshot, IirParamSnapshot,
+    PipelineArtifact, type_head_key_for_term,
+};

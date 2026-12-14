@@ -63,7 +63,7 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
                     let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
                     stack.extend(arg_vec.iter().copied());
                     match self.nominal_kind(decl) {
-                        Some(NominalKind::Struct) => {
+                        Some(NominalKind::Struct | NominalKind::Union) => {
                             if let Ok(fields) = self.resolve_nominal_fields(decl) {
                                 for f in fields {
                                     let fty = instantiate_term(self.host, f.ty, &arg_vec);
@@ -304,6 +304,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             let nom = self.staged.lookup_nominal(decl)?;
             return match nom.key.kind {
                 crate::synth::SynthDeclKind::Struct => Some(NominalKind::Struct),
+                crate::synth::SynthDeclKind::Union => Some(NominalKind::Union),
                 crate::synth::SynthDeclKind::Newtype => Some(NominalKind::Newtype),
                 crate::synth::SynthDeclKind::Enum => Some(NominalKind::Enum),
                 _ => None,
@@ -312,6 +313,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
         let hdr = self.host.ensure_nominal_header(decl).ok()?;
         match hdr.kind {
             DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
+            DeclKind::Union => Some(NominalKind::Union),
             DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
             DeclKind::Newtype => Some(NominalKind::Newtype),
             _ => None,
@@ -332,6 +334,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             };
             let k = match nom.key.kind {
                 crate::synth::SynthDeclKind::Struct => NominalKind::Struct,
+                crate::synth::SynthDeclKind::Union => NominalKind::Union,
                 crate::synth::SynthDeclKind::Newtype => NominalKind::Newtype,
                 crate::synth::SynthDeclKind::Enum => NominalKind::Enum,
                 _ => return Ok(None),
@@ -343,6 +346,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
             };
             let k = match hdr.kind {
                 DeclKind::Struct | DeclKind::SyntheticStruct => NominalKind::Struct,
+                DeclKind::Union => NominalKind::Union,
                 DeclKind::Enum | DeclKind::SyntheticEnum => NominalKind::Enum,
                 DeclKind::Newtype => NominalKind::Newtype,
                 _ => return Ok(None),
@@ -380,6 +384,14 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
                     PackedMode::Byte => NominalLayoutIds::PackedStruct(tys),
                     PackedMode::Bit => NominalLayoutIds::BitPackedStruct(tys),
                 }))
+            }
+            NominalKind::Union => {
+                let fields = self.resolve_nominal_fields(decl)?;
+                let tys: SmallVec<[TermId; 8]> = fields
+                    .into_iter()
+                    .map(|f| instantiate(self.host, f.ty))
+                    .collect();
+                Ok(Some(NominalLayoutIds::Union(tys)))
             }
             NominalKind::Newtype => {
                 if let Some(r) = rep.get() {
@@ -491,6 +503,7 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
                     match meta.kind {
                         DeclKind::Struct
                         | DeclKind::SyntheticStruct
+                        | DeclKind::Union
                         | DeclKind::Enum
                         | DeclKind::SyntheticEnum
                         | DeclKind::Newtype => {
@@ -551,7 +564,7 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
         };
         let kind = self.nominal_kind(decl);
         match kind {
-            Some(NominalKind::Struct) => {
+            Some(NominalKind::Struct | NominalKind::Union) => {
                 let packed = if is_staged_decl(decl) {
                     self.staged
                         .lookup_nominal(decl)
@@ -2370,6 +2383,7 @@ fn nominal_kind_of<H: ComptimeHost + ?Sized>(
         let nom = staged.lookup_nominal(decl)?;
         return match nom.key.kind {
             crate::synth::SynthDeclKind::Struct => Some(NominalKind::Struct),
+            crate::synth::SynthDeclKind::Union => Some(NominalKind::Union),
             crate::synth::SynthDeclKind::Newtype => Some(NominalKind::Newtype),
             crate::synth::SynthDeclKind::Enum => Some(NominalKind::Enum),
             _ => None,
@@ -2378,6 +2392,7 @@ fn nominal_kind_of<H: ComptimeHost + ?Sized>(
     let hdr = host.ensure_nominal_header(decl).ok()?;
     match hdr.kind {
         DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
+        DeclKind::Union => Some(NominalKind::Union),
         DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
         DeclKind::Newtype => Some(NominalKind::Newtype),
         _ => None,
@@ -2392,6 +2407,9 @@ fn decl_display_name<H: ComptimeHost + ?Sized>(
     if is_staged_decl(decl) {
         if let Some(nom) = staged.lookup_nominal(decl) {
             return host.pool().sym_str(nom.name).to_string();
+        }
+        if let Some(tr) = staged.lookup_trait(decl) {
+            return host.pool().sym_str(tr.name).to_string();
         }
         return format!("synth_{}", decl.0 & !crate::synth::STAGED_DECL_BIT);
     }

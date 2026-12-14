@@ -3,8 +3,10 @@
 //! (`03-body-ir-and-comptime.md` §三.4).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use body_ir::BodyIr;
+use comptime_runtime::invoke::HostSandboxConfig;
 use fcu::{
     AliasDefData, AssociatedRecipeData, ConstValData, DeclAttrBits, DeclMeta, DeclSigData,
     Dependee, Fcu, FileId, FnVerificationSummary, GeneratorData, ImplHeaderData, NominalHeaderData,
@@ -23,6 +25,39 @@ use crate::cont::{HostObserve, HostRequest};
 use crate::error::{VmError, VmResult};
 use crate::jit::ComptimeJitEngine;
 use crate::memo::MemoDepStore;
+
+/// Read-only parameter descriptor exposed via compiler-issued `IIR.AccessToken`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IirParamSnapshot {
+    pub name: String,
+    pub type_name: String,
+}
+
+/// Frozen read-only snapshot of a lowered `IirUnit` registered for the duration of
+/// an active `^attrs.compilation.pipeline` callback invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IirFuncSnapshot {
+    pub handle_id: u64,
+    pub decl_id: DeclId,
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<IirParamSnapshot>,
+    pub return_type: String,
+    pub op_count: usize,
+    pub block_count: usize,
+    pub body_sexpr: String,
+    pub is_frozen: bool,
+}
+
+/// Custom external artifact emitted by a `^attrs.compilation.pipeline` callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineArtifact {
+    pub func_handle_id: u64,
+    pub func_name: String,
+    pub kind: String,
+    pub name: String,
+    pub content: String,
+}
 
 /// Abstract on-demand semantic host consumed by [`crate::vm::ComptimeVm`].
 ///
@@ -65,6 +100,33 @@ pub trait ComptimeHost {
     /// Enable or disable the Proposal 0002 Tier-1 sandbox mode permitting
     /// `meta.runtime.invoke_fn` to load runtime function bodies under fuel limits.
     fn set_runtime_invoke_sandbox(&mut self, _enabled: bool) {}
+
+    /// Returns `true` when executing inside a Proposal 0002 Tier-1 sandbox.
+    fn is_runtime_invoke_sandbox(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when `meta.definitions` item synthesis is allowed in the current phase.
+    fn allows_item_synthesis(&self) -> bool {
+        !self.is_runtime_invoke_sandbox()
+    }
+
+    /// Compiler-enforced deterministic sandbox configuration for `meta.runtime.invoke*`.
+    fn runtime_invoke_sandbox_config(&self) -> HostSandboxConfig {
+        HostSandboxConfig::default()
+    }
+
+    /// Lookup a live, compiler-minted frozen function IIR snapshot for `handle_id`.
+    /// Returns `None` for unknown, forged, or revoked handles.
+    fn lookup_iir_func_snapshot(&self, _handle_id: u64) -> Option<IirFuncSnapshot> {
+        None
+    }
+
+    /// Record a custom external artifact emitted by an active `^attrs.compilation.pipeline` callback.
+    /// Returns `false` if `artifact.func_handle_id` is not an active compiler-issued handle.
+    fn emit_pipeline_artifact(&mut self, _artifact: PipelineArtifact) -> bool {
+        false
+    }
 
     /// Content hash of a declaration's source/body for `meta.runtime.invoke` Early Cutoff caching.
     fn decl_code_hash(&mut self, decl: DeclId) -> [u8; 32] {
@@ -289,6 +351,10 @@ pub struct ComptimeServices {
     member_attr_objects: RwLock<FxHashMap<DeclId, Vec<TermId>>>,
     member_spans: RwLock<FxHashMap<DeclId, Vec<(FileId, SourceSpan)>>>,
     enum_variant_field_spans: RwLock<FxHashMap<DeclId, Vec<Vec<(FileId, SourceSpan)>>>>,
+    pipeline_snapshots: RwLock<FxHashMap<u64, IirFuncSnapshot>>,
+    pipeline_artifacts: RwLock<Vec<PipelineArtifact>>,
+    next_iir_handle_id: AtomicU64,
+    runtime_invoke_sandbox: RwLock<HostSandboxConfig>,
 }
 
 impl Default for ComptimeServices {
@@ -308,7 +374,82 @@ impl ComptimeServices {
             member_attr_objects: RwLock::new(FxHashMap::default()),
             member_spans: RwLock::new(FxHashMap::default()),
             enum_variant_field_spans: RwLock::new(FxHashMap::default()),
+            pipeline_snapshots: RwLock::new(FxHashMap::default()),
+            pipeline_artifacts: RwLock::new(Vec::new()),
+            next_iir_handle_id: AtomicU64::new(1),
+            runtime_invoke_sandbox: RwLock::new(HostSandboxConfig::default()),
         }
+    }
+
+    /// Mint a fresh non-zero compiler-issued IIR handle ID and register its frozen snapshot.
+    pub fn register_iir_func_snapshot(&self, mut snapshot: IirFuncSnapshot) -> u64 {
+        let id = self.next_iir_handle_id.fetch_add(1, Ordering::Relaxed);
+        snapshot.handle_id = id;
+        self.pipeline_snapshots.write().insert(id, snapshot);
+        id
+    }
+
+    /// Revoke a previously minted IIR handle so stale tokens cannot inspect IIR after task exit.
+    pub fn revoke_iir_func_snapshot(&self, handle_id: u64) {
+        self.pipeline_snapshots.write().remove(&handle_id);
+    }
+
+    /// Lookup an active compiler-issued IIR snapshot by handle ID.
+    pub fn lookup_iir_func_snapshot(&self, handle_id: u64) -> Option<IirFuncSnapshot> {
+        if handle_id == 0 {
+            return None;
+        }
+        self.pipeline_snapshots.read().get(&handle_id).cloned()
+    }
+
+    /// Record an artifact emitted for an active compiler-issued IIR handle.
+    pub fn emit_pipeline_artifact(&self, artifact: PipelineArtifact) -> bool {
+        if artifact.func_handle_id == 0 {
+            return false;
+        }
+        let is_live = self
+            .pipeline_snapshots
+            .read()
+            .get(&artifact.func_handle_id)
+            .is_some_and(|s| s.is_frozen);
+        if !is_live {
+            return false;
+        }
+        self.pipeline_artifacts.write().push(artifact);
+        true
+    }
+
+    /// Drain all artifacts emitted for `handle_id` (used when committing a successful pipeline task).
+    pub fn take_pipeline_artifacts_for_handle(&self, handle_id: u64) -> Vec<PipelineArtifact> {
+        let mut guard = self.pipeline_artifacts.write();
+        let mut matched = Vec::new();
+        let mut kept = Vec::with_capacity(guard.len());
+        for art in guard.drain(..) {
+            if art.func_handle_id == handle_id {
+                matched.push(art);
+            } else {
+                kept.push(art);
+            }
+        }
+        *guard = kept;
+        matched
+    }
+
+    /// Discard any staged artifacts emitted for a failed pipeline task.
+    pub fn discard_pipeline_artifacts_for_handle(&self, handle_id: u64) {
+        self.pipeline_artifacts
+            .write()
+            .retain(|a| a.func_handle_id != handle_id);
+    }
+
+    /// Configure the compiler-enforced Tier-2 sandbox policy for `meta.runtime.invoke*`.
+    pub fn set_runtime_invoke_sandbox_config(&self, cfg: HostSandboxConfig) {
+        *self.runtime_invoke_sandbox.write() = cfg;
+    }
+
+    /// Read the active compiler-enforced Tier-2 sandbox policy.
+    pub fn runtime_invoke_sandbox_config(&self) -> HostSandboxConfig {
+        self.runtime_invoke_sandbox.read().clone()
     }
 
     pub fn register_normal_form_role(&self, head: DeclId, role: NormalFormRole) {
@@ -450,6 +591,26 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn set_runtime_invoke_sandbox(&mut self, enabled: bool) {
         self.allow_runtime_invoke = enabled;
+    }
+
+    fn is_runtime_invoke_sandbox(&self) -> bool {
+        self.allow_runtime_invoke
+    }
+
+    fn runtime_invoke_sandbox_config(&self) -> HostSandboxConfig {
+        self.services
+            .map(|s| s.runtime_invoke_sandbox_config())
+            .unwrap_or_default()
+    }
+
+    fn lookup_iir_func_snapshot(&self, handle_id: u64) -> Option<IirFuncSnapshot> {
+        self.services
+            .and_then(|s| s.lookup_iir_func_snapshot(handle_id))
+    }
+
+    fn emit_pipeline_artifact(&mut self, artifact: PipelineArtifact) -> bool {
+        self.services
+            .is_some_and(|s| s.emit_pipeline_artifact(artifact))
     }
 
     fn decl_code_hash(&mut self, decl: DeclId) -> [u8; 32] {
@@ -728,5 +889,69 @@ pub fn type_head_key_for_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey 
         RawTag::CODE_EXPR => TypeHeadKey::new(TypeHeadKind::CodeExpr, 0),
         RawTag::CODE_PATTERN => TypeHeadKey::new(TypeHeadKind::CodePattern, 0),
         _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_iir_registry_mints_verifies_emits_and_revokes_handles() {
+        let services = ComptimeServices::new();
+        assert!(services.lookup_iir_func_snapshot(0).is_none());
+        assert!(services.lookup_iir_func_snapshot(999).is_none());
+
+        let hid = services.register_iir_func_snapshot(IirFuncSnapshot {
+            handle_id: 0,
+            decl_id: DeclId(7),
+            name: "step_kernel".into(),
+            symbol: "step_kernel".into(),
+            params: vec![IirParamSnapshot {
+                name: "x".into(),
+                type_name: "f32".into(),
+            }],
+            return_type: "f32".into(),
+            op_count: 5,
+            block_count: 1,
+            body_sexpr: "(iir-unit step_kernel)".into(),
+            is_frozen: true,
+        });
+        assert_ne!(hid, 0);
+        let snap = services
+            .lookup_iir_func_snapshot(hid)
+            .expect("live handle must resolve");
+        assert_eq!(snap.name, "step_kernel");
+        assert_eq!(snap.params.len(), 1);
+
+        assert!(services.emit_pipeline_artifact(PipelineArtifact {
+            func_handle_id: hid,
+            func_name: "step_kernel".into(),
+            kind: "custom-ir".into(),
+            name: "step_kernel.cir".into(),
+            content: "emit-ok".into(),
+        }));
+        // Forged handle ID must be rejected
+        assert!(!services.emit_pipeline_artifact(PipelineArtifact {
+            func_handle_id: hid + 99,
+            func_name: "forged".into(),
+            kind: "custom-ir".into(),
+            name: "forged.cir".into(),
+            content: "bad".into(),
+        }));
+
+        let arts = services.take_pipeline_artifacts_for_handle(hid);
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].content, "emit-ok");
+
+        services.revoke_iir_func_snapshot(hid);
+        assert!(services.lookup_iir_func_snapshot(hid).is_none());
+        assert!(!services.emit_pipeline_artifact(PipelineArtifact {
+            func_handle_id: hid,
+            func_name: "step_kernel".into(),
+            kind: "custom-ir".into(),
+            name: "after_revoke.cir".into(),
+            content: "stale".into(),
+        }));
     }
 }

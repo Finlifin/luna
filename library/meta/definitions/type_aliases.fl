@@ -16,8 +16,7 @@ use text.bindings.concat as str_concat;
     Transactional draft builder for transparent type aliases (`WL-05-18`).
     `EvalType()` resolves concrete non-generic alias targets directly without
     unfolding opaque normal-form heads; `to_source()` renders the declaration
-    source; `publish()` validates and reports `UnsupportedDeclaration` while
-    standalone item-level alias publication hooks remain unwired in the VM.
+    source; `publish()` stages and publishes the alias via `build_type_alias`.
 -}
 pub struct TypeAliasBuilder {
     name: Symbol,
@@ -109,8 +108,16 @@ impl TypeAliasBuilder {
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
-        self.validate()!;
-        -- Compiler item-level typealias publication hook is not yet wired in the VM.
-        error BuildErr.UnsupportedDeclaration
+        let target_ty = self.EvalType()!;
+        let is_public = self.visibility match {
+            .public => true,
+            .package => false,
+            .module_private => return error BuildErr.InvalidVisibility,
+        };
+        let path = bindings.TryBuildTypeAlias(self.name, target_ty, is_public) match {
+            p? => p,
+            null => return error BuildErr.AlreadyPublished,
+        };
+        ItemHandle.new(path, .visibility = self.visibility)
     }
 }

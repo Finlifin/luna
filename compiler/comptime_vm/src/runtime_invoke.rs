@@ -9,7 +9,7 @@ use comptime_runtime::flat_value::{
 };
 use comptime_runtime::invoke::{
     ExecutionTier, HostCapabilityKind, HostCommandError, HostInvokePolicy, InvokeCacheKey,
-    invoke_cache_get, invoke_cache_put, run_host_command_sandboxed,
+    invoke_cache_get, invoke_cache_put, run_host_command_with_sandbox,
 };
 use fcu::{DeclKind, SymId};
 use semantic_pool::{BigIntData, NormalFormRole, Primitive, TermData, TermId, TermKey};
@@ -885,6 +885,17 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
             .map(|&t| self.extract_i64(t).max(1) as u64)
             .unwrap_or(30_000);
 
+        // Tier-1 sandboxes MUST NOT escape into Tier-2 host subprocesses.
+        if self.host.is_runtime_invoke_sandbox() {
+            let s_code = pool.intern_term(tid, &TermKey::ValIntI32(1));
+            let e_code = intern_i128_term(pool, tid, -1);
+            let empty_sym = pool.intern_sym(tid, "");
+            let empty_t = pool.intern_term(tid, &TermKey::ValString(empty_sym));
+            return Ok(
+                pool.intern_term(tid, &TermKey::ValTuple(&[s_code, e_code, empty_t, empty_t]))
+            );
+        }
+
         let mut policy = HostInvokePolicy {
             allowed: Vec::new(),
             max_output_bytes,
@@ -896,12 +907,15 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
         if allow_env {
             policy.allowed.push(HostCapabilityKind::Environment);
         }
+        let sandbox_cfg = self.host.runtime_invoke_sandbox_config();
 
-        let (status_code, exit_code, stdout, stderr) = match run_host_command_sandboxed(
+        let (status_code, exit_code, stdout, stderr) = match run_host_command_with_sandbox(
             &program,
             &cmd_args,
             &policy,
             HostCapabilityKind::Process,
+            &sandbox_cfg,
+            None,
         ) {
             Ok(out) => (0i32, out.exit_code as i64, out.stdout, out.stderr),
             Err(HostCommandError::CapabilityDenied) => (1, -1, String::new(), String::new()),
@@ -1123,5 +1137,602 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
         };
         invoke_cache_put(cache_key, flv1_out.clone());
         Ok(make_result(self.pool(), 0, &flv1_out, ""))
+    }
+
+    // ── Compiler-Issued Read-Only IIR Inspection & Pipeline Bridge ────────────
+
+    fn extract_handle_id(&self, args: &[TermId]) -> Option<u64> {
+        let t = *args.first()?;
+        match self.pool().view(t) {
+            TermData::ValInt(big) => bigint_to_u128(&big).and_then(|v| u64::try_from(v).ok()),
+            _ => None,
+        }
+    }
+
+    fn make_opt_term(&self, result_ty: TermId, value: Option<TermId>) -> TermId {
+        let tid = self.host.tid();
+        self.pool().intern_term(
+            tid,
+            &TermKey::ValOptional {
+                ty: result_ty,
+                value,
+            },
+        )
+    }
+
+    fn make_host_tuple(
+        &self,
+        status_code: i32,
+        exit_code: i64,
+        stdout: &str,
+        stderr: &str,
+    ) -> TermId {
+        let pool = self.pool();
+        let tid = self.host.tid();
+        let s_code = pool.intern_term(tid, &TermKey::ValIntI32(status_code));
+        let e_code = intern_i128_term(pool, tid, exit_code as i128);
+        let out_sym = pool.intern_sym(tid, stdout);
+        let err_sym = pool.intern_sym(tid, stderr);
+        let out_t = pool.intern_term(tid, &TermKey::ValString(out_sym));
+        let err_t = pool.intern_term(tid, &TermKey::ValString(err_sym));
+        pool.intern_term(tid, &TermKey::ValTuple(&[s_code, e_code, out_t, err_t]))
+    }
+
+    /// `.iir_verify_handle'builtin(handle_id: usize) -> bool`
+    pub(crate) fn eval_iir_verify_handle(&mut self, args: &[TermId]) -> VmResult<TermId> {
+        let valid = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .is_some_and(|s| s.is_frozen);
+        Ok(if valid {
+            TermId::VAL_TRUE
+        } else {
+            TermId::VAL_FALSE
+        })
+    }
+
+    /// `.iir_func_symbol'builtin(handle_id: usize) -> ?str`
+    pub(crate) fn eval_iir_func_symbol(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let tid = self.host.tid();
+        let sym = self.pool().intern_sym(tid, &snap.symbol);
+        let val = self.pool().intern_term(tid, &TermKey::ValString(sym));
+        Ok(self.make_opt_term(result_ty, Some(val)))
+    }
+
+    /// `.iir_func_param_names'builtin(handle_id: usize) -> ?List<str>`
+    pub(crate) fn eval_iir_func_param_names(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let tid = self.host.tid();
+        let mut elems: SmallVec<[TermId; 8]> = SmallVec::with_capacity(snap.params.len());
+        for p in &snap.params {
+            let s = self.pool().intern_sym(tid, &p.name);
+            elems.push(self.pool().intern_term(tid, &TermKey::ValString(s)));
+        }
+        let inner_ty = match self.pool().view(result_ty) {
+            TermData::Optional(inner) => inner,
+            _ => result_ty,
+        };
+        let list_val = self.pool().intern_term(
+            tid,
+            &TermKey::ValListConcat {
+                ty: inner_ty,
+                parts: &elems,
+            },
+        );
+        Ok(self.make_opt_term(result_ty, Some(list_val)))
+    }
+
+    /// `.iir_func_param_types'builtin(handle_id: usize) -> ?List<str>`
+    pub(crate) fn eval_iir_func_param_types(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let tid = self.host.tid();
+        let mut elems: SmallVec<[TermId; 8]> = SmallVec::with_capacity(snap.params.len());
+        for p in &snap.params {
+            let s = self.pool().intern_sym(tid, &p.type_name);
+            elems.push(self.pool().intern_term(tid, &TermKey::ValString(s)));
+        }
+        let inner_ty = match self.pool().view(result_ty) {
+            TermData::Optional(inner) => inner,
+            _ => result_ty,
+        };
+        let list_val = self.pool().intern_term(
+            tid,
+            &TermKey::ValListConcat {
+                ty: inner_ty,
+                parts: &elems,
+            },
+        );
+        Ok(self.make_opt_term(result_ty, Some(list_val)))
+    }
+
+    /// `.iir_func_return_type'builtin(handle_id: usize) -> ?str`
+    pub(crate) fn eval_iir_func_return_type(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let tid = self.host.tid();
+        let sym = self.pool().intern_sym(tid, &snap.return_type);
+        let val = self.pool().intern_term(tid, &TermKey::ValString(sym));
+        Ok(self.make_opt_term(result_ty, Some(val)))
+    }
+
+    /// `.iir_func_op_count'builtin(handle_id: usize) -> ?usize`
+    pub(crate) fn eval_iir_func_op_count(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let val = intern_u128_term(self.pool(), self.host.tid(), snap.op_count as u128);
+        Ok(self.make_opt_term(result_ty, Some(val)))
+    }
+
+    /// `.iir_func_block_count'builtin(handle_id: usize) -> ?usize`
+    pub(crate) fn eval_iir_func_block_count(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let val = intern_u128_term(self.pool(), self.host.tid(), snap.block_count as u128);
+        Ok(self.make_opt_term(result_ty, Some(val)))
+    }
+
+    /// `.iir_func_body_sexpr'builtin(handle_id: usize) -> ?str`
+    pub(crate) fn eval_iir_func_body_sexpr(
+        &mut self,
+        args: &[TermId],
+        result_ty: TermId,
+    ) -> VmResult<TermId> {
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_opt_term(result_ty, None));
+        };
+        let tid = self.host.tid();
+        let sym = self.pool().intern_sym(tid, &snap.body_sexpr);
+        let val = self.pool().intern_term(tid, &TermKey::ValString(sym));
+        Ok(self.make_opt_term(result_ty, Some(val)))
+    }
+
+    /// `.iir_emit_artifact'builtin(handle_id: usize, kind: str, name: str, content: str) -> bool`
+    pub(crate) fn eval_iir_emit_artifact(&mut self, args: &[TermId]) -> VmResult<TermId> {
+        self.allow_memoize = false;
+        let Some(handle_id) = self.extract_handle_id(args) else {
+            return Ok(TermId::VAL_FALSE);
+        };
+        let Some(snap) = self
+            .host
+            .lookup_iir_func_snapshot(handle_id)
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(TermId::VAL_FALSE);
+        };
+        let pool = self.pool();
+        let kind = match args.get(1).map(|&t| pool.view(t)) {
+            Some(TermData::ValString(s)) | Some(TermData::ValSymbol(s)) => {
+                pool.sym_str(s).to_owned()
+            }
+            _ => String::new(),
+        };
+        let name = match args.get(2).map(|&t| pool.view(t)) {
+            Some(TermData::ValString(s)) | Some(TermData::ValSymbol(s)) => {
+                pool.sym_str(s).to_owned()
+            }
+            _ => String::new(),
+        };
+        let content = match args.get(3).map(|&t| pool.view(t)) {
+            Some(TermData::ValString(s)) => pool.sym_str(s).to_owned(),
+            _ => String::new(),
+        };
+        if kind.is_empty() || name.is_empty() {
+            return Ok(TermId::VAL_FALSE);
+        }
+        let ok = self
+            .host
+            .emit_pipeline_artifact(crate::world::PipelineArtifact {
+                func_handle_id: handle_id,
+                func_name: snap.name,
+                kind,
+                name,
+                content,
+            });
+        Ok(if ok {
+            TermId::VAL_TRUE
+        } else {
+            TermId::VAL_FALSE
+        })
+    }
+
+    /// `.meta_runtime_invoke_pipeline'builtin(target_fn, handle_id: usize, max_fuel: Integer)`
+    /// -> `Tuple<i32, isize, str, str>` (status_code, exit_code, stdout, stderr/diagnostic)
+    ///
+    /// Bridges a compiler-issued `IIR.AccessToken` handle to a Flurry runtime backend
+    /// function across the deterministic Tier-1 fuel-bounded sandbox + Early Cutoff cache.
+    pub(crate) fn eval_meta_runtime_invoke_pipeline(
+        &mut self,
+        args: &[TermId],
+    ) -> VmResult<TermId> {
+        let target_term = args.first().copied().unwrap_or(TermId::VAL_UNIT);
+        let Some(handle_id) = args.get(1).and_then(|&t| match self.pool().view(t) {
+            TermData::ValInt(big) => bigint_to_u128(&big).and_then(|v| u64::try_from(v).ok()),
+            _ => None,
+        }) else {
+            return Ok(self.make_host_tuple(
+                1,
+                -1,
+                "",
+                "meta.runtime.invoke requires a valid compiler-issued IIR.AccessToken",
+            ));
+        };
+        let max_fuel = args
+            .get(2)
+            .map(|&t| self.extract_i64(t).max(1) as u64)
+            .unwrap_or(1_000_000);
+
+        let Some(snap) = self
+            .host
+            .lookup_iir_func_snapshot(handle_id)
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_host_tuple(
+                1,
+                -1,
+                "",
+                "IIR.AccessToken is invalid, forged, or expired",
+            ));
+        };
+
+        let target_decl = match self.pool().view(target_term) {
+            TermData::ValFunction { decl, .. } => decl,
+            _ => {
+                return Ok(self.make_host_tuple(
+                    2,
+                    -1,
+                    "",
+                    "meta.runtime.invoke target must be a function reference",
+                ));
+            }
+        };
+
+        let fn_sig = self.host.ensure_decl_sig(target_decl).ok().and_then(|sig| {
+            let mut cur = sig.sig;
+            for _ in 0..4 {
+                match self.pool().view(cur) {
+                    TermData::Function { params, result } => {
+                        let param_tys: SmallVec<[TermId; 4]> =
+                            params.into_iter().map(|p| p.ty).collect();
+                        return Some((param_tys, result));
+                    }
+                    TermData::PureFunction(inner)
+                    | TermData::UnsafeFunction(inner)
+                    | TermData::ComptimeFunction(inner)
+                    | TermData::AbiFunction { inner, .. } => cur = inner,
+                    _ => break,
+                }
+            }
+            None
+        });
+        let Some((param_tys, raw_ret_ty)) = fn_sig else {
+            return Ok(self.make_host_tuple(
+                2,
+                -1,
+                "",
+                "meta.runtime.invoke target has no callable function signature",
+            ));
+        };
+        if param_tys.len() != 1 {
+            return Ok(self.make_host_tuple(
+                2,
+                -1,
+                "",
+                "meta.runtime.invoke target function must take exactly 1 parameter (`str` or `IIR.FuncSnapshot`)",
+            ));
+        }
+        let input_ty = param_tys[0];
+        let ret_ty = match self.pool().view(raw_ret_ty) {
+            TermData::Computation { effects, result } => {
+                if !effects.is_empty() {
+                    return Ok(self.make_host_tuple(
+                        1,
+                        -1,
+                        "",
+                        "meta.runtime.invoke target cannot have unhandled algebraic effects",
+                    ));
+                }
+                result
+            }
+            _ => raw_ret_ty,
+        };
+
+        // Marshal frozen IIR snapshot across the FLV1 flat-value boundary into `input_ty`.
+        let flat_in = match self.pool().view(input_ty) {
+            TermData::Primitive(Primitive::Str) => FlatValue::Str(snap.body_sexpr.clone()),
+            TermData::Nominal { decl, .. } => {
+                let type_name = self
+                    .host
+                    .decl_path(decl)
+                    .unwrap_or_else(|| format!("decl#{}", decl.0));
+                FlatValue::Record {
+                    type_name,
+                    fields: vec![
+                        ("name".into(), FlatValue::Str(snap.name.clone())),
+                        ("symbol".into(), FlatValue::Str(snap.symbol.clone())),
+                        (
+                            "param_count".into(),
+                            FlatValue::U64(snap.params.len() as u64),
+                        ),
+                        (
+                            "return_type".into(),
+                            FlatValue::Str(snap.return_type.clone()),
+                        ),
+                        ("op_count".into(), FlatValue::U64(snap.op_count as u64)),
+                        (
+                            "block_count".into(),
+                            FlatValue::U64(snap.block_count as u64),
+                        ),
+                        ("body_sexpr".into(), FlatValue::Str(snap.body_sexpr.clone())),
+                    ],
+                }
+            }
+            _ => {
+                return Ok(self.make_host_tuple(
+                    2,
+                    -1,
+                    "",
+                    "meta.runtime.invoke target parameter must be `str` or `meta.compilation.IIR.FuncSnapshot`",
+                ));
+            }
+        };
+        let flv1_in = match encode_flat_value(&flat_in) {
+            Ok(b) => b,
+            Err(e) => return Ok(self.make_host_tuple(2, -1, "", &e.to_string())),
+        };
+        let decoded_in_fv = match decode_flat_value(&flv1_in) {
+            Ok(v) => v,
+            Err(e) => return Ok(self.make_host_tuple(2, -1, "", &e.to_string())),
+        };
+        let sandbox_in_term = match self.flat_value_to_term(&decoded_in_fv, input_ty, 0) {
+            Ok(t) => t,
+            Err(e) => return Ok(self.make_host_tuple(2, -1, "", &e)),
+        };
+
+        // Early Cutoff cache check.
+        let fn_hash = self.host.decl_code_hash(target_decl);
+        let pol_hash = HostInvokePolicy::default().policy_hash();
+        let cache_key =
+            InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, &flv1_in, &pol_hash);
+        if let Some(cached_bytes) = invoke_cache_get(cache_key)
+            && let Ok(FlatValue::Tuple(items)) = decode_flat_value(&cached_bytes)
+            && items.len() == 3
+            && let (FlatValue::I64(ec), FlatValue::Str(out), FlatValue::Str(err)) =
+                (&items[0], &items[1], &items[2])
+        {
+            return Ok(self.make_host_tuple(0, *ec, out, err));
+        }
+
+        // Execute target in Tier-1 fuel-bounded sandbox (blocking host commands & item synthesis).
+        let saved_steps = self.budget.remaining_steps;
+        let sandbox_budget = max_fuel.min(saved_steps);
+        self.budget.remaining_steps = sandbox_budget;
+        let was_sandbox = self.host.is_runtime_invoke_sandbox();
+        self.host.set_runtime_invoke_sandbox(true);
+        let call_res = self.call_decl(target_decl, &[VmVal::term(sandbox_in_term)]);
+        self.host.set_runtime_invoke_sandbox(was_sandbox);
+        let spent = sandbox_budget.saturating_sub(self.budget.remaining_steps);
+        self.budget.remaining_steps = saved_steps.saturating_sub(spent);
+
+        let raw_out_term = match call_res {
+            Ok(t) => t,
+            Err(VmError::BudgetExhausted) => {
+                return Ok(self.make_host_tuple(
+                    5,
+                    -1,
+                    "",
+                    "meta.runtime.invoke Tier 1 sandbox fuel limit exceeded",
+                ));
+            }
+            Err(VmError::PhaseMismatch { detail, .. }) => {
+                return Ok(self.make_host_tuple(1, -1, "", detail));
+            }
+            Err(e) => {
+                return Ok(self.make_host_tuple(
+                    7,
+                    -1,
+                    "",
+                    &format!("meta.runtime.invoke execution failed: {e}"),
+                ));
+            }
+        };
+
+        let (exit_code, stdout, stderr) = match self.pool().view(raw_out_term) {
+            TermData::ValUnit => (0i64, String::new(), String::new()),
+            TermData::ValString(s) => (0i64, self.pool().sym_str(s).to_owned(), String::new()),
+            TermData::ValError {
+                label: Some(_),
+                value,
+                ..
+            } => {
+                let msg = match self.pool().view(value) {
+                    TermData::ValString(s) => self.pool().sym_str(s).to_owned(),
+                    other => format!("{other:?}"),
+                };
+                return Ok(self.make_host_tuple(7, -1, "", &msg));
+            }
+            TermData::ValNominal { fields, .. } if fields.len() == 3 => {
+                let ec = self.extract_i64(fields[0]);
+                let out = match self.pool().view(fields[1]) {
+                    TermData::ValString(s) => self.pool().sym_str(s).to_owned(),
+                    _ => String::new(),
+                };
+                let err = match self.pool().view(fields[2]) {
+                    TermData::ValString(s) => self.pool().sym_str(s).to_owned(),
+                    _ => String::new(),
+                };
+                (ec, out, err)
+            }
+            _ => {
+                // Validate output crosses FLV1 cleanly before returning diagnostic.
+                let _ = ret_ty;
+                return Ok(self.make_host_tuple(
+                    2,
+                    -1,
+                    "",
+                    "meta.runtime.invoke target must return `str`, `void`, or `HostOutput`",
+                ));
+            }
+        };
+
+        let cached_val = FlatValue::Tuple(vec![
+            FlatValue::I64(exit_code),
+            FlatValue::Str(stdout.clone()),
+            FlatValue::Str(stderr.clone()),
+        ]);
+        if let Ok(bytes) = encode_flat_value(&cached_val) {
+            invoke_cache_put(cache_key, bytes);
+        }
+        Ok(self.make_host_tuple(0, exit_code, &stdout, &stderr))
+    }
+
+    /// `.meta_runtime_invoke_pipeline_tool'builtin(handle_id, program, args, allow_process, allow_env, max_out, timeout_ms)`
+    /// -> `Tuple<i32, isize, str, str>`
+    ///
+    /// Executes an external compilation tool under explicit Tier-2 sandbox policy,
+    /// delivering the verified frozen IIR S-expr on stdin.
+    pub(crate) fn eval_meta_runtime_invoke_pipeline_tool(
+        &mut self,
+        args: &[TermId],
+    ) -> VmResult<TermId> {
+        if self.host.is_runtime_invoke_sandbox() {
+            return Ok(self.make_host_tuple(1, -1, "", ""));
+        }
+        let Some(snap) = self
+            .extract_handle_id(args)
+            .and_then(|id| self.host.lookup_iir_func_snapshot(id))
+            .filter(|s| s.is_frozen)
+        else {
+            return Ok(self.make_host_tuple(
+                1,
+                -1,
+                "",
+                "IIR.AccessToken is invalid, forged, or expired",
+            ));
+        };
+        let pool = self.pool();
+        let program = match args.get(1).map(|&t| pool.view(t)) {
+            Some(TermData::ValString(s)) => pool.sym_str(s).to_owned(),
+            _ => String::new(),
+        };
+        let cmd_args: Vec<String> = match args.get(2).map(|&t| pool.view(t)) {
+            Some(TermData::ValTuple(items))
+            | Some(TermData::ValListConcat { parts: items, .. }) => items
+                .into_iter()
+                .filter_map(|it| match pool.view(it) {
+                    TermData::ValString(s) => Some(pool.sym_str(s).to_owned()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let allow_process = matches!(
+            args.get(3).map(|&t| pool.view(t)),
+            Some(TermData::ValBool(true))
+        );
+        let allow_env = matches!(
+            args.get(4).map(|&t| pool.view(t)),
+            Some(TermData::ValBool(true))
+        );
+        let max_output_bytes = args
+            .get(5)
+            .map(|&t| self.extract_i64(t).max(0) as usize)
+            .unwrap_or(1_048_576);
+        let timeout_ms = args
+            .get(6)
+            .map(|&t| self.extract_i64(t).max(1) as u64)
+            .unwrap_or(30_000);
+
+        let mut policy = HostInvokePolicy {
+            allowed: Vec::new(),
+            max_output_bytes,
+            timeout_ms,
+        };
+        if allow_process {
+            policy.allowed.push(HostCapabilityKind::Process);
+        }
+        if allow_env {
+            policy.allowed.push(HostCapabilityKind::Environment);
+        }
+        let sandbox_cfg = self.host.runtime_invoke_sandbox_config();
+
+        let (status_code, exit_code, stdout, stderr) = match run_host_command_with_sandbox(
+            &program,
+            &cmd_args,
+            &policy,
+            HostCapabilityKind::Process,
+            &sandbox_cfg,
+            Some(snap.body_sexpr.as_bytes()),
+        ) {
+            Ok(out) => (0i32, out.exit_code as i64, out.stdout, out.stderr),
+            Err(HostCommandError::CapabilityDenied) => (1, -1, String::new(), String::new()),
+            Err(HostCommandError::InvalidArtifact) => (2, -1, String::new(), String::new()),
+            Err(HostCommandError::ProcessSpawnFailed(m)) => (3, -1, String::new(), m),
+            Err(HostCommandError::OutputTooLarge) => (4, -1, String::new(), String::new()),
+            Err(HostCommandError::TimeoutExceeded) => (5, -1, String::new(), String::new()),
+            Err(HostCommandError::IoError(m)) => (6, -1, String::new(), m),
+        };
+        Ok(self.make_host_tuple(status_code, exit_code, &stdout, &stderr))
     }
 }

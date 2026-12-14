@@ -1789,10 +1789,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for isize {
         if s == 0u32 {
             self
         } else {
-            let u = self'bitvec.as(usize);
+            let u = self.as(usize);
             let lo = scalar_math.wrapping_shl(u, s);
             let hi = scalar_math.wrapping_shr(u, bits - s);
-            scalar_math.bit_or(lo, hi)'bitvec.as(isize)
+            scalar_math.bit_or(lo, hi).as(isize)
         }
     }
 }
@@ -1804,10 +1804,10 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for isize {
         if s == 0u32 {
             self
         } else {
-            let u = self'bitvec.as(usize);
+            let u = self.as(usize);
             let lo = scalar_math.wrapping_shr(u, s);
             let hi = scalar_math.wrapping_shl(u, bits - s);
-            scalar_math.bit_or(lo, hi)'bitvec.as(isize)
+            scalar_math.bit_or(lo, hi).as(isize)
         }
     }
 }

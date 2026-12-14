@@ -134,7 +134,27 @@ impl ModuleBuilder {
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Compiler item-level module publication hook is not yet wired in the VM.
-        error BuildErr.UnsupportedDeclaration
+        let is_public = self.visibility match {
+            .public => true,
+            .package => false,
+            .module_private => return error BuildErr.InvalidVisibility,
+        };
+        var item_paths: List<List<Symbol>> = [];
+        var i: Integer = 0;
+        while i < self.items.len() {
+            item_paths.append(self.items[i].full_path());
+            i += 1;
+        }
+        var sub_paths: List<List<Symbol>> = [];
+        var j: Integer = 0;
+        while j < self.submodules.len() {
+            sub_paths.append(self.submodules[j].full_path());
+            j += 1;
+        }
+        let path = bindings.TryBuildModule(self.name, is_public, item_paths, sub_paths) match {
+            p? => p,
+            null => return error BuildErr.AlreadyPublished,
+        };
+        ItemHandle.new(path, .visibility = self.visibility)
     }
 }

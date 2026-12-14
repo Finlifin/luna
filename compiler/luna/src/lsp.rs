@@ -319,7 +319,7 @@ fn populate_fcu_symbol_semantics(
             signature = format!("typealias {name} = {}", format_term(fcu, al.target_ty));
         } else if matches!(
             meta.kind,
-            DeclKind::Struct | DeclKind::Enum | DeclKind::Trait
+            DeclKind::Struct | DeclKind::Union | DeclKind::Enum | DeclKind::Trait
         ) {
             signature = format!("{kind} {name}");
         }

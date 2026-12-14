@@ -1,8 +1,8 @@
 //! Proposal 0002: `meta.runtime.invoke` layered trust model, content-addressed
 //! invocation cache, and capability-gated host command execution.
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -73,7 +73,7 @@ impl HostInvokePolicy {
 
 /// Content-addressed invocation cache key (Proposal 0002 §3.4 Early Cutoff):
 /// `SHA-256(target_fn_code_hash || input_snapshot_hash || policy_hash)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InvokeCacheKey(pub [u8; 32]);
 
 impl InvokeCacheKey {
@@ -108,10 +108,10 @@ impl InvokeCacheKey {
 }
 
 /// Process-wide deterministic early-cutoff cache for `meta.runtime.invoke`.
-static GLOBAL_INVOKE_CACHE: OnceLock<Mutex<HashMap<InvokeCacheKey, Vec<u8>>>> = OnceLock::new();
+static GLOBAL_INVOKE_CACHE: OnceLock<Mutex<BTreeMap<InvokeCacheKey, Vec<u8>>>> = OnceLock::new();
 
-fn cache_map() -> &'static Mutex<HashMap<InvokeCacheKey, Vec<u8>>> {
-    GLOBAL_INVOKE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn cache_map() -> &'static Mutex<BTreeMap<InvokeCacheKey, Vec<u8>>> {
+    GLOBAL_INVOKE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 pub fn invoke_cache_get(key: InvokeCacheKey) -> Option<Vec<u8>> {
@@ -146,6 +146,49 @@ pub enum HostCommandError {
     IoError(String),
 }
 
+/// Compiler-enforced deterministic sandbox configuration governing Tier-2 host
+/// command and external pipeline tool invocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSandboxConfig {
+    /// When `true`, all Tier-2 host subprocesses are unconditionally denied.
+    pub deny_host_commands: bool,
+    /// Optional explicit allowlist of executable names/paths permitted for Tier-2 tools.
+    /// `None` permits any program when the Flurry `HostInvocationPolicy` grants the required capability.
+    pub allowed_programs: Option<Vec<String>>,
+    /// Hard upper bound on captured stdout+stderr bytes regardless of Flurry policy.
+    pub max_output_bytes_cap: usize,
+    /// Hard upper bound on command wall-clock timeout (ms) regardless of Flurry policy.
+    pub max_timeout_ms_cap: u64,
+}
+
+impl Default for HostSandboxConfig {
+    fn default() -> Self {
+        Self {
+            deny_host_commands: false,
+            allowed_programs: None,
+            max_output_bytes_cap: 16 * 1024 * 1024,
+            max_timeout_ms_cap: 120_000,
+        }
+    }
+}
+
+impl HostSandboxConfig {
+    pub fn deny_all() -> Self {
+        Self {
+            deny_host_commands: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn allow_only(programs: Vec<String>) -> Self {
+        Self {
+            deny_host_commands: false,
+            allowed_programs: Some(programs),
+            ..Self::default()
+        }
+    }
+}
+
 /// Execute an external host command under Proposal 0002 Tier 2 isolation:
 /// - Enforces default-deny `HostInvokePolicy` (`required` capability must be granted).
 /// - Clears inherited environment unless `HostCapabilityKind::Environment` is granted.
@@ -156,15 +199,45 @@ pub fn run_host_command_sandboxed(
     policy: &HostInvokePolicy,
     required: HostCapabilityKind,
 ) -> Result<HostCommandOutput, HostCommandError> {
-    if !policy.permits(required) {
+    run_host_command_with_sandbox(
+        program,
+        args,
+        policy,
+        required,
+        &HostSandboxConfig::default(),
+        None,
+    )
+}
+
+/// Execute an external host command under both Flurry's `HostInvokePolicy` and the
+/// compiler's deterministic [`HostSandboxConfig`], optionally delivering `stdin_payload`
+/// (e.g., frozen IIR S-expr for an external pipeline tool) to child stdin.
+pub fn run_host_command_with_sandbox(
+    program: &str,
+    args: &[String],
+    policy: &HostInvokePolicy,
+    required: HostCapabilityKind,
+    sandbox: &HostSandboxConfig,
+    stdin_payload: Option<&[u8]>,
+) -> Result<HostCommandOutput, HostCommandError> {
+    if sandbox.deny_host_commands || !policy.permits(required) {
         return Err(HostCommandError::CapabilityDenied);
     }
-    if program.is_empty() {
+    if program.is_empty() || program.contains('\0') || args.iter().any(|a| a.contains('\0')) {
         return Err(HostCommandError::InvalidArtifact);
+    }
+    if let Some(ref allowlist) = sandbox.allowed_programs
+        && !allowlist.iter().any(|allowed| allowed == program)
+    {
+        return Err(HostCommandError::CapabilityDenied);
     }
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if !policy.permits(HostCapabilityKind::Environment) {
@@ -179,14 +252,24 @@ pub fn run_host_command_sandboxed(
         .spawn()
         .map_err(|e| HostCommandError::ProcessSpawnFailed(e.to_string()))?;
 
+    if let Some(payload) = stdin_payload
+        && let Some(mut child_stdin) = child.stdin.take()
+    {
+        let data = payload.to_vec();
+        let _ = std::thread::spawn(move || {
+            let _ = child_stdin.write_all(&data);
+        });
+    }
+
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let max_bytes = policy.max_output_bytes;
+    let max_bytes = policy.max_output_bytes.min(sandbox.max_output_bytes_cap);
+    let eff_timeout_ms = policy.timeout_ms.min(sandbox.max_timeout_ms_cap).max(1);
 
     let stdout_thread = std::thread::spawn(move || read_bounded(stdout_pipe.take(), max_bytes));
     let stderr_thread = std::thread::spawn(move || read_bounded(stderr_pipe.take(), max_bytes));
 
-    let deadline = Instant::now() + Duration::from_millis(policy.timeout_ms.max(1));
+    let deadline = Instant::now() + Duration::from_millis(eff_timeout_ms);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -299,5 +382,62 @@ mod tests {
         let k3 = InvokeCacheKey::compute(ExecutionTier::Tier1Sandbox, &fn_hash, b"abd", &pol_hash);
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn sandbox_config_enforces_deny_all_allowlist_and_stdin_delivery() {
+        let mut policy = HostInvokePolicy::default();
+        policy.allowed.push(HostCapabilityKind::Process);
+
+        let deny_cfg = HostSandboxConfig::deny_all();
+        assert_eq!(
+            run_host_command_with_sandbox(
+                "echo",
+                &["blocked".into()],
+                &policy,
+                HostCapabilityKind::Process,
+                &deny_cfg,
+                None,
+            ),
+            Err(HostCommandError::CapabilityDenied)
+        );
+
+        let allow_cat = HostSandboxConfig::allow_only(vec!["cat".into()]);
+        assert_eq!(
+            run_host_command_with_sandbox(
+                "echo",
+                &["blocked".into()],
+                &policy,
+                HostCapabilityKind::Process,
+                &allow_cat,
+                None,
+            ),
+            Err(HostCommandError::CapabilityDenied)
+        );
+
+        let out = run_host_command_with_sandbox(
+            "cat",
+            &[],
+            &policy,
+            HostCapabilityKind::Process,
+            &allow_cat,
+            Some(b"(iir-unit foo)"),
+        )
+        .expect("allowlisted cat should succeed");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "(iir-unit foo)");
+
+        // Null-byte injection must be rejected as InvalidArtifact.
+        assert_eq!(
+            run_host_command_with_sandbox(
+                "cat\0evil",
+                &[],
+                &policy,
+                HostCapabilityKind::Process,
+                &HostSandboxConfig::default(),
+                None,
+            ),
+            Err(HostCommandError::InvalidArtifact)
+        );
     }
 }

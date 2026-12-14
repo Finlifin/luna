@@ -15,7 +15,9 @@ use anar::json::JsonValue;
 use anar::position::{LspPosition, LspRange, uri_to_path};
 use fcu::{DeclFlags, DeclId, DeclKind, Fcu, ImplPhase, TermId};
 use fcu_elab::type_display::{format_decl_name, format_term};
-use fcu_tyres::{ClauseItem, decode_clauses, decode_decl_slice, decode_impl_clauses, decode_phase_slice};
+use fcu_tyres::{
+    ClauseItem, decode_clauses, decode_decl_slice, decode_impl_clauses, decode_phase_slice,
+};
 use fcu_verify::provider::{extract_result_rows, inspect_fn_signature, is_comptime_fn_signature};
 
 use crate::agent::overlay::{FileOverlays, materialize_overlay_workspace};
@@ -46,7 +48,11 @@ impl<'a> QueryContext<'a> {
         }
     }
 
-    pub fn symbol(&mut self, pattern: &str, max_results: Option<usize>) -> Result<JsonValue, String> {
+    pub fn symbol(
+        &mut self,
+        pattern: &str,
+        max_results: Option<usize>,
+    ) -> Result<JsonValue, String> {
         query_symbol(self.analyzer, &self.root, pattern, max_results)
     }
 
@@ -182,7 +188,10 @@ pub fn query_symbol(
             ("name", JsonValue::from(sym.name.as_str())),
             ("qualified_name", JsonValue::from(qualified.as_str())),
             ("kind", JsonValue::from(symbol_kind_name(sym.kind))),
-            ("file", JsonValue::from(sym.file.to_string_lossy().into_owned())),
+            (
+                "file",
+                JsonValue::from(sym.file.to_string_lossy().into_owned()),
+            ),
             ("range", range),
             ("signature", JsonValue::from(sym.detail.as_str())),
             ("visibility", JsonValue::from(vis)),
@@ -320,7 +329,10 @@ fn query_def_inner(
 
     let mut fields = vec![
         ("found", JsonValue::from(found)),
-        ("query_file", JsonValue::from(norm.to_string_lossy().into_owned())),
+        (
+            "query_file",
+            JsonValue::from(norm.to_string_lossy().into_owned()),
+        ),
         ("query_line", JsonValue::from(line)),
         ("query_col", JsonValue::from(col)),
         ("symbol", JsonValue::from(symbol_name)),
@@ -357,40 +369,44 @@ fn query_refs_inner(
     target: &str,
     max_results: Option<usize>,
 ) -> Result<JsonValue, String> {
-    let (snap, target_key, symbol_name) = if let Some((file_str, line, col)) = parse_file_line_col(target) {
-        let p = PathBuf::from(file_str);
-        let resolved_file = if p.is_absolute() || p.exists() {
-            normalize_path(&p)
+    let (snap, target_key, symbol_name) =
+        if let Some((file_str, line, col)) = parse_file_line_col(target) {
+            let p = PathBuf::from(file_str);
+            let resolved_file = if p.is_absolute() || p.exists() {
+                normalize_path(&p)
+            } else {
+                normalize_path(&root.join(&p))
+            };
+            let Some((text, line_idx)) = analyzer.file_text(&resolved_file) else {
+                return Err(format!("cannot read '{}'", resolved_file.display()));
+            };
+            let offset = line_idx.position_to_offset(&text, cli_pos_to_lsp(line, col));
+            let snap = analyzer.ensure_snapshot(&resolved_file).clone();
+            let target_key = snap
+                .index
+                .occurrence_at(&resolved_file, offset)
+                .ok_or_else(|| {
+                    format!(
+                        "no symbol found at {}:{line}:{col}",
+                        resolved_file.display()
+                    )
+                })?
+                .target;
+            let sym_name = snap
+                .index
+                .symbol(target_key)
+                .map(|s| qualified_symbol_name(s))
+                .unwrap_or_else(|| target.to_owned());
+            (snap, target_key, sym_name)
         } else {
-            normalize_path(&root.join(&p))
+            let norm_root = normalize_path(root);
+            let snap = analyzer.ensure_snapshot(&norm_root).clone();
+            let sym = find_symbol_by_name(&snap.index, target)
+                .ok_or_else(|| format!("symbol `{target}` not found in workspace"))?;
+            let key = sym.key;
+            let qname = qualified_symbol_name(sym);
+            (snap, key, qname)
         };
-        let Some((text, line_idx)) = analyzer.file_text(&resolved_file) else {
-            return Err(format!("cannot read '{}'", resolved_file.display()));
-        };
-        let offset = line_idx.position_to_offset(&text, cli_pos_to_lsp(line, col));
-        let snap = analyzer.ensure_snapshot(&resolved_file).clone();
-        let target_key = snap
-            .index
-            .occurrence_at(&resolved_file, offset)
-            .ok_or_else(|| {
-                format!("no symbol found at {}:{line}:{col}", resolved_file.display())
-            })?
-            .target;
-        let sym_name = snap
-            .index
-            .symbol(target_key)
-            .map(|s| qualified_symbol_name(s))
-            .unwrap_or_else(|| target.to_owned());
-        (snap, target_key, sym_name)
-    } else {
-        let norm_root = normalize_path(root);
-        let snap = analyzer.ensure_snapshot(&norm_root).clone();
-        let sym = find_symbol_by_name(&snap.index, target)
-            .ok_or_else(|| format!("symbol `{target}` not found in workspace"))?;
-        let key = sym.key;
-        let qname = qualified_symbol_name(sym);
-        (snap, key, qname)
-    };
 
     let def_sym = snap.index.symbol(target_key).cloned();
     let raw_refs = snap.index.references_to(target_key, true);
@@ -405,14 +421,16 @@ fn query_refs_inner(
         let is_definition = def_sym
             .as_ref()
             .is_some_and(|s| s.file == fpath && s.selection_span == (lo, hi))
-            || snap
-                .index
-                .file_occurrences
-                .get(&fpath)
-                .is_some_and(|occs| occs.iter().any(|o| o.target == target_key && o.span == (lo, hi) && o.is_decl));
+            || snap.index.file_occurrences.get(&fpath).is_some_and(|occs| {
+                occs.iter()
+                    .any(|o| o.target == target_key && o.span == (lo, hi) && o.is_decl)
+            });
 
         entries.push(JsonValue::object([
-            ("file", JsonValue::from(fpath.to_string_lossy().into_owned())),
+            (
+                "file",
+                JsonValue::from(fpath.to_string_lossy().into_owned()),
+            ),
             ("range", lsp_range_to_1based_json(lsp_range)),
             ("line_text", JsonValue::from(line_text)),
             ("is_definition", JsonValue::from(is_definition)),
@@ -517,7 +535,11 @@ fn build_impls_from_fcu(
         }
         match meta.kind {
             DeclKind::Trait if matched_trait_decl.is_none() => matched_trait_decl = Some(d),
-            DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype | DeclKind::TypeAlias
+            DeclKind::Struct
+            | DeclKind::Union
+            | DeclKind::Enum
+            | DeclKind::Newtype
+            | DeclKind::TypeAlias
                 if matched_type_decl.is_none() =>
             {
                 matched_type_decl = Some(d);
@@ -546,7 +568,8 @@ fn build_impls_from_fcu(
             continue;
         };
         let subject_str = format_term(fcu, hdr.subject);
-        let is_inherent = hdr.trait_decl.0 == DeclId::NONE_RAW || fcu.decls.meta(hdr.trait_decl).is_none();
+        let is_inherent =
+            hdr.trait_decl.0 == DeclId::NONE_RAW || fcu.decls.meta(hdr.trait_decl).is_none();
         let trait_str = if is_inherent {
             String::new()
         } else {
@@ -555,10 +578,7 @@ fn build_impls_from_fcu(
         let methods = decode_decl_slice(&fcu.pool, hdr.methods);
         let phase_str = impl_phase_str(hdr.phase);
         let file_str = decl_file_path(fcu, d).unwrap_or_default();
-        let named_str = hdr
-            .named_impl
-            .get()
-            .map(|s| fcu.pool.sym_str(s).to_owned());
+        let named_str = hdr.named_impl.get().map(|s| fcu.pool.sym_str(s).to_owned());
 
         // Case 1: Target is a trait -> collect all implementing types.
         if let Some(tr_decl) = matched_trait_decl {
@@ -566,7 +586,11 @@ fn build_impls_from_fcu(
                 matched_any_impl = true;
                 let method_names: Vec<JsonValue> = methods
                     .iter()
-                    .filter_map(|&m| fcu.decls.meta(m).map(|mm| JsonValue::from(fcu.pool.sym_str(mm.name))))
+                    .filter_map(|&m| {
+                        fcu.decls
+                            .meta(m)
+                            .map(|mm| JsonValue::from(fcu.pool.sym_str(mm.name)))
+                    })
                     .collect();
                 let mut obj = vec![
                     ("target", JsonValue::from(subject_str.as_str())),
@@ -675,9 +699,8 @@ fn build_impls_from_fcu(
         return None;
     }
 
-    let why_not_json = why_not_trait.map(|tr_name| {
-        diagnose_why_not_fcu(fcu, target_name, matched_type_decl, tr_name)
-    });
+    let why_not_json = why_not_trait
+        .map(|tr_name| diagnose_why_not_fcu(fcu, target_name, matched_type_decl, tr_name));
 
     let target_kind = if matched_trait_decl.is_some() {
         "trait"
@@ -693,7 +716,10 @@ fn build_impls_from_fcu(
         ("source", JsonValue::from("fcu_elab")),
         ("inherent_methods", JsonValue::Array(inherent_methods)),
         ("runtime_trait_impls", JsonValue::Array(runtime_trait_impls)),
-        ("comptime_trait_impls", JsonValue::Array(comptime_trait_impls)),
+        (
+            "comptime_trait_impls",
+            JsonValue::Array(comptime_trait_impls),
+        ),
         ("implementing_types", JsonValue::Array(implementing_types)),
     ];
     if let Some(wn) = why_not_json {
@@ -822,7 +848,10 @@ fn diagnose_why_not_fcu(
         matching_impls.push(JsonValue::object([
             ("subject", JsonValue::from(subject_str)),
             ("phase", JsonValue::from(impl_phase_str(hdr.phase))),
-            ("file", JsonValue::from(decl_file_path(fcu, d).unwrap_or_default())),
+            (
+                "file",
+                JsonValue::from(decl_file_path(fcu, d).unwrap_or_default()),
+            ),
         ]));
     }
 
@@ -906,7 +935,9 @@ fn build_impls_from_index(
     let mut is_trait = false;
 
     for sym in index.all_symbols() {
-        if (sym.name == target_name || sym.name == target_tail || qualified_symbol_name(sym) == target_name)
+        if (sym.name == target_name
+            || sym.name == target_tail
+            || qualified_symbol_name(sym) == target_name)
             && sym.kind == lsp_symbol_kind::INTERFACE
         {
             is_trait = true;
@@ -914,7 +945,10 @@ fn build_impls_from_index(
         // Inherent methods attached to nominal types via `container_name`.
         if let Some(ref container) = sym.container_name {
             if (container == target_name || container == target_tail)
-                && matches!(sym.kind, lsp_symbol_kind::METHOD | lsp_symbol_kind::FUNCTION)
+                && matches!(
+                    sym.kind,
+                    lsp_symbol_kind::METHOD | lsp_symbol_kind::FUNCTION
+                )
             {
                 let phase = if sym.detail.contains("comptime") {
                     "comptime"
@@ -925,14 +959,24 @@ fn build_impls_from_index(
                     ("name", JsonValue::from(sym.name.as_str())),
                     ("signature", JsonValue::from(sym.detail.as_str())),
                     ("phase", JsonValue::from(phase)),
-                    ("visibility", JsonValue::from(detect_visibility_from_detail(&sym.detail))),
-                    ("file", JsonValue::from(sym.file.to_string_lossy().into_owned())),
+                    (
+                        "visibility",
+                        JsonValue::from(detect_visibility_from_detail(&sym.detail)),
+                    ),
+                    (
+                        "file",
+                        JsonValue::from(sym.file.to_string_lossy().into_owned()),
+                    ),
                 ]));
             }
         }
         // Impl blocks indexed as `impl Trait for Type` / `comptime impl Trait for Type`.
-        if sym.name.starts_with("impl ") || sym.detail.starts_with("impl ") || sym.detail.starts_with("comptime impl ") {
-            let is_ct = sym.detail.starts_with("comptime impl ") || sym.name.starts_with("comptime impl ");
+        if sym.name.starts_with("impl ")
+            || sym.detail.starts_with("impl ")
+            || sym.detail.starts_with("comptime impl ")
+        {
+            let is_ct =
+                sym.detail.starts_with("comptime impl ") || sym.name.starts_with("comptime impl ");
             let header = sym
                 .detail
                 .strip_prefix("comptime impl ")
@@ -958,9 +1002,15 @@ fn build_impls_from_index(
                     let obj = JsonValue::object([
                         ("trait", JsonValue::from(tr_clean)),
                         ("target", JsonValue::from(ty_clean)),
-                        ("phase", JsonValue::from(if is_ct { "comptime" } else { "runtime" })),
+                        (
+                            "phase",
+                            JsonValue::from(if is_ct { "comptime" } else { "runtime" }),
+                        ),
                         ("methods", JsonValue::Array(child_methods.clone())),
-                        ("file", JsonValue::from(sym.file.to_string_lossy().into_owned())),
+                        (
+                            "file",
+                            JsonValue::from(sym.file.to_string_lossy().into_owned()),
+                        ),
                     ]);
                     if is_ct {
                         comptime_trait_impls.push(obj);
@@ -971,9 +1021,15 @@ fn build_impls_from_index(
                 if type_name_matches(tr_clean, target_name, target_tail) {
                     implementing_types.push(JsonValue::object([
                         ("target", JsonValue::from(ty_clean)),
-                        ("phase", JsonValue::from(if is_ct { "comptime" } else { "runtime" })),
+                        (
+                            "phase",
+                            JsonValue::from(if is_ct { "comptime" } else { "runtime" }),
+                        ),
                         ("methods", JsonValue::Array(child_methods)),
-                        ("file", JsonValue::from(sym.file.to_string_lossy().into_owned())),
+                        (
+                            "file",
+                            JsonValue::from(sym.file.to_string_lossy().into_owned()),
+                        ),
                     ]));
                 }
             }
@@ -994,19 +1050,26 @@ fn build_impls_from_index(
                     .collect()
             })
             .unwrap_or_default();
-        let has_rt = runtime_trait_impls
-            .iter()
-            .any(|i| i.get_str("trait").is_some_and(|t| type_name_matches(t, tr_name, tr_tail)));
-        let has_ct = comptime_trait_impls
-            .iter()
-            .any(|i| i.get_str("trait").is_some_and(|t| type_name_matches(t, tr_name, tr_tail)));
+        let has_rt = runtime_trait_impls.iter().any(|i| {
+            i.get_str("trait")
+                .is_some_and(|t| type_name_matches(t, tr_name, tr_tail))
+        });
+        let has_ct = comptime_trait_impls.iter().any(|i| {
+            i.get_str("trait")
+                .is_some_and(|t| type_name_matches(t, tr_name, tr_tail))
+        });
         let satisfied = has_rt || has_ct;
         let missing: Vec<JsonValue> = if satisfied {
             Vec::new()
         } else {
             required
                 .into_iter()
-                .map(|m| JsonValue::object([("name", JsonValue::from(m)), ("kind", JsonValue::from("method"))]))
+                .map(|m| {
+                    JsonValue::object([
+                        ("name", JsonValue::from(m)),
+                        ("kind", JsonValue::from("method")),
+                    ])
+                })
                 .collect()
         };
         JsonValue::object([
@@ -1037,11 +1100,17 @@ fn build_impls_from_index(
 
     let mut fields = vec![
         ("target", JsonValue::from(target_name)),
-        ("target_kind", JsonValue::from(if is_trait { "trait" } else { "type" })),
+        (
+            "target_kind",
+            JsonValue::from(if is_trait { "trait" } else { "type" }),
+        ),
         ("source", JsonValue::from("hir_fallback")),
         ("inherent_methods", JsonValue::Array(inherent_methods)),
         ("runtime_trait_impls", JsonValue::Array(runtime_trait_impls)),
-        ("comptime_trait_impls", JsonValue::Array(comptime_trait_impls)),
+        (
+            "comptime_trait_impls",
+            JsonValue::Array(comptime_trait_impls),
+        ),
         ("implementing_types", JsonValue::Array(implementing_types)),
     ];
     if let Some(wn) = why_not {
@@ -1144,7 +1213,8 @@ fn query_type_inner(
     // Attempt FCU elaboration on enclosing package to upgrade to `fcu_elab` precision!
     let pkg_root = analyzer.find_package_root(&norm);
     if let Some(fcu_s) = try_prepare_fcu_snapshot(&pkg_root, sysroot, cache_dir, overlays) {
-        if let Some(decl_id) = match_fcu_decl_for_symbol(&fcu_s.fcu, &qualified_name, &symbol_name) {
+        if let Some(decl_id) = match_fcu_decl_for_symbol(&fcu_s.fcu, &qualified_name, &symbol_name)
+        {
             source = "fcu_elab";
             dispatch_target = Some(format_decl_name(&fcu_s.fcu, decl_id));
             if let Some(meta) = fcu_s.fcu.decls.meta(decl_id) {
@@ -1293,8 +1363,14 @@ pub fn render_query_text(kind: &str, json: &JsonValue) -> String {
             let sym = json.get_str("symbol").unwrap_or("");
             let k = json.get_str("kind").unwrap_or("symbol");
             let file = json.get_str("file").unwrap_or("");
-            let line = json.get("range").and_then(|r| r.get_i64("line")).unwrap_or(1);
-            let col = json.get("range").and_then(|r| r.get_i64("col")).unwrap_or(1);
+            let line = json
+                .get("range")
+                .and_then(|r| r.get_i64("line"))
+                .unwrap_or(1);
+            let col = json
+                .get("range")
+                .and_then(|r| r.get_i64("col"))
+                .unwrap_or(1);
             let sig = json.get_str("signature").unwrap_or("");
             out.push_str(&format!("[{k}] {sym}  {file}:{line}:{col}\n"));
             if !sig.is_empty() {
@@ -1313,7 +1389,10 @@ pub fn render_query_text(kind: &str, json: &JsonValue) -> String {
             out.push_str(&format!("References for `{sym}` ({total} total):\n"));
             for r in refs {
                 let file = r.get_str("file").unwrap_or("");
-                let line = r.get("range").and_then(|rg| rg.get_i64("line")).unwrap_or(1);
+                let line = r
+                    .get("range")
+                    .and_then(|rg| rg.get_i64("line"))
+                    .unwrap_or(1);
                 let col = r.get("range").and_then(|rg| rg.get_i64("col")).unwrap_or(1);
                 let tag = if r.get_bool("is_definition").unwrap_or(false) {
                     " [def]"
@@ -1330,7 +1409,9 @@ pub fn render_query_text(kind: &str, json: &JsonValue) -> String {
         "impls" => {
             let target = json.get_str("target").unwrap_or("");
             let src = json.get_str("source").unwrap_or("hir_fallback");
-            out.push_str(&format!("Implementations for `{target}` (source: {src}):\n"));
+            out.push_str(&format!(
+                "Implementations for `{target}` (source: {src}):\n"
+            ));
 
             let inherent = json.get_array("inherent_methods").unwrap_or(&[]);
             if !inherent.is_empty() {
@@ -1435,10 +1516,7 @@ pub fn render_query_text(kind: &str, json: &JsonValue) -> String {
 // ── Shared Helpers ──────────────────────────────────────────────────────────
 
 pub(crate) fn cli_pos_to_lsp(line: usize, col: usize) -> LspPosition {
-    LspPosition::new(
-        line.saturating_sub(1) as u32,
-        col.saturating_sub(1) as u32,
-    )
+    LspPosition::new(line.saturating_sub(1) as u32, col.saturating_sub(1) as u32)
 }
 
 pub(crate) fn lsp_range_to_1based_json(r: LspRange) -> JsonValue {
@@ -1642,15 +1720,17 @@ fn try_prepare_fcu_snapshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join("luna-agent-cache"));
     let mat = materialize_overlay_workspace(entry, overlays).ok()?;
-    prepare_fcu_inspect_snapshot(&mat.effective_entry, &resolved_sysroot, &resolved_cache, 2, false)
-        .ok()
+    prepare_fcu_inspect_snapshot(
+        &mat.effective_entry,
+        &resolved_sysroot,
+        &resolved_cache,
+        2,
+        false,
+    )
+    .ok()
 }
 
-fn match_fcu_decl_for_symbol(
-    fcu: &Fcu,
-    qualified_name: &str,
-    simple_name: &str,
-) -> Option<DeclId> {
+fn match_fcu_decl_for_symbol(fcu: &Fcu, qualified_name: &str, simple_name: &str) -> Option<DeclId> {
     if simple_name.is_empty() && qualified_name.is_empty() {
         return None;
     }
@@ -1731,6 +1811,7 @@ pub(crate) fn decl_kind_str(kind: DeclKind) -> &'static str {
         DeclKind::Method => "method",
         DeclKind::OpenFn => "open_fn",
         DeclKind::Struct => "struct",
+        DeclKind::Union => "union",
         DeclKind::Enum => "enum",
         DeclKind::Newtype => "newtype",
         DeclKind::TypeAlias => "typealias",
@@ -1786,15 +1867,25 @@ fn format_clause_item(fcu: &Fcu, item: &ClauseItem) -> String {
             }
         }
         ClauseItem::NotTraitBound {
-            subject,
-            trait_id,
-            ..
-        } => format!("not ({} :- {})", format_term(fcu, *subject), format_decl_name(fcu, *trait_id)),
+            subject, trait_id, ..
+        } => format!(
+            "not ({} :- {})",
+            format_term(fcu, *subject),
+            format_decl_name(fcu, *trait_id)
+        ),
         ClauseItem::TypeEq { left, right } => {
-            format!("{} == {}", format_term(fcu, *left), format_term(fcu, *right))
+            format!(
+                "{} == {}",
+                format_term(fcu, *left),
+                format_term(fcu, *right)
+            )
         }
         ClauseItem::TypeNeq { left, right } => {
-            format!("{} != {}", format_term(fcu, *left), format_term(fcu, *right))
+            format!(
+                "{} != {}",
+                format_term(fcu, *left),
+                format_term(fcu, *right)
+            )
         }
         ClauseItem::Subtype { sub, sup } => {
             format!("{} <: {}", format_term(fcu, *sub), format_term(fcu, *sup))
@@ -1825,10 +1916,7 @@ mod tests {
 
     #[test]
     fn queries_symbols_defs_and_refs_on_in_memory_document() {
-        let dir = std::env::temp_dir().join(format!(
-            "luna-query-unit-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("luna-query-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("main.fl");
@@ -1845,8 +1933,14 @@ mod tests {
         assert_eq!(def.get_bool("found"), Some(true));
         assert_eq!(def.get_str("symbol"), Some("Widget"));
 
-        let refs = query_refs(&mut analyzer, &file, "Widget", Some(20), &FileOverlays::new())
-            .expect("query_refs");
+        let refs = query_refs(
+            &mut analyzer,
+            &file,
+            "Widget",
+            Some(20),
+            &FileOverlays::new(),
+        )
+        .expect("query_refs");
         assert!(refs.get_i64("total").unwrap() >= 2);
         let refs_text = render_query_text("refs", &refs);
         assert!(refs_text.contains("Widget"));

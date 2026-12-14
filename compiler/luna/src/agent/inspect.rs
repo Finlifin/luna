@@ -85,8 +85,14 @@ pub fn inspect_item(
         _ => Vec::new(),
     };
     entries.push(("query".to_owned(), JsonValue::from(qualified_path)));
-    entries.push(("package".to_owned(), JsonValue::from(snap.primary_package.as_str())));
-    entries.push(("compilation_errors".to_owned(), JsonValue::from(snap.error_count)));
+    entries.push((
+        "package".to_owned(),
+        JsonValue::from(snap.primary_package.as_str()),
+    ));
+    entries.push((
+        "compilation_errors".to_owned(),
+        JsonValue::from(snap.error_count),
+    ));
     if !alternatives.is_empty() {
         entries.push(("other_matches".to_owned(), JsonValue::Array(alternatives)));
     }
@@ -142,11 +148,7 @@ fn serialize_decl_full(
             collect_term_decl_deps(fcu, pt, &mut dep_decls);
         }
         for p in decode_param_decls(&fcu.pool, sig_data.type_params) {
-            let pname = p
-                .name
-                .get()
-                .map(|s| fcu.pool.sym_str(s))
-                .unwrap_or("_");
+            let pname = p.name.get().map(|s| fcu.pool.sym_str(s)).unwrap_or("_");
             type_params.push(JsonValue::object([
                 ("name", JsonValue::from(pname)),
                 ("type", JsonValue::from(format_term(fcu, p.domain))),
@@ -154,7 +156,11 @@ fn serialize_decl_full(
             collect_term_decl_deps(fcu, p.domain, &mut dep_decls);
         }
     } else if let Some(cv) = fcu.decls.consts.get(decl.0) {
-        sig_str = format!("const {simple_name}: {} = {}", format_term(fcu, cv.ty), format_term(fcu, cv.val));
+        sig_str = format!(
+            "const {simple_name}: {} = {}",
+            format_term(fcu, cv.ty),
+            format_term(fcu, cv.val)
+        );
         let (err_r, eff_r) = extract_result_rows(fcu, cv.ty);
         if err_r != TermId::EMPTY_ROW {
             error_row = Some(format_term(fcu, err_r));
@@ -167,7 +173,10 @@ fn serialize_decl_full(
         sig_str = format!("static {simple_name}: {}", format_term(fcu, st.ty));
         collect_term_decl_deps(fcu, st.ty, &mut dep_decls);
     } else if let Some(al) = fcu.decls.aliases.get(decl.0) {
-        sig_str = format!("typealias {simple_name} = {}", format_term(fcu, al.target_ty));
+        sig_str = format!(
+            "typealias {simple_name} = {}",
+            format_term(fcu, al.target_ty)
+        );
         collect_term_decl_deps(fcu, al.target_ty, &mut dep_decls);
     }
 
@@ -242,7 +251,11 @@ fn serialize_decl_full(
         let decoded_clauses = decode_impl_clauses(&fcu.pool, imp.clauses);
         let method_names: Vec<JsonValue> = methods
             .iter()
-            .filter_map(|&m| fcu.decls.meta(m).map(|mm| JsonValue::from(fcu.pool.sym_str(mm.name))))
+            .filter_map(|&m| {
+                fcu.decls
+                    .meta(m)
+                    .map(|mm| JsonValue::from(fcu.pool.sym_str(mm.name)))
+            })
             .collect();
         JsonValue::object([
             (
@@ -256,7 +269,10 @@ fn serialize_decl_full(
             ("subject", JsonValue::from(format_term(fcu, imp.subject))),
             ("phase", JsonValue::from(impl_phase_str(imp.phase))),
             ("methods", JsonValue::Array(method_names)),
-            ("constraint_count", JsonValue::from(decoded_clauses.requirements.len())),
+            (
+                "constraint_count",
+                JsonValue::from(decoded_clauses.requirements.len()),
+            ),
         ])
     });
 
@@ -378,9 +394,7 @@ pub fn inspect_verify(
         let qname = format_decl_name(fcu, decl);
         let (file_str, line_num) = decl_location_mapped(fcu, decl, &mat);
         let diags = scoped_decl_diagnostics(fcu, decl, &mat);
-        let has_diag_errors = diags
-            .iter()
-            .any(|d| d.get_str("severity") == Some("error"));
+        let has_diag_errors = diags.iter().any(|d| d.get_str("severity") == Some("error"));
 
         let summary_opt = fcu
             .decls
@@ -440,22 +454,26 @@ fn serialize_verification_summary(fcu: &Fcu, s: &FnVerificationSummary) -> JsonV
                 ("kind", JsonValue::from(fp.kind.sexpr_name())),
                 ("root", JsonValue::from(fp.root_kind.sexpr_name())),
                 ("slot", JsonValue::from(fp.slot)),
-                ("projection", JsonValue::from(fp.field_or_target.to_string())),
+                (
+                    "projection",
+                    JsonValue::from(fp.field_or_target.to_string()),
+                ),
             ])
         })
         .collect();
 
-    let reachability: Vec<JsonValue> = decode_reachability(fcu.summaries.extra_slice(s.reachability))
-        .into_iter()
-        .map(|r| {
-            JsonValue::object([
-                ("source", JsonValue::from(r.source_kind.sexpr_name())),
-                ("strength", JsonValue::from(r.strength.sexpr_name())),
-                ("param_slot", JsonValue::from(r.param_slot)),
-                ("projection", JsonValue::from(r.field_index.to_string())),
-            ])
-        })
-        .collect();
+    let reachability: Vec<JsonValue> =
+        decode_reachability(fcu.summaries.extra_slice(s.reachability))
+            .into_iter()
+            .map(|r| {
+                JsonValue::object([
+                    ("source", JsonValue::from(r.source_kind.sexpr_name())),
+                    ("strength", JsonValue::from(r.strength.sexpr_name())),
+                    ("param_slot", JsonValue::from(r.param_slot)),
+                    ("projection", JsonValue::from(r.field_index.to_string())),
+                ])
+            })
+            .collect();
 
     let param_contracts = decode_param_contracts(fcu.summaries.extra_slice(s.param_contracts));
     let params_json: Vec<JsonValue> = param_contracts
@@ -464,7 +482,10 @@ fn serialize_verification_summary(fcu: &Fcu, s: &FnVerificationSummary) -> JsonV
         .map(|p| {
             JsonValue::object([
                 ("param_index", JsonValue::from(p.param_index as u32)),
-                ("disposition", JsonValue::from(format!("{:?}", p.disposition))),
+                (
+                    "disposition",
+                    JsonValue::from(format!("{:?}", p.disposition)),
+                ),
                 ("ptr_attrs", JsonValue::from(format!("{:?}", p.ptr_attrs))),
             ])
         })
@@ -499,15 +520,16 @@ fn serialize_verification_summary(fcu: &Fcu, s: &FnVerificationSummary) -> JsonV
         .map(|t| JsonValue::from(format_term(fcu, t)))
         .collect();
 
-    let text_regions: Vec<JsonValue> = decode_text_regions(fcu.summaries.extra_slice(s.text_regions))
-        .into_iter()
-        .map(|tr| {
-            JsonValue::object([
-                ("kind", JsonValue::from(format!("{:?}", tr.kind))),
-                ("source_slot", JsonValue::from(tr.source_slot)),
-            ])
-        })
-        .collect();
+    let text_regions: Vec<JsonValue> =
+        decode_text_regions(fcu.summaries.extra_slice(s.text_regions))
+            .into_iter()
+            .map(|tr| {
+                JsonValue::object([
+                    ("kind", JsonValue::from(format!("{:?}", tr.kind))),
+                    ("source_slot", JsonValue::from(tr.source_slot)),
+                ])
+            })
+            .collect();
 
     let callsite_behaviors: Vec<JsonValue> =
         decode_callsite_behaviors(fcu.summaries.extra_slice(s.callsite_behaviors))
@@ -534,12 +556,24 @@ fn serialize_verification_summary(fcu: &Fcu, s: &FnVerificationSummary) -> JsonV
 
     JsonValue::object([
         ("summary_hash", JsonValue::from(hash_hex)),
-        ("safety_level", JsonValue::from(s.safety_level_enum().sexpr_name())),
-        ("purity_tier", JsonValue::from(s.purity_tier_enum().sexpr_name())),
-        ("memory_effect", JsonValue::from(s.memory_effect_enum().sexpr_name())),
+        (
+            "safety_level",
+            JsonValue::from(s.safety_level_enum().sexpr_name()),
+        ),
+        (
+            "purity_tier",
+            JsonValue::from(s.purity_tier_enum().sexpr_name()),
+        ),
+        (
+            "memory_effect",
+            JsonValue::from(s.memory_effect_enum().sexpr_name()),
+        ),
         ("boundary", JsonValue::from(s.boundary_enum().sexpr_name())),
         ("stack_bytes", JsonValue::from(s.stack_bytes)),
-        ("stack_bound_kind", JsonValue::from(s.stack_bound_kind_enum().sexpr_name())),
+        (
+            "stack_bound_kind",
+            JsonValue::from(s.stack_bound_kind_enum().sexpr_name()),
+        ),
         ("error_row", JsonValue::from(error_row)),
         ("effect_row", JsonValue::from(effect_row)),
         (
@@ -594,12 +628,15 @@ pub fn expand_source(
 
     let mut budget = macro_expander::MacroBudget::default();
     let (expanded, lex_errors) = macro_expander::expand_source_file(&source_map, &sf, &mut budget)
-        .map_err(|err| format!("macro expansion failed for '{}': {}", target_file.display(), err.message))?;
+        .map_err(|err| {
+            format!(
+                "macro expansion failed for '{}': {}",
+                target_file.display(),
+                err.message
+            )
+        })?;
 
-    let raw_expanded_text = expanded
-        .source_text
-        .clone()
-        .unwrap_or_else(|| src.clone());
+    let raw_expanded_text = expanded.source_text.clone().unwrap_or_else(|| src.clone());
 
     // Parse expanded token stream into AST so we can filter items cleanly & extract attributes.
     let diag = DiagnosticContext::new_silent(&source_map);
@@ -652,9 +689,12 @@ pub fn expand_source(
         if let Some(&list_handle) = children.first() {
             if let Some(top_nodes) = ast.get_multi_child_slice(list_handle) {
                 for &node in top_nodes {
-                    let Some((name, kind, attrs, (lo, hi))) =
-                        extract_expanded_top_item(&ast, node, &raw_expanded_text, expanded.start_pos)
-                    else {
+                    let Some((name, kind, attrs, (lo, hi))) = extract_expanded_top_item(
+                        &ast,
+                        node,
+                        &raw_expanded_text,
+                        expanded.start_pos,
+                    ) else {
                         continue;
                     };
                     let item_range = exp_lines.span_to_range(&raw_expanded_text, lo, hi);
@@ -662,9 +702,7 @@ pub fn expand_source(
                     let end_line = item_range.end.line as usize + 1;
 
                     let name_ok = item_filter.is_none_or(|flt| {
-                        name == flt
-                            || name.ends_with(&format!(".{flt}"))
-                            || name.contains(flt)
+                        name == flt || name.ends_with(&format!(".{flt}")) || name.contains(flt)
                     });
                     let line_ok = line_filter.is_none_or(|req_line| {
                         (start_line..=end_line).contains(&req_line)
@@ -717,11 +755,17 @@ pub fn expand_source(
     };
 
     Ok(JsonValue::object([
-        ("file", JsonValue::from(target_file.to_string_lossy().into_owned())),
+        (
+            "file",
+            JsonValue::from(target_file.to_string_lossy().into_owned()),
+        ),
         ("expanded", JsonValue::from(expanded.expanded)),
         ("parsed_ok", JsonValue::from(parsed_ok)),
         ("lex_error_count", JsonValue::from(lex_errors.len())),
-        ("expansion_count", JsonValue::from(expanded.provenance.len())),
+        (
+            "expansion_count",
+            JsonValue::from(expanded.provenance.len()),
+        ),
         ("code", JsonValue::from(rendered_code)),
         ("items", JsonValue::Array(items_json)),
         ("provenance", JsonValue::Array(provenance_json)),
@@ -733,7 +777,9 @@ pub fn render_expand_flurry(json: &JsonValue) -> String {
     let mut out = String::new();
     let file = json.get_str("file").unwrap_or("");
     let exp_count = json.get_i64("expansion_count").unwrap_or(0);
-    out.push_str(&format!("-- expanded: {file} ({exp_count} macro expansion(s))\n"));
+    out.push_str(&format!(
+        "-- expanded: {file} ({exp_count} macro expansion(s))\n"
+    ));
     if let Some(prov) = json.get_array("provenance") {
         for rec in prov {
             let id = rec.get_i64("id").unwrap_or(0);
@@ -787,10 +833,7 @@ fn symbol_matches_needle(line: &str, needle: &str) -> bool {
         return true;
     }
     // Support FL3 mangled symbols (e.g. `math.add` -> segments `4math` and `3add`, or `_FL3...`).
-    let segments: Vec<&str> = needle
-        .split(['.', ':'])
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = needle.split(['.', ':']).filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return false;
     }
@@ -798,7 +841,8 @@ fn symbol_matches_needle(line: &str, needle: &str) -> bool {
     let all_len_prefixed = segments
         .iter()
         .all(|seg| line.contains(&format!("{}{seg}", seg.len())));
-    if all_len_prefixed && (line.contains("_FL") || line.contains("FL3") || line.contains("flurry")) {
+    if all_len_prefixed && (line.contains("_FL") || line.contains("FL3") || line.contains("flurry"))
+    {
         return true;
     }
     // Also match underscore-joined names (`math_add` / `math__add`).
@@ -1043,7 +1087,9 @@ pub fn eval_expression(
         if trimmed.starts_with('{') && trimmed.ends_with('}') {
             format!("\npub fn __luna_eval_main() -> i32 {{\n    {trimmed}\n    0i32\n}}\n")
         } else {
-            format!("\npub fn __luna_eval_main() -> i32 {{\n    let _luna_eval_res = {trimmed};\n    0i32\n}}\n")
+            format!(
+                "\npub fn __luna_eval_main() -> i32 {{\n    let _luna_eval_res = {trimmed};\n    0i32\n}}\n"
+            )
         }
     };
 
@@ -1066,7 +1112,10 @@ pub fn eval_expression(
             ("expr", JsonValue::from(expr)),
             ("value", JsonValue::Null),
             ("diagnostics", JsonValue::Array(vec![JsonValue::from(err)])),
-            ("duration_ms", JsonValue::Float(started.elapsed().as_secs_f64() * 1000.0)),
+            (
+                "duration_ms",
+                JsonValue::Float(started.elapsed().as_secs_f64() * 1000.0),
+            ),
         ])),
     }
 }
@@ -1102,7 +1151,9 @@ fn build_eval_harness(
     if norm.is_file() {
         let mut src = overlays.read_to_string(&norm)?;
         src.push_str(appended_code);
-        let fname = norm.file_name().unwrap_or_else(|| std::ffi::OsStr::new("eval.fl"));
+        let fname = norm
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("eval.fl"));
         let entry = tmp_dir.join(fname);
         fs::write(&entry, src)
             .map_err(|e| format!("cannot write eval harness '{}': {e}", entry.display()))?;
@@ -1121,9 +1172,7 @@ fn build_eval_harness(
 
     let target_orig = normalize_path(&norm.join(target_entry_rel));
     let mut augmented = overlays.clone();
-    let mut base_src = overlays
-        .read_to_string(&target_orig)
-        .unwrap_or_default();
+    let mut base_src = overlays.read_to_string(&target_orig).unwrap_or_default();
     base_src.push_str(appended_code);
     augmented.insert(&target_orig, base_src);
 
@@ -1147,8 +1196,7 @@ fn build_eval_harness(
     if let Some(p) = entry.parent() {
         fs::create_dir_all(p).map_err(|e| format!("cannot create eval subdir: {e}"))?;
     }
-    fs::write(&entry, appended_code)
-        .map_err(|e| format!("cannot write eval harness: {e}"))?;
+    fs::write(&entry, appended_code).map_err(|e| format!("cannot write eval harness: {e}"))?;
     Ok((guard, entry))
 }
 
@@ -1182,8 +1230,9 @@ fn eval_comptime_harness(
         ]));
     }
 
-    let target = find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_entry")
-        .ok_or_else(|| "internal error: synthetic `__luna_eval_entry` not found".to_owned())?;
+    let target =
+        find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_entry")
+            .ok_or_else(|| "internal error: synthetic `__luna_eval_entry` not found".to_owned())?;
 
     let mut pt = PerThread::new(&snap.fcu, ThreadId(0));
     match pt.ensure_const_val(target, &snap.exec) {
@@ -1212,7 +1261,9 @@ fn eval_comptime_harness(
                 .map(|d| JsonValue::from(d.message))
                 .collect();
             if diags.is_empty() {
-                diags.push(JsonValue::from(format!("comptime evaluation failed: {err:?}")));
+                diags.push(JsonValue::from(format!(
+                    "comptime evaluation failed: {err:?}"
+                )));
             }
             Ok(JsonValue::object([
                 ("ok", JsonValue::from(false)),
@@ -1259,10 +1310,12 @@ fn eval_layout_harness(
         ]));
     }
 
-    let size_decl = find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_size")
-        .ok_or_else(|| "internal error: synthetic `__luna_eval_size` not found".to_owned())?;
-    let align_decl = find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_align")
-        .ok_or_else(|| "internal error: synthetic `__luna_eval_align` not found".to_owned())?;
+    let size_decl =
+        find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_size")
+            .ok_or_else(|| "internal error: synthetic `__luna_eval_size` not found".to_owned())?;
+    let align_decl =
+        find_primary_decl_by_exact_name(&snap.fcu, snap.primary_fcu_id, "__luna_eval_align")
+            .ok_or_else(|| "internal error: synthetic `__luna_eval_align` not found".to_owned())?;
 
     let mut pt = PerThread::new(&snap.fcu, ThreadId(0));
     let size_cv = pt
@@ -1333,9 +1386,12 @@ fn eval_runtime_harness(
         ]));
     }
 
-    let output = Command::new(&bin_path)
-        .output()
-        .map_err(|e| format!("failed to execute eval binary '{}': {e}", bin_path.display()))?;
+    let output = Command::new(&bin_path).output().map_err(|e| {
+        format!(
+            "failed to execute eval binary '{}': {e}",
+            bin_path.display()
+        )
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let exit_code = output.status.code().unwrap_or(-1);
@@ -1439,7 +1495,10 @@ fn refactor_rename_inner(
                 replacement.clone(),
             ));
             flat_edits.push(JsonValue::object([
-                ("file", JsonValue::from(norm_fpath.to_string_lossy().into_owned())),
+                (
+                    "file",
+                    JsonValue::from(norm_fpath.to_string_lossy().into_owned()),
+                ),
                 ("range", lsp_range_to_1based_json(range)),
                 ("old_text", JsonValue::from(old_text)),
                 ("new_text", JsonValue::from(replacement)),
@@ -1455,7 +1514,10 @@ fn refactor_rename_inner(
         let mut prepared_writes: Vec<(PathBuf, String)> = Vec::with_capacity(per_file_edits.len());
         for (fpath, mut edits) in per_file_edits {
             let Some((mut text, _)) = analyzer.file_text(&fpath) else {
-                return Err(format!("cannot read '{}' for rename write", fpath.display()));
+                return Err(format!(
+                    "cannot read '{}' for rename write",
+                    fpath.display()
+                ));
             };
             // Apply edits in descending byte-offset order so earlier offsets stay valid!
             edits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
@@ -1544,8 +1606,13 @@ pub fn render_inspect_text(kind: &str, json: &JsonValue) -> String {
             }
             if let Some(deps) = json.get_array("dependencies") {
                 if !deps.is_empty() {
-                    let names: Vec<&str> = deps.iter().filter_map(JsonValue::as_str).take(16).collect();
-                    out.push_str(&format!("  dependencies ({}): {}\n", deps.len(), names.join(", ")));
+                    let names: Vec<&str> =
+                        deps.iter().filter_map(JsonValue::as_str).take(16).collect();
+                    out.push_str(&format!(
+                        "  dependencies ({}): {}\n",
+                        deps.len(),
+                        names.join(", ")
+                    ));
                 }
             }
             if let Some(vs) = json.get("verification_summary") {
@@ -1727,7 +1794,11 @@ fn decl_location_mapped(
         }
     }
     let fallback = decl_file_path(fcu, decl)
-        .map(|p| mat.map_back_path(Path::new(&p)).to_string_lossy().into_owned())
+        .map(|p| {
+            mat.map_back_path(Path::new(&p))
+                .to_string_lossy()
+                .into_owned()
+        })
         .unwrap_or_default();
     (fallback, 1)
 }
@@ -1745,7 +1816,14 @@ fn scoped_decl_diagnostics(
         let (file, line) = fcu
             .cold_meta
             .lookup_file_and_line(d.span.start)
-            .map(|(p, l)| (mat.map_back_path(Path::new(&p)).to_string_lossy().into_owned(), l as usize))
+            .map(|(p, l)| {
+                (
+                    mat.map_back_path(Path::new(&p))
+                        .to_string_lossy()
+                        .into_owned(),
+                    l as usize,
+                )
+            })
             .unwrap_or_else(|| (String::new(), 1));
         let mut fields = vec![
             ("severity", JsonValue::from(d.severity.sexpr_name())),
@@ -1866,6 +1944,7 @@ fn decl_attrs_to_strings(attrs: DeclAttrBits) -> Vec<&'static str> {
         (DeclAttrBits::DEPRECATED, "deprecated"),
         (DeclAttrBits::TEST, "test"),
         (DeclAttrBits::DERIVE_STRATEGY, "derive_strategy"),
+        (DeclAttrBits::PIPELINE, "pipeline"),
     ];
     TABLE
         .iter()
@@ -2136,28 +2215,43 @@ $const_val(ANSWER, 42)
 
     #[test]
     fn refactor_rename_supports_dry_run_and_atomic_write() {
-        let dir = std::env::temp_dir().join(format!(
-            "luna-rename-unit-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("luna-rename-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("main.fl");
-        fs::write(&file, "pub fn old_fn() -> i32 { 1 }\npub fn caller() -> i32 { old_fn() }\n")
-            .unwrap();
+        fs::write(
+            &file,
+            "pub fn old_fn() -> i32 { 1 }\npub fn caller() -> i32 { old_fn() }\n",
+        )
+        .unwrap();
 
         let mut analyzer = create_oneshot_analyzer(&file, None);
-        let dry = refactor_rename(&mut analyzer, &file, 1, 9, "new_fn", true, &FileOverlays::new())
-            .expect("dry_run rename");
+        let dry = refactor_rename(
+            &mut analyzer,
+            &file,
+            1,
+            9,
+            "new_fn",
+            true,
+            &FileOverlays::new(),
+        )
+        .expect("dry_run rename");
         assert_eq!(dry.get_bool("dry_run"), Some(true));
         assert_eq!(dry.get_str("old_name"), Some("old_fn"));
         assert_eq!(dry.get_i64("total_edits"), Some(2));
         // Disk file untouched on dry_run!
         assert!(fs::read_to_string(&file).unwrap().contains("old_fn"));
 
-        let applied =
-            refactor_rename(&mut analyzer, &file, 1, 9, "new_fn", false, &FileOverlays::new())
-                .expect("apply rename");
+        let applied = refactor_rename(
+            &mut analyzer,
+            &file,
+            1,
+            9,
+            "new_fn",
+            false,
+            &FileOverlays::new(),
+        )
+        .expect("apply rename");
         assert_eq!(applied.get_bool("dry_run"), Some(false));
         let after = fs::read_to_string(&file).unwrap();
         assert!(!after.contains("old_fn"));
