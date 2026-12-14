@@ -152,11 +152,11 @@ test group_oom {
 
 test distinct_allocator {
     let own = std.mem.DefaultAllocator {}
+    let sum = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let output = sum.ref;
     var pool = ThreadPool<Add, .A = std.mem.DefaultAllocator, .allocator = own.ref>.new(2usize)! {
         _ => std.process.abort(),
     }
-    let sum = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
-    let output = sum.ref;
     let stats = pool.parallel_for(0usize, 8usize, |i| Add { target: replicate(output), value: i })! {
         _ => std.process.abort(),
     }
@@ -221,11 +221,11 @@ test tracked_pool {
     let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
     let arena = LockedArena.new(block);
     do {
+        let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+        let output = target.ref;
         var pool = ThreadPool<Add, .A = LockedArena, .allocator = arena.ref>.new(2usize)! {
             _ => std.process.abort(),
         }
-        let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
-        let output = target.ref;
         let stats = pool.parallel_for(0usize, 16usize, |i| Add { target: replicate(output), value: i })! {
             _ => std.process.abort(),
         }

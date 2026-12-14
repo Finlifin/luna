@@ -253,7 +253,8 @@ where
         let n = self.n.*;
         let a = self.lu.as_slice();
         for i in 0usize..n {
-            let left = row(a, i, n).slice(0usize, i).unwrap();
+            let lower = row(a, i, n);
+            let left = lower.slice(0usize, i).unwrap();
             let correction = dot_f64(left, x.slice(0usize, i).unwrap())!;
             x[i].* = x[i].* - correction;
         }

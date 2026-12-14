@@ -101,7 +101,8 @@ where
     for i in 0usize..count {
         dst.try_push(src.pop().expect("validated split length"))!;
     }
-    let suffix = dst.as_slice().subslice_from(prefix).expect("original prefix");
+    let full = dst.as_slice();
+    let suffix = full.subslice_from(prefix).expect("original prefix");
     suffix.reverse();
 }
 
