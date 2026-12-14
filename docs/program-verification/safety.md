@@ -45,6 +45,8 @@ fn safe_wrapper(dst: *u8, src: *u8, len: usize) {
 
 **原则**：`unsafe` 不意味着"无规则"。开发者有责任在 `unsafe` 边界处手动维护那些编译器不再强制执行的不变量，并通过文档说明。`verified` 等级可以通过相应证明交付这些不变量。
 
+接口也可以把不变量交给实现者。[unsafe trait](../traits/declarations.md#实现者承担的不变量) 要求实现者通过 `unsafe impl` 或 `unsafe derive` 明确承担义务。方法主体中的不安全操作仍须遵守函数与块的边界。
+
 ## `verified`
 
 在函数上标注 `verified`，要求编译器对函数的行为进行更强的形式化验证：

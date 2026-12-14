@@ -3877,6 +3877,78 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn unsafe_trait_evidence_and_member_contracts() {
+    assert_check_ok(
+        "unsafe_trait",
+        r#"
+pub unsafe trait Valid { pure fn valid(self) -> bool; }
+struct Id { raw: u32 }
+unsafe impl Valid for Id { pure fn valid(self) -> bool = self.raw != 0u32; }
+fn main() -> bool { let id = Id { raw: 1u32 } id.valid() }
+"#,
+    );
+    assert_rejects_semantic(
+        "missing_unsafe_impl",
+        r#"
+unsafe trait Valid {}
+struct Id {}
+impl Valid for Id {}
+fn main() {}
+"#,
+        &["requires `unsafe impl`"],
+    );
+    assert_rejects_semantic(
+        "unsafe_derive_tail",
+        r#"
+unsafe trait Valid {}
+struct Id { raw: u32 }
+derive Clone, Copy, Valid for Id;
+fn main() {}
+"#,
+        &["requires `unsafe derive`"],
+    );
+    assert_rejects_semantic(
+        "safe_trait_unsafe_impl",
+        r#"
+trait Valid {}
+struct Id {}
+unsafe impl Valid for Id {}
+fn main() {}
+"#,
+        &["only an unsafe trait"],
+    );
+    assert_rejects_semantic(
+        "impl_loses_purity",
+        r#"
+trait Valid { pure fn valid(self) -> bool; }
+struct Id { raw: u32 }
+impl Valid for Id { fn valid(self) -> bool = true; }
+fn main() {}
+"#,
+        &["must be implemented as `pure fn`"],
+    );
+    assert_rejects_semantic(
+        "unsafe_member_boundary",
+        r#"
+unsafe trait Valid { unsafe fn unchecked() -> Self; }
+struct Id {}
+unsafe impl Valid for Id { fn unchecked() -> Self { Id {} } }
+fn main() {}
+"#,
+        &["unsafe fn` boundary"],
+    );
+    assert_check_ok(
+        "unsafe_derived_marker",
+        r#"
+unsafe trait Valid {}
+struct Id { raw: u32 }
+unsafe derive Clone, Copy, Valid for Id;
+fn main() {}
+"#,
+    );
+}
+
+#[test]
 fn issue_0010_option_case_niche_and_trait_case_e2e() {
     let positive_source = r#"
 use std.prelude.*;

@@ -9,9 +9,9 @@ Trait 声明告诉调用者可以依赖什么。方法描述操作，关联项�
 ## 语法
 
 ~~~text
-trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 assoc_decl -> assoc id: expr (= default)? clauses?
-impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
 trait_bound_decl_clause -> id :- expr
 normal_form_head_application -> expr<argument*>
 for_type -> for<parameter_type*> expr
@@ -42,6 +42,12 @@ Implementation 主体须是允许用户实现的类型值，包括满足这一�
 Reachability 等嵌入层类型、CMTT 类型和闭包类型不作为用户 impl 的主体。限制针对最终主体，直接实现和泛型实现的匹配都必须检查；typealias 不隐藏真实主体。合法名义包装按自己的身份及资源契约独立检查，不据“含有特殊字段”就一概禁止。
 
 语言提供的调用、代码接入或资源能力不要求用户为这些类型手写 impl。类型能作为值存在，也不意味着用户可以替它构造语言所要求的代码项、绑定或环境。
+
+### 实现者承担的不变量
+
+`unsafe trait` 声明安全代码可以依赖、但编译器无法仅凭成员签名验证的不变量。接口作者须说明每个不变量的成立条件。实现者写 `unsafe impl`，并对全部满足子句的实例承担这些义务。具名、局部和跨包实现都按解析后的接口身份检查。普通固有实现和普通 trait 实现不能写 `unsafe impl`。
+
+`unsafe impl` 只承担接口不变量。成员仍按各自签名检查，调用者只需在调用 `unsafe fn` 时满足其安全前提。实现不能改变成员的 `unsafe fn` 边界，也不能丢失接口承诺的 `pure fn` 纯度。两相接口分别检查对应阶段的成员。
 
 ### 关联项
 

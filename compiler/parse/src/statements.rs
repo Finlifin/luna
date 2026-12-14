@@ -1150,9 +1150,11 @@ impl Parser<'_> {
             while p.ast.get_node_kind(declaration) == Some(NodeKind::AttributeSetTrue) {
                 declaration = p.ast.get_children(declaration)[1];
             }
-            if p.ast.get_node_kind(declaration) == Some(NodeKind::TraitDef) {
+            if p.ast.get_node_kind(declaration) == Some(NodeKind::TraitDef)
+                && !(token.kind == TokenKind::Unsafe && inner == declaration)
+            {
                 return Err(ParseError::invalid_syntax(
-                    "trait modifiers must use the paired `pure comptime` prefix".into(),
+                    "expected `unsafe trait` or the paired `pure comptime trait` prefix".into(),
                     token.kind,
                     p.current_span(),
                 ));

@@ -385,13 +385,13 @@ static_def -> static id : expr (= expr)?
 newtype_def -> newtype id(<parameter*>)? = expr
 typealias_def -> typealias id(<parameter*>)? = expr
 -- 无主体的签名声明以分号结束；函数类别与所在上下文决定其合法性。
-trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 -- 父 trait 的 expr 同样接受 A + B + C；复用表达式组合，不限于单一 trait。
 assoc_decl -> assoc id: expr (= expr)? clauses?
 impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
-impl_trait_def -> comptime? impl (':' id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? impl (':' id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_use_def -> impl use path
-derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
+derive_def -> comptime? unsafe? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 deriver_def -> derive fn id (parameter*)? for expr clauses? { (assoc_decl | definition | statement)* }
 test_def -> test id? block
 module_def -> mod id { (configuration | definition | statement)* }

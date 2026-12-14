@@ -151,3 +151,17 @@ fn comptime_only_trait_is_a_paired_declaration_modifier() {
         assert!(declaration(source).is_err(), "accepted: {source}");
     }
 }
+
+#[test]
+fn unsafe_trait_and_evidence_modifiers_preserve_the_declaration() {
+    for (source, target) in [
+        ("unsafe trait Valid {}", NodeKind::TraitDef),
+        ("unsafe impl Valid for Record {}", NodeKind::ImplTraitDef),
+        ("unsafe derive Valid for Record", NodeKind::DeriveDef),
+    ] {
+        let (ast, root) = declaration(source).unwrap();
+        assert_eq!(ast.get_node_kind(root), Some(NodeKind::AttributeSetTrue));
+        assert_eq!(ast.get_node_kind(ast.get_children(root)[1]), Some(target));
+    }
+    assert!(declaration("unsafe unsafe trait Valid {}").is_err());
+}

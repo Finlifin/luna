@@ -651,7 +651,11 @@ pub fn ingest_packages_into(
                                     .decls
                                     .meta(item.decl_id)
                                     .map_or(DeclFlags::empty(), |m| {
-                                        m.flags & DeclFlags::IS_LOCAL_IMPL
+                                        m.flags
+                                            & (DeclFlags::IS_LOCAL_IMPL
+                                                | DeclFlags::IS_UNSAFE
+                                                | DeclFlags::IS_COMPTIME
+                                                | DeclFlags::IS_GENERIC)
                                     }),
                             stable_hash: syn_hash,
                         });
@@ -1196,6 +1200,7 @@ fn classify_hir_item(
             DeclKind::TypeAlias
         }
         hir::ItemKind::Trait(t) => {
+            flags.set(DeclFlags::IS_UNSAFE, t.is_unsafe);
             if t.comptime_only {
                 flags |= DeclFlags::IS_COMPTIME;
             }
@@ -1205,6 +1210,7 @@ fn classify_hir_item(
             DeclKind::Trait
         }
         hir::ItemKind::Impl(i) => {
+            flags.set(DeclFlags::IS_UNSAFE, i.is_unsafe);
             if matches!(i.phase, hir::ImplementationPhase::Comptime) {
                 flags |= DeclFlags::IS_COMPTIME;
             }
@@ -1228,6 +1234,7 @@ fn classify_hir_item(
         hir::ItemKind::Mod(..) => DeclKind::Module,
         hir::ItemKind::Deriver(..) => DeclKind::CodeGenerator,
         hir::ItemKind::Derive(d) => {
+            flags.set(DeclFlags::IS_UNSAFE, d.is_unsafe);
             if matches!(d.phase, hir::ImplementationPhase::Comptime) {
                 flags |= DeclFlags::IS_COMPTIME;
             }

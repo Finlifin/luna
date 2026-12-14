@@ -6064,6 +6064,37 @@ pub fn elaborate_impl_header(
                     format!("expected a trait in `impl`, found non-trait `{target_name}`"),
                 ));
             }
+            // Safety belongs to the resolved interface, including imported and
+            // locally mounted impls. It does not make individual methods unsafe.
+            if let (Some(tr), Some(imp)) = (pt.fcu.decls.meta(tid_decl), pt.fcu.decls.meta(decl)) {
+                let requires_unsafe = tr.flags.contains(DeclFlags::IS_UNSAFE);
+                let marked_unsafe = imp.flags.contains(DeclFlags::IS_UNSAFE);
+                let derived = matches!(item.kind, OwnedItemKind::Derive { .. });
+                if requires_unsafe && !marked_unsafe {
+                    let keyword = if derived {
+                        "unsafe derive"
+                    } else {
+                        "unsafe impl"
+                    };
+                    let name = pt.fcu.pool.sym_str(tr.name);
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        imp.file,
+                        item.span,
+                        format!("implementation of unsafe trait `{name}` requires `{keyword}`"),
+                    ));
+                }
+                if marked_unsafe && !requires_unsafe && !derived {
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        imp.file,
+                        item.span,
+                        "only an unsafe trait can have an `unsafe impl`",
+                    ));
+                }
+            }
             // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
             // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
             let trait_is_pure_comptime = fcu_tyres::is_pure_comptime_trait(pt, tid_decl)
@@ -6705,6 +6736,55 @@ pub fn elaborate_impl_header(
     } else {
         ImplPhase::Runtime
     };
+
+    // Only the selected phase contributes obligations. Check generated
+    // methods after resolving the strategy, before publishing any evidence.
+    if trait_decl != DeclId(u32::MAX) {
+        let th = *pt.ensure_trait_header(trait_decl, exec)?;
+        let members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+        let phases = fcu_tyres::decode_phase_slice(&pt.fcu.pool, th.member_phases);
+        for (member, required_phase) in members.into_iter().zip(phases) {
+            if required_phase != ImplPhase::Both && required_phase != phase {
+                continue;
+            }
+            let Some(required) = pt.fcu.decls.meta(member) else {
+                continue;
+            };
+            for &method in &methods {
+                let Some(actual) = pt.fcu.decls.meta(method) else {
+                    continue;
+                };
+                if actual.name != required.name {
+                    continue;
+                }
+                let missing = if required.flags.contains(DeclFlags::IS_PURE)
+                    && !actual.flags.contains(DeclFlags::IS_PURE)
+                {
+                    "must be implemented as `pure fn`"
+                } else if required.flags.contains(DeclFlags::IS_UNSAFE)
+                    != actual.flags.contains(DeclFlags::IS_UNSAFE)
+                {
+                    "must preserve the trait's `unsafe fn` boundary"
+                } else {
+                    continue;
+                };
+                let name = pt.fcu.pool.sym_str(actual.name);
+                let span = file
+                    .decl_to_item
+                    .get(&method)
+                    .and_then(|&idx| file.items.get(idx as usize))
+                    .map_or(item.span, |it| it.span);
+                let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    span,
+                    format!("trait method `{name}` {missing}"),
+                ));
+            }
+        }
+    }
 
     let hdr = ImplHeaderData {
         trait_decl,

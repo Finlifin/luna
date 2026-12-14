@@ -465,6 +465,7 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
         impl_owner,
         "impl",
         ItemKind::Impl(ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty: unit_expr,
@@ -494,6 +495,7 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
         gen_impl_owner,
         "impl_gen",
         ItemKind::Impl(ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty: unit_expr,

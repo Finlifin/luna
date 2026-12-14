@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v28 (`FSM6`) encodes `DeclKind::CodeGenerator` `normal_params` as `ParamDecl`s.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4970; // "FCU_FLIp"
+/// v29 requires explicit safety evidence for unsafe traits, impls and derives.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4971; // "FCU_FLIq"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

@@ -486,9 +486,11 @@ impl Display for ItemKind<'_> {
             Self::Mod(def) => form!(f, "mod", "items" => Owners(&def.items)),
             Self::Impl(def) => form!(f, "impl", "definition" => def),
             Self::Trait(def) => form!(f, "trait", "definition" => def),
-            Self::Derive(def) => form!(f, "derive-request", "phase" => def.phase,
+            Self::Derive(def) => {
+                form!(f, "derive-request", "unsafe" => def.is_unsafe, "phase" => def.phase,
                 "targets" => List(def.targets), "self-type" => def.self_ty,
-                "clause-params" => List(def.clause_params), "constraints" => List(def.clause_constraints)),
+                "clause-params" => List(def.clause_params), "constraints" => List(def.clause_constraints))
+            }
             Self::Deriver(def) => form!(f, "deriver", "parameters" => List(def.parameters),
                 "trait" => def.trait_ref, "clause-params" => List(def.clause_params),
                 "constraints" => List(def.clause_constraints), "body" => def.body),
@@ -665,14 +667,14 @@ impl Display for ImplementationPhase {
 
 impl Display for ImplDef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        form!(f, "impl-definition", "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
+        form!(f, "impl-definition", "unsafe" => self.is_unsafe, "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
             "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "items" => Owners(&self.items))
     }
 }
 
 impl Display for TraitDef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        form!(f, "trait-definition", "comptime-only" => self.comptime_only, "super-traits" => Maybe(self.super_traits), "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "items" => Owners(&self.items))
+        form!(f, "trait-definition", "unsafe" => self.is_unsafe, "comptime-only" => self.comptime_only, "super-traits" => Maybe(self.super_traits), "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "items" => Owners(&self.items))
     }
 }
 
