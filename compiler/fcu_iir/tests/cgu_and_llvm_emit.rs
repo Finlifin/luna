@@ -2402,3 +2402,173 @@ fn issue_0054_volatile_struct_field_static_and_issue_0042_c_abi_verifier() {
     verify_iir_unit(&fcu, &ok_c_unit)
         .expect("CallConv::C returning i32 with empty env/effects must pass verify_iir_unit");
 }
+
+#[test]
+fn compact_match_plan_emits_llvm_switch_shared_arm_and_respects_structural_exact_fallback() {
+    use body_ir::{
+        CompactDagNode, CompactMatchPlan, ExtraIdx, MatchPlanFlags, PatInlineLit, dag_tag,
+        switch_tag,
+    };
+
+    let fcu = Fcu::new(1);
+    let pkg = PackageId(1);
+    let module = ModuleId(0);
+    let decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "char_classify",
+        "pkg.char_classify",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let char_ty = TypeRef::from_closed(TermId::CHAR);
+    let i32_ty = TypeRef::from_closed(TermId::I32);
+
+    let build_unit = |flags: MatchPlanFlags| -> IirUnit {
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            span(0, 64),
+        );
+        let p_c = b.push_param(char_ty, OptSymId::NONE, false);
+        let scrut = b.emit_local(p_c, char_ty, span(1, 2));
+
+        let pat_a = b.pat_lit_inline(PatInlineLit::Char('a'), span(3, 4));
+        let pat_b = b.pat_lit_inline(PatInlineLit::Char('b'), span(5, 6));
+        let pat_ab = b.pat_or(&[pat_a, pat_b], span(3, 6));
+        let pat_digit = b.pat_lit_inline(PatInlineLit::Char('0'), span(7, 8));
+        let pat_wild = b.pat_wild(span(9, 10));
+
+        let body0 = b.emit_lit_i64(10, i32_ty, span(11, 13));
+        let body1 = b.emit_lit_i64(20, i32_ty, span(14, 16));
+        let body2 = b.emit_lit_i64(30, i32_ty, span(17, 19));
+
+        // Build a 4-node CompactMatchPlan:
+        // node 0: Leaf(arm=0)
+        // node 1: Leaf(arm=1)
+        // node 2: Leaf(arm=2)
+        // node 3 (root): Switch::Char { 'a' -> 0, 'b' -> 0, '0'..='9' -> 1, default -> 2 }
+        let mut dag_extra: Vec<u32> = Vec::new();
+        // Place at extra[0]: empty place (step_count = 0)
+        let place_extra = ExtraIdx(dag_extra.len() as u32);
+        dag_extra.push(0);
+        // Char cases at extra[1]: count = 3, then (lo, hi, target) triples
+        let cases_extra = ExtraIdx(dag_extra.len() as u32);
+        dag_extra.push(3);
+        dag_extra.extend_from_slice(&['a' as u32, 'a' as u32, 0]);
+        dag_extra.extend_from_slice(&['b' as u32, 'b' as u32, 0]);
+        dag_extra.extend_from_slice(&['0' as u32, '9' as u32, 1]);
+
+        let plan = CompactMatchPlan {
+            scrutinee_ty: char_ty,
+            flags,
+            dag_root: 3,
+            dag_nodes: vec![
+                CompactDagNode::leaf(0, ExtraIdx::NONE, 0),
+                CompactDagNode::leaf(1, ExtraIdx::NONE, 0),
+                CompactDagNode::leaf(2, ExtraIdx::NONE, 0),
+                CompactDagNode::switch(switch_tag::CHAR, place_extra, cases_extra, 2),
+            ],
+            dag_extra,
+            unreachable_arms: Vec::new(),
+            list_views: Vec::new(),
+            case_views: Vec::new(),
+        };
+        assert_eq!(plan.dag_nodes[3].tag, dag_tag::SWITCH);
+        let plan_idx = b.push_match_plan(plan);
+
+        let arms = [
+            MatchArmRef {
+                pattern: pat_ab,
+                guard: ExprId::NONE,
+                body: body0,
+            },
+            MatchArmRef {
+                pattern: pat_digit,
+                guard: ExprId::NONE,
+                body: body1,
+            },
+            MatchArmRef {
+                pattern: pat_wild,
+                guard: ExprId::NONE,
+                body: body2,
+            },
+        ];
+        let root = b.emit_match(scrut, plan_idx, &arms, i32_ty, span(0, 64));
+        let body = b.finish(root);
+        let key = MonoKey::monomorphic(decl);
+        let summary = publish_pure_summary(&fcu);
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        lower_mono_unit(&mut pt, key, body.as_ref(), &summary).expect("lower match unit")
+    };
+
+    // 1. With STRUCTURAL_EXACT: emits genuine LLVM `Switch` for point cases `'a'`/`'b'` and
+    //    shared arm body blocks (`dag_arm0`, `dag_arm1`, `dag_arm2`), zero `arm_test` fallback.
+    let unit_exact = build_unit(
+        MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT | MatchPlanFlags::STRUCTURAL_EXACT,
+    );
+    let mut sink = RecordingLlvmSink::new();
+    let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+    emitter
+        .emit_unit(&unit_exact, "x86_64-unknown-linux-gnu")
+        .expect("emit exact DAG unit");
+    let fn_rec = sink.find_fn(&unit_exact.symbol).expect("emitted exact fn");
+    let switch_ops: Vec<_> = fn_rec
+        .blocks
+        .iter()
+        .flat_map(|b| b.2.iter())
+        .filter(|op| matches!(op, RecordedOp::Switch { .. }))
+        .collect();
+    assert_eq!(
+        switch_ops.len(),
+        1,
+        "expected exactly 1 LLVM Switch op for char point cases, got {switch_ops:?}"
+    );
+    if let RecordedOp::Switch { cases, .. } = switch_ops[0] {
+        assert_eq!(cases.len(), 2, "expected 2 switch cases ('a' and 'b')");
+        assert_eq!(
+            cases[0].1, cases[1].1,
+            "'a' and 'b' must branch to the same Leaf(0) DAG node block"
+        );
+    }
+    let arm0_blocks = fn_rec
+        .blocks
+        .iter()
+        .filter(|b| b.1.starts_with("dag_arm0"))
+        .count();
+    assert_eq!(
+        arm0_blocks, 1,
+        "shared or-pattern arm body must be emitted exactly once"
+    );
+    assert!(
+        fn_rec.blocks.iter().all(|b| !b.1.starts_with("arm_test")),
+        "exact DAG must not fall back to sequential arm_test blocks"
+    );
+
+    // 2. Without STRUCTURAL_EXACT: cleanly falls back to sequential `emit_pattern_match`.
+    let unit_approx = build_unit(MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT);
+    let mut sink_fb = RecordingLlvmSink::new();
+    let mut emitter_fb = IirToLlvmEmitter::new(&fcu, &mut sink_fb);
+    emitter_fb
+        .emit_unit(&unit_approx, "x86_64-unknown-linux-gnu")
+        .expect("emit fallback unit");
+    let fn_fb = sink_fb
+        .find_fn(&unit_approx.symbol)
+        .expect("emitted fallback fn");
+    assert!(
+        fn_fb
+            .blocks
+            .iter()
+            .flat_map(|b| b.2.iter())
+            .all(|op| !matches!(op, RecordedOp::Switch { .. })),
+        "non-STRUCTURAL_EXACT plan must fall back without emitting DAG Switch"
+    );
+    assert!(
+        fn_fb.blocks.iter().any(|b| b.1.starts_with("arm_test")),
+        "fallback must use sequential arm_test blocks"
+    );
+}

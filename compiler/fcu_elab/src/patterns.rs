@@ -30,6 +30,30 @@ use crate::unit_elab::UnitElab;
 pub struct ElabPattern {
     pub pat_id: PatId,
     pub pa_pat: PaPattern,
+    /// `true` iff `pa_pat` captures 100% of this pattern's runtime matching and binding semantics
+    /// without opaque placeholders, pointer auto-deref, `by_ref` bindings, inner `Guard`/`Then`,
+    /// `Not`, or custom pattern-view calls outside the Decision DAG.
+    pub structural_exact: bool,
+}
+
+impl ElabPattern {
+    #[inline]
+    pub fn exact(pat_id: PatId, pa_pat: PaPattern) -> Self {
+        Self {
+            pat_id,
+            pa_pat,
+            structural_exact: true,
+        }
+    }
+
+    #[inline]
+    pub fn approx(pat_id: PatId, pa_pat: PaPattern) -> Self {
+        Self {
+            pat_id,
+            pa_pat,
+            structural_exact: false,
+        }
+    }
 }
 
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
@@ -43,26 +67,20 @@ pub fn elaborate_pattern(
 ) -> ElabResult<ElabPattern> {
     if pat_id.is_none() {
         let p = elab.body.pat_wild(SourceRange::DUMMY);
-        return Ok(ElabPattern {
-            pat_id: p,
-            pa_pat: PaPattern::Wild,
-        });
+        return Ok(ElabPattern::exact(p, PaPattern::Wild));
     }
     let pat = file.pat(pat_id);
     let span = UnitElab::to_range(pat.span);
 
     match &pat.kind {
-        OwnedPatternKind::Wild => Ok(ElabPattern {
-            pat_id: elab.body.pat_wild(span),
-            pa_pat: PaPattern::Wild,
-        }),
+        OwnedPatternKind::Wild => Ok(ElabPattern::exact(
+            elab.body.pat_wild(span),
+            PaPattern::Wild,
+        )),
         OwnedPatternKind::Binding { by_ref, name, sub } => {
             let inner = match sub {
                 Some(sp) => elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable)?,
-                None => ElabPattern {
-                    pat_id: elab.body.pat_wild(span),
-                    pa_pat: PaPattern::Wild,
-                },
+                None => ElabPattern::exact(elab.body.pat_wild(span), PaPattern::Wild),
             };
             let bind_ty = if *by_ref {
                 let ptr_core = elab.pool().intern_term(
@@ -96,13 +114,17 @@ pub fn elaborate_pattern(
             Ok(ElabPattern {
                 pat_id: body_pat,
                 pa_pat: PaPattern::bind_as(name.clone(), inner.pa_pat),
+                structural_exact: !*by_ref && inner.structural_exact,
             })
         }
         OwnedPatternKind::OptionNull => Ok(ElabPattern {
             pat_id: elab.body.pat_optional_absent(span),
             pa_pat: PaPattern::OptionalNull,
+            structural_exact: matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_)),
         }),
         OwnedPatternKind::OptionSome(inner_id) => {
+            let is_direct_opt =
+                matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_));
             let inner_ty = match elab.pool().view(scrutinee_ty.core) {
                 TermData::Optional(inner) => TypeRef::new(inner, scrutinee_ty.env),
                 TermData::Pointer(pointee) => match elab.pool().view(pointee) {
@@ -119,9 +141,14 @@ pub fn elaborate_pattern(
             Ok(ElabPattern {
                 pat_id: elab.body.pat_optional_present(inner.pat_id, span),
                 pa_pat: PaPattern::OptionalPresent(Box::new(inner.pa_pat)),
+                structural_exact: is_direct_opt && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
+            let is_direct_err = matches!(
+                elab.pool().view(scrutinee_ty.core),
+                TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
+            );
             let ok_ty = match elab.pool().view(scrutinee_ty.core) {
                 TermData::ErrorResult { result, .. }
                 | TermData::DeferredErrorResult { result, .. } => {
@@ -135,6 +162,7 @@ pub fn elaborate_pattern(
                     .body
                     .pat_error_result(OptTermId::NONE, inner.pat_id, span),
                 pa_pat: PaPattern::ErrorOk(Box::new(inner.pa_pat)),
+                structural_exact: is_direct_err && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
@@ -305,6 +333,9 @@ pub fn elaborate_pattern(
                     tag,
                     inner: Box::new(inner.pa_pat),
                 },
+                structural_exact: !err_list.is_empty()
+                    && inner.structural_exact
+                    && (is_catch_all_err || matched_err.is_some()),
             })
         }
         OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
@@ -314,13 +345,13 @@ pub fn elaborate_pattern(
                     crate::sigs::eval_type_expr(exec, elab.pt, file, *expr_id, &scope)
                     && ty_term != TermId::ANY_TYPE
                 {
-                    return Ok(ElabPattern {
-                        pat_id: elab.body.pat_lit_term(ty_term, span),
-                        pa_pat: PaPattern::EnumVariant {
+                    return Ok(ElabPattern::approx(
+                        elab.body.pat_lit_term(ty_term, span),
+                        PaPattern::EnumVariant {
                             tag: VariantTag::named(format!("type:{}", ty_term.0)),
                             payload: VariantPayloadPattern::Unit,
                         },
-                    });
+                    ));
                 }
             }
             let effective_expr = match &file.expr(*expr_id).kind {
@@ -328,14 +359,14 @@ pub fn elaborate_pattern(
                 _ => *expr_id,
             };
             match &file.expr(effective_expr).kind {
-                OwnedExprKind::Lit(OwnedLit::Bool(b)) => Ok(ElabPattern {
-                    pat_id: elab.body.pat_lit_inline(PatInlineLit::Bool(*b), span),
-                    pa_pat: PaPattern::Bool(*b),
-                }),
-                OwnedExprKind::Lit(OwnedLit::Char(c)) => Ok(ElabPattern {
-                    pat_id: elab.body.pat_lit_inline(PatInlineLit::Char(*c), span),
-                    pa_pat: PaPattern::Char(*c),
-                }),
+                OwnedExprKind::Lit(OwnedLit::Bool(b)) => Ok(ElabPattern::exact(
+                    elab.body.pat_lit_inline(PatInlineLit::Bool(*b), span),
+                    PaPattern::Bool(*b),
+                )),
+                OwnedExprKind::Lit(OwnedLit::Char(c)) => Ok(ElabPattern::exact(
+                    elab.body.pat_lit_inline(PatInlineLit::Char(*c), span),
+                    PaPattern::Char(*c),
+                )),
                 OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
                     let mag = parse_uint_pattern_literal(s).unwrap_or(0);
                     let pat_ir = if let Ok(v32) = i32::try_from(mag) {
@@ -346,17 +377,21 @@ pub fn elaborate_pattern(
                         let sym = elab.intern_sym(&mag.to_string());
                         elab.body.pat_lit_pending(false, false, sym, span)
                     };
-                    let pa_pat = if let Ok(s128) = i128::try_from(mag) {
-                        PaPattern::signed(s128)
+                    let (pa_pat, exact) = if let Ok(s128) = i128::try_from(mag) {
+                        (PaPattern::signed(s128), true)
                     } else {
-                        PaPattern::EnumVariant {
-                            tag: VariantTag::named(format!("u128:{mag}")),
-                            payload: VariantPayloadPattern::Unit,
-                        }
+                        (
+                            PaPattern::EnumVariant {
+                                tag: VariantTag::named(format!("u128:{mag}")),
+                                payload: VariantPayloadPattern::Unit,
+                            },
+                            false,
+                        )
                     };
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat,
+                        structural_exact: exact,
                     })
                 }
                 OwnedExprKind::Lit(OwnedLit::Float(s)) => {
@@ -371,26 +406,26 @@ pub fn elaborate_pattern(
                             &semantic_pool::TermKey::ValFloat64(v.to_bits()),
                         ),
                     };
-                    Ok(ElabPattern {
-                        pat_id: elab.body.pat_lit_term(term, span),
-                        pa_pat: PaPattern::EnumVariant {
+                    Ok(ElabPattern::approx(
+                        elab.body.pat_lit_term(term, span),
+                        PaPattern::EnumVariant {
                             tag: VariantTag::named(format!("float:{v}")),
                             payload: VariantPayloadPattern::Unit,
                         },
-                    })
+                    ))
                 }
                 OwnedExprKind::Lit(OwnedLit::String(s)) => {
                     let sym = elab.intern_sym(s);
                     let term = elab
                         .pool()
                         .intern_term(elab.tid(), &semantic_pool::TermKey::ValString(sym));
-                    Ok(ElabPattern {
-                        pat_id: elab.body.pat_lit_term(term, span),
-                        pa_pat: PaPattern::EnumVariant {
+                    Ok(ElabPattern::approx(
+                        elab.body.pat_lit_term(term, span),
+                        PaPattern::EnumVariant {
                             tag: VariantTag::named(format!("str:{s}")),
                             payload: VariantPayloadPattern::Unit,
                         },
-                    })
+                    ))
                 }
                 OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
                     let neg_inner = match &file.expr(*inner_e).kind {
@@ -408,17 +443,21 @@ pub fn elaborate_pattern(
                             let sym = elab.intern_sym(&mag.to_string());
                             elab.body.pat_lit_pending(false, true, sym, span)
                         };
-                        let pa_pat = if mag <= (i128::MAX as u128) + 1 {
-                            PaPattern::signed(mag.wrapping_neg() as i128)
+                        let (pa_pat, exact) = if mag <= (i128::MAX as u128) + 1 {
+                            (PaPattern::signed(mag.wrapping_neg() as i128), true)
                         } else {
-                            PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("neg_u128:{mag}")),
-                                payload: VariantPayloadPattern::Unit,
-                            }
+                            (
+                                PaPattern::EnumVariant {
+                                    tag: VariantTag::named(format!("neg_u128:{mag}")),
+                                    payload: VariantPayloadPattern::Unit,
+                                },
+                                false,
+                            )
                         };
                         return Ok(ElabPattern {
                             pat_id: pat_ir,
                             pa_pat,
+                            structural_exact: exact,
                         });
                     }
                     if let OwnedExprKind::Lit(OwnedLit::Float(s)) = &file.expr(neg_inner).kind {
@@ -433,21 +472,21 @@ pub fn elaborate_pattern(
                                 &semantic_pool::TermKey::ValFloat64(v.to_bits()),
                             ),
                         };
-                        return Ok(ElabPattern {
-                            pat_id: elab.body.pat_lit_term(term, span),
-                            pa_pat: PaPattern::EnumVariant {
+                        return Ok(ElabPattern::approx(
+                            elab.body.pat_lit_term(term, span),
+                            PaPattern::EnumVariant {
                                 tag: VariantTag::named(format!("float:{v}")),
                                 payload: VariantPayloadPattern::Unit,
                             },
-                        });
+                        ));
                     }
-                    Ok(ElabPattern {
-                        pat_id: elab.body.pat_wild(span),
-                        pa_pat: PaPattern::EnumVariant {
+                    Ok(ElabPattern::approx(
+                        elab.body.pat_wild(span),
+                        PaPattern::EnumVariant {
                             tag: VariantTag::named(format!("const:{}", expr_id.0)),
                             payload: VariantPayloadPattern::Unit,
                         },
-                    })
+                    ))
                 }
                 OwnedExprKind::Lit(OwnedLit::Symbol(s)) => {
                     let (enum_decl, vidx_opt) =
@@ -475,10 +514,10 @@ pub fn elaborate_pattern(
                                 );
                                 return Err(ElabError::Failed(diag));
                             }
-                            return Ok(ElabPattern {
-                                pat_id: elab.body.pat_wild(span),
-                                pa_pat: PaPattern::Wild,
-                            });
+                            return Ok(ElabPattern::approx(
+                                elab.body.pat_wild(span),
+                                PaPattern::Wild,
+                            ));
                         }
                     } else {
                         let sym = elab.intern_sym(s);
@@ -487,12 +526,18 @@ pub fn elaborate_pattern(
                             .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                         elab.body.pat_lit_term(term, span)
                     };
+                    let tag_name = enum_decl
+                        .map(|d| strip_enum_prefix(elab.pt.fcu, d, s).to_string())
+                        .unwrap_or_else(|| s.clone());
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
-                            tag: VariantTag::named(s.clone()),
+                            tag: VariantTag::named(tag_name),
                             payload: VariantPayloadPattern::Unit,
                         },
+                        structural_exact: enum_decl.is_some()
+                            && vidx_opt.is_some()
+                            && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
                     })
                 }
                 OwnedExprKind::Projection(_, name) => {
@@ -516,10 +561,10 @@ pub fn elaborate_pattern(
                                 return Err(ElabError::Failed(diag));
                             }
                             elab.body.pat_variant(d, 0, &[], span);
-                            return Ok(ElabPattern {
-                                pat_id: elab.body.pat_wild(span),
-                                pa_pat: PaPattern::Wild,
-                            });
+                            return Ok(ElabPattern::approx(
+                                elab.body.pat_wild(span),
+                                PaPattern::Wild,
+                            ));
                         };
                         elab.body.pat_variant(d, vidx, &[], span)
                     } else {
@@ -529,12 +574,18 @@ pub fn elaborate_pattern(
                             .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                         elab.body.pat_lit_term(term, span)
                     };
+                    let tag_name = enum_decl
+                        .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
+                        .unwrap_or_else(|| name.clone());
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
-                            tag: VariantTag::named(name.clone()),
+                            tag: VariantTag::named(tag_name),
                             payload: VariantPayloadPattern::Unit,
                         },
+                        structural_exact: enum_decl.is_some()
+                            && vidx_opt.is_some()
+                            && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
                     })
                 }
                 OwnedExprKind::ResolvedDef { name, .. } | OwnedExprKind::UnresolvedIdent(name) => {
@@ -549,12 +600,18 @@ pub fn elaborate_pattern(
                             .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                         elab.body.pat_lit_term(term, span)
                     };
+                    let tag_name = enum_decl
+                        .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
+                        .unwrap_or_else(|| name.clone());
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
-                            tag: VariantTag::named(name.clone()),
+                            tag: VariantTag::named(tag_name),
                             payload: VariantPayloadPattern::Unit,
                         },
+                        structural_exact: enum_decl.is_some()
+                            && vidx_opt.is_some()
+                            && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
                     })
                 }
                 OwnedExprKind::Path { segments, .. } => {
@@ -583,13 +640,13 @@ pub fn elaborate_pattern(
                                 .pool()
                                 .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                             elab.body.pat_lit_term(term, span);
-                            return Ok(ElabPattern {
-                                pat_id: elab.body.pat_wild(span),
-                                pa_pat: PaPattern::EnumVariant {
+                            return Ok(ElabPattern::approx(
+                                elab.body.pat_wild(span),
+                                PaPattern::EnumVariant {
                                     tag: VariantTag::named(name.to_string()),
                                     payload: VariantPayloadPattern::Unit,
                                 },
-                            });
+                            ));
                         };
                         elab.body.pat_variant(d, vidx, &[], span)
                     } else {
@@ -599,31 +656,39 @@ pub fn elaborate_pattern(
                             .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                         elab.body.pat_lit_term(term, span)
                     };
+                    let tag_name = enum_decl
+                        .map(|d| strip_enum_prefix(elab.pt.fcu, d, name).to_string())
+                        .unwrap_or_else(|| name.to_string());
                     Ok(ElabPattern {
                         pat_id: pat_ir,
                         pa_pat: PaPattern::EnumVariant {
-                            tag: VariantTag::named(name.to_string()),
+                            tag: VariantTag::named(tag_name),
                             payload: VariantPayloadPattern::Unit,
                         },
+                        structural_exact: enum_decl.is_some()
+                            && vidx_opt.is_some()
+                            && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
                     })
                 }
                 OwnedExprKind::Unit => Ok(ElabPattern {
                     pat_id: elab.body.pat_unit(span),
                     pa_pat: PaPattern::Wild,
+                    structural_exact: scrutinee_ty.core == TermId::VOID,
                 }),
-                _ => Ok(ElabPattern {
-                    pat_id: elab.body.pat_wild(span),
-                    pa_pat: PaPattern::EnumVariant {
+                _ => Ok(ElabPattern::approx(
+                    elab.body.pat_wild(span),
+                    PaPattern::EnumVariant {
                         tag: VariantTag::named(format!("expr:{}", expr_id.0)),
                         payload: VariantPayloadPattern::Unit,
                     },
-                }),
+                )),
             }
         }
         OwnedPatternKind::Tuple(elems) => {
             let elem_tys = extract_tuple_elem_tys(elab.pool(), scrutinee_ty.core);
             let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(elems.len());
             let mut pa_pats = Vec::with_capacity(elems.len());
+            let mut all_exact = elem_tys.len() == elems.len();
             for (i, &ep) in elems.iter().enumerate() {
                 let ety = elem_tys
                     .get(i)
@@ -631,12 +696,14 @@ pub fn elaborate_pattern(
                     .map(|c| TypeRef::new(c, scrutinee_ty.env))
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
                 let el = elaborate_pattern(exec, elab, file, ep, ety, mutable)?;
+                all_exact &= el.structural_exact;
                 body_pats.push(el.pat_id);
                 pa_pats.push(el.pa_pat);
             }
             Ok(ElabPattern {
                 pat_id: elab.body.pat_tuple(&body_pats, span),
                 pa_pat: PaPattern::Tuple(pa_pats),
+                structural_exact: all_exact,
             })
         }
         OwnedPatternKind::Projection(_base, vname) => {
@@ -671,10 +738,10 @@ pub fn elaborate_pattern(
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    return Ok(ElabPattern {
-                        pat_id: elab.body.pat_wild(span),
-                        pa_pat: PaPattern::Wild,
-                    });
+                    return Ok(ElabPattern::approx(
+                        elab.body.pat_wild(span),
+                        PaPattern::Wild,
+                    ));
                 }
             } else {
                 let sym = elab.intern_sym(lookup_name);
@@ -683,12 +750,18 @@ pub fn elaborate_pattern(
                     .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
                 elab.body.pat_lit_term(term, span)
             };
+            let tag_name = enum_decl
+                .map(|d| strip_enum_prefix(elab.pt.fcu, d, lookup_name).to_string())
+                .unwrap_or_else(|| lookup_name.to_string());
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
-                    tag: VariantTag::named(lookup_name.to_string()),
+                    tag: VariantTag::named(tag_name),
                     payload: VariantPayloadPattern::Unit,
                 },
+                structural_exact: enum_decl.is_some()
+                    && vidx_opt.is_some()
+                    && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
             })
         }
         OwnedPatternKind::AppTuple(head, args) => {
@@ -766,6 +839,9 @@ pub fn elaborate_pattern(
             };
             let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(args.len());
             let mut pa_fields = Vec::with_capacity(args.len());
+            let mut all_exact = enum_decl.is_some()
+                && vidx_opt.is_some()
+                && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
             for (i, &ap) in args.iter().enumerate() {
                 let fty = field_tys
                     .get(i)
@@ -773,18 +849,23 @@ pub fn elaborate_pattern(
                     .map(|c| TypeRef::new(c, scrutinee_ty.env))
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
                 let el = elaborate_pattern(exec, elab, file, ap, fty, mutable)?;
+                all_exact &= el.structural_exact;
                 body_fields.push(el.pat_id);
                 pa_fields.push(el.pa_pat);
             }
             let pat_ir =
                 elab.body
                     .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+            let tag_name = enum_decl
+                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                .unwrap_or(vname);
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
-                    tag: VariantTag::named(vname),
+                    tag: VariantTag::named(tag_name),
                     payload: VariantPayloadPattern::Tuple(pa_fields),
                 },
+                structural_exact: all_exact,
             })
         }
         OwnedPatternKind::AppStruct(head, fields) => {
@@ -847,6 +928,10 @@ pub fn elaborate_pattern(
             };
             let mut pa_fields = BTreeMap::new();
             let mut body_fields = SmallVec::<[PatId; 4]>::new();
+            let mut all_exact = enum_decl.is_some()
+                && vidx_opt.is_some()
+                && !ordered_fields.is_empty()
+                && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
             if !ordered_fields.is_empty() {
                 body_fields.reserve(ordered_fields.len());
                 // Elaborate and emit fields in declared field order (padding omitted fields with `_`)
@@ -855,6 +940,7 @@ pub fn elaborate_pattern(
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
                         let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
                         let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                        all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
                         pa_fields.insert(fp.name.clone(), el.pa_pat);
                     } else {
@@ -865,6 +951,7 @@ pub fn elaborate_pattern(
                 for fp in fields {
                     let fty = TypeRef::from_closed(TermId::ANY_TYPE);
                     let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                    all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
                     pa_fields.insert(fp.name.clone(), el.pa_pat);
                 }
@@ -872,12 +959,16 @@ pub fn elaborate_pattern(
             let pat_ir =
                 elab.body
                     .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+            let tag_name = enum_decl
+                .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                .unwrap_or(vname);
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
-                    tag: VariantTag::named(vname),
+                    tag: VariantTag::named(tag_name),
                     payload: VariantPayloadPattern::Record(pa_fields),
                 },
+                structural_exact: all_exact,
             })
         }
         OwnedPatternKind::Struct {
@@ -996,6 +1087,8 @@ pub fn elaborate_pattern(
             }
             let mut body_fields = SmallVec::<[PatId; 4]>::new();
             let mut pa_fields = BTreeMap::new();
+            let mut all_exact = !ordered_fields.is_empty()
+                && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
             if !ordered_fields.is_empty() {
                 body_fields.reserve(ordered_fields.len());
                 // Elaborate and emit fields in declared field order (padding omitted fields with `_`)
@@ -1005,6 +1098,7 @@ pub fn elaborate_pattern(
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
                         let fty = TypeRef::new(*decl_ty, scrutinee_ty.env);
                         let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                        all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
                         pa_fields.insert(fp.name.clone(), el.pa_pat);
                     } else {
@@ -1015,6 +1109,7 @@ pub fn elaborate_pattern(
                 for fp in fields {
                     let fty = TypeRef::from_closed(TermId::ANY_TYPE);
                     let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                    all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
                     pa_fields.insert(fp.name.clone(), el.pa_pat);
                 }
@@ -1023,12 +1118,16 @@ pub fn elaborate_pattern(
                 let pat_ir =
                     elab.body
                         .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+                let tag_name = enum_decl
+                    .map(|d| strip_enum_prefix(elab.pt.fcu, d, &vname).to_string())
+                    .unwrap_or(vname);
                 Ok(ElabPattern {
                     pat_id: pat_ir,
                     pa_pat: PaPattern::EnumVariant {
-                        tag: VariantTag::named(vname),
+                        tag: VariantTag::named(tag_name),
                         payload: VariantPayloadPattern::Record(pa_fields),
                     },
+                    structural_exact: all_exact && enum_decl.is_some() && vidx_opt.is_some(),
                 })
             } else if matches!(elab.pool().view(scrutinee_ty.core), TermData::Record(_)) {
                 let anon_fields: SmallVec<[(fcu::SymId, PatId); 4]> = ordered_fields
@@ -1039,11 +1138,13 @@ pub fn elaborate_pattern(
                 Ok(ElabPattern {
                     pat_id: elab.body.pat_anon_record(&anon_fields, span),
                     pa_pat: PaPattern::Record(pa_fields),
+                    structural_exact: all_exact,
                 })
             } else {
                 Ok(ElabPattern {
                     pat_id: elab.body.pat_tuple(&body_fields, span),
                     pa_pat: PaPattern::Record(pa_fields),
+                    structural_exact: all_exact,
                 })
             }
         }
@@ -1083,13 +1184,13 @@ pub fn elaborate_pattern(
                 }
                 None => None,
             };
-            Ok(ElabPattern {
-                pat_id: elab.body.pat_tuple(&body_elems, span),
-                pa_pat: PaPattern::List {
+            Ok(ElabPattern::approx(
+                elab.body.pat_tuple(&body_elems, span),
+                PaPattern::List {
                     prefix: pa_elems,
                     rest: pa_rest,
                 },
-            })
+            ))
         }
         OwnedPatternKind::Concat(lhs_id, rhs_id) => elaborate_concat_pattern_view(
             exec,
@@ -1178,25 +1279,60 @@ pub fn elaborate_pattern(
             };
             let lo = parse_int(*start);
             let hi = parse_int(*end);
+            let is_char_scrut = matches!(
+                elab.pool().view(scrutinee_ty.core),
+                TermData::Primitive(Primitive::Char)
+            );
             let pa_pat = if lo.is_some() || hi.is_some() {
-                let s_bound = match lo {
-                    Some(v) => {
-                        pattern_automata::RangeBound::Inclusive(pattern_automata::IntLit::Signed(v))
+                if is_char_scrut {
+                    let s_char = match lo {
+                        Some(v) => u32::try_from(v)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(pattern_automata::RangeBound::Inclusive),
+                        None => Some(pattern_automata::RangeBound::Unbounded),
+                    };
+                    let e_char = match hi {
+                        Some(v) => u32::try_from(v).ok().and_then(char::from_u32).map(|c| {
+                            if *inclusive {
+                                pattern_automata::RangeBound::Inclusive(c)
+                            } else {
+                                pattern_automata::RangeBound::Exclusive(c)
+                            }
+                        }),
+                        None => Some(pattern_automata::RangeBound::Unbounded),
+                    };
+                    if let (Some(s_bound), Some(e_bound)) = (s_char, e_char) {
+                        PaPattern::CharRange {
+                            start: s_bound,
+                            end: e_bound,
+                        }
+                    } else {
+                        PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("range:{}", pat_id.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        }
                     }
-                    None => pattern_automata::RangeBound::Unbounded,
-                };
-                let e_bound = match hi {
-                    Some(v) if *inclusive => {
-                        pattern_automata::RangeBound::Inclusive(pattern_automata::IntLit::Signed(v))
+                } else {
+                    let s_bound = match lo {
+                        Some(v) => pattern_automata::RangeBound::Inclusive(
+                            pattern_automata::IntLit::Signed(v),
+                        ),
+                        None => pattern_automata::RangeBound::Unbounded,
+                    };
+                    let e_bound = match hi {
+                        Some(v) if *inclusive => pattern_automata::RangeBound::Inclusive(
+                            pattern_automata::IntLit::Signed(v),
+                        ),
+                        Some(v) => pattern_automata::RangeBound::Exclusive(
+                            pattern_automata::IntLit::Signed(v),
+                        ),
+                        None => pattern_automata::RangeBound::Unbounded,
+                    };
+                    PaPattern::IntRange {
+                        start: s_bound,
+                        end: e_bound,
                     }
-                    Some(v) => {
-                        pattern_automata::RangeBound::Exclusive(pattern_automata::IntLit::Signed(v))
-                    }
-                    None => pattern_automata::RangeBound::Unbounded,
-                };
-                PaPattern::IntRange {
-                    start: s_bound,
-                    end: e_bound,
                 }
             } else {
                 PaPattern::EnumVariant {
@@ -1282,9 +1418,18 @@ pub fn elaborate_pattern(
             } else {
                 elab.body.pat_wild(span)
             };
+            let range_exact = is_builtin_scalar_range
+                && (lo.is_some() || hi.is_some())
+                && start.is_some() == lo.is_some()
+                && end.is_some() == hi.is_some()
+                && matches!(
+                    pa_pat,
+                    PaPattern::IntRange { .. } | PaPattern::CharRange { .. }
+                );
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat,
+                structural_exact: range_exact,
             })
         }
         OwnedPatternKind::Typed(inner_id, ty_expr) => {
@@ -1297,7 +1442,11 @@ pub fn elaborate_pattern(
             let target_ty = crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)
                 .map(TypeRef::from_closed)
                 .unwrap_or(scrutinee_ty);
-            elaborate_pattern(exec, elab, file, *inner_id, target_ty, mutable)
+            let mut el = elaborate_pattern(exec, elab, file, *inner_id, target_ty, mutable)?;
+            if target_ty.core != scrutinee_ty.core {
+                el.structural_exact = false;
+            }
+            Ok(el)
         }
         OwnedPatternKind::HandlerBind(inner_id, cap_expr) => {
             verify_handler_bind_capabilities(
@@ -1315,10 +1464,7 @@ pub fn elaborate_pattern(
             let (ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
             let e2 = elaborate_pattern(exec, elab, file, *p2, next_ty, mutable)?;
             let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
-            Ok(ElabPattern {
-                pat_id: pat_ir,
-                pa_pat: e1.pa_pat,
-            })
+            Ok(ElabPattern::approx(pat_ir, e1.pa_pat))
         }
         OwnedPatternKind::Not(inner_id) => {
             let tmp_loc = elab.alloc_local(
@@ -1353,10 +1499,10 @@ pub fn elaborate_pattern(
                 .emit_match(scrut_ref, MatchPlanIdx::NONE, &arms, bool_ty, span);
             let wild_bind = elab.body.pat_wild(span);
             let bind = elab.body.pat_binding(tmp_loc, wild_bind, span);
-            Ok(ElabPattern {
-                pat_id: elab.body.pat_guard(bind, cond, span),
-                pa_pat: PaPattern::Wild,
-            })
+            Ok(ElabPattern::approx(
+                elab.body.pat_guard(bind, cond, span),
+                PaPattern::Wild,
+            ))
         }
         OwnedPatternKind::BitVec { radix, segments } => {
             let total_w = match elab.pool().view(scrutinee_ty.core) {
@@ -1379,13 +1525,13 @@ pub fn elaborate_pattern(
                 }
             };
             if total_w == 0 {
-                return Ok(ElabPattern {
-                    pat_id: elab.body.pat_wild(span),
-                    pa_pat: PaPattern::EnumVariant {
+                return Ok(ElabPattern::approx(
+                    elab.body.pat_wild(span),
+                    PaPattern::EnumVariant {
                         tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
                         payload: VariantPayloadPattern::Unit,
                     },
-                });
+                ));
             }
             let bv_loc = elab.alloc_local(
                 scrutinee_ty,
@@ -1548,13 +1694,13 @@ pub fn elaborate_pattern(
                     crate::hir_repr::OwnedBitSegment::Computed(_) => {}
                 }
             }
-            Ok(ElabPattern {
-                pat_id: cur_pat,
-                pa_pat: PaPattern::EnumVariant {
+            Ok(ElabPattern::approx(
+                cur_pat,
+                PaPattern::EnumVariant {
                     tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
                     payload: VariantPayloadPattern::Unit,
                 },
-            })
+            ))
         }
         OwnedPatternKind::Or(alts) => {
             let is_outer_or = elab.or_pat_bindings.is_none();
@@ -1563,10 +1709,12 @@ pub fn elaborate_pattern(
             }
             let mut body_alts = SmallVec::<[PatId; 4]>::with_capacity(alts.len());
             let mut pa_alts = Vec::with_capacity(alts.len());
+            let mut all_exact = true;
             let mut err_out = None;
             for &ap in alts {
                 match elaborate_pattern(exec, elab, file, ap, scrutinee_ty, mutable) {
                     Ok(el) => {
+                        all_exact &= el.structural_exact;
                         body_alts.push(el.pat_id);
                         pa_alts.push(el.pa_pat);
                     }
@@ -1585,6 +1733,7 @@ pub fn elaborate_pattern(
             Ok(ElabPattern {
                 pat_id: elab.body.pat_or(&body_alts, span),
                 pa_pat: PaPattern::Or(pa_alts),
+                structural_exact: all_exact,
             })
         }
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
@@ -1596,10 +1745,10 @@ pub fn elaborate_pattern(
                 *guard_expr,
                 Some(TypeRef::from_closed(TermId::BOOL)),
             )?;
-            Ok(ElabPattern {
-                pat_id: elab.body.pat_guard(inner.pat_id, g_expr, span),
-                pa_pat: inner.pa_pat,
-            })
+            Ok(ElabPattern::approx(
+                elab.body.pat_guard(inner.pat_id, g_expr, span),
+                inner.pa_pat,
+            ))
         }
         OwnedPatternKind::Ref(inner_id) => {
             let pointee = match elab.pool().view(scrutinee_ty.core) {
@@ -1621,7 +1770,9 @@ pub fn elaborate_pattern(
                 );
                 return Err(ElabError::Failed(diag));
             }
-            elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)
+            let mut el = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
+            el.structural_exact = false;
+            Ok(el)
         }
         OwnedPatternKind::Async(_) => {
             let diag = elab.emit_error(pat.span, Some(2228), "async patterns are not supported");
@@ -1683,13 +1834,13 @@ pub fn elaborate_pattern(
                                 OptSymId::some(bind_sym),
                             );
                         }
-                        return Ok(ElabPattern {
-                            pat_id: elab.body.pat_wild(span),
-                            pa_pat: PaPattern::EnumVariant {
+                        return Ok(ElabPattern::approx(
+                            elab.body.pat_wild(span),
+                            PaPattern::EnumVariant {
                                 tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
                                 payload: VariantPayloadPattern::Unit,
                             },
-                        });
+                        ));
                     }
                     if !elab.undo.in_speculative_probe()
                         && !matches!(
@@ -1771,13 +1922,13 @@ pub fn elaborate_pattern(
                                 ));
                             }
                         }
-                        return Ok(ElabPattern {
-                            pat_id: spliced_pat,
-                            pa_pat: PaPattern::EnumVariant {
+                        return Ok(ElabPattern::approx(
+                            spliced_pat,
+                            PaPattern::EnumVariant {
                                 tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
                                 payload: VariantPayloadPattern::Unit,
                             },
-                        });
+                        ));
                     }
                     Err(vm_err) => {
                         let diag = elab.emit_error(
@@ -1803,13 +1954,13 @@ pub fn elaborate_pattern(
                     OptSymId::some(sym),
                 );
             }
-            Ok(ElabPattern {
-                pat_id: elab.body.pat_wild(span),
-                pa_pat: PaPattern::EnumVariant {
+            Ok(ElabPattern::approx(
+                elab.body.pat_wild(span),
+                PaPattern::EnumVariant {
                     tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
                     payload: VariantPayloadPattern::Unit,
                 },
-            })
+            ))
         }
         OwnedPatternKind::NormalForm { head, args } => {
             let head_decl_opt =
@@ -1911,21 +2062,21 @@ pub fn elaborate_pattern(
             } else {
                 elab.body.pat_normal_form(head_decl, &sub_pats, span)
             };
-            Ok(ElabPattern {
-                pat_id: pat_ir,
-                pa_pat: PaPattern::EnumVariant {
+            Ok(ElabPattern::approx(
+                pat_ir,
+                PaPattern::EnumVariant {
                     tag: VariantTag::named(format!("nf:{}:{}", head_decl.0, pat_id.0)),
                     payload: VariantPayloadPattern::Unit,
                 },
-            })
+            ))
         }
-        _ => Ok(ElabPattern {
-            pat_id: elab.body.pat_wild(span),
-            pa_pat: PaPattern::EnumVariant {
+        _ => Ok(ElabPattern::approx(
+            elab.body.pat_wild(span),
+            PaPattern::EnumVariant {
                 tag: VariantTag::named(format!("pat:{}", pat_id.0)),
                 payload: VariantPayloadPattern::Unit,
             },
-        }),
+        )),
     }
 }
 
@@ -2106,6 +2257,7 @@ pub fn compile_match_plan(
     pa_arms: Vec<PaMatchArm>,
     hir_arms: &[OwnedPatternArm],
     match_span: SourceSpan,
+    structural_exact: bool,
 ) -> MatchPlanIdx {
     compile_match_plan_opts(
         exec,
@@ -2115,9 +2267,11 @@ pub fn compile_match_plan(
         hir_arms,
         match_span,
         true,
+        structural_exact,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile_match_plan_opts(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -2126,6 +2280,7 @@ pub fn compile_match_plan_opts(
     hir_arms: &[OwnedPatternArm],
     match_span: SourceSpan,
     check_exhaustive: bool,
+    structural_exact: bool,
 ) -> MatchPlanIdx {
     let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
     let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
@@ -2154,6 +2309,9 @@ pub fn compile_match_plan_opts(
     if output.is_exhaustive {
         flags |= MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT;
     }
+    if structural_exact {
+        flags |= MatchPlanFlags::STRUCTURAL_EXACT;
+    }
 
     let pool = elab.pool();
     let tid = elab.tid();
@@ -2178,6 +2336,7 @@ pub fn compile_case_fn_match_plan(
     pa_arms: Vec<PaMatchArm>,
     arm_spans: &[SourceSpan],
     fn_span: SourceSpan,
+    structural_exact: bool,
 ) -> MatchPlanIdx {
     let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
     let mut reported_overlap = vec![false; pa_arms.len()];
@@ -2247,6 +2406,9 @@ pub fn compile_case_fn_match_plan(
     if output.is_exhaustive {
         flags |= MatchPlanFlags::EXHAUSTIVE | MatchPlanFlags::EXACT;
     }
+    if structural_exact {
+        flags |= MatchPlanFlags::STRUCTURAL_EXACT;
+    }
 
     let pool = elab.pool();
     let tid = elab.tid();
@@ -2265,6 +2427,18 @@ fn term_to_type_desc(
     elab: &mut UnitElab<'_, '_, '_>,
     ty: TermId,
 ) -> TypeDesc {
+    term_to_type_desc_inner(exec, elab, ty, 0)
+}
+
+fn term_to_type_desc_inner(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TermId,
+    depth: usize,
+) -> TypeDesc {
+    if depth >= 8 {
+        return TypeDesc::Any;
+    }
     match elab.pool().view(ty) {
         TermData::Primitive(Primitive::Bool) => TypeDesc::Bool,
         TermData::Primitive(Primitive::Char) => TypeDesc::Char,
@@ -2297,19 +2471,22 @@ fn term_to_type_desc(
                         DeclKind::Enum | DeclKind::SyntheticEnum
                     ))
             ) {
-                term_to_type_desc(exec, elab, inner)
+                term_to_type_desc_inner(exec, elab, inner, depth + 1)
             } else {
                 TypeDesc::Any
             }
         }
-        TermData::Optional(inner) => {
-            TypeDesc::Optional(Box::new(term_to_type_desc(exec, elab, inner)))
-        }
+        TermData::Optional(inner) => TypeDesc::Optional(Box::new(term_to_type_desc_inner(
+            exec,
+            elab,
+            inner,
+            depth + 1,
+        ))),
         TermData::ErrorResult { errors, result } => {
-            let ok_type = Box::new(term_to_type_desc(exec, elab, result));
+            let ok_type = Box::new(term_to_type_desc_inner(exec, elab, result, depth + 1));
             let mut error_tags = BTreeMap::new();
             for e in errors {
-                let ety = term_to_type_desc(exec, elab, e);
+                let ety = term_to_type_desc_inner(exec, elab, e, depth + 1);
                 error_tags.insert(ErrorTag::new(format!("E{}", e.0)), ety);
             }
             TypeDesc::ErrorRow(ErrorRowType {
@@ -2321,23 +2498,31 @@ fn term_to_type_desc(
         TermData::Tuple(elems) => TypeDesc::Tuple(
             elems
                 .iter()
-                .map(|&e| term_to_type_desc(exec, elab, e))
+                .map(|&e| term_to_type_desc_inner(exec, elab, e, depth + 1))
                 .collect(),
         ),
+        TermData::Record(fields) => {
+            let mut fm = BTreeMap::new();
+            for (fname_sym, fty) in fields {
+                let fname = elab.pool().sym_str(fname_sym).to_string();
+                fm.insert(fname, term_to_type_desc_inner(exec, elab, fty, depth + 1));
+            }
+            TypeDesc::Record(fm)
+        }
         TermData::NormalForm { .. } => {
             let elems = extract_tuple_elem_tys(elab.pool(), ty);
             if !elems.is_empty() {
                 TypeDesc::Tuple(
                     elems
                         .iter()
-                        .map(|&e| term_to_type_desc(exec, elab, e))
+                        .map(|&e| term_to_type_desc_inner(exec, elab, e, depth + 1))
                         .collect(),
                 )
             } else {
                 TypeDesc::Any
             }
         }
-        TermData::Nominal { decl, .. } => {
+        TermData::Nominal { decl, args } => {
             if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() {
                 if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
                     let variants = decode_nominal_variants(elab.pool(), hdr.variants);
@@ -2349,14 +2534,41 @@ fn term_to_type_desc(
                             VariantShape::Tuple => VariantPayloadType::Tuple(
                                 v.fields
                                     .iter()
-                                    .map(|f| term_to_type_desc(exec, elab, f.ty))
+                                    .map(|f| {
+                                        let ft = if args.is_empty() {
+                                            f.ty
+                                        } else {
+                                            semantic_pool::subst_term(
+                                                elab.pool(),
+                                                elab.tid(),
+                                                f.ty,
+                                                0,
+                                                &args,
+                                            )
+                                        };
+                                        term_to_type_desc_inner(exec, elab, ft, depth + 1)
+                                    })
                                     .collect(),
                             ),
                             VariantShape::Struct => {
                                 let mut fm = BTreeMap::new();
                                 for f in &v.fields {
                                     let fname = elab.pool().sym_str(f.name).to_string();
-                                    fm.insert(fname, term_to_type_desc(exec, elab, f.ty));
+                                    let ft = if args.is_empty() {
+                                        f.ty
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            f.ty,
+                                            0,
+                                            &args,
+                                        )
+                                    };
+                                    fm.insert(
+                                        fname,
+                                        term_to_type_desc_inner(exec, elab, ft, depth + 1),
+                                    );
                                 }
                                 VariantPayloadType::Record(fm)
                             }
@@ -2377,6 +2589,22 @@ fn term_to_type_desc(
                         .map(|m| elab.pool().sym_str(m.name).to_string())
                         .unwrap_or_else(|| format!("Enum{}", decl.0));
                     return TypeDesc::Enum(EnumType::closed(enum_name, map));
+                }
+                if matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct)
+                    && hdr.packed_mode != 2
+                {
+                    let fields = comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+                    let mut fm = BTreeMap::new();
+                    for f in &fields {
+                        let fname = elab.pool().sym_str(f.name).to_string();
+                        let ft = if args.is_empty() {
+                            f.ty
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
+                        };
+                        fm.insert(fname, term_to_type_desc_inner(exec, elab, ft, depth + 1));
+                    }
+                    return TypeDesc::Record(fm);
                 }
             }
             TypeDesc::Any
@@ -2455,7 +2683,7 @@ fn try_elaborate_enum_group_pattern(
     } else {
         PaPattern::Or(pa_alts)
     };
-    Some(ElabPattern { pat_id, pa_pat })
+    Some(ElabPattern::exact(pat_id, pa_pat))
 }
 
 fn try_elaborate_case_view_pattern(
@@ -2584,13 +2812,13 @@ fn try_elaborate_case_view_pattern(
     let s_wild = elab.body.pat_wild(span);
     let s_bind = elab.body.pat_binding(s_loc, s_wild, span);
     let then_pat = elab.body.pat_then(s_bind, call_e, next_pat, span);
-    Ok(Some(ElabPattern {
-        pat_id: then_pat,
-        pa_pat: PaPattern::EnumVariant {
+    Ok(Some(ElabPattern::approx(
+        then_pat,
+        PaPattern::EnumVariant {
             tag: VariantTag::named(format!("case:{vname}")),
             payload: VariantPayloadPattern::Unit,
         },
-    }))
+    )))
 }
 
 fn unwrap_enum_scrutinee(
@@ -3614,10 +3842,7 @@ fn try_elaborate_list_pattern_view(
             payload: VariantPayloadPattern::Unit,
         }
     };
-    Ok(Some(ElabPattern {
-        pat_id: cur_pat,
-        pa_pat,
-    }))
+    Ok(Some(ElabPattern::approx(cur_pat, pa_pat)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3720,13 +3945,13 @@ fn try_elaborate_range_pattern_view(
         pat_span,
     )?;
     let pat_ir = elab.body.pat_guard(obs, cond_e, span);
-    Ok(Some(ElabPattern {
-        pat_id: pat_ir,
-        pa_pat: PaPattern::EnumVariant {
+    Ok(Some(ElabPattern::approx(
+        pat_ir,
+        PaPattern::EnumVariant {
             tag: VariantTag::named(format!("range_view:{}", pat_id.0)),
             payload: VariantPayloadPattern::Unit,
         },
-    }))
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3868,13 +4093,13 @@ fn elaborate_concat_pattern_view(
     let rest_elab = elaborate_pattern(exec, elab, file, rest_pat_id, eff_rest_ty, mutable)?;
     let opt_present = elab.body.pat_optional_present(rest_elab.pat_id, span);
     let pat_ir = elab.body.pat_then(obs, strip_e, opt_present, span);
-    Ok(ElabPattern {
-        pat_id: pat_ir,
-        pa_pat: PaPattern::EnumVariant {
+    Ok(ElabPattern::approx(
+        pat_ir,
+        PaPattern::EnumVariant {
             tag: VariantTag::named(format!("concat_view:{}", pat_id.0)),
             payload: VariantPayloadPattern::Unit,
         },
-    })
+    ))
 }
 
 fn has_struct_or_map_pattern_view_impl(
@@ -4058,13 +4283,13 @@ fn try_elaborate_struct_or_map_pattern_view(
     } else {
         "struct_view"
     };
-    Ok(Some(ElabPattern {
-        pat_id: cur_pat,
-        pa_pat: PaPattern::EnumVariant {
+    Ok(Some(ElabPattern::approx(
+        cur_pat,
+        PaPattern::EnumVariant {
             tag: VariantTag::named(format!("{tag_prefix}:{}", pat_id.0)),
             payload: VariantPayloadPattern::Unit,
         },
-    }))
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4187,11 +4412,11 @@ fn try_elaborate_type_pattern_view(
     };
     let opt_present = elab.body.pat_optional_present(inner_pat, span);
     let pat_ir = elab.body.pat_then(obs, destr_e, opt_present, span);
-    Ok(Some(ElabPattern {
-        pat_id: pat_ir,
-        pa_pat: PaPattern::EnumVariant {
+    Ok(Some(ElabPattern::approx(
+        pat_ir,
+        PaPattern::EnumVariant {
             tag: VariantTag::named(format!("type_view:{}:{}", head_decl.0, pat_id.0)),
             payload: VariantPayloadPattern::Unit,
         },
-    }))
+    )))
 }

@@ -243,7 +243,11 @@ impl CguSymbolResolver {
                     for p in &u.params {
                         pts.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
                     }
-                    (pts, ResolvedLlvmType::from_term(fcu, u.return_ty.core), Vec::new())
+                    (
+                        pts,
+                        ResolvedLlvmType::from_term(fcu, u.return_ty.core),
+                        Vec::new(),
+                    )
                 };
             for ep in &u.env_params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
@@ -344,8 +348,8 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
     let symbol = fcu_iir::symbol::fixed_name(fcu, key).unwrap_or_default();
 
-    let uses_c_abi = fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi
-        != CallConv::FlurryFast;
+    let uses_c_abi =
+        fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi != CallConv::FlurryFast;
 
     // If the declaration has a concrete function signature in `fcu.decls.sigs`
     // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
@@ -1064,6 +1068,13 @@ mod imp {
             LLVMBasicBlockRef,
             LLVMBasicBlockRef,
         ) -> LLVMValueRef,
+        build_switch: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMBasicBlockRef,
+            c_uint,
+        ) -> LLVMValueRef,
+        add_case: unsafe extern "C" fn(LLVMValueRef, LLVMValueRef, LLVMBasicBlockRef),
         build_phi: unsafe extern "C" fn(LLVMBuilderRef, LLVMTypeRef, *const c_char) -> LLVMValueRef,
         add_incoming:
             unsafe extern "C" fn(LLVMValueRef, *mut LLVMValueRef, *mut LLVMBasicBlockRef, c_uint),
@@ -1425,6 +1436,8 @@ mod imp {
 
             build_br: sym!(c"LLVMBuildBr"),
             build_cond_br: sym!(c"LLVMBuildCondBr"),
+            build_switch: sym!(c"LLVMBuildSwitch"),
+            add_case: sym!(c"LLVMAddCase"),
             build_phi: sym!(c"LLVMBuildPhi"),
             add_incoming: sym!(c"LLVMAddIncoming"),
             build_ret: sym!(c"LLVMBuildRet"),
@@ -4481,6 +4494,33 @@ mod imp {
             }
         }
 
+        fn build_switch(
+            &mut self,
+            val: LlvmValId,
+            default_bb: LlvmBlockId,
+            cases: &[(LlvmValId, LlvmBlockId)],
+        ) {
+            let Some(active) = &self.active else { return };
+            let v = self.get_val(val);
+            let db = self.get_block(default_bb);
+            if v.is_null() || db.is_null() {
+                return;
+            }
+            let sw = unsafe {
+                (self.engine.sym.build_switch)(active.builder, v, db, cases.len() as c_uint)
+            };
+            if sw.is_null() {
+                return;
+            }
+            for &(case_val, dest_bb) in cases {
+                let cv = self.get_val(case_val);
+                let dbb = self.get_block(dest_bb);
+                if !cv.is_null() && !dbb.is_null() {
+                    unsafe { (self.engine.sym.add_case)(sw, cv, dbb) };
+                }
+            }
+        }
+
         fn build_phi(
             &mut self,
             ty: LlvmTypeId,
@@ -4629,18 +4669,16 @@ mod imp {
                                             continue;
                                         }
                                         let kind = match ta {
-                                            LlvmTypeParamAttr::ByVal => {
-                                                (sym.get_enum_attribute_kind_for_name)(
-                                                    c"byval".as_ptr(),
-                                                    "byval".len(),
-                                                )
-                                            }
-                                            LlvmTypeParamAttr::SRet => {
-                                                (sym.get_enum_attribute_kind_for_name)(
-                                                    c"sret".as_ptr(),
-                                                    "sret".len(),
-                                                )
-                                            }
+                                            LlvmTypeParamAttr::ByVal => (sym
+                                                .get_enum_attribute_kind_for_name)(
+                                                c"byval".as_ptr(),
+                                                "byval".len(),
+                                            ),
+                                            LlvmTypeParamAttr::SRet => (sym
+                                                .get_enum_attribute_kind_for_name)(
+                                                c"sret".as_ptr(),
+                                                "sret".len(),
+                                            ),
                                         };
                                         if kind != 0 {
                                             let a = (sym.create_type_attribute)(
@@ -7161,6 +7199,14 @@ mod imp {
             _cond: LlvmValId,
             _then_bb: LlvmBlockId,
             _else_bb: LlvmBlockId,
+        ) {
+        }
+
+        fn build_switch(
+            &mut self,
+            _val: LlvmValId,
+            _default_bb: LlvmBlockId,
+            _cases: &[(LlvmValId, LlvmBlockId)],
         ) {
         }
 

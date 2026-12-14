@@ -1083,6 +1083,46 @@ impl<'a> UnitLowerer<'a> {
             if let Ok(Some(mp_ref)) = self.body.match_plan(MatchPlanIdx::from_usize(i)) {
                 let mut mp: CompactMatchPlan = mp_ref.to_owned();
                 mp.scrutinee_ty = self.subst_type_ref_concrete(mp.scrutinee_ty);
+                for lv in &mut mp.list_views {
+                    lv.size_type = self.subst_term_concrete(lv.size_type);
+                    lv.element_type = self.subst_term_concrete(lv.element_type);
+                    if let Some(rt) = lv.rest_type.get() {
+                        lv.rest_type = OptTermId::some(self.subst_term_concrete(rt));
+                    }
+                }
+                for cv in &mut mp.case_views {
+                    cv.payload_type = self.subst_term_concrete(cv.payload_type);
+                }
+                // Concretize generic `"E{term_id}"` error tags in `Switch::Error` nodes.
+                for node in &mp.dag_nodes {
+                    if node.tag == body_ir::dag_tag::SWITCH
+                        && node.flags == body_ir::switch_tag::ERROR
+                    {
+                        let base = node.b as usize;
+                        if base + 2 <= mp.dag_extra.len() {
+                            let len = mp.dag_extra[base + 1] as usize;
+                            if base + 2 + len * 2 <= mp.dag_extra.len() {
+                                for k in 0..len {
+                                    let sym_idx = base + 2 + k * 2;
+                                    let sym = fcu::SymId(mp.dag_extra[sym_idx]);
+                                    let s = self.fcu.pool.sym_str(sym);
+                                    if let Some(raw) =
+                                        s.strip_prefix('E').and_then(|d| d.parse::<u32>().ok())
+                                    {
+                                        let concrete = self.subst_term_concrete(TermId(raw));
+                                        if concrete.0 != raw {
+                                            let new_sym = self.fcu.pool.intern_sym(
+                                                semantic_pool::ThreadId::MAIN,
+                                                &format!("E{}", concrete.0),
+                                            );
+                                            mp.dag_extra[sym_idx] = new_sym.0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.unit.match_plans.push(mp);
             }
         }
@@ -2242,12 +2282,9 @@ impl<'a> UnitLowerer<'a> {
                 }
             }
             CleanupActionKind::ConsumeClosureEnv => {
-                let nop = self.unit.push_inst(
-                    IirOp::Unit,
-                    0,
-                    TypeRef::from_closed(TermId::VOID),
-                    span,
-                );
+                let nop =
+                    self.unit
+                        .push_inst(IirOp::Unit, 0, TypeRef::from_closed(TermId::VOID), span);
                 (nop, OptTermId::NONE, None)
             }
             CleanupActionKind::InvokeDrop

@@ -31,6 +31,9 @@ use crate::unit::{
 };
 use crate::verify::{IirVerifyError, verify_iir_unit};
 
+#[path = "match_dag_emit.rs"]
+mod match_dag_emit;
+
 // ── Opaque Direct LLVM-C Handle Types ────────────────────────────────────────
 
 #[repr(transparent)]
@@ -407,6 +410,13 @@ pub trait LlvmBuilderSink {
     fn build_br(&mut self, target: LlvmBlockId);
 
     fn build_cond_br(&mut self, cond: LlvmValId, then_bb: LlvmBlockId, else_bb: LlvmBlockId);
+
+    fn build_switch(
+        &mut self,
+        val: LlvmValId,
+        default_bb: LlvmBlockId,
+        cases: &[(LlvmValId, LlvmBlockId)],
+    );
 
     fn build_phi(
         &mut self,
@@ -3260,11 +3270,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let slot = self.sink.build_alloca(orig_ret_ty, "c_sret_slot");
                 phys_args.push(slot);
                 call_site_attrs.push((0u32, LlvmTypeParamAttr::SRet, orig_ret_ty));
-                (
-                    self.sink.define_type(LlvmTypeDesc::Void),
-                    Some(slot),
-                    false,
-                )
+                (self.sink.define_type(LlvmTypeDesc::Void), Some(slot), false)
             }
             crate::c_abi::SysVClass::Coerced { .. } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
@@ -4544,11 +4550,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::UnsafeScope(e) => self.emit_inst(ctx, e),
-            IirInstView::Match { value, arms, .. } | IirInstView::ErrorElim { value, arms, .. } => {
+            IirInstView::Match {
+                value,
+                arms,
+                match_plan,
+            }
+            | IirInstView::ErrorElim {
+                value,
+                arms,
+                match_plan,
+            } => {
                 let scrut_val = self.emit_inst(ctx, value)?;
                 let scrut_ty_term = ctx.unit.tys[value.index()].core;
                 if ctx.terminated {
                     return Ok(self.sink.const_undef(inst_ty));
+                }
+                if let Some(dag_val) = self.try_emit_match_dag(
+                    ctx,
+                    &arms,
+                    match_plan,
+                    scrut_val,
+                    scrut_ty_term,
+                    inst_ty_term,
+                    inst_ty,
+                )? {
+                    return Ok(dag_val);
                 }
                 let merge_lbl = self.fresh_label("match_merge");
                 let merge_bb = self.sink.append_block(ctx.func, &merge_lbl);
@@ -4776,14 +4802,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     None
                 };
                 let call_res = if callee_is_c_abi {
-                    let plan =
-                        self.prepare_c_abi_call(inst_ty_term, inst_ty, &arg_terms, &call_vals, None);
-                    let raw_res = self.sink.build_call(
-                        fid,
-                        &plan.phys_args,
-                        plan.call_ret_ty,
-                        "call",
+                    let plan = self.prepare_c_abi_call(
+                        inst_ty_term,
+                        inst_ty,
+                        &arg_terms,
+                        &call_vals,
+                        None,
                     );
+                    let raw_res =
+                        self.sink
+                            .build_call(fid, &plan.phys_args, plan.call_ret_ty, "call");
                     self.finish_c_abi_call(&plan, raw_res, inst_ty)
                 } else {
                     self.sink.build_call(fid, &call_vals, inst_ty, "call")
@@ -11687,6 +11715,11 @@ pub enum RecordedOp {
     },
     Br(LlvmBlockId),
     CondBr(LlvmValId, LlvmBlockId, LlvmBlockId),
+    Switch {
+        val: LlvmValId,
+        default_bb: LlvmBlockId,
+        cases: Vec<(LlvmValId, LlvmBlockId)>,
+    },
     Phi {
         incoming_len: usize,
     },
@@ -12080,6 +12113,19 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 
     fn build_cond_br(&mut self, cond: LlvmValId, then_bb: LlvmBlockId, else_bb: LlvmBlockId) {
         self.push_op(RecordedOp::CondBr(cond, then_bb, else_bb));
+    }
+
+    fn build_switch(
+        &mut self,
+        val: LlvmValId,
+        default_bb: LlvmBlockId,
+        cases: &[(LlvmValId, LlvmBlockId)],
+    ) {
+        self.push_op(RecordedOp::Switch {
+            val,
+            default_bb,
+            cases: cases.to_vec(),
+        });
     }
 
     fn build_phi(

@@ -56,6 +56,7 @@ pub use ops::{
     TypeKindQuery, TypeLayoutQuery, TypeProjectionInput, TypeProjectionsIter, TypeProjectionsView,
     TypeQualifier, TypeRefSlice, TypeUnaryOp, UnaryConvOp, decode_expr, decode_nf_arg,
 };
+pub use pattern_automata::{FiniteInt, LowerPoint, UpperPoint};
 pub use patterns::{
     AnonRecordPatFields, CodeEvidenceOutputs, PatInlineLit, PatInlineLitKind, PatSlice, PatView,
     PatternStore, PatternStoreRef, RemapBindingsSlice, decode_pat,
