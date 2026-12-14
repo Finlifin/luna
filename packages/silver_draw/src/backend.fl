@@ -295,8 +295,11 @@ impl DualRenderBackend {
         let is_vk = self.caps.*.kind == BackendKind.vulkan_native;
         if is_vk {
             let clear_val = VkClearColorValue { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-            var color_att = VkRenderingAttachmentInfo.color_clear(VkImageView.from_raw(1u64), clear_val);
-            let _vk_ri = sdf_plan.build_rendering_info(VkImageView.from_raw(1u64), color_att.ref);
+            let view? = VkImageView.from_raw(1u64) else {
+                return error RenderErr.VulkanInitFailed(VkErr.InitializationFailed);
+            }
+            var color_att = VkRenderingAttachmentInfo.color_clear(view, clear_val);
+            let _vk_ri = sdf_plan.build_rendering_info(view, color_att.ref);
         }
 
         -- 4. Record single instanced draw pass + synchronize golden-frame linear-light RasterCanvas
