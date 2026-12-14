@@ -4642,10 +4642,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let local_env = local
             .and_then(|l| unit.locals.get(l.index()))
             .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
-        let env = if !local_env.is_empty() {
-            local_env
-        } else {
+        // Issue 0144: Prefer the sliced/compacted `fallback_env` on `DropCallPtr` pointers
+        // (e.g. field 1 of a multi-allocator tuple/closure/struct) over the aggregate local's
+        // unsliced `local_env`, falling back to `local_env` when `fallback_env` is empty.
+        let env = if !fallback_env.is_empty() {
             fallback_env
+        } else {
+            local_env
         };
         let atoms = self.fcu.pool.env_atoms(env);
         shape

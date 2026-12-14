@@ -3146,6 +3146,101 @@ fn lower_reachable_mono_units(
     })
 }
 
+fn collect_runtime_hole_indices_driver(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    out: &mut Vec<u16>,
+    depth: usize,
+) {
+    if depth > 24 || term.is_preinterned() {
+        return;
+    }
+    match pool.view(term) {
+        TermData::Hole {
+            index,
+            sort: fcu::Sort::Runtime,
+        } => {
+            if !out.contains(&index) {
+                out.push(index);
+            }
+        }
+        TermData::Pointer(i)
+        | TermData::Optional(i)
+        | TermData::Lift(i)
+        | TermData::PureFunction(i)
+        | TermData::UnsafeFunction(i)
+        | TermData::ComptimeFunction(i)
+        | TermData::AbiFunction { inner: i, .. }
+        | TermData::NormalFormFunction { inner: i, .. } => {
+            collect_runtime_hole_indices_driver(pool, i, out, depth + 1);
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. }
+        | TermData::AssociatedType { args, .. }
+        | TermData::ComptimeCall { args, .. } => {
+            for a in args {
+                collect_runtime_hole_indices_driver(pool, a, out, depth + 1);
+            }
+        }
+        TermData::Tuple(es) | TermData::ValTuple(es) | TermData::ClosureContextValue(es) => {
+            for e in es {
+                collect_runtime_hole_indices_driver(pool, e, out, depth + 1);
+            }
+        }
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            for (_, fty) in fields {
+                collect_runtime_hole_indices_driver(pool, fty, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { ty, fields, .. } => {
+            collect_runtime_hole_indices_driver(pool, ty, out, depth + 1);
+            for f in fields {
+                collect_runtime_hole_indices_driver(pool, f, out, depth + 1);
+            }
+        }
+        TermData::ValListConcat { ty, parts } => {
+            collect_runtime_hole_indices_driver(pool, ty, out, depth + 1);
+            for p in parts {
+                collect_runtime_hole_indices_driver(pool, p, out, depth + 1);
+            }
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            for c in environment {
+                collect_runtime_hole_indices_driver(pool, c, out, depth + 1);
+            }
+            collect_runtime_hole_indices_driver(pool, signature, out, depth + 1);
+        }
+        TermData::ContextualClosure { context, signature } => {
+            collect_runtime_hole_indices_driver(pool, context, out, depth + 1);
+            collect_runtime_hole_indices_driver(pool, signature, out, depth + 1);
+        }
+        TermData::ErrorResult { errors, result } => {
+            for e in errors {
+                collect_runtime_hole_indices_driver(pool, e, out, depth + 1);
+            }
+            collect_runtime_hole_indices_driver(pool, result, out, depth + 1);
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            collect_runtime_hole_indices_driver(pool, errors, out, depth + 1);
+            collect_runtime_hole_indices_driver(pool, result, out, depth + 1);
+        }
+        TermData::Computation { result, .. } => {
+            collect_runtime_hole_indices_driver(pool, result, out, depth + 1);
+        }
+        TermData::Function { params, result } => {
+            for p in params {
+                collect_runtime_hole_indices_driver(pool, p.ty, out, depth + 1);
+            }
+            collect_runtime_hole_indices_driver(pool, result, out, depth + 1);
+        }
+        _ => {}
+    }
+}
+
 fn max_runtime_hole_in_term(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
@@ -3390,12 +3485,96 @@ fn synthesize_drop_glue_unit(
                          fptr: fcu_iir::IirId,
                          ft: TermId|
      -> fcu_iir::IirId {
-        let child_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
-            root.env_shape
+        // Issue 0144: Compact each dropped field/element's runtime holes to canonical 0-based
+        // indices and slice `root.env_shape` + `fptr`'s `RuntimeEnvId` so independent allocators
+        // in tuples/closures/structs/enums always route to their own exact env parameter.
+        let mut holes: Vec<u16> = Vec::new();
+        collect_runtime_hole_indices_driver(&fcu.pool, ft, &mut holes, 0);
+        holes.sort_unstable();
+        let (eff_ft, child_env) = if holes.is_empty() {
+            (ft, RuntimeEnvShapeId::EMPTY)
         } else {
-            RuntimeEnvShapeId::EMPTY
+            let compacted_ft = if holes.iter().enumerate().all(|(i, &h)| usize::from(h) == i) {
+                ft
+            } else {
+                semantic_pool::subst_holes(&fcu.pool, pt.tid, ft, &mut |idx, sort| {
+                    if sort != fcu::Sort::Runtime {
+                        return None;
+                    }
+                    let pos = holes.iter().position(|&h| h == idx)?;
+                    Some(fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Hole {
+                            index: pos as u16,
+                            sort: fcu::Sort::Runtime,
+                        },
+                    ))
+                })
+            };
+            let mut child_slots: Vec<fcu_iir::RuntimeEnvSlotSpec> = Vec::with_capacity(holes.len());
+            let mut fptr_atoms: Vec<semantic_pool::RuntimeAtom> = Vec::with_capacity(holes.len());
+            for (new_i, &old_h) in holes.iter().enumerate() {
+                let pslot = shape
+                    .slots
+                    .iter()
+                    .find(|s| s.hole_id == u32::from(old_h))
+                    .or_else(|| shape.slots.get(old_h as usize));
+                if let Some(ps) = pslot {
+                    let mut cs = *ps;
+                    cs.hole_id = new_i as u32;
+                    child_slots.push(cs);
+                    if let Some(ep) = unit.env_params.iter().find(|ep| ep.hole_id == ps.hole_id) {
+                        fptr_atoms
+                            .push(semantic_pool::RuntimeAtom::local(synth_decl.0, ep.local.0));
+                    } else if let Some(gid) = ps.global_id {
+                        fptr_atoms.push(semantic_pool::RuntimeAtom::global(gid));
+                    } else {
+                        fptr_atoms
+                            .push(semantic_pool::RuntimeAtom::global(fcu::GlobalRuntimeId(0)));
+                    }
+                } else {
+                    child_slots.push(fcu_iir::RuntimeEnvSlotSpec::physical(
+                        &fcu.pool,
+                        new_i as u32,
+                        TermId::TY_PTR_VOID,
+                    ));
+                    if let Some(ep) = unit
+                        .env_params
+                        .iter()
+                        .find(|ep| ep.hole_id == u32::from(old_h))
+                        .or_else(|| unit.env_params.get(old_h as usize))
+                    {
+                        fptr_atoms
+                            .push(semantic_pool::RuntimeAtom::local(synth_decl.0, ep.local.0));
+                    } else {
+                        fptr_atoms
+                            .push(semantic_pool::RuntimeAtom::global(fcu::GlobalRuntimeId(0)));
+                    }
+                }
+            }
+            let all_default = !child_slots.is_empty()
+                && child_slots
+                    .iter()
+                    .all(|s| s.kind == fcu_iir::EnvSlotDeliveryKind::DefaultAllocator);
+            let child_shape = if child_slots.len() == 1
+                && child_slots[0].kind == fcu_iir::EnvSlotDeliveryKind::DefaultAllocator
+            {
+                RuntimeEnvShapeId::DEFAULT_ALLOCATOR
+            } else {
+                fcu_iir::intern_runtime_env_shape(fcu_iir::RuntimeEnvShape {
+                    slots: child_slots.into_iter().collect(),
+                    eliminates_alloc_err: all_default,
+                    alloc_err_ty: shape.alloc_err_ty,
+                })
+            };
+            let fptr_env = fcu.pool.intern_env(pt.tid, &fptr_atoms);
+            let eff_ptr_ty = fcu
+                .pool
+                .intern_term(pt.tid, &TermKey::Pointer(compacted_ft));
+            unit.tys[fptr.index()] = TypeRef::new(eff_ptr_ty, fptr_env);
+            (compacted_ft, child_shape)
         };
-        let child_root = DropGlueRoot::new(ft, child_env);
+        let child_root = DropGlueRoot::new(eff_ft, child_env);
         let glue_idx = if let Some(pos) = unit.drop_glues.iter().position(|r| *r == child_root) {
             pos as u32
         } else {
@@ -3405,7 +3584,7 @@ fn synthesize_drop_glue_unit(
         };
         extra_drops.push(child_root);
         let extra_idx = unit.extra.len() as u32;
-        unit.extra.extend_from_slice(&[fptr.0, ft.0, glue_idx]);
+        unit.extra.extend_from_slice(&[fptr.0, eff_ft.0, glue_idx]);
         unit.push_inst(
             IirOp::DropCallPtr,
             body_ir::pack_sub(fcu_iir::CleanupActionKind::InvokeDrop as u8, extra_idx),

@@ -1587,8 +1587,8 @@ fn issue_0061_dyn_call_borrow_preserves_scope_exit_drop_for_trait_object() {
     let take_owned = alloc_fn_decl(
         &fcu,
         "take_owned",
-        ContractBoundary::Public,
-        DeclFlags::IS_PUBLIC,
+        ContractBoundary::Private,
+        DeclFlags::empty(),
     );
     publish_fn_sig(
         &fcu,
@@ -1598,7 +1598,7 @@ fn issue_0061_dyn_call_borrow_preserves_scope_exit_drop_for_trait_object() {
         SafetyLevel::Safe,
         DeclAttrBits::empty(),
     );
-    let mut b = new_builder(take_owned, BodySafety::Safe, BodyBoundary::Public);
+    let mut b = new_builder(take_owned, BodySafety::Safe, BodyBoundary::Private);
     let pp = b.push_param(tr(dyn_ping), OptSymId::NONE, false);
     let p1 = b.emit_local(pp, tr(dyn_ping), SPAN);
     let call1 = b.emit_dyn_call(

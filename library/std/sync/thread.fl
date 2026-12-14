@@ -734,6 +734,19 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
+        outcomes
+            modify(
+                self'cell,
+                next_thread_id_seq'cell,
+                park_tls_init_state'cell,
+                park_tls_key'cell,
+                A.as(Allocator).alloc_state_view(alloc),
+            )
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(body'cell, .external)
+                and system(),
     {
         unsafe { self.spawn_unchecked(body) }
     }
@@ -752,6 +765,19 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
+        outcomes
+            modify(
+                self'cell,
+                next_thread_id_seq'cell,
+                park_tls_init_state'cell,
+                park_tls_key'cell,
+                A.as(Allocator).alloc_state_view(alloc),
+            )
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(arg'cell, .external)
+                and system(),
     {
         let _ = self.thread_name;
         let stack_sz = self.thread_stack_size;
@@ -979,16 +1005,26 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn new() -> Self {
-        ThreadScope<.A = A, .allocator = alloc> { active_threads: AtomicUsize.new(0), children: Vec<usize, .A = A, .allocator = alloc>.new() }
-    }
-
     pub fn spawn(*self, body: %c fn() -> T) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
+        outcomes
+            modify(
+                self,
+                next_thread_id_seq'cell,
+                park_tls_init_state'cell,
+                park_tls_key'cell,
+                A.as(Allocator).alloc_state_view(alloc),
+            )
+                and read(.external)
+                and write(.external)
+                and kill(self.children.buffer())
+                and kill(.external)
+                and connect(body'cell, .external)
+                and system(),
     {
         unsafe { self.spawn_unchecked(body) }
     }
@@ -1015,6 +1051,7 @@ where
                 and write(.external)
                 and kill(self.children.buffer())
                 and kill(.external)
+                and connect(arg'cell, .external)
                 and system(),
     {
         let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
@@ -1272,6 +1309,18 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(
+            next_thread_id_seq'cell,
+            park_tls_init_state'cell,
+            park_tls_key'cell,
+            A.as(Allocator).alloc_state_view(allocator),
+        )
+            and read(.external)
+            and write(.external)
+            and kill(.external)
+            and connect(body'cell, .external)
+            and system(),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn(body)
 }
@@ -1288,6 +1337,18 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(
+            next_thread_id_seq'cell,
+            park_tls_init_state'cell,
+            park_tls_key'cell,
+            A.as(Allocator).alloc_state_view(allocator),
+        )
+            and read(.external)
+            and write(.external)
+            and kill(.external)
+            and connect(arg'cell, .external)
+            and system(),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn_with(arg, body)
 }
@@ -1312,7 +1373,10 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var s = ThreadScope<.A = A, .allocator = allocator>.new();
+    var s = ThreadScope<.A = A, .allocator = allocator> {
+        active_threads: AtomicUsize.new(0),
+        children: Vec<usize, .A = A, .allocator = allocator>.new(),
+    };
     f(s.ref)
 }
 

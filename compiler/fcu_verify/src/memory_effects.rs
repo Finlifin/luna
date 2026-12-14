@@ -1467,10 +1467,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
             }
-            ExprView::Block { result, .. } => {
+            ExprView::Block { result, .. } | ExprView::CallPrep { result, .. } => {
                 return self.callable_borrows_of_expr(state, result);
             }
-            ExprView::UnsafeScope(inner) | ExprView::UnaryConv { operand: inner, .. } => {
+            ExprView::UnsafeScope(inner)
+            | ExprView::UnaryConv { operand: inner, .. }
+            | ExprView::EffectComputation { body: inner, .. }
+            | ExprView::EffectRun {
+                computation: inner, ..
+            }
+            | ExprView::EffectResume(inner)
+            | ExprView::OptionalPresent(inner)
+            | ExprView::ErrorConvert { value: inner, .. }
+            | ExprView::AssertReachability { value: inner, .. } => {
                 return self.callable_borrows_of_expr(state, inner);
             }
             ExprView::If {
@@ -1482,6 +1491,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 for pi in self.callable_borrows_of_expr(state, else_branch) {
                     if !out.contains(&pi) {
                         out.push(pi);
+                    }
+                }
+            }
+            ExprView::Match { arms_raw, .. } => {
+                for arm in ExprView::match_arms(arms_raw) {
+                    for pi in self.callable_borrows_of_expr(state, arm.body) {
+                        if !out.contains(&pi) {
+                            out.push(pi);
+                        }
+                    }
+                }
+            }
+            ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                out.extend(self.callable_borrows_of_expr(state, computation));
+                for h in handlers.iter() {
+                    if h.abi == EffectAbi::Capturing {
+                        for arm in h.arms() {
+                            for pi in self.callable_borrows_of_expr(state, arm.body) {
+                                if !out.contains(&pi) {
+                                    out.push(pi);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3445,6 +3481,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_ty,
                     expr,
                 );
+                let cb_borrows = self.callable_borrows_of_expr(state, value);
+                if !cb_borrows.is_empty() {
+                    let mut p = pattern;
+                    for _ in 0..4 {
+                        if p.is_none() || p.index() >= self.body.patterns.len() {
+                            break;
+                        }
+                        match self.body.pat_view(p) {
+                            PatView::Binding { local, .. } => {
+                                if let Some(slot) =
+                                    state.local_callable_borrows.get_mut(local.index())
+                                {
+                                    *slot = cb_borrows;
+                                }
+                                break;
+                            }
+                            PatView::OptionalPresent(inner)
+                            | PatView::ErrorResult { inner, .. }
+                            | PatView::Guard { pattern: inner, .. } => p = inner,
+                            _ => break,
+                        }
+                    }
+                }
                 if guard.is_some() {
                     self.eval_expr(state, guard);
                 }
@@ -4698,6 +4757,56 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     for nid in nodes_to_inval {
                         state.bump_interior_generation(nid, expr);
                         state.invalidate_layout(nid, expr);
+                        // Issue 0153: record `Write` + `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)`
+                        // for any `ResourceOrigin::Param(p_slot)` affected by an impure `DynCall`
+                        // (`fn call_mut(m: dyn Mutator) { m.mutate(); }` or mutable pointer args),
+                        // mirroring Issue 0128 for indirect calls so callers enforce `E7302` and
+                        // unannotated `pub fn` helpers enforce `E7301` (`Issue 0142`).
+                        if let Some(ResourceOrigin::Param(p_slot)) =
+                            state.nodes.get(nid.0 as usize).map(|n| n.origin)
+                        {
+                            let p_ty = self
+                                .body
+                                .locals
+                                .get(p_slot as usize)
+                                .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                            let may_own_interior = match self.pt.fcu.pool.view(p_ty) {
+                                semantic_pool::TermData::Pointer(pointee) => {
+                                    (!self.provider.is_copy_type(self.pt, pointee)
+                                        && (self.provider.needs_drop_type(self.pt, pointee)
+                                            || type_may_own_drop_resource(self.pt.fcu, pointee, 0)))
+                                        || type_is_enum(self.pt.fcu, pointee)
+                                }
+                                _ => true,
+                            };
+                            let site = FootprintSite {
+                                expr,
+                                callee: Some(member),
+                                ..Default::default()
+                            };
+                            self.record_footprint_guarded(
+                                FootprintEntry {
+                                    kind: FootprintKind::Write,
+                                    root_kind: FootprintRootKind::Param,
+                                    slot: p_slot,
+                                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                                },
+                                &state.path_facts,
+                                site,
+                            );
+                            if may_own_interior {
+                                self.record_footprint_guarded(
+                                    FootprintEntry {
+                                        kind: FootprintKind::Kill,
+                                        root_kind: FootprintRootKind::Param,
+                                        slot: p_slot,
+                                        field_or_target: INTERIOR_SUBVIEW_FIELD,
+                                    },
+                                    &state.path_facts,
+                                    site,
+                                );
+                            }
+                        }
                     }
                 }
                 self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
@@ -4873,7 +4982,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                 let is_ptr_escape = matches!(
                     op_short,
-                    "ptr_addr" | "raw_ptr" | "ptr_cast" | "borrow_str" | "enum_variant_field_ptr"
+                    "ptr_addr"
+                        | "raw_ptr"
+                        | "ptr_cast"
+                        | "borrow_str"
+                        | "enum_variant_field_ptr"
+                        | "field_ptr"
+                        | "tuple_elem_ptr"
+                        | "ptr_offset"
+                        | "ptr_byte_add"
+                        | "ptr_add"
+                        | "ptr_sub"
+                        | "ptr_byte_sub"
+                        | "ptr_with_addr"
+                        | "bitcast"
+                        | "transmute"
+                        | "inline_asm"
                 );
                 let is_known_pure_value_op = is_type_layout_query
                     || (op_short.starts_with("simd_") && !is_mem_read && !is_mem_write)
@@ -5183,6 +5307,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.check_no_borrowing_callable_escape(state, a, "an effect request argument");
                     for dep in &d {
                         self.check_dep_valid(state, dep, expr);
+                        if let Some(ResourceOrigin::Param(caller_src)) =
+                            state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+                            && let Some(cap) = self.param_captured.get_mut(caller_src as usize)
+                        {
+                            *cap = true;
+                        }
                     }
                     union_deps(&mut arg_deps, &d);
                     per_arg_deps.push(d);
@@ -6110,6 +6240,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut closure_cap_nodes: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
                 for cap in captures.iter() {
                     let d = self.eval_expr(state, cap.initializer);
+                    for dep in &d {
+                        if let Some(ResourceOrigin::Param(caller_src)) =
+                            state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+                            && let Some(c) = self.param_captured.get_mut(caller_src as usize)
+                        {
+                            *c = true;
+                        }
+                    }
                     union_deps(&mut cap_deps, &d);
                     // Bind the captured variable inside the closure body so deref writes
                     // through captured pointers (`st.* = p`) resolve to the outer storage
@@ -7178,17 +7316,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .param_contracts
                 .get(slot_idx)
                 .is_some_and(|pc| pc.ptr_attrs.contains(PointerParamAttrs::WRITEONLY));
+            // Issue 0148: never certify LLVM `captures(none)` (`NOCAPTURE`) on a caller parameter
+            // `caller_src` unless EVERY callee receiving a pointer/view derived from `caller_src`
+            // positively certifies `PointerParamAttrs::NOCAPTURE` on that parameter slot!
+            let callee_nocapture = contract
+                .param_contracts
+                .get(slot_idx)
+                .is_some_and(|pc| pc.ptr_attrs.contains(PointerParamAttrs::NOCAPTURE));
             for adep in deps {
                 self.check_dep_valid(state, adep, call_expr);
-                if !is_writeonly {
-                    if let Some(node) = state.nodes.get(adep.node.0 as usize) {
-                        if let ResourceOrigin::Local(loc) = node.origin {
+                if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                    match node.origin {
+                        ResourceOrigin::Param(caller_src) if !callee_nocapture => {
+                            if let Some(cap) = self.param_captured.get_mut(caller_src as usize) {
+                                *cap = true;
+                            }
+                        }
+                        ResourceOrigin::Local(loc) => {
                             if let Some(carried) = state.local_deps.get(loc.index()).cloned() {
                                 for cdep in &carried {
-                                    self.check_dep_valid(state, cdep, call_expr);
+                                    if !is_writeonly {
+                                        self.check_dep_valid(state, cdep, call_expr);
+                                    }
+                                    if !callee_nocapture
+                                        && let Some(ResourceOrigin::Param(caller_src)) =
+                                            state.nodes.get(cdep.node.0 as usize).map(|n| n.origin)
+                                        && let Some(cap) =
+                                            self.param_captured.get_mut(caller_src as usize)
+                                    {
+                                        *cap = true;
+                                    }
                                 }
                             }
                         }
+                        _ => {}
                     }
                 }
             }

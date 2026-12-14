@@ -576,6 +576,7 @@ where
                 and write(.external)
                 and kill(self.pending_tasks.buffer())
                 and kill(.external)
+                and connect(body'cell, .external)
                 and system(),
     {
         let tid = allocate_task_id();

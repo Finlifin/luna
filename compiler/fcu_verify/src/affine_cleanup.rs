@@ -143,6 +143,10 @@ struct LocalTrack {
     is_oneshot_closure: bool,
     /// True if this local holds a closure that captures a `Linear` value (must be called once).
     is_linear_closure: bool,
+    /// True iff this local is statically proven to hold an owned by-value `dyn Trait` constructed
+    /// via `ExprView::DynCast { by_pointer: false }` (and NOT a borrowed `x.ref.dyn(Trait)` view
+    /// or non-owning parameter/field/return; Issue 0152).
+    is_owned_dyn: bool,
     /// Saturated count of invocations on this local when called as a callable parameter (`>= 2` => multi-call).
     callable_invocations: u8,
 }
@@ -164,6 +168,7 @@ impl Default for LocalTrack {
             holds_borrow: None,
             is_oneshot_closure: false,
             is_linear_closure: false,
+            is_owned_dyn: false,
             callable_invocations: 0,
         }
     }
@@ -359,6 +364,7 @@ struct AffineChecker<'a, 'fcu> {
     unsafe_depth: u32,
     last_expr_is_oneshot_closure: bool,
     last_expr_is_linear_closure: bool,
+    last_expr_is_owned_dyn: bool,
     has_drop_across_unwind_point: bool,
     has_implicit_drop: bool,
     first_error: Option<DiagId>,
@@ -696,7 +702,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::Unknown(_, _) => None,
 
             // ── Local read / move (affine `Once` vs `Copy`) ─────────────────
-            ExprView::Local(local) => self.use_local_value(state, local, expr),
+            ExprView::Local(local) => {
+                self.last_expr_is_owned_dyn = state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_owned_dyn);
+                self.use_local_value(state, local, expr)
+            }
 
             // ── Block & CallPrep (lexical scope + reverse-order exit cleanup)
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
@@ -738,6 +750,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
+                self.last_expr_is_owned_dyn = false;
                 let res_borrow = if !state.diverged && result.is_some() {
                     self.check_expr(state, result)
                 } else {
@@ -751,7 +764,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::Let { binding, value } => {
                 self.last_expr_is_oneshot_closure = false;
                 self.last_expr_is_linear_closure = false;
+                self.last_expr_is_owned_dyn = false;
                 let borrow = self.check_expr(state, value);
+                let is_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                 let is_oneshot = std::mem::take(&mut self.last_expr_is_oneshot_closure)
                     || matches!(
                         self.body.expr_view(value),
@@ -780,6 +795,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
+                    track.is_owned_dyn = is_owned_dyn;
                 }
                 None
             }
@@ -922,9 +938,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
+                self.last_expr_is_owned_dyn = false;
                 if !kept_drop_parent_live {
                     self.check_expr(state, value);
                 }
+                let val_is_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                 if state.diverged {
                     return None;
                 }
@@ -951,64 +969,25 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 } else {
                     self.check_pattern_wild_discards_linear(pattern, vty, expr);
-                    // Issue 0097: rvalue destructuring (`let Guard { b, log: _ } = make_guard();`)
-                    // of a custom-`Drop` struct must ALSO validate `check_partial_move_user_drop`
-                    // against every moved non-`Copy` field (`E7408`)!
-                    if !matches!(self.body.expr_view(value), ExprView::Local(_)) {
-                        let (agg_fields, has_custom_drop) = self.extract_aggregate_field_tys(vty);
-                        if has_custom_drop && !agg_fields.is_empty() {
-                            let mut moved_fields: SmallVec<[u32; 4]> = SmallVec::new();
-                            match self.body.pat_view(pattern) {
-                                PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
-                                    let sub_pats: SmallVec<[PatId; 8]> = fs.iter().collect();
-                                    for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
-                                        if let Some(&sp) = sub_pats.get(fi)
-                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
-                                            && !is_copy_with_proven_rigids(
-                                                self.pt,
-                                                ft,
-                                                self.provider,
-                                                &self.proven_copy_rigids,
-                                                0,
-                                            )
-                                        {
-                                            moved_fields.push(fi as u32);
-                                        }
-                                    }
-                                }
-                                PatView::AnonRecord(fs) => {
-                                    let named_pats: SmallVec<[(fcu::SymId, PatId); 8]> =
-                                        fs.iter().collect();
-                                    for (fi, &(fsym, ft)) in agg_fields.iter().enumerate() {
-                                        if let Some(&(_, sp)) =
-                                            named_pats.iter().find(|&&(s, _)| Some(s) == fsym)
-                                            && !matches!(self.body.pat_view(sp), PatView::Wild)
-                                            && !is_copy_with_proven_rigids(
-                                                self.pt,
-                                                ft,
-                                                self.provider,
-                                                &self.proven_copy_rigids,
-                                                0,
-                                            )
-                                        {
-                                            moved_fields.push(fi as u32);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                            if !moved_fields.is_empty() {
-                                self.check_partial_move_user_drop(
-                                    LocalIdx(0),
-                                    vty,
-                                    &moved_fields,
-                                    expr,
-                                );
-                            }
-                        }
-                    }
+                    // Issue 0097 & Issue 0145: recursively check custom-`Drop` destructuring at
+                    // EVERY pattern nesting depth (`let (Guard { b, tag: _ }, _) = (g, 0);`,
+                    // `let Some(Guard { .. }) = opt;`, `let Guard { .. } = make_guard();`) so
+                    // neither `E7408` nor `Drop.drop(*self)` is ever bypassed!
+                    self.check_nested_custom_drop_pattern(
+                        pattern,
+                        vty,
+                        expr,
+                        kept_drop_parent_live,
+                    );
                 }
                 self.bind_pattern(state, pattern, expr);
+                if val_is_owned_dyn
+                    && let PatView::Binding { local, inner } = self.body.pat_view(pattern)
+                    && inner.is_none()
+                    && let Some(track) = state.locals.get_mut(local.index())
+                {
+                    track.is_owned_dyn = true;
+                }
                 if let Some((drop_loc, drop_ty)) = immediate_drop_local {
                     self.emit_cleanup_site(expr, CleanupAction::ScopeExitDrop, drop_loc, drop_ty);
                 }
@@ -1039,7 +1018,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::AssignLocal { root, value } => {
                 self.last_expr_is_oneshot_closure = false;
                 self.last_expr_is_linear_closure = false;
+                self.last_expr_is_owned_dyn = false;
                 let new_borrow = self.check_expr(state, value);
+                let is_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                 let is_oneshot = std::mem::take(&mut self.last_expr_is_oneshot_closure)
                     || matches!(
                         self.body.expr_view(value),
@@ -1159,6 +1140,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.holds_borrow = new_borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
+                    track.is_owned_dyn = is_owned_dyn;
                     track.field_move_exprs.clear();
                     let emit_whole_flag = track.drop_flag_emitted && needs_drop;
                     let field_flags: SmallVec<[u32; 4]> = if needs_drop {
@@ -1314,29 +1296,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let mut then_state = state.clone();
                 let mut else_state = state.clone();
 
+                self.last_expr_is_owned_dyn = false;
                 let then_borrow = self.check_expr(&mut then_state, then_branch);
+                let then_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
+                self.last_expr_is_owned_dyn = false;
                 let else_borrow = if else_branch.is_some() {
                     self.check_expr(&mut else_state, else_branch)
                 } else {
                     None
                 };
+                let else_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
 
                 match (then_state.diverged, else_state.diverged) {
                     (true, true) => {
                         state.diverged = true;
+                        self.last_expr_is_owned_dyn = false;
                         None
                     }
                     (true, false) => {
                         *state = else_state;
+                        self.last_expr_is_owned_dyn = else_owned_dyn;
                         else_borrow
                     }
                     (false, true) => {
                         *state = then_state;
+                        self.last_expr_is_owned_dyn = then_owned_dyn;
                         then_borrow
                     }
                     (false, false) => {
                         *state = then_state;
                         self.join_flow_states(state, &else_state, expr);
+                        self.last_expr_is_owned_dyn = then_owned_dyn && else_owned_dyn;
                         then_borrow.or(else_borrow)
                     }
                 }
@@ -1373,6 +1363,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let mut fallthrough_state = state.clone();
                 let mut joined: Option<FlowState> = None;
                 let mut joined_borrow: Option<BorrowTarget> = None;
+                let mut joined_owned_dyn: Option<bool> = None;
 
                 for arm in arms {
                     if fallthrough_state.diverged {
@@ -1459,6 +1450,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 _ => {}
                             }
                             self.check_pattern_wild_discards_linear(arm.pattern, scrut_ty, expr);
+                            self.check_nested_custom_drop_pattern(
+                                arm.pattern,
+                                scrut_ty,
+                                expr,
+                                true,
+                            );
                         } else if pattern_consumes_scrutinee(self.body, arm.pattern) {
                             pre_consume_scrut = arm_state
                                 .locals
@@ -1472,6 +1469,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             let move_site = if arm.body.is_some() { arm.body } else { expr };
                             self.use_local_value(&mut arm_state, scrut_local, move_site);
                             self.check_pattern_wild_discards_linear(arm.pattern, scrut_ty, expr);
+                            self.check_nested_custom_drop_pattern(
+                                arm.pattern,
+                                scrut_ty,
+                                expr,
+                                false,
+                            );
                         } else if self
                             .local_is_linear
                             .get(scrut_local.index())
@@ -1498,6 +1501,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 "`Linear` temporary matched by wildcard pattern without consuming its linear payload",
                             );
                         }
+                        self.check_nested_custom_drop_pattern(arm.pattern, scrut_ty, expr, false);
                     }
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     let pat_binding_count = arm_state.scopes.last().map_or(0, |f| f.locals.len());
@@ -1568,7 +1572,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     {
                         track.state = InitState::Moved { move_expr: value };
                     }
+                    self.last_expr_is_owned_dyn = false;
                     let arm_borrow = self.check_expr(&mut arm_state, arm.body);
+                    let arm_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                     self.exit_top_scope(&mut arm_state, arm.body);
                     if !arm_state.diverged {
                         if let Some(ref mut acc) = joined {
@@ -1579,13 +1585,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if joined_borrow.is_none() {
                             joined_borrow = arm_borrow;
                         }
+                        joined_owned_dyn =
+                            Some(joined_owned_dyn.map_or(arm_owned_dyn, |a| a && arm_owned_dyn));
                     }
                 }
 
                 if let Some(final_state) = joined {
                     *state = final_state;
+                    self.last_expr_is_owned_dyn = joined_owned_dyn.unwrap_or(false);
                 } else {
                     state.diverged = true;
+                    self.last_expr_is_owned_dyn = false;
                 }
                 joined_borrow
             }
@@ -2438,11 +2448,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         state.release_borrow_target(bt);
                     }
                 }
+                self.last_expr_is_owned_dyn = !by_pointer;
                 None
             }
 
             ExprView::DynCall {
                 receiver,
+                interface,
+                member,
                 by_value_receiver,
                 arguments,
                 ..
@@ -2542,8 +2555,36 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                         }
                     }
-                } else if let Some(bt) = self.check_expr(state, receiver) {
-                    state.release_borrow_target(bt);
+                } else {
+                    // Issue 0152: by-value `self` dispatch on a `dyn Trait` value bitwise-loads
+                    // and moves/consumes the concrete `Self` value. Invoking it on a borrowed
+                    // `x.ref.dyn(Trait)` view or non-owning `dyn Trait` parameter/field/return
+                    // causes double-free, double/triple-drop, and `Linear` double-consumption
+                    // unless the trait requires `Copy`!
+                    self.last_expr_is_owned_dyn = false;
+                    let recv_local_owned = matches!(
+                        self.body.expr_view(receiver),
+                        ExprView::Local(l)
+                            if state
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|t| t.is_owned_dyn)
+                    );
+                    if let Some(bt) = self.check_expr(state, receiver) {
+                        state.release_borrow_target(bt);
+                    }
+                    let recv_owned_dyn =
+                        recv_local_owned || std::mem::take(&mut self.last_expr_is_owned_dyn);
+                    if !recv_owned_dyn && !trait_implies_copy(self.pt.fcu, interface, 0) {
+                        let method_name = self.decl_short_name(member);
+                        self.emit_error(
+                            expr,
+                            diag_code::MOVE_WHILE_BORROWED,
+                            format!(
+                                "cannot invoke by-value `self` method `{method_name}` on borrowed or non-owning `dyn` trait object: borrowed `dyn` views cannot move or consume their referent"
+                            ),
+                        );
+                    }
                 }
                 for arg in arguments.iter() {
                     if let Some(bt) = self.check_expr(state, arg.value) {
@@ -2553,6 +2594,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(bt) = recv_borrow {
                     state.release_borrow_target(bt);
                 }
+                self.last_expr_is_owned_dyn = false;
                 self.mark_live_drops_across_unwind(state);
                 if self.body.ty(expr).core == TermId::NEVER {
                     state.diverged = true;
@@ -4414,6 +4456,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;
+            acc.locals[i].is_owned_dyn &= other.locals[i].is_owned_dyn;
             acc.locals[i].callable_invocations = acc.locals[i]
                 .callable_invocations
                 .max(other.locals[i].callable_invocations);
@@ -5111,6 +5154,227 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    /// Issue 0097 & Issue 0145: recursively inspect nested destructuring patterns for structs
+    /// implementing custom `Drop`.
+    ///
+    /// When `skip_top_custom_drop` is `false` (i.e. nested inside a tuple/struct/variant/optional
+    /// or destructuring an rvalue temporary where no parent local stays alive to run
+    /// `Drop.drop(*self)`), ANY destructuring of a custom-`Drop` struct MUST check
+    /// `check_partial_move_user_drop` (`E7408`) and reject silently skipping `Drop.drop(*self)`!
+    fn check_nested_custom_drop_pattern(
+        &mut self,
+        pat: PatId,
+        scrut_ty: TermId,
+        site_expr: ExprId,
+        skip_top_custom_drop: bool,
+    ) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Binding { inner, .. } => {
+                if inner.is_some() {
+                    self.check_nested_custom_drop_pattern(
+                        inner,
+                        scrut_ty,
+                        site_expr,
+                        skip_top_custom_drop,
+                    );
+                }
+            }
+            PatView::Guard { pattern, .. } => {
+                self.check_nested_custom_drop_pattern(
+                    pattern,
+                    scrut_ty,
+                    site_expr,
+                    skip_top_custom_drop,
+                );
+            }
+            PatView::Or(alts) => {
+                let alt_vec: SmallVec<[PatId; 4]> = alts.iter().collect();
+                for a in alt_vec {
+                    self.check_nested_custom_drop_pattern(
+                        a,
+                        scrut_ty,
+                        site_expr,
+                        skip_top_custom_drop,
+                    );
+                }
+            }
+            PatView::OptionalPresent(inner) => {
+                if let semantic_pool::TermData::Optional(inner_ty) = self.pt.fcu.pool.view(scrut_ty)
+                {
+                    self.check_nested_custom_drop_pattern(inner, inner_ty, site_expr, false);
+                }
+            }
+            PatView::ErrorResult { label, inner } => {
+                if let Some(err_ty) = label.get() {
+                    if err_ty == TermId::ANY_TYPE {
+                        if let semantic_pool::TermData::ErrorResult { errors, .. } =
+                            self.pt.fcu.pool.view(scrut_ty)
+                        {
+                            let err_vec: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
+                            for e in err_vec {
+                                self.check_nested_custom_drop_pattern(inner, e, site_expr, false);
+                            }
+                        }
+                    } else {
+                        self.check_nested_custom_drop_pattern(inner, err_ty, site_expr, false);
+                    }
+                } else if let semantic_pool::TermData::ErrorResult { result, .. }
+                | semantic_pool::TermData::DeferredErrorResult { result, .. } =
+                    self.pt.fcu.pool.view(scrut_ty)
+                {
+                    self.check_nested_custom_drop_pattern(inner, result, site_expr, false);
+                }
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                if let Some(hdr) = self.pt.fcu.decls.nominals.get(declaration.0) {
+                    let arg_vec: SmallVec<[TermId; 4]> = match self.pt.fcu.pool.view(scrut_ty) {
+                        semantic_pool::TermData::Nominal { args, .. } => args.into_iter().collect(),
+                        _ => SmallVec::new(),
+                    };
+                    let words = self.pt.fcu.pool.extra_slice(hdr.variants);
+                    if !words.is_empty() {
+                        let count = words[0] as usize;
+                        let mut cursor = 1usize;
+                        let mut variant_ftys: SmallVec<[TermId; 8]> = SmallVec::new();
+                        for v_idx in 0..count {
+                            if cursor + 3 > words.len() {
+                                break;
+                            }
+                            let fcount = words[cursor + 2] as usize;
+                            cursor += 3;
+                            if cursor + fcount * 2 > words.len() {
+                                break;
+                            }
+                            if v_idx as u32 == index {
+                                for fi in 0..fcount {
+                                    let raw_ft = TermId(words[cursor + fi * 2 + 1]);
+                                    let ft = if arg_vec.is_empty() {
+                                        raw_ft
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            &self.pt.fcu.pool,
+                                            self.pt.tid,
+                                            raw_ft,
+                                            0,
+                                            &arg_vec,
+                                        )
+                                    };
+                                    variant_ftys.push(ft);
+                                }
+                                break;
+                            }
+                            cursor += fcount * 2;
+                        }
+                        let p_vec: SmallVec<[PatId; 8]> = fields.iter().collect();
+                        for (fi, p) in p_vec.into_iter().enumerate() {
+                            if let Some(&ft) = variant_ftys.get(fi) {
+                                self.check_nested_custom_drop_pattern(p, ft, site_expr, false);
+                            }
+                        }
+                    }
+                }
+            }
+            PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
+                let sub_pats: SmallVec<[PatId; 8]> = fs.iter().collect();
+                let (agg_fields, has_custom_drop) = self.extract_aggregate_field_tys(scrut_ty);
+                if !skip_top_custom_drop && has_custom_drop && !agg_fields.is_empty() {
+                    let mut moved_fields: SmallVec<[u32; 4]> = SmallVec::new();
+                    for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                        if let Some(&sp) = sub_pats.get(fi)
+                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                            && !is_copy_with_proven_rigids(
+                                self.pt,
+                                ft,
+                                self.provider,
+                                &self.proven_copy_rigids,
+                                0,
+                            )
+                        {
+                            moved_fields.push(fi as u32);
+                        }
+                    }
+                    let prev_err = self.first_error;
+                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
+                    if !moved_fields.is_empty() {
+                        self.check_partial_move_user_drop(
+                            LocalIdx(0),
+                            scrut_ty,
+                            &moved_fields,
+                            site_expr,
+                        );
+                    }
+                    let emitted = self.first_error != prev_err
+                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                    if !emitted {
+                        self.emit_error(
+                            site_expr,
+                            diag_code::PARTIAL_MOVE_USE,
+                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                        );
+                    }
+                }
+                for (fi, &(_, ft)) in agg_fields.iter().enumerate() {
+                    if let Some(&sp) = sub_pats.get(fi) {
+                        self.check_nested_custom_drop_pattern(sp, ft, site_expr, false);
+                    }
+                }
+            }
+            PatView::AnonRecord(fs) => {
+                let named_pats: SmallVec<[(fcu::SymId, PatId); 8]> = fs.iter().collect();
+                let (agg_fields, has_custom_drop) = self.extract_aggregate_field_tys(scrut_ty);
+                if !skip_top_custom_drop && has_custom_drop && !agg_fields.is_empty() {
+                    let mut moved_fields: SmallVec<[u32; 4]> = SmallVec::new();
+                    for (fi, &(fsym, ft)) in agg_fields.iter().enumerate() {
+                        if let Some(&(_, sp)) = named_pats.iter().find(|&&(s, _)| Some(s) == fsym)
+                            && !matches!(self.body.pat_view(sp), PatView::Wild)
+                            && !is_copy_with_proven_rigids(
+                                self.pt,
+                                ft,
+                                self.provider,
+                                &self.proven_copy_rigids,
+                                0,
+                            )
+                        {
+                            moved_fields.push(fi as u32);
+                        }
+                    }
+                    let prev_err = self.first_error;
+                    let prev_count = self.pt.fcu.diags.sorted_diagnostics().len();
+                    if !moved_fields.is_empty() {
+                        self.check_partial_move_user_drop(
+                            LocalIdx(0),
+                            scrut_ty,
+                            &moved_fields,
+                            site_expr,
+                        );
+                    }
+                    let emitted = self.first_error != prev_err
+                        || self.pt.fcu.diags.sorted_diagnostics().len() > prev_count;
+                    if !emitted {
+                        self.emit_error(
+                            site_expr,
+                            diag_code::PARTIAL_MOVE_USE,
+                            "cannot destructure nested or temporary struct implementing custom `Drop`; bind it to a local variable first so `Drop.drop(*self)` is not skipped",
+                        );
+                    }
+                }
+                for &(fsym, ft) in &agg_fields {
+                    if let Some(&(_, sp)) = named_pats.iter().find(|&&(s, _)| Some(s) == fsym) {
+                        self.check_nested_custom_drop_pattern(sp, ft, site_expr, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn check_pattern_wild_discards_linear(
         &mut self,
         pat: PatId,
@@ -5534,6 +5798,7 @@ pub fn verify_affine_and_cleanup(
         unsafe_depth: 0,
         last_expr_is_oneshot_closure: false,
         last_expr_is_linear_closure: false,
+        last_expr_is_owned_dyn: false,
         has_drop_across_unwind_point: false,
         has_implicit_drop: false,
         first_error: None,

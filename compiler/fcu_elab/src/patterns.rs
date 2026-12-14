@@ -1077,7 +1077,14 @@ pub fn elaborate_pattern(
                 let ety = elem_tys
                     .get(i)
                     .copied()
-                    .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                    .map(|c| {
+                        crate::exprs::compact_projected_type_ref(
+                            elab.pool(),
+                            elab.tid(),
+                            c,
+                            scrutinee_ty.env,
+                        )
+                    })
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
                 let el = with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
                     elaborate_pattern(exec, elab, file, ep, ety, mutable)
@@ -1527,14 +1534,12 @@ pub fn elaborate_pattern(
                 // so positional extraction matches layout AND forward field guards are rejected!
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
-                        let fenv = if !scrutinee_ty.env.is_empty()
-                            && crate::exprs::term_contains_hole(elab.pool(), *decl_ty, 0)
-                        {
-                            scrutinee_ty.env
-                        } else {
-                            fcu::RuntimeEnvId::EMPTY
-                        };
-                        let fty = TypeRef::new(*decl_ty, fenv);
+                        let fty = crate::exprs::compact_projected_type_ref(
+                            elab.pool(),
+                            elab.tid(),
+                            *decl_ty,
+                            scrutinee_ty.env,
+                        );
                         let el = with_place_step(
                             elab,
                             PaPlaceStep::VariantRecordField {
@@ -1776,14 +1781,12 @@ pub fn elaborate_pattern(
                 // referencing later-declared fields are rejected!
                 for (decl_name, decl_ty) in &ordered_fields {
                     if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
-                        let fenv = if !scrutinee_ty.env.is_empty()
-                            && crate::exprs::term_contains_hole(elab.pool(), *decl_ty, 0)
-                        {
-                            scrutinee_ty.env
-                        } else {
-                            fcu::RuntimeEnvId::EMPTY
-                        };
-                        let fty = TypeRef::new(*decl_ty, fenv);
+                        let fty = crate::exprs::compact_projected_type_ref(
+                            elab.pool(),
+                            elab.tid(),
+                            *decl_ty,
+                            scrutinee_ty.env,
+                        );
                         let step = if is_enum {
                             PaPlaceStep::VariantRecordField {
                                 tag: VariantTag::named(tag_name.clone()),

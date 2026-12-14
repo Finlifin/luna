@@ -1111,6 +1111,7 @@ fn elaborate_fn_sig_data(
     let mut has_explicit_system = false;
     let mut has_explicit_empty = false;
     let mut has_explicit_kill = false;
+    let mut has_explicit_connect = false;
     for (ci, c) in fn_sig.clause_constraints.iter().enumerate() {
         match &c.kind {
             OwnedClauseConstraintKind::Requires(e) => {
@@ -1130,6 +1131,7 @@ fn elaborate_fn_sig_data(
                     &mut has_explicit_system,
                     &mut has_explicit_empty,
                     &mut has_explicit_kill,
+                    &mut has_explicit_connect,
                 );
             }
             OwnedClauseConstraintKind::OutcomeCases(cases) => {
@@ -1144,6 +1146,7 @@ fn elaborate_fn_sig_data(
                         &mut has_explicit_system,
                         &mut has_explicit_empty,
                         &mut has_explicit_kill,
+                        &mut has_explicit_connect,
                     );
                 }
             }
@@ -1208,6 +1211,7 @@ fn elaborate_fn_sig_data(
         SignatureGuarantee::System.encode(&mut guarantee_words);
     } else if has_explicit_empty
         && !has_explicit_kill
+        && !has_explicit_connect
         && accesses.as_ref().is_some_and(Vec::is_empty)
     {
         SignatureGuarantee::Empty.encode(&mut guarantee_words);
@@ -7931,6 +7935,7 @@ fn collect_sig_separated_pairs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_sig_outcome_guarantees(
     file: &OwnedFileHir,
     expr: OwnedExprId,
@@ -7939,14 +7944,33 @@ fn collect_sig_outcome_guarantees(
     has_system: &mut bool,
     has_empty: &mut bool,
     has_kill: &mut bool,
+    has_connect: &mut bool,
 ) {
     if expr.is_none() {
         return;
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_outcome_guarantees(file, *l, params, out, has_system, has_empty, has_kill);
-            collect_sig_outcome_guarantees(file, *r, params, out, has_system, has_empty, has_kill);
+            collect_sig_outcome_guarantees(
+                file,
+                *l,
+                params,
+                out,
+                has_system,
+                has_empty,
+                has_kill,
+                has_connect,
+            );
+            collect_sig_outcome_guarantees(
+                file,
+                *r,
+                params,
+                out,
+                has_system,
+                has_empty,
+                has_kill,
+                has_connect,
+            );
         }
         OwnedExprKind::Application(head, args) => match sig_expr_head_name(file, *head) {
             Some("system" | "mem_system_eff") => {
@@ -7954,6 +7978,29 @@ fn collect_sig_outcome_guarantees(
             }
             Some("empty_effect" | "mem_empty_eff") => {
                 *has_empty = true;
+            }
+            Some("connect" | "mem_connect" | "mem_connect_eff") => {
+                if args.len() >= 2 {
+                    let arg0 = match &args[0] {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    let arg1 = match &args[1] {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
+                        let dst_slot = sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
+                        SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
+                        *has_connect = true;
+                    }
+                }
             }
             Some("kill" | "mem_kill_eff") => {
                 for a in args {
@@ -8066,26 +8113,10 @@ fn collect_sig_accesses(
                 sig_expr_head_name(file, *head),
                 Some("connect" | "mem_connect" | "mem_connect_eff")
             ) {
-                if args.len() >= 2 {
-                    let arg0 = match &args[0] {
-                        OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
-                        _ => return false,
-                    };
-                    let arg1 = match &args[1] {
-                        OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
-                        _ => return false,
-                    };
-                    let Some((src_slot, _)) = sig_param_path(exec, pt, file, arg0, params, domains)
-                    else {
-                        return false;
-                    };
-                    let dst_slot = sig_param_path(exec, pt, file, arg1, params, domains)
-                        .map(|(s, _)| s)
-                        .unwrap_or(u32::MAX);
-                    SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
-                    return true;
-                }
-                return false;
+                // `SignatureGuarantee::Connect` is always emitted unconditionally by
+                // `collect_sig_outcome_guarantees` so it survives alongside `.heap`/`.global`
+                // and `system()` conjuncts; treat it as representable here without duplicating.
+                return true;
             }
             let (read, write) = match sig_expr_head_name(file, *head) {
                 Some("read" | "mem_read_eff") => (true, false),

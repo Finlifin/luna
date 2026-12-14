@@ -427,7 +427,16 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_send(*self, value: T) -> ![TrySendErr<T>, AllocErr] void {
+    pub fn try_send(*self, value: T) -> &value'cell ![TrySendErr<T>, AllocErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
         let guard = shared.queue.lock() match {
@@ -465,7 +474,16 @@ where
         };
     }
 
-    pub fn send(*self, value: T) -> ![SendErr<T>, AllocErr] void {
+    pub fn send(*self, value: T) -> ![SendErr<T>, AllocErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         var cur = value;
         while true {
             self.try_send(cur) match {
@@ -794,7 +812,16 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_send(*self, value: T) -> !TrySendErr<T> void {
+    pub fn try_send(*self, value: T) -> &value'cell !TrySendErr<T> void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
         let guard = shared.queue.lock() match {
@@ -823,7 +850,16 @@ where
         };
     }
 
-    pub fn send(*self, value: T) -> !SendErr<T> void {
+    pub fn send(*self, value: T) -> !SendErr<T> void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         var cur = value;
         while true {
             self.try_send(cur) match {
@@ -1128,7 +1164,16 @@ where
         shared.state_tag.load(AtomicOrdering.acquire) == 3
     }
 
-    pub fn send(self, value: T) -> !SendErr<T> void {
+    pub fn send(self, value: T) -> !SendErr<T> void
+    where
+        outcomes
+            modify(self'cell)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         let addr = self.shared_addr;
         if addr == 0 {
             return error SendErr<T>.new(value);
@@ -1432,7 +1477,16 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn send(*self, value: T) -> !SendErr<T> usize {
+    pub fn send(*self, value: T) -> !SendErr<T> usize
+    where
+        outcomes
+            modify(self)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
         let guard = shared.state.lock() match {
