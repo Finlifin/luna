@@ -26,6 +26,7 @@ pub struct FunctionBuilder {
     clauses: List<ClauseSpec>,
     params: List<ParamSpec>,
     return_type: Type,
+    return_reach_params: List<Symbol>,
     error_row: ?Type,
     effect_row: ?Type,
     body_source: ?str,
@@ -49,6 +50,7 @@ impl FunctionBuilder {
             clauses: [],
             params: [],
             return_type: return_type,
+            return_reach_params: [],
             error_row: null,
             effect_row: null,
             body_source: null,
@@ -105,6 +107,14 @@ impl FunctionBuilder {
         self.error_row = err_row;
     }
 
+    pub comptime fn add_return_reach(self, param: Symbol) {
+        self.return_reach_params.append(param);
+    }
+
+    pub pure comptime fn return_reach_params(self) -> List<Symbol> {
+        self.return_reach_params
+    }
+
     pub comptime fn set_effect_row(self, eff_row: ?Type) {
         self.effect_row = eff_row;
     }
@@ -134,9 +144,10 @@ impl FunctionBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
-        -- The current generated-method ABI only carries ordinary runtime bodies.
         self.stage match {
             .runtime_fn => {},
+            .comptime_fn => {},
+            .pure_comptime_fn => {},
             _ => return error BuildErr.InvalidStage,
         }
         self.visibility match {
@@ -166,6 +177,23 @@ impl FunctionBuilder {
         }
         if has_duplicate_symbols(param_names) {
             return error BuildErr.DuplicateField;
+        }
+        let reach_count = self.return_reach_params.len();
+        var ri: Integer = 0;
+        while ri < reach_count {
+            let rp = self.return_reach_params[ri];
+            var found = false;
+            var pi: Integer = 0;
+            while pi < count {
+                if param_names[pi] == rp {
+                    found = true;
+                }
+                pi += 1;
+            }
+            if not found {
+                return error BuildErr.InvalidReachParam;
+            }
+            ri += 1;
         }
     }
 

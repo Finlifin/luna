@@ -698,6 +698,8 @@ pub enum SynthDeclKey {
     Provenance { parent: AnalUnit, site_seq: u32 },
     /// Synthesized method owned by a specific committed synthesized `impl_decl`.
     ImplMethod { impl_decl: DeclId, method_idx: u32 },
+    /// Synthesized associated type owned by a specific committed synthesized trait `impl_decl`.
+    ImplAssoc { impl_decl: DeclId, assoc_idx: u32 },
     /// Pure structural content hash of a synthesized descriptor.
     StructuralHash(StableDefHash128),
 }
@@ -707,6 +709,7 @@ pub enum SynthDeclKey {
 pub struct SynthMethodData {
     pub target_ty: TermId,
     pub params: Vec<(SymId, TermId)>,
+    pub param_defaults: Vec<(bool, Option<String>)>,
     pub return_type: TermId,
     pub body_source: String,
     pub type_bindings: Vec<(SymId, TermId)>,

@@ -13432,6 +13432,14 @@ fn finish_decl_call_with_positionals(
                 let norm_core =
                     crate::sigs::normalize_deferred_error_result(exec, elab.pt, raw_tr.core);
                 (norm_core != TermId::ANY_TYPE).then_some(TypeRef::from_closed(norm_core))
+            }).or_else(|| {
+                let sm = elab.pt.fcu.decls.synth_methods.read().get(&decl).cloned()?;
+                let p_idx = sm
+                    .params
+                    .iter()
+                    .position(|&(psym, _)| elab.pool().sym_str(psym) == name)?;
+                let pt = sm.params[p_idx].1;
+                (pt != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pt))
             });
             if check_call_stage
                 && callee_is_comptime_fn
@@ -15059,6 +15067,81 @@ fn finish_decl_call_with_positionals(
                     return Err(ElabError::Failed(diag));
                 }
             }
+        }
+    }
+    if !handled_positional_interleave {
+        if let Some(sm) = elab.pt.fcu.decls.synth_methods.read().get(&decl).cloned()
+            && (!named_ord_args.is_empty()
+                || sm
+                    .param_defaults
+                    .iter()
+                    .any(|(is_named, def)| *is_named || def.is_some()))
+        {
+            let recv_count = pre_args.len();
+            let fn_name = meta
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("decl#{}", decl.0));
+            for &(n, _, _) in &named_ord_args {
+                if !sm
+                    .params
+                    .iter()
+                    .any(|&(psym, _)| elab.pool().sym_str(psym) == n)
+                {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!("unknown named argument `.{n}` in call to `{fn_name}`"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+            let mut pos_cursor = 0usize;
+            for p_idx in recv_count..sm.params.len() {
+                let (psym, pty) = sm.params[p_idx];
+                let pname = elab.pool().sym_str(psym).to_string();
+                let (is_named_opt, def_src) = sm
+                    .param_defaults
+                    .get(p_idx)
+                    .cloned()
+                    .unwrap_or((false, None));
+                let p_exp = (pty != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pty));
+                if let Some(&(_, ne, nt)) = named_ord_args.iter().find(|&&(n, _, _)| n == pname) {
+                    pre_args.push((ne, nt));
+                } else if !is_named_opt && pos_cursor < pos_pairs.len() {
+                    pre_args.push(pos_pairs[pos_cursor]);
+                    pos_cursor += 1;
+                } else if let Some(src) = def_src {
+                    let (raw_de, raw_dt) = exec.elaborate_synth_default_expr(
+                        elab,
+                        &src,
+                        sm.scope_file,
+                        sm.scope_pkg,
+                        sm.scope_module,
+                        p_exp,
+                    )?;
+                    let (de, dt) = coerce_to_expected_wrapper(elab, raw_de, raw_dt, p_exp, range);
+                    pre_args.push((de, dt));
+                } else if !elab.undo.in_speculative_probe() {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!("missing required argument `{pname}` in call to `{fn_name}`"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+            if pos_cursor < pos_pairs.len() && !elab.undo.in_speculative_probe() {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2267),
+                    format!(
+                        "too many positional arguments in call to `{fn_name}`: found {} extra argument(s)",
+                        pos_pairs.len() - pos_cursor
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            handled_positional_interleave = true;
         }
     }
     if !handled_positional_interleave {
@@ -18797,7 +18880,11 @@ fn elaborate_decl_ref(
             let e = elab.body.emit_read_ptr(addr_e, val_ty, range);
             Ok((e, val_ty))
         }
-        DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype | DeclKind::TypeAlias => {
+        DeclKind::Struct
+        | DeclKind::Enum
+        | DeclKind::Newtype
+        | DeclKind::TypeAlias
+        | DeclKind::Trait => {
             let ty_term = crate::sigs::resolve_decl_as_type(exec, elab.pt, decl, &[])?;
             let ty = TypeRef::from_closed(TermId::TYPE);
             let e = elab

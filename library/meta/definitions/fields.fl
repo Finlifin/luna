@@ -53,6 +53,8 @@ pub enum BuildErr {
     ConflictingImpl,
     AlreadyPublished,
     ReservedName,
+    InvalidReachParam,
+    UnsupportedDeclaration,
 }
 
 {- Builder-side attribute attachment specification. -}

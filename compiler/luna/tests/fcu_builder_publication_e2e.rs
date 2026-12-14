@@ -190,7 +190,7 @@ comptime fn status() -> i32 {
         _ => return 1i32,
     }
     let local = meta.ImplBuilder.new_inherent(Record);
-    m.set_stage(meta.FunctionStage.comptime_fn);
+    m.set_stage(meta.FunctionStage.quote_fn);
     local.add_method(m);
     local.publish() match {
         error meta.BuildErr.InvalidStage => 0i32,
@@ -258,6 +258,262 @@ fn main() -> i32 {
         return 7i32;
     }
     0i32
+}
+"#,
+    )
+    .run();
+}
+
+#[test]
+fn meta_01_public_method_return_reachability_positive_and_negative() {
+    // 1. Public generated method with explicit `add_return_reach(.input)` passes and runs natively.
+    Program::new(
+        r#"
+struct Fallback { alternate: i32 }
+
+comptime fn Make() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Boxed);
+    draft.add_field(.generated, i32);
+    let ty = draft.Build();
+    let block = meta.ImplBuilder.new_inherent(ty);
+
+    let m = meta.FunctionBuilder.new(.echo, *i32);
+    m.set_visibility(meta.Visibility.public);
+    m.add_param(meta.ParamSpec.new(.input, *i32));
+    m.add_return_reach(.input);
+    m.set_body_source("input");
+    block.add_method(m);
+
+    let pick = meta.FunctionBuilder.new(.pick_first, *i32);
+    pick.set_visibility(meta.Visibility.public);
+    pick.add_param(meta.ParamSpec.new(.first, *i32));
+    pick.add_param(meta.ParamSpec.new(.second, *i32));
+    pick.add_return_reach(.first);
+    pick.set_body_source("first");
+    block.add_method(pick);
+
+    -- Referencing a nonexistent parameter name must fail with `InvalidReachParam`.
+    let bad = meta.FunctionBuilder.new(.bad_reach, *i32);
+    bad.set_visibility(meta.Visibility.public);
+    bad.add_param(meta.ParamSpec.new(.input, *i32));
+    bad.add_return_reach(.missing);
+    bad.set_body_source("input");
+    bad.validate() match {
+        error meta.BuildErr.InvalidReachParam => {},
+        _ => return Fallback,
+    }
+
+    block.publish() match {
+        _! => {},
+        error _ => return Fallback,
+    }
+    ty
+}
+
+typealias Made = Make();
+
+fn main() -> i32 {
+    let a = Made { generated: 19i32 }
+    let b = Made { generated: 7i32 }
+    let r1 = Made.echo(a.generated.ref).*;
+    let r2 = Made.pick_first(a.generated.ref, b.generated.ref).*;
+    if r1 == 19i32 and r2 == 19i32 { 0i32 } else { 1i32 }
+}
+"#,
+    )
+    .run();
+
+    // 2. Two same-typed pointer params: declaring `&first` but returning `second` must fail E7304.
+    let p = Program::new(
+        r#"
+struct Fallback { alternate: i32 }
+
+comptime fn Make() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Boxed);
+    draft.add_field(.generated, i32);
+    let ty = draft.Build();
+    let block = meta.ImplBuilder.new_inherent(ty);
+    let pick = meta.FunctionBuilder.new(.wrong_pick, *i32);
+    pick.set_visibility(meta.Visibility.public);
+    pick.add_param(meta.ParamSpec.new(.first, *i32));
+    pick.add_param(meta.ParamSpec.new(.second, *i32));
+    pick.add_return_reach(.first);
+    pick.set_body_source("second");
+    block.add_method(pick);
+    block.publish() match {
+        _! => {},
+        error _ => return Fallback,
+    }
+    ty
+}
+
+typealias Made = Make();
+fn main() -> i32 { 0i32 }
+"#,
+    );
+    let r = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    assert!(
+        r.error_count >= 1 && r.diagnostics.iter().any(|d| d.contains("7304")),
+        "expected E7304 when returning undeclared param `second`, got: {:?}",
+        r.diagnostics
+    );
+}
+
+#[test]
+fn meta_02_comptime_and_pure_comptime_method_publication() {
+    const GEN_COMPTIME_METHODS: &str = r#"
+struct Fallback { alternate: i32 }
+
+comptime fn Make() -> Type {
+    let draft = meta.StructBuilder.new(.name = .Made);
+    draft.add_field(.value, i32);
+    let ty = draft.Build();
+
+    let block = meta.ImplBuilder.new_inherent(ty);
+
+    let answer = meta.FunctionBuilder.new(.answer, i32);
+    answer.set_visibility(meta.Visibility.public);
+    answer.set_stage(meta.FunctionStage.comptime_fn);
+    answer.add_param(meta.ParamSpec.new(.input, i32));
+    answer.set_body_source("input");
+    block.add_method(answer);
+
+    let named = meta.FunctionBuilder.new(.named, i32);
+    named.set_visibility(meta.Visibility.public);
+    named.set_stage(meta.FunctionStage.pure_comptime_fn);
+    named.add_param(meta.ParamSpec.new(.input, i32, .is_named_optional = true, .default_source = "1i32"));
+    named.set_body_source("input");
+    block.add_method(named);
+
+    let extract = meta.FunctionBuilder.new(.extract, i32);
+    extract.set_visibility(meta.Visibility.public);
+    extract.set_stage(meta.FunctionStage.comptime_fn);
+    extract.add_param(meta.ParamSpec.new(meta.str_to_symbol("self"), ty));
+    extract.set_body_source("self.value");
+    block.add_method(extract);
+
+    let twice = meta.FunctionBuilder.new(.twice, i32);
+    twice.set_visibility(meta.Visibility.public);
+    twice.set_stage(meta.FunctionStage.pure_comptime_fn);
+    twice.add_param(meta.ParamSpec.new(.input, i32));
+    twice.set_body_source("2i32 * input");
+    block.add_method(twice);
+
+    block.publish() match {
+        _! => {},
+        error _ => return Fallback,
+    }
+    ty
+}
+
+typealias Made = Make();
+fn runtime_number() -> i32 = 21i32;
+"#;
+
+    // 1. Constant positional, named (explicit & default), and receiver inputs fold in runtime fn.
+    Program::new(&format!(
+        "{GEN_COMPTIME_METHODS}{}",
+        r#"
+fn main() -> i32 {
+    let plain = Made.answer(19i32);
+    let computed = Made.twice(17i32 + 4i32);
+    let named = Made.named(.input = 9i32);
+    let defaulted = Made.named();
+    let receiver = Made { value: 8i32 }.extract();
+    plain + computed + named + defaulted + receiver - 79i32
+}
+"#
+    ))
+    .run();
+
+    // 2. Runtime-only inputs fail during check with E2268 across positional, named, and receiver.
+    let p = Program::new(&format!(
+        "{GEN_COMPTIME_METHODS}{}",
+        r#"
+fn positional(input: i32) -> i32 { Made.answer(input) }
+fn named(input: i32) -> i32 { Made.named(.input = input) }
+fn receiver(input: Made) -> i32 { input.extract() }
+fn other_phase(input: i32) -> i32 { Made.twice(input) }
+fn nested() -> i32 { Made.answer(runtime_number()) }
+fn main() -> i32 { 0i32 }
+"#
+    ));
+    let r = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = r.diagnostics.join("\n");
+    assert_eq!(errors.matches("E2268").count(), 4, "{errors}");
+    assert!(
+        errors.contains("cannot call runtime function `runtime_number`"),
+        "{errors}"
+    );
+    assert_eq!(r.error_count, 5, "{errors}");
+}
+
+#[test]
+fn meta_03_trait_impl_publication_with_assoc_type_and_conflict_rollback() {
+    Program::new(
+        r#"
+trait Measure {
+    assoc Out: Type;
+    fn measure(*self) -> Out;
+}
+
+struct Boxed { value: i32 }
+
+comptime fn install_measure() -> i32 {
+    -- Assoc binding on an inherent impl reports UnsupportedDeclaration (distinct from ConflictingImpl).
+    let bad_inherent = meta.ImplBuilder.new_inherent(Boxed);
+    bad_inherent.set_assoc_type(.Out, i32);
+    bad_inherent.publish() match {
+        error meta.BuildErr.UnsupportedDeclaration => {},
+        _ => return 1i32,
+    }
+
+    -- Publish first trait impl for (Boxed, Measure) with `assoc Out = i32`.
+    let first = meta.ImplBuilder.new_trait(Boxed, Measure);
+    first.set_assoc_type(.Out, i32);
+    let m1 = meta.FunctionBuilder.new(.measure, i32);
+    m1.set_visibility(meta.Visibility.public);
+    m1.add_param(meta.ParamSpec.new(meta.str_to_symbol("self"), *Boxed));
+    m1.set_body_source("self.value.* + 10i32");
+    first.add_method(m1);
+    first.publish() match {
+        _! => {},
+        error _ => return 2i32,
+    }
+
+    -- Submitting a conflicting second trait impl must fail with ConflictingImpl and preserve first.
+    let conflict = meta.ImplBuilder.new_trait(Boxed, Measure);
+    conflict.set_assoc_type(.Out, i32);
+    let m2 = meta.FunctionBuilder.new(.measure, i32);
+    m2.set_visibility(meta.Visibility.public);
+    m2.add_param(meta.ParamSpec.new(meta.str_to_symbol("self"), *Boxed));
+    m2.set_body_source("999i32");
+    conflict.add_method(m2);
+    conflict.publish() match {
+        error meta.BuildErr.ConflictingImpl => {},
+        _ => return 3i32,
+    }
+
+    0i32
+}
+
+const installed: i32 = install_measure();
+
+fn run_measure(x: *T) -> T.as(Measure).Out
+where
+    T,
+    requires T :- Measure,
+{
+    x.measure()
+}
+
+fn main() -> i32 {
+    if installed != 0i32 {
+        return installed;
+    }
+    let b = Boxed { value: 32i32 }
+    let res: i32 = run_measure(b.ref);
+    res - 42i32
 }
 "#,
     )

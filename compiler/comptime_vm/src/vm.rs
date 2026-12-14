@@ -6794,9 +6794,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(ty)
             }
             "value_as" => Ok(args.first().copied().unwrap_or(TermId::VAL_UNIT)),
-            "build_impl" => {
+            "build_impl" | "build_trait_impl" => {
                 self.allow_memoize = false;
-                // None is an ownership failure. A well-owned batch can still
+                let is_trait_impl = bname == "build_trait_impl";
+                // None is an ownership/orphan failure. A well-owned batch can still
                 // conflict with an earlier publication (Some(false)).
                 let status = |pool: &semantic_pool::SemanticPool, value| {
                     pool.intern_term(
@@ -6808,16 +6809,38 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     )
                 };
                 let target_ty = args.first().copied().unwrap_or(TermId::ANY_TYPE);
-                if !self
-                    .staged_synth
-                    .owns_impl_target(self.pool(), self.host.fcu(), target_ty)
-                {
-                    return Ok(status(self.pool(), None));
-                }
+                let (trait_ty, assoc_bindings, methods_arg_idx) = if is_trait_impl {
+                    let tr_ty = args.get(1).copied().unwrap_or(TermId::ANY_TYPE);
+                    if !self.staged_synth.owns_trait_impl(
+                        self.pool(),
+                        self.host.fcu(),
+                        target_ty,
+                        tr_ty,
+                    ) {
+                        return Ok(status(self.pool(), None));
+                    }
+                    let mut assocs: Vec<(SymId, TermId)> = Vec::new();
+                    if let Some(&assoc_obj) = args.get(2) {
+                        if let TermData::ValRecord(entries) = self.pool().view(assoc_obj) {
+                            for (k, v) in entries {
+                                assocs.push((k, v));
+                            }
+                        }
+                    }
+                    (Some(tr_ty), assocs, 3usize)
+                } else {
+                    if !self
+                        .staged_synth
+                        .owns_impl_target(self.pool(), self.host.fcu(), target_ty)
+                    {
+                        return Ok(status(self.pool(), None));
+                    }
+                    (None, Vec::new(), 1usize)
+                };
                 let sym_visibility = self.pool().intern_sym(tid, "visibility");
                 let sym_stage = self.pool().intern_sym(tid, "stage");
                 let mut method_vals = Vec::new();
-                if let Some(&t) = args.get(1) {
+                if let Some(&t) = args.get(methods_arg_idx) {
                     crate::reflection::flatten_list_term(self.pool(), t, &mut method_vals)?;
                 }
                 let sym_name = self.pool().intern_sym(tid, "name");
@@ -6826,6 +6849,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let sym_abi = self.pool().intern_sym(tid, "abi");
                 let sym_params = self.pool().intern_sym(tid, "params");
                 let sym_return_type = self.pool().intern_sym(tid, "return_type");
+                let sym_return_reach = self.pool().intern_sym(tid, "return_reach_params");
                 let sym_error_row = self.pool().intern_sym(tid, "error_row");
                 let sym_body_source = self.pool().intern_sym(tid, "body_source");
                 let sym_is_variadic = self.pool().intern_sym(tid, "is_variadic");
@@ -6834,6 +6858,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let sym_tb_names = self.pool().intern_sym(tid, "type_binding_names");
                 let sym_tb_vals = self.pool().intern_sym(tid, "type_binding_values");
                 let sym_param_type = self.pool().intern_sym(tid, "param_type");
+                let sym_is_named_opt = self.pool().intern_sym(tid, "is_named_optional");
+                let sym_default_src = self.pool().intern_sym(tid, "default_source");
 
                 let mut staged_methods = Vec::with_capacity(method_vals.len());
                 for mv in method_vals {
@@ -6866,9 +6892,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         "package" => false,
                         _ => return Ok(status(self.pool(), Some(TermId::VAL_FALSE))),
                     };
-                    if self.pool().sym_str(stage) != "runtime_fn" {
-                        return Ok(status(self.pool(), Some(TermId::VAL_FALSE)));
-                    }
+                    let (is_comptime, is_pure) = match self.pool().sym_str(stage) {
+                        "runtime_fn" => (false, false),
+                        "comptime_fn" => (true, false),
+                        "pure_comptime_fn" => (true, true),
+                        _ => return Ok(status(self.pool(), Some(TermId::VAL_FALSE))),
+                    };
                     let m_name = self
                         .read_named_field_resolved(mv, sym_name)
                         .ok()
@@ -6957,6 +6986,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         crate::reflection::flatten_list_term(self.pool(), plist, &mut raw_params)?;
                     }
                     let mut params = Vec::with_capacity(raw_params.len());
+                    let mut param_defaults = Vec::with_capacity(raw_params.len());
                     for pv in raw_params {
                         let pn = self
                             .read_named_field_resolved(pv, sym_name)
@@ -6969,7 +6999,44 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         let pt = self
                             .read_named_field_resolved(pv, sym_param_type)
                             .unwrap_or(TermId::ANY_TYPE);
+                        let is_named = self
+                            .read_named_field_resolved(pv, sym_is_named_opt)
+                            .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                        let def_src = self
+                            .read_named_field_resolved(pv, sym_default_src)
+                            .ok()
+                            .and_then(|t| match self.pool().view(t) {
+                                TermData::ValOptional {
+                                    value: Some(payload),
+                                    ..
+                                } => match self.pool().view(payload) {
+                                    TermData::ValString(s) => {
+                                        Some(self.pool().sym_str(s).to_string())
+                                    }
+                                    _ => None,
+                                },
+                                TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                                _ => None,
+                            });
                         params.push((pn, pt));
+                        param_defaults.push((is_named, def_src));
+                    }
+                    let mut raw_reach = Vec::new();
+                    if let Ok(rlist) = self.read_named_field_resolved(mv, sym_return_reach) {
+                        crate::reflection::flatten_list_term(self.pool(), rlist, &mut raw_reach)?;
+                    }
+                    let mut return_reach_slots = Vec::with_capacity(raw_reach.len());
+                    for rv in raw_reach {
+                        let Some(rsym) = (match self.pool().view(rv) {
+                            TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                            _ => None,
+                        }) else {
+                            return Ok(status(self.pool(), Some(TermId::VAL_FALSE)));
+                        };
+                        let Some(slot) = params.iter().position(|&(pn, _)| pn == rsym) else {
+                            return Ok(status(self.pool(), Some(TermId::VAL_FALSE)));
+                        };
+                        return_reach_slots.push(slot as u32);
                     }
                     let mut tb_names = Vec::new();
                     if let Ok(nl) = self.read_named_field_resolved(mv, sym_tb_names) {
@@ -6990,6 +7057,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     staged_methods.push(crate::synth::StagedMethodDef {
                         name: m_name,
                         is_public,
+                        is_comptime,
+                        is_pure,
                         is_unsafe,
                         is_inline,
                         is_variadic,
@@ -6997,7 +7066,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         abi,
                         link_name,
                         params,
+                        param_defaults,
                         return_type,
+                        return_reach_slots,
                         error_row,
                         body_source,
                         type_bindings,
@@ -7006,7 +7077,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let max_synth = self.budget.max_synth_defs;
                 let result = self.staged_synth.stage_impl(
                     self.host.pool(),
+                    self.host.fcu(),
                     target_ty,
+                    trait_ty,
+                    assoc_bindings,
                     staged_methods,
                     max_synth,
                 )?;

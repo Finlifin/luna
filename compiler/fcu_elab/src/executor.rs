@@ -1611,6 +1611,7 @@ impl FcuElabExecutor {
         Ok(handle.0)
     }
 
+
     /// Parse, lower, and elaborate a comptime-synthesized method body (`meta.ImplBuilder.publish`).
     fn elaborate_synth_method_body(
         &self,
@@ -1727,6 +1728,7 @@ impl FcuElabExecutor {
 
         let is_unsafe = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_UNSAFE));
         let is_inline = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_INLINE));
+        let is_comptime = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
         let safety = if is_unsafe {
             SafetyLevel::Unsafe
         } else {
@@ -1741,7 +1743,11 @@ impl FcuElabExecutor {
             sm.scope_pkg,
             sm.scope_file,
             sm.scope_module,
-            FunctionPhase::Runtime,
+            if is_comptime {
+                FunctionPhase::Comptime
+            } else {
+                FunctionPhase::Runtime
+            },
             safety,
             if meta.is_some_and(|m| m.boundary == fcu::ContractBoundary::Public) {
                 ContractBoundary::Public
@@ -1789,7 +1795,7 @@ impl FcuElabExecutor {
         for &(psym, pty) in &sm.params {
             let _ = elab.alloc_param(
                 TypeRef::from_closed(pty),
-                false,
+                is_comptime,
                 crate::locals::NO_HIR_LOCAL,
                 OptSymId::some(psym),
             );
@@ -1809,6 +1815,122 @@ impl FcuElabExecutor {
         let handle = elab.pt.fcu.body_store.insert(body_ir);
         elab.pt.fcu.decls.bodies.set(decl.0, handle);
         Ok(handle.0)
+    }
+
+    /// Parse, lower, and elaborate an inline expression string (used for `ParamSpec.default_source`
+    /// on comptime-synthesized methods).
+    pub(crate) fn elaborate_synth_default_expr(
+        &self,
+        elab: &mut UnitElab<'_, '_, '_>,
+        default_source: &str,
+        scope_file: fcu::FileId,
+        scope_pkg: fcu::PackageId,
+        scope_module: fcu::ModuleId,
+        expected: Option<TypeRef>,
+    ) -> ElabResult<(body_ir::ExprId, TypeRef)> {
+        let wrapped_src = format!("fn __synth_default() {{\n{default_source}\n}}\n");
+        let source_map = std::sync::Arc::new(rustc_span::SourceMap::new(
+            rustc_span::source_map::FilePathMapping::empty(),
+        ));
+        let sf = source_map.new_source_file(
+            rustc_span::FileName::Custom("<synth_default>".to_string()),
+            wrapped_src.clone(),
+        );
+        let diag = diagnostic::DiagnosticContext::new_silent(&source_map);
+        let (tokens, symbols, lex_errors) =
+            lex::lex(sf.src.as_deref().unwrap_or(&wrapped_src), sf.start_pos);
+        if !lex_errors.is_empty() {
+            let d = elab.emit_error(
+                fcu::SourceSpan::DUMMY,
+                Some(2510),
+                format!("failed to lex synthesized parameter default: {lex_errors:?}"),
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let mut parser = parse::parser::Parser::new(&source_map, tokens, symbols, sf.start_pos);
+        if !parser.parse(&diag) || diag.has_errors() {
+            let d = elab.emit_error(
+                fcu::SourceSpan::DUMMY,
+                Some(2510),
+                "failed to parse synthesized parameter default",
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let parsed_ast = parser.finalize();
+        let mut vfs = vfs::Vfs::new("__synth_def", std::path::PathBuf::from("."));
+        let fid = vfs.add_file(std::path::PathBuf::from("__synth_default.fl"), sf);
+        vfs.selected_root = Some(fid);
+        vfs.set_ast(fid, parsed_ast);
+        let mut vfs_refs = vec![(0u32, &mut vfs)];
+        let resolved = resolve::build_package_set_with_preludes(
+            &source_map,
+            &diag,
+            &mut vfs_refs,
+            &[],
+            None,
+            &[],
+        )
+        .map_err(|e| {
+            let d = elab.emit_error(
+                fcu::SourceSpan::DUMMY,
+                Some(2510),
+                format!("failed to resolve synthesized parameter default: {e:?}"),
+            );
+            ElabError::Failed(d)
+        })?;
+        let Some(&file_scope) = resolved.tree.file_scopes.get(&fid) else {
+            return Err(ElabError::TransitiveFail);
+        };
+        let Some(ast_ref) = vfs.get_ast(fid) else {
+            return Err(ElabError::TransitiveFail);
+        };
+        let sm_ref = &source_map;
+        let diag_ref = &diag;
+        let tree_ref = &resolved.tree;
+        let hir_box = hir::HirPackageBox::new(|arena| {
+            let mut hir_pkg = hir::Package::new();
+            let mut resolver = resolve::Resolver::new(tree_ref);
+            ast_lowering::lower_to_hir(
+                ast_ref,
+                fid,
+                arena,
+                sm_ref,
+                diag_ref,
+                &mut hir_pkg,
+                &mut resolver,
+                file_scope,
+            );
+            hir_pkg
+        });
+        let pkg_hir = hir_box.package();
+        let ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> = pkg_hir
+            .owners()
+            .map(|(ow, _)| (ow, DeclId(0), None))
+            .collect();
+        let empty_defs = FxHashMap::default();
+        let owned_file = std::sync::Arc::new(crate::hir_repr::FileHirLowerer::lower(
+            scope_file,
+            scope_pkg,
+            scope_module,
+            "<synth_default>".to_string(),
+            pkg_hir,
+            &ordered_owners,
+            &empty_defs,
+        ));
+        let Some(body_id) = owned_file.items.iter().find_map(|it| match &it.kind {
+            OwnedItemKind::Fn(_, b) => Some(*b),
+            _ => None,
+        }) else {
+            return Err(ElabError::TransitiveFail);
+        };
+        let mut root_expr = owned_file.body(body_id).value;
+        if let crate::hir_repr::OwnedExprKind::Block(blk) = &owned_file.expr(root_expr).kind
+            && blk.stmts.is_empty()
+            && let Some(tail) = blk.expr
+        {
+            root_expr = tail;
+        }
+        crate::exprs::elaborate_expr(self, elab, &owned_file, root_expr, expected)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2224,6 +2346,7 @@ impl FcuElabExecutor {
         elab.pt.fcu.decls.bodies.set(decl.0, handle);
         Ok(handle.0)
     }
+
 
     /// Elaborate a concrete monomorphic specialization of `decl` with concrete `type_args`
     /// (`[clause_args..., comptime_value_args...]`) and `is_default_allocator` env hint directly

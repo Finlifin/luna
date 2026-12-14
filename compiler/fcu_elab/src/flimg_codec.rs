@@ -54,7 +54,7 @@ const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 /// per-file `OwnedFileHir` payloads (`FHF1`) for upstream `build`/`test` monomorphization.
 const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM4";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM5";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF1";
 
@@ -2076,6 +2076,7 @@ struct RawSynthMethodRec {
     return_type: u32,
     body_source_str: u32,
     params: Vec<(u32, u32)>,
+    param_defaults: Vec<(bool, Option<u32>)>,
     type_bindings: Vec<(u32, u32)>,
 }
 
@@ -2102,7 +2103,7 @@ fn decode_semantic_meta_blob(
     bytes: &[u8],
 ) -> Result<(Vec<(u32, u32)>, Vec<RawDeclMetaRec>), FlimgError> {
     if bytes.len() < 8 || &bytes[0..4] != &PKG_SEMANTIC_META_MAGIC {
-        return Err(FlimgError::CorruptSection("FSM4 invalid magic"));
+        return Err(FlimgError::CorruptSection("FSM5 invalid magic"));
     }
     let mut r = BlobReader::new(&bytes[4..]);
     let modules = r.get_u32()? as usize;
@@ -2349,6 +2350,14 @@ fn decode_semantic_meta_blob(
                 let t = r.get_u32()?;
                 params.push((s, t));
             }
+            let dcount = r.get_u32()? as usize;
+            let mut param_defaults = Vec::with_capacity(dcount);
+            for _ in 0..dcount {
+                let is_named = r.get_u8()? != 0;
+                let has_def = r.get_u8()? != 0;
+                let def_str = if has_def { Some(r.get_u32()?) } else { None };
+                param_defaults.push((is_named, def_str));
+            }
             let bcount = r.get_u32()? as usize;
             let mut type_bindings = Vec::with_capacity(bcount);
             for _ in 0..bcount {
@@ -2361,6 +2370,7 @@ fn decode_semantic_meta_blob(
                 return_type,
                 body_source_str,
                 params,
+                param_defaults,
                 type_bindings,
             })
         } else {
@@ -2868,6 +2878,16 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 for &(sym, ty) in &sm.params {
                     meta_blob.put_u32(encoder.encode_sym(sym));
                     meta_blob.put_u32(encoder.encode_term(ty, 0));
+                }
+                meta_blob.put_u32(sm.param_defaults.len() as u32);
+                for (is_named, def_src) in &sm.param_defaults {
+                    meta_blob.put_u8(u8::from(*is_named));
+                    if let Some(ds) = def_src {
+                        meta_blob.put_u8(1);
+                        meta_blob.put_u32(encoder.builder.intern_string(ds));
+                    } else {
+                        meta_blob.put_u8(0);
+                    }
                 }
                 meta_blob.put_u32(sm.type_bindings.len() as u32);
                 for &(sym, ty) in &sm.type_bindings {
@@ -3452,12 +3472,22 @@ pub fn mount_upstream_flimg(
                         (sym, ty)
                     })
                     .collect();
+                let param_defaults: Vec<(bool, Option<String>)> = sm
+                    .param_defaults
+                    .iter()
+                    .map(|&(is_named, def_str_opt)| {
+                        let def_src =
+                            def_str_opt.map(|s_idx| flimg.string_at(s_idx).unwrap_or("").to_string());
+                        (is_named, def_src)
+                    })
+                    .collect();
                 let scope_module = fcu.decls.meta(decl_id).map_or(root_mod, |m| m.module);
                 fcu.decls.synth_methods.write().insert(
                     decl_id,
                     fcu::SynthMethodData {
                         target_ty,
                         params,
+                        param_defaults,
                         return_type,
                         body_source,
                         type_bindings,

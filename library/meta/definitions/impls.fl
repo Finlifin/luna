@@ -95,8 +95,26 @@ impl ImplBuilder {
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        if self.trait_type != null or self.assoc_bindings.length() != 0 {
-            return error BuildErr.ConflictingImpl;
+        self.trait_type match {
+            tr? => {
+                let ok = bindings.TryBuildTraitImpl(
+                    self.target_type,
+                    tr,
+                    self.assoc_bindings,
+                    self.methods,
+                ) match {
+                    published? => published,
+                    null => return error BuildErr.OrphanViolation,
+                };
+                if not ok {
+                    return error BuildErr.ConflictingImpl;
+                }
+                return ItemHandle.new([]);
+            },
+            null => {},
+        }
+        if self.assoc_bindings.length() != 0 {
+            return error BuildErr.UnsupportedDeclaration;
         }
         let ok = bindings.TryBuildImpl(self.target_type, self.methods) match {
             published? => published,

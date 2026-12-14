@@ -7342,6 +7342,34 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
             }
+            // Also include signature-level `SignatureGuarantee::Reach` / `ReachDeref` entries
+            // (e.g. declared via `meta.FunctionBuilder.add_return_reach`).
+            if let Some(sig) = self.provider.resolve_decl_sig(self.pt, self.body.header.decl)
+                && !sig.result_guarantees.is_empty()
+            {
+                let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+                for g in SignatureGuarantee::decode(words) {
+                    let entry = match g {
+                        SignatureGuarantee::Reach(slot, path) => {
+                            let proj = if path.is_empty() {
+                                Projection::Whole
+                            } else {
+                                Projection::Path(path.into())
+                            };
+                            Some((slot, proj))
+                        }
+                        SignatureGuarantee::ReachDeref(slot, path) => {
+                            Some((slot, Projection::DerefPath(path.into())))
+                        }
+                        _ => None,
+                    };
+                    if let Some((slot, path)) = entry
+                        && !declared.iter().any(|(s, p)| *s == slot && *p == path)
+                    {
+                        declared.push((slot, path));
+                    }
+                }
+            }
             for (slot, path) in &declared {
                 let edge = ReachabilityEdge {
                     source_kind: ReachSourceKind::Param,
