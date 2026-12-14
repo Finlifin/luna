@@ -171,6 +171,7 @@ pub fn compute_package_checksum(pkg_root: &Path) -> Result<String, String> {
     collect_package_fl_files(&root, &root, &mut fl_files)?;
     fl_files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut embedded_assets: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (rel_path, full_path) in fl_files {
         let bytes = fs::read(&full_path).map_err(|e| {
             format!(
@@ -183,10 +184,122 @@ pub fn compute_package_checksum(pkg_root: &Path) -> Result<String, String> {
         hasher.update(b"\0");
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
+
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            collect_included_assets(&root, &full_path, text, &mut embedded_assets);
+        }
+    }
+
+    // SND-07-04: Also hash non-`.fl` assets referenced via `@builtin.include_str` /
+    // `@builtin.include_bytes` (only adding bytes when such assets are actually referenced
+    // so packages without embedded assets retain byte-identical lockfile checksums).
+    for (asset_rel, asset_full) in embedded_assets {
+        let bytes = fs::read(&asset_full).map_err(|e| {
+            format!(
+                "cannot read embedded asset '{}' while hashing package: {e}",
+                asset_full.display()
+            )
+        })?;
+        hasher.update(b"include\0");
+        hasher.update(asset_rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
     }
 
     let digest = hasher.finalize();
     Ok(format!("sha256:{}", hex_encode(&digest)))
+}
+
+fn collect_included_assets(
+    pkg_root: &Path,
+    source_file: &Path,
+    src: &str,
+    out: &mut BTreeMap<String, PathBuf>,
+) {
+    if !src.contains("include_str") && !src.contains("include_bytes") {
+        return;
+    }
+    let Some(base_dir) = source_file.parent() else {
+        return;
+    };
+    let (tokens, _, _) = lex::lex(src, rustc_span::BytePos(0));
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind != lex::TokenKind::At {
+            i += 1;
+            continue;
+        }
+        let mut idx = i + 1;
+        let mut last_seg: Option<&str> = None;
+        let mut valid_path = false;
+        if let Some(tok) = tokens.get(idx)
+            && tok.kind == lex::TokenKind::Id
+        {
+            last_seg = src.get(tok.from..tok.to);
+            idx += 1;
+            valid_path = true;
+            while tokens
+                .get(idx)
+                .is_some_and(|t| t.kind == lex::TokenKind::Dot)
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|t| t.kind == lex::TokenKind::Id)
+            {
+                let seg_tok = &tokens[idx + 1];
+                last_seg = src.get(seg_tok.from..seg_tok.to);
+                idx += 2;
+            }
+        }
+        if valid_path
+            && matches!(last_seg, Some("include_str" | "include_bytes"))
+            && tokens
+                .get(idx)
+                .is_some_and(|t| t.kind == lex::TokenKind::LParen)
+            && let Some(str_tok) = tokens.get(idx + 1)
+            && str_tok.kind == lex::TokenKind::Str
+            && let Some(raw_lit) = src.get(str_tok.from..str_tok.to)
+            && let Some(rel_str) = decode_simple_string_literal(raw_lit)
+        {
+            let candidate = base_dir.join(&rel_str);
+            if let Ok(canon) = fs::canonicalize(&candidate)
+                && canon.is_file()
+                && let Ok(rel_to_pkg) = canon.strip_prefix(pkg_root)
+            {
+                let norm_rel = rel_to_pkg
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.insert(norm_rel, canon);
+            }
+            i = idx + 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn decode_simple_string_literal(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 fn collect_package_fl_files(
@@ -211,7 +324,13 @@ fn collect_package_fl_files(
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if path.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             if file_name == "target" || file_name == ".git" || file_name.starts_with('.') {
                 continue;
             }
@@ -220,7 +339,7 @@ fn collect_package_fl_files(
                 continue;
             }
             collect_package_fl_files(pkg_root, &path, out)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             if current == pkg_root && (file_name == "package.fl" || file_name == "umbrella.fl") {
                 continue;
             }
@@ -986,6 +1105,48 @@ pub const PACKAGE = {
         assert!(
             err.contains("dependencies changed"),
             "expected dep edge drift: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lockfile_checksum_detects_include_str_and_include_bytes_asset_drift() {
+        let dir = scratch_dir("include_asset_drift");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("package.fl"),
+            r#"
+pub const PACKAGE = {
+    namespace: "demo",
+    name: "assets_pkg",
+    version: "0.1.0",
+    dependencies: {},
+}
+"#,
+        )
+        .unwrap();
+        fs::write(dir.join("src/data.txt"), "hello v1\n").unwrap();
+        fs::write(
+            dir.join("src/lib.fl"),
+            r#"
+pub fn greeting() -> str {
+    @builtin.include_str("data.txt")
+}
+"#,
+        )
+        .unwrap();
+
+        let (lock_path, lock) = generate(&dir).unwrap();
+        lock.write(&lock_path).unwrap();
+        assert!(verify_lockfile(&dir).is_ok());
+
+        // Modifying the embedded non-`.fl` asset must trigger checksum drift!
+        fs::write(dir.join("src/data.txt"), "hello v2\n").unwrap();
+        let err = verify_lockfile(&dir).unwrap_err();
+        assert!(
+            err.contains("checksum mismatch") && err.contains("assets_pkg"),
+            "expected checksum mismatch after mutating included asset, got:\n{err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -16,7 +16,7 @@
 //!    `check_mode = true` (streaming `BodyIr` drop); and releases all remaining in-flight `BodyIr`
 //!    memory (`BodyIrBudget::in_flight_bytes() == 0`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -116,6 +116,7 @@ pub struct FlimgBuildContext {
     pub opt_level: OptimizationLevel,
     pub target_triple: Option<String>,
     pub target_cpu: Option<String>,
+    pub target_attrs: Option<String>,
     pub debug: crate::debug_info::DebugOptions,
 }
 
@@ -127,6 +128,7 @@ impl Default for FlimgBuildContext {
             opt_level: OptimizationLevel::O0,
             target_triple: None,
             target_cpu: None,
+            target_attrs: None,
             debug: crate::debug_info::DebugOptions::default(),
         }
     }
@@ -145,8 +147,9 @@ impl FlimgBuildContext {
             build_mode,
             package_build_modes: options.package_build_modes.clone(),
             opt_level: options.opt_level,
-            target_triple: options.target_triple.clone(),
+            target_triple: options.effective_target_triple(),
             target_cpu: options.target_cpu.clone(),
+            target_attrs: options.target_attrs.clone(),
             debug: options.debug.clone(),
         }
     }
@@ -170,6 +173,7 @@ impl FlimgBuildContext {
             opt_level,
             target_triple: targets.effective_llvm_triple(),
             target_cpu: targets.target_cpu.clone(),
+            target_attrs: targets.effective_llvm_target_attrs(),
             debug: debug.clone(),
         }
     }
@@ -193,6 +197,7 @@ pub struct FcuBuildOptions {
     pub target_triple: Option<String>,
     pub target_spec: Option<FcuTargetSpec>,
     pub target_cpu: Option<String>,
+    pub target_attrs: Option<String>,
     pub build_mode: Option<String>,
     pub package_build_modes: BTreeMap<String, String>,
     pub entry_fn: Option<String>,
@@ -215,6 +220,7 @@ impl Default for FcuBuildOptions {
             target_triple: None,
             target_spec: None,
             target_cpu: None,
+            target_attrs: None,
             build_mode: None,
             package_build_modes: BTreeMap::new(),
             entry_fn: None,
@@ -229,6 +235,22 @@ impl Default for FcuBuildOptions {
 }
 
 impl FcuBuildOptions {
+    pub fn effective_target_triple(&self) -> Option<String> {
+        if let Some(ref triple) = self.target_triple {
+            return Some(triple.clone());
+        }
+        if let Some(ref spec) = self.target_spec {
+            let host = FcuTargetSpec::host();
+            if spec.arch != host.arch
+                || spec.os != host.os
+                || spec.pointer_bits != host.pointer_bits
+            {
+                return Some(spec.canonical_llvm_triple());
+            }
+        }
+        None
+    }
+
     fn resolved_target_spec(&self) -> FcuTargetSpec {
         if let Some(ref spec) = self.target_spec {
             spec.clone()
@@ -446,6 +468,35 @@ struct PreparedFcuSession {
     total_fast_hits: u64,
     error_count: usize,
     diagnostics: Vec<String>,
+    structured_diagnostics: Vec<FcuLspDiagnostic>,
+}
+
+/// Related diagnostic span extracted from FCU/frontend diagnostics for LSP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FcuLspRelated {
+    pub file: PathBuf,
+    pub lo: usize,
+    pub hi: usize,
+    pub message: String,
+}
+
+/// Structured diagnostic with exact file path and byte offsets extracted from `fcu_driver`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FcuLspDiagnostic {
+    pub file: Option<PathBuf>,
+    pub lo: usize,
+    pub hi: usize,
+    pub severity: u32,
+    pub code: Option<String>,
+    pub message: String,
+    pub related: Vec<FcuLspRelated>,
+}
+
+/// Complete silent FCU analysis result for `luna lsp`, preserving exact parity with `luna check`.
+pub struct FcuLspAnalysis {
+    pub snapshot: Option<FcuInspectSnapshot>,
+    pub diagnostics: Vec<FcuLspDiagnostic>,
+    pub ran_full_fcu: bool,
 }
 
 /// Live elaborated FCU snapshot retained for `luna inspect` and `luna query` operations.
@@ -498,6 +549,76 @@ pub fn prepare_fcu_inspect_snapshot(
     })
 }
 
+/// Run the exact `luna check` FCU pipeline (`macro_expander` -> `lex` -> `parse` -> `resolve` ->
+/// `ast_lowering` -> `fcu_elab` + `fcu_verify`) silently for `luna lsp`, capturing structured
+/// diagnostics at whichever stage emits them without writing to stdout/stderr.
+pub fn analyze_path_fcu_for_lsp(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+) -> Result<FcuLspAnalysis, String> {
+    let build_ctx = FlimgBuildContext::default();
+    let target = FcuTargetSpec::host();
+    match prepare_fcu_session_once(
+        entry, sysroot, cache_dir, jobs, false, false, None, &target, &build_ctx, false, false,
+        true,
+    ) {
+        Ok(sess) => {
+            let structured = sess.structured_diagnostics;
+            Ok(FcuLspAnalysis {
+                snapshot: Some(FcuInspectSnapshot {
+                    fcu: sess.fcu,
+                    exec: sess.exec,
+                    primary_fcu_id: sess.primary_fcu_id,
+                    primary_package: sess.primary_package,
+                    error_count: sess.error_count,
+                    diagnostics: sess.diagnostics,
+                }),
+                diagnostics: structured,
+                ran_full_fcu: true,
+            })
+        }
+        Err(SessionPrepError::CorruptFlimgCache) => {
+            match prepare_fcu_session_once(
+                entry, sysroot, cache_dir, jobs, false, false, None, &target, &build_ctx, false,
+                true, true,
+            ) {
+                Ok(sess) => {
+                    let structured = sess.structured_diagnostics;
+                    Ok(FcuLspAnalysis {
+                        snapshot: Some(FcuInspectSnapshot {
+                            fcu: sess.fcu,
+                            exec: sess.exec,
+                            primary_fcu_id: sess.primary_fcu_id,
+                            primary_package: sess.primary_package,
+                            error_count: sess.error_count,
+                            diagnostics: sess.diagnostics,
+                        }),
+                        diagnostics: structured,
+                        ran_full_fcu: true,
+                    })
+                }
+                Err(SessionPrepError::FrontendDiagnostics(diags)) => Ok(FcuLspAnalysis {
+                    snapshot: None,
+                    diagnostics: diags,
+                    ran_full_fcu: false,
+                }),
+                Err(SessionPrepError::CorruptFlimgCache) => {
+                    Err("persistent .flimg cache corruption after eviction".to_string())
+                }
+                Err(SessionPrepError::Fatal(msg)) => Err(msg),
+            }
+        }
+        Err(SessionPrepError::FrontendDiagnostics(diags)) => Ok(FcuLspAnalysis {
+            snapshot: None,
+            diagnostics: diags,
+            ran_full_fcu: false,
+        }),
+        Err(SessionPrepError::Fatal(msg)) => Err(msg),
+    }
+}
+
 /// Invoke a top-level `comptime fn` (or evaluate a top-level `const`) named `entry_name`
 /// on the pure-FCU `ComptimeVm`, returning a formatted result line for `luna comptime`.
 pub fn invoke_comptime_entry_fcu(
@@ -507,18 +628,31 @@ pub fn invoke_comptime_entry_fcu(
     jobs: usize,
     entry_name: &str,
 ) -> Result<String, String> {
-    let build_ctx = FlimgBuildContext::default();
-    let sess = prepare_fcu_session(
+    invoke_comptime_entry_fcu_with_options(
         entry,
         sysroot,
         cache_dir,
         jobs,
-        true,
-        false,
+        entry_name,
         None,
-        &FcuTargetSpec::host(),
-        &build_ctx,
-        false,
+        &FlimgBuildContext::default(),
+    )
+}
+
+/// Invoke a top-level `comptime fn` (or evaluate a top-level `const`) with explicit target and build context.
+pub fn invoke_comptime_entry_fcu_with_options(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    entry_name: &str,
+    target: Option<&FcuTargetSpec>,
+    build_ctx: &FlimgBuildContext,
+) -> Result<String, String> {
+    let default_target = FcuTargetSpec::host();
+    let eff_target = target.unwrap_or(&default_target);
+    let sess = prepare_fcu_session(
+        entry, sysroot, cache_dir, jobs, true, false, None, eff_target, build_ctx, false,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -733,6 +867,7 @@ pub fn check_path_fcu_with_context(
 
 enum SessionPrepError {
     CorruptFlimgCache,
+    FrontendDiagnostics(Vec<FcuLspDiagnostic>),
     Fatal(String),
 }
 
@@ -767,6 +902,7 @@ fn prepare_fcu_session(
         build_ctx,
         debug_sources,
         false,
+        false,
     ) {
         Ok(sess) => Ok(sess),
         Err(SessionPrepError::CorruptFlimgCache) => {
@@ -784,13 +920,20 @@ fn prepare_fcu_session(
                 build_ctx,
                 debug_sources,
                 true,
+                false,
             )
             .map_err(|e| match e {
                 SessionPrepError::CorruptFlimgCache => {
                     "persistent .flimg cache corruption after eviction".to_string()
                 }
+                SessionPrepError::FrontendDiagnostics(_) => {
+                    "frontend diagnostics failed".to_string()
+                }
                 SessionPrepError::Fatal(msg) => msg,
             })
+        }
+        Err(SessionPrepError::FrontendDiagnostics(_)) => {
+            Err("frontend diagnostics failed".to_string())
         }
         Err(SessionPrepError::Fatal(msg)) => Err(msg),
     }
@@ -809,6 +952,7 @@ fn prepare_fcu_session_once(
     build_ctx: &FlimgBuildContext,
     debug_sources: bool,
     verify_all_flimg_chunks: bool,
+    silent_diagnostics: bool,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
@@ -881,7 +1025,7 @@ fn prepare_fcu_session_once(
     }
     // Propagate cache misses across `graph.dependencies` (including mutual sysroot edges)
     // so no mounted `.flimg` ever precedes an uncached dependency in `Fcu` ingestion.
-    let res_id_to_idx: std::collections::HashMap<u32, usize> = graph
+    let res_id_to_idx: BTreeMap<u32, usize> = graph
         .packages
         .iter()
         .enumerate()
@@ -946,7 +1090,11 @@ fn prepare_fcu_session_once(
         rustc_span::source_map::SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
     // Reserve BytePos(0)..BytePos(1) so zero-width spans at byte 0 never collide with DUMMY_SP.
     let _ = source_map.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-    let diag_ctx = diagnostic::DiagnosticContext::new(&source_map);
+    let diag_ctx = if silent_diagnostics {
+        diagnostic::DiagnosticContext::new_silent(&source_map)
+    } else {
+        diagnostic::DiagnosticContext::new(&source_map)
+    };
 
     let parse_start_idx = if warm_resolve_hit { primary_idx } else { 0 };
     let mut vfs_inputs: Vec<(u32, vfs::Vfs)> =
@@ -1014,7 +1162,7 @@ fn prepare_fcu_session_once(
             let _ =
                 local_sm.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
             let local_sf = local_sm.new_source_file(item.file_name.clone(), item.src.to_string());
-            let local_diag = diagnostic::DiagnosticContext::new(&local_sm);
+            let local_diag = diagnostic::DiagnosticContext::new_silent(&local_sm);
             let mut budget = macro_expander::MacroBudget::default();
             let Ok((expanded, lex_errors)) =
                 macro_expander::expand_source_file(&local_sm, &local_sf, &mut budget)
@@ -1055,16 +1203,29 @@ fn prepare_fcu_session_once(
                 .clone();
             let mut budget = macro_expander::MacroBudget::default();
             let (expanded, lex_errors) =
-                macro_expander::expand_source_file(&source_map, &sf, &mut budget).map_err(
-                    |err| {
+                match macro_expander::expand_source_file(&source_map, &sf, &mut budget) {
+                    Ok(ok) => ok,
+                    Err(err) => {
                         err.emit(&diag_ctx, sf.start_pos);
-                        crate::diagnostic_render::failure_summary(&diag_ctx, "macro expansion")
-                    },
-                )?;
+                        if silent_diagnostics {
+                            return Err(SessionPrepError::FrontendDiagnostics(
+                                extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+                            ));
+                        }
+                        return Err(SessionPrepError::Fatal(
+                            crate::diagnostic_render::failure_summary(&diag_ctx, "macro expansion"),
+                        ));
+                    }
+                };
             for err in &lex_errors {
                 err.emit(&diag_ctx, sf.start_pos);
             }
             if diag_ctx.has_errors() {
+                if silent_diagnostics {
+                    return Err(SessionPrepError::FrontendDiagnostics(
+                        extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+                    ));
+                }
                 return Err(SessionPrepError::Fatal(
                     crate::diagnostic_render::failure_summary(&diag_ctx, "lexing"),
                 ));
@@ -1077,6 +1238,11 @@ fn prepare_fcu_session_once(
             );
             parser.parse(&diag_ctx);
             if diag_ctx.has_errors() {
+                if silent_diagnostics {
+                    return Err(SessionPrepError::FrontendDiagnostics(
+                        extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+                    ));
+                }
                 return Err(SessionPrepError::Fatal(
                     crate::diagnostic_render::failure_summary(&diag_ctx, "parsing"),
                 ));
@@ -1163,6 +1329,11 @@ fn prepare_fcu_session_once(
         error.emit(&diag_ctx, rustc_span::BytePos(0));
     }
     if diag_ctx.has_errors() {
+        if silent_diagnostics {
+            return Err(SessionPrepError::FrontendDiagnostics(
+                extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+            ));
+        }
         return Err(SessionPrepError::Fatal(
             crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution"),
         ));
@@ -1241,6 +1412,11 @@ fn prepare_fcu_session_once(
         }
 
         if diag_ctx.has_errors() {
+            if silent_diagnostics {
+                return Err(SessionPrepError::FrontendDiagnostics(
+                    extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+                ));
+            }
             return Err(SessionPrepError::Fatal(
                 crate::diagnostic_render::failure_summary(&diag_ctx, "HIR lowering"),
             ));
@@ -1565,6 +1741,11 @@ fn prepare_fcu_session_once(
         .iter()
         .map(|d| render_fcu_diagnostic(&fcu, &source_map, &diag_ctx, d))
         .collect();
+    let structured_diagnostics = if silent_diagnostics {
+        extract_structured_fcu_diagnostics(&fcu, &source_map, &sorted_diags)
+    } else {
+        Vec::new()
+    };
 
     Ok(PreparedFcuSession {
         fcu,
@@ -1590,6 +1771,7 @@ fn prepare_fcu_session_once(
         total_fast_hits,
         error_count,
         diagnostics,
+        structured_diagnostics,
     })
 }
 
@@ -1624,7 +1806,8 @@ pub fn build_path_fcu(
         &build_ctx,
         options.debug.enabled(),
     )?;
-    sess.fcu.cold_meta.link_target = options.target_triple.clone();
+    let effective_triple = options.effective_target_triple();
+    sess.fcu.cold_meta.link_target = effective_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -1694,8 +1877,7 @@ pub fn build_path_fcu(
 
     let t_cg = Instant::now();
     let effective_lto = if target_spec.is_wasm()
-        || options
-            .target_triple
+        || effective_triple
             .as_deref()
             .is_some_and(|t| t.contains("windows") || t.contains("mingw") || t.contains("msvc"))
     {
@@ -1712,11 +1894,14 @@ pub fn build_path_fcu(
         bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
-    if let Some(triple) = &options.target_triple {
+    if let Some(triple) = &effective_triple {
         cg_cfg.toolchain.target_triple = Some(triple.clone());
     }
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
+    if let Some(attrs) = &options.target_attrs {
+        cg_cfg.toolchain.target_attrs = Some(attrs.clone());
     }
     if effective_lto == LtoMode::ThinLto {
         cg_cfg.thinlto_cache_dir = Some(cache_dir.join("thinlto"));
@@ -1871,7 +2056,8 @@ pub fn emit_artifact_path_fcu(
         &build_ctx,
         options.debug.enabled(),
     )?;
-    sess.fcu.cold_meta.link_target = options.target_triple.clone();
+    let effective_triple = options.effective_target_triple();
+    sess.fcu.cold_meta.link_target = effective_triple.clone();
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
@@ -1886,11 +2072,14 @@ pub fn emit_artifact_path_fcu(
         bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
-    if let Some(triple) = &options.target_triple {
+    if let Some(triple) = &effective_triple {
         cg_cfg.toolchain.target_triple = Some(triple.clone());
     }
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
+    if let Some(attrs) = &options.target_attrs {
+        cg_cfg.toolchain.target_attrs = Some(attrs.clone());
     }
     crate::host::fcu_codegen::emit_single_module_artifact(&sess.fcu, &lowered.units, &cg_cfg, kind)
 }
@@ -1921,19 +2110,31 @@ pub fn dump_iir_path_fcu(
     cache_dir: &Path,
     jobs: usize,
 ) -> Result<String, String> {
-    let build_ctx = FlimgBuildContext::default();
-    let sess = prepare_fcu_session(
+    dump_iir_path_fcu_with_options(
         entry,
         sysroot,
         cache_dir,
         jobs,
-        true,
-        false,
         None,
-        &FcuTargetSpec::host(),
-        &build_ctx,
-        false,
+        &FlimgBuildContext::default(),
+    )
+}
+
+/// Dump lowered FCU `IirUnit`s for `entry` with explicit target and build context.
+pub fn dump_iir_path_fcu_with_options(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    target: Option<&FcuTargetSpec>,
+    build_ctx: &FlimgBuildContext,
+) -> Result<String, String> {
+    let default_target = FcuTargetSpec::host();
+    let eff_target = target.unwrap_or(&default_target);
+    let mut sess = prepare_fcu_session(
+        entry, sysroot, cache_dir, jobs, true, false, None, eff_target, build_ctx, false,
     )?;
+    sess.fcu.cold_meta.link_target = build_ctx.target_triple.clone();
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
@@ -1975,7 +2176,8 @@ pub fn test_path_fcu(
         &build_ctx,
         options.debug.enabled(),
     )?;
-    sess.fcu.cold_meta.link_target = options.target_triple.clone();
+    let effective_triple = options.effective_target_triple();
+    sess.fcu.cold_meta.link_target = effective_triple.clone();
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -2089,8 +2291,14 @@ pub fn test_path_fcu(
         verify_modules: options.verify_modules,
         ..FcuCodegenConfig::fast_test(options.jobs)
     };
+    if let Some(triple) = &effective_triple {
+        cg_cfg.toolchain.target_triple = Some(triple.clone());
+    }
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
+    if let Some(attrs) = &options.target_attrs {
+        cg_cfg.toolchain.target_attrs = Some(attrs.clone());
     }
     append_fcu_link_libs(&sess.fcu, &mut cg_cfg.extra_link_args);
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
@@ -2494,7 +2702,7 @@ fn lower_reachable_mono_units(
 ) -> Result<LoweredMonoBatch, String> {
     let mut pt = PerThread::new(fcu, ThreadId(0));
     let mut worklist = MonoWorklist::new();
-    let mut seed_decls: HashSet<DeclId> = HashSet::new();
+    let mut seed_decls: BTreeSet<DeclId> = BTreeSet::new();
     for &seed in seeds {
         worklist.enqueue_mono(&fcu.pool, seed);
         if mark_seeds_as_tests {
@@ -2504,9 +2712,9 @@ fn lower_reachable_mono_units(
 
     let mut units: Vec<IirUnit> = Vec::new();
     let mut synth_counter: u32 = 0;
-    let mut synthesized_drops: HashSet<(u64, RuntimeEnvShapeId)> = HashSet::new();
+    let mut synthesized_drops: BTreeSet<(u64, RuntimeEnvShapeId)> = BTreeSet::new();
     let mut drop_glue_count = 0usize;
-    let mut per_decl_mono_counts: HashMap<DeclId, usize> = HashMap::new();
+    let mut per_decl_mono_counts: BTreeMap<DeclId, usize> = BTreeMap::new();
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
     const MAX_MONO_PER_DECL: usize = 512;
 
@@ -4566,7 +4774,7 @@ fn discover_fcu_package_graph(
     )?;
 
     let mut packages: Vec<SourcePackage> = Vec::new();
-    let mut name_to_new_id: HashMap<String, u32> = HashMap::new();
+    let mut name_to_new_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut preludes: Vec<u32> = Vec::new();
 
     // 1. Add the 6 sysroot packages first in canonical layered order.
@@ -4634,7 +4842,7 @@ fn discover_fcu_package_graph(
             indegree.insert(id, d.len());
         }
         let mut ordered_old: Vec<u32> = Vec::with_capacity(old_to_pkg.len());
-        let mut visited: HashSet<u32> = HashSet::new();
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
         loop {
             let mut ready: Vec<(String, u32)> = indegree
                 .iter()
@@ -4676,9 +4884,11 @@ fn discover_fcu_package_graph(
             None
         };
 
-        let mut old_to_new: HashMap<u32, u32> = HashMap::new();
+        let mut old_to_new: BTreeMap<u32, u32> = BTreeMap::new();
         for old_id in ordered_old {
-            let mut pkg = old_to_pkg.remove(&old_id).unwrap();
+            let Some(mut pkg) = old_to_pkg.remove(&old_id) else {
+                continue;
+            };
             if let Some(&existing_sys) = name_to_new_id.get(&pkg.name) {
                 old_to_new.insert(old_id, existing_sys);
                 continue;
@@ -4921,6 +5131,12 @@ fn hash_build_context(
     } else {
         h.update(&[0u8]);
     }
+    if let Some(attrs) = &build_ctx.target_attrs {
+        h.update(&[1u8]);
+        hash_len_prefixed_bytes(h, attrs.as_bytes());
+    } else {
+        h.update(&[0u8]);
+    }
     h.update(&[opt_level_tag(build_ctx.opt_level)]);
     h.update(&[
         debug_level_tag(build_ctx.debug.level),
@@ -4953,7 +5169,7 @@ fn compute_package_merkle_keys(
 ) -> Result<Vec<[u8; 32]>, String> {
     let n = graph.packages.len();
     let mut keys = vec![[0u8; 32]; n];
-    let res_id_to_idx: HashMap<u32, usize> = graph
+    let res_id_to_idx: BTreeMap<u32, usize> = graph
         .packages
         .iter()
         .enumerate()
@@ -5278,6 +5494,161 @@ fn fcu_span_to_rustc_span(
         rustc_span::BytePos(span.start),
         rustc_span::BytePos(span.end),
     ))
+}
+
+fn rustc_span_to_file_offsets(
+    source_map: &rustc_span::source_map::SourceMap,
+    span: rustc_span::Span,
+) -> Option<(PathBuf, usize, usize)> {
+    if span == rustc_span::DUMMY_SP {
+        return None;
+    }
+    let lo = span.lo().0;
+    let hi = span.hi().0;
+    for sf in source_map.files().iter() {
+        let Some(src) = sf.src.as_deref() else {
+            continue;
+        };
+        let sf_start = sf.start_pos.0;
+        let sf_end = sf_start.saturating_add(src.len() as u32);
+        if lo >= sf_start && lo <= sf_end {
+            let path = match &sf.name {
+                rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(p)) => p.clone(),
+                _ => continue,
+            };
+            let rel_lo = (lo - sf_start) as usize;
+            let rel_hi = (hi.clamp(lo, sf_end) - sf_start) as usize;
+            return Some((path, rel_lo, rel_hi));
+        }
+    }
+    None
+}
+
+fn extract_structured_frontend_diagnostics(
+    source_map: &rustc_span::source_map::SourceMap,
+    diag_ctx: &diagnostic::DiagnosticContext<'_>,
+) -> Vec<FcuLspDiagnostic> {
+    let mut out = Vec::new();
+    for d in diag_ctx.diagnostics().iter() {
+        let primary = d
+            .primary_span
+            .or_else(|| d.labels.first().map(|l| l.span))
+            .unwrap_or(rustc_span::DUMMY_SP);
+        let (file, lo, hi) = rustc_span_to_file_offsets(source_map, primary)
+            .map(|(p, l, h)| (Some(p), l, h))
+            .unwrap_or((None, 0, 0));
+        let severity = match d.level {
+            diagnostic::Level::Error => 1,
+            diagnostic::Level::Warning => 2,
+            diagnostic::Level::Note => 3,
+            diagnostic::Level::Help => 4,
+        };
+        let code_prefix = match d.level {
+            diagnostic::Level::Warning => "W",
+            _ => "E",
+        };
+        let mut message = d.message.clone();
+        for note in &d.notes {
+            message.push_str(&format!("\nnote: {note}"));
+        }
+        for help in &d.helps {
+            message.push_str(&format!("\nhelp: {help}"));
+        }
+        let mut related = Vec::new();
+        for lbl in &d.labels {
+            if lbl.span != primary
+                && let Some((lf, llo, lhi)) = rustc_span_to_file_offsets(source_map, lbl.span)
+            {
+                related.push(FcuLspRelated {
+                    file: lf,
+                    lo: llo,
+                    hi: lhi,
+                    message: lbl.message.clone(),
+                });
+            }
+        }
+        out.push(FcuLspDiagnostic {
+            file,
+            lo,
+            hi,
+            severity,
+            code: d.code.map(|c| format!("{code_prefix}{c:04}")),
+            message,
+            related,
+        });
+    }
+    out
+}
+
+fn extract_structured_fcu_diagnostics(
+    fcu: &Fcu,
+    source_map: &rustc_span::source_map::SourceMap,
+    sorted_diags: &[fcu::Diagnostic],
+) -> Vec<FcuLspDiagnostic> {
+    let mut out = Vec::with_capacity(sorted_diags.len());
+    for d in sorted_diags {
+        let severity = match d.severity {
+            fcu::Severity::Error => 1,
+            fcu::Severity::Warning => 2,
+            fcu::Severity::Note => 3,
+        };
+        let code_prefix = match d.severity {
+            fcu::Severity::Warning => "W",
+            _ => "E",
+        };
+        let primary = fcu_span_to_rustc_span(source_map, d.span)
+            .and_then(|sp| rustc_span_to_file_offsets(source_map, sp));
+        let (file, lo, hi) = if let Some((p, l, h)) = primary {
+            (Some(p), l, h)
+        } else {
+            let resolved_decl = if d.unit.kind == fcu::AnalUnitKind::OpenInstance {
+                fcu.open_instances
+                    .key(fcu::OpenInstanceId(d.unit.id))
+                    .map(|k| k.owner)
+                    .unwrap_or(DeclId(d.unit.id))
+            } else {
+                DeclId(d.unit.id)
+            };
+            let fallback_file = fcu
+                .cold_meta
+                .reflection_span(resolved_decl)
+                .and_then(|(_, sp)| fcu.cold_meta.lookup_file_and_line(sp.start))
+                .or_else(|| {
+                    fcu.decls
+                        .cold_diag
+                        .get(resolved_decl.0)
+                        .and_then(|cd| fcu.cold_meta.lookup_file_and_line(cd.span.start))
+                })
+                .map(|(f, _)| PathBuf::from(f));
+            (fallback_file, 0, 0)
+        };
+        let mut message = d.message.clone();
+        let mut related = Vec::new();
+        for note in &d.notes {
+            if let Some(sp) = fcu_span_to_rustc_span(source_map, note.span)
+                && let Some((nf, nlo, nhi)) = rustc_span_to_file_offsets(source_map, sp)
+            {
+                related.push(FcuLspRelated {
+                    file: nf,
+                    lo: nlo,
+                    hi: nhi,
+                    message: note.message.clone(),
+                });
+            } else {
+                message.push_str(&format!("\nnote: {}", note.message));
+            }
+        }
+        out.push(FcuLspDiagnostic {
+            file,
+            lo,
+            hi,
+            severity,
+            code: d.code.map(|c| format!("{code_prefix}{c:04}")),
+            message,
+            related,
+        });
+    }
+    out
 }
 
 fn render_fcu_diagnostic(

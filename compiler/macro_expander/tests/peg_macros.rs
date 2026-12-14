@@ -4,7 +4,7 @@ use macro_expander::peg::{
     ParsedPegNode, ParsedPegTree, PegArgValue, PegExpr, PegParamShape, PegRule,
     parse_and_validate_peg_grammar_str,
 };
-use macro_expander::provenance::{ExpansionKind, MacroToken, TokenSpacing};
+use macro_expander::provenance::{MacroToken, TokenSpacing};
 use macro_expander::registry::{
     AstNodeKind, ExpansionContext, MacroDescriptor, MacroExecutor, MacroId, MacroInputMode,
     MacroRegistry, MacroVisibility,
@@ -28,28 +28,6 @@ fn expand_builtins(src: &str) -> Result<ExpandedFile, MacroError> {
         "unexpected lex errors: {lex_errors:?}"
     );
     Ok(expanded)
-}
-
-fn parse_expanded_clean(expanded: &ExpandedFile) {
-    let src = expanded
-        .source_text
-        .as_deref()
-        .expect("expected materialized source text");
-    let sm = SourceMap::new(FilePathMapping::empty());
-    let sf = sm.new_source_file(FileName::Custom("expanded_peg.fl".into()), src.to_string());
-    let (tokens, symbols, lex_errs) = lex::lex(src, sf.start_pos);
-    assert!(
-        lex_errs.is_empty(),
-        "lex errors on lowered output `{src}`: {lex_errs:?}"
-    );
-    let diag_ctx = DiagnosticContext::new(&sm);
-    let mut parser = Parser::new(&sm, tokens, symbols, sf.start_pos);
-    assert!(
-        parser.parse(&diag_ctx),
-        "parse failed on lowered output:\n{src}"
-    );
-    let ast = parser.finalize();
-    ast.validate_structure().expect("valid lowered AST");
 }
 
 fn expand_with_ctx(
@@ -198,7 +176,9 @@ fn register_peg_macro(
 }
 
 #[test]
-fn define_macro2_lowers_official_and_multi_rule_forms_and_roundtrips() {
+fn define_macro2_is_not_a_compiler_hardcoded_builtin_and_peg_grammar_roundtrips() {
+    // GAP-01-27: `@define_macro2` is no longer a compiler-hardcoded built-in special-case;
+    // Mode 2 macros are declared with the general `^attrs.macros.peg(...)` attribute.
     let refs = scan_referenced_macro_roots(
         r#"
         @use meta.macros.*;
@@ -208,7 +188,7 @@ fn define_macro2_lowers_official_and_multi_rule_forms_and_roundtrips() {
         };
         "#,
     );
-    assert!(!refs.has_non_builtin_macros);
+    assert!(refs.has_non_builtin_macros);
 
     let refs_qual = scan_referenced_macro_roots(
         r#"
@@ -218,57 +198,43 @@ fn define_macro2_lowers_official_and_multi_rule_forms_and_roundtrips() {
         }
         "#,
     );
-    assert!(!refs_qual.has_non_builtin_macros);
+    assert!(refs_qual.has_non_builtin_macros);
 
-    let src = r#"
-@use meta.macros.*;
+    let reg = MacroRegistry::with_builtins();
+    assert!(
+        reg.lookup_path(&["meta".into(), "macros".into(), "define_macro2".into()])
+            .is_none(),
+        "compiler registry must not hardcode meta.macros.define_macro2"
+    );
 
-const statements = @define_macro2 {
-    Entry -> FlurryExtendedStatement*;
+    let err_import = expand_builtins(
+        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+    )
+    .unwrap_err();
+    assert_eq!(err_import.kind, MacroErrorKind::InvalidMacroImport);
 
-    fn(body: Repetition<meta.ast.FlurryExtendedStatement>) -> TokenBuffer {
-        {{ $body }}
-    }
-}
+    let err_qual = expand_builtins(
+        r#"const m = @meta.macros.define_macro2 { Entry -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+    )
+    .unwrap_err();
+    assert_eq!(err_qual.kind, MacroErrorKind::UndefinedMacro);
+    assert_eq!(err_qual.kind.error_code(), 3008);
 
-pub const dsl = @meta.macros.define_macro2 {
-    Entry -> Step+;
-    Step -> ("inc" ~ FlurryIdent ~ ";") | ("set" ~ FlurryIdent ~ "=" ~ FlurryExpr ~ .semi);
-
-    fn(tree: PegNode) -> TokenBuffer {
-        tree.to_tokens()
-    }
-};
-
-private const opt_expr = @define_macro2 {
-    Entry -> (&"val" ~ "val" ~ FlurryExpr) | (!"val" ~ FlurryIdent);
-
-    fn(node: meta.ast.PegNode) -> meta.ast.TokenBuffer {
-        node.to_tokens()
-    }
+    // General attribute-based Mode 2 declaration passes through macro expansion untouched and parses cleanly.
+    let attr_src = r#"
+^attrs.macros.peg("Entry -> FlurryExtendedStatement*;")
+pub comptime fn statements(body: meta.ast.Repetition<meta.ast.FlurryExtendedStatement>) -> meta.ast.TokenBuffer {
+    {{ $body }}
 }
 "#;
-    let expanded = expand_builtins(src).expect("valid @define_macro2 forms");
-    assert!(expanded.expanded);
-    let out = expanded.source_text.as_deref().unwrap();
-    assert!(out.contains("attrs.macros.peg("), "{out}");
-    assert!(out.contains("comptime fn statements"), "{out}");
-    assert!(out.contains("pub comptime fn dsl"), "{out}");
-    assert!(out.contains("private comptime fn opt_expr"), "{out}");
-    assert!(
-        out.contains("meta.ast.Repetition<meta.ast.FlurryExtendedStatement>"),
-        "{out}"
-    );
-    assert!(out.contains("tree: meta.ast.PegNode"), "{out}");
-    assert!(!out.contains("meta.ast.meta"), "{out}");
-    assert!(
-        expanded
-            .provenance
-            .records()
-            .iter()
-            .all(|r| r.kind == ExpansionKind::ConstructionPeg)
-    );
-    parse_expanded_clean(&expanded);
+    let expanded = expand_builtins(attr_src).expect("attribute-based Mode 2 macro expands cleanly");
+    assert!(!expanded.expanded);
+    let sm = SourceMap::new(FilePathMapping::empty());
+    let _sf = sm.new_source_file(FileName::Custom("mode2_attr.fl".into()), attr_src.into());
+    let diag = DiagnosticContext::new_silent(&sm);
+    let mut parser = Parser::new(&sm, expanded.tokens, expanded.symbols, expanded.start_pos);
+    assert!(parser.parse(&diag) && !diag.has_errors());
+    parser.finalize().validate_structure().expect("valid AST");
 
     // Canonical grammar round-trips cleanly through `to_source`.
     let g = parse_and_validate_peg_grammar_str(
@@ -288,39 +254,31 @@ private const opt_expr = @define_macro2 {
 }
 
 #[test]
-fn define_macro2_static_validator_rejects_invalid_and_left_recursive_grammars() {
-    let bad_defs = [
+fn peg_static_validator_rejects_invalid_and_left_recursive_grammars_and_enforces_depth_limit() {
+    let bad_grammars = [
         // Missing Entry
-        r#"@use meta.macros.*; const m = @define_macro2 { Step -> FlurryIdent; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Step -> FlurryIdent;"#,
         // Duplicate rule
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> "a"; Entry -> "b"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> "a"; Entry -> "b";"#,
         // Collides with built-in Flurry AST nonterminal
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> FlurryExpr; FlurryExpr -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> FlurryExpr; FlurryExpr -> "x";"#,
         // Undefined rule ref
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> Missing; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> Missing;"#,
         // Direct left recursion
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> Entry | "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> Entry | "x";"#,
         // Indirect left recursion
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> A; A -> B; B -> Entry | "z"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> A; A -> B; B -> Entry | "z";"#,
         // Nullable-prefixed left recursion (`Opt` is optional)
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> Opt ~ Entry | "z"; Opt -> "a"?; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> Opt ~ Entry | "z"; Opt -> "a"?;"#,
         // ZeroOrMore-prefixed left recursion
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> "a"* ~ Entry | "z"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> "a"* ~ Entry | "z";"#,
         // Empty string literal matcher
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> ""; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
+        r#"Entry -> "";"#,
         // Unknown token kind symbol
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> .nonexistent_tok; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
-        // Zero parameters in handler
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> "x"; fn() -> TokenBuffer { {{ 1 }} } };"#,
-        // Two parameters in handler
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> "x"; fn(a: PegNode, b: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
-        // Variadic `...` in @define_macro2
-        r#"@use meta.macros.*; const m = @define_macro2 { Entry -> FlurryExpr*; fn(...a: Repetition<FlurryExpr>) -> TokenBuffer { {{ 1 }} } };"#,
-        // Bare `@define_macro2` outside `const`
-        r#"@use meta.macros.*; const X = 1; @define_macro2 { Entry -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } }"#,
+        r#"Entry -> .nonexistent_tok;"#,
     ];
-    for (idx, src) in bad_defs.iter().enumerate() {
-        let err = expand_builtins(src).unwrap_err();
+    for (idx, grammar_src) in bad_grammars.iter().enumerate() {
+        let err = parse_and_validate_peg_grammar_str(grammar_src).unwrap_err();
         assert_eq!(
             err.kind,
             MacroErrorKind::PegGrammarError,
@@ -328,21 +286,6 @@ fn define_macro2_static_validator_rejects_invalid_and_left_recursive_grammars() 
         );
         assert_eq!(err.kind.error_code(), 3013);
     }
-
-    // Without `@use meta.macros.*`
-    let err_no_import = expand_builtins(
-        r#"const m = @define_macro2 { Entry -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } };"#,
-    )
-    .unwrap_err();
-    assert_eq!(err_no_import.kind, MacroErrorKind::UndefinedMacro);
-
-    // Wrong delimiter on `@define_macro2`
-    let err_delim = expand_builtins(
-        r#"@use meta.macros.*; const m = @define_macro2 ( Entry -> "x"; fn(n: PegNode) -> TokenBuffer { {{ 1 }} } );"#,
-    )
-    .unwrap_err();
-    assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 3011);
 
     // Guarded recursion (`"(" ~ Entry ~ ")"` and `"+"+ ~ Entry`) MUST be allowed!
     assert!(
@@ -353,6 +296,32 @@ fn define_macro2_static_validator_rejects_invalid_and_left_recursive_grammars() 
         )
         .is_ok()
     );
+
+    // ROB-01-02: Deep non-left-recursive nesting triggers DepthExceeded instead of stack overflow.
+    let mut reg = MacroRegistry::with_builtins();
+    register_peg_macro(
+        &mut reg,
+        99,
+        "nest",
+        r#"Entry -> "(" ~ Entry ~ ")" | "x";"#,
+        PegParamShape::PegNode,
+    );
+    let nesting = macro_expander::peg::MAX_PEG_DEPTH + 10;
+    let deep_input = format!(
+        "@scripts.nest {{ {}x{} }}",
+        "(".repeat(nesting),
+        ")".repeat(nesting)
+    );
+    let mut exec = RecordingPegExecutor::default();
+    let mut ctx = ExpansionContext {
+        current_package: 0,
+        current_module_path: vec![],
+        registry: &reg,
+        executor: Some(&mut exec),
+    };
+    let mut budget = MacroBudget::default();
+    let err = expand_with_ctx(&deep_input, &mut ctx, &mut budget).unwrap_err();
+    assert_eq!(err.kind, MacroErrorKind::DepthExceeded);
 }
 
 #[test]

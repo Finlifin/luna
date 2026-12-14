@@ -228,7 +228,18 @@ fn quote_expression_pattern_and_macro_starts_remain_distinct() {
     for source in ["'(value)", "' (value)", "'[a](value)", "'<value>", "'T"] {
         assert_eq!(tokens(source)[0], (TokenKind::Quote, "'"), "{source:?}");
     }
-    assert_literal("'{ nested { body } }", TokenKind::MacroContent);
+    // GAP-01-05: Deprecated `'{ ... }` macro content is retired with a migration error,
+    // while `'{'` remains a valid single character literal.
+    assert_literal("'{'", TokenKind::Char);
+    let (_, _, errors) = lex::lex("'{ nested { body } }", BytePos(0));
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            LexError::DeprecatedMacroContent { message, .. }
+                if message.contains("@path { ... }") && message.contains("{{ ... }}")
+        )),
+        "expected DeprecatedMacroContent error for retired `'{{ ... }}` syntax, got: {errors:?}"
+    );
     assert_eq!(
         tokens("'a"),
         [(TokenKind::Quote, "'"), (TokenKind::Id, "a")]

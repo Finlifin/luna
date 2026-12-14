@@ -3,7 +3,7 @@
 //! Designed in the spirit of Zig's `zls`: fast, deterministic, early-resolution and
 //! HIR-driven navigation without running full elaboration or comptime evaluation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -682,15 +682,15 @@ pub struct IndexBuilder<'a> {
     module_tree: &'a resolve::ModuleTree,
     index: SymbolIndex,
     /// Maps `(pkg_id, OwnerId)` -> `DefId` across all lowered packages.
-    owner_defs: HashMap<(u32, OwnerId), DefId>,
+    owner_defs: BTreeMap<(u32, OwnerId), DefId>,
     /// Maps normalized file path -> file-level `resolve::ScopeId`.
-    path_to_scope: HashMap<PathBuf, resolve::ScopeId>,
+    path_to_scope: BTreeMap<PathBuf, resolve::ScopeId>,
     /// Maps `DefId` -> owned `resolve::ScopeId` (for modules, packages, ADTs, traits, etc.).
-    def_to_scope: HashMap<DefId, resolve::ScopeId>,
+    def_to_scope: BTreeMap<DefId, resolve::ScopeId>,
     /// Tracks children registered under a parent symbol to avoid duplicates.
-    seen_children: HashSet<(SymbolKey, SymbolKey)>,
+    seen_children: BTreeSet<(SymbolKey, SymbolKey)>,
     /// Maps `(pkg_id, ImplOwnerId)` -> self nominal `DefId` when `impl` targets a nominal type.
-    impl_self_nominal: HashMap<(u32, OwnerId), DefId>,
+    impl_self_nominal: BTreeMap<(u32, OwnerId), DefId>,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -703,7 +703,7 @@ impl<'a> IndexBuilder<'a> {
         module_tree: &'a resolve::ModuleTree,
         base: Option<Arc<SymbolIndex>>,
     ) -> Self {
-        let mut def_to_scope = HashMap::new();
+        let mut def_to_scope = BTreeMap::new();
         for scope in module_tree.scope_tree.iter() {
             if scope.owner_def.is_valid() {
                 def_to_scope.entry(scope.owner_def).or_insert(scope.id);
@@ -716,11 +716,11 @@ impl<'a> IndexBuilder<'a> {
                 base,
                 ..SymbolIndex::default()
             },
-            owner_defs: HashMap::new(),
-            path_to_scope: HashMap::new(),
+            owner_defs: BTreeMap::new(),
+            path_to_scope: BTreeMap::new(),
             def_to_scope,
-            seen_children: HashSet::new(),
-            impl_self_nominal: HashMap::new(),
+            seen_children: BTreeSet::new(),
+            impl_self_nominal: BTreeMap::new(),
         }
     }
 
@@ -776,7 +776,7 @@ impl<'a> IndexBuilder<'a> {
             roots.dedup();
         }
         for members in self.index.nominal_members.values_mut() {
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
             members.retain(|m| seen.insert((m.name.clone(), m.key)));
         }
 
@@ -1151,7 +1151,7 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn index_package_hierarchy_and_impls(&mut self, pkg: &LoweredPackageInput<'_, '_>) {
-        let mut child_owners: HashSet<OwnerId> = HashSet::new();
+        let mut child_owners: BTreeSet<OwnerId> = BTreeSet::new();
 
         for (owner_id, owner_info) in pkg.hir_pkg.owners() {
             let item = owner_info.node.expect_item();
@@ -1335,7 +1335,7 @@ impl<'a> IndexBuilder<'a> {
 
     fn index_package_bodies_and_refs(&mut self, pkg: &LoweredPackageInput<'_, '_>) {
         // Build reverse map from child_owner -> enclosing nominal `DefId` (for `self` resolution!).
-        let mut owner_enclosing_nominal: HashMap<OwnerId, DefId> = HashMap::new();
+        let mut owner_enclosing_nominal: BTreeMap<OwnerId, DefId> = BTreeMap::new();
         for (owner_id, owner_info) in pkg.hir_pkg.owners() {
             let item = owner_info.node.expect_item();
             match &item.kind {
@@ -2887,7 +2887,7 @@ impl<'a> IndexBuilder<'a> {
             let Some(&file_scope) = self.module_tree.file_scopes.get(combined_file_id) else {
                 continue;
             };
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
             let mut entries = Vec::new();
             for ancestor in self.module_tree.scope_tree.ancestors(file_scope) {
                 for (name, binding) in ancestor.items.declarations() {
@@ -3047,7 +3047,7 @@ impl<'a> IndexBuilder<'a> {
         orig_name: Symbol,
         visible_name: &str,
         requester: resolve::ScopeId,
-        seen: &mut HashSet<String>,
+        seen: &mut BTreeSet<String>,
         entries: &mut Vec<(String, SymbolKey)>,
     ) {
         let Some(src) = self.module_tree.scope_tree.get(src_scope) else {
@@ -3692,14 +3692,14 @@ pub fn lexical_fallback_symbols(file: &Path, src: &str) -> Vec<SymbolInfo> {
 
 /// Scan tokens before `cursor_offset` to infer local variable type names even in broken buffers!
 /// Handles `let x: Type`, `var x: *Type`, `fn foo(x: Type)`, `let x = Type { ... }`, `let x = Type(...)`.
-pub fn lexical_local_types_before(src: &str, cursor_offset: usize) -> HashMap<String, String> {
+pub fn lexical_local_types_before(src: &str, cursor_offset: usize) -> BTreeMap<String, String> {
     let clamped = cursor_offset.min(src.len());
     let (tokens, _, _) = lex::lex(&src[..clamped], BytePos(0));
     let sig: Vec<Token> = tokens
         .into_iter()
         .filter(|t| !matches!(t.kind, TokenKind::Sof | TokenKind::Eof | TokenKind::Comment))
         .collect();
-    let mut map = HashMap::new();
+    let mut map = BTreeMap::new();
     for idx in 0..sig.len() {
         let tok = sig[idx];
         if tok.kind != TokenKind::Id && tok.kind != TokenKind::SelfLower {
@@ -3832,9 +3832,7 @@ fn classify_token(
 ) -> Option<(u32, u32)> {
     match tok.kind {
         TokenKind::Comment => Some((semantic_token_type::COMMENT, 0)),
-        TokenKind::Str | TokenKind::Char | TokenKind::MacroContent => {
-            Some((semantic_token_type::STRING, 0))
-        }
+        TokenKind::Str | TokenKind::Char => Some((semantic_token_type::STRING, 0)),
         TokenKind::Int
         | TokenKind::IntBin
         | TokenKind::IntOct

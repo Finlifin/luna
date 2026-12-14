@@ -113,6 +113,24 @@ impl TargetOptions {
         None
     }
 
+    pub fn effective_llvm_target_attrs(&self) -> Option<String> {
+        if self.target_features.is_empty() {
+            return None;
+        }
+        let attrs: Vec<String> = self
+            .target_features
+            .iter()
+            .map(|(feat, enabled)| {
+                if *enabled {
+                    format!("+{feat}")
+                } else {
+                    format!("-{feat}")
+                }
+            })
+            .collect();
+        Some(attrs.join(","))
+    }
+
     pub fn package_identity(value: &str) -> Result<String, String> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -128,6 +146,12 @@ impl TargetOptions {
         os: String,
         bits: &str,
     ) -> Result<(), String> {
+        if arch.trim().is_empty() {
+            return Err("build target architecture must not be empty".into());
+        }
+        if os.trim().is_empty() {
+            return Err("build target OS must not be empty".into());
+        }
         let width: u32 = bits
             .parse()
             .map_err(|_| format!("invalid pointer width '{bits}'"))?;
@@ -137,6 +161,7 @@ impl TargetOptions {
         if let Some(pkg) = owner {
             self.package_targets.insert(pkg, (arch, os, width));
         } else {
+            self.target_triple = None;
             self.target_arch = Some(arch);
             self.target_os = Some(os);
             self.target_pointer_bits = Some(width);
@@ -167,7 +192,23 @@ impl TargetOptions {
 
     pub fn parse_feature_spec(spec: &str) -> Result<(String, bool), String> {
         let trimmed = spec.trim();
-        if let Some(rest) = trimmed.strip_prefix('+')
+        if let Some((raw_name, raw_val)) = trimmed.split_once('=') {
+            let name = raw_name.trim();
+            let val = raw_val.trim();
+            if name.is_empty() {
+                return Err("build feature name must not be empty".into());
+            }
+            let enabled = match val {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid build feature value '{val}' for '{name}'; expected true or false"
+                    ));
+                }
+            };
+            Ok((name.to_owned(), enabled))
+        } else if let Some(rest) = trimmed.strip_prefix('+')
             && !rest.is_empty()
         {
             Ok((rest.to_owned(), true))
@@ -184,5 +225,58 @@ impl TargetOptions {
 
     pub fn validate_stage(&self, _emit: Emit) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_target_drives_effective_llvm_triple_and_overrides_prior_triple() {
+        let mut opts = TargetOptions::default();
+        opts.set_target_triple("x86_64-pc-windows-gnu".into())
+            .unwrap();
+        assert_eq!(
+            opts.effective_llvm_triple().as_deref(),
+            Some("x86_64-pc-windows-gnu")
+        );
+
+        opts.set_target(None, "aarch64".into(), "linux".into(), "64")
+            .unwrap();
+        assert_eq!(
+            opts.effective_llvm_triple().as_deref(),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        let spec = opts.effective_fcu_target();
+        assert_eq!(spec.arch, "aarch64");
+        assert_eq!(spec.os, "linux");
+        assert_eq!(spec.pointer_bits, 64);
+
+        opts.set_target(None, "wasm32".into(), "wasi".into(), "32")
+            .unwrap();
+        assert_eq!(
+            opts.effective_llvm_triple().as_deref(),
+            Some("wasm32-wasip1")
+        );
+    }
+
+    #[test]
+    fn parse_feature_spec_supports_equals_and_sign_forms() {
+        let mut opts = TargetOptions::default();
+        opts.add_feature(None, "avx2=true").unwrap();
+        opts.add_feature(None, "fma=false").unwrap();
+        opts.add_feature(None, "+sse4.2").unwrap();
+        opts.add_feature(None, "-bmi1").unwrap();
+        assert_eq!(
+            opts.effective_llvm_target_attrs().as_deref(),
+            Some("+avx2,-bmi1,-fma,+sse4.2")
+        );
+        assert!(opts.add_feature(None, "avx2=maybe").is_err());
+        assert!(opts.add_feature(None, "=true").is_err());
+        assert!(
+            opts.set_target(None, "".into(), "linux".into(), "64")
+                .is_err()
+        );
     }
 }

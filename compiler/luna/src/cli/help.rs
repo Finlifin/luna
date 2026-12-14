@@ -1,7 +1,7 @@
 //! Command-scoped help for the public CLI.
 pub const USAGE: &str = "Usage: luna <command> [options]\n       luna help [command]";
 
-pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  outline     Render public API declarations for a file, module, or package\n  query       Query symbols, definitions, references, impls, or inferred types\n  inspect     Inspect elaborated items or FCU verification/resource summaries\n  expand      Show macro-expanded Flurry code and provenance\n  explain     Explain a Flurry diagnostic code (e.g. E6001) or list codes\n  eval        Evaluate a comptime/runtime expression or inspect type layout\n  refactor    Perform semantic refactoring (e.g. cross-file rename)\n  demangle    Decode FL3 symbols from arguments or stdin\n  symbolize   Resolve a linked ELF address or Flurry path\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax and HIR)\n  mcp         Serve the Model Context Protocol (MCP) over stdio\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, IIR, LLVM, or assembly (supports --item filtering)\n  comptime    Invoke a comptime function\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
+pub const HELP: &str = "Luna — Flurry compiler and package manager\n\nUsage: luna <command> [options]\n\nCommands:\n  check       Type-check a source, package, or workspace without emitting a dump\n  build       Build a host executable (or --emit object|bitcode)\n  run         Compile and execute a binary target or source file\n  test        Run tests (--engine native|reference; default native)\n  init        Initialize a Flurry package or umbrella in an existing directory\n  new         Create a new Flurry package or umbrella directory\n  add         Add a dependency to package.fl\n  tree        Display the resolved package dependency tree\n  lock        Generate or verify luna.lock\n  metadata    Output resolved package and workspace metadata (JSON or text)\n  outline     Render public API declarations for a file, module, or package\n  query       Query symbols, definitions, references, impls, or inferred types\n  inspect     Inspect elaborated items or FCU verification/resource summaries\n  expand      Show macro-expanded Flurry code and provenance\n  explain     Explain a Flurry diagnostic code (e.g. E6001) or list codes\n  eval        Evaluate a comptime/runtime expression or inspect type layout\n  refactor    Perform semantic refactoring (e.g. cross-file rename)\n  demangle    Decode FL3 symbols from arguments or stdin\n  symbolize   Resolve a linked ELF address or Flurry path\n  fmt         Format Flurry source files or check formatting\n  lsp         Serve editor requests over stdio (syntax, HIR, and FCU semantic diagnostics)\n  mcp         Serve the Model Context Protocol (MCP) over stdio\n  clean       Remove cached package artifacts\n  dump        Emit AST, HIR, IIR, LLVM, or assembly (supports --item filtering)\n  comptime    Invoke a comptime function\n  help        Show command-specific help\n\nUse luna <command> --help for options and examples.\nSource-first invocations and --packages-v1/--packages-stream-v1 remain\ncompatibility entries; new automation should use subcommands.\n";
 
 const FRONTEND: &str = "
 Frontend & Agent options:
@@ -18,8 +18,9 @@ Frontend & Agent options:
   -j, --jobs <count>
   --dispatch-fuel <steps>
   --build-mode <mode>
+  --target <triple>
   --build-target <arch> <os> <bits>
-  --build-feature <name=true|false>
+  --build-feature <name=true|false|+name|-name>
   --target-cpu <cpu>
   --package-build-mode <identity=mode>
   --package-build-target <identity> <arch> <os> <bits>
@@ -27,7 +28,7 @@ Frontend & Agent options:
   --comptime-intrinsic <operation=selector> (repeatable)
 
 Use luna help bindings for compiler protocol binding overrides.
-Targets describe build context, not cross-compiling backend selection.
+--build-target and --target drive both comptime build.target and effective LLVM target triple/ABI selection.
 Paths need not be UTF-8. Use -- before a source path beginning with a dash.
 ";
 

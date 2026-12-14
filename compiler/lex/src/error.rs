@@ -4,15 +4,25 @@ use std::fmt;
 
 /// Global error codes for the lexer
 pub const LEX_ERROR_BASE: u32 = 1000;
+
 pub const LEX_UNTERMINATED_STRING: u32 = LEX_ERROR_BASE + 1;
+
 pub const LEX_UNTERMINATED_CHAR: u32 = LEX_ERROR_BASE + 2;
+
 pub const LEX_UNTERMINATED_COMMENT: u32 = LEX_ERROR_BASE + 3;
-pub const LEX_UNTERMINATED_MACRO: u32 = LEX_ERROR_BASE + 4;
+
+pub const LEX_DEPRECATED_MACRO_CONTENT: u32 = LEX_ERROR_BASE + 4;
+
 pub const LEX_INVALID_ESCAPE: u32 = LEX_ERROR_BASE + 5;
+
 pub const LEX_INVALID_NUMBER: u32 = LEX_ERROR_BASE + 6;
+
 pub const LEX_UNEXPECTED_CHAR: u32 = LEX_ERROR_BASE + 7;
+
 pub const LEX_EMPTY_CHAR: u32 = LEX_ERROR_BASE + 8;
+
 pub const LEX_INVALID_CHAR: u32 = LEX_ERROR_BASE + 9;
+
 pub const LEX_INVALID_OPERATOR_POSTFIX: u32 = LEX_ERROR_BASE + 10;
 
 /// Lexer error types
@@ -24,8 +34,8 @@ pub enum LexError {
     UnterminatedChar { start: u32, message: String },
     /// Unterminated comment
     UnterminatedComment { start: u32, message: String },
-    /// Unterminated macro content
-    UnterminatedMacro { start: u32, message: String },
+    /// Deprecated `'{ ... }` macro content syntax (retired in favor of `@path { ... }` / `{{ ... }}`)
+    DeprecatedMacroContent { start: u32, message: String },
     /// Invalid escape sequence
     InvalidEscape {
         start: u32,
@@ -58,7 +68,7 @@ impl LexError {
             LexError::UnterminatedString { message, .. } => message,
             LexError::UnterminatedChar { message, .. } => message,
             LexError::UnterminatedComment { message, .. } => message,
-            LexError::UnterminatedMacro { message, .. } => message,
+            LexError::DeprecatedMacroContent { message, .. } => message,
             LexError::InvalidEscape { message, .. } => message,
             LexError::InvalidNumber { message, .. } => message,
             LexError::UnexpectedChar { message, .. } => message,
@@ -73,7 +83,7 @@ impl LexError {
             LexError::UnterminatedString { start, .. } => *start,
             LexError::UnterminatedChar { start, .. } => *start,
             LexError::UnterminatedComment { start, .. } => *start,
-            LexError::UnterminatedMacro { start, .. } => *start,
+            LexError::DeprecatedMacroContent { start, .. } => *start,
             LexError::InvalidEscape { start, .. } => *start,
             LexError::InvalidNumber { start, .. } => *start,
             LexError::UnexpectedChar { position, .. } => *position,
@@ -96,7 +106,7 @@ impl LexError {
             LexError::InvalidNumber { .. } => start + 1,
             LexError::UnexpectedChar { char, .. } => start + char.len_utf8() as u32,
             LexError::UnterminatedComment { .. } => start + 2,
-            LexError::UnterminatedMacro { .. } => start + 2,
+            LexError::DeprecatedMacroContent { .. } => start + 2,
             LexError::InvalidOperatorPostfix { len, .. } => start + (*len).max(1),
         };
         Span::new(BytePos(base_pos.0 + start), BytePos(base_pos.0 + end))
@@ -117,7 +127,7 @@ impl FlurryError for LexError {
             LexError::UnterminatedString { .. } => LEX_UNTERMINATED_STRING,
             LexError::UnterminatedChar { .. } => LEX_UNTERMINATED_CHAR,
             LexError::UnterminatedComment { .. } => LEX_UNTERMINATED_COMMENT,
-            LexError::UnterminatedMacro { .. } => LEX_UNTERMINATED_MACRO,
+            LexError::DeprecatedMacroContent { .. } => LEX_DEPRECATED_MACRO_CONTENT,
             LexError::InvalidEscape { .. } => LEX_INVALID_ESCAPE,
             LexError::InvalidNumber { .. } => LEX_INVALID_NUMBER,
             LexError::UnexpectedChar { .. } => LEX_UNEXPECTED_CHAR,
@@ -132,7 +142,7 @@ impl FlurryError for LexError {
             LexError::UnterminatedString { .. } => "unterminated_string",
             LexError::UnterminatedChar { .. } => "unterminated_char",
             LexError::UnterminatedComment { .. } => "unterminated_comment",
-            LexError::UnterminatedMacro { .. } => "unterminated_macro",
+            LexError::DeprecatedMacroContent { .. } => "deprecated_macro_content",
             LexError::InvalidEscape { .. } => "invalid_escape",
             LexError::InvalidNumber { .. } => "invalid_number",
             LexError::UnexpectedChar { .. } => "unexpected_char",
@@ -284,16 +294,19 @@ impl FlurryError for LexError {
                     )
                     .emit(diag_ctx);
             }
-            LexError::UnterminatedMacro { .. } => {
+            LexError::DeprecatedMacroContent { message, .. } => {
                 diag_ctx
-                    .error(
-                        "reached the end of the file inside unclosed `'{ ... }` macro content"
-                            .to_string(),
-                    )
+                    .error(message.clone())
                     .with_code(error_code)
                     .with_primary_span(span)
-                    .with_error_label(span, "this `'{` macro block was never closed".to_string())
-                    .with_help("Add a matching `}` to close the `'{ ... }` block.".to_string())
+                    .with_error_label(
+                        span,
+                        "deprecated `'{ ... }` macro syntax is no longer supported".to_string(),
+                    )
+                    .with_help(
+                        "Use `@path { ... }` for construction macro calls or `{{ ... }}` for `TokenBuffer` literals."
+                            .to_string(),
+                    )
                     .emit(diag_ctx);
             }
             LexError::InvalidOperatorPostfix { message, .. } => {

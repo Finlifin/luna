@@ -302,50 +302,6 @@ fn expand_slice_with_construction(
             continue;
         }
 
-        if !in_use_stmt
-            && matches!(
-                tok.kind,
-                TokenKind::Pub | TokenKind::Private | TokenKind::Const
-            )
-        {
-            if let Some(host) = construction.as_deref_mut() {
-                if let Some((produced, exp_id, trailing_spacing, next_cursor)) =
-                    crate::define_macros::try_expand_define_macro(
-                        tokens, cursor, host, provenance, budget, parent_exp,
-                    )?
-                {
-                    let container = current_container_kind(delim_depth, &out);
-                    let macro_name = provenance
-                        .get(exp_id)
-                        .map(|r| r.macro_name.clone())
-                        .unwrap_or_else(|| "define_macro".to_string());
-                    let call_span = provenance
-                        .get(exp_id)
-                        .map(|r| r.call_site)
-                        .unwrap_or(tok.span);
-                    *expanded_any = true;
-                    finish_expanded_replacement(
-                        produced,
-                        exp_id,
-                        &macro_name,
-                        call_span,
-                        container,
-                        None,
-                        trailing_spacing,
-                        env,
-                        Some(host),
-                        provenance,
-                        budget,
-                        depth,
-                        expanded_any,
-                        &mut out,
-                    )?;
-                    cursor = next_cursor;
-                    continue;
-                }
-            }
-        }
-
         if tok.kind == TokenKind::At && !in_use_stmt {
             if let Some(host) = construction.as_deref_mut() {
                 let container = current_container_kind(delim_depth, &out);

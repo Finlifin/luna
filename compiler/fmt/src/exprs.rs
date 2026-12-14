@@ -2017,9 +2017,8 @@ impl<'a> Formatter<'a> {
         );
 
         match else_kind {
-            Some(NodeKind::IfStatement | NodeKind::IfIsMatch | NodeKind::IfMatch) => {
-                let else_if_doc =
-                    self.format_if_family(else_node, else_kind.unwrap(), else_slot, false);
+            Some(k @ (NodeKind::IfStatement | NodeKind::IfIsMatch | NodeKind::IfMatch)) => {
+                let else_if_doc = self.format_if_family(else_node, k, else_slot, false);
                 Doc::concat([header_group, then_doc, Doc::str(" else "), else_if_doc])
             }
             Some(NodeKind::Block) => {

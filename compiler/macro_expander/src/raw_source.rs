@@ -1207,21 +1207,6 @@ fn collect_path_segments_lossy(
     (segments, scan_end)
 }
 
-fn is_meta_macros_import_path(src: &str, root_pos: usize) -> bool {
-    let Some((root_seg, root_end)) = scan_ident_at(src, root_pos) else {
-        return false;
-    };
-    if root_seg != "meta" {
-        return false;
-    }
-    let ws1 = skip_ws_and_comments_lossy(src, root_end);
-    if src.as_bytes().get(ws1) != Some(&b'.') {
-        return false;
-    }
-    let second_pos = skip_ws_and_comments_lossy(src, ws1 + 1);
-    matches!(scan_ident_at(src, second_pos), Some((ref seg, _)) if seg == "macros")
-}
-
 /// Fast read-only pre-scan collecting macro package/script roots referenced in a source string.
 pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
     let mut out = ReferencedMacros::default();
@@ -1232,7 +1217,6 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
     let mut builtin_leaves = HashSet::new();
     let mut impure_builtin_leaves = HashSet::new();
     let mut has_builtin_glob = false;
-    let mut has_meta_macros_glob = false;
     let mut non_builtin_leaves = HashSet::new();
     let mut has_non_builtin_glob = false;
 
@@ -1266,9 +1250,6 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                     builtin_leaves.extend(leaves);
                     impure_builtin_leaves.extend(imported_impure);
                     has_builtin_glob |= glob;
-                } else if is_meta_macros_import_path(src, root_pos) {
-                    builtin_leaves.extend(leaves);
-                    has_meta_macros_glob |= glob;
                 } else {
                     out.has_non_builtin_macros = true;
                     out.roots.insert(root_seg.clone());
@@ -1287,20 +1268,10 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
         let seg0 = segments[0].as_str();
         let seg_count = segments.len();
 
-        let is_builtin_qualified = seg0 == "builtin"
-            || matches!(
-                segments
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                ["meta", "macros", "define_macro1" | "define_macro2"]
-            );
-        if is_builtin_qualified || matches!(seg0, "define_macro1" | "define_macro2") {
-            if seg0 == "builtin"
-                && segments
-                    .last()
-                    .is_some_and(|leaf| is_impure_builtin_macro_leaf(leaf))
+        if seg0 == "builtin" {
+            if segments
+                .last()
+                .is_some_and(|leaf| is_impure_builtin_macro_leaf(leaf))
             {
                 out.has_impure_builtin_macros = true;
             }
@@ -1324,10 +1295,6 @@ pub fn scan_referenced_macro_roots(src: &str) -> ReferencedMacros {
                             | "stringify"
                             | "concat_idents"
                     )
-                    && !non_builtin_leaves.contains(seg0)
-                    && !has_non_builtin_glob)
-                || (has_meta_macros_glob
-                    && matches!(seg0, "define_macro1" | "define_macro2")
                     && !non_builtin_leaves.contains(seg0)
                     && !has_non_builtin_glob));
         if is_builtin_imported_leaf {
@@ -1493,8 +1460,6 @@ pub fn process_raw_source_and_imports(
                     | MacroInputMode::BuiltinFile
                     | MacroInputMode::BuiltinStringify
                     | MacroInputMode::BuiltinConcatIdents
-                    | MacroInputMode::BuiltinDefineMacro1
-                    | MacroInputMode::BuiltinDefineMacro2
                     | MacroInputMode::Ast { .. }
                     | MacroInputMode::Peg { .. } => unreachable!(),
                 };
@@ -1524,8 +1489,6 @@ pub fn process_raw_source_and_imports(
             | MacroInputMode::BuiltinFile
             | MacroInputMode::BuiltinStringify
             | MacroInputMode::BuiltinConcatIdents
-            | MacroInputMode::BuiltinDefineMacro1
-            | MacroInputMode::BuiltinDefineMacro2
             | MacroInputMode::Ast { .. }
             | MacroInputMode::Peg { .. } => {
                 cursor.jump(path_end, true, false, None);

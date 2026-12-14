@@ -302,7 +302,9 @@ impl Comparator {
                 (Some(maj), Some(min)) => v.major == maj && v.minor == min,
             },
             Op::Exact => {
-                let maj = self.major.expect("exact comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 if v.major != maj {
                     return false;
                 }
@@ -318,7 +320,9 @@ impl Comparator {
                 true
             }
             Op::Greater => {
-                let maj = self.major.expect("greater comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 match (self.minor, self.patch) {
                     (None, None) => v.major > maj,
                     (Some(min), None) => v.major > maj || (v.major == maj && v.minor > min),
@@ -332,11 +336,13 @@ impl Comparator {
                         };
                         v.cmp_precedence(&bound) == Ordering::Greater
                     }
-                    (None, Some(_)) => unreachable!(),
+                    (None, Some(_)) => false,
                 }
             }
             Op::GreaterEq => {
-                let maj = self.major.expect("greater-eq comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 let bound = Version {
                     major: maj,
                     minor: self.minor.unwrap_or(0),
@@ -347,7 +353,9 @@ impl Comparator {
                 v.cmp_precedence(&bound) != Ordering::Less
             }
             Op::Less => {
-                let maj = self.major.expect("less comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 let bound = Version {
                     major: maj,
                     minor: self.minor.unwrap_or(0),
@@ -358,7 +366,9 @@ impl Comparator {
                 v.cmp_precedence(&bound) == Ordering::Less
             }
             Op::LessEq => {
-                let maj = self.major.expect("less-eq comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 match (self.minor, self.patch) {
                     (None, None) => v.major <= maj,
                     (Some(min), None) => v.major < maj || (v.major == maj && v.minor <= min),
@@ -372,11 +382,13 @@ impl Comparator {
                         };
                         v.cmp_precedence(&bound) != Ordering::Greater
                     }
-                    (None, Some(_)) => unreachable!(),
+                    (None, Some(_)) => false,
                 }
             }
             Op::Tilde => {
-                let maj = self.major.expect("tilde comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 let lower = Version {
                     major: maj,
                     minor: self.minor.unwrap_or(0),
@@ -393,7 +405,9 @@ impl Comparator {
                 }
             }
             Op::Caret => {
-                let maj = self.major.expect("caret comparator has major");
+                let Some(maj) = self.major else {
+                    return false;
+                };
                 let lower = Version {
                     major: maj,
                     minor: self.minor.unwrap_or(0),

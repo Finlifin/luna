@@ -5,16 +5,24 @@ use std::fmt;
 
 // Parse error codes (2001..2099)
 pub const PARSE_UNEXPECTED_TOKEN: u32 = 2001;
+
 pub const PARSE_INVALID_SYNTAX: u32 = 2002;
+
 pub const PARSE_UNCLOSED_DELIMITER: u32 = 2003;
+
 pub const PARSE_SEPARATOR: u32 = 2004;
+
 pub const PARSE_SEPARATED_OPERATOR: u32 = 2005;
+
 pub const PARSE_FOREIGN_HABIT: u32 = 2006;
+
 pub const PARSE_BRACE_CONFLICT: u32 = 2007;
 
 // Parse warning codes (2901..2999)
 pub const PARSE_WARN_PARENTHESES: u32 = 2901;
+
 pub const PARSE_WARN_DEREF_ASSIGN: u32 = 2902;
+
 pub const PARSE_WARN_BRACE_AMBIGUITY: u32 = 2903;
 
 /// Human-friendly description of a token kind for relaxed diagnostic prose.
@@ -28,7 +36,6 @@ pub fn describe_token(kind: TokenKind) -> String {
         TokenKind::Real | TokenKind::RealSci => "a floating-point literal".to_string(),
         TokenKind::Str => "a string literal".to_string(),
         TokenKind::Char => "a character literal".to_string(),
-        TokenKind::MacroContent => "`'{ ... }` macro content".to_string(),
         TokenKind::Comment => "a comment".to_string(),
         _ => format!("`{}`", kind.lexme().trim()),
     }

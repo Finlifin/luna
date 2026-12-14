@@ -208,11 +208,10 @@ test main_succeeds {{
 }
 
 fn validate_package_ident(name: &str) -> Result<String, String> {
-    if name.is_empty() {
-        return Err("package name must not be empty".into());
-    }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return Err("package name must not be empty".into());
+    };
     if !(first.is_ascii_alphabetic() || first == '_') {
         return Err(format!(
             "invalid package name '{name}': must start with an ASCII letter or '_'"
@@ -1103,7 +1102,9 @@ fn validate_dep_alias(alias: &str) -> Result<(), String> {
         ));
     }
     let mut chars = alias.chars();
-    let first = chars.next().unwrap();
+    let Some(first) = chars.next() else {
+        return Err("dependency alias must not be empty".into());
+    };
     if !(first.is_ascii_alphabetic() || first == '_')
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
@@ -1474,7 +1475,9 @@ fn select_packages(
             })
         }
         LoadedManifest::VirtualUmbrella { .. } => {
-            let umb = umbrella.expect("virtual umbrella loaded");
+            let umb = umbrella.ok_or_else(|| {
+                "internal error: virtual umbrella manifest not loaded".to_string()
+            })?;
             let sorted_indices = umb.topo_sorted_member_indices()?;
             let selected: Vec<PackageManifest> = if umb.default_member_indices.is_empty() {
                 sorted_indices
@@ -1865,6 +1868,7 @@ impl WorkspaceRequest {
                     target_triple: self.options.build_targets.effective_llvm_triple(),
                     target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
+                    target_attrs: self.options.build_targets.effective_llvm_target_attrs(),
                     build_mode: self
                         .options
                         .build_modes
@@ -1981,6 +1985,7 @@ impl WorkspaceRequest {
                     target_triple: self.options.build_targets.effective_llvm_triple(),
                     target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
+                    target_attrs: self.options.build_targets.effective_llvm_target_attrs(),
                     build_mode: self
                         .options
                         .build_modes
@@ -2136,6 +2141,7 @@ impl WorkspaceRequest {
             target_triple: self.options.build_targets.effective_llvm_triple(),
             target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            target_attrs: self.options.build_targets.effective_llvm_target_attrs(),
             build_mode: self
                 .options
                 .build_modes
@@ -2197,11 +2203,11 @@ impl RunRequest {
             false
         };
 
-        if is_bare_file {
+        if is_bare_file && let Some(bare_path) = self.path.as_ref() {
             if self.locked {
                 return Err("--locked requires a package.fl or umbrella.fl project".into());
             }
-            return self.execute_bare_source(self.path.as_ref().unwrap());
+            return self.execute_bare_source(bare_path);
         }
 
         let anchor = self.path.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -2269,6 +2275,7 @@ impl RunRequest {
             target_triple: self.options.build_targets.effective_llvm_triple(),
             target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            target_attrs: self.options.build_targets.effective_llvm_target_attrs(),
             build_mode: self
                 .options
                 .build_modes
@@ -2319,6 +2326,7 @@ impl RunRequest {
             target_triple: self.options.build_targets.effective_llvm_triple(),
             target_spec: Some(self.options.build_targets.effective_fcu_target()),
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            target_attrs: self.options.build_targets.effective_llvm_target_attrs(),
             build_mode: self
                 .options
                 .build_modes

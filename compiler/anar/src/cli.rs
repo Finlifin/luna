@@ -1,23 +1,24 @@
 //! The in-process `luna lsp` entrypoint. Stdout belongs to JSON-RPC in server mode.
-use crate::{ANAR_VERSION, LanguageServer, WorkspaceAnalyzer};
+use crate::{ANAR_VERSION, LanguageServer, SemanticProvider, WorkspaceAnalyzer};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 pub fn help() -> String {
     format!(
         "\
 Usage: luna lsp [options]
-HIR-stage Language Server for Flurry (luna {ANAR_VERSION})
+Language Server for Flurry with full FCU semantic diagnostics (luna {ANAR_VERSION})
 
   --stdio                  Communicate over standard input/output (default)
   --sysroot <DIR>          Explicit Flurry library directory
-  --check <PATH>           One-shot syntax, early resolution and HIR diagnostics
+  --check <PATH>           One-shot LSP diagnostics (syntax, resolve, HIR, and FCU type/effect/verify)
   --ignore-resolve-errors  Suppress name-resolution diagnostics (E4xxx)
   -h, --help               Print help
   -V, --version            Print version
 
---check and --stdio are separate modes. For full type checking, use luna check.
+--check and --stdio are separate modes.
 Path arguments need not be UTF-8.\n"
     )
 }
@@ -97,6 +98,13 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
 }
 
 pub fn run(args: Vec<OsString>) -> ExitCode {
+    run_with_provider(args, None)
+}
+
+pub fn run_with_provider(
+    args: Vec<OsString>,
+    provider: Option<Arc<dyn SemanticProvider>>,
+) -> ExitCode {
     let request = match parse(args) {
         Ok(request) => request,
         Err(error) => {
@@ -117,12 +125,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             sysroot,
             target,
             ignore_resolve_errors,
-        } => check(sysroot, target, ignore_resolve_errors),
+        } => check(sysroot, target, ignore_resolve_errors, provider),
         Request::Serve {
             sysroot,
             ignore_resolve_errors,
         } => {
             match LanguageServer::new(sysroot)
+                .with_semantic_provider(provider)
                 .with_ignore_name_resolution_errors(ignore_resolve_errors)
                 .run_stdio()
             {
@@ -137,12 +146,17 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
 }
 
-fn check(sysroot: Option<PathBuf>, target: PathBuf, ignore_resolve_errors: bool) -> ExitCode {
+fn check(
+    sysroot: Option<PathBuf>,
+    target: PathBuf,
+    ignore_resolve_errors: bool,
+    provider: Option<Arc<dyn SemanticProvider>>,
+) -> ExitCode {
     if let Err(error) = std::fs::read_to_string(&target) {
         eprintln!("luna lsp: cannot read {}: {error}", target.display());
         return ExitCode::FAILURE;
     }
-    let mut analyzer = WorkspaceAnalyzer::new(sysroot);
+    let mut analyzer = WorkspaceAnalyzer::new(sysroot).with_semantic_provider(provider);
     analyzer.set_ignore_name_resolution_errors(ignore_resolve_errors);
     let snapshot = analyzer.ensure_snapshot(&target).clone();
     let mut errors = false;

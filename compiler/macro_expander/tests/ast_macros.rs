@@ -1,7 +1,7 @@
 use diagnostic::DiagnosticContext;
 use lex::TokenKind;
 use macro_expander::ast_input::{AstArgValue, AstParamShape, ParsedSyntaxNode, ParsedSyntaxTree};
-use macro_expander::provenance::{ExpansionKind, MacroToken, TokenSpacing};
+use macro_expander::provenance::{MacroToken, TokenSpacing};
 use macro_expander::registry::{
     AstNodeKind, ExpansionContext, MacroDescriptor, MacroExecutor, MacroId, MacroInputMode,
     MacroRegistry, MacroVisibility,
@@ -25,28 +25,6 @@ fn expand_builtins(src: &str) -> Result<ExpandedFile, MacroError> {
         "unexpected lex errors: {lex_errors:?}"
     );
     Ok(expanded)
-}
-
-fn parse_expanded_clean(expanded: &ExpandedFile) {
-    let src = expanded
-        .source_text
-        .as_deref()
-        .expect("expected materialized source text");
-    let sm = SourceMap::new(FilePathMapping::empty());
-    let sf = sm.new_source_file(FileName::Custom("expanded.fl".into()), src.to_string());
-    let (tokens, symbols, lex_errs) = lex::lex(src, sf.start_pos);
-    assert!(
-        lex_errs.is_empty(),
-        "lex errors on lowered output `{src}`: {lex_errs:?}"
-    );
-    let diag_ctx = DiagnosticContext::new(&sm);
-    let mut parser = Parser::new(&sm, tokens, symbols, sf.start_pos);
-    assert!(
-        parser.parse(&diag_ctx),
-        "parse failed on lowered output:\n{src}"
-    );
-    let ast = parser.finalize();
-    ast.validate_structure().expect("valid lowered AST");
 }
 
 fn expand_with_ctx(
@@ -182,7 +160,9 @@ fn register_ast_macro(reg: &mut MacroRegistry, local: u32, name: &str, params: V
 }
 
 #[test]
-fn define_macro1_lowers_variants_and_parses_cleanly() {
+fn define_macro1_is_not_a_compiler_hardcoded_builtin() {
+    // GAP-01-27: `@define_macro1` is no longer a compiler-hardcoded built-in special-case;
+    // Mode 1 macros are declared with the general `^attrs.macros.ast(...)` attribute.
     let refs = scan_referenced_macro_roots(
         r#"
         @use meta.macros.*;
@@ -191,7 +171,7 @@ fn define_macro1_lowers_variants_and_parses_cleanly() {
         };
         "#,
     );
-    assert!(!refs.has_non_builtin_macros);
+    assert!(refs.has_non_builtin_macros);
 
     let refs_qual = scan_referenced_macro_roots(
         r#"
@@ -200,128 +180,43 @@ fn define_macro1_lowers_variants_and_parses_cleanly() {
         }
         "#,
     );
-    assert!(!refs_qual.has_non_builtin_macros);
+    assert!(refs_qual.has_non_builtin_macros);
 
-    let src = r#"
-@use meta.macros.*;
+    let reg = MacroRegistry::with_builtins();
+    assert!(
+        reg.lookup_path(&["meta".into(), "macros".into(), "define_macro1".into()])
+            .is_none(),
+        "compiler registry must not hardcode meta.macros.define_macro1"
+    );
 
-const zero = @define_macro1 {
-    fn() -> TokenBuffer {
-        {{ 42 }}
-    }
+    let err_import = expand_builtins(
+        "@use meta.macros.*; const m = @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } };",
+    )
+    .unwrap_err();
+    assert_eq!(err_import.kind, MacroErrorKind::InvalidMacroImport);
+
+    let err_qual = expand_builtins(
+        "const m = @meta.macros.define_macro1 { fn() -> TokenBuffer { {{ 1 }} } };",
+    )
+    .unwrap_err();
+    assert_eq!(err_qual.kind, MacroErrorKind::UndefinedMacro);
+    assert_eq!(err_qual.kind.error_code(), 3008);
+
+    // General attribute-based Mode 1 declaration passes through macro expansion untouched and parses cleanly.
+    let attr_src = r#"
+^attrs.macros.ast(false)
+pub comptime fn single(expr_ast: meta.ast.FlurryExpr) -> meta.ast.TokenBuffer {
+    {{ $expr_ast }}
 }
-
-pub const single = @meta.macros.define_macro1 {
-    fn(expr_ast: FlurryExpr) -> meta.ast.TokenBuffer {
-        {{ $expr_ast }}
-    }
-};
-
-private const with_opt = @define_macro1 {
-    fn(base: FlurryExpr, extra: Optional<FlurryExpr>) -> TokenBuffer {
-        extra match {
-            e? => {{ $base + $e }},
-            null => {{ $base }},
-        }
-    }
-}
-
-pub const alternatives = @define_macro1 {
-    fn(...patterns: Repetition<meta.ast.FlurryPattern>) -> TokenBuffer {
-        patterns.fold({{ not _ }}, |acc, p| {
-            {{ $acc or $p }}
-        })
-    }
-};
 "#;
-    let expanded = expand_builtins(src).expect("valid @define_macro1 forms");
-    assert!(expanded.expanded);
-    let out = expanded.source_text.as_deref().unwrap();
-    assert!(out.contains("attrs.macros.ast(false)"), "{out}");
-    assert!(out.contains("attrs.macros.ast(true)"), "{out}");
-    assert!(out.contains("comptime fn zero"), "{out}");
-    assert!(out.contains("pub comptime fn single"), "{out}");
-    assert!(out.contains("private comptime fn with_opt"), "{out}");
-    assert!(out.contains("pub comptime fn alternatives"), "{out}");
-    assert!(
-        out.contains("meta.ast.Optional<meta.ast.FlurryExpr>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("meta.ast.Repetition<meta.ast.FlurryPattern>"),
-        "{out}"
-    );
-    // Ensure `meta.ast.TokenBuffer` and `meta.ast.FlurryPattern` were NOT double-qualified.
-    assert!(!out.contains("meta.ast.meta"), "{out}");
-    assert!(!out.contains("ast.meta"), "{out}");
-    assert!(
-        expanded
-            .provenance
-            .records()
-            .iter()
-            .all(|r| r.kind == ExpansionKind::ConstructionAst)
-    );
-    parse_expanded_clean(&expanded);
-}
-
-#[test]
-fn define_macro1_rejects_malformed_definitions_and_misuse() {
-    let err_no_import =
-        expand_builtins("const m = @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } };")
-            .unwrap_err();
-    assert_eq!(err_no_import.kind, MacroErrorKind::UndefinedMacro);
-    assert_eq!(err_no_import.kind.error_code(), 3008);
-
-    let err_bare = expand_builtins(
-        "@use meta.macros.*; const X = 1; @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } }",
-    )
-    .unwrap_err();
-    assert_eq!(err_bare.kind, MacroErrorKind::AstInputParseError);
-    assert_eq!(err_bare.kind.error_code(), 3012);
-
-    let err_delim = expand_builtins(
-        "@use meta.macros.*; const m = @define_macro1 ( fn() -> TokenBuffer { {{ 1 }} } );",
-    )
-    .unwrap_err();
-    assert_eq!(err_delim.kind, MacroErrorKind::DelimiterMismatch);
-    assert_eq!(err_delim.kind.error_code(), 3011);
-
-    let err_non_trailing = expand_builtins(
-        "@use meta.macros.*; const m = @define_macro1 { fn(...ps: Repetition<FlurryPattern>, e: FlurryExpr) -> TokenBuffer { {{ 1 }} } };",
-    )
-    .unwrap_err();
-    assert_eq!(err_non_trailing.kind, MacroErrorKind::AstInputParseError);
-
-    let err_missing_fn =
-        expand_builtins("@use meta.macros.*; const m = @define_macro1 { let x = 1; };")
-            .unwrap_err();
-    assert_eq!(err_missing_fn.kind, MacroErrorKind::AstInputParseError);
-
-    let err_named_fn = expand_builtins(
-        "@use meta.macros.*; const m = @define_macro1 { fn named() -> TokenBuffer { {{ 1 }} } };",
-    )
-    .unwrap_err();
-    assert_eq!(err_named_fn.kind, MacroErrorKind::AstInputParseError);
-
-    let err_missing_arrow =
-        expand_builtins("@use meta.macros.*; const m = @define_macro1 { fn() { {{ 1 }} } };")
-            .unwrap_err();
-    assert_eq!(err_missing_arrow.kind, MacroErrorKind::AstInputParseError);
-
-    let err_unclosed_body = expand_builtins(
-        "@use meta.macros.*; const m = @define_macro1 { fn() -> TokenBuffer { {{ 1 }} };",
-    )
-    .unwrap_err();
-    assert_eq!(
-        err_unclosed_body.kind,
-        MacroErrorKind::UnterminatedMacroInput
-    );
-
-    let err_trailing = expand_builtins(
-        "@use meta.macros.*; const m = @define_macro1 { fn() -> TokenBuffer { {{ 1 }} } extra };",
-    )
-    .unwrap_err();
-    assert_eq!(err_trailing.kind, MacroErrorKind::AstInputParseError);
+    let expanded = expand_builtins(attr_src).expect("attribute-based Mode 1 macro expands cleanly");
+    assert!(!expanded.expanded);
+    let sm = SourceMap::new(FilePathMapping::empty());
+    let _sf = sm.new_source_file(FileName::Custom("mode1_attr.fl".into()), attr_src.into());
+    let diag = DiagnosticContext::new_silent(&sm);
+    let mut parser = Parser::new(&sm, expanded.tokens, expanded.symbols, expanded.start_pos);
+    assert!(parser.parse(&diag) && !diag.has_errors());
+    parser.finalize().validate_structure().expect("valid AST");
 }
 
 #[test]

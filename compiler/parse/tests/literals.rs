@@ -387,3 +387,39 @@ fn range_endpoints_leave_guards_and_alternatives_on_the_whole_pattern() {
     assert_eq!(next, TokenKind::Eof);
     assert_eq!(ast.get_node_kind(node), Some(NodeKind::RangeFull));
 }
+
+#[test]
+fn normal_form_head_params_reject_contract_clauses() {
+    // SND-01-02 / GAP-01-08: `requires`/`ensures`/`decreases` belong in `where` clauses,
+    // not inside `<...>` normal-form head parameter lists.
+    for bad in [
+        "pure comptime fn F<T: Type, requires true> -> Type = T",
+        "pure comptime fn G<T: Type, ensures true> -> Type = T",
+        "pure comptime fn H<n: Integer, decreases n> -> Integer = n",
+    ] {
+        let map = SourceMap::new(FilePathMapping::empty());
+        let file = map.new_source_file(FileName::Custom("nf.fl".into()), bad.into());
+        let (tokens, symbols, errors) = lex::lex(bad, file.start_pos);
+        assert!(errors.is_empty(), "{bad}: {errors:?}");
+        let diag = diagnostic::DiagnosticContext::new_silent(&map);
+        let mut parser = Parser::new(&map, tokens, symbols, file.start_pos);
+        let ok = parser.parse(&diag);
+        assert!(
+            !ok || diag.has_errors(),
+            "expected contract clause inside `<...>` NF params to be rejected: {bad}"
+        );
+    }
+
+    // Valid NF head with contract clause placed properly in `where` parses cleanly.
+    let good = "pure comptime fn F<T: Type> -> Type where requires true { T }";
+    let map = SourceMap::new(FilePathMapping::empty());
+    let file = map.new_source_file(FileName::Custom("nf_ok.fl".into()), good.into());
+    let (tokens, symbols, errors) = lex::lex(good, file.start_pos);
+    assert!(errors.is_empty());
+    let diag = diagnostic::DiagnosticContext::new_silent(&map);
+    let mut parser = Parser::new(&map, tokens, symbols, file.start_pos);
+    assert!(
+        parser.parse(&diag) && !diag.has_errors(),
+        "valid NF head should parse cleanly"
+    );
+}

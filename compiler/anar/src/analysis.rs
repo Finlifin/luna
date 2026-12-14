@@ -1,12 +1,11 @@
 //! Live workspace analyzer, in-memory buffer overlays, multi-package HIR lowering,
 //! and LSP query providers for `luna lsp`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ast::Ast;
 use diagnostic::{DiagnosticContext, FlurryError, Level};
 use hir::{HirArena, Package};
 use lex::{TokenKind, lex};
@@ -107,6 +106,50 @@ impl LspDiagnostic {
     }
 }
 
+/// Elaborated symbol metadata extracted from the real FCU pipeline (`fcu_elab` + `fcu_verify`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FcuSymbolSemantics {
+    pub qualified_name: String,
+    pub name: String,
+    pub kind: String,
+    pub signature: String,
+    pub phase: String,
+    pub error_row: Option<String>,
+    pub effect_row: Option<String>,
+    pub safety_level: Option<String>,
+    pub purity_tier: Option<String>,
+    pub file: Option<PathBuf>,
+    pub line: Option<u32>,
+}
+
+/// Authoritative FCU semantic analysis result (`fcu_elab` + `fcu_verify`) for a package.
+#[derive(Debug, Clone, Default)]
+pub struct FcuPackageSemantics {
+    /// Diagnostics per file from the real FCU pipeline (matching `luna check`).
+    pub diagnostics: BTreeMap<PathBuf, Vec<LspDiagnostic>>,
+    /// Elaborated declarations keyed by qualified name.
+    pub symbols_by_qname: BTreeMap<String, FcuSymbolSemantics>,
+    /// Elaborated declarations keyed by simple name.
+    pub symbols_by_name: BTreeMap<String, Vec<FcuSymbolSemantics>>,
+    /// Elaborated declarations keyed by `(normalized_file, 0-based line)`.
+    pub symbols_by_def_loc: BTreeMap<(PathBuf, u32), FcuSymbolSemantics>,
+    /// Elaborated impl methods grouped by receiver nominal type name.
+    pub nominal_members: BTreeMap<String, Vec<FcuSymbolSemantics>>,
+    /// True when the full `fcu_elab` + `fcu_verify` pipeline ran (not stopped at an earlier stage).
+    pub ran_full_fcu: bool,
+}
+
+/// Pluggable semantic backend running the real FCU (`fcu_elab` + `fcu_verify`) pipeline for `luna lsp`.
+pub trait SemanticProvider: Send + Sync {
+    fn analyze_package(
+        &self,
+        pkg_root: &Path,
+        active_file: Option<&Path>,
+        sysroot: Option<&Path>,
+        open_docs: &BTreeMap<PathBuf, String>,
+    ) -> Option<FcuPackageSemantics>;
+}
+
 /// Live document buffer tracked via `didOpen` / `didChange` / `didClose`.
 #[derive(Debug, Clone)]
 pub struct DocumentState {
@@ -163,6 +206,7 @@ pub struct PackageSnapshot {
     pub index: SymbolIndex,
     pub diagnostics: BTreeMap<PathBuf, Vec<LspDiagnostic>>,
     pub parsed_cleanly: BTreeSet<PathBuf>,
+    pub fcu_semantics: Option<FcuPackageSemantics>,
 }
 
 /// Central stateful analyzer managing open buffers, package roots, sysroot, and snapshots.
@@ -181,6 +225,8 @@ pub struct WorkspaceAnalyzer {
     sysroot_cache_hits: usize,
     /// Cached `package.fl` dependency graphs keyed by package root.
     manifest_cache: BTreeMap<PathBuf, CachedManifestGraph>,
+    /// Optional real FCU (`fcu_elab` + `fcu_verify`) semantic provider supplied by `luna lsp`.
+    semantic_provider: Option<Arc<dyn SemanticProvider>>,
     /// Emit compiler ariadne reports to stderr? Disabled during LSP stdio operation to keep logs quiet.
     pub quiet_diagnostics: bool,
     /// Suppress name-resolution diagnostics (`E4000..=E4999`) while keeping syntax/HIR diagnostics.
@@ -205,9 +251,20 @@ impl WorkspaceAnalyzer {
             sysroot_builds: 0,
             sysroot_cache_hits: 0,
             manifest_cache: BTreeMap::new(),
+            semantic_provider: None,
             quiet_diagnostics: true,
             ignore_name_resolution_errors: false,
         }
+    }
+
+    pub fn with_semantic_provider(mut self, provider: Option<Arc<dyn SemanticProvider>>) -> Self {
+        self.semantic_provider = provider;
+        self
+    }
+
+    pub fn set_semantic_provider(&mut self, provider: Option<Arc<dyn SemanticProvider>>) {
+        self.semantic_provider = provider;
+        self.snapshots.clear();
     }
 
     pub fn sysroot_build_count(&self) -> usize {
@@ -417,7 +474,7 @@ impl WorkspaceAnalyzer {
         let mut published: Vec<(PathBuf, Vec<LspDiagnostic>)> = Vec::new();
 
         // Collect diagnostics for every file in the package + open docs in that package.
-        let mut all_files: HashSet<PathBuf> = snap.diagnostics.keys().cloned().collect();
+        let mut all_files: BTreeSet<PathBuf> = snap.diagnostics.keys().cloned().collect();
         for f in snap.index.file_roots.keys() {
             if f.starts_with(&pkg_root) {
                 all_files.insert(f.clone());
@@ -947,7 +1004,7 @@ impl WorkspaceAnalyzer {
 
         let mut manifest_dep_edges: Vec<resolve::DependencyEdge> = Vec::new();
         if let Some(ref graph) = manifest_graph {
-            let mut res_to_pkg_id: HashMap<u32, u32> = HashMap::new();
+            let mut res_to_pkg_id: BTreeMap<u32, u32> = BTreeMap::new();
             res_to_pkg_id.insert(graph.primary, 0);
             let mut next_dep_id = 100u32;
             for node in &graph.nodes {
@@ -1396,11 +1453,44 @@ impl WorkspaceAnalyzer {
             );
         }
 
+        let fcu_semantics = if let Some(provider) = self.semantic_provider.clone() {
+            let open_doc_texts: BTreeMap<PathBuf, String> = self
+                .open_docs
+                .iter()
+                .map(|(p, doc)| (p.clone(), doc.text.clone()))
+                .collect();
+            provider.analyze_package(
+                pkg_root,
+                active_file,
+                sysroot_dir.as_deref(),
+                &open_doc_texts,
+            )
+        } else {
+            None
+        };
+
+        if let Some(ref fcu_sem) = fcu_semantics {
+            if fcu_sem.ran_full_fcu {
+                // Full FCU elaboration + verification ran cleanly through frontend:
+                // replace HIR-only resolve/lowering diagnostics on cleanly-parsed files
+                // with authoritative `fcu_elab` + `fcu_verify` diagnostics matching `luna check`.
+                for clean_file in &user_clean_files {
+                    raw_parse_diags.remove(clean_file);
+                }
+            }
+            for (fpath, diags) in &fcu_sem.diagnostics {
+                for d in diags {
+                    push_unique_diag(&mut raw_parse_diags, fpath.clone(), d.clone());
+                }
+            }
+        }
+
         PackageSnapshot {
             pkg_root: pkg_root.to_path_buf(),
             index,
             diagnostics: raw_parse_diags,
             parsed_cleanly: user_clean_files,
+            fcu_semantics,
         }
     }
 
@@ -1488,15 +1578,6 @@ impl WorkspaceAnalyzer {
                 FileName::Real(RealFileName::LocalPath(abs.clone())),
                 content.clone(),
             );
-            let fid = vfs.add_file(rel.clone(), sf.clone());
-
-            if rel == Path::new("lib.fl")
-                || rel == Path::new("main.fl")
-                || rel == Path::new("src/lib.fl")
-                || rel == Path::new("src/main.fl")
-            {
-                vfs.selected_root = Some(fid);
-            }
 
             // Run macro expansion (`define` template macros + `@builtin.*` construction macros)
             // before parsing, surfacing macro errors cleanly while falling back to raw lexing
@@ -1628,27 +1709,31 @@ impl WorkspaceAnalyzer {
                     }
                     // Retain the parser's recovered AST even when `!file_ok` so sibling
                     // items in the same file remain resolvable without masking parse errors.
+                    let fid = vfs.add_file(rel.clone(), sf.clone());
+                    if rel == Path::new("lib.fl")
+                        || rel == Path::new("main.fl")
+                        || rel == Path::new("src/lib.fl")
+                        || rel == Path::new("src/main.fl")
+                    {
+                        vfs.selected_root = Some(fid);
+                    }
                     vfs.set_ast(fid, ast);
                 }
                 Err(validation_err) => {
-                    if parse_diags.get(&abs).is_none_or(Vec::is_empty) {
-                        push_unique_diag(
-                            &mut parse_diags,
-                            abs,
-                            LspDiagnostic {
-                                range: LspRange::new(
-                                    LspPosition::new(0, 0),
-                                    LspPosition::new(0, 0),
-                                ),
-                                severity: lsp_severity::ERROR,
-                                code: None,
-                                message: format!("AST validation failed: {validation_err}"),
-                                related: Vec::new(),
-                            },
-                        );
-                    }
-                    let empty_ast = build_empty_ast(source_map, sf.start_pos);
-                    vfs.set_ast(fid, empty_ast);
+                    // Never mask structurally invalid ASTs with a synthetic empty AST:
+                    // record all parse/validation diagnostics and exclude the broken file from
+                    // VFS so sibling files remain unaffected without fabricating an empty module.
+                    push_unique_diag(
+                        &mut parse_diags,
+                        abs,
+                        LspDiagnostic {
+                            range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                            severity: lsp_severity::ERROR,
+                            code: None,
+                            message: format!("AST validation failed: {validation_err}"),
+                            related: Vec::new(),
+                        },
+                    );
                 }
             }
         }
@@ -1773,6 +1858,15 @@ impl WorkspaceAnalyzer {
                 }
                 return locs;
             }
+            if let Some(ref fcu_sem) = snap.fcu_semantics
+                && let Some(fcu_sym) = fcu_sem
+                    .symbols_by_name
+                    .get(&word)
+                    .and_then(|list| list.first())
+                && let Some(loc) = fcu_symbol_location_json(fcu_sym)
+            {
+                return vec![loc];
+            }
         }
         Vec::new()
     }
@@ -1842,7 +1936,8 @@ impl WorkspaceAnalyzer {
             && let Some(sym) = snap.index.symbol(occ.target)
         {
             let range = line_idx.span_to_range(&text, occ.span.0, occ.span.1);
-            return Some(build_hover_json(sym, Some(range)));
+            let fcu_sym = self.lookup_fcu_semantics_for_symbol(&snap, sym);
+            return Some(build_hover_json(sym, fcu_sym, Some(range)));
         }
 
         if let Some((recv, member)) = dot_access_at(&text, offset) {
@@ -1850,7 +1945,17 @@ impl WorkspaceAnalyzer {
                 if sym.name == member {
                     let range = word_at(&text, offset)
                         .map(|(_, (lo, hi))| line_idx.span_to_range(&text, lo, hi));
-                    return Some(build_hover_json(&sym, range));
+                    let fcu_sym = self.lookup_fcu_semantics_for_symbol(&snap, &sym);
+                    return Some(build_hover_json(&sym, fcu_sym, range));
+                }
+            }
+            if let Some(ref fcu_sem) = snap.fcu_semantics {
+                for members in fcu_sem.nominal_members.values() {
+                    if let Some(m) = members.iter().find(|m| m.name == member) {
+                        let range = word_at(&text, offset)
+                            .map(|(_, (lo, hi))| line_idx.span_to_range(&text, lo, hi));
+                        return Some(build_fcu_only_hover_json(m, range));
+                    }
                 }
             }
         }
@@ -1861,8 +1966,21 @@ impl WorkspaceAnalyzer {
         if let Some(&d) = defs.first()
             && let Some(sym) = snap.index.symbol(SymbolKey::Def(d))
         {
+            let fcu_sym = self.lookup_fcu_semantics_for_symbol(&snap, sym);
             return Some(build_hover_json(
                 sym,
+                fcu_sym,
+                Some(line_idx.span_to_range(&text, lo, hi)),
+            ));
+        }
+        if let Some(ref fcu_sem) = snap.fcu_semantics
+            && let Some(fcu_sym) = fcu_sem
+                .symbols_by_name
+                .get(&word)
+                .and_then(|list| list.first())
+        {
+            return Some(build_fcu_only_hover_json(
+                fcu_sym,
                 Some(line_idx.span_to_range(&text, lo, hi)),
             ));
         }
@@ -1921,12 +2039,36 @@ impl WorkspaceAnalyzer {
         // 2. Postfix / member / module access after `.`: e.g. `p.`, `p.no`, `std.io.`!
         if let Some((receiver_chain, partial)) = dot_completion_context(line_prefix) {
             let mut items = Vec::new();
-            let mut seen = HashSet::new();
+            let mut seen = BTreeSet::new();
 
             if !receiver_chain.is_empty() {
                 for sym in self.lookup_dot_members(&snap, &norm, &text, offset, &receiver_chain) {
                     if sym.name.starts_with(&partial) && seen.insert(sym.name.clone()) {
                         items.push(symbol_to_completion_item(&sym, "0"));
+                    }
+                }
+                if let Some(ref fcu_sem) = snap.fcu_semantics {
+                    for fcu_member in self.lookup_fcu_dot_members(
+                        &snap,
+                        fcu_sem,
+                        &norm,
+                        &text,
+                        offset,
+                        &receiver_chain,
+                    ) {
+                        if fcu_member.name.starts_with(&partial)
+                            && seen.insert(fcu_member.name.clone())
+                        {
+                            items.push(JsonValue::object([
+                                ("label", JsonValue::from(fcu_member.name.as_str())),
+                                ("kind", JsonValue::from(lsp_completion_kind::METHOD)),
+                                ("detail", JsonValue::from(fcu_member.signature.as_str())),
+                                (
+                                    "sortText",
+                                    JsonValue::from(format!("0_{}", fcu_member.name)),
+                                ),
+                            ]));
+                        }
                     }
                 }
                 // Flurry postfix operators (`docs/grammar/syntax`): `.ref`, `.*`, `.as`, `.dyn`, `.use`, `.await`!
@@ -1989,7 +2131,7 @@ impl WorkspaceAnalyzer {
         // 4. General lexical + module + prelude + keyword completion!
         let partial = identifier_prefix(line_prefix);
         let mut items = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
 
         // 4a. Local symbols declared before `offset` in the same file.
         for sym in snap.index.symbols.values() {
@@ -2154,7 +2296,7 @@ impl WorkspaceAnalyzer {
         }
 
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         for d in candidate_defs {
             for m in snap.index.members_of(d) {
                 if seen.insert((m.name.clone(), m.key))
@@ -2165,6 +2307,79 @@ impl WorkspaceAnalyzer {
             }
         }
         out
+    }
+
+    fn lookup_fcu_dot_members<'a>(
+        &self,
+        snap: &PackageSnapshot,
+        fcu_sem: &'a FcuPackageSemantics,
+        file: &Path,
+        src: &str,
+        cursor_offset: usize,
+        receiver_chain: &str,
+    ) -> Vec<&'a FcuSymbolSemantics> {
+        let first = receiver_chain
+            .split('.')
+            .map(str::trim)
+            .find(|s| !s.is_empty() && *s != "*" && *s != "ref")
+            .unwrap_or("");
+        if first.is_empty() {
+            return Vec::new();
+        }
+        let mut type_names: BTreeSet<String> = BTreeSet::new();
+        type_names.insert(first.to_owned());
+        for sym in snap.index.symbols.values() {
+            if sym.file == file
+                && sym.name == first
+                && sym.selection_span.0 <= cursor_offset
+                && let Some(&nom_def) = snap.index.local_type_hints.get(&sym.key)
+                && let Some(nom_sym) = snap.index.symbol(SymbolKey::Def(nom_def))
+            {
+                type_names.insert(nom_sym.name.clone());
+            }
+        }
+        if let Some(ty_name) = lexical_local_types_before(src, cursor_offset).get(first) {
+            type_names.insert(ty_name.clone());
+        }
+        let mut out = Vec::new();
+        for tn in type_names {
+            if let Some(members) = fcu_sem.nominal_members.get(&tn) {
+                out.extend(members.iter());
+            }
+        }
+        out
+    }
+
+    fn lookup_fcu_semantics_for_symbol<'a>(
+        &self,
+        snap: &'a PackageSnapshot,
+        sym: &SymbolInfo,
+    ) -> Option<&'a FcuSymbolSemantics> {
+        let fcu_sem = snap.fcu_semantics.as_ref()?;
+        if let Some((ftext, flines)) = self.file_text(&sym.file) {
+            let def_line = flines.offset_to_position(&ftext, sym.selection_span.0).line;
+            if let Some(found) = fcu_sem
+                .symbols_by_def_loc
+                .get(&(sym.file.clone(), def_line))
+            {
+                return Some(found);
+            }
+        }
+        if let Some(ref container) = sym.container_name
+            && !container.is_empty()
+        {
+            let qname = format!("{container}.{}", sym.name);
+            if let Some(found) = fcu_sem.symbols_by_qname.get(&qname) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = fcu_sem.symbols_by_qname.get(&sym.name) {
+            return Some(found);
+        }
+        fcu_sem
+            .symbols_by_name
+            .get(&sym.name)
+            .and_then(|list| if list.len() == 1 { list.first() } else { None })
     }
 
     pub fn signature_help(&mut self, file: &Path, pos: LspPosition) -> Option<JsonValue> {
@@ -2290,7 +2505,7 @@ impl WorkspaceAnalyzer {
 
         let q_lower = query.to_ascii_lowercase();
         let mut results = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
 
         let snaps: Vec<PackageSnapshot> = self.snapshots.values().cloned().collect();
         for snap in snaps {
@@ -2638,14 +2853,6 @@ fn is_package_manifest_dir(dir: &Path) -> bool {
     dir.join("src").is_dir() || fs::read_to_string(&manifest).is_ok_and(|s| is_manifest_text(&s))
 }
 
-fn build_empty_ast(source_map: &SourceMap, start_pos: BytePos) -> Ast {
-    let (tokens, symbols, _) = lex("", start_pos);
-    let silent = DiagnosticContext::new_silent(source_map);
-    let mut parser = Parser::new(source_map, tokens, symbols, start_pos);
-    let _ = parser.parse(&silent);
-    parser.finalize()
-}
-
 fn push_unique_diag(
     map: &mut BTreeMap<PathBuf, Vec<LspDiagnostic>>,
     file: PathBuf,
@@ -2661,12 +2868,77 @@ fn push_unique_diag(
     }
 }
 
-fn build_hover_json(sym: &SymbolInfo, range: Option<LspRange>) -> JsonValue {
-    let mut md = format!("```flurry\n{}\n```", sym.detail);
+fn fcu_symbol_location_json(sym: &FcuSymbolSemantics) -> Option<JsonValue> {
+    let file = sym.file.as_ref()?;
+    let line = sym.line.unwrap_or(0);
+    let range = LspRange::new(LspPosition::new(line, 0), LspPosition::new(line, 0));
+    Some(JsonValue::object([
+        ("uri", JsonValue::from(path_to_uri(file))),
+        ("range", range.to_json()),
+    ]))
+}
+
+fn append_fcu_metadata_md(md: &mut String, fcu_sym: &FcuSymbolSemantics) {
+    let mut tags = Vec::new();
+    if !fcu_sym.phase.is_empty() && fcu_sym.phase != "runtime" {
+        tags.push(format!("phase: `{}`", fcu_sym.phase));
+    }
+    if let Some(ref err_row) = fcu_sym.error_row {
+        tags.push(format!("errors: `{err_row}`"));
+    }
+    if let Some(ref eff_row) = fcu_sym.effect_row {
+        tags.push(format!("effects: `{eff_row}`"));
+    }
+    if let Some(ref purity) = fcu_sym.purity_tier {
+        tags.push(format!("purity: `{purity}`"));
+    }
+    if let Some(ref safety) = fcu_sym.safety_level {
+        tags.push(format!("safety: `{safety}`"));
+    }
+    if !tags.is_empty() {
+        md.push_str("\n\n");
+        md.push_str(&tags.join(" · "));
+    }
+}
+
+fn build_fcu_only_hover_json(sym: &FcuSymbolSemantics, range: Option<LspRange>) -> JsonValue {
+    let sig = if !sym.signature.is_empty() {
+        sym.signature.as_str()
+    } else {
+        sym.qualified_name.as_str()
+    };
+    let mut md = format!("```flurry\n{sig}\n```");
+    append_fcu_metadata_md(&mut md, sym);
+    let mut fields = vec![(
+        "contents",
+        JsonValue::object([
+            ("kind", JsonValue::from("markdown")),
+            ("value", JsonValue::from(md)),
+        ]),
+    )];
+    if let Some(r) = range {
+        fields.push(("range", r.to_json()));
+    }
+    JsonValue::object(fields)
+}
+
+fn build_hover_json(
+    sym: &SymbolInfo,
+    fcu_sym: Option<&FcuSymbolSemantics>,
+    range: Option<LspRange>,
+) -> JsonValue {
+    let code_sig = fcu_sym
+        .filter(|f| !f.signature.is_empty())
+        .map(|f| f.signature.as_str())
+        .unwrap_or(sym.detail.as_str());
+    let mut md = format!("```flurry\n{code_sig}\n```");
     if let Some(ref container) = sym.container_name
         && !container.is_empty()
     {
         md.push_str(&format!("\n*in `{container}`*"));
+    }
+    if let Some(fcu) = fcu_sym {
+        append_fcu_metadata_md(&mut md, fcu);
     }
     if let Some(ref doc) = sym.doc
         && !doc.is_empty()

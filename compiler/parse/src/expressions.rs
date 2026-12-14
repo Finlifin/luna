@@ -329,7 +329,9 @@ impl Parser<'_> {
                             return true;
                         }
                     }
-                    TokenKind::Gt | TokenKind::SeparatedGt(OpPostfix::EMPTY) | TokenKind::PipeGt => {
+                    TokenKind::Gt
+                    | TokenKind::SeparatedGt(OpPostfix::EMPTY)
+                    | TokenKind::PipeGt => {
                         return false;
                     }
                     TokenKind::Semi | TokenKind::Eof => return false,
@@ -463,9 +465,7 @@ impl Parser<'_> {
                 TokenKind::Tilde => p.try_code_splice(),
                 TokenKind::Lt
                 | TokenKind::SeparatedLt(OpPostfix::EMPTY)
-                | TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS) => {
-                    p.try_contextual_expr_type()
-                }
+                | TokenKind::SeparatedLt(OpPostfix::PIPE_MINUS) => p.try_contextual_expr_type(),
                 TokenKind::When => p.try_when_statement(),
                 TokenKind::LParen => p.try_unit_or_parenthesis_or_tuple(),
                 TokenKind::LBracket => p.try_list(),
@@ -2187,6 +2187,9 @@ impl Parser<'_> {
     /// Literal extension expression (e.g., `123px`, `45deg`)
     pub(crate) fn try_literal_extension_expr(&mut self, left: NodeIndex) -> ParseResult {
         self.scoped_with_expected_prefix(&[TokenKind::Id], |p| {
+            let Some(left_span) = p.ast.get_span(left) else {
+                return Err(ParseError::MeetPostId);
+            };
             match p.ast.get_node_kind(left) {
                 Some(
                     NodeKind::Int
@@ -2209,10 +2212,12 @@ impl Parser<'_> {
                 return Ok(0);
             }
 
-            let span = rustc_span::Span::new(
-                p.ast.get_span(left).unwrap().lo(),
-                p.ast.get_span(id).unwrap().hi(),
-            );
+            let id_hi = p
+                .ast
+                .get_span(id)
+                .map(|sp| sp.hi())
+                .unwrap_or_else(|| left_span.hi());
+            let span = rustc_span::Span::new(left_span.lo(), id_hi);
             Ok(NodeBuilder::new(NodeKind::LiteralExtension, span)
                 .add_single_child(left)
                 .add_single_child(id)

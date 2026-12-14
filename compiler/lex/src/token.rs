@@ -7,60 +7,60 @@ pub type Index = usize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     // operators
-    Plus,                       // +
-    PlusEq,                     // +=
-    SeparatedPlus(OpPostfix),   // " +... "
-    Lt,                         // <
-    LtEq,                       // <=
-    SeparatedLt(OpPostfix),     // " <... "
-    Gt,                         // >
-    GtEq,                       // >=
-    SeparatedGt(OpPostfix),     // " >... "
-    Bang,                       // !
-    BangEq,                     // !=
-    Minus,                      // -
-    Arrow,                      // ->
-    MinusEq,                    // -=
-    SeparatedMinus(OpPostfix),  // " -... "
-    Dot,                        // .
-    Colon,                      // :
-    ColonColon,                 // ::
-    ColonTilde,                 // :~
-    ColonMinus,                 // :-
-    Star,                       // *
-    StarEq,                     // *=
-    SeparatedStar(OpPostfix),   // " *... "
-    Slash,                      // /
-    SlashEq,                    // /=
-    SeparatedSlash(OpPostfix),  // " /... "
-    Percent,                    // %
-    PercentEq,                  // %=
+    Plus,                        // +
+    PlusEq,                      // +=
+    SeparatedPlus(OpPostfix),    // " +... "
+    Lt,                          // <
+    LtEq,                        // <=
+    SeparatedLt(OpPostfix),      // " <... "
+    Gt,                          // >
+    GtEq,                        // >=
+    SeparatedGt(OpPostfix),      // " >... "
+    Bang,                        // !
+    BangEq,                      // !=
+    Minus,                       // -
+    Arrow,                       // ->
+    MinusEq,                     // -=
+    SeparatedMinus(OpPostfix),   // " -... "
+    Dot,                         // .
+    Colon,                       // :
+    ColonColon,                  // ::
+    ColonTilde,                  // :~
+    ColonMinus,                  // :-
+    Star,                        // *
+    StarEq,                      // *=
+    SeparatedStar(OpPostfix),    // " *... "
+    Slash,                       // /
+    SlashEq,                     // /=
+    SeparatedSlash(OpPostfix),   // " /... "
+    Percent,                     // %
+    PercentEq,                   // %=
     SeparatedPercent(OpPostfix), // " %... "
-    Eq,               // =
-    FatArrow,         // =>
-    EqEq,             // ==
-    EqEqEq,           // ==>
-    Tilde,            // ~
-    TildeGt,          // ~>
-    Pipe,             // |
-    PipeGt,           // |>
-    Hash,             // #
-    Question,         // ?
-    Backslash,        // \
-    Ampersand,        // &
-    LBracket,         // [
-    RBracket,         // ]
-    LParen,           // (
-    RParen,           // )
-    LBrace,           // {
-    RBrace,           // }
-    Comma,            // ,
-    Quote,            // '
-    Semi,             // ;
-    Caret,            // ^
-    Dollar,           // $
-    At,               // @
-    Underscore,       // _
+    Eq,                          // =
+    FatArrow,                    // =>
+    EqEq,                        // ==
+    EqEqEq,                      // ==>
+    Tilde,                       // ~
+    TildeGt,                     // ~>
+    Pipe,                        // |
+    PipeGt,                      // |>
+    Hash,                        // #
+    Question,                    // ?
+    Backslash,                   // \
+    Ampersand,                   // &
+    LBracket,                    // [
+    RBracket,                    // ]
+    LParen,                      // (
+    RParen,                      // )
+    LBrace,                      // {
+    RBrace,                      // }
+    Comma,                       // ,
+    Quote,                       // '
+    Semi,                        // ;
+    Caret,                       // ^
+    Dollar,                      // $
+    At,                          // @
+    Underscore,                  // _
 
     // primitive literals
     Str, // "..."
@@ -164,10 +164,7 @@ pub enum TokenKind {
     Where,     // where
 
     // others
-    Id,           // identifier
-    MacroContent, // macro content, 当lexer碰到`'`字符后, 向后看到第一个非空字符为 `{` 的时候,
-    // 认为是宏内容, 开始识别macro content, 并按栈式处理遇到的 `{` 和 `}`, 当最后一个 `}` 闭合栈时,
-    // 结束macro content, 这时的 `from` 是 `'` 的位置, `to` 是最后一个 `}` 的位置
+    Id,      // identifier
     Comment, // -- comment or {- comment -}
     Invalid, // invalid token
     Sof,     // start of file
@@ -374,7 +371,6 @@ impl TokenKind {
             TokenKind::While => "while",
             TokenKind::Where => "where",
             TokenKind::Id => "<identifier>",
-            TokenKind::MacroContent => "<macro content>",
             TokenKind::Comment => "<comment>",
             TokenKind::Invalid => "<invalid>",
             TokenKind::Sof => "<start of file>",
@@ -554,7 +550,6 @@ impl TokenKind {
             TokenKind::Where => "kw_where",
 
             TokenKind::Id => "id",
-            TokenKind::MacroContent => "macro_content",
             TokenKind::Comment => "comment",
             TokenKind::Invalid => "invalid",
             TokenKind::Sof => "sof",
@@ -720,7 +715,6 @@ impl TokenKind {
             "kw_where" => TokenKind::Where,
 
             "id" => TokenKind::Id,
-            "macro_content" => TokenKind::MacroContent,
             "comment" => TokenKind::Comment,
             "invalid" => TokenKind::Invalid,
             "sof" => TokenKind::Sof,
@@ -882,7 +876,6 @@ impl TokenKind {
         TokenKind::While,
         TokenKind::Where,
         TokenKind::Id,
-        TokenKind::MacroContent,
         TokenKind::Comment,
         TokenKind::Invalid,
         TokenKind::Sof,

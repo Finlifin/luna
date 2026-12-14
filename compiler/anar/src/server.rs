@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::analysis::{
-    LspDiagnostic, WorkspaceAnalyzer, folding_ranges_for_text, format_text, normalize_path,
+    LspDiagnostic, SemanticProvider, WorkspaceAnalyzer, folding_ranges_for_text, format_text,
+    normalize_path,
 };
 use crate::index::{semantic_token_modifier, semantic_token_type};
 use crate::json::JsonValue;
@@ -47,6 +48,11 @@ impl LanguageServer {
 
     pub fn with_ignore_name_resolution_errors(mut self, ignore: bool) -> Self {
         self.analyzer.set_ignore_name_resolution_errors(ignore);
+        self
+    }
+
+    pub fn with_semantic_provider(mut self, provider: Option<Arc<dyn SemanticProvider>>) -> Self {
+        self.analyzer.set_semantic_provider(provider);
         self
     }
 
@@ -790,12 +796,15 @@ impl LanguageServer {
         invalidated_any
     }
 
-    /// Apply `flurry` configuration object. Returns `true` if sysroot changed.
+    /// Apply `flurry` configuration object (`settings.flurry.luna.*`, with backwards-compatible
+    /// fallback to `settings.flurry.lsp.*`, `settings.flurry.*`, and legacy `settings.flurry.anar.*`).
+    /// Returns `true` if sysroot changed.
     fn apply_flurry_settings(&mut self, settings: &JsonValue) -> bool {
         let prev_sysroot = self.analyzer.sysroot_override.clone();
         if let Some(sr) = settings
-            .get("lsp")
+            .get("luna")
             .and_then(|l| l.get_str("sysroot"))
+            .or_else(|| settings.get("lsp").and_then(|l| l.get_str("sysroot")))
             .or_else(|| settings.get_str("sysroot"))
             .or_else(|| settings.get("anar").and_then(|a| a.get_str("sysroot")))
         {
@@ -1136,9 +1145,15 @@ where
 
 fn extract_format_enable(flurry_settings: &JsonValue) -> Option<bool> {
     flurry_settings
-        .get("lsp")
+        .get("luna")
         .and_then(|l| l.get("format"))
         .and_then(|f| f.get_bool("enable"))
+        .or_else(|| {
+            flurry_settings
+                .get("lsp")
+                .and_then(|l| l.get("format"))
+                .and_then(|f| f.get_bool("enable"))
+        })
         .or_else(|| {
             flurry_settings
                 .get("format")
@@ -1154,8 +1169,17 @@ fn extract_init_format_enable(init_opts: &JsonValue) -> Option<bool> {
 
 fn extract_ignore_name_resolution_errors(flurry_settings: &JsonValue) -> Option<bool> {
     flurry_settings
-        .get("diagnostics")
-        .and_then(|d| d.get_bool("ignoreNameResolutionErrors"))
+        .get("luna")
+        .and_then(|l| {
+            l.get("diagnostics")
+                .and_then(|d| d.get_bool("ignoreNameResolutionErrors"))
+                .or_else(|| l.get_bool("ignoreNameResolutionErrors"))
+        })
+        .or_else(|| {
+            flurry_settings
+                .get("diagnostics")
+                .and_then(|d| d.get_bool("ignoreNameResolutionErrors"))
+        })
         .or_else(|| {
             flurry_settings
                 .get("lsp")

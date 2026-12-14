@@ -701,12 +701,40 @@ impl Parser<'_> {
     }
 
     fn try_clause_with_delimiter(&mut self, delimited: bool) -> ParseResult {
+        self.try_clause_with_options(delimited, true)
+    }
+
+    fn try_normal_form_param(&mut self) -> ParseResult {
+        self.try_clause_with_options(true, false)
+    }
+
+    fn try_clause_with_options(
+        &mut self,
+        delimited: bool,
+        allow_contract_clauses: bool,
+    ) -> ParseResult {
         self.scoped(|p| {
             if delimited && let Some(err) = p.check_param_heuristics() {
                 return Err(err);
             }
-            // Verification and outcome clauses
+            // Verification and outcome clauses belong in `where` clauses, not `<...>` NF params.
             match p.peek_next_token().kind {
+                TokenKind::Requires
+                | TokenKind::Ensures
+                | TokenKind::Decreases
+                | TokenKind::Outcomes
+                    if !allow_contract_clauses =>
+                {
+                    let kw = p.peek_next_token().kind;
+                    return Err(ParseError::invalid_syntax(
+                        format!(
+                            "`{}` contract clauses are not allowed inside `<...>` normal-form parameters; place them in a `where` clause instead",
+                            kw.lexme().trim()
+                        ),
+                        kw,
+                        p.next_token_span(),
+                    ));
+                }
                 TokenKind::Requires => return p.parse_predicate_clause(TokenKind::Requires),
                 TokenKind::Ensures => return p.parse_predicate_clause(TokenKind::Ensures),
                 TokenKind::Decreases => return p.parse_predicate_clause(TokenKind::Decreases),
@@ -717,7 +745,7 @@ impl Parser<'_> {
             // quote decl_clause
             if p.peek(TokenKind::KwQuote.as_ref()) {
                 return p.parse_wrapper_param(NodeKind::QuoteDeclClause, |p| {
-                    p.try_clause_with_delimiter(delimited)
+                    p.try_clause_with_options(delimited, allow_contract_clauses)
                 });
             }
 
@@ -1228,7 +1256,7 @@ impl Parser<'_> {
             let id = p.try_id()?;
             let parameters = p.try_multi_with_bracket(
                 &[Rule::comma("normal-form parameter", |p| {
-                    p.try_clause_with_delimiter(true)
+                    p.try_normal_form_param()
                 })],
                 (TokenKind::Lt, TokenKind::Gt),
             )?;

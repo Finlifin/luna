@@ -958,6 +958,9 @@ impl PegMatchNode {
     }
 }
 
+/// Maximum recursion depth permitted during Packrat PEG evaluation to prevent thread stack overflow.
+pub const MAX_PEG_DEPTH: usize = 256;
+
 struct PackratEngine<'a, 'b> {
     input_tokens: &'a [MacroToken],
     grammar: &'a PegGrammar,
@@ -972,6 +975,7 @@ struct PackratEngine<'a, 'b> {
     furthest_pos: usize,
     furthest_expected: Option<String>,
     suppress_error_tracking: bool,
+    depth: usize,
 }
 
 impl<'a, 'b> PackratEngine<'a, 'b> {
@@ -1004,14 +1008,93 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
         }
     }
 
+    #[inline(never)]
+    fn eval_flurry_node(
+        &mut self,
+        expr: &PegExpr,
+        kind: AstNodeKind,
+        pos: usize,
+    ) -> Result<Option<(usize, Box<PegMatchNode>)>, Box<MacroError>> {
+        let key = (kind, pos);
+        if let Some(cached) = self.flurry_memo.get(&key).cloned() {
+            if cached.is_none() {
+                self.note_failure(pos, expr);
+            }
+            return Ok(cached.map(|(end, tree)| {
+                (
+                    end,
+                    Box::new(PegMatchNode::Leaf {
+                        rule: kind.as_str().to_string(),
+                        start: pos,
+                        end,
+                        ast: Some(tree),
+                    }),
+                )
+            }));
+        }
+
+        let matched = match self.parser.parse_fragment_at(pos, fragment_kind_for(kind)) {
+            Ok(Some(m)) => {
+                let tree = snapshot_ast_subtree(
+                    &self.parser.ast,
+                    m.root,
+                    self.input_tokens,
+                    m.start_cursor,
+                    m.end_cursor,
+                    self.src_text,
+                    self.base_pos,
+                    self.token_byte_ranges,
+                    self.call_site,
+                );
+                Some((m.end_cursor, tree))
+            }
+            Ok(None) | Err(_) => {
+                self.note_failure(pos, expr);
+                None
+            }
+        };
+
+        self.check_memo_budget().map_err(Box::new)?;
+        self.flurry_memo.insert(key, matched.clone());
+        Ok(matched.map(|(end, tree)| {
+            (
+                end,
+                Box::new(PegMatchNode::Leaf {
+                    rule: kind.as_str().to_string(),
+                    start: pos,
+                    end,
+                    ast: Some(tree),
+                }),
+            )
+        }))
+    }
+
     fn eval(
         &mut self,
         expr: &PegExpr,
         pos: usize,
-    ) -> Result<Option<(usize, PegMatchNode)>, MacroError> {
+    ) -> Result<Option<(usize, Box<PegMatchNode>)>, Box<MacroError>> {
+        if self.depth >= MAX_PEG_DEPTH {
+            return Err(Box::new(MacroError::new(
+                MacroErrorKind::DepthExceeded,
+                format!("PEG evaluation recursion depth limit ({MAX_PEG_DEPTH}) exceeded"),
+                self.call_site,
+            )));
+        }
+        self.depth += 1;
+        let res = self.eval_inner(expr, pos);
+        self.depth -= 1;
+        res
+    }
+
+    fn eval_inner(
+        &mut self,
+        expr: &PegExpr,
+        pos: usize,
+    ) -> Result<Option<(usize, Box<PegMatchNode>)>, Box<MacroError>> {
         self.budget
             .consume_step()
-            .map_err(|e| e.with_span(self.call_site))?;
+            .map_err(|e| Box::new(e.with_span(self.call_site)))?;
 
         match expr {
             PegExpr::Literal(expected) => {
@@ -1019,12 +1102,12 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                     if tok.text == *expected {
                         return Ok(Some((
                             pos + 1,
-                            PegMatchNode::Leaf {
+                            Box::new(PegMatchNode::Leaf {
                                 rule: "literal".to_string(),
                                 start: pos,
                                 end: pos + 1,
                                 ast: None,
-                            },
+                            }),
                         )));
                     }
                 }
@@ -1036,90 +1119,37 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                     if tok.kind == *kind {
                         return Ok(Some((
                             pos + 1,
-                            PegMatchNode::Leaf {
+                            Box::new(PegMatchNode::Leaf {
                                 rule: kind.symbol_name().to_string(),
                                 start: pos,
                                 end: pos + 1,
                                 ast: None,
-                            },
+                            }),
                         )));
                     }
                 }
                 self.note_failure(pos, expr);
                 Ok(None)
             }
-            PegExpr::FlurryNode(kind) => {
-                let key = (*kind, pos);
-                if let Some(cached) = self.flurry_memo.get(&key).cloned() {
-                    if cached.is_none() {
-                        self.note_failure(pos, expr);
-                    }
-                    return Ok(cached.map(|(end, tree)| {
-                        (
-                            end,
-                            PegMatchNode::Leaf {
-                                rule: kind.as_str().to_string(),
-                                start: pos,
-                                end,
-                                ast: Some(tree),
-                            },
-                        )
-                    }));
-                }
-
-                let matched = match self.parser.parse_fragment_at(pos, fragment_kind_for(*kind)) {
-                    Ok(Some(m)) => {
-                        let tree = snapshot_ast_subtree(
-                            &self.parser.ast,
-                            m.root,
-                            self.input_tokens,
-                            m.start_cursor,
-                            m.end_cursor,
-                            self.src_text,
-                            self.base_pos,
-                            self.token_byte_ranges,
-                            self.call_site,
-                        );
-                        Some((m.end_cursor, tree))
-                    }
-                    Ok(None) | Err(_) => {
-                        self.note_failure(pos, expr);
-                        None
-                    }
-                };
-
-                self.check_memo_budget()?;
-                self.flurry_memo.insert(key, matched.clone());
-                Ok(matched.map(|(end, tree)| {
-                    (
-                        end,
-                        PegMatchNode::Leaf {
-                            rule: kind.as_str().to_string(),
-                            start: pos,
-                            end,
-                            ast: Some(tree),
-                        },
-                    )
-                }))
-            }
+            PegExpr::FlurryNode(kind) => self.eval_flurry_node(expr, *kind, pos),
             PegExpr::RuleRef(name) => {
                 let key = (name.clone(), pos);
                 if let Some(cached) = self.rule_memo.get(&key).cloned() {
                     if cached.is_none() {
                         self.note_failure(pos, expr);
                     }
-                    return Ok(cached);
+                    return Ok(cached.map(|(end, node)| (end, Box::new(node))));
                 }
 
                 let rule_expr = &self
                     .grammar
                     .rule(name)
                     .ok_or_else(|| {
-                        MacroError::new(
+                        Box::new(MacroError::new(
                             MacroErrorKind::PegGrammarError,
                             format!("undefined PEG rule `{name}`"),
                             self.call_site,
-                        )
+                        ))
                     })?
                     .expr;
 
@@ -1137,9 +1167,9 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                         },
                     )
                 });
-                self.check_memo_budget()?;
+                self.check_memo_budget().map_err(Box::new)?;
                 self.rule_memo.insert(key, wrapped.clone());
-                Ok(wrapped)
+                Ok(wrapped.map(|(end, node)| (end, Box::new(node))))
             }
             PegExpr::Choice(alts) => {
                 for alt in alts {
@@ -1157,22 +1187,22 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                         return Ok(None);
                     };
                     cur = next;
-                    items.push(node);
+                    items.push(*node);
                 }
                 Ok(Some((
                     cur,
-                    PegMatchNode::Group {
+                    Box::new(PegMatchNode::Group {
                         start: pos,
                         end: cur,
                         items,
-                    },
+                    }),
                 )))
             }
             PegExpr::ZeroOrMore(inner) => {
                 let mut cur = pos;
                 let mut items = Vec::new();
                 while let Some((next, node)) = self.eval(inner, cur)? {
-                    items.push(node);
+                    items.push(*node);
                     if next == cur {
                         break;
                     }
@@ -1180,11 +1210,11 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                 }
                 Ok(Some((
                     cur,
-                    PegMatchNode::Group {
+                    Box::new(PegMatchNode::Group {
                         start: pos,
                         end: cur,
                         items,
-                    },
+                    }),
                 )))
             }
             PegExpr::OneOrMore(inner) => {
@@ -1192,10 +1222,10 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                     return Ok(None);
                 };
                 let mut cur = first_end;
-                let mut items = vec![first_node];
+                let mut items = vec![*first_node];
                 if cur > pos {
                     while let Some((next, node)) = self.eval(inner, cur)? {
-                        items.push(node);
+                        items.push(*node);
                         if next == cur {
                             break;
                         }
@@ -1204,11 +1234,11 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                 }
                 Ok(Some((
                     cur,
-                    PegMatchNode::Group {
+                    Box::new(PegMatchNode::Group {
                         start: pos,
                         end: cur,
                         items,
-                    },
+                    }),
                 )))
             }
             PegExpr::Optional(inner) => {
@@ -1217,11 +1247,11 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                 } else {
                     Ok(Some((
                         pos,
-                        PegMatchNode::Group {
+                        Box::new(PegMatchNode::Group {
                             start: pos,
                             end: pos,
                             items: Vec::new(),
-                        },
+                        }),
                     )))
                 }
             }
@@ -1233,11 +1263,11 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                 if ok {
                     Ok(Some((
                         pos,
-                        PegMatchNode::Group {
+                        Box::new(PegMatchNode::Group {
                             start: pos,
                             end: pos,
                             items: Vec::new(),
-                        },
+                        }),
                     )))
                 } else {
                     self.note_failure(pos, expr);
@@ -1255,11 +1285,11 @@ impl<'a, 'b> PackratEngine<'a, 'b> {
                 } else {
                     Ok(Some((
                         pos,
-                        PegMatchNode::Group {
+                        Box::new(PegMatchNode::Group {
                             start: pos,
                             end: pos,
                             items: Vec::new(),
-                        },
+                        }),
                     )))
                 }
             }
@@ -1450,12 +1480,13 @@ pub fn parse_peg_input(
         furthest_pos: 0,
         furthest_expected: None,
         suppress_error_tracking: false,
+        depth: 0,
     };
 
     let entry_expr = PegExpr::RuleRef("Entry".to_string());
-    let matched = engine.eval(&entry_expr, 0)?;
+    let matched = engine.eval(&entry_expr, 0).map_err(|e| *e)?;
 
-    let Some((end_pos, root_match)) = matched else {
+    let Some((end_pos, root_match_box)) = matched else {
         let err_pos = engine.furthest_pos;
         let err_span = input_tokens
             .get(err_pos)
@@ -1504,6 +1535,7 @@ pub fn parse_peg_input(
         ));
     }
 
+    let root_match = *root_match_box;
     match param_shape {
         PegParamShape::PegNode => {
             let tree = flatten_peg_tree(

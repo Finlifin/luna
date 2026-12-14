@@ -21,18 +21,6 @@ impl MacroId {
         local: 1,
     };
 
-    /// Synthetic identity reserved for built-in `@meta.macros.define_macro1`.
-    pub const BUILTIN_DEFINE_MACRO1: Self = Self {
-        package: u32::MAX,
-        local: 2,
-    };
-
-    /// Synthetic identity reserved for built-in `@meta.macros.define_macro2`.
-    pub const BUILTIN_DEFINE_MACRO2: Self = Self {
-        package: u32::MAX,
-        local: 3,
-    };
-
     /// Synthetic identity reserved for built-in `@builtin.str.raw_aligned`.
     pub const BUILTIN_RAW_STR_ALIGNED: Self = Self {
         package: u32::MAX,
@@ -116,7 +104,7 @@ impl fmt::Display for MacroVisibility {
     }
 }
 
-/// Flurry AST node categories selectable by `@define_macro1` signatures and PEG rules.
+/// Flurry AST node categories selectable by Mode 1 (`^attrs.macros.ast`) and Mode 2 (`^attrs.macros.peg`) macros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AstNodeKind {
     FlurryPattern,
@@ -191,13 +179,9 @@ pub enum MacroInputMode {
     BuiltinStringify,
     /// Built-in `@builtin.concat_idents(...)` concatenating valid identifier pieces into an identifier.
     BuiltinConcatIdents,
-    /// Built-in `@meta.macros.define_macro1 { mapping_definition }`.
-    BuiltinDefineMacro1,
-    /// Built-in `@meta.macros.define_macro2 { peg_rule* mapping_definition }`.
-    BuiltinDefineMacro2,
-    /// Mode 1 AST construction macro defined via `@define_macro1`.
+    /// Mode 1 AST construction macro (`^attrs.macros.ast(...)`).
     Ast { params: Vec<AstParamShape> },
-    /// Mode 2 PEG construction macro defined via `@define_macro2`.
+    /// Mode 2 PEG construction macro (`^attrs.macros.peg(...)`).
     Peg {
         grammar: PegGrammar,
         param_shape: PegParamShape,
@@ -220,8 +204,6 @@ impl MacroInputMode {
             Self::BuiltinFile => "builtin-file",
             Self::BuiltinStringify => "builtin-stringify",
             Self::BuiltinConcatIdents => "builtin-concat-idents",
-            Self::BuiltinDefineMacro1 => "builtin-define-macro1",
-            Self::BuiltinDefineMacro2 => "builtin-define-macro2",
             Self::Ast { .. } => "ast",
             Self::Peg { .. } => "peg",
             Self::RawSource => "raw-source",
@@ -303,11 +285,10 @@ impl MacroRegistry {
         Self::default()
     }
 
-    /// Registry populated with built-in macros such as `builtin.str.raw` and `meta.macros.define_macro1`.
+    /// Registry populated with built-in macros such as `builtin.str.raw` and `builtin.include_str`.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         reg.register_module_root("builtin");
-        reg.register_module_root("meta");
         reg.register(MacroDescriptor {
             id: MacroId::BUILTIN_RAW_STR,
             canonical_path: vec!["builtin".into(), "str".into(), "raw".into()],
@@ -361,24 +342,6 @@ impl MacroRegistry {
                 mode,
             });
         }
-        reg.register(MacroDescriptor {
-            id: MacroId::BUILTIN_DEFINE_MACRO1,
-            canonical_path: vec!["meta".into(), "macros".into(), "define_macro1".into()],
-            package: u32::MAX,
-            module_path: vec!["meta".into(), "macros".into()],
-            vis: MacroVisibility::Public,
-            def_site: None,
-            mode: MacroInputMode::BuiltinDefineMacro1,
-        });
-        reg.register(MacroDescriptor {
-            id: MacroId::BUILTIN_DEFINE_MACRO2,
-            canonical_path: vec!["meta".into(), "macros".into(), "define_macro2".into()],
-            package: u32::MAX,
-            module_path: vec!["meta".into(), "macros".into()],
-            vis: MacroVisibility::Public,
-            def_site: None,
-            mode: MacroInputMode::BuiltinDefineMacro2,
-        });
         reg
     }
 

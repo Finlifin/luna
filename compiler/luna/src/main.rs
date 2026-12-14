@@ -3,8 +3,9 @@
 use luna::agent::format::{OutputFormat, render_check_report};
 use luna::cli::{self, Command, Emit, HostOutput, InspectCommand, QueryCommand};
 use luna::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, dump_ast_or_hir, dump_iir_path_fcu, emit_artifact_path_fcu,
-    fcu_default_lto_mode, fcu_opt_level, format_test_report_with_options, test_path_fcu,
+    FcuBuildOptions, FlimgBuildContext, build_path_fcu, dump_ast_or_hir,
+    dump_iir_path_fcu_with_options, emit_artifact_path_fcu, fcu_default_lto_mode, fcu_opt_level,
+    format_test_report_with_options, invoke_comptime_entry_fcu_with_options, test_path_fcu,
 };
 use luna::host::fcu_codegen::SingleModuleArtifact;
 use luna::pkg::sysroot::{SysrootContext, resolve_sysroot};
@@ -31,7 +32,7 @@ fn main() -> ExitCode {
         return fmt::run_cli(sub_args);
     }
     if let Command::Lsp(sub_args) = command {
-        return anar::cli::run(sub_args);
+        return luna::lsp::run_lsp_cli(sub_args);
     }
     if let Command::Mcp(sub_args) = command {
         return luna::mcp::McpServer::run_cli(sub_args);
@@ -275,12 +276,21 @@ fn main() -> ExitCode {
             .and_then(|sysroot| {
                 let cache_dir = options.incremental.effective_cache_dir();
                 let jobs = options.incremental.effective_jobs();
-                luna::fcu_driver::invoke_comptime_entry_fcu(
+                let target = options.build_targets.effective_fcu_target();
+                let build_ctx = FlimgBuildContext::from_cli(
+                    &options.build_modes,
+                    &options.build_targets,
+                    fcu_iir::OptimizationLevel::O0,
+                    &options.debug,
+                );
+                invoke_comptime_entry_fcu_with_options(
                     &options.input,
                     &sysroot,
                     &cache_dir,
                     jobs,
                     &entry,
+                    Some(&target),
+                    &build_ctx,
                 )
             })
             .and_then(|out| write_text_output(&options, &out)),
@@ -390,7 +400,21 @@ fn run_fcu_dump_iir(options: &cli::Options, _entry: &str) -> Result<(), String> 
         .as_ref()
         .map(|m| m.effective_entry.as_path())
         .unwrap_or(options.input.as_path());
-    let dump = dump_iir_path_fcu(effective_entry, &sysroot, &cache_dir, jobs)?;
+    let target = options.build_targets.effective_fcu_target();
+    let build_ctx = FlimgBuildContext::from_cli(
+        &options.build_modes,
+        &options.build_targets,
+        fcu_iir::OptimizationLevel::O0,
+        &options.debug,
+    );
+    let dump = dump_iir_path_fcu_with_options(
+        effective_entry,
+        &sysroot,
+        &cache_dir,
+        jobs,
+        Some(&target),
+        &build_ctx,
+    )?;
     let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
         "iir",
         &dump,
@@ -426,6 +450,7 @@ fn run_fcu_build(
             target_triple: options.build_targets.effective_llvm_triple(),
             target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
+            target_attrs: options.build_targets.effective_llvm_target_attrs(),
             build_mode: options.build_modes.default_mode.clone(),
             package_build_modes: options.build_modes.package_modes.clone(),
             entry_fn: explicit_entry,
@@ -491,6 +516,7 @@ fn run_fcu_build(
             target_triple: options.build_targets.effective_llvm_triple(),
             target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
+            target_attrs: options.build_targets.effective_llvm_target_attrs(),
             build_mode: options.build_modes.default_mode.clone(),
             package_build_modes: options.build_modes.package_modes.clone(),
             entry_fn: explicit_entry,
@@ -525,6 +551,7 @@ fn run_fcu_build(
         target_triple: options.build_targets.effective_llvm_triple(),
         target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
+        target_attrs: options.build_targets.effective_llvm_target_attrs(),
         build_mode: options.build_modes.default_mode.clone(),
         package_build_modes: options.build_modes.package_modes.clone(),
         entry_fn: Some(entry.to_string()),
@@ -565,6 +592,7 @@ fn run_fcu_test(
         target_triple: options.build_targets.effective_llvm_triple(),
         target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
+        target_attrs: options.build_targets.effective_llvm_target_attrs(),
         build_mode: options.build_modes.default_mode.clone(),
         package_build_modes: options.build_modes.package_modes.clone(),
         entry_fn: None,

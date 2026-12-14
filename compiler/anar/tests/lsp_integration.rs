@@ -1550,3 +1550,250 @@ pub fn broken_macro() -> i32 {
         "expected E3xxx macro diagnostic, got: {bad_diags:?}"
     );
 }
+
+#[test]
+fn lsp_settings_flurry_luna_branding_and_semantic_provider_integration() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use anar::{
+        FcuPackageSemantics, FcuSymbolSemantics, LspDiagnostic, LspPosition, LspRange,
+        SemanticProvider,
+    };
+
+    struct StubFcuProvider;
+
+    impl SemanticProvider for StubFcuProvider {
+        fn analyze_package(
+            &self,
+            _pkg_root: &Path,
+            active_file: Option<&Path>,
+            _sysroot: Option<&Path>,
+            _open_docs: &BTreeMap<PathBuf, String>,
+        ) -> Option<FcuPackageSemantics> {
+            let file = active_file?.to_path_buf();
+            let mut sem = FcuPackageSemantics {
+                ran_full_fcu: true,
+                ..Default::default()
+            };
+            sem.diagnostics.insert(
+                file.clone(),
+                vec![LspDiagnostic {
+                    range: LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 10)),
+                    severity: 1,
+                    code: Some("E2001".to_string()),
+                    message: "type mismatch: expected `i32`, found `str`".to_string(),
+                    related: Vec::new(),
+                }],
+            );
+            let sym = FcuSymbolSemantics {
+                qualified_name: "demo.compute".to_string(),
+                name: "compute".to_string(),
+                kind: "fn".to_string(),
+                signature: "fn compute: fn(x: i32) -> !IoErr %Log i32".to_string(),
+                phase: "runtime".to_string(),
+                error_row: Some("[IoErr]".to_string()),
+                effect_row: Some("[Log]".to_string()),
+                safety_level: Some("safe".to_string()),
+                purity_tier: Some("effectful".to_string()),
+                file: Some(file.clone()),
+                line: Some(0),
+            };
+            sem.symbols_by_qname
+                .insert(sym.qualified_name.clone(), sym.clone());
+            sem.symbols_by_name
+                .insert("compute".to_string(), vec![sym.clone()]);
+            sem.symbols_by_def_loc.insert((file.clone(), 0), sym);
+
+            let method = FcuSymbolSemantics {
+                qualified_name: "demo.Boxed.fcu_only_method".to_string(),
+                name: "fcu_only_method".to_string(),
+                kind: "method".to_string(),
+                signature: "method fcu_only_method: fn(self: Boxed) -> i32".to_string(),
+                phase: "runtime".to_string(),
+                error_row: None,
+                effect_row: None,
+                safety_level: Some("safe".to_string()),
+                purity_tier: Some("pure".to_string()),
+                file: Some(file),
+                line: Some(0),
+            };
+            sem.nominal_members
+                .insert("Boxed".to_string(), vec![method]);
+            Some(sem)
+        }
+    }
+
+    let tmp = TempDir::new("luna_branding_fcu");
+    let src = "pub fn compute(x: i32) -> i32 {\n    x\n}\n\nstruct Boxed { v: i32 }\nfn use_box(b: Boxed) {\n    b.\n}\n";
+    let main_path = tmp.write("main.fl", src);
+    let main_uri = path_to_uri(&main_path);
+
+    // 1. Verify settings.flurry.luna.* configuration keys (and serverInfo.name == "luna").
+    let requests = vec![
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(1)),
+            ("method", JsonValue::from("initialize")),
+            (
+                "params",
+                JsonValue::object([
+                    ("rootUri", JsonValue::from(path_to_uri(&tmp.path))),
+                    (
+                        "initializationOptions",
+                        JsonValue::object([(
+                            "flurry",
+                            JsonValue::object([(
+                                "luna",
+                                JsonValue::object([
+                                    (
+                                        "sysroot",
+                                        JsonValue::from(
+                                            repo_library_dir().to_string_lossy().as_ref(),
+                                        ),
+                                    ),
+                                    (
+                                        "format",
+                                        JsonValue::object([("enable", JsonValue::Bool(true))]),
+                                    ),
+                                    (
+                                        "diagnostics",
+                                        JsonValue::object([(
+                                            "ignoreNameResolutionErrors",
+                                            JsonValue::Bool(false),
+                                        )]),
+                                    ),
+                                ]),
+                            )]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("textDocument/didOpen")),
+            (
+                "params",
+                JsonValue::object([(
+                    "textDocument",
+                    JsonValue::object([
+                        ("uri", JsonValue::from(main_uri.as_str())),
+                        ("languageId", JsonValue::from("flurry")),
+                        ("version", JsonValue::from(1)),
+                        ("text", JsonValue::from(src)),
+                    ]),
+                )]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(2)),
+            ("method", JsonValue::from("textDocument/hover")),
+            (
+                "params",
+                JsonValue::object([
+                    (
+                        "textDocument",
+                        JsonValue::object([("uri", JsonValue::from(main_uri.as_str()))]),
+                    ),
+                    (
+                        "position",
+                        JsonValue::object([
+                            ("line", JsonValue::from(0)),
+                            ("character", JsonValue::from(8)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(3)),
+            ("method", JsonValue::from("textDocument/completion")),
+            (
+                "params",
+                JsonValue::object([
+                    (
+                        "textDocument",
+                        JsonValue::object([("uri", JsonValue::from(main_uri.as_str()))]),
+                    ),
+                    (
+                        "position",
+                        JsonValue::object([
+                            ("line", JsonValue::from(6)),
+                            ("character", JsonValue::from(6)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("id", JsonValue::from(4)),
+            ("method", JsonValue::from("shutdown")),
+            ("params", JsonValue::Null),
+        ]),
+        JsonValue::object([
+            ("jsonrpc", JsonValue::from("2.0")),
+            ("method", JsonValue::from("exit")),
+            ("params", JsonValue::Null),
+        ]),
+    ];
+
+    let input = encode_messages(&requests);
+    let mut reader = BufReader::new(Cursor::new(input));
+    let mut out = Vec::new();
+    let mut server =
+        LanguageServer::new(None).with_semantic_provider(Some(Arc::new(StubFcuProvider)));
+    let code = server.run(&mut reader, &mut out).unwrap();
+    assert_eq!(code, 0);
+
+    let msgs = decode_messages(&out);
+    let init_res = find_response(&msgs, 1);
+    assert_eq!(
+        init_res.get("serverInfo").and_then(|s| s.get_str("name")),
+        Some("luna")
+    );
+
+    // SemanticProvider diagnostic E2001 must be published on didOpen!
+    let has_e2001 = msgs.iter().any(|m| {
+        if let RpcMessage::Notification { method, params } = m
+            && method == "textDocument/publishDiagnostics"
+            && let Some(arr) = params.get_array("diagnostics")
+        {
+            return arr.iter().any(|d| d.get_str("code") == Some("E2001"));
+        }
+        false
+    });
+    assert!(
+        has_e2001,
+        "expected FCU E2001 diagnostic in publishDiagnostics: {msgs:#?}"
+    );
+
+    // Hover on `compute` must include FCU elaborated signature, error row, and effect row!
+    let hover_res = find_response(&msgs, 2);
+    let hover_md = hover_res
+        .get("contents")
+        .and_then(|c| c.get_str("value"))
+        .unwrap_or("");
+    assert!(
+        hover_md.contains("!IoErr %Log i32")
+            && hover_md.contains("errors: `[IoErr]`")
+            && hover_md.contains("effects: `[Log]`"),
+        "expected FCU hover enrichment, got: {hover_md}"
+    );
+
+    // Dot completion on `b.` must surface FCU-provided `fcu_only_method`!
+    let comp_res = find_response(&msgs, 3);
+    let comp_items = comp_res
+        .as_array()
+        .or_else(|| comp_res.get_array("items"))
+        .expect("completion array");
+    assert!(
+        comp_items
+            .iter()
+            .any(|it| it.get_str("label") == Some("fcu_only_method")),
+        "expected FCU dot-completion member `fcu_only_method`, got: {comp_items:#?}"
+    );
+}

@@ -91,8 +91,7 @@ impl<'a> Lexer<'a> {
                 | TokenKind::Itself
                 | TokenKind::RParen
                 | TokenKind::RBracket
-                | TokenKind::RBrace
-                | TokenKind::MacroContent => true,
+                | TokenKind::RBrace => true,
                 TokenKind::Bang | TokenKind::Question | TokenKind::Hash | TokenKind::Gt => {
                     self.can_end_expression
                 }
@@ -632,7 +631,12 @@ impl<'a> Lexer<'a> {
             Some('{') => {
                 self.cursor += self.remaining.len() - next.len();
                 self.remaining = next;
-                self.recognize_macro_content(start)
+                self.advance();
+                Err(LexError::DeprecatedMacroContent {
+                    start: start as u32,
+                    message: "deprecated `'{ ... }` macro syntax was removed; use `@path { ... }` or `{{ ... }}`"
+                        .to_string(),
+                })
             }
             Some('(' | '[' | '<') | None => Ok(Token::new(TokenKind::Quote, start, self.cursor)),
             _ => self.recognize_char_content(start),
@@ -649,39 +653,6 @@ impl<'a> Lexer<'a> {
             Some('\'') | None => false,
             Some(_) => chars.next() == Some('\''),
         }
-    }
-
-    /// 识别宏内容 '{ ... }
-    fn recognize_macro_content(&mut self, start: Index) -> LexResult<Token> {
-        // 已经消费了 '，现在消费 {
-        self.advance();
-        let mut brace_count = 1;
-
-        while let Some(c) = self.current_char() {
-            match c {
-                '{' => {
-                    brace_count += 1;
-                    self.advance();
-                }
-                '}' => {
-                    brace_count -= 1;
-                    self.advance();
-                    if brace_count == 0 {
-                        // 找到了匹配的闭合括号
-                        return Ok(Token::new(TokenKind::MacroContent, start, self.cursor));
-                    }
-                }
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-
-        // 到达文件末尾但括号没有闭合
-        Err(LexError::UnterminatedMacro {
-            start: start as u32,
-            message: "Unterminated macro content, expected closing '}'".to_string(),
-        })
     }
 
     /// Read one Unicode scalar or one documented escape, followed by a quote.

@@ -280,24 +280,6 @@ pub(crate) fn expand_at_call(
                 budget,
             )
         }
-        MacroInputMode::BuiltinDefineMacro1 => Err(MacroError::new(
-            MacroErrorKind::AstInputParseError,
-            format!(
-                "`@{}` must be bound to a `const` item: `[pub] const name = @define_macro1 {{ fn(...) -> TokenBuffer {{ ... }} }}`",
-                desc.full_path()
-            ),
-            path_span,
-        )
-        .with_chain(provenance, parent_exp)),
-        MacroInputMode::BuiltinDefineMacro2 => Err(MacroError::new(
-            MacroErrorKind::PegGrammarError,
-            format!(
-                "`@{}` must be bound to a `const` item: `[pub] const name = @define_macro2 {{ Entry -> ...; fn(...) -> TokenBuffer {{ ... }} }}`",
-                desc.full_path()
-            ),
-            path_span,
-        )
-        .with_chain(provenance, parent_exp)),
         MacroInputMode::Ast { ref params } => {
             let full_name = desc.full_path();
             let (open_idx, close_idx) = find_delimited_span(

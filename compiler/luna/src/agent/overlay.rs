@@ -73,8 +73,7 @@ impl FileOverlays {
         if let Some(overlaid) = self.get(path) {
             return Ok(overlaid.to_owned());
         }
-        fs::read_to_string(path)
-            .map_err(|e| format!("cannot read '{}': {e}", path.display()))
+        fs::read_to_string(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))
     }
 
     /// Parse a CLI `--overlay <target>=<source_file>` argument.
@@ -107,8 +106,8 @@ impl FileOverlays {
     /// `[{ "path": "path/to/file.fl", "content": "contents..." }]`
     pub fn parse_overlay_json_arg(&mut self, path_or_dash: &str) -> Result<(), String> {
         let raw = read_file_or_stdin(path_or_dash.trim())?;
-        let parsed = JsonValue::parse(&raw)
-            .map_err(|e| format!("invalid --overlay-json payload: {e}"))?;
+        let parsed =
+            JsonValue::parse(&raw).map_err(|e| format!("invalid --overlay-json payload: {e}"))?;
         let more = Self::from_json_value(&parsed, None)?;
         for (k, v) in more.entries {
             self.entries.insert(k, v);
@@ -169,7 +168,10 @@ impl FileOverlays {
         let mut previous = Vec::with_capacity(self.entries.len());
         for (path, content) in &self.entries {
             let norm = normalize_path(path);
-            let prev = analyzer.open_docs.get(&norm).map(|d| (d.version, d.text.clone()));
+            let prev = analyzer
+                .open_docs
+                .get(&norm)
+                .map(|d| (d.version, d.text.clone()));
             let next_ver = prev.as_ref().map(|(v, _)| v + 1).unwrap_or(1);
             previous.push((norm.clone(), prev));
             let uri = path_to_uri(&norm);
@@ -228,13 +230,18 @@ impl MaterializedOverlay {
     /// user workspace path (for clean diagnostic/location reporting).
     pub fn map_back_path(&self, path: &Path) -> PathBuf {
         if let (Some(tmp), Some(orig)) = (&self.temp_dir, &self.source_root) {
+            let base = if orig.is_file() || orig.extension().is_some_and(|e| e == "fl") {
+                orig.parent().unwrap_or(Path::new("."))
+            } else {
+                orig.as_path()
+            };
             if let Ok(rel) = path.strip_prefix(tmp) {
-                return orig.join(rel);
+                return base.join(rel);
             }
             let norm = normalize_path(path);
             let norm_tmp = normalize_path(tmp);
             if let Ok(rel) = norm.strip_prefix(&norm_tmp) {
-                return orig.join(rel);
+                return base.join(rel);
             }
         }
         path.to_path_buf()
@@ -271,10 +278,7 @@ pub fn materialize_overlay_workspace(
     let source_root = find_overlay_mirror_root(&norm_entry, overlays);
 
     let seq = OVERLAY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_root = std::env::temp_dir().join(format!(
-        "luna-overlay-{}-{seq}",
-        std::process::id()
-    ));
+    let temp_root = std::env::temp_dir().join(format!("luna-overlay-{}-{seq}", std::process::id()));
     fs::create_dir_all(&temp_root).map_err(|e| {
         format!(
             "cannot create temporary overlay workspace '{}': {e}",
@@ -291,9 +295,8 @@ pub fn materialize_overlay_workspace(
                 .ok_or_else(|| format!("invalid file entry '{}'", source_root.display()))?;
             let dst = temp_root.join(fname);
             if let Some(overlaid) = overlays.get(&source_root) {
-                fs::write(&dst, overlaid).map_err(|e| {
-                    format!("cannot write overlaid file '{}': {e}", dst.display())
-                })?;
+                fs::write(&dst, overlaid)
+                    .map_err(|e| format!("cannot write overlaid file '{}': {e}", dst.display()))?;
             } else {
                 hardlink_or_copy(&source_root, &dst)?;
             }
@@ -359,10 +362,7 @@ fn find_overlay_mirror_root(norm_entry: &Path, overlays: &FileOverlays) -> PathB
     let start_dir = if norm_entry.is_dir() {
         norm_entry.to_path_buf()
     } else {
-        norm_entry
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf()
+        norm_entry.parent().unwrap_or(Path::new(".")).to_path_buf()
     };
 
     let mut pkg_root: Option<PathBuf> = None;
@@ -442,8 +442,8 @@ fn mirror_directory_with_overlays(
     dst_dir: &Path,
     overlays: &FileOverlays,
 ) -> Result<(), String> {
-    let rd = fs::read_dir(src_dir)
-        .map_err(|e| format!("cannot scan '{}': {e}", src_dir.display()))?;
+    let rd =
+        fs::read_dir(src_dir).map_err(|e| format!("cannot scan '{}': {e}", src_dir.display()))?;
     let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
 
@@ -463,9 +463,8 @@ fn mirror_directory_with_overlays(
         let src_path = entry.path();
         let dst_path = dst_dir.join(&name);
         if ft.is_dir() {
-            fs::create_dir_all(&dst_path).map_err(|e| {
-                format!("cannot create overlay dir '{}': {e}", dst_path.display())
-            })?;
+            fs::create_dir_all(&dst_path)
+                .map_err(|e| format!("cannot create overlay dir '{}': {e}", dst_path.display()))?;
             mirror_directory_with_overlays(root, &src_path, &dst_path, overlays)?;
         } else if ft.is_file() {
             let norm_src = normalize_path(&src_path);
@@ -529,15 +528,11 @@ mod tests {
         let obj = JsonValue::parse(r#"{"src/main.fl":"fn main() {}\n"}"#).unwrap();
         let ov1 = FileOverlays::from_json_value(&obj, Some(&base)).unwrap();
         assert_eq!(ov1.len(), 1);
-        assert_eq!(
-            ov1.get(&base.join("src/main.fl")),
-            Some("fn main() {}\n")
-        );
+        assert_eq!(ov1.get(&base.join("src/main.fl")), Some("fn main() {}\n"));
 
-        let arr = JsonValue::parse(
-            r#"[{"path":"src/lib.fl","content":"pub fn hi() -> i32 { 1 }\n"}]"#,
-        )
-        .unwrap();
+        let arr =
+            JsonValue::parse(r#"[{"path":"src/lib.fl","content":"pub fn hi() -> i32 { 1 }\n"}]"#)
+                .unwrap();
         let ov2 = FileOverlays::from_json_value(&arr, Some(&base)).unwrap();
         assert_eq!(ov2.len(), 1);
         assert_eq!(
@@ -548,10 +543,8 @@ mod tests {
 
     #[test]
     fn materializes_isolated_overlay_without_mutating_source_or_creating_symlinks() {
-        let unique = std::env::temp_dir().join(format!(
-            "luna-overlay-unit-src-{}",
-            std::process::id()
-        ));
+        let unique =
+            std::env::temp_dir().join(format!("luna-overlay-unit-src-{}", std::process::id()));
         let _ = fs::remove_dir_all(&unique);
         fs::create_dir_all(unique.join("src")).unwrap();
         fs::write(unique.join("package.fl"), "const PACKAGE = .{};\n").unwrap();
@@ -586,7 +579,12 @@ mod tests {
             // Untouched file is present as a real file (not a symlink).
             let kept_copy = tmp_dir_path.join("src/keep.fl");
             assert!(kept_copy.is_file());
-            assert!(!fs::symlink_metadata(&kept_copy).unwrap().file_type().is_symlink());
+            assert!(
+                !fs::symlink_metadata(&kept_copy)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(
                 fs::read_to_string(&kept_copy).unwrap(),
                 "pub fn kept() -> i32 { 2 }\n"

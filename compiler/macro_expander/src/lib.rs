@@ -1,7 +1,6 @@
 //! Flurry macro expansion engine (template macros, construction macros, provenance, and budgets).
 pub mod ast_input;
 pub mod construction;
-pub mod define_macros;
 pub mod imports;
 pub mod locality;
 pub mod materialize;

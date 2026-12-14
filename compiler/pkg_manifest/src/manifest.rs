@@ -193,8 +193,9 @@ impl PackageManifest {
                 if default_main.is_file() {
                     return Ok((default_main, self.name.clone()));
                 }
-                if self.bins.len() == 1 {
-                    let (bin_name, rel) = self.bins.iter().next().unwrap();
+                if self.bins.len() == 1
+                    && let Some((bin_name, rel)) = self.bins.iter().next()
+                {
                     let path = self.root_dir.join(rel);
                     if !path.is_file() {
                         return Err(format!(
@@ -1435,7 +1436,11 @@ fn eval_value(
                     }
                     a.checked_rem(b)
                 }
-                _ => unreachable!(),
+                other => {
+                    return Err(format!(
+                        "unsupported manifest arithmetic operator {other:?}"
+                    ));
+                }
             };
             out.map(ManifestValue::Int)
                 .ok_or_else(|| "integer overflow in manifest arithmetic".to_owned())
@@ -1731,11 +1736,11 @@ fn build_loaded_umbrella(
     let mut members = Vec::with_capacity(member_dirs.len());
     let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
     for dir in member_dirs {
-        let pkg = if root_package
+        let pkg = if let Some(rp) = root_package
             .as_ref()
-            .is_some_and(|rp| canonical_or_absolute(&rp.root_dir) == canonical_or_absolute(&dir))
+            .filter(|rp| canonical_or_absolute(&rp.root_dir) == canonical_or_absolute(&dir))
         {
-            root_package.clone().unwrap()
+            rp.clone()
         } else {
             parse_package_manifest(&dir.join("package.fl"))?
         };
