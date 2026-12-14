@@ -758,6 +758,8 @@ pub enum CleanupAction {
     RestoreStackPool = 9,
     /// Synchronous scope cleanup serviced by the root dispatcher.
     DropOnRoot = 10,
+    /// Marker on a closure expression indicating that invoking it consumes its captures.
+    ConsumeClosureEnv = 11,
 }
 
 impl CleanupAction {
@@ -772,6 +774,7 @@ impl CleanupAction {
             5 => Some(Self::ScopeExitDrop),
             9 => Some(Self::RestoreStackPool),
             10 => Some(Self::DropOnRoot),
+            11 => Some(Self::ConsumeClosureEnv),
             _ => None,
         }
     }
@@ -786,6 +789,7 @@ impl CleanupAction {
             Self::ScopeExitDrop => "scope-exit-drop",
             Self::RestoreStackPool => "restore-stack-pool",
             Self::DropOnRoot => "drop-on-root",
+            Self::ConsumeClosureEnv => "consume-closure-env",
         }
     }
 }

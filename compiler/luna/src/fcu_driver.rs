@@ -3349,6 +3349,7 @@ fn synthesize_drop_glue_unit(
         }
         TermData::Closure { environment, .. } => {
             let cap_vec: Vec<TermId> = environment.into_iter().collect();
+            let mut cap_drops: Vec<fcu_iir::IirId> = Vec::new();
             for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
                 if term_needs_drop_shallow(fcu, ct) {
                     let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
@@ -3360,8 +3361,64 @@ fn synthesize_drop_glue_unit(
                         TypeRef::from_closed(cptr_ty),
                         SourceRange::DUMMY,
                     );
-                    stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                    cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
                 }
+            }
+            if !cap_drops.is_empty() {
+                // One-shot closures null slot 0 (`fn_ptr`) upon invocation once they take
+                // ownership of their captures; only drop captures if `fn_ptr != null`.
+                let usize_ptr_ty = fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::Pointer(TermId::USIZE));
+                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let fn_slot_ptr = unit.push_inst(
+                    IirOp::PtrAnonField,
+                    body_ir::pack2(base_ptr.0, 0),
+                    TypeRef::from_closed(usize_ptr_ty),
+                    SourceRange::DUMMY,
+                );
+                let fn_word = unit.push_inst(
+                    IirOp::ReadPtr,
+                    fn_slot_ptr.0 as u64,
+                    TypeRef::from_closed(TermId::USIZE),
+                    SourceRange::DUMMY,
+                );
+                let zero_word = unit.push_inst(
+                    IirOp::LitU64,
+                    0,
+                    TypeRef::from_closed(TermId::USIZE),
+                    SourceRange::DUMMY,
+                );
+                let cmp_extra = unit.extra.len() as u32;
+                unit.extra.extend_from_slice(&[fn_word.0, zero_word.0]);
+                let is_live = unit.push_inst(
+                    IirOp::ScalarCmp,
+                    body_ir::pack_sub(fcu_iir::ScalarCmpOp::Ne as u8, cmp_extra),
+                    TypeRef::from_closed(TermId::BOOL),
+                    SourceRange::DUMMY,
+                );
+                let drop_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                let blk_extra = unit.extra.len() as u32;
+                unit.extra.push(cap_drops.len() as u32);
+                for s in cap_drops {
+                    unit.extra.push(s.0);
+                }
+                let drop_blk = unit.push_inst(
+                    IirOp::Block,
+                    body_ir::pack2(drop_nop.0, blk_extra),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                let else_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                let if_extra = unit.extra.len() as u32;
+                unit.extra.extend_from_slice(&[drop_blk.0, else_nop.0]);
+                let if_inst = unit.push_inst(
+                    IirOp::If,
+                    body_ir::pack2(is_live.0, if_extra),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(if_inst);
             }
         }
         TermData::ContextualClosure { context, .. } => {
@@ -3371,6 +3428,7 @@ fn synthesize_drop_glue_unit(
                 }
                 _ => Vec::new(),
             };
+            let mut cap_drops: Vec<fcu_iir::IirId> = Vec::new();
             for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
                 if term_needs_drop_shallow(fcu, ct) {
                     let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
@@ -3381,8 +3439,62 @@ fn synthesize_drop_glue_unit(
                         TypeRef::from_closed(cptr_ty),
                         SourceRange::DUMMY,
                     );
-                    stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                    cap_drops.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
                 }
+            }
+            if !cap_drops.is_empty() {
+                let usize_ptr_ty = fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::Pointer(TermId::USIZE));
+                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let fn_slot_ptr = unit.push_inst(
+                    IirOp::PtrAnonField,
+                    body_ir::pack2(base_ptr.0, 0),
+                    TypeRef::from_closed(usize_ptr_ty),
+                    SourceRange::DUMMY,
+                );
+                let fn_word = unit.push_inst(
+                    IirOp::ReadPtr,
+                    fn_slot_ptr.0 as u64,
+                    TypeRef::from_closed(TermId::USIZE),
+                    SourceRange::DUMMY,
+                );
+                let zero_word = unit.push_inst(
+                    IirOp::LitU64,
+                    0,
+                    TypeRef::from_closed(TermId::USIZE),
+                    SourceRange::DUMMY,
+                );
+                let cmp_extra = unit.extra.len() as u32;
+                unit.extra.extend_from_slice(&[fn_word.0, zero_word.0]);
+                let is_live = unit.push_inst(
+                    IirOp::ScalarCmp,
+                    body_ir::pack_sub(fcu_iir::ScalarCmpOp::Ne as u8, cmp_extra),
+                    TypeRef::from_closed(TermId::BOOL),
+                    SourceRange::DUMMY,
+                );
+                let drop_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                let blk_extra = unit.extra.len() as u32;
+                unit.extra.push(cap_drops.len() as u32);
+                for s in cap_drops {
+                    unit.extra.push(s.0);
+                }
+                let drop_blk = unit.push_inst(
+                    IirOp::Block,
+                    body_ir::pack2(drop_nop.0, blk_extra),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                let else_nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                let if_extra = unit.extra.len() as u32;
+                unit.extra.extend_from_slice(&[drop_blk.0, else_nop.0]);
+                let if_inst = unit.push_inst(
+                    IirOp::If,
+                    body_ir::pack2(is_live.0, if_extra),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(if_inst);
             }
         }
         TermData::Optional(inner) => {

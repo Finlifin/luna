@@ -1696,6 +1696,7 @@ impl<'a> RewriteCtx<'a> {
                 body,
                 params,
                 captures,
+                is_oneshot,
             } => {
                 let mut changed = false;
                 let mut nc = Vec::with_capacity(captures.len());
@@ -1719,6 +1720,7 @@ impl<'a> RewriteCtx<'a> {
                         body,
                         params,
                         captures: nc,
+                        is_oneshot,
                     },
                     ty,
                     span,
@@ -2871,6 +2873,7 @@ impl<'a> UnitCloner<'a> {
                 body,
                 params,
                 captures,
+                is_oneshot,
             } => {
                 // Inside a closure, Return/Resume belong to the closure, NOT the outer inlined fn!
                 let saved_ret = self.return_target.take();
@@ -2889,6 +2892,7 @@ impl<'a> UnitCloner<'a> {
                             initializer: self.clone_inst(c.initializer),
                         })
                         .collect(),
+                    is_oneshot,
                 }
             }
             IirInstView::IntNeg(v) => IirInstView::IntNeg(self.clone_inst(v)),
@@ -3789,10 +3793,12 @@ pub(crate) fn push_inst_view(
             body,
             params,
             captures,
+            is_oneshot,
         } => {
             let idx = unit.extra.len() as u32;
             unit.extra.push(params.len() as u32);
-            unit.extra.push(captures.len() as u32);
+            let clen_word = (captures.len() as u32) | if is_oneshot { 1u32 << 31 } else { 0 };
+            unit.extra.push(clen_word);
             for p in params {
                 unit.extra.push(p.0);
             }

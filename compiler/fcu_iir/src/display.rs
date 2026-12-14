@@ -503,8 +503,13 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             body,
             params,
             captures,
+            is_oneshot,
         } => {
-            f.write_str("(closure (params")?;
+            if is_oneshot {
+                f.write_str("(closure-oneshot (params")?;
+            } else {
+                f.write_str("(closure (params")?;
+            }
             for p in params {
                 write!(f, " %{}", p.0)?;
             }

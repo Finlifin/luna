@@ -608,3 +608,172 @@ fn main() -> i32 {
         "Error-qualified `builtin.Continuation` must reject double move with E7402, got errs={errs}: {diags}"
     );
 }
+
+#[test]
+fn issue_0013_single_call_oneshot_closure_move_and_linear_guards() {
+    let dir = fresh_temp_dir("issue0013_oneshot");
+
+    // 1. Passing a local oneshot closure twice to a single-call `%c fn` parameter must be rejected.
+    let double_single_call = r#"struct Token { id: i32 }
+impl Drop for Token { fn drop(*self) {} }
+fn eat(t: Token) -> i32 { t.id }
+fn call_once(f: %c fn(*i32) -> i32, x: *i32) -> i32 where c: Type.vars.Closure { f(x) }
+fn main() -> i32 {
+    let tok = Token { id: 7 };
+    let cl = |x: *i32| -> i32 { eat(tok) + x.* };
+    var n = 10i32;
+    let a = call_once(cl, n.ref);
+    let b = call_once(cl, n.ref);
+    a + b
+}
+"#;
+    let (errs, diags) = check_case(&dir, "double_single_call", double_single_call);
+    assert!(
+        errs > 0 && (diags.contains("E7401") || diags.contains("E7402")),
+        "passing local oneshot closure twice to single-call param must fail with E7401/E7402, got errs={errs}: {diags}"
+    );
+
+    // 2. Aliasing a local oneshot closure via `let cl2 = cl` must move `cl`.
+    let alias_oneshot = r#"struct Token { id: i32 }
+impl Drop for Token { fn drop(*self) {} }
+fn eat(t: Token) -> i32 { t.id }
+fn main() -> i32 {
+    let tok = Token { id: 7 };
+    let cl = || -> i32 { eat(tok) };
+    let cl2 = cl;
+    cl() + cl2()
+}
+"#;
+    let (errs, diags) = check_case(&dir, "alias_oneshot", alias_oneshot);
+    assert!(
+        errs > 0 && (diags.contains("E7401") || diags.contains("E7402")),
+        "aliasing and calling both copies of a oneshot closure must fail with E7401/E7402, got errs={errs}: {diags}"
+    );
+
+    // 3. Transitive multi-call (`call_twice_indirect` calls `call_once(f, x)` twice) must reject oneshot closure.
+    let transitive_multi = r#"struct Token { id: i32 }
+impl Drop for Token { fn drop(*self) {} }
+fn eat(t: Token) -> i32 { t.id }
+fn call_once(f: %c fn(*i32) -> i32, x: *i32) -> i32 where c: Type.vars.Closure { f(x) }
+fn call_twice_indirect(f: %c fn(*i32) -> i32, x: *i32) -> i32 where c: Type.vars.Closure {
+    call_once(f, x) + call_once(f, x)
+}
+fn main() -> i32 {
+    let tok = Token { id: 7 };
+    var n = 10i32;
+    call_twice_indirect(|x: *i32| -> i32 { eat(tok) + x.* }, n.ref)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "transitive_multi", transitive_multi);
+    assert!(
+        errs > 0 && diags.contains("E7401"),
+        "transitive multi-call param must reject oneshot closure with E7401, got errs={errs}: {diags}"
+    );
+
+    // 4. Passing a `Linear`-capturing closure to a single-call param without exact-once guarantee -> E7409.
+    let linear_in_single_call = r#"struct MustCommit { v: i32 }
+impl builtin.Linear for MustCommit {}
+fn commit(m: MustCommit) -> i32 {
+    let MustCommit { v } = m;
+    v
+}
+fn maybe_call(cond: bool, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    if cond { f() } else { 0i32 }
+}
+fn main() -> i32 {
+    let m = MustCommit { v: 42i32 };
+    maybe_call(false, || -> i32 { commit(m) })
+}
+"#;
+    let (errs, diags) = check_case(&dir, "linear_in_single_call", linear_in_single_call);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "passing Linear-capturing closure to optional single-call param must fail with E7409, got errs={errs}: {diags}"
+    );
+
+    // 5. Positive control: passing a local oneshot closure ONCE to a single-call param succeeds at O0 & O2.
+    let single_call_ok = r#"struct Token { id: i32, log: *i32 }
+impl Drop for Token {
+    fn drop(*self) { self.log.*.* = self.log.*.* + 1i32; }
+}
+fn eat(t: Token) -> i32 { t.id }
+fn call_once(f: %c fn(*i32) -> i32, x: *i32) -> i32 where c: Type.vars.Closure { f(x) }
+fn main() -> i32 {
+    var drops = 0i32;
+    let tok = Token { id: 30i32, log: drops.ref };
+    let cl = |x: *i32| -> i32 { eat(tok) + x.* };
+    var n = 11i32;
+    let res = call_once(cl, n.ref);
+    res + drops
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "single_call_ok", single_call_ok, OptimizationLevel::O0),
+        42
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "single_call_ok", single_call_ok, OptimizationLevel::O2),
+        42
+    );
+
+    // 6. Borrowing (non-consuming) closure called twice drops its captured Drop value ONCE at scope exit.
+    let borrow_twice_ok = r#"struct Token { id: i32, log: *i32 }
+impl Drop for Token {
+    fn drop(*self) { self.log.*.* = self.log.*.* + 1i32; }
+}
+fn main() -> i32 {
+    var drops = 0i32;
+    var sum = 0i32;
+    do {
+        let tok = Token { id: 10i32, log: drops.ref };
+        let cl = |x: *i32| -> i32 { tok.id + x.* };
+        var n = 5i32;
+        sum = cl(n.ref) + cl(n.ref) + drops * 100i32;
+    };
+    sum + drops * 10i32
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "borrow_twice_ok", borrow_twice_ok, OptimizationLevel::O0),
+        40
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "borrow_twice_ok", borrow_twice_ok, OptimizationLevel::O2),
+        40
+    );
+
+    // 7. Conditional single-call helper (`if cond { f() } else { 0 }`) drops oneshot closure capture
+    //    EXACTLY ONCE on both `cond == true` (inside f) and `cond == false` (on scope exit).
+    let maybe_call_oneshot_ok = r#"struct Token { id: i32, log: *i32 }
+impl Drop for Token {
+    fn drop(*self) { self.log.*.* = self.log.*.* + 1i32; }
+}
+fn eat(t: Token) -> i32 { t.id }
+fn maybe_call(cond: bool, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    if cond { f() } else { 0i32 }
+}
+fn main() -> i32 {
+    var d1 = 0i32;
+    var d2 = 0i32;
+    let d1p = d1.ref;
+    let r1 = maybe_call(true, || -> i32 {
+        let t = Token { id: 10i32, log: d1p };
+        eat(t)
+    });
+    let t_outer1 = Token { id: 20i32, log: d1.ref };
+    let r2 = maybe_call(true, || -> i32 { eat(t_outer1) });
+    let t_outer2 = Token { id: 30i32, log: d2.ref };
+    let r3 = maybe_call(false, || -> i32 { eat(t_outer2) });
+    -- d1 == 2 (t + t_outer1), d2 == 1 (t_outer2 dropped uncalled), r1+r2+r3 == 30
+    r1 + r2 + r3 + d1 * 10i32 + d2
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "maybe_call_oneshot_ok", maybe_call_oneshot_ok, OptimizationLevel::O0),
+        51
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "maybe_call_oneshot_ok", maybe_call_oneshot_ok, OptimizationLevel::O2),
+        51
+    );
+}

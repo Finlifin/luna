@@ -2018,6 +2018,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 if !cl.captures.is_empty() {
                     let env_ptr = self.sink.fn_param(cl_fn, 0);
+                    if cl.is_oneshot {
+                        // Mark the closure environment consumed by nulling slot 0 (`fn_ptr`),
+                        // so caller/callee drop glue skips already-moved captures even on
+                        // polymorphic single-call paths (`%c fn`) or early return.
+                        let fn_slot = self.sink.build_struct_gep(
+                            cl.closure_struct_ty,
+                            env_ptr,
+                            0,
+                            "cl_fn_slot",
+                        );
+                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                        let null_ptr = self.sink.const_null(ptr_ty);
+                        self.sink.build_store(null_ptr, fn_slot);
+                    }
                     for (ci, (cap_loc, _cap_ty_term)) in cl.captures.iter().enumerate() {
                         let gep = self.sink.build_struct_gep(
                             cl.closure_struct_ty,
@@ -5309,6 +5323,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 body,
                 params,
                 captures,
+                is_oneshot,
             } => {
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                 let mut cl_param_tys =
@@ -5367,6 +5382,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         body,
                         params: params.to_vec(),
                         captures: Vec::new(),
+                        is_oneshot: false,
                     });
                     return Ok(fn_ptr);
                 }
@@ -5401,6 +5417,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     body,
                     params: params.to_vec(),
                     captures: cap_meta,
+                    is_oneshot,
                 });
                 Ok(agg)
             }
@@ -11023,6 +11040,7 @@ struct PendingClosure {
     body: IirId,
     params: Vec<LocalIdx>,
     captures: Vec<(LocalIdx, TermId)>,
+    is_oneshot: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

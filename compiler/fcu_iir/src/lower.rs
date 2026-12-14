@@ -30,7 +30,7 @@ use fcu::{
     SourceSpan, TermId, ThreadId, TypeRef, VerifyKey,
 };
 use flurry_hash::Sha256;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{
     FieldLookup, LayoutError, LayoutWorld, NominalKind, NominalLayoutIds, NormalFormRole,
     RuntimeAtom, RuntimeAtomKind, SemanticPool, SymId, TargetData, TermData, TermKey, compose_env,
@@ -325,6 +325,7 @@ struct UnitLowerer<'a> {
     // Summary extras
     flow_elisions: &'a [u32],
     cleanup_by_expr: FxHashMap<u32, SmallVec<[SummaryCleanupSite; 2]>>,
+    oneshot_closure_exprs: FxHashSet<u32>,
     declared_drop_roots: Vec<TermId>,
     callsite_by_expr: FxHashMap<u32, u32>,
 
@@ -389,7 +390,12 @@ impl<'a> UnitLowerer<'a> {
         let decoded_plan = decode_cleanup_plan(fcu.summaries.extra_slice(summary.cleanup_sites));
         let mut cleanup_by_expr: FxHashMap<u32, SmallVec<[SummaryCleanupSite; 2]>> =
             FxHashMap::default();
+        let mut oneshot_closure_exprs: FxHashSet<u32> = FxHashSet::default();
         for site in decoded_plan.sites {
+            if site.action == CleanupActionKind::ConsumeClosureEnv {
+                oneshot_closure_exprs.insert(site.body_expr_id);
+                continue;
+            }
             cleanup_by_expr
                 .entry(site.body_expr_id)
                 .or_default()
@@ -488,6 +494,7 @@ impl<'a> UnitLowerer<'a> {
             comptime_param_values: FxHashMap::default(),
             flow_elisions,
             cleanup_by_expr,
+            oneshot_closure_exprs,
             declared_drop_roots,
             callsite_by_expr,
             expr_map: FxHashMap::default(),
@@ -2233,6 +2240,15 @@ impl<'a> UnitLowerer<'a> {
                 } else {
                     (drop_id, OptTermId::some(drop_ty), Some(glue_idx))
                 }
+            }
+            CleanupActionKind::ConsumeClosureEnv => {
+                let nop = self.unit.push_inst(
+                    IirOp::Unit,
+                    0,
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (nop, OptTermId::NONE, None)
             }
             CleanupActionKind::InvokeDrop
             | CleanupActionKind::DropPartialField
@@ -4703,8 +4719,11 @@ impl<'a> UnitLowerer<'a> {
                     lowered_caps.push((c.binding, cap_ty, init));
                 }
                 let extra_idx = self.unit.extra.len() as u32;
+                let is_oneshot = self.oneshot_closure_exprs.contains(&expr_id.0);
+                let clen_word = (lowered_caps.len() as u32)
+                    | if is_oneshot { 1u32 << 31 } else { 0 };
                 self.unit.extra.push(parameters.len() as u32);
-                self.unit.extra.push(lowered_caps.len() as u32);
+                self.unit.extra.push(clen_word);
                 for p in parameters.iter() {
                     self.unit.extra.push(p.0);
                 }

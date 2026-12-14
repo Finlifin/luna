@@ -941,7 +941,27 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             // ── Assignment to local (drops old live value, reinitializes!) ──
             ExprView::AssignLocal { root, value } => {
+                self.last_expr_is_oneshot_closure = false;
+                self.last_expr_is_linear_closure = false;
                 let new_borrow = self.check_expr(state, value);
+                let is_oneshot = std::mem::take(&mut self.last_expr_is_oneshot_closure)
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_oneshot_closure)
+                    );
+                let is_lin_closure = std::mem::take(&mut self.last_expr_is_linear_closure)
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_linear_closure)
+                    );
                 if state.diverged {
                     return None;
                 }
@@ -1041,6 +1061,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
                     track.holds_borrow = new_borrow;
+                    track.is_oneshot_closure = is_oneshot;
+                    track.is_linear_closure = is_lin_closure;
                     track.field_move_exprs.clear();
                     let emit_whole_flag = track.drop_flag_emitted && needs_drop;
                     let field_flags: SmallVec<[u32; 4]> = if needs_drop {
@@ -1803,6 +1825,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             {
                                 self.param_callable_multi[local.index()] = true;
                             }
+                            if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
+                                track.state = InitState::Moved { move_expr: expr };
+                            }
                         }
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
@@ -1833,11 +1858,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(l.index())
                                 .is_some_and(|t| t.is_oneshot_closure)
                     });
+                    let arg_local_is_linear = arg_local_root.is_some_and(|(l, f)| {
+                        f.is_none()
+                            && state
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|t| t.is_linear_closure)
+                    });
                     self.last_expr_is_oneshot_closure = false;
+                    self.last_expr_is_linear_closure = false;
                     if let Some(bt) = self.check_expr(state, arg.value) {
                         temp_borrows.push(bt);
                     }
                     let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    let arg_is_linear = arg_local_is_linear || self.last_expr_is_linear_closure;
                     let param_is_multi = if is_async_spawn {
                         false
                     } else if let Some(ref contract) = callee_contract {
@@ -1859,6 +1893,30 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 diag_code::USE_AFTER_MOVE,
                                 "cannot pass closure consuming an affine capture to multi-callable parameter",
                             );
+                        }
+                    } else {
+                        if arg_is_linear {
+                            self.emit_error(
+                                arg.value,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                "cannot pass closure capturing a `Linear` value to a function parameter without exact-once invocation guarantee",
+                            );
+                        }
+                        if let Some((l, None)) = arg_local_root
+                            && l.index() < self.param_callable_multi.len()
+                            && self.body.locals.get(l.index()).is_some_and(|m| {
+                                type_is_callable(self.pt.fcu, m.ty.core)
+                            })
+                            && let Some(track) = state.locals.get_mut(l.index())
+                        {
+                            track.callable_invocations = if !self.loop_stack.is_empty() {
+                                2
+                            } else {
+                                track.callable_invocations.saturating_add(1)
+                            };
+                            if track.callable_invocations >= 2 {
+                                self.param_callable_multi[l.index()] = true;
+                            }
                         }
                     }
                 }
@@ -1952,11 +2010,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(l.index())
                                 .is_some_and(|t| t.is_oneshot_closure)
                     });
+                    let arg_local_is_linear = arg_local_root.is_some_and(|(l, f)| {
+                        f.is_none()
+                            && state
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|t| t.is_linear_closure)
+                    });
                     self.last_expr_is_oneshot_closure = false;
+                    self.last_expr_is_linear_closure = false;
                     if let Some(bt) = self.check_expr(state, arg) {
                         temp_borrows.push(bt);
                     }
                     let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    let arg_is_linear = arg_local_is_linear || self.last_expr_is_linear_closure;
                     let param_is_multi = if is_async_spawn {
                         false
                     } else if let Some(ref contract) = callee_contract {
@@ -1978,6 +2045,30 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 diag_code::USE_AFTER_MOVE,
                                 "cannot pass closure consuming an affine capture to multi-callable parameter",
                             );
+                        }
+                    } else {
+                        if arg_is_linear {
+                            self.emit_error(
+                                arg,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                "cannot pass closure capturing a `Linear` value to a function parameter without exact-once invocation guarantee",
+                            );
+                        }
+                        if let Some((l, None)) = arg_local_root
+                            && l.index() < self.param_callable_multi.len()
+                            && self.body.locals.get(l.index()).is_some_and(|m| {
+                                type_is_callable(self.pt.fcu, m.ty.core)
+                            })
+                            && let Some(track) = state.locals.get_mut(l.index())
+                        {
+                            track.callable_invocations = if !self.loop_stack.is_empty() {
+                                2
+                            } else {
+                                track.callable_invocations.saturating_add(1)
+                            };
+                            if track.callable_invocations >= 2 {
+                                self.param_callable_multi[l.index()] = true;
+                            }
                         }
                     }
                 }
@@ -2491,7 +2582,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 for cap in captures.iter() {
-                    closure_state.declare_in_scope(cap.binding);
                     if let Some(t) = closure_state.locals.get_mut(cap.binding.index()) {
                         t.state = InitState::Live;
                         t.init_expr = Some(expr);
@@ -2515,6 +2605,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(cidx)
                                 .is_some_and(|t| !matches!(t.state, InitState::Live))
                     });
+                if consumes_affine_capture {
+                    // One-shot closure owns its captures during the single invocation: drop any
+                    // remaining unmoved/conditionally-moved captures on body exit, and mark the
+                    // closure expression so codegen nulls slot 0 (`fn_ptr`) before running the body.
+                    for cap in captures.iter() {
+                        closure_state.declare_in_scope(cap.binding);
+                    }
+                    self.emit_cleanup_site(
+                        expr,
+                        CleanupAction::ConsumeClosureEnv,
+                        LocalIdx(0),
+                        TermId::VOID,
+                    );
+                }
                 self.exit_top_scope(&mut closure_state, body);
                 if consumes_affine_capture {
                     self.last_expr_is_oneshot_closure = true;
@@ -2767,7 +2871,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         if idx >= state.locals.len() {
             return None;
         }
-        let is_copy = self.local_is_copy[idx];
+        let is_copy = self.local_is_copy[idx] && !state.locals[idx].is_oneshot_closure;
         let needs_drop = self.local_needs_drop[idx];
         let local_ty = self.body.locals[idx].ty.core;
 
@@ -3892,7 +3996,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         loop_expr: ExprId,
     ) {
         for (i, (entry, back)) in entry_locals.iter().zip(back_locals.iter()).enumerate() {
-            if self.local_is_copy[i] {
+            if self.local_is_copy[i] && !entry.is_oneshot_closure {
                 continue;
             }
             if matches!(entry.state, InitState::Live) {
@@ -5279,4 +5383,16 @@ fn collect_copy_rigids_from_precondition(
             out.push(r);
         }
     }
+}
+
+fn type_is_callable(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    matches!(
+        fcu.pool.view(ty),
+        semantic_pool::TermData::ContextualClosure { .. }
+            | semantic_pool::TermData::Closure { .. }
+            | semantic_pool::TermData::Function { .. }
+            | semantic_pool::TermData::PureFunction(_)
+            | semantic_pool::TermData::UnsafeFunction(_)
+            | semantic_pool::TermData::AbiFunction { .. }
+    )
 }

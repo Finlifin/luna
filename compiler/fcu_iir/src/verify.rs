@@ -1371,6 +1371,7 @@ impl<'a> VerifyCtx<'a> {
                 body,
                 params,
                 captures,
+                ..
             } => {
                 self.check_inst_ref(id, *body);
                 for &p in params {

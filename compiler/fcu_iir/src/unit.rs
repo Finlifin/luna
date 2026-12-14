@@ -796,6 +796,8 @@ pub enum CleanupActionKind {
     RestoreStackPool = 9,
     /// Synchronous scope cleanup serviced by the root dispatcher.
     DropOnRoot = 10,
+    /// Marker on a closure expression indicating that invoking it consumes its captures.
+    ConsumeClosureEnv = 11,
 }
 
 impl CleanupActionKind {
@@ -810,6 +812,7 @@ impl CleanupActionKind {
             5 => Some(Self::ScopeExitDrop),
             9 => Some(Self::RestoreStackPool),
             10 => Some(Self::DropOnRoot),
+            11 => Some(Self::ConsumeClosureEnv),
             6 => Some(Self::Release),
             7 => Some(Self::DropTraitObject),
             8 => Some(Self::SwitchVariant),
@@ -828,6 +831,7 @@ impl CleanupActionKind {
             Self::ScopeExitDrop => "scope-exit-drop",
             Self::RestoreStackPool => "restore-stack-pool",
             Self::DropOnRoot => "drop-on-root",
+            Self::ConsumeClosureEnv => "consume-closure-env",
             Self::Release => "release",
             Self::DropTraitObject => "drop-trait-object",
             Self::SwitchVariant => "switch-variant",
@@ -1315,6 +1319,7 @@ pub enum IirInstView {
         body: IirId,
         params: SmallVec<[LocalIdx; 4]>,
         captures: Vec<IirCapture>,
+        is_oneshot: bool,
     },
     IntNeg(IirId),
     IntBinary {
@@ -2009,7 +2014,9 @@ impl IirUnit {
                 let (body, idx) = unpack2(data);
                 let b = idx as usize;
                 let plen = *extra.get(b)? as usize;
-                let clen = *extra.get(b + 1)? as usize;
+                let raw_clen = *extra.get(b + 1)?;
+                let is_oneshot = (raw_clen & (1u32 << 31)) != 0;
+                let clen = (raw_clen & !(1u32 << 31)) as usize;
                 let p_start = b + 2;
                 let c_start = p_start + plen;
                 let params = extra
@@ -2034,6 +2041,7 @@ impl IirUnit {
                     body: IirId(body),
                     params,
                     captures,
+                    is_oneshot,
                 }
             }
             IirOp::IntNeg => IirInstView::IntNeg(IirId(data as u32)),
@@ -2834,8 +2842,10 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             body,
             params,
             captures,
+            is_oneshot,
         } => {
             h.update_u32(body.0);
+            h.update_u8(*is_oneshot as u8);
             h.update_u32(params.len() as u32);
             for p in params {
                 h.update_u32(p.0);
