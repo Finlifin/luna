@@ -4710,6 +4710,54 @@ pub(crate) fn normalize_error_result_rec(
                 ty
             }
         }
+        TermData::CodeExpr { context, result } => {
+            let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            let mut changed = norm_res != result;
+            let mut new_ctx: SmallVec<[(fcu::SymId, TermId); 4]> =
+                SmallVec::with_capacity(context.len());
+            for (s, ct) in context {
+                let nct = normalize_error_result_rec(exec, pt, ct, depth + 1);
+                if nct != ct {
+                    changed = true;
+                }
+                new_ctx.push((s, nct));
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::CodeExpr {
+                        context: &new_ctx,
+                        result: norm_res,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::CodePattern { subject, context } => {
+            let norm_subj = normalize_error_result_rec(exec, pt, subject, depth + 1);
+            let mut changed = norm_subj != subject;
+            let mut new_ctx: SmallVec<[(fcu::SymId, TermId); 4]> =
+                SmallVec::with_capacity(context.len());
+            for (s, ct) in context {
+                let nct = normalize_error_result_rec(exec, pt, ct, depth + 1);
+                if nct != ct {
+                    changed = true;
+                }
+                new_ctx.push((s, nct));
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::CodePattern {
+                        subject: norm_subj,
+                        context: &new_ctx,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
         TermData::Nominal { decl, args } => {
             let mut new_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
             let mut changed = false;

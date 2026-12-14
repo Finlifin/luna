@@ -6,6 +6,7 @@ use builtin.{
     Integer,
     NoReturn,
     Symbol,
+    Tuple,
     Type,
     bool,
     i8,
@@ -557,4 +558,66 @@ pub pure comptime fn code_seq_raw(first: Any, second: Any) -> Any {
 
 pub pure comptime fn code_branch_raw(cond: Any, then_branch: Any, else_branch: Any) -> Any {
     .code_branch'builtin(cond, then_branch, else_branch)
+}
+
+pub pure comptime fn code_wrap_expr_raw(code: Any) -> Tuple<u64, u32, Type> {
+    .code_wrap_expr'builtin(code)
+}
+
+pub pure comptime fn code_bind_port_raw(
+    expr_session: u64,
+    expr_handle: u32,
+    port: Symbol,
+    binding_session: u64,
+    binding_id: u32,
+) -> Tuple<u64, u32, Type> {
+    .code_bind_port'builtin(expr_session, expr_handle, port, binding_session, binding_id)
+}
+
+pub pure comptime fn code_from_binding_raw(
+    binding_session: u64,
+    binding_id: u32,
+) -> Tuple<u64, u32, Type> {
+    .code_from_binding'builtin(binding_session, binding_id)
+}
+
+pub pure comptime fn code_binding_tuple_elem_raw(
+    binding_session: u64,
+    binding_id: u32,
+    index: usize,
+) -> Tuple<u64, u32, Type> {
+    .code_binding_tuple_elem'builtin(binding_session, binding_id, index)
+}
+
+pub pure comptime fn code_binding_type_raw(binding_session: u64, binding_id: u32) -> Type {
+    .code_binding_type'builtin(binding_session, binding_id)
+}
+
+pub pure comptime fn tuple_pat_prep_bind_raw(
+    expr_session: u64,
+    expr_handle: u32,
+) -> Tuple<u64, u32, u32> {
+    .tuple_pat_prep_bind'builtin(expr_session, expr_handle)
+}
+
+pub pure comptime fn tuple_pat_prep_try_bind_raw(
+    expr_session: u64,
+    expr_handle: u32,
+) -> Tuple<u64, u32, u32> {
+    .tuple_pat_prep_try_bind'builtin(expr_session, expr_handle)
+}
+
+pub pure comptime fn tuple_pat_prep_test_raw(
+    expr_session: u64,
+    expr_handle: u32,
+) -> Tuple<u64, u32> {
+    .tuple_pat_prep_test'builtin(expr_session, expr_handle)
+}
+
+pub pure comptime fn pattern_input_constant_as_raw(
+    comptime T: Type,
+    session_id: u64,
+    input_id: u32,
+) -> ?T {
+    .pattern_input_constant_as'builtin(T, session_id, input_id)
 }

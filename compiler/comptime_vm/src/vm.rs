@@ -201,6 +201,8 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub staged_synth: &'a mut StagedSynthDefs,
     pub diagnostics: &'a mut Vec<EmittedDiagnostic>,
     pub code_store: CodeStore,
+    /// Active checked session when evaluating `meta.patterns.TuplePatternView` hooks.
+    pub tuple_pattern_session: Option<crate::cmtt::TuplePatternSession>,
     pub implicit_call_site: Option<ImplicitCallSite>,
     pub tier: ExecutionTier,
     /// Optional explicit JIT engine override (used by tests for custom `CodeCache` budgets).
@@ -239,6 +241,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             staged_synth,
             diagnostics,
             code_store: CodeStore::new(),
+            tuple_pattern_session: None,
             implicit_call_site: None,
             tier: ExecutionTier::default(),
             jit_override: None,
@@ -251,6 +254,122 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             target_sensitive: false,
             recorded_deps_stack: Vec::new(),
             call_type_args: Vec::new(),
+        }
+    }
+
+    pub fn push_call_type_args(&mut self, decl: DeclId, args: SmallVec<[TermId; 4]>) {
+        self.call_type_args.push((decl, args));
+    }
+
+    pub fn pop_call_type_args(&mut self) {
+        self.call_type_args.pop();
+    }
+
+    /// Outlined cold path: specialize a `HAS_QUOTES` `comptime fn` on concrete `comptime`
+    /// positional arguments without inflating `call_decl_val`'s stack frame.
+    #[inline(never)]
+    fn try_specialize_quote_comptime_body(
+        &mut self,
+        decl: DeclId,
+        args: &[VmVal],
+    ) -> Option<Arc<BodyIr>> {
+        let sig_data = self.host.ensure_decl_sig(decl).ok()?;
+        if !sig_data.type_params.is_empty() {
+            return None;
+        }
+        let mut cur_sig = sig_data.sig;
+        let fn_params: SmallVec<[semantic_pool::ParamSpec; 8]> = loop {
+            match self.pool().view(cur_sig) {
+                TermData::ComptimeFunction(i)
+                | TermData::PureFunction(i)
+                | TermData::UnsafeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
+                | TermData::NormalFormFunction { inner: i, .. } => cur_sig = i,
+                TermData::Function { params, .. } => break params.into_iter().collect(),
+                _ => return None,
+            }
+        };
+        if !fn_params.iter().any(|p| {
+            matches!(
+                p.sort,
+                semantic_pool::Sort::ComptimeValue | semantic_pool::Sort::Type
+            )
+        }) {
+            return None;
+        }
+        let mut spec_args: SmallVec<[TermId; 8]> = SmallVec::new();
+        for (idx, ps) in fn_params.iter().enumerate() {
+            if matches!(
+                ps.sort,
+                semantic_pool::Sort::ComptimeValue | semantic_pool::Sort::Type
+            ) {
+                let &arg_v = args.get(idx)?;
+                if arg_v.is_code() || arg_v.is_uninit() || arg_v.is_slot_ref() {
+                    return None;
+                }
+                let t = self.freeze_to_term(arg_v, FreezeMode::StrictClosed).ok()?;
+                if self.term_has_symbolic_type_param(t) {
+                    return None;
+                }
+                spec_args.push(t);
+            }
+        }
+        if spec_args.is_empty() {
+            return None;
+        }
+        self.host
+            .ensure_specialized_comptime_body(decl, &spec_args)
+            .ok()
+            .flatten()
+    }
+
+    /// Reduce any closed `TermData::ComptimeCall` inside a type term (e.g.
+    /// `?RegexCaptureType("(ssh)://...")` -> `?Tuple<str, str, str, str, str, ?str>`)
+    /// so `CodeBinding` / `ExprCode` inspect the real normalized type.
+    pub(crate) fn normalize_closed_type_term(&mut self, ty: TermId) -> VmResult<TermId> {
+        let tid = self.host.tid();
+        match self.pool().view(ty) {
+            TermData::Optional(inner) => {
+                let n = self.normalize_closed_type_term(inner)?;
+                if n == inner {
+                    Ok(ty)
+                } else {
+                    Ok(self.pool().intern_term(tid, &TermKey::Optional(n)))
+                }
+            }
+            TermData::ComptimeCall {
+                decl,
+                type_args,
+                args,
+                ..
+            } => {
+                let t_args: SmallVec<[TermId; 4]> = type_args.into_iter().collect();
+                let v_args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                if t_args
+                    .iter()
+                    .chain(v_args.iter())
+                    .any(|&a| self.term_has_symbolic_type_param(a) || a == TermId::ANY_TYPE)
+                {
+                    return Ok(ty);
+                }
+                let pushed = !t_args.is_empty();
+                if pushed {
+                    self.call_type_args.push((decl, t_args));
+                }
+                let vm_args: SmallVec<[VmVal; 8]> = v_args.into_iter().map(VmVal::term).collect();
+                let eval_res = self.call_decl_val(decl, &vm_args);
+                if pushed {
+                    self.call_type_args.pop();
+                }
+                let val = eval_res?;
+                let reduced = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+                if reduced == ty {
+                    Ok(ty)
+                } else {
+                    self.normalize_closed_type_term(reduced)
+                }
+            }
+            _ => Ok(ty),
         }
     }
 
@@ -796,7 +915,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 spec_type_arg_count = top_tys_len;
                 (sb, Vec::new())
             } else {
-                (self.host.ensure_comptime_body(decl)?, Vec::new())
+                let base_body = self.host.ensure_comptime_body(decl)?;
+                if base_body.header.flags.contains(BodyFlags::HAS_QUOTES)
+                    && !args.is_empty()
+                    && let Some(sb) = self.try_specialize_quote_comptime_body(decl, args)
+                {
+                    is_specialized_body = true;
+                    spec_type_arg_count = 0;
+                    (sb, Vec::new())
+                } else {
+                    (base_body, Vec::new())
+                }
             }
         };
 
@@ -5105,6 +5234,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let h = self.code_store.insert_expr(Arc::new(composed));
                 return Ok(ComptimeVal::code(h));
             }
+            "code_wrap_expr"
+            | "code_bind_port"
+            | "code_from_binding"
+            | "code_binding_tuple_elem"
+            | "code_binding_type"
+            | "tuple_pat_prep_bind"
+            | "tuple_pat_prep_try_bind"
+            | "tuple_pat_prep_test"
+            | "pattern_input_constant_as" => {
+                return self.eval_tuple_pattern_builtin_val(bname, args);
+            }
             "str_concat" if args.len() >= 2 => {
                 if let (Some(a), Some(b)) = (
                     self.arena.read_str(self.pool(), args[0]).map(str::to_owned),
@@ -5205,6 +5345,287 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
         let res = self.eval_named_builtin_intrinsic(bname, &arg_terms, result_ty)?;
         Ok(ComptimeVal::term(res))
+    }
+
+    /// Outlined cold path for checked `meta.patterns.TuplePatternView` session intrinsics
+    /// so their local variables do not inflate `eval_named_builtin_intrinsic_val`'s stack frame.
+    #[inline(never)]
+    fn eval_tuple_pattern_builtin_val(
+        &mut self,
+        bname: &str,
+        args: &[ComptimeVal],
+    ) -> VmResult<ComptimeVal> {
+        let read_u64 = |vm: &Self, idx: usize| -> VmResult<u64> {
+            let v = *args.get(idx).ok_or_else(|| {
+                VmError::CmttError(format!("intrinsic `{bname}` missing argument {idx}"))
+            })?;
+            vm.arena
+                .read_i128(vm.pool(), v)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| {
+                    VmError::CmttError(format!("intrinsic `{bname}` argument {idx} must be u64"))
+                })
+        };
+        let read_u32 = |vm: &Self, idx: usize| -> VmResult<u32> {
+            let v = *args.get(idx).ok_or_else(|| {
+                VmError::CmttError(format!("intrinsic `{bname}` missing argument {idx}"))
+            })?;
+            vm.arena
+                .read_i128(vm.pool(), v)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    VmError::CmttError(format!("intrinsic `{bname}` argument {idx} must be u32"))
+                })
+        };
+
+        match bname {
+            "code_wrap_expr" => {
+                let code_v = *args.first().ok_or_else(|| {
+                    VmError::CmttError("`code_wrap_expr` missing code argument".into())
+                })?;
+                let h = code_v.as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_wrap_expr` expects a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let raw_res_core = self.code_store.get_expr(h)?.result_ty.core;
+                let norm_core = self.normalize_closed_type_term(raw_res_core)?;
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_wrap_expr` requires an active `TuplePatternView` session".into(),
+                    )
+                })?;
+                let (sid, hid, _) = session.wrap_expr(&self.code_store, h)?;
+                if let Some(bf) = session.bound_fragments.get_mut(hid as usize) {
+                    bf.result_ty.core = norm_core;
+                }
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(hid),
+                    ComptimeVal::term(norm_core),
+                ])
+            }
+            "code_bind_port" => {
+                let expr_sid = read_u64(self, 0)?;
+                let expr_hid = read_u32(self, 1)?;
+                let port_v = *args.get(2).ok_or_else(|| {
+                    VmError::CmttError("`code_bind_port` missing port symbol argument".into())
+                })?;
+                let port_term = self.freeze_to_term(port_v, FreezeMode::MaterializeClosed)?;
+                let port_sym = match self.pool().view(port_term) {
+                    TermData::ValSymbol(sym) => sym,
+                    _ => {
+                        return Err(VmError::CmttError(
+                            "`code_bind_port` port argument must be a Symbol".into(),
+                        ));
+                    }
+                };
+                let bind_sid = read_u64(self, 3)?;
+                let bind_id = read_u32(self, 4)?;
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_bind_port` requires an active `TuplePatternView` session".into(),
+                    )
+                })?;
+                let (sid, hid, res_ty) = session.bind_port(
+                    &self.code_store,
+                    pool,
+                    expr_sid,
+                    expr_hid,
+                    port_sym,
+                    bind_sid,
+                    bind_id,
+                )?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(hid),
+                    ComptimeVal::term(res_ty),
+                ])
+            }
+            "code_from_binding" => {
+                let bind_sid = read_u64(self, 0)?;
+                let bind_id = read_u32(self, 1)?;
+                let tid = self.host.tid();
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_from_binding` requires an active `TuplePatternView` session".into(),
+                    )
+                })?;
+                let (sid, hid, res_ty) = session.code_from_binding(
+                    &mut self.code_store,
+                    pool,
+                    tid,
+                    bind_sid,
+                    bind_id,
+                )?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(hid),
+                    ComptimeVal::term(res_ty),
+                ])
+            }
+            "code_binding_tuple_elem" => {
+                let bind_sid = read_u64(self, 0)?;
+                let bind_id = read_u32(self, 1)?;
+                let idx_v = *args.get(2).ok_or_else(|| {
+                    VmError::CmttError("`code_binding_tuple_elem` missing index argument".into())
+                })?;
+                let index = read_usize_val(&self.arena, self.pool(), idx_v)?;
+                let binding_ty_core = self
+                    .tuple_pattern_session
+                    .as_ref()
+                    .ok_or_else(|| {
+                        VmError::CmttError(
+                            "`code_binding_tuple_elem` requires an active `TuplePatternView` session"
+                                .into(),
+                        )
+                    })?
+                    .get_binding(bind_sid, bind_id)?
+                    .ty
+                    .core;
+                let norm_binding_ty = self.normalize_closed_type_term(binding_ty_core)?;
+                if norm_binding_ty != binding_ty_core
+                    && let Some(sess) = self.tuple_pattern_session.as_mut()
+                    && let Some(b) = sess.bindings.get_mut(bind_id as usize)
+                {
+                    b.ty.core = norm_binding_ty;
+                }
+                let is_tuple_nf = match self.pool().view(norm_binding_ty) {
+                    TermData::NormalForm { head, .. } => {
+                        self.host.normal_form_role(head)
+                            == Some(semantic_pool::NormalFormRole::Tuple)
+                    }
+                    _ => false,
+                };
+                let tid = self.host.tid();
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_binding_tuple_elem` requires an active `TuplePatternView` session"
+                            .into(),
+                    )
+                })?;
+                let (sid, hid, elem_ty) = session.code_binding_tuple_elem(
+                    &mut self.code_store,
+                    pool,
+                    tid,
+                    bind_sid,
+                    bind_id,
+                    index,
+                    is_tuple_nf,
+                )?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(hid),
+                    ComptimeVal::term(elem_ty),
+                ])
+            }
+            "code_binding_type" => {
+                let bind_sid = read_u64(self, 0)?;
+                let bind_id = read_u32(self, 1)?;
+                let raw_ty = self
+                    .tuple_pattern_session
+                    .as_ref()
+                    .ok_or_else(|| {
+                        VmError::CmttError(
+                            "`code_binding_type` requires an active `TuplePatternView` session"
+                                .into(),
+                        )
+                    })?
+                    .get_binding(bind_sid, bind_id)?
+                    .ty
+                    .core;
+                let norm_ty = self.normalize_closed_type_term(raw_ty)?;
+                Ok(ComptimeVal::term(norm_ty))
+            }
+            "tuple_pat_prep_bind" => {
+                let expr_sid = read_u64(self, 0)?;
+                let expr_hid = read_u32(self, 1)?;
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`tuple_pat_prep_bind` requires an active `TuplePatternView` session"
+                            .into(),
+                    )
+                })?;
+                let (sid, step_id, binding_id) =
+                    session.prep_bind(&self.code_store, pool, expr_sid, expr_hid)?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(step_id),
+                    ComptimeVal::from_u32(binding_id),
+                ])
+            }
+            "tuple_pat_prep_try_bind" => {
+                let expr_sid = read_u64(self, 0)?;
+                let expr_hid = read_u32(self, 1)?;
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`tuple_pat_prep_try_bind` requires an active `TuplePatternView` session"
+                            .into(),
+                    )
+                })?;
+                let (sid, step_id, binding_id) =
+                    session.prep_try_bind(&self.code_store, pool, expr_sid, expr_hid)?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena.alloc_tuple(vec![
+                    sid_v,
+                    ComptimeVal::from_u32(step_id),
+                    ComptimeVal::from_u32(binding_id),
+                ])
+            }
+            "tuple_pat_prep_test" => {
+                let expr_sid = read_u64(self, 0)?;
+                let expr_hid = read_u32(self, 1)?;
+                let pool = self.host.pool();
+                let session = self.tuple_pattern_session.as_mut().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`tuple_pat_prep_test` requires an active `TuplePatternView` session"
+                            .into(),
+                    )
+                })?;
+                let (sid, step_id) =
+                    session.prep_test(&self.code_store, pool, expr_sid, expr_hid)?;
+                let sid_v = self.arena.from_u64(sid)?;
+                self.arena
+                    .alloc_tuple(vec![sid_v, ComptimeVal::from_u32(step_id)])
+            }
+            "pattern_input_constant_as" => {
+                let ty_v = *args.first().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`pattern_input_constant_as` missing target type argument".into(),
+                    )
+                })?;
+                let target_ty_raw = self.freeze_to_term(ty_v, FreezeMode::MaterializeClosed)?;
+                let target_ty = self.resolve_active_type_term(target_ty_raw);
+                let sid = read_u64(self, 1)?;
+                let input_id = read_u32(self, 2)?;
+                let tid = self.host.tid();
+                let pool = self.host.pool();
+                let matched = self
+                    .tuple_pattern_session
+                    .as_ref()
+                    .ok_or_else(|| {
+                        VmError::CmttError(
+                            "`pattern_input_constant_as` requires an active `TuplePatternView` session"
+                                .into(),
+                        )
+                    })?
+                    .constant_as(pool, tid, target_ty, sid, input_id)?;
+                let opt_ty = pool.intern_term(tid, &TermKey::Optional(target_ty));
+                self.arena
+                    .alloc_optional(opt_ty, matched.map(ComptimeVal::term))
+            }
+            _ => unreachable!("unexpected tuple pattern builtin `{bname}`"),
+        }
     }
 
     fn eval_named_builtin_intrinsic(
