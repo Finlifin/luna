@@ -39,13 +39,13 @@ pure fn usize_bits_val() -> u32 {
 pure fn isize_min_val() -> isize {
     let one: usize = 1;
     let msb = math_intrinsics.bit_reverse(one);
-    msb'bitvec.as(isize)
+    msb.as(isize)
 }
 
 pure fn isize_max_val() -> isize {
     let one: usize = 1;
     let msb = math_intrinsics.bit_reverse(one);
-    (msb - one)'bitvec.as(isize)
+    (msb - one).as(isize)
 }
 
 pure comptime fn comptime_usize_bits() -> u32 {
@@ -66,36 +66,36 @@ pure comptime fn comptime_usize_bits() -> u32 {
 
 pure comptime fn comptime_usize_max() -> usize {
     if Type.size_of(usize) == 8 {
-        18446744073709551615
+        18446744073709551615u64.as(usize)
     } else {
         if Type.size_of(usize) == 4 {
-            4294967295
+            4294967295u32.as(usize)
         } else {
-            65535
+            65535u16.as(usize)
         }
     }
 }
 
 pure comptime fn comptime_isize_min() -> isize {
     if Type.size_of(isize) == 8 {
-        -9223372036854775808
+        (-9223372036854775807i64 - 1i64).as(isize)
     } else {
         if Type.size_of(isize) == 4 {
-            -2147483648
+            (-2147483647i32 - 1i32).as(isize)
         } else {
-            -32768
+            (-32767i16 - 1i16).as(isize)
         }
     }
 }
 
 pure comptime fn comptime_isize_max() -> isize {
     if Type.size_of(isize) == 8 {
-        9223372036854775807
+        9223372036854775807i64.as(isize)
     } else {
         if Type.size_of(isize) == 4 {
-            2147483647
+            2147483647i32.as(isize)
         } else {
-            32767
+            32767i16.as(isize)
         }
     }
 }
@@ -107,16 +107,14 @@ pure fn u128_isqrt(n: u128) -> u128 {
     let lz = math_intrinsics.leading_zeros(n)'bitvec[0..32].as(u32);
     let shift: u32 = ((128 - lz) + 1) / 2;
     var x: u128 = math_ext.wrapping_shl(1, shift);
-    while true {
-        if x > 0 {
-            let next = (x + (n / x)) / 2;
-            if next >= x {
-                return x;
-            }
-            x = next;
-        } else {
-            return 0;
+    var iter: u32 = 0u32;
+    while x > 0 and iter < 128u32 {
+        let next = (x + (n / x)) / 2;
+        if next >= x {
+            return x;
         }
+        x = next;
+        iter = iter + 1u32;
     }
     x
 }
@@ -3048,11 +3046,11 @@ impl usize {
     }
 
     pub pure fn leading_ones(self) -> u32 {
-        (not self'bitvec).as(usize).leading_zeros()
+        math_intrinsics.bit_xor(self, raw.usize_max()).leading_zeros()
     }
 
     pub pure fn trailing_ones(self) -> u32 {
-        (not self'bitvec).as(usize).trailing_zeros()
+        math_intrinsics.bit_xor(self, raw.usize_max()).trailing_zeros()
     }
 
     pub pure fn rotate_left(self, n: u32) -> Self {
@@ -3601,7 +3599,7 @@ impl usize {
     }
 
     pub pure fn cast_signed(self) -> isize {
-        self'bitvec.as(isize)
+        self.as(isize)
     }
 
     pub pure fn min(self, other: Self) -> Self {
@@ -8347,7 +8345,7 @@ impl isize {
     }
 
     pub pure fn cast_unsigned(self) -> usize {
-        self'bitvec.as(usize)
+        self.as(usize)
     }
 
     pub pure fn min(self, other: Self) -> Self {

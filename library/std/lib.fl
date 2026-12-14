@@ -158,7 +158,7 @@ use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_imp
 use process.process as process_mod;
 use runtime.{continuation as runtime_cont, stack_pool as runtime_pool, task as runtime_task}
 use string.{cow as string_cow, string as string_mod}
-use sync.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
+use sync.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, stm as sync_stm, thread as sync_thread}
 
 pub mod asm;
 
@@ -632,6 +632,19 @@ pub mod text;
 pub mod fmt;
 
 pub mod sync;
+
+pub mod stm {
+    pub use sync_stm.{
+        StmErr,
+        TVar,
+        Transaction,
+        Tx,
+        atomically,
+        atomically_bounded,
+        or_else,
+        retry,
+    }
+}
 
 pub mod thread {
     pub typealias Location = sync_thread.CallerLocation;

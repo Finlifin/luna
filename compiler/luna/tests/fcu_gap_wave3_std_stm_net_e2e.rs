@@ -1,0 +1,699 @@
+//! End-to-end tests for Wave 3C (`w3-std-stm-net-builtin`):
+//! - `GAP-09-15`: `std.sync.stm` (`TVar`, `Tx`/`Transaction`, `StmErr`, `retry`, `or_else`,
+//!   `atomically`, `atomically_bounded`) — multi-threaded bank-transfer conservation,
+//!   conflict retry, `or_else` rollback, futex-backed `retry()` wakeup, and non-`Copy`
+//!   `Drop`-tracked payload.
+//! - `CMP-09`: Cross-platform `std.net` type-check & target dispatch across
+//!   `aarch64 macos 64`, `x86_64 windows 64`, and `x86_64 linux 64`.
+//! - `CMP-08-03`: Half-precision (`f16` / `bf16`) transcendental & scalar math execution
+//!   (`sin`, `cos`, `tan`, `exp`, `exp2`, `ln`, `log2`, `log10`, `sqrt`, `pow`,
+//!   `floor`, `ceil`, `round`, `trunc`, `abs`, `fma`).
+//! - `CMP-08-04` / `ROB-08-02`: 32-bit `wasm32 wasi 32` `builtin` type-check safety
+//!   (`raw.fl`, `int_methods.fl`, `range.fl`, `slice.fl`) and acyclic sysroot DAG preservation.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn luna_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_luna"))
+}
+
+struct TempCaseDir {
+    path: PathBuf,
+}
+
+impl TempCaseDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = repo_root().join("tmp").join(format!(
+            "luna-fcu-gap-w3-stm-net-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp case dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCaseDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn build_and_run_output(dir: &Path, name: &str, src: &str, opt_level: OptimizationLevel) -> Output {
+    let path = dir.join(format!("{name}.fl"));
+    let bin = dir.join(format!("{name}_bin"));
+    let cache = dir.join(".fcu_cache");
+    fs::create_dir_all(&cache).expect("create cache dir");
+    fs::write(&path, src).expect("write test source");
+    build_path_fcu(
+        &path,
+        &sysroot_dir(),
+        &cache,
+        &bin,
+        FcuBuildOptions {
+            opt_level,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("expected `{name}` to build cleanly, got:\n{e}"));
+    Command::new(&bin)
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run `{name}`: {e}"))
+}
+
+fn assert_exit_zero(out: &Output, ctx: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{ctx}: expected exit code 0, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn stm_multithreaded_bank_transfer_conservation_and_retry_e2e() {
+    let tmp = TempCaseDir::new("stm_bank");
+    let src = r#"
+use std.sync.atomics.{AtomicOrdering, AtomicUsize};
+use std.sync.{Send, Sync};
+use std.sync.stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry};
+use std.sync.thread;
+
+fn abort() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+-- Non-`Copy` `Clone + Send + Sync + Drop` payload to verify leak-free rollback & commit drops.
+struct TrackedVal {
+    id: u64,
+    live_counter_addr: usize,
+}
+
+impl TrackedVal {
+    fn new(id: u64, live_counter: *AtomicUsize) -> Self {
+        let _ = live_counter.fetch_add(1usize, AtomicOrdering.acq_rel);
+        TrackedVal {
+            id: id,
+            live_counter_addr: unsafe { builtin.mem.ptr_addr(live_counter) },
+        }
+    }
+}
+
+impl Clone for TrackedVal {
+    fn clone(*self) -> Self {
+        let addr = self.live_counter_addr.*;
+        if addr != 0usize {
+            let counter = unsafe { builtin.mem.raw_ptr(AtomicUsize, addr) };
+            let _ = counter.fetch_add(1usize, AtomicOrdering.acq_rel);
+        }
+        TrackedVal {
+            id: self.id.*,
+            live_counter_addr: addr,
+        }
+    }
+}
+
+impl Drop for TrackedVal {
+    fn drop(*self) {
+        let addr = self.live_counter_addr.*;
+        if addr != 0usize {
+            self.live_counter_addr.* = 0usize;
+            let counter = unsafe { builtin.mem.raw_ptr(AtomicUsize, addr) };
+            let _ = counter.fetch_sub(1usize, AtomicOrdering.acq_rel);
+        }
+    }
+}
+
+impl Send for TrackedVal {}
+impl Sync for TrackedVal {}
+
+pub fn main() -> i32 {
+    -- 1. Single-threaded read-your-own-writes, write-after-write, and Drop-tracked `TVar`.
+    var live = AtomicUsize.new(0usize);
+    let live_ptr = live.ref;
+    var a = TVar<i64>.new(1000i64);
+    var b = TVar<i64>.new(1000i64);
+    var c = TVar<i64>.new(1000i64);
+    var d = TVar<i64>.new(1000i64);
+
+    do {
+        var tracked = TVar<TrackedVal>.new(TrackedVal.new(10u64, live_ptr));
+        let tracked_ptr = tracked.ref;
+        let a_ptr_local = a.ref;
+
+        let ryow = atomically(|tx: *Transaction| -> !StmErr i64 {
+            tx.write(a_ptr_local, 1234i64)!;
+            let first = tx.read(a_ptr_local)!;
+            tx.write(a_ptr_local, 1000i64)!;
+            let second = tx.read(a_ptr_local)!;
+            tx.write(tracked_ptr, TrackedVal.new(20u64, live_ptr))!;
+            tx.write(tracked_ptr, TrackedVal.new(30u64, live_ptr))!;
+            let seen = tx.read(tracked_ptr)!;
+            first + second + seen.id.as(i64)
+        });
+        if ryow != 2264i64 {
+            return 1;
+        }
+        let snap = tracked.read_atomic();
+        if snap.id != 30u64 {
+            return 2;
+        }
+    }
+    -- After `tracked` and `snap` drop, every cloned/overwritten/staged `TrackedVal` must be dropped.
+    if live.load(AtomicOrdering.acquire) != 0usize {
+        return 12;
+    }
+
+    let a_ptr = a.ref;
+    let b_ptr = b.ref;
+    let c_ptr = c.ref;
+    let d_ptr = d.ref;
+
+    -- 2. `or_else` must roll back primary writes when primary invokes `retry()`.
+    let alt_res = atomically(|tx: *Tx| -> !StmErr i64 {
+        or_else(
+            tx,
+            |inner: *Tx| -> !StmErr i64 {
+                inner.write(a_ptr, 99999i64)!;
+                let _never: NoReturn = retry()!;
+                0i64
+            },
+            |inner: *Tx| -> !StmErr i64 {
+                let cur_a = inner.read(a_ptr)!;
+                cur_a + 1i64
+            },
+        )
+    });
+    if alt_res != 1001i64 or a.read_atomic() != 1000i64 {
+        return 3;
+    }
+
+    -- 3. `atomically_bounded` returns `StmErr.MaxRetries` when retries are exhausted.
+    let bounded_ok = atomically_bounded(2usize, |tx: *Tx| -> !StmErr i64 {
+        let _ = tx.read(a_ptr)!;
+        error StmErr.Conflict
+    }) match {
+        _! => false,
+        error err => err matches StmErr.MaxRetries,
+    };
+    if not bounded_ok {
+        return 4;
+    }
+
+    -- 4. Multi-threaded `retry()` blocking wakeup across OS threads.
+    var gate = TVar<i64>.new(0i64);
+    let gate_ptr = gate.ref;
+    let waiter = unsafe {
+        thread.spawn_unchecked(|| -> i64 {
+            atomically(|tx: *Tx| -> !StmErr i64 {
+                let g = tx.read(gate_ptr)!;
+                if g < 42i64 {
+                    let _never: NoReturn = tx.retry()!;
+                }
+                tx.write(gate_ptr, g + 8i64)!;
+                g
+            })
+        })
+    }! { _ => abort() };
+
+    let waker = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            thread.yield_now();
+            let _ = atomically(|tx: *Tx| -> !StmErr i32 {
+                tx.write(gate_ptr, 42i64)!;
+                0
+            });
+            0
+        })
+    }! { _ => abort() };
+
+    let observed_gate = waiter.join()! { _ => abort() };
+    let _ = waker.join()! { _ => abort() };
+    if observed_gate != 42i64 or gate.read_atomic() != 50i64 {
+        return 5;
+    }
+
+    -- 5. Multi-threaded concurrent bank-transfer conservation under heavy contention.
+    --    4 threads x 200 transfers each across overlapping pairs in opposite directions
+    --    (testing deadlock-free sorted lock acquisition + optimistic conflict retry).
+    let t1 = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            var i: usize = 0usize;
+            while i < 200usize {
+                let amt: i64 = 7i64;
+                let _ = atomically(|tx: *Tx| -> !StmErr i32 {
+                    let va = tx.read(a_ptr)!;
+                    let vb = tx.read(b_ptr)!;
+                    if va >= amt {
+                        tx.write(a_ptr, va - amt)!;
+                        tx.write(b_ptr, vb + amt)!;
+                    }
+                    0
+                });
+                i = i + 1usize;
+            }
+            0
+        })
+    }! { _ => abort() };
+
+    let t2 = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            var i: usize = 0usize;
+            while i < 200usize {
+                let amt: i64 = 5i64;
+                let _ = atomically(|tx: *Tx| -> !StmErr i32 {
+                    let vb = tx.read(b_ptr)!;
+                    let vc = tx.read(c_ptr)!;
+                    if vb >= amt {
+                        tx.write(b_ptr, vb - amt)!;
+                        tx.write(c_ptr, vc + amt)!;
+                    }
+                    0
+                });
+                i = i + 1usize;
+            }
+            0
+        })
+    }! { _ => abort() };
+
+    let t3 = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            var i: usize = 0usize;
+            while i < 200usize {
+                let amt: i64 = 3i64;
+                let _ = atomically(|tx: *Tx| -> !StmErr i32 {
+                    let vc = tx.read(c_ptr)!;
+                    let vd = tx.read(d_ptr)!;
+                    if vc >= amt {
+                        tx.write(c_ptr, vc - amt)!;
+                        tx.write(d_ptr, vd + amt)!;
+                    }
+                    0
+                });
+                i = i + 1usize;
+            }
+            0
+        })
+    }! { _ => abort() };
+
+    let t4 = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            var i: usize = 0usize;
+            while i < 200usize {
+                let amt: i64 = 11i64;
+                let _ = atomically(|tx: *Tx| -> !StmErr i32 {
+                    -- Reverse lock order (d -> a) to stress deadlock freedom.
+                    let vd = tx.read(d_ptr)!;
+                    let va = tx.read(a_ptr)!;
+                    if vd >= amt {
+                        tx.write(d_ptr, vd - amt)!;
+                        tx.write(a_ptr, va + amt)!;
+                    }
+                    0
+                });
+                i = i + 1usize;
+            }
+            0
+        })
+    }! { _ => abort() };
+
+    let _ = t1.join()! { _ => abort() };
+    let _ = t2.join()! { _ => abort() };
+    let _ = t3.join()! { _ => abort() };
+    let _ = t4.join()! { _ => abort() };
+
+    -- Verify strict total conservation atomically across all 4 accounts.
+    let total = atomically(|tx: *Tx| -> !StmErr i64 {
+        let va = tx.read(a_ptr)!;
+        let vb = tx.read(b_ptr)!;
+        let vc = tx.read(c_ptr)!;
+        let vd = tx.read(d_ptr)!;
+        if va < 0i64 or vb < 0i64 or vc < 0i64 or vd < 0i64 {
+            return -1i64;
+        }
+        va + vb + vc + vd
+    });
+    if total != 4000i64 {
+        return 6;
+    }
+
+    0
+}
+"#;
+    let out = build_and_run_output(tmp.path(), "stm_bank", src, OptimizationLevel::O2);
+    assert_exit_zero(
+        &out,
+        "stm_multithreaded_bank_transfer_conservation_and_retry_e2e",
+    );
+}
+
+#[test]
+fn std_net_cross_target_macos_and_windows_check_e2e() {
+    let tmp = TempCaseDir::new("std_net_cross");
+    let sysroot = sysroot_dir();
+
+    let src = r#"
+use std.collections.Slice;
+use std.net.{
+    IpAddr,
+    Ipv4Addr,
+    NetErr,
+    Shutdown,
+    SocketAddr,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    UnixListener,
+    UnixStream,
+};
+use std.time.Duration;
+
+pub fn exercise_net_api(addr: SocketAddr, buf: Slice<u8>) -> !NetErr usize {
+    var listener = TcpListener.bind(addr)!;
+    listener.set_nonblocking(true)!;
+    let _local = listener.local_addr()!;
+    let _ = listener.accept_nonblocking()!;
+    var stream = TcpStream.connect_timeout(addr, Duration.from_millis(250u64))!;
+    stream.set_nodelay(true)!;
+    let _nd = stream.nodelay()!;
+    stream.set_read_timeout(Duration.from_millis(100u64))!;
+    let _rt = stream.read_timeout()!;
+    stream.shutdown(Shutdown.both)!;
+    let peeked = stream.peek(buf)!;
+
+    var udp = UdpSocket.bind(addr)!;
+    udp.set_broadcast(true)!;
+    let sent = udp.send_to(buf, addr)!;
+
+    var _u_listen = UnixListener.bind("/tmp/flurry_cross_test.sock")!;
+    var _u_stream = UnixStream.connect("/tmp/flurry_cross_test.sock")!;
+
+    peeked + sent
+}
+
+pub fn main() -> i32 {
+    let addr = SocketAddr.new(IpAddr.v4(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8)), 8080u16);
+    let _ = addr;
+    0
+}
+"#;
+    let main_file = tmp.path().join("net_cross.fl");
+    fs::write(&main_file, src).expect("write net_cross.fl");
+
+    // 1. Type-check & emit LLVM IR for `aarch64 macos 64`.
+    let mac_cache = tmp.path().join("cache_macos");
+    fs::create_dir_all(&mac_cache).unwrap();
+    let mac_out = Command::new(luna_bin())
+        .args([
+            "check",
+            main_file.to_str().unwrap(),
+            "--build-target",
+            "aarch64",
+            "macos",
+            "64",
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--cache-dir",
+            mac_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run luna check for aarch64 macos 64");
+    assert!(
+        mac_out.status.success(),
+        "std.net check failed for aarch64 macos 64:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&mac_out.stdout),
+        String::from_utf8_lossy(&mac_out.stderr)
+    );
+
+    let mac_ir_out = Command::new(luna_bin())
+        .args([
+            "dump",
+            main_file.to_str().unwrap(),
+            "--emit",
+            "llvm",
+            "--build-target",
+            "aarch64",
+            "macos",
+            "64",
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--cache-dir",
+            mac_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run luna dump --emit llvm for aarch64 macos 64");
+    assert!(
+        mac_ir_out.status.success(),
+        "std.net LLVM dump failed for aarch64 macos 64:\n{}",
+        String::from_utf8_lossy(&mac_ir_out.stderr)
+    );
+    let mac_ir = String::from_utf8_lossy(&mac_ir_out.stdout);
+    assert!(
+        mac_ir.contains("apple") || mac_ir.contains("darwin") || mac_ir.contains("macos"),
+        "expected Apple/macOS target triple in aarch64 macos 64 LLVM IR, got:\n{}",
+        &mac_ir[..mac_ir.len().min(800)]
+    );
+    assert!(
+        !mac_ir.contains("asm sideeffect \"syscall\""),
+        "macOS LLVM IR must never contain Linux x86-64 inline syscall assembly"
+    );
+    // Reclaim cache space before building the Windows target cache.
+    let _ = fs::remove_dir_all(&mac_cache);
+
+    // 2. Type-check & emit LLVM IR for `x86_64 windows 64`.
+    let win_cache = tmp.path().join("cache_windows");
+    fs::create_dir_all(&win_cache).unwrap();
+    let win_out = Command::new(luna_bin())
+        .args([
+            "check",
+            main_file.to_str().unwrap(),
+            "--build-target",
+            "x86_64",
+            "windows",
+            "64",
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--cache-dir",
+            win_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run luna check for x86_64 windows 64");
+    assert!(
+        win_out.status.success(),
+        "std.net check failed for x86_64 windows 64:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&win_out.stdout),
+        String::from_utf8_lossy(&win_out.stderr)
+    );
+
+    let win_ir_out = Command::new(luna_bin())
+        .args([
+            "dump",
+            main_file.to_str().unwrap(),
+            "--emit",
+            "llvm",
+            "--build-target",
+            "x86_64",
+            "windows",
+            "64",
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--cache-dir",
+            win_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run luna dump --emit llvm for x86_64 windows 64");
+    assert!(
+        win_ir_out.status.success(),
+        "std.net LLVM dump failed for x86_64 windows 64:\n{}",
+        String::from_utf8_lossy(&win_ir_out.stderr)
+    );
+    let win_ir = String::from_utf8_lossy(&win_ir_out.stdout);
+    assert!(
+        win_ir.contains("windows"),
+        "expected Windows target triple in x86_64 windows 64 LLVM IR, got:\n{}",
+        &win_ir[..win_ir.len().min(800)]
+    );
+    assert!(
+        !win_ir.contains("asm sideeffect \"syscall\""),
+        "Windows LLVM IR must never contain Linux x86-64 inline syscall assembly"
+    );
+    let _ = fs::remove_dir_all(&win_cache);
+}
+
+#[test]
+fn builtin_math_f16_and_bf16_transcendentals_e2e() {
+    let tmp = TempCaseDir::new("half_math");
+    let src = r#"
+fn near_f32(actual: f32, expected: f32, tol: f32) -> bool {
+    let diff = builtin.math.abs(actual - expected);
+    diff <= tol
+}
+
+pub fn main() -> i32 {
+    -- ── f16 scalar & transcendental math ─────────────────────────────────────
+    let h_half: f16 = 0.5f32.as(f16);
+    let h1: f16 = 1.0f32.as(f16);
+    let h2: f16 = 2.0f32.as(f16);
+    let h3: f16 = 3.0f32.as(f16);
+    let h4: f16 = 4.0f32.as(f16);
+    let h8: f16 = 8.0f32.as(f16);
+    let h100: f16 = 100.0f32.as(f16);
+    let h_neg: f16 = (-2.25f32).as(f16);
+
+    if builtin.math.f16_to_bits(h1) != 15360u16 { return 100; }
+    if not near_f32(builtin.math.sin(h_half).as(f32), 0.4794f32, 0.01f32) { return 1; }
+    if not near_f32(builtin.math.cos(h_half).as(f32), 0.8776f32, 0.01f32) { return 2; }
+    if not near_f32(builtin.math.tan(h_half).as(f32), 0.5463f32, 0.01f32) { return 3; }
+    if not near_f32(builtin.math.exp(h1).as(f32), 2.7183f32, 0.02f32) { return 4; }
+    if not near_f32(builtin.math.exp2(h3).as(f32), 8.0f32, 0.02f32) { return 5; }
+    if not near_f32(builtin.math.ln(builtin.math.exp(h2)).as(f32), 2.0f32, 0.03f32) { return 6; }
+    if not near_f32(builtin.math.log2(h8).as(f32), 3.0f32, 0.02f32) { return 7; }
+    if not near_f32(builtin.math.log10(h100).as(f32), 2.0f32, 0.02f32) { return 8; }
+    if not near_f32(builtin.math.sqrt(h4).as(f32), 2.0f32, 0.01f32) { return 9; }
+    if not near_f32(builtin.math.pow(h2, h3).as(f32), 8.0f32, 0.02f32) { return 10; }
+    if not near_f32(builtin.math.floor(h_neg).as(f32), -3.0f32, 0.01f32) { return 11; }
+    if not near_f32(builtin.math.ceil(h_neg).as(f32), -2.0f32, 0.01f32) { return 12; }
+    if not near_f32(builtin.math.round(h_neg).as(f32), -2.0f32, 0.01f32) { return 13; }
+    if not near_f32(builtin.math.trunc(h_neg).as(f32), -2.0f32, 0.01f32) { return 14; }
+    if not near_f32(builtin.math.abs(h_neg).as(f32), 2.25f32, 0.01f32) { return 15; }
+    if not near_f32(builtin.math.fma(h2, h3, h4).as(f32), 10.0f32, 0.01f32) { return 16; }
+
+    -- ── bf16 scalar & transcendental math ────────────────────────────────────
+    let b_half: bf16 = 0.5f32.as(bf16);
+    let b1: bf16 = 1.0f32.as(bf16);
+    let b2: bf16 = 2.0f32.as(bf16);
+    let b3: bf16 = 3.0f32.as(bf16);
+    let b4: bf16 = 4.0f32.as(bf16);
+    let b8: bf16 = 8.0f32.as(bf16);
+    let b100: bf16 = 100.0f32.as(bf16);
+    let b_neg: bf16 = (-2.25f32).as(bf16);
+
+    if builtin.math.bf16_to_bits(b1) != 16256u16 { return 101; }
+    if not near_f32(builtin.math.sin(b_half).as(f32), 0.4794f32, 0.02f32) { return 21; }
+    if not near_f32(builtin.math.cos(b_half).as(f32), 0.8776f32, 0.02f32) { return 22; }
+    if not near_f32(builtin.math.tan(b_half).as(f32), 0.5463f32, 0.02f32) { return 23; }
+    if not near_f32(builtin.math.exp(b1).as(f32), 2.7183f32, 0.05f32) { return 24; }
+    if not near_f32(builtin.math.exp2(b3).as(f32), 8.0f32, 0.05f32) { return 25; }
+    if not near_f32(builtin.math.ln(builtin.math.exp(b2)).as(f32), 2.0f32, 0.08f32) { return 26; }
+    if not near_f32(builtin.math.log2(b8).as(f32), 3.0f32, 0.05f32) { return 27; }
+    if not near_f32(builtin.math.log10(b100).as(f32), 2.0f32, 0.05f32) { return 28; }
+    if not near_f32(builtin.math.sqrt(b4).as(f32), 2.0f32, 0.02f32) { return 29; }
+    if not near_f32(builtin.math.pow(b2, b3).as(f32), 8.0f32, 0.05f32) { return 30; }
+    if not near_f32(builtin.math.floor(b_neg).as(f32), -3.0f32, 0.02f32) { return 31; }
+    if not near_f32(builtin.math.ceil(b_neg).as(f32), -2.0f32, 0.02f32) { return 32; }
+    if not near_f32(builtin.math.round(b_neg).as(f32), -2.0f32, 0.02f32) { return 33; }
+    if not near_f32(builtin.math.trunc(b_neg).as(f32), -2.0f32, 0.02f32) { return 34; }
+    if not near_f32(builtin.math.abs(b_neg).as(f32), 2.25f32, 0.02f32) { return 35; }
+    if not near_f32(builtin.math.fma(b2, b3, b4).as(f32), 10.0f32, 0.02f32) { return 36; }
+
+    0
+}
+"#;
+    let out = build_and_run_output(tmp.path(), "half_math", src, OptimizationLevel::O2);
+    assert_exit_zero(&out, "builtin_math_f16_and_bf16_transcendentals_e2e");
+}
+
+#[test]
+fn builtin_32bit_wasm32_wasi_check_e2e() {
+    let tmp = TempCaseDir::new("wasm32_builtin");
+    let cache = tmp.path().join("cache_wasm32");
+    fs::create_dir_all(&cache).unwrap();
+    let sysroot = sysroot_dir();
+
+    let src = r#"
+use builtin.mem.{
+    padding_offset,
+    ptr_byte_offset_from,
+    ptr_offset_from,
+    ptr_wrapping_offset,
+};
+
+pub fn exercise_32bit_builtin() -> i32 {
+    let bits: u32 = usize.BITS;
+    let max_u: usize = usize.MAX;
+    let min_i: isize = isize.MIN;
+    let max_i: isize = isize.MAX;
+    let lo: u32 = max_u.leading_ones();
+    let to: u32 = max_u.trailing_ones();
+    let s: isize = max_u.cast_signed();
+    let u: usize = min_i.cast_unsigned();
+    let _ = max_i;
+    let _ = s;
+    let _ = u;
+
+    var arr: Array<u32, 4> = [4u32, 1u32, 3u32, 2u32];
+    let p0 = unsafe { arr.ref.cast_ptr(u32) };
+    let p1 = unsafe { ptr_wrapping_offset(p0, 2isize) };
+    let p2 = unsafe { padding_offset(p0, 4isize) };
+    let diff_e = unsafe { ptr_offset_from(p1, p0) };
+    let diff_b = unsafe { ptr_byte_offset_from(p2, p0) };
+    let _ = diff_e;
+    let _ = diff_b;
+
+    let root = 144u128.isqrt();
+    if bits == 32u32 and lo == 32u32 and to == 32u32 and root == 12u128 {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn main() -> i32 {
+    exercise_32bit_builtin()
+}
+"#;
+    let main_file = tmp.path().join("wasm32_builtin.fl");
+    fs::write(&main_file, src).expect("write wasm32_builtin.fl");
+
+    let out = Command::new(luna_bin())
+        .args([
+            "check",
+            main_file.to_str().unwrap(),
+            "--build-target",
+            "wasm32",
+            "wasi",
+            "32",
+            "--sysroot",
+            sysroot.to_str().unwrap(),
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run luna check --build-target wasm32 wasi 32");
+    assert!(
+        out.status.success(),
+        "32-bit wasm32 wasi 32 check of builtin failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

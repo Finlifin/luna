@@ -13,7 +13,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.tan'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn asin(value: T) -> T
@@ -21,7 +25,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.asin'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn acos(value: T) -> T
@@ -29,7 +37,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.acos'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn atan(value: T) -> T
@@ -37,7 +49,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.atan'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn atan2(y: T, x: T) -> T
@@ -45,7 +61,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y, x).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y.as(f32), x.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.atan2'intrinsic(y, x).as(T) }
+    }
 }
 
 pub pure fn sincos(value: T) -> Tuple<T, T>
@@ -61,7 +81,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.sinh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn cosh(value: T) -> T
@@ -69,7 +93,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.cosh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn tanh(value: T) -> T
@@ -77,7 +105,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.tanh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn asinh(value: T) -> T
@@ -85,7 +117,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.asinh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn acosh(value: T) -> T
@@ -93,7 +129,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.acosh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn atanh(value: T) -> T
@@ -101,7 +141,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.atanh'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn cbrt(value: T) -> T
@@ -109,7 +153,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.cbrt'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn hypot(x: T, y: T) -> T
@@ -117,7 +165,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x, y).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x.as(f32), y.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.hypot'intrinsic(x, y).as(T) }
+    }
 }
 
 pub pure fn expm1(value: T) -> T
@@ -125,7 +177,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.expm1'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn log1p(value: T) -> T
@@ -133,7 +189,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { math_intrinsics.target.Scalar.log1p'intrinsic(value).as(T) }
+    }
 }
 
 pub pure fn fdim(x: T, y: T) -> T
