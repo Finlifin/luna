@@ -23,7 +23,8 @@ use crate::codec::{
     join_memory_effect, join_purity_tier, join_stack_bound_kind,
 };
 use crate::provider::{
-    CalleeOracle, VerifyBodyProvider, extract_direct_callee_decl, type_is_enum, type_is_pointer,
+    CalleeOracle, VerifyBodyProvider, extract_direct_callee_decl, type_contains_volatile,
+    type_is_enum, type_is_pointer,
 };
 
 /// Output produced by Sub-Verifier 2 (`memory_effects`).
@@ -81,7 +82,7 @@ impl Default for MemoryEffectOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ResourceNodeId(u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ResourceOrigin {
     Param(u32),
     EnvParam(u32),
@@ -967,6 +968,111 @@ struct MemoryVerifier<'a, 'fcu> {
     )>,
     /// Nesting depth of `unsafe { ... }` blocks.
     unsafe_depth: u32,
+    /// Suppress diagnostic emission during intermediate monotone loop fixed-point rounds.
+    suppress_loop_diags: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticReadKind {
+    Immutable,
+    Mutable,
+    Volatile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoopFixpointSnapshot {
+    node_flags: Vec<(ResourceOrigin, bool, bool)>,
+    local_deps: Vec<
+        Vec<(
+            ResourceOrigin,
+            Projection,
+            DepStrength,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        )>,
+    >,
+    local_slot_layout_deps: Vec<
+        Vec<(
+            ResourceOrigin,
+            Projection,
+            DepStrength,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+        )>,
+    >,
+    initialized_statics: Vec<DeclId>,
+    path_facts: Vec<(LocalIdx, bool)>,
+}
+
+impl LoopFixpointSnapshot {
+    fn capture(state: &TwoGraphState) -> Self {
+        let mut node_flags: Vec<(ResourceOrigin, bool, bool)> = state
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.origin,
+                    matches!(n.alive, AliveState::Dead { .. }),
+                    n.reallocated,
+                )
+            })
+            .collect();
+        node_flags.sort();
+        node_flags.dedup();
+
+        let snap_deps = |sets: &[DepSet]| {
+            sets.iter()
+                .map(|deps| {
+                    let mut out: Vec<_> = deps
+                        .iter()
+                        .filter_map(|d| {
+                            let node = state.nodes.get(d.node.0 as usize)?;
+                            let is_dead = matches!(node.alive, AliveState::Dead { .. });
+                            let gen_stale = d.generation != node.generation;
+                            let int_stale = d
+                                .interior_generation
+                                .is_some_and(|ig| ig != node.interior_generation);
+                            let lay_stale = d.strength == DepStrength::LayoutStable
+                                && d.layout_epoch != node.layout_epoch;
+                            Some((
+                                node.origin,
+                                d.field.clone(),
+                                d.strength,
+                                is_dead,
+                                gen_stale,
+                                int_stale,
+                                lay_stale,
+                                d.indirect_deref,
+                            ))
+                        })
+                        .collect();
+                    out.sort();
+                    out.dedup();
+                    out
+                })
+                .collect()
+        };
+
+        let mut initialized_statics: Vec<DeclId> =
+            state.initialized_statics.iter().copied().collect();
+        initialized_statics.sort();
+        let mut path_facts: Vec<(LocalIdx, bool)> = state.path_facts.iter().copied().collect();
+        path_facts.sort();
+
+        Self {
+            node_flags,
+            local_deps: snap_deps(&state.local_deps),
+            local_slot_layout_deps: snap_deps(&state.local_slot_layout_deps),
+            initialized_statics,
+            path_facts,
+        }
+    }
 }
 
 impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
@@ -1526,7 +1632,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         notes: Vec<DiagNote>,
     ) -> DiagId {
         let span = span_override.unwrap_or_else(|| self.expr_span(expr));
-        let id = if self.oracle.suppress_diagnostics() {
+        let id = if self.suppress_loop_diags || self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
         } else {
             self.pt.fcu.diags.emit_with_notes(
@@ -1539,7 +1645,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 notes,
             )
         };
-        if self.output.first_error.is_none() {
+        if !self.suppress_loop_diags && self.output.first_error.is_none() {
             self.output.first_error = Some(id);
         }
         id
@@ -1978,15 +2084,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.output.clears_no_free = true;
                 }
             }
-            (
-                FootprintKind::Read,
-                FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion,
-            ) => {
+            (FootprintKind::Read, FootprintRootKind::RootRegion) => {
                 if entry.slot != MemoryRootKind::Constant as u32 {
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                     self.output.purity_tier =
                         join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                }
+            }
+            (FootprintKind::Read, FootprintRootKind::GlobalStatic) => {
+                match self.classify_static_read(DeclId(entry.slot)) {
+                    StaticReadKind::Volatile => {
+                        self.output.clears_no_sync = true;
+                        self.output.memory_effect = MemoryEffect::Unknown;
+                        self.output.purity_tier = PurityTier::P0;
+                    }
+                    StaticReadKind::Immutable => {
+                        self.output.memory_effect =
+                            join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                    }
+                    StaticReadKind::Mutable => {
+                        self.output.memory_effect =
+                            join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                        self.output.purity_tier =
+                            join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                    }
                 }
             }
             (
@@ -2883,16 +3005,63 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Loop { body, .. } => {
-                // Bounded 2-round abstract pass over loop body so loop-carried kills & writes
-                // propagate across iterations without diverging.
+                // Bounded monotone fixed-point iteration over the loop body (`VerifyOptions::max_loop_rounds`)
+                // so multi-hop loop-carried kills, writes, and pointer provenance chains converge cleanly
+                // (`GAP-05-08` / `DIV-05-01` / `SND-05-04`).
+                let max_rounds = self.provider.options().max_loop_rounds.max(2);
+                let entry_local_deps = state.local_deps.clone();
+                let prev_suppress = self.suppress_loop_diags;
+                let saved_reported = self.reported_diags.clone();
+                self.suppress_loop_diags = true;
+
                 let mut loop_state = state.clone();
-                for _ in 0..2 {
+                let mut converged = false;
+                for _ in 0..max_rounds {
+                    let prev_fp = LoopFixpointSnapshot::capture(&loop_state);
                     let mut iter_state = loop_state.clone();
                     iter_state.push_scope();
                     self.eval_expr(&mut iter_state, body);
                     self.exit_top_scope_with_dropck(&mut iter_state, body);
                     loop_state.join_from(&iter_state);
+                    let next_fp = LoopFixpointSnapshot::capture(&loop_state);
+                    if next_fp == prev_fp {
+                        converged = true;
+                        break;
+                    }
                 }
+
+                if !converged {
+                    // Conservative widening fallback when loop provenance fails to stabilize within
+                    // `max_loop_rounds`: over-approximate transitive rotation across all modified locals
+                    // and conservatively drop purity/memory-effect guarantees.
+                    let mut modified_locals = Vec::new();
+                    let mut widened_deps = DepSet::new();
+                    for (idx, deps) in loop_state.local_deps.iter().enumerate() {
+                        if entry_local_deps.get(idx) != Some(deps) {
+                            modified_locals.push(idx);
+                            union_deps(&mut widened_deps, deps);
+                        }
+                    }
+                    for idx in modified_locals {
+                        if let Some(slot) = loop_state.local_deps.get_mut(idx) {
+                            union_deps(slot, &widened_deps);
+                        }
+                    }
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P1);
+                }
+
+                self.suppress_loop_diags = prev_suppress;
+                self.reported_diags = saved_reported;
+
+                // Single final diagnostic pass over the stabilized (or conservatively widened) loop state.
+                let mut final_iter = loop_state.clone();
+                final_iter.push_scope();
+                self.eval_expr(&mut final_iter, body);
+                self.exit_top_scope_with_dropck(&mut final_iter, body);
+                loop_state.join_from(&final_iter);
+
                 state.join_from(&loop_state);
                 DepSet::new()
             }
@@ -3014,15 +3183,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::StaticAddress(decl) => {
-                if let Some(st) = self.pt.fcu.decls.statics.get(decl.0) {
-                    if st.volatile {
-                        self.output.clears_no_sync = true;
-                    }
-                }
-                if let Some(meta) = self.provider.resolve_meta(self.pt.fcu, decl) {
-                    if meta.flags.contains(DeclFlags::VOLATILE) {
-                        self.output.clears_no_sync = true;
-                    }
+                if self.classify_static_read(decl) == StaticReadKind::Volatile {
+                    self.output.clears_no_sync = true;
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.purity_tier = PurityTier::P0;
                 }
                 let nid = state.get_or_alloc_static(decl);
                 let node = &state.nodes[nid.0 as usize];
@@ -3111,8 +3275,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     _ => None,
                                 });
                         if let Some(loc) = local_origin {
-                            if let Some(slot_deps) =
-                                state.local_deps.get(loc.index()).filter(|sd| !sd.is_empty())
+                            if let Some(slot_deps) = state
+                                .local_deps
+                                .get(loc.index())
+                                .filter(|sd| !sd.is_empty())
                             {
                                 for inner in slot_deps {
                                     let mut propagated = inner.clone();
@@ -7032,12 +7198,39 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.emit_error_with_notes(primary_expr, Some(primary_span), code, msg, notes);
     }
 
+    fn classify_static_read(&self, decl: DeclId) -> StaticReadKind {
+        if self.pt.fcu.decls.is_static_volatile(decl)
+            || self
+                .pt
+                .fcu
+                .decls
+                .statics
+                .get(decl.0)
+                .is_some_and(|st| type_contains_volatile(self.pt.fcu, st.ty, 0))
+        {
+            return StaticReadKind::Volatile;
+        }
+        let is_c_abi = self
+            .provider
+            .resolve_meta(self.pt.fcu, decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
+        if is_c_abi {
+            return StaticReadKind::Mutable;
+        }
+        match self.pt.fcu.decls.statics.get(decl.0) {
+            Some(st) if !st.is_mut && !st.volatile && st.init != TermId::ANY_TYPE => {
+                StaticReadKind::Immutable
+            }
+            _ => StaticReadKind::Mutable,
+        }
+    }
+
     /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
     /// promises, explicit `outcomes` upper bounds, and `&r T` return reachability declarations.
     fn enforce_contract_boundaries(&mut self, state: &TwoGraphState, declared_pure: bool) {
         // 1. `pure fn` contract enforcement (P4 runtime purity): strictly forbids `system()`,
         //    ANY external pointer read/write/kill (even on `Param` pointers and even inside `unsafe`),
-        //    impure calls, impure `Drop`, and dropping unconstrained generic `T`.
+        //    mutable/volatile global statics, impure calls, impure `Drop`, and dropping unconstrained generic `T`.
         if declared_pure {
             let system_fp = self
                 .output
@@ -7049,6 +7242,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if e.kind == FootprintKind::Read
                     && e.root_kind == FootprintRootKind::RootRegion
                     && e.slot == MemoryRootKind::Constant as u32
+                {
+                    return false;
+                }
+                if e.kind == FootprintKind::Read
+                    && e.root_kind == FootprintRootKind::GlobalStatic
+                    && self.classify_static_read(DeclId(e.slot)) == StaticReadKind::Immutable
                 {
                     return false;
                 }
@@ -7711,6 +7910,7 @@ pub fn verify_memory_effects(
         active_async_scopes: Vec::new(),
         active_handler_arms: Vec::new(),
         unsafe_depth: 0,
+        suppress_loop_diags: false,
     };
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.

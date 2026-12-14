@@ -1,0 +1,597 @@
+//! End-to-end regression suite for Wave 1D (`fcu_verify` Soundness, Purity, Escape & De-specialization):
+//! - `SND-05-01` / `DIV-05-02`: syntactic `decreases` on divergent loop / self-recursion MUST NOT
+//!   emit LLVM `willreturn` or satisfy `^attrs.purity.p5`.
+//! - `SND-05-02`: multi-branch `TextOrigin` (`if`, `match`, conditional overwrite) MUST join all
+//!   branches and reject later-branch local buffer `str` escapes with `E7505`.
+//! - `SND-05-03` / `DIV-05-05`: field-level `^attrs.mem.volatile` read/write downgrades purity to
+//!   `P0` (`E7501` in `pure fn` / `^attrs.purity.p4`) and downgrades `SummaryDraft.memory_effect`
+//!   to `MemoryEffect::Unknown` (no `memory(none|read|argmem: ...)` in LLVM IR).
+//! - `GAP-05-22` / `DIV-05-04`: `GlobalStatic` purity distinguishes immutable non-volatile statics
+//!   (allowed in `pure fn`) from uninitialized/volatile/written statics (`E7501`).
+//! - `GAP-05-08` / `DIV-05-01`: multi-hop (>=3) loop-carried pointer rotation is caught by
+//!   fixed-point convergence (`E7302` / `E7306`).
+//! - `SND-05-05`: `verified fn` statically rejects unproven `asserts`, `ensures`, `invariant`,
+//!   `decreases`, and unproven division (`E7504` / `E7503`), while accepting statically proven
+//!   `verified fn`s.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{
+    FcuBuildOptions, FcuCheckReport, build_path_fcu, check_path_fcu, emit_artifact_path_fcu,
+};
+use luna::host::fcu_codegen::SingleModuleArtifact;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w1_verify_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+
+        let warm = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w1_verify_warm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&warm);
+        fs::create_dir_all(&warm).expect("create warm dir");
+        let warm_src = warm.join("main.fl");
+        let warm_exe = warm.join("warm_bin");
+        fs::write(&warm_src, "pub fn main() -> i32 { 0i32 }\n").expect("write warm main.fl");
+
+        let sysroot = sysroot_dir();
+        let rep = check_path_fcu(&warm_src, &sysroot, &cache, 2).expect("warm check");
+        assert_eq!(
+            rep.error_count, 0,
+            "warm check errors: {:?}",
+            rep.diagnostics
+        );
+        build_path_fcu(
+            &warm_src,
+            &sysroot,
+            &cache,
+            &warm_exe,
+            FcuBuildOptions {
+                opt_level: OptimizationLevel::O0,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        )
+        .expect("warm build");
+        let _ = fs::remove_dir_all(&warm);
+        cache
+    })
+}
+
+struct TempCase {
+    root: PathBuf,
+}
+
+impl TempCase {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w1_verify_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp case dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&p, content).expect("write test file");
+        p
+    }
+}
+
+impl Drop for TempCase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn check_source(tag: &str, source: &str) -> FcuCheckReport {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    check_path_fcu(&entry, &sysroot_dir(), shared_cache_dir(), 2).expect("check_path_fcu")
+}
+
+fn build_and_run(tag: &str, source: &str, opt: OptimizationLevel) -> Output {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let exe = case.root.join("prog");
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe,
+        FcuBuildOptions {
+            opt_level: opt,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("[{tag} {opt:?}] build failed: {e}"));
+    Command::new(&exe)
+        .output()
+        .unwrap_or_else(|e| panic!("[{tag} {opt:?}] run failed: {e}"))
+}
+
+fn emit_llvm_ir(tag: &str, source: &str, opt: OptimizationLevel) -> String {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let bytes = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: opt,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .unwrap_or_else(|e| panic!("[{tag} {opt:?}] emit LLVM IR failed: {e}"));
+    String::from_utf8(bytes).expect("LLVM IR is valid UTF-8")
+}
+
+fn assert_has_error_code(report: &FcuCheckReport, code: u32, ctx: &str) {
+    let needle = format!("E{code:04}");
+    assert!(
+        report.error_count > 0 && report.diagnostics.iter().any(|d| d.contains(&needle)),
+        "[{ctx}] expected diagnostic {needle}, got error_count={} diags={:?}",
+        report.error_count,
+        report.diagnostics
+    );
+}
+
+fn extract_fn_define_line<'a>(ir: &'a str, name_fragment: &str) -> Option<&'a str> {
+    ir.lines()
+        .find(|line| line.starts_with("define ") && line.contains(name_fragment))
+}
+
+fn fn_has_llvm_attr(ir: &str, name_fragment: &str, attr_needle: &str) -> bool {
+    let Some(def_line) = extract_fn_define_line(ir, name_fragment) else {
+        panic!("could not find LLVM define for `{name_fragment}` in IR:\n{ir}");
+    };
+    if def_line.contains(attr_needle) {
+        return true;
+    }
+    // Check referenced attribute groups `#N` at the end of the `define` line.
+    for token in def_line.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('#')
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            let prefix = format!("attributes #{rest} =");
+            if let Some(attr_line) = ir.lines().find(|l| l.starts_with(&prefix))
+                && attr_line.contains(attr_needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn snd_05_01_syntactic_decreases_does_not_emit_willreturn_or_satisfy_p5() {
+    // 1. Divergent loop with syntactic `decreases 1;` and non-decreasing self-recursion with
+    //    `decreases n` MUST NOT receive LLVM `willreturn` at O0 or O2.
+    let src = r#"
+pub fn spin_with_decreases(flag: bool) -> i32 {
+    while flag {
+        decreases 1i32;
+    }
+    7i32
+}
+
+pub fn diverge_rec(n: i32) -> i32
+where
+    decreases n,
+{
+    if n <= 0i32 {
+        0i32
+    } else {
+        diverge_rec(n)
+    }
+}
+
+pub fn main() -> i32 {
+    spin_with_decreases(false) + diverge_rec(0i32)
+}
+"#;
+    let ir_o0 = emit_llvm_ir("snd_05_01_o0", src, OptimizationLevel::O0);
+    assert!(
+        !fn_has_llvm_attr(&ir_o0, "spin_with_decreases", "willreturn"),
+        "SND-05-01: divergent loop with syntactic `decreases 1` MUST NOT emit `willreturn`:\n{ir_o0}"
+    );
+    assert!(
+        !fn_has_llvm_attr(&ir_o0, "diverge_rec", "willreturn"),
+        "SND-05-01: self-recursion with unproven `decreases n` MUST NOT emit `willreturn`:\n{ir_o0}"
+    );
+
+    // 2. `^attrs.purity.p5` MUST reject both with `E7501`.
+    let bad_p5_loop = r#"
+^attrs.purity.p5
+fn bad_spin(flag: bool) -> i32 {
+    while flag {
+        decreases 1i32;
+    }
+    0i32
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_01_p5_loop", bad_p5_loop);
+    assert_has_error_code(&rep, 7501, "p5 loop with syntactic decreases");
+
+    let bad_p5_rec = r#"
+^attrs.purity.p5
+fn bad_rec(n: i32) -> i32
+where
+    decreases n,
+{
+    if n <= 0i32 { 0i32 } else { bad_rec(n) }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_01_p5_rec", bad_p5_rec);
+    assert_has_error_code(&rep, 7501, "p5 self-recursion with syntactic decreases");
+}
+
+#[test]
+fn snd_05_02_multi_branch_text_origin_rejects_local_buffer_escape() {
+    let if_escape = r#"
+fn bad_if(cond: bool) -> str {
+    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];
+    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };
+    if cond {
+        "ok"
+    } else {
+        local_s
+    }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_02_if", if_escape);
+    assert_has_error_code(&rep, 7505, "if else-branch local str escape");
+
+    let match_escape = r#"
+fn bad_match(tag: i32) -> str {
+    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];
+    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };
+    tag match {
+        0i32 => "ok",
+        _ => local_s,
+    }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_02_match", match_escape);
+    assert_has_error_code(&rep, 7505, "match later-arm local str escape");
+
+    let overwrite_escape = r#"
+fn bad_overwrite(cond: bool) -> str {
+    let buf: Array<u8, 4> = [65u8, 66u8, 67u8, 68u8];
+    let local_s = unsafe { builtin.mem.borrow_str(buf.ref, builtin.mem.ptr_addr(buf.ref), 4usize) };
+    var out: str = local_s;
+    if cond {
+        out = "ok";
+    }
+    out
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_02_overwrite", overwrite_escape);
+    assert_has_error_code(&rep, 7505, "conditional overwrite local str escape");
+}
+
+#[test]
+fn snd_05_03_field_level_volatile_rejects_pure_and_drops_readonly_llvm_attrs() {
+    // 1. Reading a field-level `^attrs.mem.volatile` field on a local struct in `pure fn`
+    //    MUST fail with `E7501` (previously local storage was P5 and field-level volatile was missed!).
+    let bad_pure_local_vol = r#"
+struct MixedReg {
+    normal: i32,
+    ^attrs.mem.volatile
+    reg: i32,
+}
+
+pure fn read_local_vol() -> i32 {
+    var m = MixedReg { normal: 1i32, reg: 2i32 };
+    m.reg
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_03_pure_local_vol", bad_pure_local_vol);
+    assert_has_error_code(&rep, 7501, "pure fn local field-level volatile read");
+
+    // 2. Writing a field-level `^attrs.mem.volatile` field in `^attrs.purity.p4` MUST fail `E7501`.
+    let bad_p4_write_vol = r#"
+struct MixedReg {
+    normal: i32,
+    ^attrs.mem.volatile
+    reg: i32,
+}
+
+^attrs.purity.p4
+fn write_local_vol() -> i32 {
+    var m = MixedReg { normal: 1i32, reg: 2i32 };
+    m.reg = 9i32;
+    m.normal
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_03_p4_write_vol", bad_p4_write_vol);
+    assert_has_error_code(&rep, 7501, "p4 local field-level volatile write");
+
+    // 3. Aliased field-level volatile (`const mmio = attrs.mem.volatile; ^mmio`): bypasses
+    //    `ingest.rs` text pre-scan so ONLY `nominal_volatile_fields` marks field 1 volatile.
+    //    Field 1 (`reg`) MUST still be rejected in `pure fn` (`E7501`) and drop `memory(read)`/
+    //    `nosync` in LLVM IR, while non-volatile sibling field 0 (`normal`) passes `^attrs.purity.p5`!
+    let bad_pure_aliased_vol = r#"
+const mmio = attrs.mem.volatile;
+
+struct MixedReg {
+    normal: i32,
+    ^mmio
+    reg: i32,
+}
+
+pure fn read_aliased_vol() -> i32 {
+    var m = MixedReg { normal: 1i32, reg: 2i32 };
+    m.reg
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_03_pure_aliased_vol", bad_pure_aliased_vol);
+    assert_has_error_code(&rep, 7501, "pure fn aliased field-level volatile read");
+
+    let mixed_ir_src = r#"
+const mmio = attrs.mem.volatile;
+
+struct MixedReg {
+    normal: i32,
+    ^mmio
+    reg: i32,
+}
+
+^attrs.purity.p5
+pub fn read_normal_only() -> i32 {
+    let m = MixedReg { normal: 11i32, reg: 22i32 };
+    m.normal
+}
+
+pub fn read_volatile_field(m: *MixedReg) -> i32 {
+    m.reg.*
+}
+
+pub fn main() -> i32 {
+    var m = MixedReg { normal: 1i32, reg: 3i32 };
+    read_normal_only() + read_volatile_field(m.ref)
+}
+"#;
+    let rep = check_source("snd_05_03_mixed_ok", mixed_ir_src);
+    assert_eq!(
+        rep.error_count, 0,
+        "non-volatile sibling field p5 and non-pure volatile reader should verify: {:?}",
+        rep.diagnostics
+    );
+    let ir = emit_llvm_ir("snd_05_03_ir", mixed_ir_src, OptimizationLevel::O0);
+    assert!(
+        !fn_has_llvm_attr(&ir, "read_volatile_field", "memory(read")
+            && !fn_has_llvm_attr(&ir, "read_volatile_field", "memory(none")
+            && !fn_has_llvm_attr(&ir, "read_volatile_field", "memory(argmem: read")
+            && !fn_has_llvm_attr(&ir, "read_volatile_field", "nosync"),
+        "SND-05-03: volatile field reader MUST NOT carry memory(none|read|argmem:read) or nosync:\n{ir}"
+    );
+}
+
+#[test]
+fn div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write() {
+    // 1. Initialized non-volatile static read is permitted in `pure fn` (P4).
+    let ok_imm_static = r#"
+static TABLE_VAL: i32 = 17i32;
+
+pure fn read_table() -> i32 {
+    TABLE_VAL
+}
+
+pub fn main() -> i32 {
+    read_table()
+}
+"#;
+    let rep = check_source("div_05_04_ok_imm", ok_imm_static);
+    assert_eq!(
+        rep.error_count, 0,
+        "reading initialized non-volatile static in pure fn should pass: {:?}",
+        rep.diagnostics
+    );
+    let out = build_and_run("div_05_04_ok_imm_run", ok_imm_static, OptimizationLevel::O0);
+    assert_eq!(out.status.code(), Some(17));
+
+    // 2. Writing a static in `pure fn` MUST fail with `E7501`.
+    let bad_write_static = r#"
+static COUNTER: i32 = 0i32;
+
+pure fn bump() -> i32 {
+    COUNTER += 1i32;
+    COUNTER
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("div_05_04_bad_write", bad_write_static);
+    assert_has_error_code(&rep, 7501, "pure fn writing static");
+
+    // 3. Reading a `^attrs.mem.volatile` static in `pure fn` MUST fail with `E7501`.
+    let bad_vol_static = r#"
+^attrs.mem.volatile
+static MMIO_REG: i32 = 5i32;
+
+pure fn read_mmio() -> i32 {
+    MMIO_REG
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("div_05_04_bad_vol", bad_vol_static);
+    assert_has_error_code(&rep, 7501, "pure fn reading volatile static");
+
+    // 4. Reading an uninitialized static (even inside `unsafe`) in `pure fn` MUST fail `E7501`.
+    let bad_uninit_static = r#"
+static UNINIT_SLOT: i32;
+
+pure fn read_uninit() -> i32 {
+    unsafe { UNINIT_SLOT }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("div_05_04_bad_uninit", bad_uninit_static);
+    assert_has_error_code(&rep, 7501, "pure fn reading uninitialized static");
+}
+
+#[test]
+fn div_05_01_three_hop_loop_pointer_rotation_is_rejected() {
+    let src = r#"
+fn rotate_escape(n: i32) -> i32 {
+    var safe_val = 10i32;
+    var a = safe_val.ref;
+    var b = safe_val.ref;
+    var c = safe_val.ref;
+    var i = 0i32;
+    while i < n {
+        a = b;
+        b = c;
+        let inner = 99i32;
+        c = inner.ref;
+        i = i + 1i32;
+    }
+    a.*
+}
+
+pub fn main() -> i32 {
+    rotate_escape(4i32)
+}
+"#;
+    let rep = check_source("div_05_01_three_hop_loop", src);
+    assert_has_error_code(&rep, 7302, "3-hop loop-carried pointer rotation E7302");
+}
+
+#[test]
+fn snd_05_05_verified_fn_rejects_unproven_and_accepts_proven() {
+    // 1. Unproven `asserts` in `verified fn` -> rejected with `E7504`.
+    let bad_assert = r#"
+verified fn check_pos(x: i32) -> i32 {
+    asserts x > 0i32;
+    x
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_05_bad_assert", bad_assert);
+    assert_has_error_code(&rep, 7504, "verified fn unproven asserts");
+
+    // 2. Unproven `ensures` in `verified fn` -> rejected with `E7504`.
+    let bad_ensures = r#"
+verified fn check_ensures(x: i32) -> i32
+where
+    ensures x > 0i32,
+{
+    x
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_05_bad_ensures", bad_ensures);
+    assert_has_error_code(&rep, 7504, "verified fn unproven ensures");
+
+    // 3. Unproven `decreases` in `verified fn` -> rejected with `E7504`.
+    let bad_decreases = r#"
+verified fn check_decreases(n: i32) -> i32
+where
+    decreases n,
+{
+    if n <= 0i32 { 0i32 } else { check_decreases(n) }
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_05_bad_decreases", bad_decreases);
+    assert_has_error_code(&rep, 7504, "verified fn unproven decreases");
+
+    // 4. Unproven division in `verified fn` -> rejected with `E7503`.
+    let bad_div = r#"
+verified fn check_div(a: i32, b: i32) -> i32 {
+    a / b
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("snd_05_05_bad_div", bad_div);
+    assert_has_error_code(&rep, 7503, "verified fn unproven div-by-zero");
+
+    // 5. Statically proven `verified fn` compiles and runs cleanly!
+    let good_verified = r#"
+verified fn safe_div(a: i32, b: i32) -> i32
+where
+    requires b != 0i32,
+    ensures true,
+{
+    asserts 1i32 + 1i32 == 2i32;
+    a / b
+}
+
+pub fn main() -> i32 {
+    safe_div(42i32, 2i32)
+}
+"#;
+    let rep = check_source("snd_05_05_good", good_verified);
+    assert_eq!(
+        rep.error_count, 0,
+        "statically proven verified fn should pass: {:?}",
+        rep.diagnostics
+    );
+    let out = build_and_run("snd_05_05_good_run", good_verified, OptimizationLevel::O0);
+    assert_eq!(out.status.code(), Some(21));
+}

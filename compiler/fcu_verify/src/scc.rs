@@ -86,74 +86,82 @@ pub fn discover_private_scc(
         adj.insert(u, priv_edges);
     }
 
-    // Run Tarjan's SCC over the discovered subgraph starting from `root`.
-    struct TarjanState {
-        next_index: u32,
-        indices: FxHashMap<DeclId, u32>,
-        lowlink: FxHashMap<DeclId, u32>,
-        on_stack: FxHashSet<DeclId>,
-        tarjan_stack: Vec<DeclId>,
-        root_scc: Option<Vec<DeclId>>,
-    }
+    // Run iterative Tarjan's SCC over the discovered subgraph starting from `root`
+    // (explicit call stack avoids host stack overflow on deep linear call chains).
+    let mut next_index: u32 = 0;
+    let mut indices: FxHashMap<DeclId, u32> = FxHashMap::default();
+    let mut lowlink: FxHashMap<DeclId, u32> = FxHashMap::default();
+    let mut on_stack: FxHashSet<DeclId> = FxHashSet::default();
+    let mut tarjan_stack: Vec<DeclId> = Vec::new();
+    let mut root_scc: Option<Vec<DeclId>> = None;
 
-    fn strongconnect(
+    struct Frame {
         v: DeclId,
-        root: DeclId,
-        adj: &FxHashMap<DeclId, Vec<DeclId>>,
-        st: &mut TarjanState,
-    ) {
-        let idx = st.next_index;
-        st.next_index += 1;
-        st.indices.insert(v, idx);
-        st.lowlink.insert(v, idx);
-        st.tarjan_stack.push(v);
-        st.on_stack.insert(v);
+        next_edge: usize,
+    }
 
-        if let Some(neighbors) = adj.get(&v) {
-            for &w in neighbors {
-                if !st.indices.contains_key(&w) {
-                    strongconnect(w, root, adj, st);
-                    let lw = st.lowlink[&w];
-                    let lv = st.lowlink.get_mut(&v).expect("v in lowlink");
-                    if lw < *lv {
-                        *lv = lw;
-                    }
-                } else if st.on_stack.contains(&w) {
-                    let iw = st.indices[&w];
-                    let lv = st.lowlink.get_mut(&v).expect("v in lowlink");
-                    if iw < *lv {
-                        *lv = iw;
-                    }
+    indices.insert(root, next_index);
+    lowlink.insert(root, next_index);
+    next_index += 1;
+    tarjan_stack.push(root);
+    on_stack.insert(root);
+    let mut call_stack = vec![Frame {
+        v: root,
+        next_edge: 0,
+    }];
+
+    while let Some(frame) = call_stack.last_mut() {
+        let v = frame.v;
+        let neighbors = adj.get(&v).map(Vec::as_slice).unwrap_or(&[]);
+        if frame.next_edge < neighbors.len() {
+            let w = neighbors[frame.next_edge];
+            frame.next_edge += 1;
+            if !indices.contains_key(&w) {
+                let idx = next_index;
+                next_index += 1;
+                indices.insert(w, idx);
+                lowlink.insert(w, idx);
+                tarjan_stack.push(w);
+                on_stack.insert(w);
+                call_stack.push(Frame { v: w, next_edge: 0 });
+            } else if on_stack.contains(&w) {
+                let iw = indices[&w];
+                if let Some(lv) = lowlink.get_mut(&v)
+                    && iw < *lv
+                {
+                    *lv = iw;
                 }
             }
-        }
-
-        if st.lowlink[&v] == st.indices[&v] {
-            let mut comp = Vec::new();
-            while let Some(w) = st.tarjan_stack.pop() {
-                st.on_stack.remove(&w);
-                comp.push(w);
-                if w == v {
-                    break;
-                }
+        } else {
+            let finished = call_stack.pop();
+            let Some(finished) = finished else {
+                break;
+            };
+            let v = finished.v;
+            let lv = lowlink.get(&v).copied().unwrap_or(0);
+            if let Some(parent) = call_stack.last()
+                && let Some(lp) = lowlink.get_mut(&parent.v)
+                && lv < *lp
+            {
+                *lp = lv;
             }
-            if comp.contains(&root) {
-                st.root_scc = Some(comp);
+            if lv == indices.get(&v).copied().unwrap_or(u32::MAX) {
+                let mut comp = Vec::new();
+                while let Some(w) = tarjan_stack.pop() {
+                    on_stack.remove(&w);
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if comp.contains(&root) {
+                    root_scc = Some(comp);
+                }
             }
         }
     }
 
-    let mut ts = TarjanState {
-        next_index: 0,
-        indices: FxHashMap::default(),
-        lowlink: FxHashMap::default(),
-        on_stack: FxHashSet::default(),
-        tarjan_stack: Vec::new(),
-        root_scc: None,
-    };
-    strongconnect(root, root, &adj, &mut ts);
-
-    let mut members = ts.root_scc?;
+    let mut members = root_scc?;
     members.sort_unstable();
     members.dedup();
 
@@ -196,20 +204,24 @@ impl CalleeOracle for SccOracle<'_> {
             // Public / CaseDef / TraitMethod / cross-module: strictly interface signature ONLY!
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            let mut view =
-                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
-            view.refine_callable_multi_from_published(pt.fcu, callee);
-            return Ok(view);
+            return Ok(CalleeContractView::from_interface_signature(
+                pt.fcu, meta, sig, contract,
+            ));
         }
 
         // 3. Same-module private callee outside this SCC (strictly lower in SCC DAG):
         //    demand via single-flight `ensure_fn_verify`.
         let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(callee), self.provider)?;
-        let summary = pt
-            .fcu
-            .summaries
-            .get(summary_id)
-            .expect("published summary for private callee");
+        let Some(summary) = pt.fcu.summaries.get(summary_id) else {
+            return Err(pt.fcu.diags.emit(
+                pt.active_unit,
+                FileId(0),
+                fcu::SourceSpan::DUMMY,
+                fcu::Severity::Error,
+                Some(crate::codec::diag_code::BUDGET_EXCEEDED),
+                "missing published summary for private callee",
+            ));
+        };
         Ok(CalleeContractView::from_published(pt.fcu, summary))
     }
 
@@ -219,11 +231,16 @@ impl CalleeOracle for SccOracle<'_> {
         ty: TermId,
     ) -> Result<CalleeContractView, DiagId> {
         let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::DropGlue(ty), self.provider)?;
-        let summary = pt
-            .fcu
-            .summaries
-            .get(summary_id)
-            .expect("published summary for drop glue");
+        let Some(summary) = pt.fcu.summaries.get(summary_id) else {
+            return Err(pt.fcu.diags.emit(
+                pt.active_unit,
+                FileId(0),
+                fcu::SourceSpan::DUMMY,
+                fcu::Severity::Error,
+                Some(crate::codec::diag_code::BUDGET_EXCEEDED),
+                "missing published summary for drop glue",
+            ));
+        };
         Ok(CalleeContractView::from_published(pt.fcu, summary))
     }
 

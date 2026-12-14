@@ -240,15 +240,8 @@ impl CalleeContractView {
         let mut separated_pairs = Vec::new();
         let mut sig_declares_system = false;
         let mut sig_declares_empty = false;
-        let is_clone_trait_method = meta.is_some_and(|m| {
-            m.parent.get().is_some_and(|p| {
-                fcu.protocols.clone_trait == Some(p)
-                    || fcu
-                        .decls
-                        .meta(p)
-                        .is_some_and(|pm| fcu.pool.sym_str(pm.name) == "Clone")
-            }) && fcu.pool.sym_str(m.name) == "clone"
-        });
+        let ret_ty = sig.and_then(|s| inspect_fn_signature_return_ty(fcu, s.sig));
+        let is_canonical_clone = is_canonical_clone_method(fcu, meta, &param_tys, ret_ty);
         for g in SignatureGuarantee::decode(guarantees) {
             match g {
                 SignatureGuarantee::Separated(a, b) => {
@@ -263,12 +256,11 @@ impl CalleeContractView {
                 _ => {
                     footprint.extend(FootprintEntry::from_guarantee(g));
                     if let Some(mut edge) = ReachabilityEdge::from_guarantee(g) {
-                        if is_clone_trait_method
+                        if is_canonical_clone
                             && edge.param_slot == 0
                             && edge.field_index == ReachabilityEdge::WHOLE_SLOT
                         {
-                            edge.field_index =
-                                crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD;
+                            edge.field_index = crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD;
                         }
                         reachability.push(edge);
                     }
@@ -377,37 +369,128 @@ impl CalleeContractView {
             from_interface_only: true,
         }
     }
+}
 
-    /// Refine `PointerParamAttrs::CALLABLE_MULTI` on concrete non-trait interface callees
-    /// using their already-published `FnVerificationSummary` (available identically for
-    /// in-session upstream builds and mounted `.flimg` images). Trait methods, externs,
-    /// and unverified declarations retain the conservative `CALLABLE_MULTI` bound.
-    pub fn refine_callable_multi_from_published(&mut self, fcu: &Fcu, callee: DeclId) {
-        if self.boundary == ContractBoundary::TraitMethod {
-            return;
+/// Identifies the canonical `builtin.Clone` value-cloning method strictly by protocol `DeclId`
+/// (`fcu.protocols.clone_trait`) and structural signature (`(*Self) -> Self`, non-`spec`),
+/// without any string matching on trait or method names (`AGENTS.md` §1/§5).
+fn is_canonical_clone_method(
+    fcu: &Fcu,
+    meta: Option<DeclMeta>,
+    param_tys: &[TermId],
+    ret_ty: Option<TermId>,
+) -> bool {
+    let Some(clone_trait) = fcu.protocols.clone_trait else {
+        return false;
+    };
+    let Some(m) = meta else {
+        return false;
+    };
+    let Some(ret_ty) = ret_ty else {
+        return false;
+    };
+    if m.flags.contains(DeclFlags::IS_SPEC) || param_tys.len() != 1 {
+        return false;
+    }
+    let parent_is_clone = m.parent.get().is_some_and(|p| {
+        p == clone_trait
+            || fcu
+                .decls
+                .impls
+                .get(p.0)
+                .is_some_and(|imp| imp.trait_decl == clone_trait)
+    });
+    if !parent_is_clone {
+        return false;
+    }
+    matches!(fcu.pool.view(param_tys[0]), TermData::Pointer(inner) if inner == ret_ty)
+}
+
+/// Returns `true` if `ty` (or a directly-pointed nominal) itself carries nominal-level
+/// `^attrs.mem.volatile` (`DeclFlags::VOLATILE` or `nominal_volatile`).
+pub(crate) fn is_nominal_volatile_ty(fcu: &Fcu, mut ty: TermId) -> bool {
+    for _ in 0..8 {
+        match fcu.pool.view(ty) {
+            TermData::Pointer(inner) => ty = inner,
+            TermData::Nominal { decl, .. } => return fcu.decls.is_nominal_volatile(decl),
+            _ => return false,
         }
-        let Some(&sid) = fcu.decls.verify_summaries.get(callee.0) else {
-            return;
-        };
-        let Some(summary) = fcu.summaries.get(sid) else {
-            return;
-        };
-        let published_params = crate::codec::decode_param_contracts(
-            fcu.summaries.extra_slice(summary.param_contracts),
-        )
-        .params;
-        if published_params.is_empty() {
-            return;
-        }
-        for pc in &mut self.param_contracts {
-            if pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
-                && let Some(pub_pc) = published_params
-                    .iter()
-                    .find(|p| p.param_index == pc.param_index)
-                && !pub_pc.ptr_attrs.contains(PointerParamAttrs::CALLABLE_MULTI)
-            {
-                pc.ptr_attrs.remove(PointerParamAttrs::CALLABLE_MULTI);
+    }
+    false
+}
+
+/// Returns `true` if `ty` is a volatile nominal (`^attrs.mem.volatile` struct/newtype)
+/// or transitively contains a field-level `^attrs.mem.volatile` member.
+/// Aligned with `fcu_iir::llvm_emit::term_contains_volatile`.
+pub(crate) fn type_contains_volatile(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Nominal { decl, args } => {
+            if fcu.decls.has_any_volatile_field(&fcu.pool, decl) {
+                return true;
             }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0)
+                && matches!(
+                    hdr.kind,
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+                )
+            {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for chunk in words.chunks_exact(2) {
+                    let raw_ft = TermId(chunk[1]);
+                    let ft = match fcu.pool.view(raw_ft) {
+                        TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(raw_ft)
+                        }
+                        _ => raw_ft,
+                    };
+                    if ft != ty && type_contains_volatile(fcu, ft, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TermData::Optional(inner) | TermData::Lift(inner) => {
+            type_contains_volatile(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_volatile(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_contains_volatile(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_contains_volatile(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_contains_volatile(fcu, e, depth + 1))
+        }
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_contains_volatile(fcu, a, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Extract the unwrapped value return type from a function signature `TermId`.
+pub(crate) fn inspect_fn_signature_return_ty(fcu: &Fcu, mut sig: TermId) -> Option<TermId> {
+    loop {
+        match fcu.pool.view(sig) {
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::AbiFunction { inner, .. } => sig = inner,
+            TermData::Function { mut result, .. } => {
+                while let TermData::Computation { result: inner, .. } = fcu.pool.view(result) {
+                    result = inner;
+                }
+                return Some(result);
+            }
+            _ => return None,
         }
     }
 }

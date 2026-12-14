@@ -613,24 +613,20 @@ impl CalleeOracle for SingleFlightOracle<'_> {
             pt.record_dep(Dependee::DeclSig(callee));
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            let mut view =
-                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
-            if view.boundary != ContractBoundary::TraitMethod
-                && pt.fcu.decls.verify_summaries.get(callee.0).is_some()
-            {
-                pt.record_dep(Dependee::FnSummary(callee));
-                view.refine_callable_multi_from_published(pt.fcu, callee);
-            }
-            return Ok(view);
+            return Ok(CalleeContractView::from_interface_signature(
+                pt.fcu, meta, sig, contract,
+            ));
         }
 
         // Same-module private callee: demand its `FnVerificationSummary` via single-flight!
         let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(callee), self.provider)?;
-        let summary = pt
-            .fcu
-            .summaries
-            .get(summary_id)
-            .expect("published summary for private callee");
+        let Some(summary) = pt.fcu.summaries.get(summary_id) else {
+            return Err(first_or_synth_diag(
+                pt.fcu,
+                pt.active_unit,
+                "missing published summary for private callee",
+            ));
+        };
         Ok(CalleeContractView::from_published(pt.fcu, summary))
     }
 
@@ -640,11 +636,13 @@ impl CalleeOracle for SingleFlightOracle<'_> {
         ty: TermId,
     ) -> Result<CalleeContractView, DiagId> {
         let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::DropGlue(ty), self.provider)?;
-        let summary = pt
-            .fcu
-            .summaries
-            .get(summary_id)
-            .expect("published summary for drop glue");
+        let Some(summary) = pt.fcu.summaries.get(summary_id) else {
+            return Err(first_or_synth_diag(
+                pt.fcu,
+                pt.active_unit,
+                "missing published summary for drop glue",
+            ));
+        };
         Ok(CalleeContractView::from_published(pt.fcu, summary))
     }
 

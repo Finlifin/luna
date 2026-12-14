@@ -3,11 +3,13 @@
 //! and LLVM Behavior / `VerifyFlags` Assembly (`04-downstream-no-package.md` §2.2–2.3).
 
 use body_ir::{
-    BodyFlags, BodyIrRef, ExprId, ExprView, IntegerOp, LocalIdx, PredicateKind, PredicateRole,
+    BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalIdx, PredicateKind,
+    PredicateRole,
 };
 use fcu::{
-    AnalUnit, ContractBoundary, DeclFlags, DeclSigData, DiagId, FileId, MemoryEffect, PerThread,
-    PurityTier, SafetyLevel, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags,
+    AnalUnit, ContractBoundary, DeclId, DeclSigData, DiagId, FileId, MemoryEffect, OptDeclId,
+    PerThread, PurityTier, SafetyLevel, Severity, SourceSpan, StackBoundKind, SymId, TermId,
+    VerifyFlags,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
@@ -18,8 +20,9 @@ use crate::codec::{
 };
 use crate::memory_effects::MemoryEffectOutput;
 use crate::provider::{
-    CalleeOracle, VerifyBodyProvider, extract_result_rows, inspect_fn_signature, stack_slot_bytes,
-    type_contains_str,
+    CalleeOracle, VerifyBodyProvider, extract_direct_callee_decl, extract_result_rows,
+    inspect_fn_signature, is_nominal_volatile_ty, stack_slot_bytes, type_contains_str,
+    type_contains_volatile,
 };
 
 /// Issue a root-stack cleanup plan only when the function receives its
@@ -180,24 +183,92 @@ impl FactEnv {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextOrigin {
-    Constant,
-    Param(u32),
-    LocalBuffer(LocalIdx),
-    OwnedHeap,
+/// Monotone lattice of `str` text provenance origins (`LocalBuffer` > `Param` > `OwnedHeap` > `Constant`).
+///
+/// Joining two branches or aggregate fields preserves EVERY possible provenance origin so an
+/// escaping `LocalBuffer` in a later branch or field is never masked by an earlier `Constant`
+/// or `Param` origin (`SND-05-02`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TextOriginSet {
+    local_buffer: Option<LocalIdx>,
+    params: Vec<u32>,
+    has_owned_heap: bool,
+    has_constant: bool,
+}
+
+impl TextOriginSet {
+    fn constant() -> Self {
+        Self {
+            has_constant: true,
+            ..Self::default()
+        }
+    }
+
+    fn param(slot: u32) -> Self {
+        Self {
+            params: vec![slot],
+            ..Self::default()
+        }
+    }
+
+    fn local_buffer(local: LocalIdx) -> Self {
+        Self {
+            local_buffer: Some(local),
+            ..Self::default()
+        }
+    }
+
+    fn owned_heap() -> Self {
+        Self {
+            has_owned_heap: true,
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.local_buffer.is_none()
+            && self.params.is_empty()
+            && !self.has_owned_heap
+            && !self.has_constant
+    }
+
+    fn clear(&mut self) {
+        self.local_buffer = None;
+        self.params.clear();
+        self.has_owned_heap = false;
+        self.has_constant = false;
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.local_buffer = match (self.local_buffer, other.local_buffer) {
+            (Some(a), Some(b)) => Some(LocalIdx(a.0.min(b.0))),
+            (a, b) => a.or(b),
+        };
+        for &p in &other.params {
+            if let Err(pos) = self.params.binary_search(&p) {
+                self.params.insert(pos, p);
+            }
+        }
+        self.has_owned_heap |= other.has_owned_heap;
+        self.has_constant |= other.has_constant;
+    }
+}
+
+fn join_text_origin_slots(dst: &mut [TextOriginSet], src: &[TextOriginSet]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        d.join(s);
+    }
 }
 
 struct FlowBehaviorChecker<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
     file: FileId,
+    safety_level: SafetyLevel,
     body: BodyIrRef<'a>,
-    provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
-    has_loop_decreases: bool,
     has_self_recursion: bool,
     has_volatile_access: bool,
     saw_unsafe_scope: bool,
@@ -205,7 +276,7 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     has_unproven_assume: Option<ExprId>,
     first_error: Option<DiagId>,
     text_active: bool,
-    text_origins: Vec<Option<TextOrigin>>,
+    text_origins: Vec<TextOriginSet>,
     text_regions: Vec<TextRegionEntry>,
 }
 
@@ -249,29 +320,209 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         self.emit_error_with_notes(expr, code, msg, Vec::new())
     }
 
-    fn type_is_volatile(&self, mut ty: TermId) -> bool {
+    fn nominal_decl_of_ty(&self, mut ty: TermId) -> Option<DeclId> {
         for _ in 0..8 {
             match self.pt.fcu.pool.view(ty) {
-                TermData::Pointer(inner) => ty = inner,
-                TermData::Nominal { decl, .. } => {
-                    return self
-                        .provider
-                        .resolve_meta(self.pt.fcu, decl)
-                        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE));
-                }
-                _ => return false,
+                TermData::Pointer(inner) | TermData::Lift(inner) => ty = inner,
+                TermData::Nominal { decl, .. } => return Some(decl),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn type_is_volatile_whole(&self, mut ty: TermId) -> bool {
+        for _ in 0..8 {
+            match self.pt.fcu.pool.view(ty) {
+                TermData::Pointer(inner) | TermData::Lift(inner) => ty = inner,
+                _ => return type_contains_volatile(self.pt.fcu, ty, 0),
             }
         }
         false
     }
 
-    fn check_volatile_expr(&mut self, expr: ExprId) {
+    fn check_volatile_whole_expr(&mut self, expr: ExprId) {
         if expr.is_some()
             && expr.index() < self.body.node_count()
-            && self.type_is_volatile(self.body.ty(expr).core)
+            && self.type_is_volatile_whole(self.body.ty(expr).core)
         {
             self.has_volatile_access = true;
         }
+    }
+
+    fn check_volatile_field_access(
+        &mut self,
+        container_expr: ExprId,
+        declaration: OptDeclId,
+        index: u32,
+        result_expr: ExprId,
+    ) {
+        let decl = declaration.get().or_else(|| {
+            (container_expr.is_some() && container_expr.index() < self.body.node_count())
+                .then(|| self.nominal_decl_of_ty(self.body.ty(container_expr).core))
+                .flatten()
+        });
+        if let Some(d) = decl
+            && self
+                .pt
+                .fcu
+                .decls
+                .is_field_volatile(&self.pt.fcu.pool, d, index)
+        {
+            self.has_volatile_access = true;
+        }
+        self.check_volatile_whole_expr(result_expr);
+    }
+
+    fn check_volatile_named_field_access(
+        &mut self,
+        container_expr: ExprId,
+        name: SymId,
+        result_expr: ExprId,
+    ) {
+        if container_expr.is_some() && container_expr.index() < self.body.node_count() {
+            if let Some(decl) = self.nominal_decl_of_ty(self.body.ty(container_expr).core) {
+                if self.pt.fcu.decls.is_nominal_volatile(decl) {
+                    self.has_volatile_access = true;
+                } else if let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0) {
+                    let words = self.pt.fcu.pool.extra_slice(hdr.fields);
+                    for (idx, chunk) in words.chunks_exact(2).enumerate() {
+                        if SymId(chunk[0]) == name
+                            && self.pt.fcu.decls.is_field_volatile(
+                                &self.pt.fcu.pool,
+                                decl,
+                                idx as u32,
+                            )
+                        {
+                            self.has_volatile_access = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.check_volatile_whole_expr(result_expr);
+    }
+
+    fn check_volatile_ptr_expr(&mut self, ptr_expr: ExprId) {
+        if ptr_expr.is_none() || ptr_expr.index() >= self.body.node_count() {
+            return;
+        }
+        // Loading/storing through `ptr_expr` accesses its entire pointee value, so any
+        // struct/tuple/field-level volatile inside the pointee makes the access volatile.
+        if let TermData::Pointer(pointee) = self.pt.fcu.pool.view(self.body.ty(ptr_expr).core)
+            && type_contains_volatile(self.pt.fcu, pointee, 0)
+        {
+            self.has_volatile_access = true;
+            return;
+        }
+        let mut cur = ptr_expr;
+        let mut projected_field = false;
+        for _ in 0..16 {
+            if cur.is_none() || cur.index() >= self.body.node_count() {
+                break;
+            }
+            match self.body.expr_view(cur) {
+                ExprView::StaticAddress(decl) => {
+                    if self.pt.fcu.decls.is_static_volatile(decl)
+                        || (!projected_field
+                            && self
+                                .pt
+                                .fcu
+                                .decls
+                                .statics
+                                .get(decl.0)
+                                .is_some_and(|st| type_contains_volatile(self.pt.fcu, st.ty, 0)))
+                        || (projected_field
+                            && self
+                                .pt
+                                .fcu
+                                .decls
+                                .statics
+                                .get(decl.0)
+                                .is_some_and(|st| is_nominal_volatile_ty(self.pt.fcu, st.ty)))
+                    {
+                        self.has_volatile_access = true;
+                    }
+                    break;
+                }
+                ExprView::PtrField {
+                    pointer,
+                    declaration,
+                    index,
+                } => {
+                    let decl = declaration.get().or_else(|| {
+                        (pointer.is_some() && pointer.index() < self.body.node_count())
+                            .then(|| self.nominal_decl_of_ty(self.body.ty(pointer).core))
+                            .flatten()
+                    });
+                    if let Some(d) = decl
+                        && self
+                            .pt
+                            .fcu
+                            .decls
+                            .is_field_volatile(&self.pt.fcu.pool, d, index)
+                    {
+                        self.has_volatile_access = true;
+                        break;
+                    }
+                    projected_field = true;
+                    cur = pointer;
+                }
+                ExprView::PtrAnonField { pointer, .. } => {
+                    projected_field = true;
+                    cur = pointer;
+                }
+                ExprView::AddressOf(inner) => {
+                    if inner.is_some() && inner.index() < self.body.node_count() {
+                        let inner_ty = self.body.ty(inner).core;
+                        let inner_vol = if projected_field {
+                            is_nominal_volatile_ty(self.pt.fcu, inner_ty)
+                        } else {
+                            type_contains_volatile(self.pt.fcu, inner_ty, 0)
+                        };
+                        if inner_vol {
+                            self.has_volatile_access = true;
+                        } else if let ExprView::Field {
+                            value,
+                            declaration,
+                            index,
+                        } = self.body.expr_view(inner)
+                        {
+                            self.check_volatile_field_access(value, declaration, index, inner);
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn check_volatile_place(&mut self, place: &body_ir::PlaceView<'_>, value_expr: ExprId) {
+        let mut has_fields = false;
+        for pf in place.fields() {
+            has_fields = true;
+            if let FieldOwner::Nominal(decl) = pf.owner
+                && self
+                    .pt
+                    .fcu
+                    .decls
+                    .is_field_volatile(&self.pt.fcu.pool, decl, pf.index)
+            {
+                self.has_volatile_access = true;
+            }
+        }
+        if let Some(slot) = self.body.locals.get(place.root.index()) {
+            if !has_fields {
+                if self.type_is_volatile_whole(slot.ty.core) {
+                    self.has_volatile_access = true;
+                }
+            } else if is_nominal_volatile_ty(self.pt.fcu, slot.ty.core) {
+                self.has_volatile_access = true;
+            }
+        }
+        self.check_volatile_whole_expr(value_expr);
     }
 
     fn tail_return_expr(&self, mut expr: ExprId) -> ExprId {
@@ -505,9 +756,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         }
     }
 
-    fn walk_expr(&mut self, env: &mut FactEnv, expr: ExprId) -> Option<TextOrigin> {
+    fn walk_expr(&mut self, env: &mut FactEnv, expr: ExprId) -> TextOriginSet {
         if expr.is_none() || expr.index() >= self.body.node_count() {
-            return None;
+            return TextOriginSet::default();
         }
         match self.body.expr_view(expr) {
             ExprView::LitStr(_) => {
@@ -520,17 +771,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     if !self.text_regions.contains(&entry) {
                         self.text_regions.push(entry);
                     }
-                    Some(TextOrigin::Constant)
+                    TextOriginSet::constant()
                 } else {
-                    None
+                    TextOriginSet::default()
                 }
             }
 
             ExprView::Local(l) => {
                 if self.text_active {
-                    self.text_origins.get(l.index()).copied().flatten()
+                    self.text_origins
+                        .get(l.index())
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
-                    None
+                    TextOriginSet::default()
                 }
             }
 
@@ -541,7 +795,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 if result.is_some() {
                     self.walk_expr(env, result)
                 } else {
-                    None
+                    TextOriginSet::default()
                 }
             }
 
@@ -554,20 +808,19 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         // Only mark a binding as `LocalBuffer` if it holds an owned stack buffer
                         // (`Array` / stack allocation), NOT when it holds a `str` slice view
                         // returned by a call, field projection, or match arm!
-                        *slot = text_o.or_else(|| {
-                            let is_stack_buf = matches!(
-                                self.body.expr_view(value),
-                                ExprView::Array(_) | ExprView::AddressOf(_)
-                            );
-                            if is_stack_buf {
-                                Some(TextOrigin::LocalBuffer(binding))
-                            } else {
-                                None
-                            }
-                        });
+                        if !text_o.is_empty() {
+                            *slot = text_o;
+                        } else if matches!(
+                            self.body.expr_view(value),
+                            ExprView::Array(_) | ExprView::AddressOf(_)
+                        ) {
+                            *slot = TextOriginSet::local_buffer(binding);
+                        } else {
+                            slot.clear();
+                        }
                     }
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::AssignLocal { root, value } => {
@@ -579,7 +832,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         *slot = text_o;
                     }
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::If {
@@ -593,15 +846,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let mut else_env = env.clone();
                 self.refine_env_with_condition(&mut else_env, condition, false);
 
-                let t_origin = self.walk_expr(&mut then_env, then_branch);
+                let base_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
+
+                let mut merged_origin = self.walk_expr(&mut then_env, then_branch);
+                let then_text = if self.text_active {
+                    std::mem::replace(&mut self.text_origins, base_text.clone())
+                } else {
+                    Vec::new()
+                };
+
                 let e_origin = if else_branch.is_some() {
                     self.walk_expr(&mut else_env, else_branch)
                 } else {
-                    None
+                    TextOriginSet::default()
                 };
+                if self.text_active {
+                    join_text_origin_slots(&mut self.text_origins, &then_text);
+                }
                 then_env.intersect_with(&else_env);
                 *env = then_env;
-                t_origin.or(e_origin)
+                merged_origin.join(&e_origin);
+                merged_origin
             }
 
             ExprView::Match {
@@ -610,17 +879,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 self.walk_expr(env, value);
                 let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
                 let base = env.clone();
+                let base_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
                 let mut merged: Option<FactEnv> = None;
-                let mut text_res = None;
+                let mut merged_text_slots: Option<Vec<TextOriginSet>> = None;
+                let mut text_res = TextOriginSet::default();
                 for arm in arms {
                     let mut arm_env = base.clone();
+                    if self.text_active {
+                        self.text_origins = base_text.clone();
+                    }
                     if arm.guard.is_some() {
                         self.walk_expr(&mut arm_env, arm.guard);
                         self.refine_env_with_condition(&mut arm_env, arm.guard, true);
                     }
                     let o = self.walk_expr(&mut arm_env, arm.body);
-                    if text_res.is_none() {
-                        text_res = o;
+                    text_res.join(&o);
+                    if self.text_active {
+                        if let Some(ref mut acc_slots) = merged_text_slots {
+                            join_text_origin_slots(acc_slots, &self.text_origins);
+                        } else {
+                            merged_text_slots = Some(self.text_origins.clone());
+                        }
                     }
                     if let Some(ref mut acc) = merged {
                         acc.intersect_with(&arm_env);
@@ -631,28 +914,40 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 if let Some(m) = merged {
                     *env = m;
                 }
+                if self.text_active
+                    && let Some(ms) = merged_text_slots
+                {
+                    self.text_origins = ms;
+                }
                 text_res
             }
 
             ExprView::Loop { body, .. } => {
-                let prev_has_dec = self.has_loop_decreases;
-                self.has_loop_decreases = false;
+                // Soundness (`SND-05-01` / `DIV-05-02`): never grant `TERMINATES` / `P5` / LLVM
+                // `willreturn` based solely on a syntactic `decreases` clause. Until a well-founded
+                // decreasing variant prover discharges loop termination, every loop is conservatively
+                // treated as potentially non-terminating.
+                self.has_unbounded_loop = true;
+                let entry_text = if self.text_active {
+                    self.text_origins.clone()
+                } else {
+                    Vec::new()
+                };
                 let mut loop_env = FactEnv::default();
                 self.walk_expr(&mut loop_env, body);
-                if !self.has_loop_decreases && self.body.contracts.decreases.is_empty() {
-                    self.has_unbounded_loop = true;
+                if self.text_active {
+                    join_text_origin_slots(&mut self.text_origins, &entry_text);
                 }
-                self.has_loop_decreases = prev_has_dec;
                 // Loops conservatively clear mutated scalar constants outside.
                 env.consts.clear();
                 env.non_zero.clear();
-                None
+                TextOriginSet::default()
             }
 
             ExprView::Return(val) => {
                 let origin = self.walk_expr(env, val);
-                self.check_text_return(origin, expr);
-                None
+                self.check_text_return(&origin, expr);
+                TextOriginSet::default()
             }
 
             ExprView::UnsafeScope(inner) => {
@@ -667,7 +962,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             } => {
                 self.walk_expr(env, condition);
                 if role == Some(PredicateRole::LoopDecreases) {
-                    self.has_loop_decreases = true;
+                    // Unproven syntactic `decreases` metric: never certifies termination (`SND-05-01`)
+                    // and must be rejected statically inside `verified fn` (`DIV-05-02` / `SND-05-05`).
+                    // Mark elided as a non-boolean metric so `fcu_iir` lowers it as `Discard` rather
+                    // than an invalid boolean `RuntimeCheck` branch on an integer variant value.
+                    self.flow_elisions.set(expr.0);
+                    self.clears_no_trap = true;
+                    if self.safety_level == SafetyLevel::Verified {
+                        self.emit_error(
+                            expr,
+                            diag_code::UNPROVEN_PREDICATE,
+                            "verified function `decreases` termination measure cannot be statically proven",
+                        );
+                    }
+                    return TextOriginSet::default();
                 }
                 let eval = self.eval_scalar(env, condition);
                 match (kind, role) {
@@ -697,10 +1005,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                         _ => {
                             self.clears_no_trap = true;
+                            if self.safety_level == SafetyLevel::Verified {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::UNPROVEN_PREDICATE,
+                                    "verified function predicate (`asserts`/`invariant`/`ensures`) cannot be statically proven",
+                                );
+                            }
                         }
                     },
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::IntBinary { op, left, right } => {
@@ -727,10 +1042,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                         _ => {
                             self.clears_no_trap = true;
+                            if self.safety_level == SafetyLevel::Verified {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::UNPROVEN_DIV_BY_ZERO,
+                                    "verified function integer division or remainder requires a statically proven non-zero divisor",
+                                );
+                            }
                         }
                     }
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::BitIndex(val, idx) => {
@@ -749,9 +1071,16 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     }
                     _ => {
                         self.clears_no_trap = true;
+                        if self.safety_level == SafetyLevel::Verified {
+                            self.emit_error(
+                                expr,
+                                diag_code::UNPROVEN_PREDICATE,
+                                "verified function bit-vector index bounds cannot be statically proven",
+                            );
+                        }
                     }
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::BitSlice { value, start, end } => {
@@ -765,9 +1094,16 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         self.flow_elisions.set(expr.0);
                     } else {
                         self.clears_no_trap = true;
+                        if self.safety_level == SafetyLevel::Verified {
+                            self.emit_error(
+                                expr,
+                                diag_code::UNPROVEN_PREDICATE,
+                                "verified function bit-vector slice bounds are out of range",
+                            );
+                        }
                     }
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::BitWindow { value, start, end } => {
@@ -775,19 +1111,26 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 self.walk_expr(env, start);
                 self.walk_expr(env, end);
                 self.clears_no_trap = true;
-                None
+                if self.safety_level == SafetyLevel::Verified {
+                    self.emit_error(
+                        expr,
+                        diag_code::UNPROVEN_PREDICATE,
+                        "verified function dynamic bit-vector window bounds cannot be statically proven",
+                    );
+                }
+                TextOriginSet::default()
             }
 
             ExprView::CompileError(msg) => {
                 self.walk_expr(env, msg);
                 self.clears_no_trap = true;
-                None
+                TextOriginSet::default()
             }
 
             ExprView::TextQuery { subject, .. } => {
                 let origin = self.walk_expr(env, subject);
                 if self.text_active {
-                    if let Some(TextOrigin::Param(p)) = origin {
+                    for &p in &origin.params {
                         let entry = TextRegionEntry {
                             kind: TextRegionKind::DerivedFromParam,
                             source_slot: p,
@@ -807,51 +1150,49 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
-                if matches!(
-                    self.body.expr_view(callee),
-                    ExprView::Function(decl) if decl == self.body.header.decl
-                ) && self.body.contracts.decreases.is_empty()
-                {
+                // Soundness (`SND-05-01` / `DIV-05-02`): direct self-recursion is conservatively
+                // non-terminating regardless of unproven syntactic `decreases` clauses.
+                if extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl) {
                     self.has_self_recursion = true;
                 }
                 self.walk_expr(env, callee);
-                let mut first_text = None;
+                let mut arg_origins = TextOriginSet::default();
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg.value);
-                    if first_text.is_none() {
-                        first_text = o;
-                    }
+                    arg_origins.join(&o);
                 }
                 for e in env_arguments.iter() {
                     self.walk_expr(env, e);
                 }
                 if self.text_active && type_contains_str(self.pt.fcu, self.body.ty(expr).core) {
-                    first_text.or(Some(TextOrigin::OwnedHeap))
+                    if arg_origins.is_empty() {
+                        TextOriginSet::owned_heap()
+                    } else {
+                        arg_origins
+                    }
                 } else {
-                    None
+                    TextOriginSet::default()
                 }
             }
 
             ExprView::CallSimple { callee, arguments } => {
-                if matches!(
-                    self.body.expr_view(callee),
-                    ExprView::Function(decl) if decl == self.body.header.decl
-                ) && self.body.contracts.decreases.is_empty()
-                {
+                if extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl) {
                     self.has_self_recursion = true;
                 }
                 self.walk_expr(env, callee);
-                let mut first_text = None;
+                let mut arg_origins = TextOriginSet::default();
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg);
-                    if first_text.is_none() {
-                        first_text = o;
-                    }
+                    arg_origins.join(&o);
                 }
                 if self.text_active && type_contains_str(self.pt.fcu, self.body.ty(expr).core) {
-                    first_text.or(Some(TextOrigin::OwnedHeap))
+                    if arg_origins.is_empty() {
+                        TextOriginSet::owned_heap()
+                    } else {
+                        arg_origins
+                    }
                 } else {
-                    None
+                    TextOriginSet::default()
                 }
             }
 
@@ -859,7 +1200,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 for inp in inputs.iter() {
                     self.walk_expr(env, inp);
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::DynCall {
@@ -871,35 +1212,61 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 for arg in arguments.iter() {
                     self.walk_expr(env, arg.value);
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::StaticAddress(decl) => {
-                if self
-                    .pt
-                    .fcu
-                    .decls
-                    .statics
-                    .get(decl.0)
-                    .is_some_and(|st| st.volatile)
+                if self.pt.fcu.decls.is_static_volatile(decl)
                     || self
-                        .provider
-                        .resolve_meta(self.pt.fcu, decl)
-                        .is_some_and(|m| m.flags.contains(DeclFlags::VOLATILE))
+                        .pt
+                        .fcu
+                        .decls
+                        .statics
+                        .get(decl.0)
+                        .is_some_and(|st| type_contains_volatile(self.pt.fcu, st.ty, 0))
                 {
                     self.has_volatile_access = true;
                 }
-                None
+                TextOriginSet::default()
             }
 
-            ExprView::ReadPtr(e)
-            | ExprView::PtrField { pointer: e, .. }
-            | ExprView::PtrAnonField { pointer: e, .. }
-            | ExprView::Field { value: e, .. }
-            | ExprView::AnonField { value: e, .. }
-            | ExprView::NamedField { value: e, .. } => {
-                self.check_volatile_expr(e);
-                self.check_volatile_expr(expr);
+            ExprView::ReadPtr(e) => {
+                self.check_volatile_ptr_expr(e);
+                self.check_volatile_whole_expr(expr);
+                self.walk_expr(env, e)
+            }
+
+            ExprView::Field {
+                value: e,
+                declaration,
+                index,
+            } => {
+                self.check_volatile_field_access(e, declaration, index, expr);
+                if e.is_some()
+                    && e.index() < self.body.node_count()
+                    && is_nominal_volatile_ty(self.pt.fcu, self.body.ty(e).core)
+                {
+                    self.has_volatile_access = true;
+                }
+                self.walk_expr(env, e)
+            }
+
+            ExprView::PtrField {
+                pointer: e,
+                declaration,
+                index,
+            } => {
+                self.check_volatile_field_access(e, declaration, index, expr);
+                self.walk_expr(env, e)
+            }
+
+            ExprView::NamedField { value: e, name } => {
+                self.check_volatile_named_field_access(e, name, expr);
+                self.walk_expr(env, e)
+            }
+
+            ExprView::AnonField { value: e, .. } | ExprView::PtrAnonField { pointer: e, .. } => {
+                self.check_volatile_whole_expr(expr);
                 self.walk_expr(env, e)
             }
 
@@ -918,10 +1285,11 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::DynCast { value: e, .. } => self.walk_expr(env, e),
 
             ExprView::WritePtr { pointer, value } => {
-                self.check_volatile_expr(pointer);
+                self.check_volatile_ptr_expr(pointer);
+                self.check_volatile_whole_expr(value);
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
-                None
+                TextOriginSet::default()
             }
 
             ExprView::FloatBinary {
@@ -941,7 +1309,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::BitConcat(pointer, value) => {
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
-                None
+                TextOriginSet::default()
             }
 
             ExprView::Tuple(items)
@@ -952,12 +1320,10 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::EffectRequest {
                 arguments: items, ..
             } => {
-                let mut res = None;
+                let mut res = TextOriginSet::default();
                 for it in items.iter() {
                     let o = self.walk_expr(env, it);
-                    if res.is_none() {
-                        res = o;
-                    }
+                    res.join(&o);
                 }
                 res
             }
@@ -967,14 +1333,15 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                let res = self.walk_expr(env, computation);
+                let mut res = self.walk_expr(env, computation);
                 for h in handlers.iter() {
                     for arm in h.arms() {
                         let mut arm_env = env.clone();
                         if arm.guard.is_some() {
                             self.walk_expr(&mut arm_env, arm.guard);
                         }
-                        self.walk_expr(&mut arm_env, arm.body);
+                        let o = self.walk_expr(&mut arm_env, arm.body);
+                        res.join(&o);
                     }
                 }
                 res
@@ -986,7 +1353,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
                 let mut closure_env = FactEnv::default();
                 self.walk_expr(&mut closure_env, body);
-                None
+                TextOriginSet::default()
             }
 
             ExprView::LetPattern {
@@ -1002,95 +1369,91 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 if otherwise.is_some() {
                     self.walk_expr(env, otherwise);
                 }
-                None
+                TextOriginSet::default()
             }
 
             ExprView::AssignPlace { place, value } => {
-                if let Some(slot) = self.body.locals.get(place.root.index()) {
-                    if self.type_is_volatile(slot.ty.core) {
-                        self.has_volatile_access = true;
-                    }
-                }
+                self.check_volatile_place(&place, value);
                 self.walk_expr(env, value);
-                None
+                TextOriginSet::default()
             }
 
-            ExprView::BitAssign { value, .. } => {
+            ExprView::BitAssign { place, value, .. } | ExprView::BitUpdate { place, value, .. } => {
+                self.check_volatile_place(&place, value);
                 self.walk_expr(env, value);
-                None
+                TextOriginSet::default()
             }
 
             ExprView::BitWritePtr { pointer, value, .. } => {
+                self.check_volatile_ptr_expr(pointer);
+                self.check_volatile_whole_expr(value);
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
-                None
+                TextOriginSet::default()
             }
 
-            _ => None,
+            _ => TextOriginSet::default(),
         }
     }
 
-    fn check_text_return(&mut self, origin: Option<TextOrigin>, ret_expr: ExprId) {
+    fn check_text_return(&mut self, origin: &TextOriginSet, ret_expr: ExprId) {
         if !self.text_active {
             return;
         }
-        match origin {
-            Some(TextOrigin::LocalBuffer(local)) => {
-                let diag_expr = self.tail_return_expr(ret_expr);
-                let local_desc = self
-                    .body
-                    .locals
-                    .get(local.index())
-                    .and_then(|m| m.name.get())
-                    .map(|sym| self.pt.fcu.pool.sym_str(sym))
-                    .filter(|s| !s.is_empty() && !s.starts_with("__"))
-                    .map(|name| format!("local buffer `{name}`"))
-                    .unwrap_or_else(|| "a local buffer".to_string());
-                let notes = vec![fcu::DiagNote {
-                    file: self.file,
-                    span: SourceSpan::DUMMY,
-                    message: "help: return an owned `String` instead of a borrowed `str` view into local storage".to_string(),
-                }];
-                self.emit_error_with_notes(
-                    diag_expr,
-                    diag_code::TEXT_REGION_ESCAPE,
-                    format!(
-                        "`str` text slice derived from {local_desc} cannot outlive its owning scope"
-                    ),
-                    notes,
-                );
+        if let Some(local) = origin.local_buffer {
+            let diag_expr = self.tail_return_expr(ret_expr);
+            let local_desc = self
+                .body
+                .locals
+                .get(local.index())
+                .and_then(|m| m.name.get())
+                .map(|sym| self.pt.fcu.pool.sym_str(sym))
+                .filter(|s| !s.is_empty() && !s.starts_with("__"))
+                .map(|name| format!("local buffer `{name}`"))
+                .unwrap_or_else(|| "a local buffer".to_string());
+            let notes = vec![fcu::DiagNote {
+                file: self.file,
+                span: SourceSpan::DUMMY,
+                message: "help: return an owned `String` instead of a borrowed `str` view into local storage".to_string(),
+            }];
+            self.emit_error_with_notes(
+                diag_expr,
+                diag_code::TEXT_REGION_ESCAPE,
+                format!(
+                    "`str` text slice derived from {local_desc} cannot outlive its owning scope"
+                ),
+                notes,
+            );
+        }
+        for &p in &origin.params {
+            let entry = TextRegionEntry {
+                kind: TextRegionKind::ParamStr,
+                source_slot: p,
+                flags: 1,
+            };
+            if !self.text_regions.contains(&entry) {
+                self.text_regions.push(entry);
             }
-            Some(TextOrigin::Param(p)) => {
-                let entry = TextRegionEntry {
-                    kind: TextRegionKind::ParamStr,
-                    source_slot: p,
-                    flags: 1,
-                };
-                if !self.text_regions.contains(&entry) {
-                    self.text_regions.push(entry);
-                }
+        }
+        if origin.has_constant {
+            let entry = TextRegionEntry {
+                kind: TextRegionKind::ConstantStr,
+                source_slot: 0,
+                flags: 1,
+            };
+            if !self.text_regions.contains(&entry) {
+                self.text_regions.push(entry);
             }
-            Some(TextOrigin::Constant) => {
-                let entry = TextRegionEntry {
-                    kind: TextRegionKind::ConstantStr,
-                    source_slot: 0,
-                    flags: 1,
-                };
-                if !self.text_regions.contains(&entry) {
-                    self.text_regions.push(entry);
-                }
+        }
+        if origin.has_owned_heap {
+            let entry = TextRegionEntry {
+                kind: TextRegionKind::OwnedBuffer,
+                source_slot: 0,
+                flags: 1,
+            };
+            if !self.text_regions.contains(&entry) {
+                self.text_regions.push(entry);
             }
-            Some(TextOrigin::OwnedHeap) => {
-                let entry = TextRegionEntry {
-                    kind: TextRegionKind::OwnedBuffer,
-                    source_slot: 0,
-                    flags: 1,
-                };
-                if !self.text_regions.contains(&entry) {
-                    self.text_regions.push(entry);
-                }
-            }
-            None => {}
         }
     }
 }
@@ -1125,11 +1488,11 @@ pub fn verify_flow_and_certify_summary(
             && type_contains_str(pt.fcu, body.ty(body.root).core));
 
     let param_count = (body.header.param_count as usize).min(body.locals.len());
-    let mut text_origins = vec![None; body.locals.len()];
+    let mut text_origins = vec![TextOriginSet::default(); body.locals.len()];
     if text_active {
         for i in 0..param_count {
             if type_contains_str(pt.fcu, body.locals[i].ty.core) {
-                text_origins[i] = Some(TextOrigin::Param(i as u32));
+                text_origins[i] = TextOriginSet::param(i as u32);
             }
         }
     }
@@ -1138,12 +1501,11 @@ pub fn verify_flow_and_certify_summary(
         pt,
         unit,
         file,
+        safety_level,
         body,
-        provider,
         oracle,
         flow_elisions: FlowElisionBitset::new(),
         has_unbounded_loop: false,
-        has_loop_decreases: false,
         has_self_recursion: false,
         has_volatile_access: false,
         saw_unsafe_scope: false,
@@ -1169,10 +1531,10 @@ pub fn verify_flow_and_certify_summary(
 
     if body.root.is_some() {
         let tail_text = checker.walk_expr(&mut env, body.root);
-        checker.check_text_return(tail_text, body.root);
+        checker.check_text_return(&tail_text, body.root);
     }
 
-    // Check postconditions with final `env`.
+    // Check postconditions (`ensures`) with final `env`.
     let postconds: Vec<ExprId> = body
         .contracts
         .postconditions_slice(body.extra)
@@ -1180,6 +1542,60 @@ pub fn verify_flow_and_certify_summary(
         .collect();
     for post in postconds {
         checker.walk_expr(&mut env, post);
+        match checker.eval_scalar(&env, post) {
+            ScalarVal::Bool(true) => {}
+            ScalarVal::Bool(false) => {
+                checker.emit_error(
+                    post,
+                    diag_code::UNPROVEN_PREDICATE,
+                    "postcondition (`ensures`) statically evaluates to false",
+                );
+                checker.clears_no_trap = true;
+            }
+            _ => {
+                checker.clears_no_trap = true;
+                if safety_level == SafetyLevel::Verified {
+                    checker.emit_error(
+                        post,
+                        diag_code::UNPROVEN_PREDICATE,
+                        "verified function postcondition (`ensures`) cannot be statically proven",
+                    );
+                }
+            }
+        }
+    }
+
+    // Check function-level `decreases` termination clauses.
+    let dec_clauses: Vec<ExprId> = body.contracts.decreases_slice(body.extra).iter().collect();
+    for dec in dec_clauses {
+        checker.walk_expr(&mut env, dec);
+        if safety_level == SafetyLevel::Verified {
+            checker.emit_error(
+                dec,
+                diag_code::UNPROVEN_PREDICATE,
+                "verified function `decreases` termination clause cannot be statically proven",
+            );
+        }
+    }
+
+    // Enforce additional `SafetyLevel::Verified` static obligations (`docs/program-verification/safety.md`,
+    // `SND-05-05`): `verified fn` supports only direct-passing algebraic effects and cannot contain
+    // unverified `unsafe` blocks.
+    if safety_level == SafetyLevel::Verified {
+        if mem.has_non_direct_effect {
+            checker.emit_error(
+                body.root,
+                diag_code::UNPROVEN_PREDICATE,
+                "verified function cannot perform non-direct algebraic effects without an `assumes` boundary",
+            );
+        }
+        if checker.saw_unsafe_scope {
+            checker.emit_error(
+                body.root,
+                diag_code::UNPROVEN_PREDICATE,
+                "verified function contains an unverified `unsafe` block",
+            );
+        }
     }
 
     // 3. Initialization and execution reuse the same aligned stack image.
@@ -1231,7 +1647,7 @@ pub fn verify_flow_and_certify_summary(
         }
     }
 
-    // 5. Certify `VerifyFlags` & `PurityTier`.
+    // 5. Certify `VerifyFlags`, `PurityTier`, and `MemoryEffect`.
     let terminates = !in_cyclic_scc
         && !checker.has_unbounded_loop
         && !checker.has_self_recursion
@@ -1247,8 +1663,15 @@ pub fn verify_flow_and_certify_summary(
         !mem.clears_no_sync && !affine.drop_clears_no_sync && !checker.has_volatile_access;
 
     let mut purity_tier = mem.purity_tier;
+    let mut memory_effect = mem.memory_effect;
     if !no_sync || checker.has_volatile_access || effect_row != TermId::EMPTY_ROW {
         purity_tier = PurityTier::P0;
+    }
+    if checker.has_volatile_access {
+        // Soundness (`SND-05-03` / `DIV-05-05`): volatile reads/writes have observable side effects
+        // and must synchronously downgrade `SummaryDraft.memory_effect` to `MemoryEffect::Unknown`
+        // so downstream LLVM emission never attaches `memory(none|read|argmem: ...)`.
+        memory_effect = MemoryEffect::Unknown;
     }
     if !terminates && (purity_tier as u8) > (PurityTier::P4 as u8) {
         // Soundness invariant (`04-downstream-no-package.md` §2.3): cyclic SCCs,
@@ -1257,6 +1680,18 @@ pub fn verify_flow_and_certify_summary(
     }
     if !no_trap && (purity_tier as u8) > (PurityTier::P4 as u8) {
         purity_tier = join_purity_tier(purity_tier, PurityTier::P4);
+    }
+
+    if declared_pure
+        && (checker.has_volatile_access || !no_sync)
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
+        checker.emit_error(
+            body.root,
+            diag_code::PURE_VIOLATION,
+            "`pure fn` cannot perform volatile or synchronization memory access (P4)",
+        );
     }
 
     // 5b. Enforce declared `^attrs.purity.p0..p5` attribute tier (`docs/resource-management/runtime-purity.md`).
@@ -1288,11 +1723,12 @@ pub fn verify_flow_and_certify_summary(
     let mut flags = VerifyFlags::EMPTY;
     let effective_pure = (declared_pure || body.header.flags.contains(BodyFlags::PURE))
         || ((purity_tier as u8) >= (PurityTier::P4 as u8)
-            && matches!(
-                mem.memory_effect,
-                MemoryEffect::None | MemoryEffect::ArgMemRead
-            ));
-    if effective_pure && mem.first_error.is_none() {
+            && matches!(memory_effect, MemoryEffect::None | MemoryEffect::ArgMemRead));
+    if effective_pure
+        && !checker.has_volatile_access
+        && mem.first_error.is_none()
+        && checker.first_error.is_none()
+    {
         flags = flags.with(VerifyFlags::IS_PURE);
     }
     if safety_level == SafetyLevel::Unsafe
@@ -1347,7 +1783,7 @@ pub fn verify_flow_and_certify_summary(
         flags,
         safety_level,
         purity_tier,
-        memory_effect: mem.memory_effect,
+        memory_effect,
         boundary,
         stack_bytes,
         stack_bound_kind,

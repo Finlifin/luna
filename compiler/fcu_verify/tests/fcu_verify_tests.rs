@@ -2741,3 +2741,914 @@ fn issue_0057_continuation_not_copy_and_emits_drop_glue() {
         plan.drop_glue_roots
     );
 }
+
+// ============================================================================
+// Wave 1D Soundness, Purity, Escape, De-specialization & Determinism Tests
+// ============================================================================
+
+#[test]
+fn snd_05_01_syntactic_decreases_never_grants_terminates_or_p5() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // Case A: Divergent loop with syntactic `decreases 1` MUST NOT get `TERMINATES` or `P5`.
+    let spin_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "spin_with_fake_decreases",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(spin_decl, ContractBoundary::Public);
+    let one = b.emit_lit_i64(1, tr(TermId::I32), SPAN);
+    let dec = b.emit_predicate(
+        PredicateKind::Check,
+        Some(body_ir::PredicateRole::LoopDecreases),
+        one,
+        tr(TermId::I32),
+        SPAN,
+    );
+    let lp = b.emit_loop(body_ir::LocalIdx(0), dec, tr(TermId::UNIT), SPAN);
+    let ret = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[lp], ret, tr(TermId::I32), SPAN);
+    attach_body(&fcu, spin_decl, b.finish(root));
+
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(spin_decl), &provider)
+        .expect("non-verified loop with decreases should verify without ICE");
+    let sum = fcu.summaries.get(sid).unwrap();
+    assert!(
+        !sum.flags.contains(VerifyFlags::TERMINATES),
+        "SND-05-01: unproven syntactic `decreases` on loop MUST NOT set TERMINATES (willreturn UB)"
+    );
+    assert!(
+        (sum.purity_tier as u8) <= (PurityTier::P4 as u8),
+        "SND-05-01: unproven loop must be capped at <= P4, got {:?}",
+        sum.purity_tier
+    );
+
+    // Case B: Direct self-recursion with function-level `decreases n` MUST NOT get `TERMINATES`.
+    let rec_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "rec_with_fake_decreases",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = new_builder(rec_decl, ContractBoundary::Public);
+    let p_n = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let dec_n = b.emit_local(p_n, tr(TermId::I32), SPAN);
+    b.set_decreases(&[dec_n]);
+    let fn_ref = b.emit_function(rec_decl, tr(TermId::VOID), SPAN);
+    let arg_n = b.emit_local(p_n, tr(TermId::I32), SPAN);
+    let call = b.emit_call_simple(fn_ref, &[arg_n], tr(TermId::I32), SPAN);
+    attach_body(&fcu, rec_decl, b.finish(call));
+
+    let sid_rec = verify_unit(&mut pt, VerifyKey::Decl(rec_decl), &provider)
+        .expect("self-recursive fn with syntactic decreases should verify");
+    let sum_rec = fcu.summaries.get(sid_rec).unwrap();
+    assert!(
+        !sum_rec.flags.contains(VerifyFlags::TERMINATES),
+        "SND-05-01: unproven syntactic `decreases` on self-recursion MUST NOT set TERMINATES"
+    );
+    assert!(
+        (sum_rec.purity_tier as u8) <= (PurityTier::P4 as u8),
+        "SND-05-01: unproven self-recursion must be capped at <= P4, got {:?}",
+        sum_rec.purity_tier
+    );
+}
+
+#[test]
+fn snd_05_02_text_origin_joins_later_branches_and_mutable_locals() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    let make_str_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "buf_to_str",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let u8_ptr = intern_ptr(&fcu, TermId::U8);
+    let sig_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: u8_ptr,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::STR,
+        },
+    );
+    fcu.decls.sigs.publish(
+        make_str_decl.0,
+        DeclSigData {
+            sig: sig_ty,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::empty(),
+        },
+    );
+
+    // Case A: `if cond { "ok" } else { local_s }` — constant first branch must NOT mask local buffer.
+    let if_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "if_later_branch_escape",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(if_decl, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::MENTIONS_STR;
+    let p_cond = b.push_param(tr(TermId::BOOL), OptSymId::NONE, false);
+    let l_buf = b.push_local(LocalMeta::new(
+        tr(TermId::U8),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_s = b.push_local(LocalMeta::new(
+        tr(TermId::STR),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let byte_lit = b.emit_lit_u64(65, tr(TermId::U8), SPAN);
+    let arr = b.emit_array(&[byte_lit], tr(TermId::U8), SPAN);
+    let let_buf = b.emit_let(l_buf, arr, tr(TermId::UNIT), SPAN);
+    let buf_local = b.emit_local(l_buf, tr(TermId::U8), SPAN);
+    let buf_addr = b.emit_address_of(buf_local, tr(u8_ptr), SPAN);
+    let mk_ref = b.emit_function(make_str_decl, tr(sig_ty), SPAN);
+    let mk_call = b.emit_call_simple(mk_ref, &[buf_addr], tr(TermId::STR), SPAN);
+    let let_s = b.emit_let(l_s, mk_call, tr(TermId::UNIT), SPAN);
+    let ok_sym = fcu.pool.intern_sym(ThreadId::MAIN, "ok");
+    let lit_ok = b.emit_lit_str(ok_sym, tr(TermId::STR), SPAN);
+    let s_use = b.emit_local(l_s, tr(TermId::STR), SPAN);
+    let cond_use = b.emit_local(p_cond, tr(TermId::BOOL), SPAN);
+    let if_e = b.emit_if(cond_use, lit_ok, s_use, tr(TermId::STR), SPAN);
+    let root = b.emit_block(&[let_buf, let_s], if_e, tr(TermId::STR), SPAN);
+    attach_body(&fcu, if_decl, b.finish(root));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(if_decl), &provider)
+        .expect_err("SND-05-02: if else-branch local buffer str escape must fail E7505");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::TEXT_REGION_ESCAPE)
+    );
+
+    // Case B: `var s = local_s; if cond { s = "ok"; } s` — branch reassignment must NOT erase LocalBuffer.
+    let assign_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "assign_branch_escape",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(assign_decl, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::MENTIONS_STR;
+    let p_cond = b.push_param(tr(TermId::BOOL), OptSymId::NONE, false);
+    let l_buf = b.push_local(LocalMeta::new(
+        tr(TermId::U8),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let l_s = b.push_local(LocalMeta::new(
+        tr(TermId::STR),
+        OptSymId::NONE,
+        LocalFlags::MUTABLE,
+        1,
+    ));
+    let byte_lit = b.emit_lit_u64(66, tr(TermId::U8), SPAN);
+    let arr = b.emit_array(&[byte_lit], tr(TermId::U8), SPAN);
+    let let_buf = b.emit_let(l_buf, arr, tr(TermId::UNIT), SPAN);
+    let buf_local = b.emit_local(l_buf, tr(TermId::U8), SPAN);
+    let buf_addr = b.emit_address_of(buf_local, tr(u8_ptr), SPAN);
+    let mk_ref = b.emit_function(make_str_decl, tr(sig_ty), SPAN);
+    let mk_call = b.emit_call_simple(mk_ref, &[buf_addr], tr(TermId::STR), SPAN);
+    let let_s = b.emit_let(l_s, mk_call, tr(TermId::UNIT), SPAN);
+    let lit_ok = b.emit_lit_str(ok_sym, tr(TermId::STR), SPAN);
+    let set_ok = b.emit_assign(l_s, &[], lit_ok, tr(TermId::UNIT), SPAN);
+    let cond_use = b.emit_local(p_cond, tr(TermId::BOOL), SPAN);
+    let if_e = b.emit_if(cond_use, set_ok, ExprId::NONE, tr(TermId::UNIT), SPAN);
+    let s_ret = b.emit_local(l_s, tr(TermId::STR), SPAN);
+    let root = b.emit_block(&[let_buf, let_s, if_e], s_ret, tr(TermId::STR), SPAN);
+    attach_body(&fcu, assign_decl, b.finish(root));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(assign_decl), &provider).expect_err(
+        "SND-05-02: conditional overwrite to constant must not erase LocalBuffer escape",
+    );
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::TEXT_REGION_ESCAPE)
+    );
+}
+
+#[test]
+fn snd_05_03_field_level_volatile_downgrades_purity_and_memory_effect() {
+    let fcu = Fcu::new(1);
+    let mut provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    let (mixed_decl, mixed_ty) = alloc_nominal_struct_with_fields(
+        &fcu,
+        "MixedVolatile",
+        &[("normal", TermId::I32), ("mmio", TermId::I32)],
+    );
+    provider.mark_copy(mixed_ty);
+    // Only field 1 (`mmio`) is volatile!
+    let vol_fields = fcu.pool.alloc_extra(ThreadId::MAIN, &[1u32]);
+    fcu.decls
+        .nominal_volatile_fields
+        .publish(mixed_decl.0, vol_fields);
+
+    // 1. Reading field 1 (`mmio`) on a local struct MUST downgrade to P0, !NO_SYNC, MemoryEffect::Unknown.
+    let read_vol_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "read_vol_field",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(read_vol_decl, ContractBoundary::Private);
+    let l_m = b.push_local(LocalMeta::new(
+        tr(mixed_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let z0 = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let z1 = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let rec = b.emit_record(mixed_decl, &[z0, z1], tr(mixed_ty), SPAN);
+    let let_m = b.emit_let(l_m, rec, tr(TermId::UNIT), SPAN);
+    let m_ref = b.emit_local(l_m, tr(mixed_ty), SPAN);
+    let fld = b.emit_field(m_ref, OptDeclId::some(mixed_decl), 1, tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[let_m], fld, tr(TermId::I32), SPAN);
+    attach_body(&fcu, read_vol_decl, b.finish(root));
+
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(read_vol_decl), &provider)
+        .expect("non-pure volatile field read should verify");
+    let sum = fcu.summaries.get(sid).unwrap();
+    assert_eq!(sum.purity_tier_enum(), PurityTier::P0);
+    assert!(!sum.flags.contains(VerifyFlags::NO_SYNC));
+    assert_eq!(
+        sum.memory_effect_enum(),
+        MemoryEffect::Unknown,
+        "SND-05-03: volatile field read MUST downgrade SummaryDraft.memory_effect to Unknown"
+    );
+
+    // 2. Marking the same volatile field read `pure fn` MUST fail with E7501.
+    let bad_pure_vol = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "bad_pure_vol_field",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    let mut b = new_builder(bad_pure_vol, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::PURE;
+    let l_m = b.push_local(LocalMeta::new(
+        tr(mixed_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let z0 = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let z1 = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let rec = b.emit_record(mixed_decl, &[z0, z1], tr(mixed_ty), SPAN);
+    let let_m = b.emit_let(l_m, rec, tr(TermId::UNIT), SPAN);
+    let m_ref = b.emit_local(l_m, tr(mixed_ty), SPAN);
+    let fld = b.emit_field(m_ref, OptDeclId::some(mixed_decl), 1, tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[let_m], fld, tr(TermId::I32), SPAN);
+    attach_body(&fcu, bad_pure_vol, b.finish(root));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_pure_vol), &provider)
+        .expect_err("SND-05-03: pure fn reading volatile field must fail E7501");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::PURE_VIOLATION)
+    );
+
+    // 3. Reading non-volatile sibling field 0 (`normal`) remains pure P5 / MemoryEffect::None.
+    let ok_normal_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "ok_normal_sibling_field",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    let mut b = new_builder(ok_normal_decl, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::PURE;
+    let l_m = b.push_local(LocalMeta::new(
+        tr(mixed_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        1,
+    ));
+    let z0 = b.emit_lit_i64(42, tr(TermId::I32), SPAN);
+    let z1 = b.emit_lit_i64(7, tr(TermId::I32), SPAN);
+    let rec = b.emit_record(mixed_decl, &[z0, z1], tr(mixed_ty), SPAN);
+    let let_m = b.emit_let(l_m, rec, tr(TermId::UNIT), SPAN);
+    let m_ref = b.emit_local(l_m, tr(mixed_ty), SPAN);
+    let fld = b.emit_field(m_ref, OptDeclId::some(mixed_decl), 0, tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[let_m], fld, tr(TermId::I32), SPAN);
+    attach_body(&fcu, ok_normal_decl, b.finish(root));
+
+    let sid_ok = verify_unit(&mut pt, VerifyKey::Decl(ok_normal_decl), &provider)
+        .expect("reading non-volatile sibling field in pure fn must pass");
+    let sum_ok = fcu.summaries.get(sid_ok).unwrap();
+    assert_eq!(sum_ok.purity_tier_enum(), PurityTier::P5);
+    assert_eq!(sum_ok.memory_effect_enum(), MemoryEffect::None);
+    assert!(sum_ok.flags.contains(VerifyFlags::NO_SYNC));
+}
+
+#[test]
+fn div_05_04_global_static_decl_id_zero_and_mutability_distinction() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // Allocate the VERY FIRST declaration so it gets `DeclId(0)` (same raw value as `MemoryRootKind::Constant`)!
+    let mut_static_sym = fcu.pool.intern_sym(ThreadId::MAIN, "MUT_GLOBAL_ZERO");
+    let mut_static_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Static,
+        boundary: ContractBoundary::Private,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: mut_static_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    assert_eq!(mut_static_decl, DeclId(0), "must test DeclId(0) collision");
+    fcu.decls.statics.publish(
+        mut_static_decl.0,
+        fcu::StaticData {
+            ty: TermId::I32,
+            init: TermId::I32,
+            is_mut: true,
+            volatile: false,
+        },
+    );
+
+    let imm_static_sym = fcu.pool.intern_sym(ThreadId::MAIN, "IMM_GLOBAL");
+    let imm_static_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Static,
+        boundary: ContractBoundary::Private,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: imm_static_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.decls.statics.publish(
+        imm_static_decl.0,
+        fcu::StaticData {
+            ty: TermId::I32,
+            init: TermId::I32,
+            is_mut: false,
+            volatile: false,
+        },
+    );
+
+    let i32_ptr = intern_ptr(&fcu, TermId::I32);
+
+    // 1. Reading mutable `DeclId(0)` static in non-pure fn yields `P3` + `MemoryEffect::ReadOnly`.
+    let read_mut_decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "read_mut_static_zero",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(read_mut_decl, ContractBoundary::Private);
+    let addr = b.emit_static_address(mut_static_decl, tr(i32_ptr), SPAN);
+    let load = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
+    attach_body(&fcu, read_mut_decl, b.finish(load));
+
+    let sid_mut = verify_unit(&mut pt, VerifyKey::Decl(read_mut_decl), &provider)
+        .expect("reading mutable static in non-pure fn verifies");
+    let sum_mut = fcu.summaries.get(sid_mut).unwrap();
+    assert_eq!(
+        sum_mut.purity_tier_enum(),
+        PurityTier::P3,
+        "DIV-05-04: mutable static DeclId(0) must NOT be confused with MemoryRootKind::Constant"
+    );
+    assert_eq!(sum_mut.memory_effect_enum(), MemoryEffect::ReadOnly);
+
+    // 2. Reading mutable `DeclId(0)` static in `pure fn` MUST fail with E7501.
+    let bad_pure_mut = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "bad_pure_mut_static",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    let mut b = new_builder(bad_pure_mut, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::PURE;
+    let addr = b.emit_static_address(mut_static_decl, tr(i32_ptr), SPAN);
+    let load = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
+    attach_body(&fcu, bad_pure_mut, b.finish(load));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_pure_mut), &provider)
+        .expect_err("DIV-05-04: pure fn reading mutable static DeclId(0) must fail E7501");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::PURE_VIOLATION)
+    );
+
+    // 3. Reading initialized immutable non-volatile static in `pure fn` MUST succeed (P4/P5).
+    let ok_pure_imm = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "ok_pure_imm_static",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    let mut b = new_builder(ok_pure_imm, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::PURE;
+    let addr = b.emit_static_address(imm_static_decl, tr(i32_ptr), SPAN);
+    let load = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
+    attach_body(&fcu, ok_pure_imm, b.finish(load));
+
+    let sid_imm = verify_unit(&mut pt, VerifyKey::Decl(ok_pure_imm), &provider)
+        .expect("DIV-05-04: pure fn reading immutable non-volatile static must pass");
+    let sum_imm = fcu.summaries.get(sid_imm).unwrap();
+    assert!(
+        (sum_imm.purity_tier as u8) >= (PurityTier::P4 as u8),
+        "immutable static read must achieve >= P4, got {:?}",
+        sum_imm.purity_tier
+    );
+}
+
+#[test]
+fn div_05_01_canonical_clone_protocol_ignores_unrelated_trait_named_clone() {
+    let mut fcu = Fcu::new(1);
+    let real_clone_sym = fcu.pool.intern_sym(ThreadId::MAIN, "Clone");
+    let real_clone_trait = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Trait,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: real_clone_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.protocols.clone_trait = Some(real_clone_trait);
+
+    let fake_clone_trait = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Trait,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: real_clone_sym, // Same name "Clone", different DeclId!
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+
+    let self_ptr = intern_ptr(&fcu, TermId::I32);
+    let clone_sig_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: self_ptr,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::I32,
+        },
+    );
+    let mut gwords = Vec::new();
+    fcu::decl_table::SignatureGuarantee::Reach(0, &[]).encode(&mut gwords);
+    let guarantees = fcu.pool.alloc_extra(ThreadId::MAIN, &gwords);
+
+    let clone_method_sym = fcu.pool.intern_sym(ThreadId::MAIN, "clone");
+    let sig_data = DeclSigData {
+        sig: clone_sig_ty,
+        type_params: ExtraSlice::EMPTY,
+        normal_params: ExtraSlice::EMPTY,
+        param_domains: ExtraSlice::EMPTY,
+        capabilities: ExtraSlice::EMPTY,
+        requirements: ExtraSlice::EMPTY,
+        result_guarantees: guarantees,
+        defaults: ExtraSlice::EMPTY,
+        lexical_plan_id: 0,
+        safety_level: SafetyLevel::Safe,
+        attrs: DeclAttrBits::empty(),
+    };
+
+    let real_meta = DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: ContractBoundary::TraitMethod,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: clone_method_sym,
+        parent: OptDeclId::some(real_clone_trait),
+        stable_hash: StableDefHash128::ZERO,
+    };
+    let fake_meta = DeclMeta {
+        parent: OptDeclId::some(fake_clone_trait),
+        ..real_meta
+    };
+
+    let real_view = fcu_verify::CalleeContractView::from_interface_signature(
+        &fcu,
+        Some(real_meta),
+        Some(sig_data),
+        None,
+    );
+    let fake_view = fcu_verify::CalleeContractView::from_interface_signature(
+        &fcu,
+        Some(fake_meta),
+        Some(sig_data),
+        None,
+    );
+
+    assert_eq!(real_view.reachability.len(), 1);
+    assert_eq!(
+        real_view.reachability[0].field_index,
+        fcu_verify::Projection::DerefValue,
+        "canonical `fcu.protocols.clone_trait` method should use DerefValue provenance"
+    );
+    assert_eq!(fake_view.reachability.len(), 1);
+    assert_eq!(
+        fake_view.reachability[0].field_index,
+        fcu_verify::Projection::Whole,
+        "unrelated user trait named `Clone` MUST NOT receive string-matched DerefValue rewrite"
+    );
+}
+
+#[test]
+fn div_05_01_loop_fixpoint_catches_three_hop_pointer_rotation_and_widens() {
+    for max_loop_rounds in [8usize, 2usize] {
+        let fcu = Fcu::new(1);
+        let mut provider = FcuVerifyProvider::new();
+        provider.options.max_loop_rounds = max_loop_rounds;
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+        let i32_ptr = intern_ptr(&fcu, TermId::I32);
+        let decl = alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            "three_hop_loop_escape",
+            ContractBoundary::Private,
+            DeclFlags::empty(),
+        );
+        let mut b = new_builder(decl, ContractBoundary::Private);
+        let p_safe = b.push_param(tr(i32_ptr), OptSymId::NONE, false);
+        let l_a = b.push_local(LocalMeta::new(
+            tr(i32_ptr),
+            OptSymId::NONE,
+            LocalFlags::MUTABLE,
+            1,
+        ));
+        let l_b = b.push_local(LocalMeta::new(
+            tr(i32_ptr),
+            OptSymId::NONE,
+            LocalFlags::MUTABLE,
+            1,
+        ));
+        let l_c = b.push_local(LocalMeta::new(
+            tr(i32_ptr),
+            OptSymId::NONE,
+            LocalFlags::MUTABLE,
+            1,
+        ));
+        let l_inner = b.push_local(LocalMeta::new(
+            tr(TermId::I32),
+            OptSymId::NONE,
+            LocalFlags::empty(),
+            2,
+        ));
+
+        let s0 = b.emit_local(p_safe, tr(i32_ptr), SPAN);
+        let let_a = b.emit_let(l_a, s0, tr(TermId::UNIT), SPAN);
+        let s1 = b.emit_local(p_safe, tr(i32_ptr), SPAN);
+        let let_b = b.emit_let(l_b, s1, tr(TermId::UNIT), SPAN);
+        let s2 = b.emit_local(p_safe, tr(i32_ptr), SPAN);
+        let let_c = b.emit_let(l_c, s2, tr(TermId::UNIT), SPAN);
+
+        // Loop body: a = b; b = c; let inner = 1; c = inner.ref;
+        let rb = b.emit_local(l_b, tr(i32_ptr), SPAN);
+        let set_a = b.emit_assign(l_a, &[], rb, tr(TermId::UNIT), SPAN);
+        let rc = b.emit_local(l_c, tr(i32_ptr), SPAN);
+        let set_b = b.emit_assign(l_b, &[], rc, tr(TermId::UNIT), SPAN);
+        let one = b.emit_lit_i64(1, tr(TermId::I32), SPAN);
+        let let_inner = b.emit_let(l_inner, one, tr(TermId::UNIT), SPAN);
+        let inner_ref_target = b.emit_local(l_inner, tr(TermId::I32), SPAN);
+        let inner_addr = b.emit_address_of(inner_ref_target, tr(i32_ptr), SPAN);
+        let set_c = b.emit_assign(l_c, &[], inner_addr, tr(TermId::UNIT), SPAN);
+        let unit_v = b.emit_unit(tr(TermId::UNIT), SPAN);
+        let lp_body = b.emit_block(
+            &[set_a, set_b, let_inner, set_c],
+            unit_v,
+            tr(TermId::UNIT),
+            SPAN,
+        );
+        let lp = b.emit_loop(body_ir::LocalIdx(0), lp_body, tr(TermId::UNIT), SPAN);
+
+        // After loop: a.* MUST fail with E7302 USE_AFTER_KILL!
+        let a_use = b.emit_local(l_a, tr(i32_ptr), SPAN);
+        let load_a = b.emit_read_ptr(a_use, tr(TermId::I32), SPAN);
+        let root = b.emit_block(&[let_a, let_b, let_c, lp], load_a, tr(TermId::I32), SPAN);
+        attach_body(&fcu, decl, b.finish(root));
+
+        let err = verify_unit(&mut pt, VerifyKey::Decl(decl), &provider).expect_err(&format!(
+            "SND-05-04: 3-hop loop pointer rotation must fail E7302 (max_loop_rounds={max_loop_rounds})"
+        ));
+        assert_eq!(
+            fcu.diags.get(err).unwrap().code,
+            Some(diag_code::USE_AFTER_KILL)
+        );
+    }
+}
+
+#[test]
+fn div_05_03_public_callee_is_deterministic_regardless_of_published_summary() {
+    fn run_case(verify_callee_first: bool) -> (bool, Option<u32>) {
+        let fcu = Fcu::new(1);
+        let mut provider = FcuVerifyProvider::new();
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+        let (_, res_ty) =
+            alloc_nominal_struct_with_fields(&fcu, "AffineBox", &[("v", TermId::I32)]);
+        provider.mark_affine_drop(res_ty);
+
+        let cb_sig_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Function {
+                params: &[],
+                result: TermId::UNIT,
+            },
+        );
+        let cb_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Closure {
+                environment: &[res_ty],
+                signature: cb_sig_ty,
+            },
+        );
+        let run_once_sig = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Function {
+                params: &[ParamSpec {
+                    ty: cb_ty,
+                    sort: Sort::Runtime,
+                }],
+                result: TermId::UNIT,
+            },
+        );
+
+        let callee_decl = alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            "pub_run_cb",
+            ContractBoundary::Public,
+            DeclFlags::IS_PUBLIC,
+        );
+        fcu.decls.sigs.publish(
+            callee_decl.0,
+            DeclSigData {
+                sig: run_once_sig,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs: DeclAttrBits::empty(),
+            },
+        );
+        // Body calls `cb` zero times (so published summary has !CALLABLE_MULTI).
+        let mut bc = new_builder(callee_decl, ContractBoundary::Public);
+        let _p_cb = bc.push_param(tr(cb_ty), OptSymId::NONE, false);
+        let u = bc.emit_unit(tr(TermId::UNIT), SPAN);
+        attach_body(&fcu, callee_decl, bc.finish(u));
+
+        if verify_callee_first {
+            verify_unit(&mut pt, VerifyKey::Decl(callee_decl), &provider).expect("callee verifies");
+        }
+
+        // Caller creates a one-shot closure consuming `AffineBox` and passes it to `pub_run_cb`.
+        let caller_decl = alloc_fn_decl(
+            &fcu,
+            ModuleId(1),
+            "caller",
+            ContractBoundary::Private,
+            DeclFlags::empty(),
+        );
+        let mut b = new_builder(caller_decl, ContractBoundary::Private);
+        let p_box = b.push_param(tr(res_ty), OptSymId::NONE, false);
+        let cap_local = b.push_local(LocalMeta::new(
+            tr(res_ty),
+            OptSymId::NONE,
+            LocalFlags::empty(),
+            2,
+        ));
+        let sink_local = b.push_local(LocalMeta::new(
+            tr(res_ty),
+            OptSymId::NONE,
+            LocalFlags::empty(),
+            2,
+        ));
+        let cap_use = b.emit_local(cap_local, tr(res_ty), SPAN);
+        let consume_in_closure = b.emit_let(sink_local, cap_use, tr(TermId::UNIT), SPAN);
+        let cl_unit = b.emit_unit(tr(TermId::UNIT), SPAN);
+        let cl_body = b.emit_block(&[consume_in_closure], cl_unit, tr(TermId::UNIT), SPAN);
+        let init_cap = b.emit_local(p_box, tr(res_ty), SPAN);
+        let cl_e = b.emit_closure(
+            &[],
+            &[body_ir::CaptureSpec {
+                binding: cap_local,
+                ty: tr(res_ty),
+                initializer: init_cap,
+            }],
+            cl_body,
+            tr(cb_ty),
+            SPAN,
+        );
+        let fn_ref = b.emit_function(callee_decl, tr(run_once_sig), SPAN);
+        let call = b.emit_call_simple(fn_ref, &[cl_e], tr(TermId::UNIT), SPAN);
+        attach_body(&fcu, caller_decl, b.finish(call));
+
+        match verify_unit(&mut pt, VerifyKey::Decl(caller_decl), &provider) {
+            Ok(_) => (true, None),
+            Err(d) => (false, fcu.diags.get(d).and_then(|x| x.code)),
+        }
+    }
+
+    let cold = run_case(false);
+    let warm = run_case(true);
+    assert_eq!(
+        cold, warm,
+        "DIV-05-03: Public callee verification MUST be identical regardless of whether callee summary was already published"
+    );
+    assert_eq!(cold, (false, Some(diag_code::USE_AFTER_MOVE)));
+}
+
+#[test]
+fn snd_05_05_verified_fn_rejects_unproven_obligations_and_accepts_proven() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    // 1. `verified fn` with unproven `asserts (x > 0)` MUST fail with E7504.
+    let bad_assert = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "verified_unproven_assert",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId(AnalUnit::fn_verify(VerifyKey::Decl(bad_assert)).pack_u64()),
+        bad_assert,
+        FunctionPhase::Runtime,
+        BodySafety::Verified,
+        BodyBoundary::Public,
+        SPAN,
+    );
+    let p_x = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let x1 = b.emit_local(p_x, tr(TermId::I32), SPAN);
+    let zero = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let gt = b.emit_int_binary(IntegerOp::Greater, x1, zero, tr(TermId::BOOL), SPAN);
+    let asrt = b.emit_predicate(
+        PredicateKind::Check,
+        Some(body_ir::PredicateRole::Assert),
+        gt,
+        tr(TermId::VOID),
+        SPAN,
+    );
+    let x2 = b.emit_local(p_x, tr(TermId::I32), SPAN);
+    let root = b.emit_block(&[asrt], x2, tr(TermId::I32), SPAN);
+    attach_body(&fcu, bad_assert, b.finish(root));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_assert), &provider)
+        .expect_err("SND-05-05: verified fn with unproven asserts must fail E7504");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::UNPROVEN_PREDICATE)
+    );
+
+    // 2. `verified fn` with unproven `ensures (x > 0)` MUST fail with E7504.
+    let bad_ensures = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "verified_unproven_ensures",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId(AnalUnit::fn_verify(VerifyKey::Decl(bad_ensures)).pack_u64()),
+        bad_ensures,
+        FunctionPhase::Runtime,
+        BodySafety::Verified,
+        BodyBoundary::Public,
+        SPAN,
+    );
+    let p_x = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let x1 = b.emit_local(p_x, tr(TermId::I32), SPAN);
+    let zero = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let gt = b.emit_int_binary(IntegerOp::Greater, x1, zero, tr(TermId::BOOL), SPAN);
+    b.set_postconditions(&[gt]);
+    let x2 = b.emit_local(p_x, tr(TermId::I32), SPAN);
+    attach_body(&fcu, bad_ensures, b.finish(x2));
+
+    let err = verify_unit(&mut pt, VerifyKey::Decl(bad_ensures), &provider)
+        .expect_err("SND-05-05: verified fn with unproven ensures must fail E7504");
+    assert_eq!(
+        fcu.diags.get(err).unwrap().code,
+        Some(diag_code::UNPROVEN_PREDICATE)
+    );
+
+    // 3. `verified fn` with `requires b != 0`, `a / b`, `ensures true` MUST succeed!
+    let ok_verified = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "verified_proven_div",
+        ContractBoundary::Public,
+        DeclFlags::IS_PUBLIC,
+    );
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId(AnalUnit::fn_verify(VerifyKey::Decl(ok_verified)).pack_u64()),
+        ok_verified,
+        FunctionPhase::Runtime,
+        BodySafety::Verified,
+        BodyBoundary::Public,
+        SPAN,
+    );
+    let p_a = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let p_b = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let b_pre = b.emit_local(p_b, tr(TermId::I32), SPAN);
+    let zero = b.emit_lit_i64(0, tr(TermId::I32), SPAN);
+    let ne = b.emit_int_binary(IntegerOp::NotEqual, b_pre, zero, tr(TermId::BOOL), SPAN);
+    b.set_preconditions(&[ne]);
+    let ok_true = b.emit_lit_bool(true, tr(TermId::BOOL), SPAN);
+    b.set_postconditions(&[ok_true]);
+    let a_use = b.emit_local(p_a, tr(TermId::I32), SPAN);
+    let b_use = b.emit_local(p_b, tr(TermId::I32), SPAN);
+    let div = b.emit_int_binary(IntegerOp::DivideTrunc, a_use, b_use, tr(TermId::I32), SPAN);
+    attach_body(&fcu, ok_verified, b.finish(div));
+
+    verify_unit(&mut pt, VerifyKey::Decl(ok_verified), &provider)
+        .expect("SND-05-05: statically proven verified fn must pass");
+}
+
+#[test]
+fn rob_05_01_iterative_tarjan_handles_deep_linear_private_chain() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    const DEPTH: usize = 2000;
+    let mut decls = Vec::with_capacity(DEPTH);
+    for i in 0..DEPTH {
+        decls.push(alloc_fn_decl(
+            &fcu,
+            ModuleId(0),
+            &format!("chain_{i}"),
+            ContractBoundary::Private,
+            DeclFlags::empty(),
+        ));
+    }
+    for i in 0..DEPTH {
+        let mut b = new_builder(decls[i], ContractBoundary::Private);
+        let root = if i + 1 < DEPTH {
+            let fref = b.emit_function(decls[i + 1], tr(TermId::VOID), SPAN);
+            b.emit_call_simple(fref, &[], tr(TermId::I32), SPAN)
+        } else {
+            b.emit_lit_i64(7, tr(TermId::I32), SPAN)
+        };
+        attach_body(&fcu, decls[i], b.finish(root));
+    }
+
+    assert!(
+        fcu_verify::discover_private_scc(&mut pt, decls[0], &provider).is_none(),
+        "ROB-05-01: 2000-deep acyclic private chain must complete iteratively without stack overflow"
+    );
+}

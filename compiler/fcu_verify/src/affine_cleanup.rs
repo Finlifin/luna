@@ -1904,9 +1904,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         if let Some((l, None)) = arg_local_root
                             && l.index() < self.param_callable_multi.len()
-                            && self.body.locals.get(l.index()).is_some_and(|m| {
-                                type_is_callable(self.pt.fcu, m.ty.core)
-                            })
+                            && self
+                                .body
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|m| type_is_callable(self.pt.fcu, m.ty.core))
                             && let Some(track) = state.locals.get_mut(l.index())
                         {
                             track.callable_invocations = if !self.loop_stack.is_empty() {
@@ -2056,9 +2058,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         if let Some((l, None)) = arg_local_root
                             && l.index() < self.param_callable_multi.len()
-                            && self.body.locals.get(l.index()).is_some_and(|m| {
-                                type_is_callable(self.pt.fcu, m.ty.core)
-                            })
+                            && self
+                                .body
+                                .locals
+                                .get(l.index())
+                                .is_some_and(|m| type_is_callable(self.pt.fcu, m.ty.core))
                             && let Some(track) = state.locals.get_mut(l.index())
                         {
                             track.callable_invocations = if !self.loop_stack.is_empty() {
@@ -4612,54 +4616,42 @@ pub fn verify_affine_and_cleanup(
     let local_count = body.locals.len();
     let param_count = (body.header.param_count as usize).min(local_count);
 
-    // Collect rigid type parameters proven `Copy` either by:
-    // 1. Signature-level `requires T :- Copy` (or any trait with transitive `Copy` supertrait,
-    //    e.g., `T :- AtomicScalar` where `trait AtomicScalar :- Copy + Eq`), OR
+    // Collect rigid type parameters proven `Copy` / `Linear` either by:
+    // 1. Signature-level `requires T :- Copy` / `requires T :- Linear` (or any trait with
+    //    transitive `Copy` / `Linear` supertraits), resolved canonically from `OpenInstanceKey`
+    //    `decl_inputs` and structural signature-to-body type matching (zero magic-number
+    //    `DeclId` arithmetic; `GAP-05-08` / `DIV-05-01`), OR
     // 2. Disjunctive type-equality preconditions `requires T == u8 or T == u16 ...`.
     let mut proven_copy_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
     let mut proven_linear_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut bound_subst: SmallVec<[(u32, TermId); 8]> = SmallVec::new();
+    if let Some(fcu::VerifyKey::Instance(inst_id)) = fcu::VerifyKey::from_anal_unit(unit)
+        && let Some(inst_key) = pt.fcu.open_instances.key(inst_id)
+    {
+        for (idx, &raw_term) in pt
+            .fcu
+            .pool
+            .extra_slice(inst_key.decl_inputs)
+            .iter()
+            .enumerate()
+        {
+            record_bound_subst(&mut bound_subst, idx as u32, TermId(raw_term));
+        }
+    }
     if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
+        collect_bound_subst_from_sig_and_body(&pt.fcu.pool, sig.sig, body, &mut bound_subst);
         collect_copy_rigids_from_capabilities(
-            pt,
-            body.header.decl,
+            pt.fcu,
             sig.capabilities,
+            &bound_subst,
             &mut proven_copy_rigids,
         );
         collect_linear_rigids_from_capabilities(
-            pt,
-            body.header.decl,
+            pt.fcu,
             sig.capabilities,
+            &bound_subst,
             &mut proven_linear_rigids,
         );
-    }
-    // For open-instance / partially-specialized bodies, locals may carry `Rigid`
-    // parameters owned by an enclosing generic caller (e.g., `OrderedSet<K>`
-    // calling `OrderedMap<K, bool>.try_insert` with `K` proven `Copy` by
-    // `OrderedSet`). Import proven `Copy`/`Linear` bounds from each referenced
-    // rigid owner declaration too.
-    {
-        let mut extra_rigid_owners: SmallVec<[fcu::DeclId; 4]> = SmallVec::new();
-        for meta in body.locals {
-            collect_rigid_owner_decls(&pt.fcu.pool, meta.ty.core, body.header.decl, &mut extra_rigid_owners, 0);
-        }
-        for rig_owner in extra_rigid_owners {
-            if pt.fcu.decls.meta(rig_owner).is_some()
-                && let Some(sig) = provider.resolve_decl_sig(pt, rig_owner)
-            {
-                collect_copy_rigids_from_capabilities(
-                    pt,
-                    rig_owner,
-                    sig.capabilities,
-                    &mut proven_copy_rigids,
-                );
-                collect_linear_rigids_from_capabilities(
-                    pt,
-                    rig_owner,
-                    sig.capabilities,
-                    &mut proven_linear_rigids,
-                );
-            }
-        }
     }
     let pre_range = body.contracts.preconditions;
     let pre_start = pre_range.start as usize;
@@ -5060,69 +5052,216 @@ fn trait_implies_copy(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool
     false
 }
 
-fn collect_rigid_owner_decls(
-    pool: &semantic_pool::SemanticPool,
-    ty: TermId,
-    skip_owner: fcu::DeclId,
-    out: &mut SmallVec<[fcu::DeclId; 4]>,
-    depth: u32,
-) {
-    if ty.is_preinterned() || depth > 8 {
+fn record_bound_subst(out: &mut SmallVec<[(u32, TermId); 8]>, index: u32, ty: TermId) {
+    if ty == TermId::ANY_TYPE {
         return;
     }
-    match pool.view(ty) {
-        semantic_pool::TermData::Rigid { decl, .. } => {
-            let rem = decl.0 % 1024;
-            if decl.0 >= 1024 && (1..512).contains(&rem) {
-                let owner = fcu::DeclId(decl.0 / 1024);
-                if owner != skip_owner && !out.contains(&owner) {
-                    out.push(owner);
-                }
+    if !out.iter().any(|(i, _)| *i == index) {
+        out.push((index, ty));
+    }
+}
+
+fn collect_bound_subst_from_sig_and_body(
+    pool: &semantic_pool::SemanticPool,
+    mut sig_ty: TermId,
+    body: BodyIrRef<'_>,
+    out: &mut SmallVec<[(u32, TermId); 8]>,
+) {
+    loop {
+        match pool.view(sig_ty) {
+            semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::NormalFormFunction { inner, .. }
+            | semantic_pool::TermData::AbiFunction { inner, .. } => sig_ty = inner,
+            _ => break,
+        }
+    }
+    let semantic_pool::TermData::Function { params, result } = pool.view(sig_ty) else {
+        return;
+    };
+    let param_count = (body.header.param_count as usize).min(body.locals.len());
+    for (i, param) in params.iter().enumerate() {
+        if i < param_count {
+            collect_bound_subst_from_pair(pool, param.ty, body.locals[i].ty.core, 1, out, 0);
+        }
+    }
+    if body.root.is_some() && body.root.index() < body.node_count() {
+        collect_bound_subst_from_pair(pool, result, body.ty(body.root).core, 1, out, 0);
+    }
+}
+
+fn collect_bound_subst_from_pair(
+    pool: &semantic_pool::SemanticPool,
+    sig_ty: TermId,
+    body_ty: TermId,
+    target_depth: u32,
+    out: &mut SmallVec<[(u32, TermId); 8]>,
+    depth: u32,
+) {
+    use semantic_pool::TermData;
+    if depth > 16 || body_ty == TermId::ANY_TYPE {
+        return;
+    }
+    if let TermData::Bound {
+        depth: bd, index, ..
+    } = pool.view(sig_ty)
+    {
+        if bd == target_depth && !matches!(pool.view(body_ty), TermData::Bound { .. }) {
+            record_bound_subst(out, index, body_ty);
+        }
+        return;
+    }
+    match (pool.view(sig_ty), pool.view(body_ty)) {
+        (TermData::Pointer(s), TermData::Pointer(b))
+        | (TermData::Optional(s), TermData::Optional(b))
+        | (TermData::Lift(s), TermData::Lift(b))
+        | (TermData::PureFunction(s), TermData::PureFunction(b))
+        | (TermData::UnsafeFunction(s), TermData::UnsafeFunction(b))
+        | (TermData::ComptimeFunction(s), TermData::ComptimeFunction(b))
+        | (TermData::AbiFunction { inner: s, .. }, TermData::AbiFunction { inner: b, .. }) => {
+            collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
+        }
+        (TermData::Nominal { decl: sd, args: sa }, TermData::Nominal { decl: bd, args: ba })
+            if sd == bd =>
+        {
+            for (&s, &b) in sa.iter().zip(ba.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
             }
         }
-        semantic_pool::TermData::Pointer(inner)
-        | semantic_pool::TermData::Optional(inner)
-        | semantic_pool::TermData::Lift(inner) => {
-            collect_rigid_owner_decls(pool, inner, skip_owner, out, depth + 1);
-        }
-        semantic_pool::TermData::Nominal { args, .. }
-        | semantic_pool::TermData::NormalForm { args, .. }
-        | semantic_pool::TermData::Tuple(args)
-        | semantic_pool::TermData::ValTuple(args) => {
-            for a in args {
-                collect_rigid_owner_decls(pool, a, skip_owner, out, depth + 1);
+        (
+            TermData::NormalForm {
+                head: sh, args: sa, ..
+            },
+            TermData::NormalForm {
+                head: bh, args: ba, ..
+            },
+        ) if sh == bh => {
+            for (&s, &b) in sa.iter().zip(ba.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
             }
         }
-        semantic_pool::TermData::ValNominal { fields, .. } => {
-            for f in fields {
-                collect_rigid_owner_decls(pool, f, skip_owner, out, depth + 1);
+        (TermData::Tuple(sa), TermData::Tuple(ba))
+        | (TermData::ValTuple(sa), TermData::ValTuple(ba)) => {
+            for (&s, &b) in sa.iter().zip(ba.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
             }
         }
-        semantic_pool::TermData::ValListConcat { parts, .. } => {
-            for p in parts {
-                collect_rigid_owner_decls(pool, p, skip_owner, out, depth + 1);
+        (TermData::Record(sf), TermData::Record(bf)) => {
+            for (&(_, s), &(_, b)) in sf.iter().zip(bf.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
             }
         }
-        semantic_pool::TermData::ErrorResult { errors, result } => {
-            collect_rigid_owner_decls(pool, result, skip_owner, out, depth + 1);
-            for e in errors {
-                collect_rigid_owner_decls(pool, e, skip_owner, out, depth + 1);
+        (TermData::ValNominal { fields: sf, .. }, TermData::ValNominal { fields: bf, .. }) => {
+            for (&s, &b) in sf.iter().zip(bf.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
             }
+        }
+        (TermData::ValListConcat { parts: sp, .. }, TermData::ValListConcat { parts: bp, .. }) => {
+            for (&s, &b) in sp.iter().zip(bp.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
+            }
+        }
+        (
+            TermData::ErrorResult {
+                errors: se,
+                result: sr,
+            },
+            TermData::ErrorResult {
+                errors: be,
+                result: br,
+            },
+        ) => {
+            collect_bound_subst_from_pair(pool, sr, br, target_depth, out, depth + 1);
+            for (&s, &b) in se.iter().zip(be.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
+            }
+        }
+        (
+            TermData::DeferredErrorResult {
+                errors: se,
+                result: sr,
+            },
+            TermData::DeferredErrorResult {
+                errors: be,
+                result: br,
+            },
+        ) => {
+            collect_bound_subst_from_pair(pool, sr, br, target_depth, out, depth + 1);
+            collect_bound_subst_from_pair(pool, se, be, target_depth, out, depth + 1);
+        }
+        (
+            TermData::DeferredErrorResult { result: sr, .. },
+            TermData::ErrorResult { result: br, .. },
+        ) => {
+            collect_bound_subst_from_pair(pool, sr, br, target_depth, out, depth + 1);
+        }
+        (TermData::DeferredErrorResult { result: sr, .. }, _) => {
+            collect_bound_subst_from_pair(pool, sr, body_ty, target_depth, out, depth + 1);
+        }
+        (TermData::Computation { result: sr, .. }, TermData::Computation { result: br, .. }) => {
+            collect_bound_subst_from_pair(pool, sr, br, target_depth, out, depth + 1);
+        }
+        (TermData::Computation { result: sr, .. }, _) => {
+            collect_bound_subst_from_pair(pool, sr, body_ty, target_depth, out, depth + 1);
+        }
+        (
+            TermData::Function {
+                params: sp,
+                result: sr,
+            },
+            TermData::Function {
+                params: bp,
+                result: br,
+            },
+        ) => {
+            for (s, b) in sp.iter().zip(bp.iter()) {
+                collect_bound_subst_from_pair(pool, s.ty, b.ty, target_depth + 1, out, depth + 1);
+            }
+            collect_bound_subst_from_pair(pool, sr, br, target_depth + 1, out, depth + 1);
+        }
+        (
+            TermData::Closure {
+                environment: se,
+                signature: ss,
+            },
+            TermData::Closure {
+                environment: be,
+                signature: bs,
+            },
+        ) => {
+            for (&s, &b) in se.iter().zip(be.iter()) {
+                collect_bound_subst_from_pair(pool, s, b, target_depth, out, depth + 1);
+            }
+            collect_bound_subst_from_pair(pool, ss, bs, target_depth, out, depth + 1);
+        }
+        (
+            TermData::ContextualClosure {
+                context: sc,
+                signature: ss,
+            },
+            TermData::ContextualClosure {
+                context: bc,
+                signature: bs,
+            },
+        ) => {
+            collect_bound_subst_from_pair(pool, sc, bc, target_depth, out, depth + 1);
+            collect_bound_subst_from_pair(pool, ss, bs, target_depth, out, depth + 1);
         }
         _ => {}
     }
 }
 
 fn collect_copy_rigids_from_capabilities(
-    pt: &mut PerThread<'_>,
-    owner_decl: fcu::DeclId,
+    fcu: &fcu::Fcu,
     caps: fcu::ExtraSlice,
+    bound_subst: &[(u32, TermId)],
     out: &mut SmallVec<[TermId; 4]>,
 ) {
     if caps.is_empty() {
         return;
     }
-    let words: Vec<u32> = pt.fcu.pool.extra_slice(caps).to_vec();
+    let words = fcu.pool.extra_slice(caps);
     let mut i = 0;
     while i < words.len() {
         match words[i] {
@@ -5131,24 +5270,16 @@ fn collect_copy_rigids_from_capabilities(
                 let subject = TermId(words[i + 1]);
                 let trait_id = fcu::DeclId(words[i + 2]);
                 let arg_len = words[i + 3] as usize;
-                if trait_implies_copy(pt.fcu, trait_id, 0) {
-                    if let semantic_pool::TermData::Bound { index, sort, .. } =
-                        pt.fcu.pool.view(subject)
-                    {
-                        let rigid = pt.fcu.pool.intern_term(
-                            pt.tid,
-                            &semantic_pool::TermKey::Rigid {
-                                decl: fcu::DeclId(
-                                    owner_decl.0.wrapping_mul(1024).wrapping_add(index + 1),
-                                ),
-                                sort,
-                            },
-                        );
-                        if !out.contains(&rigid) {
-                            out.push(rigid);
+                if trait_implies_copy(fcu, trait_id, 0) {
+                    if let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subject) {
+                        if let Some(&(_, resolved)) =
+                            bound_subst.iter().find(|(idx, _)| *idx == index)
+                            && !out.contains(&resolved)
+                        {
+                            out.push(resolved);
                         }
                     } else if matches!(
-                        pt.fcu.pool.view(subject),
+                        fcu.pool.view(subject),
                         semantic_pool::TermData::Rigid { .. }
                     ) && !out.contains(&subject)
                     {
@@ -5198,15 +5329,15 @@ fn trait_implies_linear(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bo
 }
 
 fn collect_linear_rigids_from_capabilities(
-    pt: &mut PerThread<'_>,
-    owner_decl: fcu::DeclId,
+    fcu: &fcu::Fcu,
     caps: fcu::ExtraSlice,
+    bound_subst: &[(u32, TermId)],
     out: &mut SmallVec<[TermId; 4]>,
 ) {
     if caps.is_empty() {
         return;
     }
-    let words: Vec<u32> = pt.fcu.pool.extra_slice(caps).to_vec();
+    let words = fcu.pool.extra_slice(caps);
     let mut i = 0;
     while i < words.len() {
         match words[i] {
@@ -5215,24 +5346,16 @@ fn collect_linear_rigids_from_capabilities(
                 let subject = TermId(words[i + 1]);
                 let trait_id = fcu::DeclId(words[i + 2]);
                 let arg_len = words[i + 3] as usize;
-                if trait_implies_linear(pt.fcu, trait_id, 0) {
-                    if let semantic_pool::TermData::Bound { index, sort, .. } =
-                        pt.fcu.pool.view(subject)
-                    {
-                        let rigid = pt.fcu.pool.intern_term(
-                            pt.tid,
-                            &semantic_pool::TermKey::Rigid {
-                                decl: fcu::DeclId(
-                                    owner_decl.0.wrapping_mul(1024).wrapping_add(index + 1),
-                                ),
-                                sort,
-                            },
-                        );
-                        if !out.contains(&rigid) {
-                            out.push(rigid);
+                if trait_implies_linear(fcu, trait_id, 0) {
+                    if let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subject) {
+                        if let Some(&(_, resolved)) =
+                            bound_subst.iter().find(|(idx, _)| *idx == index)
+                            && !out.contains(&resolved)
+                        {
+                            out.push(resolved);
                         }
                     } else if matches!(
-                        pt.fcu.pool.view(subject),
+                        fcu.pool.view(subject),
                         semantic_pool::TermData::Rigid { .. }
                     ) && !out.contains(&subject)
                     {
