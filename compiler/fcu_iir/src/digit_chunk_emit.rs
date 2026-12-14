@@ -29,7 +29,9 @@ use super::*;
 use crate::mono::RuntimeEnvShapeId;
 
 const MAX_DIGIT_PROBE_STEPS: usize = 512;
+
 const MAX_DIGIT_CALL_DEPTH: usize = 8;
+
 const POW10_8: u64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -858,7 +860,6 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         }
                         DFlow::Bail
                     }
-                    "assume" | "assumes" => DFlow::Normal(DVal::Unit),
                     "wrapping_add" | "add" => {
                         if ivals.len() == 2 {
                             self.eval_int_binop(

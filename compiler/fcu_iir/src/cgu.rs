@@ -113,7 +113,6 @@ pub struct CguPlannerConfig {
     pub target: TargetConfig,
     pub opt_level: OptimizationLevel,
     pub lto_mode: LtoMode,
-    pub emit_assumes: bool,
     /// Split large library modules deterministically at this function count threshold.
     pub max_fns_per_cgu: usize,
     /// Split large library modules deterministically at this IIR instruction threshold.
@@ -130,7 +129,6 @@ impl Default for CguPlannerConfig {
             target: TargetConfig::default(),
             opt_level: OptimizationLevel::O0,
             lto_mode: LtoMode::None,
-            emit_assumes: false,
             max_fns_per_cgu: 250,
             max_ops_per_cgu: 8_192,
             tests_per_shard: 16,
@@ -144,7 +142,6 @@ impl CguPlannerConfig {
             target,
             opt_level: OptimizationLevel::O3,
             lto_mode: LtoMode::ThinLto,
-            emit_assumes: true,
             ..Self::default()
         }
     }
@@ -154,7 +151,6 @@ impl CguPlannerConfig {
             target,
             opt_level: OptimizationLevel::O0,
             lto_mode: LtoMode::None,
-            emit_assumes: false,
             ..Self::default()
         }
     }
@@ -560,7 +556,7 @@ pub fn compute_cgu_cache_key(
     globals_hash: [u8; 32],
 ) -> CguCacheKey {
     let mut h = Sha256::new();
-    h.update(b"FLURRY_CGU_CACHE_KEY_V1");
+    h.update(b"FLURRY_CGU_CACHE_KEY_V2");
     h.update_u32(cfg.compiler_codegen_abi);
     h.update_u32(cfg.llvm_major_version as u32);
     h.update_str(&cfg.target.triple);
@@ -569,7 +565,6 @@ pub fn compute_cgu_cache_key(
     h.update_u32(cfg.target.pointer_bits);
     h.update_u8(cfg.opt_level as u8);
     h.update_u8(cfg.lto_mode as u8);
-    h.update_bool(cfg.emit_assumes);
     h.update_u8(artifact_kind as u8);
     match kind {
         CguKind::LibraryModule { pkg, module, shard } => {

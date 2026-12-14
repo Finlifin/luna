@@ -538,7 +538,6 @@ pub struct CguCacheKeyInput<'a> {
     pub target_attrs: &'a str,
     pub opt_level: OptimizationLevel,
     pub lto_mode: LtoMode,               // None | ThinLto
-    pub emit_assumes: bool,
     /// Sorted list of `(mangled_symbol, IirUnit::content_hash)` defined in this CGU.
     pub defined_units: &'a [([u8; 32], [u8; 32])],
     /// Sorted list of `(mangled_symbol, external_abi_and_behavior_hash)` referenced from other CGUs.

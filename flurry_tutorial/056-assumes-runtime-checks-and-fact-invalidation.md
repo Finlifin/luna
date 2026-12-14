@@ -61,14 +61,9 @@
                                   └───────────────────────────────────────────┘
 ```
 
-仔细看中间那条 **`Unknown`（静态未知）** 路径。这就是为什么 Flurry 的 `assumes` 跟 LLVM 的无条件 `llvm.assume` 完全并非一回事：
-1. **不盲信未知条件**：当 `index` 是外部传进来的未知 `usize` 时，在 debug 构建中 `assumes valid_index(index, n);` 绝不会跳过检查直接盲信，而是会在 `values[index]` 访问之前，老老实实生成一条受检的运行时判定。
-2. **一次检查，终身（当前版本内）受益**：一旦检查通过、控制流走上成功边，编译器立刻把 `index < n` 作为**静态已证事实（Proved Fact）**登记到后续代码中。紧接着下一行的 `values[index]` 看到 `index < n` 已经是 `Proved`，就**不再生成任何冗余的下标检查**。如果后面紧跟着还有 `assumes index < n;` 或者需要 `requires index < n` 的调用，也统统走最左边的 `Proved` 分支，**零开销直接消除**。
+假设 `index` 由调用者传入，编译器还无法证明 `index < n`。执行 `assumes valid_index(index, n);` 时，debug 和 release 都要在访问 `values[index]` 之前检查条件。只有检查通过后，后续代码才能使用 `index < n` 这一事实。
 
-> **🔍 Debug 与 Release 构建下的 `assumes` 运行时检查策略**（详见 `docs/resource-management/contracts-and-verification.md`）：
-> - 无论在 **debug** 还是 **release** 构建中，编译器都会对 `assumes` 执行**完整的静态检查**（要求合法无副作用谓词，并在静态控制流与资源分析中建立事实）；
-> - `assumes` 的**运行时检查仅存在于 debug 构建中**（显式 `--build-mode debug` 或未指定模式时的 `-O0`），在 **release / 优化构建**（`--build-mode release` 或 `-O1`/`-O2`/`-O3`）中会被省略，不生成运行时求值或 trap；
-> - 相对地，`asserts`、`requires`、`ensures` 与 `invariant` 等契约检查**不属于** debug-only `assumes`，不会因 release 构建模式而被省略。
+如果 `index` 和 `n` 都保持原来的值，编译器可以据此消除重复检查。第一次检查若是唯一的证据来源，就必须保留。详见[运行检查规则](../docs/resource-management/contracts-and-verification.md#assumes-与运行检查)。
 
 同样，通过普通的 `if` / `match` 分支判断（分支精化），也能在对应分支内自动建立路径事实。
 
@@ -88,7 +83,7 @@ fn read_at(values: Array<i32, n>, index: usize) -> i32
 where n: usize
 {
     -- 此时 n 已知但 index 静态未知：
-    -- debug 构建下在此处保留一次运行检查；检查通过后，在成功边发布事实 `index < n`。
+    -- 条件静态未知时保留运行检查；检查通过后，在成功边发布事实 `index < n`。
     assumes index < n;
 
     -- 到了这一行，`index < n` 已经是静态 Proved 事实。

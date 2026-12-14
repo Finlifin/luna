@@ -209,6 +209,41 @@ fn emit_llvm_ir(tag: &str, source: &str, opt: OptimizationLevel) -> String {
 }
 
 #[test]
+fn checked_assumes_guard_the_success_path_at_every_optimization_level() {
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+    ] {
+        for (arg, succeeds) in [(7, true), (9, false)] {
+            let src = format!(
+                r#"
+fn guarded(x: i32) -> i32 {{
+    assumes x == 7i32;
+    assumes x == 7i32;
+    0i32
+}}
+pub fn main() -> i32 {{ guarded({arg}i32) }}
+"#
+            );
+            let out = build_and_run("checked_assumes", &src, opt);
+            assert_eq!(
+                out.status.success(),
+                succeeds,
+                "{opt:?}, x={arg}: {:?}",
+                out.status
+            );
+            #[cfg(unix)]
+            if !succeeds {
+                use std::os::unix::process::ExitStatusExt;
+                assert!(out.status.signal().is_some(), "{opt:?}: {:?}", out.status);
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e() {
     // 1. Shift overflow traps at BOTH O0 and O2, and O2 LLVM IR preserves `@llvm.trap`.
     let shift_ovf = r#"
