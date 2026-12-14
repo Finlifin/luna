@@ -7,3 +7,8 @@
 `dfa.minimize()` 通过 Moore 等价类细化折叠不可区分状态，并保留初始行编号 0。DFA 为完全转移表，可用 start、step、accepting、column_count、transition 查询。accepts 匹配整个字符串。当前实现按顺序比较状态集与等价类，适合中小型词法规则。
 
 从仓库根目录运行 `luna test packages/automata --sysroot library`。
+
+## 来源与致谢
+
+- ε-NFA 子集构造法源自 **Michael O. Rabin & Dana Scott**（*Finite Automata and Their Decision Problems*, 1959）；DFA 最小化采用 **Edward F. Moore** 等价类细化算法（*Gedanken-experiments on Sequential Machines*, 1956）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

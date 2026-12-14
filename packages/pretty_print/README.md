@@ -7,3 +7,8 @@
 `sexpr(items)` 以括号包裹参数，折行后各项对齐。用 `quoted(value)` 转义字符串中的双引号、反斜杠、制表符和换行符。
 
 从仓库根目录运行 `luna test packages/pretty_print --sysroot library`。
+
+## 来源与致谢
+
+- 分组宽度感知排版算法基于 **Philip Wadler**（*A Prettier Printer*, 1998）与 **Christian Lindig**（*Strictly Pretty*, 2000）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

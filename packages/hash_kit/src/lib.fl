@@ -1,6 +1,14 @@
 {-
     Fast non-cryptographic hashing and checksums for Flurry:
     xxHash64, FNV-1a 64, Murmur3-32, compile-time table CRC32 IEEE / CRC32C, and Adler-32.
+
+    Origin & References:
+    - xxHash64: Yann Collet (`Cyan4973/xxHash`, BSD-2-Clause).
+    - FNV-1a: Glenn Fowler, Landon Curt Noll & Kiem-Phong Vo (public domain).
+    - MurmurHash3-32: Austin Appleby (public domain).
+    - CRC32 IEEE / Castagnoli (G. Castagnoli et al., 1993) with Slice-by-8
+      (M. E. Kounavis & F. L. Berry, 2005); Adler-32 (Mark Adler, RFC 1950).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use adler.{Adler32, adler32, adler32_str}
 pub use crc32.{Crc32, Crc32Variant, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str}

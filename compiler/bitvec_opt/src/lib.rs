@@ -1,6 +1,13 @@
 //! Standalone BitVec algebra lowering, algebraic rewrite, bit-blasting SAT
 //! verification, and target-aware CEGIS superoptimization crate.
 //!
+//! Algorithmic foundations:
+//! - Tseitin CNF transformation (G. Tseitin, 1968) and CDCL SAT solving
+//!   (J. Marques-Silva & K. Sakallah, GRASP 1996; M. Moskewicz et al., Chaff 2001).
+//! - Counterexample-Guided Inductive Synthesis (CEGIS) and loop-free bitvector
+//!   synthesis (A. Solar-Lezama, 2008; S. Gulwani et al., PLDI 2011;
+//!   R. Sasnauskas et al., Souper 2017).
+//!
 //! Strictly implements the compiler & synthesis architecture specified in
 //! `docs/program-synthesis/bitvec-algebra.md`:
 //! - [`ir`]: Pure finite-DAG BitVec IR, arbitrary-width [`BitValue`](ir::BitValue),

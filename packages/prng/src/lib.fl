@@ -1,6 +1,14 @@
 {-
     Modern statistical and cryptographic PRNGs, unbiased distributions,
     and injectable `Random` algebraic effect for Flurry.
+
+    Origin & References:
+    - PCG32: Melissa E. O'Neill (2014; upstream: Apache-2.0 OR MIT).
+    - Xoshiro256++: David Blackman & Sebastiano Vigna (2018; upstream: CC0-1.0).
+    - SplitMix64: Guy L. Steele Jr., Doug Lea & Christine H. Flood (OOPSLA 2014).
+    - ChaCha20-DRBG: Daniel J. Bernstein; bounded ints: Daniel Lemire (ACM TOMACS
+      2019); Box-Muller (1958); Fisher-Yates / Durstenfeld (1964).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use chacha_drbg.ChaCha20Drbg;
 pub use distributions.{

@@ -7,3 +7,8 @@
 `status()` 描述最近一次运算的无效、除零、上下溢和不精确标志。支持渐进下溢，舍入后判定微小。零保留符号，NaN 编码统一为带符号的规范静默 NaN，不保留载荷或信令状态。这里提供二进制常量运算，未实现十进制浮点格式或超越函数。
 
 从仓库根目录运行 `luna test packages/apfloat --sysroot library`。
+
+## 来源与致谢
+
+- 二进制浮点格式与正确舍入规则遵循 **IEEE 754-2019**；编译期任意精度浮点常量的抽象受 **LLVM `APFloat`**（The LLVM Project，上游协议 `Apache-2.0 WITH LLVM-exception`）启发，本包为基于精确整数算术的独立 Flurry 实现。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

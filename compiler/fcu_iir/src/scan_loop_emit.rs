@@ -1,6 +1,13 @@
 //! Mechanical SIMD first-event byte-scan and bounded-history automaton block-validation
 //! synthesis during `IirToLlvmEmitter` lowering.
 //!
+//! Algorithmic foundations:
+//! - Vectorized nibble-lookup classification (`pshufb`) and SIMD UTF-8 / structural
+//!   byte scanning informed by Geoff Langdale & Daniel Lemire (`simdjson`, VLDB 2019;
+//!   upstream license: Apache-2.0 OR MIT), John Keiser & Daniel Lemire (*Validating
+//!   UTF-8 in Less Than One Instruction Per Byte*, SPE 2021), and Wojciech Muła &
+//!   Daniel Lemire (2018).
+//!
 //! Implements Proposal 0007 §6.3 with strictly general, name-independent IR analysis:
 //! 1. **Cursor & invariant recognition**: identifies monotonic read-only byte-cursor loops
 //!    in either pointer-cursor (`end.byte_diff(p) > 0` / `p < end`) or index-cursor

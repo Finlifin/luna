@@ -2,6 +2,12 @@
     `lang.flurry.packages.bitset` — High-performance dynamic 64-bit word-packed
     BitSet, SIMD word-parallel algebra, hardware popcount/ctz/clz scans,
     succinct rank/select, BitVec bit-field interop, and run-length compressed RunBitmap.
+
+    Origin & References:
+    - Word-level bitset rank/select and run-length compressed `RunBitmap`
+      (run-container design inspired by Roaring Bitmaps: Daniel Lemire et al.,
+      SPE 2016; CRoaring upstream license: Apache-2.0).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use bit_set;
 use bit_types;

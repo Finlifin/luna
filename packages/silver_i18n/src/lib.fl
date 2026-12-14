@@ -7,6 +7,11 @@
     - Zero-niche `OptionCase` `MessageKey` and precompiled `MessageCatalog`
     - Pseudolocalization engine for detecting truncation/overflow bugs
     - `^attrs.effects.direct_passing` `#locale_ctx` effect & `with_pseudolocale`
+
+    Origin & References:
+    - BCP-47 language tags (IETF RFC 5646, A. Phillips & M. Davis) and Unicode
+      CLDR plural categories (Unicode Consortium, Unicode-3.0).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod catalog;
 pub mod context;

@@ -1,6 +1,12 @@
 {-
     `silver_raster` — Independent 2D analytic SDF, perceptual OKLCH/HDR color,
     and reference linear-light rasterization package for Silver GUI.
+
+    Origin & References:
+    - Oklab / Oklch perceptual color space by Björn Ottosson (2020, MIT /
+      public domain); analytic 2D SDF primitives informed by Inigo Quilez (MIT);
+      Porter-Duff alpha compositing (T. Porter & T. Duff, SIGGRAPH 1984).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod color;
 pub mod rasterizer;

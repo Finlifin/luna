@@ -1,6 +1,10 @@
 //! FCU-native Proposition Type Checker (`fcu_ptc`) operating directly on `semantic_pool::TermId`,
 //! `semantic_pool::TypeRef`, and `fcu::Fcu` (replacing legacy `compiler/ptc` with zero `nir`).
 //!
+//! Algorithmic foundations:
+//! - Congruence closure / E-graph equivalence (P. J. Downey, R. Sethi & R. E. Tarjan, JACM 1980)
+//!   and cooperating decision-procedure combination (G. Nelson & D. C. Oppen, ACM TOPLAS 1979).
+//!
 //! Strictly obeys `AGENTS.md` §5:
 //! - Handles ONLY type propositions (program state, memory, and resource specs belong to `fcu_verify`).
 //! - `NormalForm` heads NEVER unfold (`Identity<u32> != u32`).

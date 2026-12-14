@@ -13,3 +13,8 @@ let steps = solution.solve(cfg.ref, dataflow.Direction.forward,
 ```
 
 在仓库根目录运行 `luna test packages/dataflow --sysroot library`。
+
+## 来源与致谢
+
+- 迭代单调数据流格框架基于 **Gary A. Kildall**（*A Unified Approach to Global Program Optimization*, POPL 1973）与 **John B. Kam & Jeffrey D. Ullman**（1977）的经典工作列表不动点算法。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

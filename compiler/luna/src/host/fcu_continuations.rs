@@ -1,5 +1,10 @@
 //! Self-contained FCU pooled-stack delimited continuation runtime (Stage 5C-1B).
 //!
+//! Design & literature foundations:
+//! - Algebraic effect handlers (G. Plotkin & M. Pretnar, ESOP 2009), generalized
+//!   evidence passing (N. Xie & D. Leijen, ICFP 2020 / ICFP 2021; Koka, Apache-2.0),
+//!   and multi-prompt pooled-stack delimited control (D. Leijen, `libmprompt`, MIT).
+//!
 //! Emits the entire continuation runtime support module directly via [`fcu_iir::LlvmBuilderSink`]
 //! / [`super::llvm_capi_builder::LlvmCapiBuilderSink`] (LLVM 21 C-API) into a dedicated,
 //! content-addressed, cached `.flobj` CGU (`flurry_cont_rt`) with:

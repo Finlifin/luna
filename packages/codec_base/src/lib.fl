@@ -6,6 +6,11 @@
     - Percent / URL encoding (RFC 3986 unreserved set + strict `%XX` decoding)
     - LEB128 / Varint (`u64`), ZigZag (`i64`), and signed LEB128 (`i64`)
     - Tier 2 `encoding.WireEncode` protocol bindings & `encoding.CodecErr` reuse
+
+    Origin & References:
+    - RFC 4648 Base64/Base32/Base16 (S. Josefsson, 2006), Douglas Crockford
+      Base32, RFC 3986 Percent-Encoding (T. Berners-Lee et al.), DWARF LEB128,
+      and Google Protocol Buffers ZigZag encoding. See `THIRD_PARTY_NOTICES.md`.
 -}
 
 pub use base64.{

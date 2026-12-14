@@ -3,6 +3,12 @@ use asm.x86.X86;
 {-
     SwissTable 16-byte SIMD control-byte group operations for `std.collections.HashMap`.
 
+    Algorithm & design attribution:
+    - Clean-room Flurry implementation of the SwissTable open-addressing control-byte
+      probing scheme designed by Matt Kulukundis and Google Abseil (CppCon 2017;
+      upstream Abseil license: Apache-2.0) and popularized in Rust by `hashbrown`
+      (Amanieu d'Antras et al.; upstream license: MIT OR Apache-2.0).
+
     Control byte encoding (1 byte per bucket, mirrored for final 16 wrap-around bytes):
     - `0x00..0x7F` (high bit 0): FULL slot storing 7-bit hash fingerprint `h2(hash)`
     - `0x80` (`CTRL_EMPTY`):     EMPTY slot (terminates probe sequence)

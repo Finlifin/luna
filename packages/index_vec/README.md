@@ -57,3 +57,8 @@ At the bootstrap baseline Luna's generic `for id in range` loop
 can lower an index to a machine integer, and the generic `foreach` adapter
 can leave a field type unresolved. The push and step protocols above are
 covered by native tests.
+
+## Attribution & References
+
+- Typed dense index vector and secondary table design inspired by **`rustc_index::IndexVec`** (The Rust Project Developers; upstream license: `MIT OR Apache-2.0`). Written from scratch in Flurry.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

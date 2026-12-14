@@ -2,6 +2,10 @@
     `lang.flurry.packages.csv_kit` — SIMD-Accelerated RFC 4180 CSV/TSV
     Streaming Effect Parser, Owned Arena-Backed `CsvTable`, Minimal-Quoting
     `CsvWriter`, and Tier 2 `serialization` Protocol Implementation.
+
+    Origin & References:
+    - RFC 4180 CSV specification (Y. Shafranovich, 2005).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use tests;
 

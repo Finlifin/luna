@@ -7,3 +7,8 @@
 `to_string` 和 `slice` 返回拥有型字符串。历史节点与文本在池中保留至 `compact()` 或对象析构，长期编辑时可定期压实。常规方法支持自定义分配器。
 
 从仓库根目录运行 `luna test packages/rope --sysroot library`。
+
+## 来源与致谢
+
+- 持久化绳索文本结构基于 **Hans-J. Boehm, Russ Atkinson & Michael Plass**（*Ropes: an Alternative to Strings*, SPE 1995）与 **Georgy Adelson-Velsky & Evgenii Landis**（AVL 平衡树，1962）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

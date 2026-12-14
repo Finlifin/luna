@@ -1,3 +1,12 @@
+{-
+    Origin & References:
+    - Jeaiii integer formatting: James Anhalt (`jeaiii/itoa`, MIT License).
+    - Schubfach shortest-round-trip f64 formatting: Raffaello Giulietti (2020,
+      Apache-2.0 / GPL-2.0-with-classpath-exception).
+    - Eisel-Lemire fast f64 parsing & SWAR decimal scanning: Michael Eisel,
+      Nigel Tao & Daniel Lemire (SPE 2021; `fast_float`, Apache-2.0 OR MIT).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
+-}
 use attrs.compilation.{cold, inline_always}
 use meta;
 use tests;

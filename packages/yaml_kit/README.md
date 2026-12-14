@@ -58,3 +58,8 @@ let out = to_yaml_string(cfg.ref)!;
 
 - YAML 1.1 legacy implicit tags (`yes`/`no`/`on`/`off` booleans, sexagesimal numbers, leading-zero octal `010`) are intentionally excluded in favor of strict YAML 1.2 Core Schema.
 - Custom application-defined `!tag` resolvers and complex non-scalar mapping keys (`? [a, b] : c`) are out of scope for v0.1.
+
+## Attribution & References
+
+- Implements the **YAML 1.2.2 Core Schema Specification** by Oren Ben-Kiki, Clark Evans, and Ingy döt Net (<https://yaml.org/spec/1.2.2/>) in clean-room Flurry.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

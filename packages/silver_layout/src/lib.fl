@@ -1,5 +1,9 @@
 {-
     `silver_layout` — Independent layout & 2D geometry package for Silver GUI.
+
+    Origin & References:
+    - Implements constraint models based on W3C CSS Flexible Box Layout and
+      W3C CSS Grid Layout specifications. See `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod geometry;
 pub mod scene;

@@ -1,6 +1,11 @@
 {-
     `silver_draw` — Independent scene drawing, Track-1 spring animation, and
     Vulkan-first / WGPU-fallback dual-backend render package for Silver GUI.
+
+    Origin & References:
+    - Bridges Khronos Vulkan 1.3 (`vk_kit`, Apache-2.0 OR MIT headers) and W3C
+      WebGPU (`wgpu_kit`) with analytic SDF & Oklch color (`silver_raster`).
+    - See `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod backend;
 pub mod primitives;

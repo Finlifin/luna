@@ -1,5 +1,11 @@
 {-
     `vk_kit`: Modern Vulkan 1.3+ C-ABI bindings & dynamic loader for Flurry.
+
+    Origin & License Notice:
+    - C-ABI structures, enumerations, and dynamic `libvulkan` bindings match
+      the Khronos Vulkan 1.3+ Specification / Vulkan-Headers (The Khronos Group
+      Inc.; upstream headers license: Apache-2.0 OR MIT).
+    - Clean-room Flurry bindings; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod loader;
 pub mod structs;

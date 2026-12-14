@@ -9,3 +9,8 @@ runner 接受实现 testing.Arbitrary、testing.Shrink 和 Clone 的类型。默
 请优先用 config(...) 构造 testing.PropertyConfig，或写全字段。当前编译器对跨包结构体的部分省略字段初始化有偏差。
 
 从仓库根目录运行 `luna test packages/property_test --sysroot library`。
+
+## 来源与致谢
+
+- 确定性属性测试与反例收缩模型源自 **Koen Claessen & John Hughes**（*QuickCheck*, ICFP 2000）与 **David R. MacIver**（Hypothesis，上游协议 `MPL-2.0`）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

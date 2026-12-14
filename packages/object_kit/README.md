@@ -33,3 +33,8 @@ read Clang-generated objects for Linux, Windows and Darwin and resolve the
 external call from `total` to `adjust`. Regenerate the portable hexadecimal
 fixtures with `python3 -B packages/object_kit/tests/fixtures.py` and then
 `luna fmt packages/object_kit`. The generator normalizes the COFF timestamp.
+
+## Attribution & References
+
+- Clean-room Flurry readers for the public **ELF64** (Tool Interface Standard), **PE/COFF** (Microsoft), and **64-bit Mach-O** (Apple) relocatable object file specifications.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

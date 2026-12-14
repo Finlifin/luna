@@ -2,6 +2,11 @@
     `lang.flurry.packages.small_vec` — Stack-first small-buffer-optimized
     vector (`SmallVec<T, N>`) with overlapping inline/heap storage,
     runtime-dependent allocator support, and zero-`AllocErr` default delivery.
+
+    Origin & References:
+    - Small-buffer-optimized vector design popularized by LLVM `SmallVector`
+      (Apache-2.0 WITH LLVM-exception) and Servo `smallvec` (MIT OR Apache-2.0).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use small_vec.SmallVec;
 pub use traits.SmallVecIter;

@@ -1,6 +1,11 @@
 {-
     `silver_text` — Independent typography, SFNT parsing, glyph atlas,
     6-stage BiDi/Kinsoku shaping, and viewport Rope buffer package.
+
+    Origin & References:
+    - SFNT / OpenType font tables (Microsoft / Apple), Unicode BiDi (UAX #9),
+      JIS X 4051 / W3C JLREQ Kinsoku line breaking, and shelf rectangle packing
+      (Jukka Jylänki, 2010). See `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod atlas;
 pub mod pipeline;

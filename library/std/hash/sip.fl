@@ -2,6 +2,11 @@
     High-throughput runtime SipHash-1-3 streaming hasher (`DefaultHasher`) and
     hash builder (`RandomState`) for `std.collections.HashMap` / `HashSet`.
 
+    Origin:
+    - Implements SipHash-1-3 by Jean-Philippe Aumasson and Daniel J. Bernstein
+      ("SipHash: a fast short-input PRF", INDOCRYPT 2012; reference
+      implementation released under CC0-1.0).
+
     Uses hardware `rotate_left<u64>` / `bit_xor<u64>`, direct 8-byte unaligned
     `u64` word absorption for `write` and `write_str`, and specialized integer
     writers (`write_u16`, `write_u32`, `write_u64`, `write_u128`, `write_usize`)

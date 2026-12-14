@@ -6,6 +6,12 @@
     module can use `Simd<T, N>`, `Mask<N>`, `NativeSimd<T>`, `NativeMask<T>`,
     `std.simd.bytes`, `std.simd.swar`, and `std.simd.x86` without an extra
     package dependency.
+
+    Origin & References:
+    - SIMD byte classification, JSON escape scanning, and UTF-8 validation
+      kernels informed by Geoff Langdale, John Keiser & Daniel Lemire (`simdjson`,
+      VLDB 2019 / SPE 2021; upstream license: Apache-2.0 OR MIT).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use tests;
 

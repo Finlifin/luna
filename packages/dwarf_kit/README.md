@@ -31,3 +31,8 @@ llvm-objcopy --add-section .debug_abbrev=target/abbrev.bin \
 llvm-dwarfdump --verify target/debug.o
 llvm-dwarfdump --debug-line --debug-info target/debug.o
 ```
+
+## Attribution & References
+
+- Implements **DWARF Debugging Information Format Version 4** (DWARF32 compilation units, abbreviations, and line number programs; DWARF Debugging Information Format Committee, 2010) in clean-room Flurry.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

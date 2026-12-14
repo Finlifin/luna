@@ -2,6 +2,10 @@
     `lang.flurry.packages.toml_cfg` — SIMD-Accelerated TOML v1.0 Parser, Arena
     DOM, Typed Path Queries, Layered Configuration Merge, and Tier 2 `config`
     Protocol & Effect Handler Integration.
+
+    Origin & References:
+    - Implements the TOML v1.0.0 specification by Tom Preston-Werner & TOML
+      contributors (https://toml.io/en/v1.0.0, MIT). See `THIRD_PARTY_NOTICES.md`.
 -}
 use dom_tests;
 use tests;

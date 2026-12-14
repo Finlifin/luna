@@ -1,3 +1,10 @@
+{-
+    Origin & References:
+    - Thompson NFA construction: Ken Thompson (CACM 1968).
+    - PikeVM execution & linear-time capture matching: Rob Pike & Russ Cox
+      ("Regular Expression Matching: the Virtual Machine Approach", 2009).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
+-}
 use boundaries;
 use charset;
 use compiler;

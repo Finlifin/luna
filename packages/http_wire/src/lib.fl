@@ -2,6 +2,11 @@
     `http_wire` — SOTA zero-copy RFC 3986 URI parser & percent codec, HTTP/1.1
     request/response parser & CRLF-safe serializer, and RFC 9112 §7.1 streaming
     chunked transfer-encoding codec built atop `lang.flurry.wire`.
+
+    Origin & References:
+    - RFC 3986 URI (T. Berners-Lee et al.), RFC 9110 HTTP Semantics & RFC 9112
+      HTTP/1.1 / Chunked Transfer-Encoding (R. Fielding et al.).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 
 pub use uri.{

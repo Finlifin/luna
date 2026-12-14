@@ -15,3 +15,8 @@ let read = plan.read(id, 2usize)!;
 ```
 
 在仓库根目录运行 `luna test packages/regalloc --sysroot library`。
+
+## 来源与致谢
+
+- 线性扫描寄存器分配算法基于 **Massimiliano Poletto & Vivek Sarkar**（*Linear Scan Register Allocation*, ACM TOPLAS 1999）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

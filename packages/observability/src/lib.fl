@@ -2,6 +2,10 @@
     `observability` — SOTA algebraic-effect structured logger (SIMD-escaped
     JSON Lines & logfmt), nested distributed span tracer, and
     Counter/Gauge/Histogram Prometheus exporter built atop `lang.flurry.telemetry`.
+
+    Origin & References:
+    - Prometheus Text Exposition Format 0.0.4 (Prometheus Authors, Apache-2.0)
+      and logfmt structured logging (Brandur Leach). See `THIRD_PARTY_NOTICES.md`.
 -}
 
 use encode;

@@ -3,6 +3,10 @@
     Arbitrary-Precision BigInt, Exact Rational, Complex, Radix-2 Cooley-Tukey
     FFT/IFFT, and Descriptive Statistics built atop `lang.flurry.numerics` and
     `lang.flurry.packages.simd`.
+
+    Origin & References:
+    - Radix-2 FFT: James W. Cooley & John W. Tukey (1965); LU partial pivoting
+      and Knuth multi-word arithmetic (via `num_big`). See `THIRD_PARTY_NOTICES.md`.
 -}
 use tests;
 

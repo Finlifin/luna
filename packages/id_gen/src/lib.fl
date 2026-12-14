@@ -2,6 +2,11 @@
     Distributed unique identifiers for Flurry:
     RFC 9562 UUID v4 & v7, Crockford Base32 ULID & MonotonicUlid,
     and configurable 64-bit Snowflake generator.
+
+    Origin & References:
+    - UUID v4/v7: IETF RFC 9562 (K. Davis, B. Peabody & P. Leach, 2024).
+    - ULID: Alizain Feerasta (`ulid/spec`, MIT) with Douglas Crockford Base32.
+    - Snowflake 64-bit IDs: Twitter Engineering (2010). See `THIRD_PARTY_NOTICES.md`.
 -}
 pub use errors.IdErr;
 pub use snowflake_impl.{

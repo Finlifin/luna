@@ -1,5 +1,11 @@
 {-
     `lang.flurry.packages.btree` — Cache-friendly configurable-order B-Tree Map and Set.
+
+    Origin & References:
+    - B-Tree data structure: Rudolf Bayer & Edward M. McCreight (1972);
+      cache-oriented node layout inspired by Rust `alloc::collections::BTreeMap`
+      (The Rust Project Developers; upstream license: MIT OR Apache-2.0).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use btree_map;
 use btree_set;

@@ -2,6 +2,11 @@
     `lang.flurry.packages.thin_vec` — Single-pointer-width (8-byte) growable
     vector (`ThinVec<T>`) with inline `{len, cap}` header, shared static
     zero-allocation sentinel, and runtime-dependent allocator support.
+
+    Origin & References:
+    - Single-pointer-width header-and-sentinel vector design popularized by
+      Mozilla `thin-vec` (Alexis Beingessner / Mozilla; MIT OR Apache-2.0).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use thin_vec.ThinVec;
 pub use traits.ThinVecIter;

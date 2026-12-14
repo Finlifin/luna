@@ -1,3 +1,8 @@
+{-
+    Origin & References:
+    - Semantic Versioning 2.0.0 specification by Tom Preston-Werner
+      (https://semver.org/, CC-BY-3.0). See `THIRD_PARTY_NOTICES.md`.
+-}
 use comparator;
 use errors;
 use req;

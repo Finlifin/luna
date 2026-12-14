@@ -1,7 +1,13 @@
 {-
-    SOTA ultra-fast non-cryptographic hasher (`RapidHasher` / `FastHasher` /
+    Ultra-fast non-cryptographic hasher (`RapidHasher` / `FastHasher` /
     `WyHasher`) based on 128-bit `mum(a, b) = lo(a*b) ^ hi(a*b)` mixing and
-    3-lane 48-byte parallel stripe processing (RapidHash / WyHash design).
+    3-lane 48-byte parallel stripe processing.
+
+    Origin & license attribution:
+    - Mixing construction and published odd secret constants (`SECRET0..`)
+      follow `rapidhash` by Nicolas De Carli (https://github.com/Nicoshev/rapidhash,
+      MIT License) and `wyhash` by Wang Yi (https://github.com/wangyi-fudan/wyhash,
+      Unlicense). Written in clean-room Flurry; see `THIRD_PARTY_NOTICES.md`.
 
     - Sub-2 ns latency for scalar integer keys (`u64`, `usize`, `u32`).
     - 15+ GB/s throughput on bulk byte/string slices via 3-way ILP unrolled

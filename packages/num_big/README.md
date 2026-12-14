@@ -9,3 +9,8 @@
 从仓库根目录运行 `luna test packages/num_big --sysroot library`。
 
 固定宽度 Rational 的 try_add、try_sub、try_mul 和 try_div 先用受检的 i128 运算，必要时切换到 BigRational 计算精确中间值。只有约分后的分子或正分母无法用 i128 表达时才报告 Overflow。负分子可以取 i128.MIN，取反与绝对值在此边界请用 try_neg 和 try_abs。
+
+## 来源与致谢
+
+- 多精度无符号/有符号大整数与有理数基元遵循 **Donald E. Knuth**（*The Art of Computer Programming, Vol. 2: Seminumerical Algorithms*）中的经典多字算术算法。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

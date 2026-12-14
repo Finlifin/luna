@@ -7,3 +7,8 @@
 `Fixtures<>.load(directory)` 加载目录顶层匹配 .snap 后缀的普通文件，按 UTF-8 文件名字节排序。suffix 和 max_files 可设，默认最多 1024 个文件。`compare(name, actual)` 按文件名比较，`changes(other.ref)` 列出删除、增加和变化的文件下标。快照和夹具仅读取磁盘，不改写预期文件。目录遍历依赖 std.fs 的平台支持。
 
 从仓库根目录运行 `luna test packages/snapshot_test --sysroot library`。
+
+## 来源与致谢
+
+- 黄金快照与目录夹具比对工作流受 Armin Ronacher 的 **`insta`**（上游协议 `Apache-2.0`）启发，本包为独立 Flurry 实现。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

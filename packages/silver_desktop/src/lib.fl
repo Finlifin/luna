@@ -5,6 +5,11 @@
       and 2-phase hardware VRAM atlas blitting (`begin_frame`/`fill_rect`/`blit_atlas`/`end_frame`)
     - Typed `DesktopKey`, `KeyMod`, `DesktopEvent`, HiDPI scaling, Wayland/X11 clipboard
     - Affine RAII `Drop` cleans up textures, renderer, window, and SDL subsystem
+
+    Origin & License Notice:
+    - Dynamically loads `libSDL2-2.0.so.0` (Simple DirectMedia Layer 2 by
+      Sam Lantinga & contributors; upstream runtime library license: Zlib).
+    - Clean-room Flurry FFI bindings; see `THIRD_PARTY_NOTICES.md`.
 -}
 use std.collections.Vec;
 use std.ffi.c.DynamicLink;

@@ -155,6 +155,8 @@ Flurry 与 `luna` 处于活跃开发阶段，当前主线已打通完整的端�
 
 ---
 
-## 许可证
+## 许可证与致谢
 
 本项目采用 **Mozilla Public License Version 2.0 (MPL-2.0)** 许可，详见 [LICENSE](LICENSE)。
+
+关于编译器、标准库与基础设施包中涉及的第三方依赖、外部规范/ABI 绑定、衍生数据表以及公开算法与论文来源，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

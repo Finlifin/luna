@@ -1,4 +1,8 @@
 //! Mode 2 PEG grammar AST, static left-recursion validator, and packrat memoizing interpreter.
+//!
+//! Based on Parsing Expression Grammars and linear-time packrat parsing by
+//! Bryan Ford (*Parsing Expression Grammars: A Recognition-Based Syntactic Foundation*,
+//! POPL 2004).
 use crate::ast_input::{
     ParsedSyntaxTree, build_parser_input, fragment_kind_for, snapshot_ast_subtree,
 };

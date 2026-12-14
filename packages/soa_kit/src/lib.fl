@@ -9,6 +9,11 @@
        Dedicated arbitrary-arity Tuple SoA container storing each tuple slot in
        its own contiguous column array with positional `comptime index: usize`
        column access (`col(0)`, `col_get(1, row)`, `col_set(1, row, val)`).
+
+    Origin & References:
+    - Struct-of-Arrays container ergonomics inspired by Data-Oriented Design
+      and Zig `std.MultiArrayList` (Andrew Kelley & Zig contributors; MIT).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use bench.{HotColdRow, LocalityBenchResult, benchmark_aos_vs_soa}
 pub use record.{SoaRecord, by_fields}

@@ -18,3 +18,8 @@ let order = cfg.reverse_postorder(a)!;
 ```
 
 在仓库根目录运行 `luna test packages/graph_kit --sysroot library`。
+
+## 来源与致谢
+
+- 强连通分量采用 **S. Rao Kosaraju**（1978）/ **Micha Sharir**（1981）两遍 DFS 算法；拓扑排序采用 **Arthur B. Kahn**（1962）算法；支配树与支配边界采用 **Keith D. Cooper, Timothy J. Harvey & Ken Kennedy** 迭代支配算法（*A Simple, Fast Dominance Algorithm*, 2001）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

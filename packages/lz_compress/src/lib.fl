@@ -6,6 +6,11 @@
     - PackBits RLE byte-stream codec with SWAR splat fill & bulk literal copy
     - Delta + Branchless ZigZag + LEB128 Varint integer frame codec
     - Tier 2 `compression.{Compress, Decompress, BoundedCompress}` protocol bindings
+
+    Origin & References:
+    - LZ4 Block format: Yann Collet (`lz4/lz4`, BSD-2-Clause specification).
+    - LZSS: James A. Storer & Thomas G. Szymanski (JACM 1982); Apple PackBits RLE.
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use raw_ops;
 use tests;

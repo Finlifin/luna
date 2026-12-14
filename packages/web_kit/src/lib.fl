@@ -1,6 +1,11 @@
 {-
     `web_kit`: Zero-allocation high-concurrency Flurry Web framework built on
     `uring_rt`, `http_wire`, and `json_kit_neo`.
+
+    Origin & References:
+    - Compressed Radix / PATRICIA prefix tree routing (Donald R. Morrison,
+      JACM 1968) and WHATWG Server-Sent Events (SSE) over HTTP/1.1.
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod middleware;
 pub mod router;

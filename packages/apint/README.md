@@ -7,3 +7,8 @@
 `shift(.left, count)` 检查丢失的高位，右移可选 logical_right 与 arithmetic_right。移位量不取模，大于等于位宽时所有位均为补入位。右移不报告算术溢出。`truncate` 只能缩窄，`widen(width, .signed = true)` 符号扩展，默认零扩展。常规入口根据分配器消去 AllocErr。
 
 从仓库根目录运行 `luna test packages/apint --sysroot library`。
+
+## 来源与致谢
+
+- 任意位宽二进制补码常量抽象受 **LLVM `APInt`**（The LLVM Project，上游协议 `Apache-2.0 WITH LLVM-exception`）启发，本包为独立 Flurry 实现。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

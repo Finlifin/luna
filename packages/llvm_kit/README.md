@@ -48,3 +48,8 @@ The C caller checks positive and negative arguments. The rejection fixture
 `luna check packages/llvm_kit/tests/escape_context --sysroot library`
 should report E7306 twice, once for a module escaping a local context and
 once for an instruction escaping a local module despite a live context.
+
+## Attribution & References
+
+- Dynamically binds to the **LLVM-C API** (`libLLVM`) from **The LLVM Project** (<https://llvm.org/>). LLVM is licensed under **`Apache-2.0 WITH LLVM-exception`**; `llvm_kit` itself is a clean-room Flurry wrapper under this repository's MPL-2.0 license and loads the user's system `libLLVM` at runtime.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

@@ -1,6 +1,12 @@
 {-
     `lang.flurry.packages.bloom_filter` — Kirsch-Mitzenmacher enhanced double-hashing
     Bloom Filter (built on `bitset`) and 64-bit HyperLogLog++ cardinality estimator.
+
+    Origin & References:
+    - Bloom Filter (Burton H. Bloom, 1970) with Kirsch-Mitzenmacher enhanced
+      double hashing (Adam Kirsch & Michael Mitzenmacher, ESA 2006 / RSA 2008).
+    - HyperLogLog++ (Philippe Flajolet et al., 2007; Stefan Heule, Marc Nunkesser
+      & Alexander Hall, EDBT 2013). See `THIRD_PARTY_NOTICES.md`.
 -}
 use bloom;
 use hashing;

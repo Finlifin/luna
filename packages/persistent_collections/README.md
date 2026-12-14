@@ -14,3 +14,8 @@ let shared = a.shares_page(b.ref, 1usize);
 ```
 
 在仓库根目录运行 `luna test packages/persistent_collections --sysroot library`。
+
+## 来源与致谢
+
+- 路径复制与结构共享持久化容器模型源自 **Chris Okasaki**（*Purely Functional Data Structures*, 1998）与 **Rich Hickey**（Clojure 持久化树/向量设计）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

@@ -32,3 +32,8 @@ nm -s target/libweighted.a
 clang packages/llvm_kit/examples/emit/caller.c target/libweighted.a -o target/ar-test
 ./target/ar-test
 ```
+
+## Attribution & References
+
+- Implements the **GNU `ar` / System V archive format** and 32-bit big-endian symbol index specification (GNU Binutils) in clean-room Flurry.
+- See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for repository-wide attributions and license notices.

@@ -1,6 +1,11 @@
 {-
     `lang.flurry.packages.slot_map` — Generational ABA-safe SlotMap,
     ECS-grade dense SecondaryMap, and AsCell memory views.
+
+    Origin & References:
+    - Generational slot-map and dense secondary-map design popularized by
+      Sean Middleditch and Orson Peters (`orlp/slotmap`; upstream license: Zlib).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use key;
 use secondary_map;

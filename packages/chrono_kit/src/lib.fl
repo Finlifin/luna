@@ -2,6 +2,12 @@
     `chrono_kit` — SOTA Howard Hinnant Gregorian calendar, ISO-8601 week dates,
     strict RFC 3339 / ISO-8601 zero-allocation parser & LUT formatter, and fixed
     timezone arithmetic built atop `lang.flurry.datetime`.
+
+    Origin & References:
+    - O(1) proleptic Gregorian calendar algorithms (`civil_from_days` /
+      `days_from_civil`) by Howard Hinnant (2013, public domain).
+    - RFC 3339 (G. Klyne & C. Newman, 2002) and ISO 8601 week dates.
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 
 use calendar;

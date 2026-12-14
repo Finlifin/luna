@@ -1,3 +1,10 @@
+{-
+    Origin & References:
+    - Minimal edit script: Eugene W. Myers, "An O(ND) Difference Algorithm and
+      Its Variations" (Algorithmica, 1986).
+    - String distances: Vladimir Levenshtein (1965), Frederick Damerau (1964),
+      Matthew Jaro (1989), and William Winkler (1990). See `THIRD_PARTY_NOTICES.md`.
+-}
 use boundaries;
 use errors;
 use lines;

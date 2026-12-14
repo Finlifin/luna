@@ -2,6 +2,13 @@
     Cryptographic digests, MACs, and KDFs for Flurry:
     SHA-256, SHA-512, BLAKE3 (full Merkle tree + XOF), HMAC-SHA256, HKDF-SHA256,
     constant-time comparison, and hex encoding/decoding.
+
+    Origin & References:
+    - SHA-256 & SHA-512: NIST FIPS 180-4.
+    - BLAKE3 (+ XOF): Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves &
+      Zooko Wilcox-O'Hearn (2020; upstream reference: CC0-1.0 OR Apache-2.0).
+    - HMAC (RFC 2104) & HKDF (RFC 5869) by Hugo Krawczyk et al.
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use blake3_impl.{
     BLAKE3_BLOCK_LEN,

@@ -1,5 +1,9 @@
 //! Maranget-style runtime pattern-matching decision-DAG compiler and reference evaluator.
 //!
+//! Algorithm attribution:
+//! - Based on Luc Maranget, *"Compiling Pattern Matching to Good Decision Trees"*
+//!   (ML Workshop 2008) and *"Warnings for Pattern Matching"* (JFP 2007).
+//!
 //! Implements Flurry pattern matrix compilation (`if ... is do` / `match` / `while ... is do`),
 //! structural hash-consing for `Or`-patterns, guard-aware source-order fallthrough, exact arm
 //! reachability, `BitVec<N>` segment alignment & mask partitioning, and counterexample witness

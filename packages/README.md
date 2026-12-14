@@ -154,3 +154,7 @@ explains how to compare the output with Ariadne 0.5.1.
 | `cli_kit` | `std`, `ecosystem/cli` | Declarative POSIX/GNU flag/subcommand parser, clustered switches, repeatable opts, aligned `--help` renderer (`ArgDescriptor`, `ArgValue<.gnu>`) |
 | [math_linalg](math_linalg/src/lib.fl) | `std`, `num_big`, `ecosystem/numerics`, `simd` | Re-export `num_big` types and provide complex arithmetic, dense matrix solvers, radix-2 FFTs and statistics |
 | `observability` | `std`, `ecosystem/telemetry` | Algebraic-effect structured JSON Lines/logfmt logger, nested parent-child `SpanTracer`, `Counter`/`Gauge`/`Histogram` + Prometheus 0.0.4 text exporter |
+
+## Attribution & Third-Party Licenses
+
+Many packages implement published algorithms, open standards (RFC/W3C/Khronos/Unicode), or bind to system C ABIs (`libvulkan`, `libSDL2`, `libwayland-client`, `libLLVM`, Linux `io_uring`). Original authors, papers, specifications, and upstream license notices (including bundled [`LICENSE-ariadne`](diagnostic/LICENSE-ariadne), [`LICENSE-width`](source_map/LICENSE-width), and [`LICENSE-UNICODE`](unicode_kit/LICENSE-UNICODE)) are listed in the repository-wide [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and in individual package docs/headers.

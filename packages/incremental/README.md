@@ -17,3 +17,8 @@ let removed = db.invalidate(2usize)!;
 ```
 
 在仓库根目录运行 `luna test packages/incremental --sysroot library`。
+
+## 来源与致谢
+
+- 动态依赖追踪、结果记忆化、增量失效与环恢复模型受 **Salsa**（Niko Matsakis 及贡献者，上游协议 `MIT OR Apache-2.0`）与 `rustc` 查询系统启发，本包为独立 Flurry 实现。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

@@ -2,6 +2,10 @@
     `lang.flurry.packages.json_kit` — RFC 8259 JSON DOM, Zero-Copy Streaming
     Scanner, RFC 6901 JSON Pointer, Canonical/Pretty Emitter, and Tier 2
     `serialization` Protocol Implementation.
+
+    Origin & References:
+    - RFC 8259 JSON (T. Bray, 2017) & RFC 6901 JSON Pointer (P. Bryan et al.).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_into, to_json_string, to_json_vec, to_json_writer}
 pub use deriving.{deserialize_json, from_json, json_schema, serialize_json, without_allocation}

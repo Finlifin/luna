@@ -1,6 +1,11 @@
 {-
     `lang.flurry.packages.lru_cache` — O(1) intrusive-index LRU Cache and
     SOSP-2023 S3-FIFO (Small/Main/Ghost) Cache with algebraic eviction effects.
+
+    Origin & References:
+    - S3-FIFO cache eviction algorithm: Juncheng Yang, Yazhuo Zhang, Ziyue Qiu,
+      Yao Yue & K. V. Rashmi ("FIFO Queues Are All You Need for Cache Eviction",
+      SOSP 2023). Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 use effects;
 use lru;

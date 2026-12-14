@@ -13,3 +13,8 @@ let delta = sets.difference(1usize, 0usize)!;
 ```
 
 在仓库根目录运行 `luna test packages/union_find --sysroot library`。
+
+## 来源与致谢
+
+- 按大小合并与路径折半并查集源自 **Bernard A. Galler & Michael J. Fischer**（1964）与 **Robert Endre Tarjan & Jan van Leeuwen**（*Worst-Case Analysis of Set Union Algorithms*, JACM 1984）。
+- 完整致谢与协议说明见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

@@ -1,4 +1,7 @@
 //! Wadler-Lindig width-aware document intermediate representation and layout printer.
+//!
+//! Based on Philip Wadler (*A Prettier Printer*, 1998) and Christian Lindig
+//! (*Strictly Pretty*, 2000).
 
 use std::rc::Rc;
 

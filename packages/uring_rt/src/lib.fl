@@ -2,6 +2,12 @@
     `uring_rt`: Linux Thread-per-Core `io_uring` + `PBUF_RING` async I/O runtime
     with automatic edge-triggered `epoll` fallback, stack-resident zero-allocation
     I/O wait nodes, OSDCU cancellation hooks, and cross-core `eventfd` wakeups.
+
+    Origin & License Notice:
+    - Linux `io_uring` (`uapi/linux/io_uring.h`), `epoll`, and `eventfd` kernel
+      ABI definitions by Jens Axboe & Linux kernel contributors (kernel UAPI
+      license: GPL-2.0-only WITH Linux-syscall-note).
+    - Clean-room Flurry bindings & runtime; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod reactor;
 pub mod runtime;

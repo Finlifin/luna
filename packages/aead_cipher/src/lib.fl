@@ -2,6 +2,12 @@
     Authenticated Encryption with Associated Data (RFC 8439 & XChaCha20-Poly1305)
     for Flurry: ChaCha20, HChaCha20, Poly1305, ChaCha20-Poly1305, XChaCha20-Poly1305,
     and affine Zeroize-on-Drop SecretKey with HKDF subkey derivation.
+
+    Origin & References:
+    - ChaCha20 & Poly1305: Daniel J. Bernstein (2005, 2008; public domain);
+      IETF RFC 8439 (Y. Nir & A. Langley, 2018).
+    - XChaCha20-Poly1305: Scott Arciszewski (draft-irtf-cfrg-xchacha).
+    - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use aead.{
     AEAD_TAG_LEN,
