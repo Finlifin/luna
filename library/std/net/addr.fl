@@ -68,10 +68,7 @@ pure fn parse_dec_u8_range(s: str, start: u64, end: u64) -> ?u8 {
         return null;
     }
     if len > 1 {
-        let first = s.byte(start) match {
-            b? => b,
-            null => return null,
-        }
+        let first? = s.byte(start) else { return null; };
         if first == 48 {
             return null;
         }
@@ -79,10 +76,7 @@ pure fn parse_dec_u8_range(s: str, start: u64, end: u64) -> ?u8 {
     var acc: u16 = 0;
     var idx = start;
     while idx < end {
-        let b = s.byte(idx) match {
-            c? => c,
-            null => return null,
-        }
+        let b? = s.byte(idx) else { return null; };
         if b < 48 or b > 57 {
             return null;
         }
@@ -107,10 +101,7 @@ pure fn parse_dec_u16_range(s: str, start: u64, end: u64) -> ?u16 {
         return null;
     }
     if len > 1 {
-        let first = s.byte(start) match {
-            b? => b,
-            null => return null,
-        }
+        let first? = s.byte(start) else { return null; };
         if first == 48 {
             return null;
         }
@@ -118,10 +109,7 @@ pure fn parse_dec_u16_range(s: str, start: u64, end: u64) -> ?u16 {
     var acc: u32 = 0;
     var idx = start;
     while idx < end {
-        let b = s.byte(idx) match {
-            c? => c,
-            null => return null,
-        }
+        let b? = s.byte(idx) else { return null; };
         if b < 48 or b > 57 {
             return null;
         }
@@ -162,14 +150,8 @@ pure fn parse_hex_u16_range(s: str, start: u64, end: u64) -> ?u16 {
     var acc: u16 = 0;
     var idx = start;
     while idx < end {
-        let b = s.byte(idx) match {
-            c? => c,
-            null => return null,
-        }
-        let d = parse_hex_digit(b) match {
-            v? => v,
-            null => return null,
-        }
+        let b? = s.byte(idx) else { return null; };
+        let d? = parse_hex_digit(b) else { return null; };
         if acc > 4095 or d > 15 {
             return null;
         }
@@ -205,10 +187,7 @@ pure fn parse_ipv4_octets_range(
             true
         }
         if at_dot {
-            let oct = parse_dec_u8_range(s, seg_start, idx) match {
-                v? => v,
-                null => return error AddrParseErr.InvalidIp,
-            }
+            let oct? = parse_dec_u8_range(s, seg_start, idx) else { return error AddrParseErr.InvalidIp; };
             if count == 0 {
                 b0 = oct;
             } else if count == 1 {
@@ -331,19 +310,19 @@ impl Display for Ipv4Addr {
         W :- ByteWriter,
     {
         let _ = format;
-        self.raw_octets[0].as(Display).fmt(output)!;
+        self.raw_octets[0].fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[1].as(Display).fmt(output)!;
+        self.raw_octets[1].fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[2].as(Display).fmt(output)!;
+        self.raw_octets[2].fmt(output)!;
         output.write_byte(46)!;
-        self.raw_octets[3].as(Display).fmt(output)
+        self.raw_octets[3].fmt(output)
     }
 }
 
 impl Debug for Ipv4Addr {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 
@@ -442,18 +421,12 @@ pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr
     var saw_double_colon = false;
     var pos = start;
 
-    let b_first = s.byte(pos) match {
-        b? => b,
-        null => return error AddrParseErr.InvalidIp,
-    }
+    let b_first? = s.byte(pos) else { return error AddrParseErr.InvalidIp; };
     if b_first == 58 {
         if pos + 1 >= end {
             return error AddrParseErr.InvalidIp;
         }
-        let b_second = s.byte(pos + 1) match {
-            b? => b,
-            null => return error AddrParseErr.InvalidIp,
-        }
+        let b_second? = s.byte(pos + 1) else { return error AddrParseErr.InvalidIp; };
         if b_second != 58 {
             return error AddrParseErr.InvalidIp;
         }
@@ -466,10 +439,7 @@ pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr
         var sep = pos;
         var has_dot = false;
         while sep < end {
-            let ch = s.byte(sep) match {
-                b? => b,
-                null => return error AddrParseErr.InvalidIp,
-            }
+            let ch? = s.byte(sep) else { return error AddrParseErr.InvalidIp; };
             if ch == 58 {
                 break;
             }
@@ -503,10 +473,7 @@ pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr
             pos = end;
             break;
         }
-        let val = parse_hex_u16_range(s, pos, sep) match {
-            v? => v,
-            null => return error AddrParseErr.InvalidIp,
-        }
+        let val? = parse_hex_u16_range(s, pos, sep) else { return error AddrParseErr.InvalidIp; };
         if head_len > 8 or tail_len > 8 {
             return error AddrParseErr.InvalidIp;
         }
@@ -528,10 +495,7 @@ pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr
             -- trailing single ':' is invalid
             return error AddrParseErr.InvalidIp;
         }
-        let next_ch = s.byte(sep + 1) match {
-            b? => b,
-            null => return error AddrParseErr.InvalidIp,
-        }
+        let next_ch? = s.byte(sep + 1) else { return error AddrParseErr.InvalidIp; };
         if next_ch == 58 {
             if saw_double_colon {
                 return error AddrParseErr.InvalidIp;
@@ -722,7 +686,7 @@ impl Display for Ipv6Addr {
 
 impl Debug for Ipv6Addr {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 
@@ -735,10 +699,7 @@ pure fn str_find_byte(s: str, target: u8) -> ?u64 {
     let len = builtin.compiler.str_byte_length(s);
     var i: u64 = 0;
     while i < len {
-        let b = s.byte(i) match {
-            v? => v,
-            null => return null,
-        }
+        let b? = s.byte(i) else { return null; };
         if b == target {
             return i;
         }
@@ -817,15 +778,15 @@ impl Display for IpAddr {
     {
         let _ = format;
         self.* match {
-            .v4(a) => a.as(Display).fmt(output),
-            .v6(a) => a.as(Display).fmt(output),
+            .v4(a) => a.fmt(output),
+            .v6(a) => a.fmt(output),
         }
     }
 }
 
 impl Debug for IpAddr {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 
@@ -865,18 +826,12 @@ impl SocketAddrV4 {
         if len == 0 {
             return error AddrParseErr.EmptyInput;
         }
-        let colon = str_find_byte(s, 58) match {
-            idx? => idx,
-            null => return error AddrParseErr.InvalidSocketAddr,
-        }
+        let colon? = str_find_byte(s, 58) else { return error AddrParseErr.InvalidSocketAddr; };
         if colon >= len {
             return error AddrParseErr.InvalidSocketAddr;
         }
         let ip = parse_ipv4_range(s, 0, colon)!;
-        let port = parse_dec_u16_range(s, colon + 1, len) match {
-            p? => p,
-            null => return error AddrParseErr.InvalidPort,
-        }
+        let port? = parse_dec_u16_range(s, colon + 1, len) else { return error AddrParseErr.InvalidPort; };
         SocketAddrV4.new(ip, port)
     }
 }
@@ -889,15 +844,15 @@ impl Display for SocketAddrV4 {
         W :- ByteWriter,
     {
         let _ = format;
-        self.addr_ip.as(Display).fmt(output)!;
+        self.addr_ip.fmt(output)!;
         output.write_byte(58)!;
-        self.addr_port.as(Display).fmt(output)
+        self.addr_port.fmt(output)
     }
 }
 
 impl Debug for SocketAddrV4 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 
@@ -958,32 +913,20 @@ impl SocketAddrV6 {
         if len == 0 {
             return error AddrParseErr.EmptyInput;
         }
-        let open_b = s.byte(0) match {
-            b? => b,
-            null => return error AddrParseErr.InvalidSocketAddr,
-        }
+        let open_b? = s.byte(0) else { return error AddrParseErr.InvalidSocketAddr; };
         if open_b != 91 {
             return error AddrParseErr.InvalidSocketAddr;
         }
-        let close_b = str_find_byte(s, 93) match {
-            idx? => idx,
-            null => return error AddrParseErr.InvalidSocketAddr,
-        }
+        let close_b? = str_find_byte(s, 93) else { return error AddrParseErr.InvalidSocketAddr; };
         if close_b >= len or close_b + 1 >= len {
             return error AddrParseErr.InvalidSocketAddr;
         }
-        let colon = s.byte(close_b + 1) match {
-            b? => b,
-            null => return error AddrParseErr.InvalidSocketAddr,
-        }
+        let colon? = s.byte(close_b + 1) else { return error AddrParseErr.InvalidSocketAddr; };
         if colon != 58 {
             return error AddrParseErr.InvalidSocketAddr;
         }
         let ip = parse_ipv6_range(s, 1, close_b)!;
-        let port = parse_dec_u16_range(s, close_b + 2, len) match {
-            p? => p,
-            null => return error AddrParseErr.InvalidPort,
-        }
+        let port? = parse_dec_u16_range(s, close_b + 2, len) else { return error AddrParseErr.InvalidPort; };
         SocketAddrV6.new(ip, port, 0, 0)
     }
 }
@@ -1007,15 +950,15 @@ impl Display for SocketAddrV6 {
     {
         let _ = format;
         output.write_byte(91)!;
-        self.addr_ip.as(Display).fmt(output)!;
+        self.addr_ip.fmt(output)!;
         output.write_str("]:")!;
-        self.addr_port.as(Display).fmt(output)
+        self.addr_port.fmt(output)
     }
 }
 
 impl Debug for SocketAddrV6 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 
@@ -1079,15 +1022,15 @@ impl Display for SocketAddr {
     {
         let _ = format;
         self.* match {
-            .v4(a) => a.as(Display).fmt(output),
-            .v6(a) => a.as(Display).fmt(output),
+            .v4(a) => a.fmt(output),
+            .v6(a) => a.fmt(output),
         }
     }
 }
 
 impl Debug for SocketAddr {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.as(Display).fmt(output)
+        self.fmt(output)
     }
 }
 

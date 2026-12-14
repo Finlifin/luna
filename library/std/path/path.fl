@@ -47,10 +47,7 @@ pure fn rfind_byte(s: str, limit: u64, needle: u8) -> ?u64 {
     var i = limit;
     while i > 0 {
         i = i - 1;
-        let b = s.byte(i) match {
-            v? => v,
-            null => return null,
-        };
+        let b? = s.byte(i) else { return null; };
         if b == needle {
             return i;
         }
@@ -104,10 +101,7 @@ impl Path {
             return null;
         }
         if end == 1 {
-            let first = self.raw.byte(0) match {
-                b? => b,
-                null => return null,
-            };
+            let first? = self.raw.byte(0) else { return null; };
             if first == SLASH {
                 return null;
             }
@@ -116,10 +110,7 @@ impl Path {
             pos? => pos + 1,
             null => 0,
         };
-        let name = self.raw.slice(start, end) match {
-            s? => s,
-            null => return null,
-        };
+        let name? = self.raw.slice(start, end) else { return null; };
         if name == "." or name == ".." {
             return null;
         }
@@ -132,19 +123,13 @@ impl Path {
             return null;
         }
         if end == 1 {
-            let first = self.raw.byte(0) match {
-                b? => b,
-                null => return null,
-            };
+            let first? = self.raw.byte(0) else { return null; };
             if first == SLASH {
                 return null;
             }
             return Path { raw: "" };
         }
-        let slash_pos = rfind_byte(self.raw, end, SLASH) match {
-            pos? => pos,
-            null => return Path { raw: "" },
-        };
+        let slash_pos? = rfind_byte(self.raw, end, SLASH) else { return Path { raw: "" }; };
         if slash_pos == 0 {
             return Path { raw: "/" };
         }
@@ -159,23 +144,14 @@ impl Path {
             }
             parent_end = parent_end - 1;
         }
-        let sliced = self.raw.slice(0, parent_end) match {
-            s? => s,
-            null => return null,
-        };
+        let sliced? = self.raw.slice(0, parent_end) else { return null; };
         Path { raw: sliced }
     }
 
     pub pure fn extension(self) -> &self ?str {
-        let name = self.file_name() match {
-            n? => n,
-            null => return null,
-        };
+        let name? = self.file_name() else { return null; };
         let nlen = builtin.compiler.str_byte_length(name);
-        let dot_pos = rfind_byte(name, nlen, DOT) match {
-            pos? => pos,
-            null => return null,
-        };
+        let dot_pos? = rfind_byte(name, nlen, DOT) else { return null; };
         -- Leading dot (hidden file like ".bashrc") has no extension
         if dot_pos == 0 or dot_pos + 1 >= nlen {
             return null;
@@ -184,15 +160,9 @@ impl Path {
     }
 
     pub pure fn file_stem(self) -> &self ?str {
-        let name = self.file_name() match {
-            n? => n,
-            null => return null,
-        };
+        let name? = self.file_name() else { return null; };
         let nlen = builtin.compiler.str_byte_length(name);
-        let dot_pos = rfind_byte(name, nlen, DOT) match {
-            pos? => pos,
-            null => return name,
-        };
+        let dot_pos? = rfind_byte(name, nlen, DOT) else { return name; };
         if dot_pos == 0 {
             return name;
         }
@@ -473,10 +443,7 @@ where
             p? => p.len(),
             null => return false,
         };
-        let target = builtin.compiler.try_u64_to_usize(parent_len) match {
-            v? => v,
-            null => return false,
-        };
+        let target? = builtin.compiler.try_u64_to_usize(parent_len) else { return false; };
         let _ = cur;
         let _ = self.inner.truncate(target);
         true

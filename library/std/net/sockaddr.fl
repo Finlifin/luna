@@ -176,17 +176,11 @@ pub fn encode_unix_addr(path: str, out: *RawSockAddr) -> !NetErr u32 {
     }
     var i: u64 = 0;
     while i < plen {
-        let b = path.byte(i) match {
-            v? => v,
-            null => return error NetErr.InvalidInput,
-        };
+        let b? = path.byte(i) else { return error NetErr.InvalidInput; };
         if b == 0 {
             return error NetErr.InvalidInput;
         }
-        let off = builtin.compiler.try_u64_to_usize(i + 2) match {
-            v? => v,
-            null => return error NetErr.InvalidInput,
-        };
+        let off? = builtin.compiler.try_u64_to_usize(i + 2) else { return error NetErr.InvalidInput; };
         unsafe {
             builtin.mem.raw_write(builtin.math.wrapping_add(base, off), b);
         }

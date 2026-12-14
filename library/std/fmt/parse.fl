@@ -42,10 +42,7 @@ impl FormatPlan {
         var start: u64 = 0;
         let length = format.byte_length();
         while cursor < length {
-            let byte = format.byte(cursor) match {
-                value? => value,
-                null => return error FormatErr.UnclosedField(cursor),
-            }
+            let byte? = format.byte(cursor) else { return error FormatErr.UnclosedField(cursor); };
             if byte == 123 or byte == 125 {
                 if start < cursor {
                     pieces = pieces.concat([FormatPiece.text(start, cursor)]);
@@ -62,18 +59,9 @@ impl FormatPlan {
                         },
                         null => return error FormatErr.UnclosedField(cursor),
                         _? => {
-                            let close_pos = scan_braced_field(format, cursor) match {
-                                found? => found,
-                                null => return error FormatErr.UnclosedField(cursor),
-                            }
-                            let body = format.slice(next, close_pos) match {
-                                slice_text? => slice_text,
-                                null => return error FormatErr.UnsupportedField(cursor),
-                            }
-                            let is_debug = validate_property_list(body) match {
-                                flag? => flag,
-                                null => return error FormatErr.UnsupportedField(cursor),
-                            }
+                            let close_pos? = scan_braced_field(format, cursor) else { return error FormatErr.UnclosedField(cursor); };
+                            let body? = format.slice(next, close_pos) else { return error FormatErr.UnsupportedField(cursor); };
+                            let is_debug? = validate_property_list(body) else { return error FormatErr.UnsupportedField(cursor); };
                             let piece = if is_debug {
                                 FormatPiece.debug_argument(arguments, next, close_pos)
                             } else {

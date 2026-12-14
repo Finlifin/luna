@@ -197,10 +197,7 @@ impl TcpListener {
         if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.get(0) match {
-            a? => a,
-            null => return error NetErr.InvalidInput,
-        }
+        let first? = addrs.get(0) else { return error NetErr.InvalidInput; };
         TcpListener.bind(first) match {
             listener! => listener,
             error err => error err,
@@ -349,10 +346,7 @@ impl TcpStream {
         if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.get(0) match {
-            a? => a,
-            null => return error NetErr.InvalidInput,
-        }
+        let first? = addrs.get(0) else { return error NetErr.InvalidInput; };
         TcpStream.connect(first) match {
             stream! => stream,
             error err => error err,
@@ -536,15 +530,9 @@ impl Reader for TcpStream {
             return 0;
         }
         let fd = raw_fd_to_i32(self.raw_handle.*)!;
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
         let n = unix.read_raw(fd, dst, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
         if n_usize > len {
             return error IoErr.Os(5);
         }
@@ -565,15 +553,9 @@ impl Write for TcpStream {
             return 0;
         }
         let fd = raw_fd_to_i32(self.raw_handle.*)!;
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
         let n = unix.write_raw(fd, src, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
         if n_usize > len {
             return error IoErr.Os(5);
         }
@@ -621,10 +603,7 @@ impl UdpSocket {
         if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.get(0) match {
-            a? => a,
-            null => return error NetErr.InvalidInput,
-        }
+        let first? = addrs.get(0) else { return error NetErr.InvalidInput; };
         UdpSocket.bind(first) match {
             sock! => sock,
             error err => error err,
@@ -705,10 +684,7 @@ impl UdpSocket {
         if addrs.is_empty() {
             return error NetErr.InvalidInput;
         }
-        let first = addrs.get(0) match {
-            a? => a,
-            null => return error NetErr.InvalidInput,
-        }
+        let first? = addrs.get(0) else { return error NetErr.InvalidInput; };
         self.send_to(buf, first) match {
             n! => n,
             error err => error err,
@@ -730,10 +706,7 @@ impl UdpSocket {
                 continue;
             }
             let n = check_net(rc)!;
-            let n_usize = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) match {
-                v? => v,
-                null => return error NetErr.Io(IoErr.Os(5)),
-            };
+            let n_usize? = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) else { return error NetErr.Io(IoErr.Os(5)); };
             let sa = decode_socket_addr(peer.ref, peer_len)!;
             return (n_usize, sa);
         }
@@ -1025,15 +998,9 @@ impl Reader for UnixStream {
             return 0;
         }
         let fd = raw_fd_to_i32(self.raw_handle.*)!;
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
         let n = unix.read_raw(fd, dst, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
         if n_usize > len {
             return error IoErr.Os(5);
         }
@@ -1054,15 +1021,9 @@ impl Write for UnixStream {
             return 0;
         }
         let fd = raw_fd_to_i32(self.raw_handle.*)!;
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
         let n = unix.write_raw(fd, src, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
         if n_usize > len {
             return error IoErr.Os(5);
         }

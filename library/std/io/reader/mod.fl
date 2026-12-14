@@ -39,18 +39,12 @@ pub trait Reader {
         }
         target.try_reserve(max_bytes)!;
         let old_len = target.len();
-        let dst = builtin.mem.checked_add_usize(target.as_addr(), old_len) match {
-            addr? => addr,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let dst? = builtin.mem.checked_add_usize(target.as_addr(), old_len) else { return error AllocErr.InvalidLayout; };
         let n = unsafe { self.read_raw(dst, max_bytes) }!;
         if n > max_bytes {
             return error AllocErr.InvalidLayout;
         }
-        let new_len = builtin.mem.checked_add_usize(old_len, n) match {
-            len? => len,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let new_len? = builtin.mem.checked_add_usize(old_len, n) else { return error AllocErr.InvalidLayout; };
         if n > 0 {
             unsafe {
                 target.set_len(new_len);
@@ -219,10 +213,7 @@ where
         }
         let avail = data_len - pos;
         let to_copy = if avail < len { avail } else { len }
-        let src = builtin.mem.checked_add_usize(self.data.as_addr(), pos) match {
-            addr? => addr,
-            null => return error IoErr.Os(22),
-        }
+        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22); };
         builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
         self.pos.* = pos + to_copy;
         to_copy

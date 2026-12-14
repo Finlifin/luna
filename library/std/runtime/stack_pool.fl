@@ -189,36 +189,15 @@ struct SlabHeader {
 }
 
 fn slab_layout(slot_bytes: usize, slots_per_slab: usize) -> ?Tuple<Layout, usize> {
-    let hdr_layout = Layout.of(SlabHeader) match {
-        l? => l,
-        null => return null,
-    }
-    let hdr_size = hdr_layout.byte_size_usize() match {
-        s? => s,
-        null => return null,
-    }
+    let hdr_layout? = Layout.of(SlabHeader) else { return null; };
+    let hdr_size? = hdr_layout.byte_size_usize() else { return null; };
     let slot_align = if slot_bytes >= 4096usize { 4096usize } else { 16usize };
-    let data_offset = builtin.mem.align_up_usize(hdr_size, slot_align) match {
-        o? => o,
-        null => return null,
-    }
-    let payload_bytes = builtin.mem.checked_mul_usize(slot_bytes, slots_per_slab) match {
-        b? => b,
-        null => return null,
-    }
-    let total_usize = builtin.mem.checked_add_usize(data_offset, payload_bytes) match {
-        t? => t,
-        null => return null,
-    }
-    let total_u64 = builtin.compiler.try_usize_to_u64(total_usize) match {
-        t? => t,
-        null => return null,
-    }
+    let data_offset? = builtin.mem.align_up_usize(hdr_size, slot_align) else { return null; };
+    let payload_bytes? = builtin.mem.checked_mul_usize(slot_bytes, slots_per_slab) else { return null; };
+    let total_usize? = builtin.mem.checked_add_usize(data_offset, payload_bytes) else { return null; };
+    let total_u64? = builtin.compiler.try_usize_to_u64(total_usize) else { return null; };
     let slab_align_u64 = if slot_bytes >= 4096usize { 4096u64 } else { 16u64 };
-    let layout = Layout.new(total_u64, slab_align_u64) match {
-        l? => l,
-        null => return null,
-    };
+    let layout? = Layout.new(total_u64, slab_align_u64) else { return null; };
     (layout, data_offset)
 }
 
@@ -367,7 +346,7 @@ where
             pair? => pair,
             null => return error StackPoolErr.InvalidSlotAlignment,
         }
-        let block = alloc.as(Allocator).allocate(layout) match {
+        let block = alloc.allocate(layout) match {
             b! => b,
             error err => return error map_alloc_err(err),
         }
@@ -400,10 +379,7 @@ where
         }
         self.slab_head.* = slab_addr;
 
-        let first_slot = builtin.mem.checked_add_usize(slab_addr, data_offset) match {
-            a? => a,
-            null => return error StackPoolErr.InvalidSlotAlignment,
-        };
+        let first_slot? = builtin.mem.checked_add_usize(slab_addr, data_offset) else { return error StackPoolErr.InvalidSlotAlignment; };
         self.bump_ptr.* = first_slot;
         self.bump_remaining.* = slots;
         self.total_count.* = builtin.mem.checked_add_usize(self.total_count.*, slots) match {
@@ -460,10 +436,7 @@ where
             v? => v,
             null => self.active_count.*,
         };
-        let top = builtin.mem.checked_add_usize(slot_addr, slot_bytes) match {
-            t? => t,
-            null => return error StackPoolErr.InvalidSlotAlignment,
-        }
+        let top? = builtin.mem.checked_add_usize(slot_addr, slot_bytes) else { return error StackPoolErr.InvalidSlotAlignment; };
         StackSlot {
             stack_base: slot_addr,
             stack_top: top,
@@ -570,14 +543,8 @@ where
 }
 
 fn slot_block_layout(bytes: usize) -> ?Layout {
-    let aligned = builtin.mem.align_up_usize(bytes, 16) match {
-        b? => b,
-        null => return null,
-    }
-    let size_u64 = builtin.compiler.try_usize_to_u64(aligned) match {
-        s? => s,
-        null => return null,
-    }
+    let aligned? = builtin.mem.align_up_usize(bytes, 16) else { return null; };
+    let size_u64? = builtin.compiler.try_usize_to_u64(aligned) else { return null; };
     Layout.new(size_u64, 16)
 }
 
@@ -592,10 +559,7 @@ where
             return;
         }
         let map_base = slot.stack_base - guard_bytes;
-        let total = builtin.mem.checked_add_usize(slot.slot_bytes, guard_bytes) match {
-            t? => t,
-            null => return,
-        };
+        let total? = builtin.mem.checked_add_usize(slot.slot_bytes, guard_bytes) else { return; };
         let _ = unsafe { linux.munmap(map_base, total) };
     } else {
         let _ = guard_bytes;
@@ -620,10 +584,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new(default_stack_bytes: usize) -> !StackPoolErr Self {
-        let aligned = builtin.mem.align_up_usize(default_stack_bytes, 16) match {
-            b? => b,
-            null => return error StackPoolErr.InvalidSlotAlignment,
-        }
+        let aligned? = builtin.mem.align_up_usize(default_stack_bytes, 16) else { return error StackPoolErr.InvalidSlotAlignment; };
         if aligned < 128 {
             return error StackPoolErr.InvalidSlotAlignment;
         }
@@ -666,10 +627,7 @@ where
         } else {
             16usize
         };
-        let aligned = builtin.mem.align_up_usize(needed, align_unit) match {
-            b? => b,
-            null => return error StackPoolErr.InvalidSlotAlignment,
-        }
+        let aligned? = builtin.mem.align_up_usize(needed, align_unit) else { return error StackPoolErr.InvalidSlotAlignment; };
         let cached = self.free_slots.pop();
         cached match {
             slot? => {
@@ -685,10 +643,7 @@ where
             null => {},
         }
         inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
-            let total = builtin.mem.checked_add_usize(aligned, guard_bytes) match {
-                t? => t,
-                null => return error StackPoolErr.InvalidSlotAlignment,
-            };
+            let total? = builtin.mem.checked_add_usize(aligned, guard_bytes) else { return error StackPoolErr.InvalidSlotAlignment; };
             let mapped = unsafe {
                 linux.mmap(
                     0usize,
@@ -734,11 +689,8 @@ where
                 token: map_base,
             };
         } else {
-            let layout = slot_block_layout(aligned) match {
-                l? => l,
-                null => return error StackPoolErr.InvalidSlotAlignment,
-            };
-            let block = alloc.as(Allocator).allocate(layout) match {
+            let layout? = slot_block_layout(aligned) else { return error StackPoolErr.InvalidSlotAlignment; };
+            let block = alloc.allocate(layout) match {
                 b! => b,
                 error err => return error map_alloc_err(err),
             };
@@ -747,7 +699,7 @@ where
                 t? => t,
                 null => {
                     unsafe {
-                        alloc.as(Allocator).deallocate(block);
+                        alloc.deallocate(block);
                     }
                     return error StackPoolErr.InvalidSlotAlignment;
                 },

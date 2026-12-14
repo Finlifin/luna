@@ -332,10 +332,7 @@ pub fn create_dir_all(path: str) -> !IoErr void {
             }
         };
         if is_sep {
-            let prefix = path.slice(0, idx) match {
-                p? => p,
-                null => return error IoErr.Os(22),
-            };
+            let prefix? = path.slice(0, idx) else { return error IoErr.Os(22); };
             let res = linux.mkdir_str(prefix, 493);
             if res < 0 and res != -17 {
                 let _ = check(res)!;
@@ -373,10 +370,7 @@ where
         if nread == 0 {
             break;
         }
-        let limit = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        };
+        let limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else { return error IoErr.Os(5); };
         var pos: usize = 0;
         while pos + 19 <= limit {
             let rec_addr = builtin.math.wrapping_add(buf_addr, pos);

@@ -237,7 +237,7 @@ where
 
 pub fn write_str(path: str, text: str) -> !IoErr void {
     var file = File.create_str(path)!;
-    file.as(ByteWriter).write_str(text)!;
+    file.write_str(text)!;
     file.close()
 }
 

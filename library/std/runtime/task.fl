@@ -58,7 +58,7 @@ impl Debug for TaskId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("TaskId(")!;
         let raw = self.*.as(u64);
-        raw.as(Debug).write_debug(output)!;
+        raw.write_debug(output)!;
         output.write_byte(41)
     }
 }
@@ -165,11 +165,8 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new() -> !AllocErr Self {
-        let layout = Layout.of(CancelState) match {
-            l? => l,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(CancelState) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         let state = CancelState {
             cancelled: AtomicBool.new(false),
             refs: AtomicUsize.new(1),
@@ -240,10 +237,7 @@ where
         let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
         let prev = state.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout = Layout.of(CancelState) match {
-                l? => l,
-                null => return,
-            }
+            let layout? = Layout.of(CancelState) else { return; };
             let _ = unsafe { builtin.mem.raw_read(CancelState, addr) }
             unsafe {
                 alloc
@@ -296,11 +290,8 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new_pending() -> !AllocErr Self {
-        let layout = Layout.of(FutureBox<T>) match {
-            l? => l,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         let box_val = FutureBox<T> {
             state_tag: AtomicUsize.new(0),
             refs: AtomicUsize.new(1),
@@ -319,11 +310,8 @@ where
     }
 
     pub fn try_from_ready(outcome: !TaskErr T) -> !AllocErr Self {
-        let layout = Layout.of(FutureBox<T>) match {
-            l? => l,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         let box_val = FutureBox<T> {
             state_tag: AtomicUsize.new(1),
             refs: AtomicUsize.new(1),
@@ -452,10 +440,7 @@ where
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let prev = box_ptr.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout = Layout.of(FutureBox<T>) match {
-                l? => l,
-                null => return,
-            }
+            let layout? = Layout.of(FutureBox<T>) else { return; };
             if box_ptr.state_tag.swap(3, AtomicOrdering.acq_rel) == 1 {
                 unsafe {
                     box_ptr.result.assume_init_drop();
