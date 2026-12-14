@@ -9,7 +9,7 @@
 
 use crate::handles::{DeclId, GlobalRuntimeId, RuntimeEnvId, Sort, TermId, ThreadId, TypeRef};
 use crate::pool::SemanticPool;
-use crate::term::{EffectOpRef, ParamSpec, TermData, TermKey};
+use crate::term::{ParamSpec, TermData, TermKey};
 use bitflags::bitflags;
 use smallvec::SmallVec;
 
@@ -753,41 +753,18 @@ pub(crate) fn map_children(
                 )
             }
         }
-        TermData::Computation {
-            mut effects,
-            result,
-        } => {
-            let mut changed = false;
-            for op in &mut effects {
-                for a in &mut op.args {
-                    let na = f(*a, 0);
-                    if na != *a {
-                        *a = na;
-                        changed = true;
-                    }
+        TermData::Computation { effects, result } => {
+            let mut mapped = effects.clone();
+            for op in &mut mapped {
+                for arg in &mut op.args {
+                    *arg = f(*arg, 0);
                 }
             }
             let nr = f(result, 0);
-            if nr != result {
-                changed = true;
-            }
-            if !changed {
+            if nr == result && mapped == effects {
                 orig
             } else {
-                let refs: SmallVec<[EffectOpRef<'_>; 4]> = effects
-                    .iter()
-                    .map(|op| EffectOpRef {
-                        decl: op.decl,
-                        args: &op.args,
-                    })
-                    .collect();
-                pool.intern_term(
-                    tid,
-                    &TermKey::Computation {
-                        effects: &refs,
-                        result: nr,
-                    },
-                )
+                pool.instantiate_effect_row(tid, &effects, &mapped, nr)
             }
         }
         TermData::ContextualClosure { context, signature } => {

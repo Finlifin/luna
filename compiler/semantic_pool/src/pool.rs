@@ -1838,6 +1838,42 @@ impl SemanticPool {
         }
     }
 
+    /// Rebuild a computation after argument substitution. A source label's
+    /// nth occurrence names layer n. Independent labels that become equal
+    /// share their corresponding layers, including under partial substitution.
+    /// Explicit repeats of one label therefore retain their full depth.
+    pub fn instantiate_effect_row(
+        &self,
+        tid: ThreadId,
+        source: &[EffectOp],
+        mapped: &[EffectOp],
+        result: TermId,
+    ) -> TermId {
+        assert_eq!(source.len(), mapped.len());
+        let mut joined: SmallVec<[crate::term::EffectOpRef<'_>; 4]> = SmallVec::new();
+        for (idx, op) in mapped.iter().enumerate() {
+            debug_assert_eq!(op.decl, source[idx].decl);
+            let layer = source[..idx]
+                .iter()
+                .filter(|&old| old == &source[idx])
+                .count();
+            let label = crate::term::EffectOpRef {
+                decl: op.decl,
+                args: &op.args,
+            };
+            if joined.iter().filter(|&&prev| prev == label).count() == layer {
+                joined.push(label);
+            }
+        }
+        self.intern_term(
+            tid,
+            &TermKey::Computation {
+                effects: &joined,
+                result,
+            },
+        )
+    }
+
     /// Canonicalize an algebraic effect `Computation` row per `docs/type/rows.md` and
     /// `docs/type/qualified-types/effect-type.md`:
     /// - Flatten adjacent `Computation` prefixes (stopping at any non-`Computation` result).

@@ -4640,36 +4640,18 @@ pub(crate) fn normalize_error_result_rec(
         }
         TermData::Computation { effects, result } => {
             let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
-            let mut changed = norm_res != result;
-            let mut norm_effects: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-            for eff in effects {
-                let mut nargs: SmallVec<[TermId; 4]> = SmallVec::new();
-                for a in eff.args {
-                    let na = normalize_error_result_rec(exec, pt, a, depth + 1);
-                    if na != a {
-                        changed = true;
-                    }
-                    nargs.push(na);
+            let mut mapped = effects.clone();
+            for op in &mut mapped {
+                for arg in &mut op.args {
+                    *arg = normalize_error_result_rec(exec, pt, *arg, depth + 1);
                 }
-                norm_effects.push((eff.decl, nargs));
             }
-            if changed {
-                let eff_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = norm_effects
-                    .iter()
-                    .map(|(decl, args)| semantic_pool::EffectOpRef {
-                        decl: *decl,
-                        args: args.as_slice(),
-                    })
-                    .collect();
-                pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::Computation {
-                        effects: &eff_refs,
-                        result: norm_res,
-                    },
-                )
-            } else {
+            if mapped == effects && norm_res == result {
                 ty
+            } else {
+                pt.fcu
+                    .pool
+                    .instantiate_effect_row(pt.tid, &effects, &mapped, norm_res)
             }
         }
         TermData::Tuple(elems) => {
