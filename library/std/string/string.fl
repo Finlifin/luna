@@ -71,7 +71,7 @@ where
         let len = text.len();
         return Self.new() while len == 0usize;
         var out = Self.try_with_capacity(len)!;
-        out.bytes.extend_from_str(text)!;
+        out.bytes.try_extend_from_str(text)!;
         out
     }
 
@@ -114,7 +114,7 @@ where
                             out.extend_from_raw(base_addr +% valid_start, i - valid_start)!;
                         }
                     }
-                    out.extend_from_str("\x{FFFD}")!;
+                    out.try_extend_from_str("\x{FFFD}")!;
                     i += 1usize;
                     valid_start = i;
                 },
@@ -178,7 +178,7 @@ where
     }
 
     pub fn try_shrink_to_fit(*self) -> !AllocErr void {
-        self.bytes.shrink_to_fit()
+        self.bytes.try_shrink_to_fit()
     }
 
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void {
@@ -203,7 +203,7 @@ where
                 and kill(.heap)
                 and system(),
     {
-        self.bytes.extend_from_str(text)
+        self.bytes.try_extend_from_str(text)
     }
 
     pub fn push_str(*self, text: str) -> !DecideAllocErr(a) void

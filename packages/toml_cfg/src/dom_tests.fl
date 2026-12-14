@@ -72,7 +72,7 @@ test dom_failed_append_preserves_slab_offsets {
 test dom_config_load_preserves_storage_and_error_categories {
     var arena = ArenaAllocator.new();
     let bytes = Vec<u8>.new();
-    bytes.ref.extend_from_str("label = 'α'").unwrap();
+    bytes.ref.extend_from_str("label = 'α'");
     let doc = TomlDoc<.A = ArenaAllocator, .allocator = arena.ref>.from_bytes(bytes.ref.as_slice())! {
         _ => std.process.abort(),
     }
@@ -82,7 +82,7 @@ test dom_config_load_preserves_storage_and_error_categories {
     let invalid = Array<u8, 1>.from_repeat(0xFFu8);
     assumes TomlDoc.from_bytes(invalid.ref.as_slice()) matches error TomlErr.InvalidUtf8;
     assumes TomlDoc.as(ConfigLoad<.toml>).load_config(invalid.ref.as_slice()) matches error ConfigErr.ParseFailed;
-    bytes.ref.extend_from_str("\nlabel = 2").unwrap();
+    bytes.ref.extend_from_str("\nlabel = 2");
     assumes TomlDoc.as(ConfigLoad<.toml>).load_config(bytes.ref.as_slice()) matches error ConfigErr.ParseFailed;
 }
 
@@ -123,8 +123,8 @@ test dom_external_snapshot_validates_offsets_and_links {
             );
     assumes view.table_get_bytes(root, key.ref.as_slice()).is_none();
     let path = Vec<u8>.new();
-    path.ref.extend_from_str("x.1").unwrap();
+    path.ref.extend_from_str("x.1");
     assumes view.require_i64_bytes(path.ref.as_slice()).unwrap() == 4i64;
-    path.ref.extend_from_str("8446744073709551616").unwrap();
+    path.ref.extend_from_str("8446744073709551616");
     assumes view.resolve_path_bytes(path.ref.as_slice()).is_none();
 }

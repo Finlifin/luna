@@ -200,7 +200,7 @@ where
                 null => return error AllocErr.InvalidLayout,
             };
             if chunk_len > 0 {
-                out.reserve(chunk_len)!;
+                out.try_reserve(chunk_len)!;
                 let old_len = out.len();
                 let next_out_len = builtin.mem.checked_add_usize(old_len, chunk_len) match {
                     v? => v,

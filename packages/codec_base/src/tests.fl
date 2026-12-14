@@ -27,7 +27,7 @@ fn fail() -> NoReturn {
 
 fn str_to_vec(s: str) -> Vec<u8> {
     var out = Vec<u8>.new();
-    out.ref.extend_from_str(s).unwrap();
+    out.ref.extend_from_str(s);
     out
 }
 

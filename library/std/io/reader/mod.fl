@@ -37,7 +37,7 @@ pub trait Reader {
         if max_bytes == 0 {
             return 0;
         }
-        target.reserve(max_bytes)!;
+        target.try_reserve(max_bytes)!;
         let old_len = target.len();
         let dst = builtin.mem.checked_add_usize(target.as_addr(), old_len) match {
             addr? => addr,
@@ -72,7 +72,7 @@ pub trait Reader {
         if count == 0 {
             return;
         }
-        target.reserve(count)!;
+        target.try_reserve(count)!;
         var remaining: usize = count;
         while remaining > 0 {
             let n = self.read_into(target, remaining)!;

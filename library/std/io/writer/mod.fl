@@ -223,7 +223,7 @@ where
         if len == 0 {
             return 0;
         }
-        self.reserve(len)!;
+        self.try_reserve(len)!;
         let old_len = self.len();
         let new_len = builtin.mem.checked_add_usize(old_len, len) match {
             next? => next,
