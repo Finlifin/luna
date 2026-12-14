@@ -49,7 +49,10 @@ where
         self.data.is_empty()
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.data.buffer()) and kill(.heap) and system(),
+    {
         self.data.clear();
     }
 
@@ -142,17 +145,38 @@ where
         }
     }
 
-    pub fn try_push(*self, value: T) -> !AllocErr void {
+    pub fn try_push(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let idx = self.data.len();
         self.data.try_push(value)!;
         self.sift_up(idx);
     }
 
-    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.data.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_push(value))
     }
 
-    pub fn pop(*self) -> ?T {
+    pub fn pop(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.data.buffer()) and kill(.heap) and system(),
+    {
         let len = self.data.len();
         if len == 0usize {
             return null;

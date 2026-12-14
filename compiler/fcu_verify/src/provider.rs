@@ -8,7 +8,7 @@ use fcu::decl_table::SignatureGuarantee;
 use fcu::{
     BodyIrHandle, ContractBoundary, ContractData, DeclFlags, DeclId, DeclKind, DeclMeta,
     DeclSigData, DiagId, Fcu, FnVerificationSummary, MemoryEffect, OpenInstanceId, PerThread,
-    PurityTier, SafetyLevel, StackBoundKind, TermId, TypeHeadKey, VerifyFlags, VerifyKey,
+    PurityTier, SafetyLevel, StackBoundKind, TermId, VerifyFlags, VerifyKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
@@ -893,15 +893,15 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     .iter()
                     .all(|&e| default_is_copy_rec(fcu, e, depth + 1))
         }
-        TermData::Nominal { decl, .. } => {
+        TermData::Nominal { .. } => {
             if default_is_linear_rec(fcu, ty, depth + 1) {
                 return false;
             }
             if let Some(copy_trait) = fcu.protocols.copy_trait {
-                let impls = fcu
-                    .impl_index
-                    .lookup_bucket(copy_trait, TypeHeadKey::nominal(decl));
-                if !impls.is_empty() {
+                if fcu
+                    .find_matching_trait_impl(copy_trait, ty, &[], &[])
+                    .is_some()
+                {
                     return true;
                 }
             }
@@ -968,10 +968,9 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::Nominal { decl, args } => {
             if let Some(linear_trait) = fcu.protocols.linear_trait {
-                if !fcu
-                    .impl_index
-                    .lookup_bucket(linear_trait, TypeHeadKey::nominal(decl))
-                    .is_empty()
+                if fcu
+                    .find_matching_trait_impl(linear_trait, ty, &[], &[])
+                    .is_some()
                 {
                     return true;
                 }
@@ -1088,10 +1087,9 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         }
         TermData::Nominal { decl, args } => {
             if let Some(drop_trait) = fcu.protocols.drop_trait {
-                if !fcu
-                    .impl_index
-                    .lookup_bucket(drop_trait, TypeHeadKey::nominal(decl))
-                    .is_empty()
+                if fcu
+                    .find_matching_trait_impl(drop_trait, ty, &[], &[])
+                    .is_some()
                 {
                     return true;
                 }

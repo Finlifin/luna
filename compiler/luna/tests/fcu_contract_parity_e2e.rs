@@ -2291,7 +2291,7 @@ pub fn main() -> i32 {
         b! => b,
         error _ => return 5i32,
     };
-    var fba = FixedBufferAllocator.from_raw_block(backing);
+    var fba = unsafe { FixedBufferAllocator.from_raw_block(backing) };
     let custom_ok = alloc_tagged<.A = FixedBufferAllocator, .allocator = fba.ref>(99u64, 16u64) match {
         v! => v == 99u64,
         error _ => false,

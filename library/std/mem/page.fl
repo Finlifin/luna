@@ -155,7 +155,7 @@ pub fn page_allocate(layout: Layout) -> !AllocErr RawBlock {
     }
     let mapped? = align_up_page(size) else { return error AllocErr.InvalidLayout; };
     let addr = unsafe { map_aligned_region(mapped, align) }!;
-    RawBlock.from_raw_parts(addr, layout)
+    unsafe { RawBlock.from_raw_parts(addr, layout) }
 }
 
 pub unsafe fn page_deallocate(block: RawBlock) {

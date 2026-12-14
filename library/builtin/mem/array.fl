@@ -404,10 +404,14 @@ impl ListPatternView for Array<T, N> where T :- Copy, N: usize {
     }
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
-        unsafe { raw.read(raw.ptr_add(self.as_ptr(), index)) }
+        inline if index >= N {
+            control.runtime_panic("Array ListPatternView.list_pattern_view_get_element index out of bounds")
+        } else {
+            unsafe { raw.read(raw.ptr_add(self.as_ptr(), index)) }
+        }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &self Slice<T> {
         let s = self.as_slice();
         s.subslice_from(start) match {
             rest? => rest,

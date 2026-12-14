@@ -60,7 +60,7 @@ where
         let addr = self.raw_addr.*;
         let layout = self.raw_layout.*;
         self.raw_addr.* = 0;
-        RawBlock.from_raw_parts(addr, layout)
+        unsafe { RawBlock.from_raw_parts(addr, layout) }
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
@@ -143,7 +143,7 @@ where
         unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
         let ptr = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) };
         f(ptr)
     }

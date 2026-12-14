@@ -620,11 +620,15 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
         if index < n1 {
             unsafe { builtin.mem.raw_read(T, slot_address(T, self.first_part.as_addr(), index)) }
         } else {
-            unsafe { builtin.mem.raw_read(T, slot_address(T, self.second_part.as_addr(), index - n1)) }
+            let rem = index - n1;
+            if rem >= self.second_part.len() {
+                builtin.control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
+            }
+            unsafe { builtin.mem.raw_read(T, slot_address(T, self.second_part.as_addr(), rem)) }
         }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> VecDequeSlice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &(self.first_part.*, self.second_part.*) VecDequeSlice<T> {
         self.subslice_from(start).unwrap_or(VecDequeSlice<T>.empty())
     }
 }
@@ -677,11 +681,14 @@ where
     fn list_pattern_view_get_len(*self) -> usize = self.raw_len.*;
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+        if index >= self.raw_len.* {
+            builtin.control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
+        }
         let slot = ring_index(self.raw_head.*, index, self.raw_cap.*);
         unsafe { builtin.mem.raw_read(T, slot_address(T, self.raw_addr.*, slot)) }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> VecDequeSlice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &self.buffer() VecDequeSlice<T> {
         let slices = self.as_slices();
         slices.subslice_from(start).unwrap_or(VecDequeSlice<T>.empty())
     }

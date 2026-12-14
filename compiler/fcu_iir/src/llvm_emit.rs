@@ -1140,6 +1140,11 @@ fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bo
     if resolved.env.is_empty() {
         return fcu.has_option_case_impl(resolved.term);
     }
+    if resolved.env.iter().all(|s| s.env.is_empty()) {
+        let flat_env: smallvec::SmallVec<[TermId; 4]> =
+            resolved.env.iter().map(|s| s.term).collect();
+        return fcu.has_option_case_impl_with_env(resolved.term, &flat_env);
+    }
     let Some(opt_tr) = fcu.protocols.option_case_trait else {
         return false;
     };
@@ -1162,11 +1167,19 @@ fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bo
     }
     for impl_decl in bucket {
         if let Some(hdr) = fcu.decls.impls.get(impl_decl.0) {
+            if hdr.named_impl.is_some() || hdr.phase == fcu::ImplPhase::Comptime {
+                continue;
+            }
             let mut pat_subst = Vec::new();
-            if match_option_case_subject_in_env(fcu, hdr.subject, &resolved, &mut pat_subst, 0) {
+            if !match_option_case_subject_in_env(fcu, hdr.subject, &resolved, &mut pat_subst, 0) {
+                continue;
+            }
+            // Issue 0092: only accept unconstrained impls in nested-env fallback; any
+            // constrained `OptionCase` impl must be verified via `has_option_case_impl_with_env`.
+            if hdr.clauses.len == 0 {
                 return true;
             }
-        } else {
+        } else if fcu.decls.meta(impl_decl).is_none() {
             return true;
         }
     }
@@ -4831,25 +4844,43 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(then_bb);
                 ctx.current_bb = then_bb;
                 ctx.terminated = false;
+                let then_is_never = then_br.is_some()
+                    && then_br.index() < ctx.unit.tys.len()
+                    && unwrap_value_term(self.fcu, ctx.unit.tys[then_br.index()].core)
+                        == TermId::NEVER;
                 let then_val = self.emit_inst(ctx, then_br)?;
                 if !ctx.terminated {
-                    let end_bb = ctx.current_bb;
-                    self.sink.build_br(merge_bb);
-                    incoming.push((then_val, end_bb));
+                    if then_is_never {
+                        self.sink.build_unreachable();
+                        ctx.terminated = true;
+                    } else {
+                        let end_bb = ctx.current_bb;
+                        self.sink.build_br(merge_bb);
+                        incoming.push((then_val, end_bb));
+                    }
                 }
 
                 self.sink.position_at_end(else_bb);
                 ctx.current_bb = else_bb;
                 ctx.terminated = false;
+                let else_is_never = else_br.is_some()
+                    && else_br.index() < ctx.unit.tys.len()
+                    && unwrap_value_term(self.fcu, ctx.unit.tys[else_br.index()].core)
+                        == TermId::NEVER;
                 let else_val = if else_br.is_some() {
                     self.emit_inst(ctx, else_br)?
                 } else {
                     self.sink.const_null(inst_ty)
                 };
                 if !ctx.terminated {
-                    let end_bb = ctx.current_bb;
-                    self.sink.build_br(merge_bb);
-                    incoming.push((else_val, end_bb));
+                    if else_is_never {
+                        self.sink.build_unreachable();
+                        ctx.terminated = true;
+                    } else {
+                        let end_bb = ctx.current_bb;
+                        self.sink.build_br(merge_bb);
+                        incoming.push((else_val, end_bb));
+                    }
                 }
 
                 self.sink.position_at_end(merge_bb);
@@ -5066,6 +5097,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let first_lbl = self.fresh_label("arm_test");
                     let mut cur_test_bb = self.sink.append_block(ctx.func, &first_lbl);
                     self.sink.build_br(cur_test_bb);
+                    let scrut_reload_local = match ctx.unit.inst_view(value) {
+                        Some(IirInstView::Local(loc))
+                            if loc.index() < ctx.local_slots.len()
+                                && !self.is_void_term(scrut_ty_term) =>
+                        {
+                            Some(loc)
+                        }
+                        _ => None,
+                    };
+                    let scrut_ll_ty = self.lower_type(scrut_ty_term);
+                    let mut prev_arm_had_guard = false;
                     for (ai, arm) in arms.iter().enumerate() {
                         let next_fail_bb = if ai + 1 < arms.len() {
                             let lbl = self.fresh_label("arm_test");
@@ -5077,6 +5119,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.position_at_end(cur_test_bb);
                         ctx.current_bb = cur_test_bb;
                         ctx.terminated = false;
+                        // Issue 0094: if an earlier arm's guard ran and failed, reload a
+                        // direct local scrutinee from its stack slot so mutations made inside
+                        // the guard (e.g. `v.clear(); v.shrink_to_fit()`) are observed cleanly.
+                        let cur_scrut_val = if prev_arm_had_guard {
+                            if let Some(loc) = scrut_reload_local {
+                                self.sink.build_load(
+                                    scrut_ll_ty,
+                                    ctx.local_slots[loc.index()],
+                                    "match_scrut_reload",
+                                )
+                            } else {
+                                scrut_val
+                            }
+                        } else {
+                            scrut_val
+                        };
                         let prev_wild_drops = std::mem::take(&mut ctx.active_wild_drops);
                         let mut arm_wild_list: Vec<(LlvmValId, LlvmValId, u32)> = Vec::new();
                         if self.pat_moves_non_copy_emit(ctx.unit, arm.pattern) {
@@ -5106,31 +5164,45 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.emit_pattern_match(
                             ctx,
                             arm.pattern,
-                            scrut_val,
+                            cur_scrut_val,
                             scrut_ty_term,
                             next_fail_bb,
                             &mut used_fail,
                         )?;
                         ctx.active_wild_drops = prev_wild_drops;
+                        if arm.guard.is_some() {
+                            prev_arm_had_guard = true;
+                        }
                         if arm.guard.is_some() && !ctx.terminated {
                             let gv = self.emit_inst(ctx, arm.guard)?;
-                            let body_lbl = self.fresh_label("arm_body");
-                            let body_bb = self.sink.append_block(ctx.func, &body_lbl);
-                            used_fail = true;
-                            self.sink.build_cond_br(gv, body_bb, next_fail_bb);
-                            self.sink.position_at_end(body_bb);
-                            ctx.current_bb = body_bb;
-                            ctx.terminated = false;
+                            if !ctx.terminated {
+                                let body_lbl = self.fresh_label("arm_body");
+                                let body_bb = self.sink.append_block(ctx.func, &body_lbl);
+                                used_fail = true;
+                                self.sink.build_cond_br(gv, body_bb, next_fail_bb);
+                                self.sink.position_at_end(body_bb);
+                                ctx.current_bb = body_bb;
+                                ctx.terminated = false;
+                            }
                         }
                         if !ctx.terminated && !arm_wild_list.is_empty() {
                             self.emit_wild_drop_cleanups(ctx, &arm_wild_list)?;
                         }
                         if !ctx.terminated {
+                            let arm_is_never = arm.body.is_some()
+                                && arm.body.index() < ctx.unit.tys.len()
+                                && unwrap_value_term(self.fcu, ctx.unit.tys[arm.body.index()].core)
+                                    == TermId::NEVER;
                             let arm_val = self.emit_inst(ctx, arm.body)?;
                             if !ctx.terminated {
-                                let end_bb = ctx.current_bb;
-                                self.sink.build_br(merge_bb);
-                                incoming.push((arm_val, end_bb));
+                                if arm_is_never {
+                                    self.sink.build_unreachable();
+                                    ctx.terminated = true;
+                                } else {
+                                    let end_bb = ctx.current_bb;
+                                    self.sink.build_br(merge_bb);
+                                    incoming.push((arm_val, end_bb));
+                                }
                             }
                         }
                         if ai + 1 == arms.len() {

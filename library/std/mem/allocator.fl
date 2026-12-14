@@ -29,6 +29,9 @@ derive Clone, Copy for RawBlock;
 
 impl RawBlock {
     pub pure fn dangling(layout: Layout) -> ?Self {
+        if layout.byte_size() != 0u64 {
+            return null;
+        }
         let align? = layout.byte_alignment_usize() else { return null; };
         if align == 0 {
             return null;
@@ -39,7 +42,7 @@ impl RawBlock {
         }
     }
 
-    pub pure fn from_raw_parts(addr: usize, layout: Layout) -> Self {
+    pub unsafe pure fn from_raw_parts(addr: usize, layout: Layout) -> Self {
         RawBlock {
             raw_addr: addr,
             raw_layout: layout,

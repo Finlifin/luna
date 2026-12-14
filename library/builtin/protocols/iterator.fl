@@ -647,32 +647,30 @@ pub trait Iterator {
         K :- Ord,
         c: IterationType.vars.Closure,
     {
-        var best: ?Tuple<K, Item> = null;
+        var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
                 var cand = value;
-                let cand_key = key(cand.ref);
                 let prev = best;
                 best = null;
                 best = prev match {
                     current? => {
-                        let (cur_key, cur_val) = current;
-                        K.as(Ord).cmp(cand_key.ref, cur_key.ref) match {
-                            .less => (cand_key, cand),
-                            _ => (cur_key, cur_val),
+                        var cur_val = current;
+                        let ord = do {
+                            let cand_key = key(cand.ref);
+                            let cur_key = key(cur_val.ref);
+                            K.as(Ord).cmp(cand_key.ref, cur_key.ref)
+                        };
+                        ord match {
+                            .less => cand,
+                            _ => cur_val,
                         }
                     },
-                    null => (cand_key, cand),
+                    null => cand,
                 }
             },
         }
-        best match {
-            pair? => {
-                let (_, v) = pair;
-                v
-            },
-            null => null,
-        }
+        best
     }
 
     inline fn max_by_key(self, key: %c fn(*Item) -> K) -> ?Item
@@ -680,33 +678,31 @@ pub trait Iterator {
         K :- Ord,
         c: IterationType.vars.Closure,
     {
-        var best: ?Tuple<K, Item> = null;
+        var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
                 var cand = value;
-                let cand_key = key(cand.ref);
                 let prev = best;
                 best = null;
                 best = prev match {
                     current? => {
-                        let (cur_key, cur_val) = current;
-                        K.as(Ord).cmp(cand_key.ref, cur_key.ref) match {
-                            .less => (cur_key, cur_val),
-                            .equal => (cand_key, cand),
-                            .greater => (cand_key, cand),
+                        var cur_val = current;
+                        let ord = do {
+                            let cand_key = key(cand.ref);
+                            let cur_key = key(cur_val.ref);
+                            K.as(Ord).cmp(cand_key.ref, cur_key.ref)
+                        };
+                        ord match {
+                            .less => cur_val,
+                            .equal => cand,
+                            .greater => cand,
                         }
                     },
-                    null => (cand_key, cand),
+                    null => cand,
                 }
             },
         }
-        best match {
-            pair? => {
-                let (_, v) = pair;
-                v
-            },
-            null => null,
-        }
+        best
     }
 
     inline fn eq_by(
@@ -2625,7 +2621,7 @@ where
         self.peek_with(|p| p.*)
     }
 
-    pub fn next_if(*self, pred: %c fn(*T) -> bool) -> &I.as(StepIterator).item_view(self.iter) ?T
+    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &I.as(StepIterator).item_view(self.iter) ?T
     where
         c: IterationType.vars.Closure,
     {

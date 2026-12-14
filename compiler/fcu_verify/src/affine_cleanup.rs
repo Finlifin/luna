@@ -545,12 +545,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     )
                 {
                     has_custom_drop = self.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                        !self
-                            .pt
+                        self.pt
                             .fcu
-                            .impl_index
-                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
-                            .is_empty()
+                            .find_matching_trait_impl(
+                                dt,
+                                ty,
+                                &self.proven_copy_rigids,
+                                &self.proven_linear_rigids,
+                            )
+                            .is_some()
                     });
                     let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
                     let words = self.pt.fcu.pool.extra_slice(hdr.fields);
@@ -821,12 +824,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                     });
                                 let custom_drop =
                                     self.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                                        !self
-                                            .pt
+                                        self.pt
                                             .fcu
-                                            .impl_index
-                                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
-                                            .is_empty()
+                                            .find_matching_trait_impl(
+                                                dt,
+                                                src_ty,
+                                                &self.proven_copy_rigids,
+                                                &self.proven_linear_rigids,
+                                            )
+                                            .is_some()
                                     });
                                 (pat_sub_count < total_fields || has_wild, custom_drop)
                             }
@@ -4378,36 +4384,34 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         if moved_fields.is_empty() {
             return;
         }
-        let semantic_pool::TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) else {
+        let semantic_pool::TermData::Nominal { decl: _, .. } = self.pt.fcu.pool.view(ty) else {
             return;
         };
         let Some(drop_trait) = self.pt.fcu.protocols.drop_trait else {
             return;
         };
-        let impl_decls = self
-            .pt
-            .fcu
-            .impl_index
-            .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+        let Some(imp_decl) = self.pt.fcu.find_matching_trait_impl(
+            drop_trait,
+            ty,
+            &self.proven_copy_rigids,
+            &self.proven_linear_rigids,
+        ) else {
+            return;
+        };
         let mut drop_method_decl = None;
-        for imp_decl in impl_decls {
-            if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
-                for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
-                    let m_decl = fcu::DeclId(raw_m);
-                    if self
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(m_decl)
-                        .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
-                    {
-                        drop_method_decl = Some(m_decl);
-                        break;
-                    }
+        if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
+            for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
+                let m_decl = fcu::DeclId(raw_m);
+                if self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(m_decl)
+                    .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
+                {
+                    drop_method_decl = Some(m_decl);
+                    break;
                 }
-            }
-            if drop_method_decl.is_some() {
-                break;
             }
         }
         let Some(drop_fn) = drop_method_decl else {
@@ -4800,9 +4804,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let fw = fcu.pool.extra_slice(nh.fields);
                 let field_count = fw.len() / 2;
                 let direct_linear = fcu.protocols.linear_trait.is_some_and(|lt| {
-                    !fcu.impl_index
-                        .lookup_bucket(lt, fcu::TypeHeadKey::nominal(decl))
-                        .is_empty()
+                    fcu.find_matching_trait_impl(
+                        lt,
+                        ty,
+                        &self.proven_copy_rigids,
+                        &self.proven_linear_rigids,
+                    )
+                    .is_some()
                 });
                 // If the struct itself directly implements `Linear`, ALL of its fields must be
                 // destructured/moved (partial field move leaves the linear struct shell unconsumed).
@@ -5746,6 +5754,13 @@ fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], d
                     .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1))
         }
         semantic_pool::TermData::Nominal { decl, args } => {
+            if fcu
+                .protocols
+                .linear_trait
+                .is_some_and(|lt| fcu.find_matching_trait_impl(lt, ty, &[], proven).is_some())
+            {
+                return true;
+            }
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
                 let resolve_field_ty = |fty: TermId| -> TermId {
                     match fcu.pool.view(fty) {
@@ -5853,6 +5868,14 @@ fn is_copy_with_proven_rigids(
         semantic_pool::TermData::Tuple(elems) => elems
             .iter()
             .all(|&e| is_copy_with_proven_rigids(pt, e, provider, proven, depth + 1)),
+        semantic_pool::TermData::Nominal { .. } => {
+            !is_linear_with_proven_rigids(pt.fcu, ty, &[], depth + 1)
+                && pt.fcu.protocols.copy_trait.is_some_and(|ct| {
+                    pt.fcu
+                        .find_matching_trait_impl(ct, ty, proven, &[])
+                        .is_some()
+                })
+        }
         semantic_pool::TermData::NormalForm { args, .. } => {
             !args.is_empty()
                 && args

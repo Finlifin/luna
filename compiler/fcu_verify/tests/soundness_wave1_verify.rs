@@ -161,6 +161,33 @@ fn alloc_nominal_struct(fcu: &Fcu, name: &str, fields: &[(&str, TermId)]) -> (De
     (decl, ty)
 }
 
+fn publish_test_impl(
+    fcu: &Fcu,
+    trait_decl: DeclId,
+    target_decl: DeclId,
+    target_ty: TermId,
+    impl_decl: DeclId,
+) {
+    fcu.decls.impls.publish(
+        impl_decl.0,
+        fcu::ImplHeaderData {
+            trait_decl,
+            subject: target_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: fcu::ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        trait_decl,
+        fcu::TypeHeadKey::nominal(target_decl),
+        vec![impl_decl],
+    );
+}
+
 // ============================================================================
 // Issue 0058 — Arith/Termination Prover Soundness
 // ============================================================================
@@ -1415,11 +1442,7 @@ fn issue_0061_dyn_cast_by_value_linear_rejected_e7409() {
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
-    fcu.impl_index.publish_bucket(
-        lin_trait,
-        fcu::TypeHeadKey::nominal(must_close_decl),
-        vec![lin_impl],
-    );
+    publish_test_impl(&fcu, lin_trait, must_close_decl, must_close_ty, lin_impl);
     let dyn_ping = fcu.pool.intern_term(
         ThreadId::MAIN,
         &TermKey::TraitObject {
@@ -1633,11 +1656,7 @@ fn issue_0061_dyn_call_borrow_preserves_scope_exit_drop_for_trait_object() {
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
-    fcu.impl_index.publish_bucket(
-        drop_trait,
-        fcu::TypeHeadKey::nominal(tracked_decl),
-        vec![drop_impl],
-    );
+    publish_test_impl(&fcu, drop_trait, tracked_decl, tracked_ty, drop_impl);
 
     let local_use = alloc_fn_decl(
         &fcu,
@@ -1745,11 +1764,7 @@ fn issue_0068_dp_break_and_continue_linear_bypass_rejected_e7409() {
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
-    fcu.impl_index.publish_bucket(
-        lin_trait,
-        fcu::TypeHeadKey::nominal(must_close_decl),
-        vec![lin_impl],
-    );
+    publish_test_impl(&fcu, lin_trait, must_close_decl, must_close_ty, lin_impl);
 
     let eff_a = alloc_decl(
         &fcu,
@@ -2068,11 +2083,7 @@ fn issue_0068_dp_multi_arm_diverging_and_early_return_drop_records_drop_roots() 
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
-    fcu.impl_index.publish_bucket(
-        lin_trait,
-        fcu::TypeHeadKey::nominal(must_close_decl),
-        vec![lin_impl],
-    );
+    publish_test_impl(&fcu, lin_trait, must_close_decl, must_close_ty, lin_impl);
 
     let (tracked_decl, tracked_ty) = alloc_nominal_struct(&fcu, "Tracked", &[("id", TermId::I32)]);
     let drop_impl = alloc_fn_decl(
@@ -2081,11 +2092,7 @@ fn issue_0068_dp_multi_arm_diverging_and_early_return_drop_records_drop_roots() 
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
-    fcu.impl_index.publish_bucket(
-        drop_trait,
-        fcu::TypeHeadKey::nominal(tracked_decl),
-        vec![drop_impl],
-    );
+    publish_test_impl(&fcu, drop_trait, tracked_decl, tracked_ty, drop_impl);
 
     let eff_lin = alloc_decl(
         &fcu,

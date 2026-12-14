@@ -18,7 +18,7 @@ use crate::memory_effects::verify_memory_effects;
 use crate::provider::{
     CalleeContractView, CalleeOracle, VerifyBodyProvider, resolve_body_contract_header,
 };
-use crate::scc::{discover_private_scc, run_scc_kleene_fixpoint};
+use crate::scc::{discover_private_scc, discover_same_pkg_mutual_cycle, run_scc_kleene_fixpoint};
 
 /// Single-unit `FnVerify` entry point (`04-downstream-no-package.md` §2.3).
 ///
@@ -210,7 +210,13 @@ fn verify_decl_claimed(
         return Ok(id);
     };
 
-    let mut oracle = SingleFlightOracle { provider };
+    let in_mutual_cycle = discover_same_pkg_mutual_cycle(pt, decl, provider);
+    let caller_pkg = provider.resolve_meta(pt.fcu, decl).map(|m| m.pkg);
+    let mut oracle = SingleFlightOracle {
+        provider,
+        in_mutual_cycle,
+        caller_pkg,
+    };
     let (mut draft, first_err) =
         verify_body_with_oracle(pt, unit, decl, (*body_arc).as_ref(), provider, &mut oracle);
 
@@ -219,7 +225,9 @@ fn verify_decl_claimed(
             .decls
             .verify_summaries
             .publish(decl.0, FnSummaryId::NONE);
-        maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+        if !in_mutual_cycle {
+            maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+        }
         return Err(diag);
     }
 
@@ -227,7 +235,9 @@ fn verify_decl_claimed(
     pt.fcu.decls.verify_summaries.publish(decl.0, id);
 
     // 4. Streaming `BodyIr` drop hook (`check_mode = true`) IMMEDIATELY after summary publication!
-    maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+    if !in_mutual_cycle {
+        maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+    }
     Ok(id)
 }
 
@@ -272,7 +282,13 @@ fn verify_instance_claimed(
         return Ok(draft.publish_to(pt.fcu));
     };
 
-    let mut oracle = SingleFlightOracle { provider };
+    let in_mutual_cycle = discover_same_pkg_mutual_cycle(pt, owner_decl, provider);
+    let caller_pkg = provider.resolve_meta(pt.fcu, owner_decl).map(|m| m.pkg);
+    let mut oracle = SingleFlightOracle {
+        provider,
+        in_mutual_cycle,
+        caller_pkg,
+    };
     let (mut draft, first_err) = verify_body_with_oracle(
         pt,
         unit,
@@ -302,7 +318,11 @@ fn verify_drop_glue_claimed(
 
     if let Some(body_arc) = provider.body_for(pt, key)? {
         let decl = body_arc.header.decl;
-        let mut oracle = SingleFlightOracle { provider };
+        let mut oracle = SingleFlightOracle {
+            provider,
+            in_mutual_cycle: false,
+            caller_pkg: provider.resolve_meta(pt.fcu, decl).map(|m| m.pkg),
+        };
         let (mut draft, first_err) =
             verify_body_with_oracle(pt, unit, decl, (*body_arc).as_ref(), provider, &mut oracle);
         if let Some(diag) = first_err {
@@ -348,30 +368,23 @@ fn verify_drop_glue_claimed(
     // If `ty` is a nominal type with an explicit `impl Drop for ty`, inspect its `drop` method
     // summary/interface contract so `DropGlue(ty)` accurately propagates `system()`, `Write`,
     // and pure `outcomes empty_effect()` drops (`p5_e7301_implicit_drop_system`, `p6_pure_impure_drop`).
-    if let semantic_pool::TermData::Nominal { decl, .. } = pt.fcu.pool.view(ty) {
-        if let Some(drop_trait) = pt.fcu.protocols.drop_trait {
-            let impl_decls = pt
-                .fcu
-                .impl_index
-                .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+    if let semantic_pool::TermData::Nominal { .. } = pt.fcu.pool.view(ty) {
+        if let Some(drop_trait) = pt.fcu.protocols.drop_trait
+            && let Some(imp_decl) = pt.fcu.find_matching_trait_impl(drop_trait, ty, &[], &[])
+        {
             let mut drop_method_decl = None;
-            for imp_decl in impl_decls {
-                if let Some(hdr) = pt.fcu.decls.impls.get(imp_decl.0) {
-                    for &raw_m in pt.fcu.pool.extra_slice(hdr.methods) {
-                        let m_decl = DeclId(raw_m);
-                        if pt
-                            .fcu
-                            .decls
-                            .meta(m_decl)
-                            .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "drop")
-                        {
-                            drop_method_decl = Some(m_decl);
-                            break;
-                        }
+            if let Some(hdr) = pt.fcu.decls.impls.get(imp_decl.0) {
+                for &raw_m in pt.fcu.pool.extra_slice(hdr.methods) {
+                    let m_decl = DeclId(raw_m);
+                    if pt
+                        .fcu
+                        .decls
+                        .meta(m_decl)
+                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "drop")
+                    {
+                        drop_method_decl = Some(m_decl);
+                        break;
                     }
-                }
-                if drop_method_decl.is_some() {
-                    break;
                 }
             }
             if let Some(drop_fn) = drop_method_decl {
@@ -488,7 +501,11 @@ pub fn verify_specialized_body_summary(
     provider: &dyn VerifyBodyProvider,
 ) -> FnSummaryId {
     let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
-    let mut oracle = SingleFlightOracle { provider };
+    let mut oracle = SingleFlightOracle {
+        provider,
+        in_mutual_cycle: discover_same_pkg_mutual_cycle(pt, decl, provider),
+        caller_pkg: provider.resolve_meta(pt.fcu, decl).map(|m| m.pkg),
+    };
     let (mut draft, _first_err) =
         verify_body_with_oracle(pt, unit, decl, body, provider, &mut oracle);
     draft.publish_to(pt.fcu)
@@ -591,6 +608,8 @@ pub(crate) fn verify_body_with_oracle(
 /// Standard single-flight oracle used for acyclic & interface-boundary verification.
 struct SingleFlightOracle<'a> {
     provider: &'a dyn VerifyBodyProvider,
+    in_mutual_cycle: bool,
+    caller_pkg: Option<fcu::PackageId>,
 }
 
 impl CalleeOracle for SingleFlightOracle<'_> {
@@ -613,9 +632,18 @@ impl CalleeOracle for SingleFlightOracle<'_> {
             pt.record_dep(Dependee::DeclSig(callee));
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            return Ok(CalleeContractView::from_interface_signature(
-                pt.fcu, meta, sig, contract,
-            ));
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+            // Issue 0086: never trust a same-package cyclic callee's declared `P5` `TERMINATES`
+            // circularly across `pub` / cross-module boundaries.
+            if view.flags.contains(VerifyFlags::TERMINATES)
+                && meta.is_some_and(|m| self.caller_pkg.map_or(true, |p| p == m.pkg))
+                && discover_same_pkg_mutual_cycle(pt, callee, self.provider)
+            {
+                view.flags = VerifyFlags(view.flags.0 & !VerifyFlags::TERMINATES);
+                view.stack_bound_kind = StackBoundKind::Unbounded;
+            }
+            return Ok(view);
         }
 
         // Same-module private callee: demand its `FnVerificationSummary` via single-flight!
@@ -651,7 +679,7 @@ impl CalleeOracle for SingleFlightOracle<'_> {
     }
 
     fn is_in_cyclic_scc(&self) -> bool {
-        false
+        self.in_mutual_cycle
     }
 }
 

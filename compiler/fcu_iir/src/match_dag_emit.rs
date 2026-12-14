@@ -303,11 +303,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.emit_osdc_set_local_live(ctx, local);
                 }
             }
+            let arm_has_never_local = spec.arm_locals[ai].iter().any(|&local| {
+                local.index() < ctx.unit.locals.len()
+                    && unwrap_value_term(self.fcu, ctx.unit.locals[local.index()].ty.core)
+                        == TermId::NEVER
+            });
+            let arm_body_is_never = arms[ai].body.is_some()
+                && arms[ai].body.index() < ctx.unit.tys.len()
+                && unwrap_value_term(self.fcu, ctx.unit.tys[arms[ai].body.index()].core)
+                    == TermId::NEVER;
             let arm_val = self.emit_inst(ctx, arms[ai].body)?;
             if !ctx.terminated {
-                let end_bb = ctx.current_bb;
-                self.sink.build_br(merge_bb);
-                incoming.push((arm_val, end_bb));
+                if arm_body_is_never || arm_has_never_local {
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                } else {
+                    let end_bb = ctx.current_bb;
+                    self.sink.build_br(merge_bb);
+                    incoming.push((arm_val, end_bb));
+                }
             }
         }
 
@@ -328,6 +342,85 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     // ── Strict Structural & Type Validator ────────────────────────────────────
+
+    /// Returns `true` if `root` (a match guard IIR expression) may mutate memory, invoke
+    /// arbitrary code/effects, or otherwise invalidate cached pattern-view observations.
+    fn guard_may_have_side_effects(&self, unit: &IirUnit, root: IirId) -> bool {
+        let mut stack = vec![root];
+        let mut visited = FxHashSet::default();
+        while let Some(id) = stack.pop() {
+            if !id.is_some() || !visited.insert(id) {
+                continue;
+            }
+            let Some(v) = unit.inst_view(id) else {
+                return true;
+            };
+            match v {
+                IirInstView::Unit
+                | IirInstView::LitBool(_)
+                | IirInstView::LitI64(_)
+                | IirInstView::LitU64(_)
+                | IirInstView::LitF64(_)
+                | IirInstView::LitChar(_)
+                | IirInstView::LitStr(_)
+                | IirInstView::Local(_)
+                | IirInstView::OptionalAbsent => {}
+                IirInstView::Discard(e)
+                | IirInstView::Not(e)
+                | IirInstView::IntNeg(e)
+                | IirInstView::FloatNeg(e)
+                | IirInstView::OptionalPresent(e)
+                | IirInstView::ReadPtr(e)
+                | IirInstView::AddressOf(e)
+                | IirInstView::Let { value: e, .. }
+                | IirInstView::UnaryConv { operand: e, .. }
+                | IirInstView::BitSlice { value: e, .. }
+                | IirInstView::Field { value: e, .. }
+                | IirInstView::AnonField { value: e, .. }
+                | IirInstView::ErrorWrap { value: e, .. }
+                | IirInstView::UnsafeScope(e) => stack.push(e),
+                IirInstView::And(l, r)
+                | IirInstView::Or(l, r)
+                | IirInstView::BitEq(l, r)
+                | IirInstView::BitConcat(l, r)
+                | IirInstView::BitIndex(l, r)
+                | IirInstView::ScalarCmp {
+                    left: l, right: r, ..
+                }
+                | IirInstView::IntBinary {
+                    left: l, right: r, ..
+                }
+                | IirInstView::FloatBinary {
+                    left: l, right: r, ..
+                } => {
+                    stack.push(l);
+                    stack.push(r);
+                }
+                IirInstView::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    stack.push(cond);
+                    stack.push(then_br);
+                    stack.push(else_br);
+                }
+                IirInstView::Block { stmts, result } => {
+                    stack.extend(stmts);
+                    stack.push(result);
+                }
+                IirInstView::Tuple(xs)
+                | IirInstView::Array(xs)
+                | IirInstView::Record { fields: xs, .. }
+                | IirInstView::AnonRecord(xs)
+                | IirInstView::Variant { fields: xs, .. } => stack.extend(xs),
+                // Any call, write, assignment, effect, intrinsic, loop, cleanup, or unknown op
+                // conservatively counts as potentially mutating observed view state.
+                _ => return true,
+            }
+        }
+        false
+    }
 
     fn validate_match_plan_for_dag(
         &self,
@@ -390,6 +483,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     },
                 );
             }
+        }
+
+        // Issue 0094: if the match uses custom pattern views AND any arm guard may have
+        // side effects (writes, calls, effects, intrinsics, loops), fall back to sequential
+        // `emit_pattern_match` so `GuardCheck::on_fail` can NEVER serve stale `view_caches`
+        // or stay inside a pre-guard `Switch` subtree after the guard mutates observed state!
+        if !view_calls.is_empty()
+            && arms.iter().any(|arm| {
+                arm.guard.is_some() && self.guard_may_have_side_effects(ctx.unit, arm.guard)
+            })
+        {
+            return None;
         }
 
         // 1. Validate every arm's `PatId` tree and collect `SymId -> LocalIdx` maps.

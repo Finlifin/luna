@@ -10,7 +10,7 @@ use crate::decl_table::{
 use crate::dep_graph::Dependee;
 use crate::fcu::Fcu;
 use crate::handles::{
-    BodyIrHandle, BucketId, DeclId, FnSummaryId, ModuleId, OpenInstanceId, SymId, ThreadId,
+    BodyIrHandle, BucketId, DeclId, FnSummaryId, ModuleId, OpenInstanceId, SymId, TermId, ThreadId,
     TypeHeadKey,
 };
 use crate::scheduler::MAX_STEAL_NESTING;
@@ -584,6 +584,281 @@ impl<'fcu> PerThread<'fcu> {
         let unit = AnalUnit::impl_bucket(bucket_id);
         self.drive_unit(unit, exec)?;
         Ok(self.fcu.impl_index.lookup_bucket(trait_id, head))
+    }
+
+    /// Ensure all `ImplHeader`s relevant to resolving `ty :- trait_id` (including bucket impls,
+    /// blanket impls, and recursively any `where` constraint traits referenced in their `clauses`)
+    /// are published in `self.fcu.decls.impls`.
+    pub fn ensure_trait_impl_headers_for_term<E: UnitExecutor>(
+        &mut self,
+        trait_id: DeclId,
+        ty: TermId,
+        exec: &E,
+    ) {
+        let mut visited = smallvec::SmallVec::<[(DeclId, TermId); 16]>::new();
+        self.ensure_trait_impl_headers_rec(trait_id, ty, exec, 0, &mut visited);
+    }
+
+    /// Ensure `ImplHeader`s and concrete `COMPTIME_PRED` evaluations for `Copy`, `Linear`,
+    /// `Drop`, and `OptionCase` (and their `where` constraint traits) are published for every
+    /// nominal type occurring inside `ty`.
+    pub fn ensure_protocol_impl_headers_for_term<E: UnitExecutor>(&mut self, ty: TermId, exec: &E) {
+        let mut visited_terms = smallvec::SmallVec::<[TermId; 16]>::new();
+        let mut visited_pairs = smallvec::SmallVec::<[(DeclId, TermId); 16]>::new();
+        self.ensure_protocol_impl_headers_rec(ty, exec, 0, &mut visited_terms, &mut visited_pairs);
+    }
+
+    fn ensure_protocol_impl_headers_rec<E: UnitExecutor>(
+        &mut self,
+        ty: TermId,
+        exec: &E,
+        depth: usize,
+        visited_terms: &mut smallvec::SmallVec<[TermId; 16]>,
+        visited_pairs: &mut smallvec::SmallVec<[(DeclId, TermId); 16]>,
+    ) {
+        if depth > 12 || visited_terms.contains(&ty) {
+            return;
+        }
+        visited_terms.push(ty);
+        let proto_traits = [
+            self.fcu.protocols.copy_trait,
+            self.fcu.protocols.linear_trait,
+            self.fcu.protocols.drop_trait,
+            self.fcu.protocols.option_case_trait,
+        ];
+        match self.fcu.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, args } => {
+                for tr in proto_traits.into_iter().flatten() {
+                    self.ensure_trait_impl_headers_rec(tr, ty, exec, 0, visited_pairs);
+                }
+                let args_vec: smallvec::SmallVec<[TermId; 4]> = args.into_iter().collect();
+                for &a in &args_vec {
+                    self.ensure_protocol_impl_headers_rec(
+                        a,
+                        exec,
+                        depth + 1,
+                        visited_terms,
+                        visited_pairs,
+                    );
+                }
+                // Also inspect instantiated field types of already-published struct/newtype
+                // headers so structural checks (e.g. `Wrapper { v: Simd<u8, 16> }`) have
+                // their nested protocol impl headers & comptime predicates cached too.
+                if let Some(nhdr) = self.fcu.decls.nominals.get(decl.0).copied()
+                    && !nhdr.fields.is_empty()
+                {
+                    let field_tys: smallvec::SmallVec<[TermId; 8]> = self
+                        .fcu
+                        .pool
+                        .extra_slice(nhdr.fields)
+                        .chunks_exact(2)
+                        .map(|w| TermId(w[1]))
+                        .collect();
+                    for fty in field_tys {
+                        let inst_fty = if args_vec.is_empty() {
+                            fty
+                        } else {
+                            semantic_pool::subst_term(&self.fcu.pool, self.tid, fty, 0, &args_vec)
+                        };
+                        self.ensure_protocol_impl_headers_rec(
+                            inst_fty,
+                            exec,
+                            depth + 1,
+                            visited_terms,
+                            visited_pairs,
+                        );
+                    }
+                }
+            }
+            semantic_pool::TermData::Optional(inner)
+            | semantic_pool::TermData::Pointer(inner)
+            | semantic_pool::TermData::Lift(inner)
+            | semantic_pool::TermData::Computation { result: inner, .. } => {
+                self.ensure_protocol_impl_headers_rec(
+                    inner,
+                    exec,
+                    depth + 1,
+                    visited_terms,
+                    visited_pairs,
+                );
+            }
+            semantic_pool::TermData::Tuple(es) => {
+                let ev: smallvec::SmallVec<[TermId; 4]> = es.into_iter().collect();
+                for e in ev {
+                    self.ensure_protocol_impl_headers_rec(
+                        e,
+                        exec,
+                        depth + 1,
+                        visited_terms,
+                        visited_pairs,
+                    );
+                }
+            }
+            semantic_pool::TermData::Record(fs) => {
+                let fv: smallvec::SmallVec<[TermId; 4]> = fs.into_iter().map(|(_, t)| t).collect();
+                for f in fv {
+                    self.ensure_protocol_impl_headers_rec(
+                        f,
+                        exec,
+                        depth + 1,
+                        visited_terms,
+                        visited_pairs,
+                    );
+                }
+            }
+            semantic_pool::TermData::ErrorResult { errors, result } => {
+                let ev: smallvec::SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                self.ensure_protocol_impl_headers_rec(
+                    result,
+                    exec,
+                    depth + 1,
+                    visited_terms,
+                    visited_pairs,
+                );
+                for e in ev {
+                    self.ensure_protocol_impl_headers_rec(
+                        e,
+                        exec,
+                        depth + 1,
+                        visited_terms,
+                        visited_pairs,
+                    );
+                }
+            }
+            semantic_pool::TermData::NormalForm { args, .. } => {
+                let av: smallvec::SmallVec<[TermId; 4]> = args.into_iter().collect();
+                for a in av {
+                    self.ensure_protocol_impl_headers_rec(
+                        a,
+                        exec,
+                        depth + 1,
+                        visited_terms,
+                        visited_pairs,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_trait_impl_headers_rec<E: UnitExecutor>(
+        &mut self,
+        trait_id: DeclId,
+        ty: TermId,
+        exec: &E,
+        depth: usize,
+        visited: &mut smallvec::SmallVec<[(DeclId, TermId); 16]>,
+    ) {
+        if depth > 8 || visited.contains(&(trait_id, ty)) {
+            return;
+        }
+        visited.push((trait_id, ty));
+
+        let head_opt = match self.fcu.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
+            semantic_pool::TermData::NormalForm { head, .. } => {
+                Some(TypeHeadKey::normal_form(head))
+            }
+            semantic_pool::TermData::Primitive(p) => p.fixed_id().map(TypeHeadKey::primitive),
+            semantic_pool::TermData::Pointer(_) => Some(TypeHeadKey::pointer()),
+            semantic_pool::TermData::Optional(_) => Some(TypeHeadKey::optional()),
+            _ => None,
+        };
+
+        let mut impls = smallvec::SmallVec::<[DeclId; 8]>::new();
+        if let Some(head) = head_opt {
+            if let Ok(bucket) = self.ensure_impl_bucket(trait_id, head, exec) {
+                impls.extend(bucket);
+            } else {
+                impls.extend(self.fcu.impl_index.lookup_bucket(trait_id, head));
+            }
+        }
+        for d in self.fcu.impl_index.lookup_blankets(trait_id) {
+            if !impls.contains(&d) {
+                impls.push(d);
+            }
+        }
+
+        for impl_decl in impls {
+            if self.fcu.decls.impls.get(impl_decl.0).is_none()
+                && self.fcu.decls.meta(impl_decl).is_some()
+            {
+                let _ = self.ensure_impl_header(impl_decl, exec);
+            }
+            let Some(hdr) = self.fcu.decls.impls.get(impl_decl.0).copied() else {
+                continue;
+            };
+            let Some(subst_args) = self.fcu.match_impl_subject_closed(impl_decl, ty) else {
+                continue;
+            };
+            let words = self.fcu.pool.extra_slice(hdr.clauses);
+            let mut next_bounds = smallvec::SmallVec::<[(DeclId, TermId); 4]>::new();
+            let mut pred_exprs = smallvec::SmallVec::<[TermId; 2]>::new();
+            let mut wi = 0usize;
+            while wi < words.len() {
+                match words[wi] {
+                    1 if wi + 1 < words.len() => wi += 2,
+                    2 | 6 if wi + 3 < words.len() => {
+                        let b_subj = TermId(words[wi + 1]);
+                        let b_trait = DeclId(words[wi + 2]);
+                        let n = words[wi + 3] as usize;
+                        if wi + 4 + n > words.len() {
+                            break;
+                        }
+                        let resolved_subj = if subst_args.is_empty() {
+                            b_subj
+                        } else {
+                            semantic_pool::subst_term(
+                                &self.fcu.pool,
+                                self.tid,
+                                b_subj,
+                                0,
+                                &subst_args,
+                            )
+                        };
+                        next_bounds.push((b_trait, resolved_subj));
+                        wi += 4 + n;
+                    }
+                    3..=5 if wi + 2 < words.len() => wi += 3,
+                    7 if wi + 2 < words.len() => {
+                        pred_exprs.push(TermId(words[wi + 1]));
+                        wi += 3;
+                    }
+                    _ => break,
+                }
+            }
+            for pred_expr in pred_exprs {
+                if self
+                    .fcu
+                    .lookup_comptime_pred(impl_decl, pred_expr, &subst_args)
+                    .is_none()
+                {
+                    let inst_pred = if subst_args.is_empty() {
+                        pred_expr
+                    } else {
+                        semantic_pool::subst_term(
+                            &self.fcu.pool,
+                            self.tid,
+                            pred_expr,
+                            0,
+                            &subst_args,
+                        )
+                    };
+                    let evaled = exec.normalize_term(self, inst_pred);
+                    if let semantic_pool::TermData::ValBool(actual) = self.fcu.pool.view(evaled) {
+                        self.fcu.cache_comptime_pred(
+                            impl_decl,
+                            pred_expr,
+                            subst_args.clone(),
+                            actual,
+                        );
+                    }
+                }
+            }
+            for (b_trait, b_subj) in next_bounds {
+                self.ensure_trait_impl_headers_rec(b_trait, b_subj, exec, depth + 1, visited);
+            }
+        }
     }
 
     pub fn ensure_alias_def<E: UnitExecutor>(

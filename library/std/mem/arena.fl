@@ -62,7 +62,7 @@ pub struct FixedBufferAllocator {
 }
 
 impl FixedBufferAllocator {
-    pub fn from_raw_block(block: RawBlock) -> Self {
+    pub unsafe fn from_raw_block(block: RawBlock) -> Self {
         let cap = block.layout().byte_size_usize() match {
             value? => value,
             null => 0,
@@ -141,7 +141,7 @@ impl FixedBufferAllocator {
         }
         self.offset.* = next_end - base;
         self.live_count.* = builtin.math.wrapping_add(self.live_count.*, 1);
-        RawBlock.from_raw_parts(aligned, layout)
+        unsafe { RawBlock.from_raw_parts(aligned, layout) }
     }
 
     fn dealloc_raw(*self, block: RawBlock) {
@@ -822,18 +822,18 @@ where
         if align <= 8 {
             if size <= builtin.math.wrapping_sub(end, aligned) {
                 self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
-                return RawBlock.from_raw_parts(aligned, layout);
+                return unsafe { RawBlock.from_raw_parts(aligned, layout) };
             }
         } else if aligned >= cursor
             and aligned <= end
             and size <= builtin.math.wrapping_sub(end, aligned)
         {
             self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
-            return RawBlock.from_raw_parts(aligned, layout);
+            return unsafe { RawBlock.from_raw_parts(aligned, layout) };
         }
         let addr = self.alloc_cold_raw(size, align);
         if addr > 1 {
-            return RawBlock.from_raw_parts(addr, layout);
+            return unsafe { RawBlock.from_raw_parts(addr, layout) };
         }
         if addr == 0 {
             return error AllocErr.OutOfMemory;
@@ -862,8 +862,8 @@ where
         }
         unsafe {
             builtin.mem.set_bytes(addr, 0, size);
+            RawBlock.from_raw_parts(addr, layout)
         }
-        RawBlock.from_raw_parts(addr, layout)
     }
 
     ^attrs.compilation.inline_always

@@ -311,6 +311,11 @@ pub struct Fcu {
     // ── Content-addressed specializations & comptime memoization ─────────────
     pub open_instances: OpenInstanceTable,
     pub comptime_memo: ComptimeMemoTable,
+    /// Cached evaluations of `COMPTIME_PRED` impl clauses:
+    /// maps `(impl_decl, pred_expr_term, ground_subst_args)` -> evaluated `bool`.
+    pub comptime_pred_cache: parking_lot::RwLock<
+        rustc_hash::FxHashMap<(DeclId, TermId, smallvec::SmallVec<[TermId; 4]>), bool>,
+    >,
     pub runtime_origins: GlobalRuntimeOrigins,
     pub refinements: RefinementPool,
     pub pattern_enums:
@@ -367,6 +372,7 @@ impl Fcu {
             inherent_index: FrozenInherentIndex::new(),
             open_instances: OpenInstanceTable::new(),
             comptime_memo: ComptimeMemoTable::new(),
+            comptime_pred_cache: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
@@ -400,6 +406,145 @@ impl Fcu {
         }
     }
 
+    /// Cache the evaluated boolean value of a `COMPTIME_PRED` clause on `impl_decl` under
+    /// ground substitution `subst`.
+    pub fn cache_comptime_pred(
+        &self,
+        impl_decl: DeclId,
+        pred_expr: TermId,
+        subst: smallvec::SmallVec<[TermId; 4]>,
+        value: bool,
+    ) {
+        self.comptime_pred_cache
+            .write()
+            .insert((impl_decl, pred_expr, subst), value);
+    }
+
+    /// Look up a cached `COMPTIME_PRED` evaluation for `(impl_decl, pred_expr, subst)`.
+    pub fn lookup_comptime_pred(
+        &self,
+        impl_decl: DeclId,
+        pred_expr: TermId,
+        subst: &[TermId],
+    ) -> Option<bool> {
+        let key_subst: smallvec::SmallVec<[TermId; 4]> = subst.iter().copied().collect();
+        self.comptime_pred_cache
+            .read()
+            .get(&(impl_decl, pred_expr, key_subst))
+            .copied()
+    }
+
+    /// Match `impl_decl`'s `hdr.subject` against a closed target type `ty`, returning the
+    /// bound ground substitution arguments if the subject matches (skipping named / comptime impls).
+    pub(crate) fn match_impl_subject_closed(
+        &self,
+        impl_decl: DeclId,
+        ty: TermId,
+    ) -> Option<smallvec::SmallVec<[TermId; 4]>> {
+        let hdr = self.decls.impls.get(impl_decl.0)?;
+        if hdr.named_impl.is_some() || hdr.phase == crate::decl_table::ImplPhase::Comptime {
+            return None;
+        }
+        let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'_>>; 4]>::new();
+        if !match_pattern_against_binding(
+            &self.pool,
+            hdr.subject,
+            EnvBinding::Closed(ty),
+            &mut subst,
+            0,
+        ) {
+            return None;
+        }
+        let mut out = smallvec::SmallVec::<[TermId; 4]>::with_capacity(subst.len());
+        for slot in subst {
+            out.push(slot.map_or(TermId::ANY_TYPE, |b| b.term()));
+        }
+        Some(out)
+    }
+
+    /// Resolve a matching trait implementation for concrete type `ty` (with optional positional
+    /// `trait_args`), verifying BOTH structural subject/trait-arg unification against `hdr.subject`
+    /// and recursive satisfaction of every constraint in `hdr.clauses`.
+    ///
+    /// Returns `Some(impl_decl)` if a valid matching impl exists whose constraints all hold;
+    /// returns `None` when no candidate matches or any constraint is unsatisfied/unprovable.
+    pub fn find_matching_trait_impl(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        proven_copy_rigids: &[TermId],
+        proven_linear_rigids: &[TermId],
+    ) -> Option<DeclId> {
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &[],
+            proven_copy_rigids,
+            proven_linear_rigids,
+            0,
+            &mut visited,
+        )
+        .map(|(decl, _)| decl)
+    }
+
+    /// Returns `true` iff concrete type `ty` satisfies `trait_decl` (with zero trait args),
+    /// verifying structural subject unification and recursive `hdr.clauses` constraints, plus
+    /// builtin `Copy` / `Linear` base cases when `trait_decl` matches `protocols.copy_trait` /
+    /// `protocols.linear_trait`.
+    pub fn type_satisfies_trait_impl(&self, trait_decl: DeclId, ty: TermId) -> bool {
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.satisfies_trait_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &[],
+            &[],
+            &[],
+            0,
+            &mut visited,
+        )
+    }
+
+    /// Same as [`Self::type_satisfies_trait_impl`], resolving `TermData::Bound { index, .. }` in
+    /// `ty` against `env` without mutating or interning into `SemanticPool`.
+    pub fn type_satisfies_trait_impl_with_env(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        env: &[TermId],
+    ) -> bool {
+        let env_bindings: smallvec::SmallVec<[EnvBinding<'_>; 8]> =
+            env.iter().copied().map(EnvBinding::Closed).collect();
+        let target = if env_bindings.is_empty() {
+            EnvBinding::Closed(ty)
+        } else {
+            EnvBinding::InEnv(ty, &env_bindings)
+        };
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.satisfies_trait_rec(trait_decl, target, &[], &[], &[], 0, &mut visited)
+    }
+
+    /// Mirrors [`Self::has_option_case_impl`] while resolving `TermData::Bound` in `raw_inner`
+    /// against `env` and verifying all `hdr.clauses` constraints.
+    pub fn has_option_case_impl_with_env(&self, raw_inner: TermId, env: &[TermId]) -> bool {
+        let Some(opt_tr) = self.protocols.option_case_trait else {
+            return false;
+        };
+        let env_bindings: smallvec::SmallVec<[EnvBinding<'_>; 8]> =
+            env.iter().copied().map(EnvBinding::Closed).collect();
+        let target = if env_bindings.is_empty() {
+            EnvBinding::Closed(raw_inner)
+        } else {
+            EnvBinding::InEnv(raw_inner, &env_bindings)
+        };
+        if env_binding_is_symbolic(&self.pool, target, 0) {
+            return false;
+        }
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(opt_tr, target, &[], &[], &[], 0, &mut visited)
+            .is_some()
+    }
+
     /// Resolve the `builtin.OptionCase` implementation for concrete type `ty`, returning
     /// the impl declaration, `option_case_is_some` / `option_case_null` method declarations,
     /// and the monomorphization type arguments for calling those methods.
@@ -408,57 +553,59 @@ impl Fcu {
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return None;
         }
-        let head = match self.pool.view(ty) {
-            semantic_pool::TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
-            semantic_pool::TermData::Primitive(p) => TypeHeadKey::primitive(p.fixed_id()?),
-            _ => return None,
-        };
-        let bucket = self.impl_index.lookup_bucket(opt_tr, head);
-        if bucket.is_empty() {
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        let (impl_decl, subst) = self.resolve_trait_impl_rec(
+            opt_tr,
+            EnvBinding::Closed(ty),
+            &[],
+            &[],
+            &[],
+            0,
+            &mut visited,
+        )?;
+        let hdr = self.decls.impls.get(impl_decl.0)?;
+        let method_words = self.pool.extra_slice(hdr.methods);
+        let mut is_some_decl = None;
+        let mut null_decl = None;
+        for &raw_m in method_words {
+            let m = DeclId(raw_m);
+            if let Some(mm) = self.decls.meta(m) {
+                match self.pool.sym_str(mm.name) {
+                    "option_case_is_some" => is_some_decl = Some(m),
+                    "option_case_null" => null_decl = Some(m),
+                    _ => {}
+                }
+            }
+        }
+        let (Some(is_some), Some(null_fn)) = (is_some_decl, null_decl) else {
             return None;
+        };
+        let is_derived = self
+            .decls
+            .meta(is_some)
+            .and_then(|m| m.parent.get())
+            .and_then(|p| self.decls.meta(p))
+            .is_some_and(|pm| pm.kind == crate::decl_table::DeclKind::CodeGenerator);
+        let mut type_args = smallvec::SmallVec::<[TermId; 4]>::new();
+        if is_derived {
+            type_args.push(ty);
         }
-        for impl_decl in bucket {
-            let Some(hdr) = self.decls.impls.get(impl_decl.0) else {
-                continue;
-            };
-            let mut subst = smallvec::SmallVec::<[TermId; 4]>::new();
-            if !match_option_case_subject(&self.pool, hdr.subject, ty, &mut subst) {
-                continue;
-            }
-            let method_words = self.pool.extra_slice(hdr.methods);
-            let mut is_some_decl = None;
-            let mut null_decl = None;
-            for &raw_m in method_words {
-                let m = DeclId(raw_m);
-                if let Some(mm) = self.decls.meta(m) {
-                    match self.pool.sym_str(mm.name) {
-                        "option_case_is_some" => is_some_decl = Some(m),
-                        "option_case_null" => null_decl = Some(m),
-                        _ => {}
-                    }
+        for b in subst {
+            match b {
+                Some(EnvBinding::Closed(t)) => type_args.push(t),
+                Some(other) => {
+                    let resolved = resolve_env_binding(&self.pool, other);
+                    type_args.push(resolved.term());
                 }
-            }
-            if let (Some(is_some), Some(null_fn)) = (is_some_decl, null_decl) {
-                let is_derived = self
-                    .decls
-                    .meta(is_some)
-                    .and_then(|m| m.parent.get())
-                    .and_then(|p| self.decls.meta(p))
-                    .is_some_and(|pm| pm.kind == crate::decl_table::DeclKind::CodeGenerator);
-                let mut type_args = smallvec::SmallVec::<[TermId; 4]>::new();
-                if is_derived {
-                    type_args.push(ty);
-                }
-                type_args.extend_from_slice(&subst);
-                return Some(OptionCaseResolution {
-                    impl_decl,
-                    is_some_decl: is_some,
-                    null_decl: null_fn,
-                    type_args,
-                });
+                None => type_args.push(TermId::ANY_TYPE),
             }
         }
-        None
+        Some(OptionCaseResolution {
+            impl_decl,
+            is_some_decl: is_some,
+            null_decl: null_fn,
+            type_args,
+        })
     }
 
     /// Fast query for layout/codegen: returns `true` iff concrete type `ty` implements
@@ -470,32 +617,429 @@ impl Fcu {
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return false;
         }
-        let head = match self.pool.view(ty) {
-            semantic_pool::TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
-            semantic_pool::TermData::Primitive(p) => {
-                let Some(fid) = p.fixed_id() else {
-                    return false;
-                };
-                TypeHeadKey::primitive(fid)
-            }
-            _ => return false,
-        };
-        let bucket = self.impl_index.lookup_bucket(opt_tr, head);
-        if bucket.is_empty() {
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(
+            opt_tr,
+            EnvBinding::Closed(ty),
+            &[],
+            &[],
+            &[],
+            0,
+            &mut visited,
+        )
+        .is_some()
+    }
+
+    fn satisfies_trait_rec<'a>(
+        &self,
+        trait_decl: DeclId,
+        raw_target: EnvBinding<'a>,
+        trait_args: &[EnvBinding<'a>],
+        proven_copy: &[TermId],
+        proven_linear: &[TermId],
+        depth: usize,
+        visited: &mut smallvec::SmallVec<[(DeclId, DeclId); 8]>,
+    ) -> bool {
+        if depth > 16 {
             return false;
         }
-        for impl_decl in bucket {
-            if let Some(hdr) = self.decls.impls.get(impl_decl.0) {
-                let mut subst = smallvec::SmallVec::<[TermId; 4]>::new();
-                if match_option_case_subject(&self.pool, hdr.subject, ty, &mut subst) {
+        let target = resolve_env_binding(&self.pool, raw_target);
+        if self.protocols.copy_trait == Some(trait_decl) && trait_args.is_empty() {
+            let t = target.term();
+            let env = target.env();
+            match self.pool.view(t) {
+                semantic_pool::TermData::Rigid { .. } | semantic_pool::TermData::Bound { .. } => {
+                    return proven_copy.contains(&t);
+                }
+                semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation) => {
+                    return false;
+                }
+                semantic_pool::TermData::Primitive(_)
+                | semantic_pool::TermData::Pointer(_)
+                | semantic_pool::TermData::Function { .. }
+                | semantic_pool::TermData::PureFunction(_)
+                | semantic_pool::TermData::UnsafeFunction(_)
+                | semantic_pool::TermData::ComptimeFunction(_)
+                | semantic_pool::TermData::NormalFormFunction { .. }
+                | semantic_pool::TermData::AbiFunction { .. } => return true,
+                semantic_pool::TermData::Optional(inner)
+                | semantic_pool::TermData::Computation { result: inner, .. } => {
+                    return self.satisfies_trait_rec(
+                        trait_decl,
+                        EnvBinding::with_env(inner, env),
+                        &[],
+                        proven_copy,
+                        proven_linear,
+                        depth + 1,
+                        visited,
+                    );
+                }
+                semantic_pool::TermData::Tuple(elems) => {
+                    return elems.into_iter().all(|e| {
+                        self.satisfies_trait_rec(
+                            trait_decl,
+                            EnvBinding::with_env(e, env),
+                            &[],
+                            proven_copy,
+                            proven_linear,
+                            depth + 1,
+                            visited,
+                        )
+                    });
+                }
+                semantic_pool::TermData::Record(fields) => {
+                    return fields.into_iter().all(|(_, fty)| {
+                        self.satisfies_trait_rec(
+                            trait_decl,
+                            EnvBinding::with_env(fty, env),
+                            &[],
+                            proven_copy,
+                            proven_linear,
+                            depth + 1,
+                            visited,
+                        )
+                    });
+                }
+                semantic_pool::TermData::ErrorResult { errors, result } => {
+                    return self.satisfies_trait_rec(
+                        trait_decl,
+                        EnvBinding::with_env(result, env),
+                        &[],
+                        proven_copy,
+                        proven_linear,
+                        depth + 1,
+                        visited,
+                    ) && errors.into_iter().all(|e| {
+                        self.satisfies_trait_rec(
+                            trait_decl,
+                            EnvBinding::with_env(e, env),
+                            &[],
+                            proven_copy,
+                            proven_linear,
+                            depth + 1,
+                            visited,
+                        )
+                    });
+                }
+                semantic_pool::TermData::NormalForm { args, .. } if args.len() == 1 => {
+                    match self.pool.view(args[0]) {
+                        semantic_pool::TermData::ValTuple(elems) => {
+                            return elems.into_iter().all(|e| {
+                                self.satisfies_trait_rec(
+                                    trait_decl,
+                                    EnvBinding::with_env(e, env),
+                                    &[],
+                                    proven_copy,
+                                    proven_linear,
+                                    depth + 1,
+                                    visited,
+                                )
+                            });
+                        }
+                        semantic_pool::TermData::ValListConcat { parts, .. } => {
+                            return parts.into_iter().all(|e| {
+                                self.satisfies_trait_rec(
+                                    trait_decl,
+                                    EnvBinding::with_env(e, env),
+                                    &[],
+                                    proven_copy,
+                                    proven_linear,
+                                    depth + 1,
+                                    visited,
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if let Some(linear_tr) = self.protocols.linear_trait
+                && self.satisfies_trait_rec(
+                    linear_tr,
+                    target,
+                    &[],
+                    proven_copy,
+                    proven_linear,
+                    depth + 1,
+                    visited,
+                )
+            {
+                return false;
+            }
+        } else if self.protocols.linear_trait == Some(trait_decl) && trait_args.is_empty() {
+            let t = target.term();
+            match self.pool.view(t) {
+                semantic_pool::TermData::Rigid { .. } | semantic_pool::TermData::Bound { .. } => {
+                    return proven_linear.contains(&t);
+                }
+                semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation) => {
                     return true;
                 }
-            } else {
-                // Impl header not yet published during early phase-1 layout: conservative head match.
-                return true;
+                _ => {}
             }
         }
-        false
+        self.resolve_trait_impl_rec(
+            trait_decl,
+            target,
+            trait_args,
+            proven_copy,
+            proven_linear,
+            depth,
+            visited,
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_trait_impl_rec<'a>(
+        &self,
+        trait_decl: DeclId,
+        raw_target: EnvBinding<'a>,
+        trait_args: &[EnvBinding<'a>],
+        proven_copy: &[TermId],
+        proven_linear: &[TermId],
+        depth: usize,
+        visited: &mut smallvec::SmallVec<[(DeclId, DeclId); 8]>,
+    ) -> Option<(DeclId, smallvec::SmallVec<[Option<EnvBinding<'a>>; 4]>)> {
+        if depth > 16 {
+            return None;
+        }
+        let target = resolve_env_binding(&self.pool, raw_target);
+        let mut candidates = smallvec::SmallVec::<[DeclId; 8]>::new();
+        if let Some(head) = type_head_of_binding(&self.pool, target) {
+            for d in self.impl_index.lookup_bucket(trait_decl, head) {
+                if !candidates.contains(&d) {
+                    candidates.push(d);
+                }
+            }
+        }
+        for d in self.impl_index.lookup_blankets(trait_decl) {
+            if !candidates.contains(&d) {
+                candidates.push(d);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        for impl_decl in candidates {
+            if visited.contains(&(trait_decl, impl_decl)) {
+                continue;
+            }
+            let Some(hdr) = self.decls.impls.get(impl_decl.0) else {
+                // Synthetic unit tests may publish a mock impl DeclId into `impl_index`
+                // without registering a real HIR `DeclMeta` or `ImplHeaderData`. Never fall
+                // back for real HIR impls (which always have `DeclMeta`)!
+                if self.decls.meta(impl_decl).is_none() {
+                    return Some((impl_decl, smallvec::SmallVec::new()));
+                }
+                continue;
+            };
+            if hdr.named_impl.is_some() || hdr.phase == crate::decl_table::ImplPhase::Comptime {
+                continue;
+            }
+            let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'a>>; 4]>::new();
+            if !match_pattern_against_binding(&self.pool, hdr.subject, target, &mut subst, 0) {
+                continue;
+            }
+
+            // Pass 1: match positional `TRAIT_ARG` clauses (tag 1) against `trait_args`.
+            let words = self.pool.extra_slice(hdr.clauses);
+            let mut arg_idx = 0usize;
+            let mut args_ok = true;
+            let mut wi = 0usize;
+            while wi < words.len() {
+                match words[wi] {
+                    1 if wi + 1 < words.len() => {
+                        let arg_pat = TermId(words[wi + 1]);
+                        if let Some(&want) = trait_args.get(arg_idx) {
+                            if !match_pattern_against_binding(
+                                &self.pool, arg_pat, want, &mut subst, 0,
+                            ) {
+                                args_ok = false;
+                                break;
+                            }
+                        } else {
+                            args_ok = false;
+                            break;
+                        }
+                        arg_idx += 1;
+                        wi += 2;
+                    }
+                    2 | 6 if wi + 3 < words.len() => {
+                        let n = words[wi + 3] as usize;
+                        if wi + 4 + n > words.len() {
+                            break;
+                        }
+                        wi += 4 + n;
+                    }
+                    3..=5 | 7 if wi + 2 < words.len() => {
+                        wi += 3;
+                    }
+                    _ => break,
+                }
+            }
+            if !args_ok || arg_idx != trait_args.len() {
+                continue;
+            }
+
+            // Pass 2: verify every constraint clause in `hdr.clauses` under `subst`.
+            let subst_slice: smallvec::SmallVec<[EnvBinding<'a>; 4]> = subst
+                .iter()
+                .map(|o| o.unwrap_or(EnvBinding::Closed(TermId::ANY_TYPE)))
+                .collect();
+            visited.push((trait_decl, impl_decl));
+            let mut constraints_ok = true;
+            wi = 0;
+            while wi < words.len() {
+                match words[wi] {
+                    1 if wi + 1 < words.len() => {
+                        wi += 2;
+                    }
+                    2 if wi + 3 < words.len() => {
+                        // TRAIT_BOUND: `[2, subject, trait_id, arg_count, args...]`
+                        let b_subj = TermId(words[wi + 1]);
+                        let b_trait = DeclId(words[wi + 2]);
+                        let n = words[wi + 3] as usize;
+                        if wi + 4 + n > words.len() {
+                            constraints_ok = false;
+                            break;
+                        }
+                        let mut b_args =
+                            smallvec::SmallVec::<[EnvBinding<'_>; 2]>::with_capacity(n);
+                        for k in 0..n {
+                            b_args.push(EnvBinding::InEnv(TermId(words[wi + 4 + k]), &subst_slice));
+                        }
+                        if !self.satisfies_trait_rec(
+                            b_trait,
+                            EnvBinding::InEnv(b_subj, &subst_slice),
+                            &b_args,
+                            proven_copy,
+                            proven_linear,
+                            depth + 1,
+                            visited,
+                        ) {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 4 + n;
+                    }
+                    3 if wi + 2 < words.len() => {
+                        // TYPE_EQ
+                        let l = EnvBinding::InEnv(TermId(words[wi + 1]), &subst_slice);
+                        let r = EnvBinding::InEnv(TermId(words[wi + 2]), &subst_slice);
+                        if !env_binding_eq(&self.pool, l, r, 0) {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 3;
+                    }
+                    4 if wi + 2 < words.len() => {
+                        // TYPE_NEQ
+                        let l = EnvBinding::InEnv(TermId(words[wi + 1]), &subst_slice);
+                        let r = EnvBinding::InEnv(TermId(words[wi + 2]), &subst_slice);
+                        if env_binding_is_symbolic(&self.pool, l, 0)
+                            || env_binding_is_symbolic(&self.pool, r, 0)
+                            || env_binding_eq(&self.pool, l, r, 0)
+                        {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 3;
+                    }
+                    5 if wi + 2 < words.len() => {
+                        // SUBTYPE
+                        let sub = resolve_env_binding(
+                            &self.pool,
+                            EnvBinding::InEnv(TermId(words[wi + 1]), &subst_slice),
+                        );
+                        let sup = resolve_env_binding(
+                            &self.pool,
+                            EnvBinding::InEnv(TermId(words[wi + 2]), &subst_slice),
+                        );
+                        if sub.term() != TermId::NEVER && !env_binding_eq(&self.pool, sub, sup, 0) {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 3;
+                    }
+                    6 if wi + 3 < words.len() => {
+                        // NOT_TRAIT_BOUND
+                        let b_subj = TermId(words[wi + 1]);
+                        let b_trait = DeclId(words[wi + 2]);
+                        let n = words[wi + 3] as usize;
+                        if wi + 4 + n > words.len() {
+                            constraints_ok = false;
+                            break;
+                        }
+                        let subj_b = EnvBinding::InEnv(b_subj, &subst_slice);
+                        if env_binding_is_symbolic(&self.pool, subj_b, 0) {
+                            constraints_ok = false;
+                            break;
+                        }
+                        let mut b_args =
+                            smallvec::SmallVec::<[EnvBinding<'_>; 2]>::with_capacity(n);
+                        for k in 0..n {
+                            b_args.push(EnvBinding::InEnv(TermId(words[wi + 4 + k]), &subst_slice));
+                        }
+                        if self.satisfies_trait_rec(
+                            b_trait,
+                            subj_b,
+                            &b_args,
+                            proven_copy,
+                            proven_linear,
+                            depth + 1,
+                            visited,
+                        ) {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 4 + n;
+                    }
+                    7 if wi + 2 < words.len() => {
+                        // COMPTIME_PRED
+                        let raw_pred = TermId(words[wi + 1]);
+                        let expr_b = resolve_env_binding(
+                            &self.pool,
+                            EnvBinding::InEnv(raw_pred, &subst_slice),
+                        );
+                        let want = words[wi + 2] != 0;
+                        let pred_ok = match self.pool.view(expr_b.term()) {
+                            semantic_pool::TermData::ValBool(b) => b == want,
+                            _ => {
+                                if let Some(ground_subst) =
+                                    ground_env_bindings(&self.pool, &subst_slice)
+                                    && let Some(actual) = self.lookup_comptime_pred(
+                                        impl_decl,
+                                        raw_pred,
+                                        &ground_subst,
+                                    )
+                                {
+                                    actual == want
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if !pred_ok {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 3;
+                    }
+                    _ => {
+                        constraints_ok = false;
+                        break;
+                    }
+                }
+            }
+            visited.pop();
+            if constraints_ok {
+                return Some((impl_decl, subst));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -638,28 +1182,291 @@ fn term_has_symbolic_binder_shallow(pool: &SemanticPool, ty: TermId, depth: usiz
     }
 }
 
-fn match_option_case_subject(
+#[derive(Clone, Copy)]
+enum EnvBinding<'a> {
+    Closed(TermId),
+    InEnv(TermId, &'a [EnvBinding<'a>]),
+}
+
+impl<'a> EnvBinding<'a> {
+    #[inline]
+    fn with_env(term: TermId, env: &'a [EnvBinding<'a>]) -> Self {
+        if env.is_empty() {
+            Self::Closed(term)
+        } else {
+            Self::InEnv(term, env)
+        }
+    }
+
+    #[inline]
+    fn term(self) -> TermId {
+        match self {
+            Self::Closed(t) | Self::InEnv(t, _) => t,
+        }
+    }
+
+    #[inline]
+    fn env(self) -> &'a [EnvBinding<'a>] {
+        match self {
+            Self::Closed(_) => &[],
+            Self::InEnv(_, e) => e,
+        }
+    }
+}
+
+fn resolve_env_binding<'a>(pool: &SemanticPool, mut b: EnvBinding<'a>) -> EnvBinding<'a> {
+    for _ in 0..16 {
+        let EnvBinding::InEnv(t, env) = b else {
+            return b;
+        };
+        if env.is_empty() {
+            return EnvBinding::Closed(t);
+        }
+        if let semantic_pool::TermData::Bound { index, .. } = pool.view(t)
+            && let Some(&next) = env.get(index as usize)
+        {
+            b = next;
+        } else {
+            return b;
+        }
+    }
+    b
+}
+
+fn ground_env_bindings(
     pool: &SemanticPool,
-    pattern: TermId,
-    concrete: TermId,
-    subst: &mut smallvec::SmallVec<[TermId; 4]>,
+    subst: &[EnvBinding<'_>],
+) -> Option<smallvec::SmallVec<[TermId; 4]>> {
+    let mut out = smallvec::SmallVec::<[TermId; 4]>::with_capacity(subst.len());
+    for &b in subst {
+        let rb = resolve_env_binding(pool, b);
+        if rb.env().is_empty() || !term_has_symbolic_binder_shallow(pool, rb.term(), 0) {
+            out.push(rb.term());
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn env_binding_is_symbolic(pool: &SemanticPool, raw: EnvBinding<'_>, depth: usize) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    let b = resolve_env_binding(pool, raw);
+    let env = b.env();
+    match pool.view(b.term()) {
+        semantic_pool::TermData::Bound { .. }
+        | semantic_pool::TermData::Rigid { .. }
+        | semantic_pool::TermData::Hole { .. }
+        | semantic_pool::TermData::DomainMarker(_) => true,
+        semantic_pool::TermData::Nominal { args, .. }
+        | semantic_pool::TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| env_binding_is_symbolic(pool, EnvBinding::with_env(a, env), depth + 1)),
+        semantic_pool::TermData::Pointer(i)
+        | semantic_pool::TermData::Optional(i)
+        | semantic_pool::TermData::Lift(i) => {
+            env_binding_is_symbolic(pool, EnvBinding::with_env(i, env), depth + 1)
+        }
+        semantic_pool::TermData::Tuple(es) => es
+            .into_iter()
+            .any(|e| env_binding_is_symbolic(pool, EnvBinding::with_env(e, env), depth + 1)),
+        semantic_pool::TermData::ErrorResult { errors, result } => {
+            env_binding_is_symbolic(pool, EnvBinding::with_env(result, env), depth + 1)
+                || errors
+                    .into_iter()
+                    .any(|e| env_binding_is_symbolic(pool, EnvBinding::with_env(e, env), depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn env_binding_eq(
+    pool: &SemanticPool,
+    raw_a: EnvBinding<'_>,
+    raw_b: EnvBinding<'_>,
+    depth: usize,
 ) -> bool {
-    if pattern == concrete {
+    if depth > 16 {
+        return false;
+    }
+    let a = resolve_env_binding(pool, raw_a);
+    let b = resolve_env_binding(pool, raw_b);
+    let (at, ae) = (a.term(), a.env());
+    let (bt, be) = (b.term(), b.env());
+    if at == bt && ae.is_empty() && be.is_empty() {
         return true;
     }
-    match (pool.view(pattern), pool.view(concrete)) {
-        (semantic_pool::TermData::Bound { index, .. }, _) => {
-            let idx = index as usize;
-            if subst.len() <= idx {
-                subst.resize(idx + 1, TermId::ANY_TYPE);
+    match (pool.view(at), pool.view(bt)) {
+        (
+            semantic_pool::TermData::Nominal { decl: d1, args: a1 },
+            semantic_pool::TermData::Nominal { decl: d2, args: a2 },
+        ) => {
+            if d1 != d2 {
+                return false;
             }
-            if subst[idx] == TermId::ANY_TYPE {
-                subst[idx] = concrete;
-                true
-            } else {
-                subst[idx] == concrete
-            }
+            let v1: smallvec::SmallVec<[TermId; 4]> = a1.into_iter().collect();
+            let v2: smallvec::SmallVec<[TermId; 4]> = a2.into_iter().collect();
+            v1.len() == v2.len()
+                && v1.iter().zip(v2.iter()).all(|(&x, &y)| {
+                    env_binding_eq(
+                        pool,
+                        EnvBinding::with_env(x, ae),
+                        EnvBinding::with_env(y, be),
+                        depth + 1,
+                    )
+                })
         }
+        (
+            semantic_pool::TermData::NormalForm {
+                head: h1, args: a1, ..
+            },
+            semantic_pool::TermData::NormalForm {
+                head: h2, args: a2, ..
+            },
+        ) => {
+            if h1 != h2 {
+                return false;
+            }
+            let v1: smallvec::SmallVec<[TermId; 4]> = a1.into_iter().collect();
+            let v2: smallvec::SmallVec<[TermId; 4]> = a2.into_iter().collect();
+            v1.len() == v2.len()
+                && v1.iter().zip(v2.iter()).all(|(&x, &y)| {
+                    env_binding_eq(
+                        pool,
+                        EnvBinding::with_env(x, ae),
+                        EnvBinding::with_env(y, be),
+                        depth + 1,
+                    )
+                })
+        }
+        (semantic_pool::TermData::Pointer(x), semantic_pool::TermData::Pointer(y))
+        | (semantic_pool::TermData::Optional(x), semantic_pool::TermData::Optional(y))
+        | (semantic_pool::TermData::Lift(x), semantic_pool::TermData::Lift(y)) => env_binding_eq(
+            pool,
+            EnvBinding::with_env(x, ae),
+            EnvBinding::with_env(y, be),
+            depth + 1,
+        ),
+        (semantic_pool::TermData::Tuple(x), semantic_pool::TermData::Tuple(y)) => {
+            let v1: smallvec::SmallVec<[TermId; 4]> = x.into_iter().collect();
+            let v2: smallvec::SmallVec<[TermId; 4]> = y.into_iter().collect();
+            v1.len() == v2.len()
+                && v1.iter().zip(v2.iter()).all(|(&p, &q)| {
+                    env_binding_eq(
+                        pool,
+                        EnvBinding::with_env(p, ae),
+                        EnvBinding::with_env(q, be),
+                        depth + 1,
+                    )
+                })
+        }
+        (
+            semantic_pool::TermData::ErrorResult {
+                errors: e1,
+                result: r1,
+            },
+            semantic_pool::TermData::ErrorResult {
+                errors: e2,
+                result: r2,
+            },
+        ) => {
+            let v1: smallvec::SmallVec<[TermId; 4]> = e1.into_iter().collect();
+            let v2: smallvec::SmallVec<[TermId; 4]> = e2.into_iter().collect();
+            env_binding_eq(
+                pool,
+                EnvBinding::with_env(r1, ae),
+                EnvBinding::with_env(r2, be),
+                depth + 1,
+            ) && v1.len() == v2.len()
+                && v1.iter().zip(v2.iter()).all(|(&p, &q)| {
+                    env_binding_eq(
+                        pool,
+                        EnvBinding::with_env(p, ae),
+                        EnvBinding::with_env(q, be),
+                        depth + 1,
+                    )
+                })
+        }
+        _ => at == bt,
+    }
+}
+
+fn type_head_of_binding(pool: &SemanticPool, raw: EnvBinding<'_>) -> Option<TypeHeadKey> {
+    let b = resolve_env_binding(pool, raw);
+    match pool.view(b.term()) {
+        semantic_pool::TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
+        semantic_pool::TermData::NormalForm { head, .. } => Some(TypeHeadKey::normal_form(head)),
+        semantic_pool::TermData::TraitObject { interface, .. } => {
+            Some(TypeHeadKey::trait_object(interface))
+        }
+        semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(_)) => Some(
+            TypeHeadKey::new(crate::handles::TypeHeadKind::PrimitiveBitVec, 0),
+        ),
+        semantic_pool::TermData::Primitive(p) => p.fixed_id().map(TypeHeadKey::primitive),
+        semantic_pool::TermData::Pointer(_) => Some(TypeHeadKey::pointer()),
+        semantic_pool::TermData::Optional(_) => Some(TypeHeadKey::optional()),
+        semantic_pool::TermData::ErrorResult { .. }
+        | semantic_pool::TermData::DeferredErrorResult { .. } => Some(TypeHeadKey::new(
+            crate::handles::TypeHeadKind::ErrorResult,
+            0,
+        )),
+        semantic_pool::TermData::Computation { .. } => Some(TypeHeadKey::new(
+            crate::handles::TypeHeadKind::Computation,
+            0,
+        )),
+        semantic_pool::TermData::Tuple(_) => {
+            Some(TypeHeadKey::new(crate::handles::TypeHeadKind::Tuple, 0))
+        }
+        semantic_pool::TermData::Record(_) => {
+            Some(TypeHeadKey::new(crate::handles::TypeHeadKind::Record, 0))
+        }
+        semantic_pool::TermData::Function { .. }
+        | semantic_pool::TermData::PureFunction(_)
+        | semantic_pool::TermData::UnsafeFunction(_)
+        | semantic_pool::TermData::ComptimeFunction(_)
+        | semantic_pool::TermData::NormalFormFunction { .. }
+        | semantic_pool::TermData::AbiFunction { .. } => {
+            Some(TypeHeadKey::new(crate::handles::TypeHeadKind::Function, 0))
+        }
+        semantic_pool::TermData::Closure { .. }
+        | semantic_pool::TermData::ContextualClosure { .. } => {
+            Some(TypeHeadKey::new(crate::handles::TypeHeadKind::Closure, 0))
+        }
+        _ => None,
+    }
+}
+
+fn match_pattern_against_binding<'a>(
+    pool: &SemanticPool,
+    pattern: TermId,
+    raw_target: EnvBinding<'a>,
+    subst: &mut smallvec::SmallVec<[Option<EnvBinding<'a>>; 4]>,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let target = resolve_env_binding(pool, raw_target);
+    if let semantic_pool::TermData::Bound { index, .. } = pool.view(pattern) {
+        let idx = index as usize;
+        if subst.len() <= idx {
+            subst.resize(idx + 1, None);
+        }
+        return match subst[idx] {
+            None => {
+                subst[idx] = Some(target);
+                true
+            }
+            Some(prev) => env_binding_eq(pool, prev, target, 0),
+        };
+    }
+    let (ct, ce) = (target.term(), target.env());
+    if pattern == ct && ce.is_empty() && !term_has_symbolic_binder_shallow(pool, pattern, 0) {
+        return true;
+    }
+    match (pool.view(pattern), pool.view(ct)) {
         (
             semantic_pool::TermData::Nominal {
                 decl: pd,
@@ -675,14 +1482,90 @@ fn match_option_case_subject(
             }
             let pv: smallvec::SmallVec<[TermId; 4]> = pargs.into_iter().collect();
             let cv: smallvec::SmallVec<[TermId; 4]> = cargs.into_iter().collect();
-            if pv.len() != cv.len() {
+            pv.len() == cv.len()
+                && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
+                    match_pattern_against_binding(
+                        pool,
+                        p,
+                        EnvBinding::with_env(c, ce),
+                        subst,
+                        depth + 1,
+                    )
+                })
+        }
+        (
+            semantic_pool::TermData::NormalForm {
+                head: ph,
+                args: pargs,
+                ..
+            },
+            semantic_pool::TermData::NormalForm {
+                head: ch,
+                args: cargs,
+                ..
+            },
+        ) => {
+            if ph != ch {
                 return false;
             }
-            pv.iter()
-                .zip(cv.iter())
-                .all(|(&p, &c)| match_option_case_subject(pool, p, c, subst))
+            let pv: smallvec::SmallVec<[TermId; 4]> = pargs.into_iter().collect();
+            let cv: smallvec::SmallVec<[TermId; 4]> = cargs.into_iter().collect();
+            pv.len() == cv.len()
+                && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
+                    match_pattern_against_binding(
+                        pool,
+                        p,
+                        EnvBinding::with_env(c, ce),
+                        subst,
+                        depth + 1,
+                    )
+                })
         }
-        _ => false,
+        (semantic_pool::TermData::Pointer(p), semantic_pool::TermData::Pointer(c))
+        | (semantic_pool::TermData::Optional(p), semantic_pool::TermData::Optional(c))
+        | (semantic_pool::TermData::Lift(p), semantic_pool::TermData::Lift(c)) => {
+            match_pattern_against_binding(pool, p, EnvBinding::with_env(c, ce), subst, depth + 1)
+        }
+        (semantic_pool::TermData::Tuple(ps), semantic_pool::TermData::Tuple(cs)) => {
+            let pv: smallvec::SmallVec<[TermId; 4]> = ps.into_iter().collect();
+            let cv: smallvec::SmallVec<[TermId; 4]> = cs.into_iter().collect();
+            pv.len() == cv.len()
+                && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
+                    match_pattern_against_binding(
+                        pool,
+                        p,
+                        EnvBinding::with_env(c, ce),
+                        subst,
+                        depth + 1,
+                    )
+                })
+        }
+        (
+            semantic_pool::TermData::ErrorResult {
+                errors: pe,
+                result: pr,
+            },
+            semantic_pool::TermData::ErrorResult {
+                errors: ce_errs,
+                result: cr,
+            },
+        ) => {
+            let pv: smallvec::SmallVec<[TermId; 4]> = pe.into_iter().collect();
+            let cv: smallvec::SmallVec<[TermId; 4]> = ce_errs.into_iter().collect();
+            match_pattern_against_binding(pool, pr, EnvBinding::with_env(cr, ce), subst, depth + 1)
+                && pv.len() == cv.len()
+                && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
+                    match_pattern_against_binding(
+                        pool,
+                        p,
+                        EnvBinding::with_env(c, ce),
+                        subst,
+                        depth + 1,
+                    )
+                })
+        }
+        (semantic_pool::TermData::Primitive(p), semantic_pool::TermData::Primitive(c)) => p == c,
+        _ => pattern == ct && !term_has_symbolic_binder_shallow(pool, pattern, 0),
     }
 }
 

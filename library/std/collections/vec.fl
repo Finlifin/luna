@@ -232,7 +232,7 @@ where
             self.raw_cap.* = target_cap;
         } else {
             let old_layout? = buffer_layout(T, cap) else { return error AllocErr.InvalidLayout; }
-            let old_block = RawBlock.from_raw_parts(self.raw_addr.*, old_layout);
+            let old_block = unsafe { RawBlock.from_raw_parts(self.raw_addr.*, old_layout) };
             let new_block = unsafe { alloc.reallocate(old_block, new_layout) }!;
             self.raw_addr.* = new_block.address();
             self.raw_cap.* = target_cap;
@@ -879,10 +879,13 @@ where
     fn list_pattern_view_get_len(*self) -> usize = self.raw_len.*;
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+        if index >= self.raw_len.* {
+            builtin.control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
+        }
         unsafe { builtin.mem.raw_read(T, slot_address(T, self.raw_addr.*, index)) }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &self.buffer() Slice<T> {
         let len = self.raw_len.*;
         return Slice<T>.empty() while start >= len;
         let addr = slot_address(T, self.raw_addr.*, start);

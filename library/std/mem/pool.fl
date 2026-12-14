@@ -298,7 +298,7 @@ where
             return error AllocErr.InvalidLayout;
         }
         let addr = self.alloc_slot_raw()!;
-        RawBlock.from_raw_parts(addr, layout)
+        unsafe { RawBlock.from_raw_parts(addr, layout) }
     }
 
     unsafe fn dealloc_raw(*self, block: RawBlock) {

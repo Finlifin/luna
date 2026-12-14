@@ -1584,6 +1584,17 @@ pub fn elaborate_pattern(
             } else {
                 0
             };
+            if !is_enum {
+                check_packed_ptr_struct_pattern(
+                    exec,
+                    elab,
+                    file,
+                    scrutinee_ty.core,
+                    enum_decl,
+                    fields,
+                    pat.span,
+                )?;
+            }
             if !elab.undo.in_speculative_probe() && (!ordered_fields.is_empty() || is_enum) {
                 for fp in fields {
                     if let Some(pos) = ordered_fields.iter().position(|(n, _)| n == &fp.name) {
@@ -1614,17 +1625,11 @@ pub fn elaborate_pattern(
             // every bound field is `Copy` (moving out a non-`Copy` field would leave the parent
             // partially moved when `Drop` runs).
             if *has_rest {
-                if let TermData::Nominal {
-                    decl: subj_decl, ..
-                } = elab.pool().view(scrutinee_ty.core)
-                {
+                if let TermData::Nominal { .. } = elab.pool().view(scrutinee_ty.core) {
                     let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                        !elab
-                            .pt
-                            .fcu
-                            .impl_index
-                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
-                            .is_empty()
+                        elab.pt
+                            .ensure_trait_impl_headers_for_term(dt, scrutinee_ty.core, exec);
+                        elab.pt.fcu.type_satisfies_trait_impl(dt, scrutinee_ty.core)
                     });
                     if has_drop {
                         for fp in fields {
@@ -4178,6 +4183,54 @@ fn resolve_enum_variant_named_fields(
     (Some(decl), None, Vec::new())
 }
 
+/// Enforce `E2211` when pattern-destructuring through `*PackedStruct` (`^attrs.packed.byte`
+/// or `^attrs.packed.bit`), preventing aligned `*Field` pointers to misaligned byte-packed
+/// fields or invalid LLVM GEP on bit-packed integer storage.
+fn check_packed_ptr_struct_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    scrutinee_core: TermId,
+    nom_decl: Option<DeclId>,
+    fields: &[crate::hir_repr::OwnedFieldPat],
+    pat_span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() {
+        return Ok(());
+    }
+    if !matches!(elab.pool().view(scrutinee_core), TermData::Pointer(_)) {
+        return Ok(());
+    }
+    let Some(sdecl) = nom_decl else {
+        return Ok(());
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(sdecl, exec).copied() else {
+        return Ok(());
+    };
+    if hdr.packed_mode == semantic_pool::PackedMode::None as u8 {
+        return Ok(());
+    }
+    if hdr.packed_mode == semantic_pool::PackedMode::Bit as u8 {
+        let diag = elab.emit_error(
+            pat_span,
+            Some(2211),
+            "cannot take an aligned pointer to a field of a packed struct",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    for fp in fields {
+        if !matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
+            let diag = elab.emit_error(
+                fp.span,
+                Some(2211),
+                "cannot take an aligned pointer to a field of a packed struct",
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_struct_or_variant_fields(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -5929,6 +5982,17 @@ fn elaborate_struct_payload_fields(
         }
         return Err(ElabError::TransitiveFail);
     }
+    if !is_enum {
+        check_packed_ptr_struct_pattern(
+            exec,
+            elab,
+            file,
+            view_ty.core,
+            nom_decl,
+            fields,
+            pat_span,
+        )?;
+    }
     if !elab.undo.in_speculative_probe() {
         for fp in fields {
             if !ordered_fields.iter().any(|(n, _)| n == &fp.name) {
@@ -5946,17 +6010,11 @@ fn elaborate_struct_payload_fields(
         }
     }
     if has_rest {
-        if let TermData::Nominal {
-            decl: subj_decl, ..
-        } = elab.pool().view(view_ty.core)
-        {
+        if let TermData::Nominal { .. } = elab.pool().view(view_ty.core) {
             let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                !elab
-                    .pt
-                    .fcu
-                    .impl_index
-                    .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
-                    .is_empty()
+                elab.pt
+                    .ensure_trait_impl_headers_for_term(dt, view_ty.core, exec);
+                elab.pt.fcu.type_satisfies_trait_impl(dt, view_ty.core)
             });
             if has_drop {
                 for fp in fields {

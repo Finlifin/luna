@@ -220,7 +220,7 @@ where
     {-
         Runs `f` with a safe read-only `ArcRef<T>` view into the shared value.
     -}
-    pub fn with_view(*self, f: %c fn(ArcRef<T>) -> R) -> R where R, c: Type.vars.Closure {
+    pub fn with_view(*self, f: %c fn(ArcRef<T>) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
         f(self.as_ref())
     }
 

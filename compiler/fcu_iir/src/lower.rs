@@ -203,12 +203,11 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
         ty: TermId,
         _fuel: &mut usize,
     ) -> Result<Option<bool>, LayoutError> {
-        let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) else {
+        let TermData::Nominal { .. } = self.fcu.pool.view(ty) else {
             return Ok(None);
         };
         if let Some(drop_tr) = self.fcu.protocols.drop_trait {
-            let hk = fcu::TypeHeadKey::nominal(decl);
-            if !self.fcu.impl_index.lookup_bucket(drop_tr, hk).is_empty() {
+            if self.fcu.type_satisfies_trait_impl(drop_tr, ty) {
                 return Ok(Some(true));
             }
         }
@@ -7141,11 +7140,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
         | TermData::TraitObject { .. } => true,
         TermData::Nominal { decl, args } => {
             if let Some(drop_tr) = fcu.protocols.drop_trait {
-                if !fcu
-                    .impl_index
-                    .lookup_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl))
-                    .is_empty()
-                {
+                if fcu.type_satisfies_trait_impl(drop_tr, ty) {
                     return true;
                 }
             }

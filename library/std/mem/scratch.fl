@@ -22,7 +22,7 @@ pub struct ScratchAllocator {
 }
 
 impl ScratchAllocator {
-    pub pure fn from_raw_parts(base: usize, cap_bytes: usize) -> Self {
+    pub unsafe pure fn from_raw_parts(base: usize, cap_bytes: usize) -> Self {
         let end = builtin.mem.checked_add_usize(base, cap_bytes) match {
             v? => v,
             null => base,
@@ -34,7 +34,7 @@ impl ScratchAllocator {
         }
     }
 
-    pub fn from_raw_block(block: RawBlock) -> Self {
+    pub unsafe fn from_raw_block(block: RawBlock) -> Self {
         let cap = block.layout().byte_size_usize() match {
             v? => v,
             null => 0,
@@ -95,7 +95,7 @@ impl ScratchAllocator {
             };
         }
         let addr = self.alloc_bytes_raw(size, align)!;
-        RawBlock.from_raw_parts(addr, layout)
+        unsafe { RawBlock.from_raw_parts(addr, layout) }
     }
 
     -- Ultra-fast linear bump (align must be non-zero power of two).

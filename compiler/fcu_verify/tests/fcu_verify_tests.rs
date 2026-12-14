@@ -2416,6 +2416,19 @@ fn issue_0040d_nested_assign_place_linear_and_drop() {
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
     );
+    fcu.decls.impls.publish(
+        lin_impl.0,
+        fcu::ImplHeaderData {
+            trait_decl: lin_trait,
+            subject: tok_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: fcu::ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
     fcu.impl_index.publish_bucket(
         lin_trait,
         fcu::TypeHeadKey::nominal(tok_decl),

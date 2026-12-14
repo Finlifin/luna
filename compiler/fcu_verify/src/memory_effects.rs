@@ -260,12 +260,55 @@ fn collect_value_type_params(
 }
 
 fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], depth: u32) -> bool {
+    term_contains_any_tparam_shifted(fcu, ty, tparams, 0, depth)
+}
+
+fn term_contains_any_tparam_shifted(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    tparams: &[TermId],
+    binder_shift: u32,
+    depth: u32,
+) -> bool {
     use semantic_pool::TermData;
     if depth > 8 {
         return false;
     }
-    if tparams.contains(&ty) {
-        return true;
+    if binder_shift == 0 {
+        if tparams.contains(&ty) {
+            return true;
+        }
+    } else {
+        match fcu.pool.view(ty) {
+            TermData::Rigid { .. } => {
+                if tparams.contains(&ty) {
+                    return true;
+                }
+            }
+            TermData::Bound {
+                depth: d,
+                index,
+                sort,
+            } => {
+                if d >= binder_shift
+                    && tparams.iter().any(|&tp| {
+                        matches!(
+                            fcu.pool.view(tp),
+                            TermData::Bound {
+                                depth: outer_d,
+                                index: outer_idx,
+                                sort: outer_sort,
+                            } if outer_d == d - binder_shift
+                                && outer_idx == index
+                                && outer_sort == sort
+                        )
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
     match fcu.pool.view(ty) {
         TermData::Pointer(inner)
@@ -273,54 +316,68 @@ fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], dept
         | TermData::Lift(inner)
         | TermData::Computation { result: inner, .. }
         | TermData::TypeCore { body: inner, .. }
-        | TermData::RefinedTrait { base: inner, .. } => {
-            term_contains_any_tparam(fcu, inner, tparams, depth + 1)
+        | TermData::RefinedTrait { base: inner, .. }
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. } => {
+            term_contains_any_tparam_shifted(fcu, inner, tparams, binder_shift, depth + 1)
+        }
+        TermData::Function { params, result } => {
+            let next_shift = binder_shift.saturating_add(1);
+            term_contains_any_tparam_shifted(fcu, result, tparams, next_shift, depth + 1)
+                || params.into_iter().any(|p| {
+                    term_contains_any_tparam_shifted(fcu, p.ty, tparams, next_shift, depth + 1)
+                })
         }
         TermData::ErrorResult { errors, result } => {
-            term_contains_any_tparam(fcu, result, tparams, depth + 1)
-                || errors
-                    .into_iter()
-                    .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1))
+            term_contains_any_tparam_shifted(fcu, result, tparams, binder_shift, depth + 1)
+                || errors.into_iter().any(|e| {
+                    term_contains_any_tparam_shifted(fcu, e, tparams, binder_shift, depth + 1)
+                })
         }
         TermData::DeferredErrorResult { errors, result } => {
-            term_contains_any_tparam(fcu, result, tparams, depth + 1)
-                || term_contains_any_tparam(fcu, errors, tparams, depth + 1)
+            term_contains_any_tparam_shifted(fcu, result, tparams, binder_shift, depth + 1)
+                || term_contains_any_tparam_shifted(fcu, errors, tparams, binder_shift, depth + 1)
         }
         TermData::Tuple(elems)
         | TermData::ValTuple(elems)
         | TermData::ClosureContextValue(elems) => elems
             .into_iter()
-            .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1)),
+            .any(|e| term_contains_any_tparam_shifted(fcu, e, tparams, binder_shift, depth + 1)),
         TermData::ValListConcat { parts, .. } => parts
             .into_iter()
-            .any(|p| term_contains_any_tparam(fcu, p, tparams, depth + 1)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields
-            .into_iter()
-            .any(|(_, fty)| term_contains_any_tparam(fcu, fty, tparams, depth + 1)),
+            .any(|p| term_contains_any_tparam_shifted(fcu, p, tparams, binder_shift, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            fields.into_iter().any(|(_, fty)| {
+                term_contains_any_tparam_shifted(fcu, fty, tparams, binder_shift, depth + 1)
+            })
+        }
         TermData::Closure { environment, .. } => environment
             .into_iter()
-            .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1)),
+            .any(|e| term_contains_any_tparam_shifted(fcu, e, tparams, binder_shift, depth + 1)),
         TermData::ContextualClosure { context, .. } => {
-            term_contains_any_tparam(fcu, context, tparams, depth + 1)
+            term_contains_any_tparam_shifted(fcu, context, tparams, binder_shift, depth + 1)
         }
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
             .into_iter()
-            .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1)),
+            .any(|a| term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1)),
         TermData::ComptimeCall {
             type_args, args, ..
         } => {
             type_args
                 .into_iter()
-                .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
-                || args
-                    .into_iter()
-                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+                .any(|a| term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1))
+                || args.into_iter().any(|a| {
+                    term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1)
+                })
         }
         TermData::AssociatedType { subject, args, .. } => {
-            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
-                || args
-                    .into_iter()
-                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+            term_contains_any_tparam_shifted(fcu, subject, tparams, binder_shift, depth + 1)
+                || args.into_iter().any(|a| {
+                    term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1)
+                })
         }
         TermData::AssociatedTypeCall {
             subject,
@@ -328,40 +385,72 @@ fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], dept
             call_args,
             ..
         } => {
-            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
-                || args
-                    .into_iter()
-                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
-                || call_args
-                    .into_iter()
-                    .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1))
+            term_contains_any_tparam_shifted(fcu, subject, tparams, binder_shift, depth + 1)
+                || args.into_iter().any(|a| {
+                    term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1)
+                })
+                || call_args.into_iter().any(|a| {
+                    term_contains_any_tparam_shifted(fcu, a, tparams, binder_shift, depth + 1)
+                })
         }
         TermData::FieldType { subject, .. } | TermData::VariantFieldType { subject, .. } => {
-            term_contains_any_tparam(fcu, subject, tparams, depth + 1)
+            term_contains_any_tparam_shifted(fcu, subject, tparams, binder_shift, depth + 1)
         }
         TermData::TupleAppend { tuple, element } => {
-            term_contains_any_tparam(fcu, tuple, tparams, depth + 1)
-                || term_contains_any_tparam(fcu, element, tparams, depth + 1)
+            term_contains_any_tparam_shifted(fcu, tuple, tparams, binder_shift, depth + 1)
+                || term_contains_any_tparam_shifted(fcu, element, tparams, binder_shift, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `ty` is a callable type (`fn`, `%c fn`, closure) whose return type mentions
+/// any opaque type parameter in `tparams` (e.g. `f: %c fn(*i32) -> R` or `f: %c fn(T) -> ?U`).
+fn callable_param_returns_any_tparam(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    tparams: &[TermId],
+    depth: u32,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 12 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Lift(inner)
+        | TermData::Optional(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. } => {
+            callable_param_returns_any_tparam(fcu, inner, tparams, depth + 1)
+        }
+        TermData::ContextualClosure { signature, .. } | TermData::Closure { signature, .. } => {
+            callable_param_returns_any_tparam(fcu, signature, tparams, depth + 1)
+        }
+        TermData::Function { result, .. } => {
+            // Entering a nested `TermData::Function` shifts outer `Bound` De Bruijn depths by +1
+            // (matching `TypeEvalScope::shifted_by(1)` in `fcu_elab/src/sigs.rs`).
+            term_contains_any_tparam_shifted(fcu, result, tparams, 1, 0)
         }
         _ => false,
     }
 }
 
 /// Synthesize parametric element/value provenance edges for generic signatures whose return type
-/// contains an opaque type parameter `T` (`Bound`/`Rigid`) shared with one or more input parameters,
-/// whenever the signature has no explicit `ReachSourceKind::Param` reachability declaration.
+/// contains an opaque type parameter `T` (`Bound`/`Rigid`) shared with one or more input parameters
+/// (or produced via a higher-order callback parameter returning `T`, Issue 0103).
 pub(crate) fn append_parametric_reachability(
     fcu: &fcu::Fcu,
     sig_term: TermId,
     reachability: &mut Vec<ReachabilityEdge>,
 ) {
-    use semantic_pool::TermData;
-    if reachability
+    use semantic_pool::{Primitive, TermData};
+    let has_explicit_param_reach = reachability
         .iter()
-        .any(|e| e.source_kind == ReachSourceKind::Param)
-    {
-        return;
-    }
+        .any(|e| e.source_kind == ReachSourceKind::Param);
     let mut cur = sig_term;
     let (params, result) = loop {
         match fcu.pool.view(cur) {
@@ -379,17 +468,86 @@ pub(crate) fn append_parametric_reachability(
     if ret_tparams.is_empty() {
         return;
     }
-    for (slot_idx, param) in params.into_iter().enumerate() {
+    let param_vec: SmallVec<[semantic_pool::ParamSpec; 8]> = params.into_iter().collect();
+    let has_ret_producing_callback = param_vec
+        .iter()
+        .any(|p| callable_param_returns_any_tparam(fcu, p.ty, &ret_tparams, 0));
+
+    for (slot_idx, param) in param_vec.iter().enumerate() {
+        let is_ret_callback = callable_param_returns_any_tparam(fcu, param.ty, &ret_tparams, 0);
+        if has_explicit_param_reach {
+            // When explicit `&param` reachability is already declared (e.g. `Box.with_ref(*self, f) -> &self.pointee() R`),
+            // only add parametric reachability for callbacks returning `R` whose captures the caller owns.
+            if !is_ret_callback
+                || reachability.iter().any(|e| {
+                    e.source_kind == ReachSourceKind::Param && e.param_slot == slot_idx as u32
+                })
+            {
+                continue;
+            }
+            let edge = ReachabilityEdge {
+                source_kind: ReachSourceKind::Param,
+                param_slot: slot_idx as u32,
+                field_index: PARAMETRIC_VALUE_PROVENANCE_FIELD,
+                strength: DepStrength::Alive,
+            };
+            if !reachability.contains(&edge) {
+                reachability.push(edge);
+            }
+            continue;
+        }
+
         let field_index = match fcu.pool.view(param.ty) {
             TermData::Pointer(inner) => {
                 if term_contains_any_tparam(fcu, inner, &ret_tparams, 0) {
                     PARAMETRIC_ELEM_PROVENANCE_FIELD
+                } else if has_ret_producing_callback {
+                    // Issue 0103: a HOF like `pass_through(x: *i32, f: %c fn(*i32) -> R) -> R`
+                    // or `peek_with(*self, f: %c fn(*T) -> R) -> ?R` can return a pointer/view
+                    // derived directly from `x`/`self` through `f`.
+                    PARAMETRIC_VALUE_PROVENANCE_FIELD
                 } else {
                     continue;
                 }
             }
             _ => {
-                if term_contains_any_tparam(fcu, param.ty, &ret_tparams, 0) {
+                let is_plain_scalar = matches!(
+                    fcu.pool.view(param.ty),
+                    TermData::Primitive(
+                        Primitive::Bool
+                            | Primitive::Char
+                            | Primitive::Symbol
+                            | Primitive::Integer
+                            | Primitive::Float
+                            | Primitive::Unit
+                            | Primitive::Void
+                            | Primitive::Never
+                            | Primitive::Type
+                            | Primitive::MemoryEffect
+                            | Primitive::I8
+                            | Primitive::I16
+                            | Primitive::I32
+                            | Primitive::I64
+                            | Primitive::I128
+                            | Primitive::U8
+                            | Primitive::U16
+                            | Primitive::U32
+                            | Primitive::U64
+                            | Primitive::U128
+                            | Primitive::SizedInt { .. }
+                            | Primitive::Isize
+                            | Primitive::Usize
+                            | Primitive::F16
+                            | Primitive::Bf16
+                            | Primitive::F32
+                            | Primitive::F64
+                            | Primitive::BitVec(_)
+                    )
+                );
+                if term_contains_any_tparam(fcu, param.ty, &ret_tparams, 0)
+                    || is_ret_callback
+                    || (has_ret_producing_callback && !is_plain_scalar)
+                {
                     PARAMETRIC_VALUE_PROVENANCE_FIELD
                 } else {
                     continue;
@@ -416,6 +574,11 @@ struct ResourceNode {
     gen_bump_expr: ExprId,
     interior_generation: u32,
     interior_gen_bump_expr: ExprId,
+    /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
+    /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
+    /// reallocations like `ArenaAllocator.allocate` during `String.push_str`; Issue 0089).
+    rebind_generation: u32,
+    rebind_bump_expr: ExprId,
     reallocated: bool,
     layout_epoch: u32,
     layout_inval_expr: ExprId,
@@ -434,6 +597,10 @@ struct ViewDep {
     node: ResourceNodeId,
     generation: u32,
     interior_generation: Option<u32>,
+    /// Anchored `ResourceNode::rebind_generation` for runtime-dependent environment handles
+    /// (`ArenaAllocator`, etc., Issue 0089): invalidated on rebind/overwrite/kill of the env
+    /// local, NOT on ordinary allocator calls (`push_str` -> `arena.allocate`).
+    rebind_generation: Option<u32>,
     layout_epoch: u32,
     field: Projection,
     strength: DepStrength,
@@ -458,6 +625,12 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         existing.generation = existing.generation.min(dep.generation);
         existing.interior_generation = match (existing.interior_generation, dep.interior_generation)
         {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        existing.rebind_generation = match (existing.rebind_generation, dep.rebind_generation) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -490,7 +663,9 @@ fn snapshot_dep_validity(
             let gen_ok = node.alive == AliveState::Alive && d.generation == node.generation;
             let int_ok = d
                 .interior_generation
-                .is_none_or(|ig| ig == node.interior_generation);
+                .is_none_or(|ig| ig == node.interior_generation)
+                && d.rebind_generation
+                    .is_none_or(|rg| rg == node.rebind_generation);
             let lay_ok =
                 d.strength != DepStrength::LayoutStable || d.layout_epoch == node.layout_epoch;
             (gen_ok, int_ok, lay_ok)
@@ -514,6 +689,9 @@ fn reanchor_valid_deps(
             if int_ok && d.interior_generation.is_some() {
                 d.interior_generation = Some(node.interior_generation);
             }
+            if int_ok && d.rebind_generation.is_some() {
+                d.rebind_generation = Some(node.rebind_generation);
+            }
             if lay_ok && d.strength == DepStrength::LayoutStable {
                 d.layout_epoch = node.layout_epoch;
             }
@@ -532,6 +710,9 @@ struct TwoGraphState {
     /// moving/copying a payload value out of an enum (`self match { .occupied(e) => e }`) never
     /// attaches the enclosing enum slot's `LayoutStable` dependency to the moved-out value.
     local_slot_layout_deps: Vec<DepSet>,
+    /// Per-local set of callable parameter indices whose borrowed pointer/view parameter flows
+    /// into the callable's return value (Option (a) non-borrowing callable contract, Issue 0103).
+    local_callable_borrows: Vec<SmallVec<[u32; 4]>>,
     /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
     scopes: Vec<SmallVec<[LocalIdx; 8]>>,
     /// Parallel scope stack tracking block/loop-iteration-scoped synthetic stack nodes
@@ -566,6 +747,8 @@ impl TwoGraphState {
                 gen_bump_expr: ExprId::NONE,
                 interior_generation: 0,
                 interior_gen_bump_expr: ExprId::NONE,
+                rebind_generation: 0,
+                rebind_bump_expr: ExprId::NONE,
                 reallocated: false,
                 layout_epoch: 0,
                 layout_inval_expr: ExprId::NONE,
@@ -656,6 +839,7 @@ impl TwoGraphState {
                             node: pnode,
                             generation: 0,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -672,6 +856,7 @@ impl TwoGraphState {
                         node: enode,
                         generation: 0,
                         interior_generation: None,
+                        rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -686,6 +871,7 @@ impl TwoGraphState {
             nodes,
             local_deps,
             local_slot_layout_deps,
+            local_callable_borrows: vec![SmallVec::new(); body.locals.len()],
             scopes: vec![SmallVec::new()],
             scoped_nodes: vec![SmallVec::new()],
             local_nodes,
@@ -708,6 +894,8 @@ impl TwoGraphState {
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            rebind_generation: 0,
+            rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
             layout_inval_expr: ExprId::NONE,
@@ -733,6 +921,8 @@ impl TwoGraphState {
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            rebind_generation: 0,
+            rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
             layout_inval_expr: ExprId::NONE,
@@ -763,6 +953,8 @@ impl TwoGraphState {
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            rebind_generation: 0,
+            rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
             layout_inval_expr: ExprId::NONE,
@@ -786,6 +978,8 @@ impl TwoGraphState {
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
+            rebind_generation: 0,
+            rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
             layout_inval_expr: ExprId::NONE,
@@ -811,6 +1005,27 @@ impl TwoGraphState {
                 node.gen_bump_expr = cause_expr;
                 node.interior_generation = node.interior_generation.wrapping_add(1);
                 node.interior_gen_bump_expr = cause_expr;
+                node.rebind_generation = node.rebind_generation.wrapping_add(1);
+                node.rebind_bump_expr = cause_expr;
+                node.reallocated = true;
+                for &child in &node.contains {
+                    worklist.push(child);
+                }
+            }
+        }
+    }
+
+    fn bump_rebind_generation(&mut self, id: ResourceNodeId, cause_expr: ExprId) {
+        let mut worklist = SmallVec::<[ResourceNodeId; 8]>::new();
+        worklist.push(id);
+        let mut visited = FxHashSet::default();
+        while let Some(cur) = worklist.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
+                node.rebind_generation = node.rebind_generation.wrapping_add(1);
+                node.rebind_bump_expr = cause_expr;
                 node.reallocated = true;
                 for &child in &node.contains {
                     worklist.push(child);
@@ -911,6 +1126,11 @@ impl TwoGraphState {
                 self.nodes[i].interior_gen_bump_expr = other.nodes[i].interior_gen_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
+            if other.nodes[i].rebind_generation > self.nodes[i].rebind_generation {
+                self.nodes[i].rebind_generation = other.nodes[i].rebind_generation;
+                self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
+                self.nodes[i].reallocated |= other.nodes[i].reallocated;
+            }
             if other.nodes[i].layout_epoch > self.nodes[i].layout_epoch {
                 self.nodes[i].layout_epoch = other.nodes[i].layout_epoch;
                 self.nodes[i].layout_inval_expr = other.nodes[i].layout_inval_expr;
@@ -932,6 +1152,17 @@ impl TwoGraphState {
                 &mut self.local_slot_layout_deps[i],
                 &other.local_slot_layout_deps[i],
             );
+        }
+        let cb = self
+            .local_callable_borrows
+            .len()
+            .min(other.local_callable_borrows.len());
+        for i in 0..cb {
+            for &pi in &other.local_callable_borrows[i] {
+                if !self.local_callable_borrows[i].contains(&pi) {
+                    self.local_callable_borrows[i].push(pi);
+                }
+            }
         }
         self.initialized_statics
             .retain(|d| other.initialized_statics.contains(d));
@@ -1000,6 +1231,9 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Deduplication key `(code, expr, target_key)` preventing duplicate diagnostics across
     /// loop widening passes and multi-stage callsite checks.
     reported_diags: FxHashSet<(u32, ExprId, u32)>,
+    /// Span-start deduplication key `(code, span.start, target_key)` preventing cascading
+    /// duplicate `E7302`/`E7303` diagnostics on nested subexpressions (`b.get()` + `b.get().len()`).
+    reported_diag_spans: FxHashSet<(u32, u32, u32)>,
     /// Active enclosing `EffectHandle` arm kills keyed by handled effect operation `DeclId`.
     active_handler_kills: FxHashMap<DeclId, SmallVec<[(ResourceNodeId, bool); 4]>>,
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
@@ -1026,6 +1260,13 @@ struct MemoryVerifier<'a, 'fcu> {
     unsafe_depth: u32,
     /// Suppress diagnostic emission during intermediate monotone loop fixed-point rounds.
     suppress_loop_diags: bool,
+    /// Per-expression callable parameter indices whose borrowed pointer/view parameter flows
+    /// into that callable's return value (Option (a), Issue 0103).
+    expr_callable_borrows: FxHashMap<ExprId, SmallVec<[u32; 4]>>,
+    /// Active closure body `return` dependency accumulator (for early `return` inside closures).
+    closure_return_sink: Option<DepSet>,
+    /// Resource nodes of pointer/view parameters of the currently evaluated closure body.
+    active_closure_param_nodes: SmallVec<[ResourceNodeId; 8]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1093,7 +1334,9 @@ impl LoopFixpointSnapshot {
                             let gen_stale = d.generation != node.generation;
                             let int_stale = d
                                 .interior_generation
-                                .is_some_and(|ig| ig != node.interior_generation);
+                                .is_some_and(|ig| ig != node.interior_generation)
+                                || d.rebind_generation
+                                    .is_some_and(|rg| rg != node.rebind_generation);
                             let lay_stale = d.strength == DepStrength::LayoutStable
                                 && d.layout_epoch != node.layout_epoch;
                             Some((
@@ -1132,6 +1375,84 @@ impl LoopFixpointSnapshot {
 }
 
 impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
+    /// Returns the parameter indices whose borrowed pointer/view flows into the return value of
+    /// callable expression `expr` (closure literal, local holding a closure/fn-ptr, or named
+    /// function / function instance; Option (a) non-borrowing callable contract, Issue 0103).
+    fn callable_borrows_of_expr(
+        &mut self,
+        state: &TwoGraphState,
+        expr: ExprId,
+    ) -> SmallVec<[u32; 4]> {
+        let mut out: SmallVec<[u32; 4]> = SmallVec::new();
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return out;
+        }
+        if let Some(known) = self.expr_callable_borrows.get(&expr) {
+            return known.clone();
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Local(loc) => {
+                if let Some(known) = state.local_callable_borrows.get(loc.index()) {
+                    out.extend(known.iter().copied());
+                }
+            }
+            ExprView::Function(decl)
+            | ExprView::FunctionInstance {
+                declaration: decl, ..
+            } => {
+                if let Ok(contract) = self
+                    .oracle
+                    .resolve_callee(self.pt, self.caller_module, decl)
+                {
+                    let fn_ret_ty = extract_callable_ret_ty(self.pt.fcu, self.body.ty(expr).core)
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let ret_holds_concrete_view = type_can_hold_concrete_pointer_or_view(
+                        self.pt.fcu,
+                        fn_ret_ty,
+                        0,
+                        &self.view_protocol_traits,
+                    );
+                    for edge in &contract.reachability {
+                        if edge.source_kind != ReachSourceKind::Param {
+                            continue;
+                        }
+                        if edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD {
+                            continue;
+                        }
+                        if edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD
+                            && !ret_holds_concrete_view
+                        {
+                            continue;
+                        }
+                        if !out.contains(&edge.param_slot) {
+                            out.push(edge.param_slot);
+                        }
+                    }
+                }
+            }
+            ExprView::Block { result, .. } => {
+                return self.callable_borrows_of_expr(state, result);
+            }
+            ExprView::UnsafeScope(inner) | ExprView::UnaryConv { operand: inner, .. } => {
+                return self.callable_borrows_of_expr(state, inner);
+            }
+            ExprView::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                out.extend(self.callable_borrows_of_expr(state, then_branch));
+                for pi in self.callable_borrows_of_expr(state, else_branch) {
+                    if !out.contains(&pi) {
+                        out.push(pi);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
     #[allow(dead_code)]
     fn effect_decl_is_memory_pure(&self, op_decl: DeclId) -> bool {
         if let Some(meta) = self.pt.fcu.decls.meta(op_decl)
@@ -1174,18 +1495,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     continue;
                 }
                 // If `slot` itself already carries view deps (e.g., `let ep = e.ref; Res<ep>`
-                // or a pointer parameter `p: *Env`), propagate those deps.
+                // or a pointer parameter `p: *Env`), propagate those deps with rebind-generation
+                // tracking so rebinding `var arena = ArenaAllocator.new()` invalidates live
+                // handles allocated from the old arena (Issue 0089 Defect B), while ordinary
+                // allocator calls (`s.push_str` -> `arena.allocate`) do NOT invalidate `arena`.
                 if let Some(carried) = state.local_deps.get(idx)
                     && !carried.is_empty()
                 {
-                    union_deps(out, carried);
+                    for cdep in carried {
+                        let mut dep = cdep.clone();
+                        if dep.rebind_generation.is_none()
+                            && let Some(cnode) = state.nodes.get(cdep.node.0 as usize)
+                        {
+                            dep.rebind_generation = Some(cnode.rebind_generation);
+                        }
+                        insert_dep(out, dep);
+                    }
                     // For a pointer parameter `p: *Env`, `local_deps[slot]` already tracks `Param(slot)`.
                     if idx < param_count {
                         continue;
                     }
                 }
                 // Otherwise (e.g., `let e = Env { ... }; Res<e.ref>`), the runtime-dependent
-                // type references `local_nodes[slot]` directly!
+                // type references `local_nodes[slot]` directly! Anchor `rebind_generation` so
+                // overwriting a `Drop`-owning allocator (`arena = ArenaAllocator.new()`) invalidates
+                // every container bound to the old allocator instance (Issue 0089 Defect B), without
+                // falsely firing on normal `arena.allocate()` calls during `push_str`!
                 if let Some(&nid) = state.local_nodes.get(idx)
                     && let Some(node) = state.nodes.get(nid.0 as usize)
                 {
@@ -1195,6 +1530,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            rebind_generation: Some(node.rebind_generation),
                             layout_epoch: node.layout_epoch,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -1620,31 +1956,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .any(|&a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited)),
             TermData::Nominal { decl, args } => {
                 let mut found = false;
-                if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait {
-                    let impl_decls = self
-                        .pt
-                        .fcu
-                        .impl_index
-                        .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+                if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait
+                    && let Some(imp_decl) =
+                        self.pt
+                            .fcu
+                            .find_matching_trait_impl(drop_trait, ty, &[], &[])
+                {
                     let mut drop_method_decl = None;
-                    for imp_decl in impl_decls {
-                        if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
-                            for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
-                                let m_decl = DeclId(raw_m);
-                                if self
-                                    .pt
-                                    .fcu
-                                    .decls
-                                    .meta(m_decl)
-                                    .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
-                                {
-                                    drop_method_decl = Some(m_decl);
-                                    break;
-                                }
+                    if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
+                        for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
+                            let m_decl = DeclId(raw_m);
+                            if self
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(m_decl)
+                                .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
+                            {
+                                drop_method_decl = Some(m_decl);
+                                break;
                             }
-                        }
-                        if drop_method_decl.is_some() {
-                            break;
                         }
                     }
                     if let Some(drop_fn) = drop_method_decl {
@@ -1776,7 +2107,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn try_mark_reported(&mut self, code: u32, expr: ExprId, target_key: u32) -> bool {
-        self.reported_diags.insert((code, expr, target_key))
+        if !self.reported_diags.insert((code, expr, target_key)) {
+            return false;
+        }
+        if matches!(
+            code,
+            diag_code::USE_AFTER_KILL | diag_code::LAYOUT_INVALIDATED
+        ) {
+            let span = self.expr_span(expr);
+            if span.start > 0
+                && !self
+                    .reported_diag_spans
+                    .insert((code, span.start, target_key))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn expr_span(&self, expr: ExprId) -> SourceSpan {
@@ -2521,6 +2868,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return;
             }
         }
+        if self.unsafe_depth == 0
+            && let Some(rg) = dep.rebind_generation
+        {
+            if rg != node.rebind_generation {
+                if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
+                    return;
+                }
+                let cause_expr = node.rebind_bump_expr;
+                let msg = format!(
+                    "use of invalidated memory view: {target_desc} was overwritten or rebound before this access"
+                );
+                let mut notes = Vec::new();
+                if let Some(osp) = self.valid_expr_span(dep.origin_expr)
+                    && osp != use_span
+                {
+                    self.push_note_span(
+                        &mut notes,
+                        osp,
+                        format!("memory view or runtime-dependent handle referencing {target_desc} created here"),
+                    );
+                }
+                if let Some(csp) = self.valid_expr_span(cause_expr)
+                    && csp != use_span
+                {
+                    self.push_note_span(
+                        &mut notes,
+                        csp,
+                        format!("{target_desc} was overwritten or killed here"),
+                    );
+                }
+                self.emit_error_with_notes(use_expr, None, diag_code::USE_AFTER_KILL, msg, notes);
+                return;
+            }
+        }
         if dep.strength == DepStrength::LayoutStable && dep.layout_epoch != node.layout_epoch {
             if !self.try_mark_reported(diag_code::LAYOUT_INVALIDATED, use_expr, dep.node.0) {
                 return;
@@ -2784,6 +3165,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: state.constant_node,
                         generation: 0,
                         interior_generation: None,
+                        rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -2826,6 +3208,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: nid,
                         generation: state.nodes[nid.0 as usize].generation,
                         interior_generation: None,
+                        rebind_generation: None,
                         layout_epoch: state.nodes[nid.0 as usize].layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -2880,6 +3263,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(binding.index()) {
                         *slot = val_deps;
+                    }
+                    let cb_borrows = self.callable_borrows_of_expr(state, value);
+                    if let Some(slot) = state.local_callable_borrows.get_mut(binding.index()) {
+                        *slot = cb_borrows;
                     }
                 }
                 DepSet::new()
@@ -2937,6 +3324,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if is_enum {
                             state.invalidate_layout(nid, expr);
                             state.bump_interior_generation(nid, expr);
+                            state.bump_rebind_generation(nid, expr);
                         } else {
                             let loc_ty = self
                                 .body
@@ -2945,6 +3333,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .map_or(TermId::VOID, |m| m.ty.core);
                             if type_may_own_drop_resource(self.pt.fcu, loc_ty, 0) {
                                 state.bump_interior_generation(nid, expr);
+                                state.bump_rebind_generation(nid, expr);
                             }
                         }
                     }
@@ -2989,8 +3378,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         {
                             state.invalidate_layout(nid, expr);
                             state.bump_interior_generation(nid, expr);
+                            state.bump_rebind_generation(nid, expr);
                         } else if type_may_own_drop_resource(self.pt.fcu, val_ty, 0) {
                             state.bump_interior_generation(nid, expr);
+                            state.bump_rebind_generation(nid, expr);
                         }
                     }
                     let dst_depth = Self::local_scope_depth(state, place.root);
@@ -2998,6 +3389,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
                         union_deps(slot, &val_deps);
+                    }
+                    let cb_borrows = self.callable_borrows_of_expr(state, value);
+                    if let Some(slot) = state.local_callable_borrows.get_mut(place.root.index()) {
+                        for pi in cb_borrows {
+                            if !slot.contains(&pi) {
+                                slot.push(pi);
+                            }
+                        }
                     }
                 }
                 DepSet::new()
@@ -3172,6 +3571,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let entry_local_deps = state.local_deps.clone();
                 let prev_suppress = self.suppress_loop_diags;
                 let saved_reported = self.reported_diags.clone();
+                let saved_reported_spans = self.reported_diag_spans.clone();
                 self.suppress_loop_diags = true;
 
                 let mut loop_state = state.clone();
@@ -3214,6 +3614,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
                 self.suppress_loop_diags = prev_suppress;
                 self.reported_diags = saved_reported;
+                self.reported_diag_spans = saved_reported_spans;
 
                 // Single final diagnostic pass over the stabilized (or conservatively widened) loop state.
                 let mut final_iter = loop_state.clone();
@@ -3234,8 +3635,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Return(val) => {
                 let ret_deps = self.eval_expr(state, val);
                 if !state.diverged {
-                    let ret_expr = if val.is_some() { val } else { expr };
-                    self.verify_return_deps(state, &ret_deps, ret_expr);
+                    if let Some(sink) = self.closure_return_sink.as_mut() {
+                        union_deps(sink, &ret_deps);
+                    } else {
+                        let ret_expr = if val.is_some() { val } else { expr };
+                        self.verify_return_deps(state, &ret_deps, ret_expr);
+                    }
                 }
                 state.diverged = true;
                 DepSet::new()
@@ -3259,17 +3664,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // vs taking address of a variant payload bound via `LayoutStable` vs rvalue temp.
                 if let Some((local, path)) = self.resolve_root_local(target) {
                     // Check if `local` itself carries a `LayoutStable` enum payload binding or
-                    // an already-invalidated borrowed view (e.g. `old_slice.len()` auto-refing
-                    // an invalidated `Slice` after `Vec.push` -> `E7302`).
+                    // an already-invalidated borrowed view. Only check `interior_generation` here
+                    // when `slot_layout` will shadow `own_node` (enum variant bindings like
+                    // `OccupiedEntry`, Issue 0079); for normal locals (`old_slice.len()`),
+                    // `eval_call` validates `local_deps[local]` once at `call_expr` without
+                    // emitting a duplicate E7302 on the receiver subexpression!
+                    let has_slot_layout = state
+                        .local_slot_layout_deps
+                        .get(local.index())
+                        .is_some_and(|s| !s.is_empty());
                     if let Some(existing) = state.local_deps.get(local.index()).cloned() {
                         let own_node = state.local_nodes[local.index()];
                         for d in &existing {
                             if d.node != own_node {
                                 if let Some(n) = state.nodes.get(d.node.0 as usize) {
                                     let gen_stale = d.generation != n.generation;
-                                    let int_stale = d
-                                        .interior_generation
-                                        .is_some_and(|ig| ig != n.interior_generation);
+                                    let int_stale = has_slot_layout
+                                        && d.interior_generation
+                                            .is_some_and(|ig| ig != n.interior_generation);
                                     if n.reallocated && (gen_stale || int_stale) {
                                         self.check_dep_valid(state, d, expr);
                                     }
@@ -3293,6 +3705,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: path,
                             strength: DepStrength::Alive,
@@ -3313,6 +3726,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: tid,
                                 generation: 0,
                                 interior_generation: None,
+                                rebind_generation: None,
                                 layout_epoch: 0,
                                 field: FootprintEntry::WHOLE_SLOT,
                                 strength: DepStrength::Alive,
@@ -3336,6 +3750,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: state.constant_node,
                         generation: 0,
                         interior_generation: None,
+                        rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -3361,6 +3776,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: nid,
                         generation: node.generation,
                         interior_generation: None,
+                        rebind_generation: None,
                         layout_epoch: node.layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -3454,7 +3870,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     | ResourceOrigin::Temporary(_)
                                             )
                                         });
-                                    if dep.indirect_deref || !inner_is_local {
+                                    if dep.indirect_deref
+                                        || !inner_is_local
+                                        || self.active_closure_param_nodes.contains(&dep.node)
+                                    {
                                         propagated.indirect_deref = true;
                                     }
                                     insert_dep(&mut loaded_deps, propagated);
@@ -3487,6 +3906,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.impure_call_site = Some((expr, None));
                     }
                 }
+                let val_ty = if value.is_some() && value.index() < self.body.node_count() {
+                    self.body.ty(value).core
+                } else {
+                    TermId::VOID
+                };
+                let ptr_pointee_ty =
+                    if pointer.is_some() && pointer.index() < self.body.node_count() {
+                        match self.pt.fcu.pool.view(self.body.ty(pointer).core) {
+                            semantic_pool::TermData::Pointer(inner) => inner,
+                            _ => val_ty,
+                        }
+                    } else {
+                        val_ty
+                    };
+                let write_owns_drop = type_may_own_drop_resource(self.pt.fcu, val_ty, 0)
+                    || type_may_own_drop_resource(self.pt.fcu, ptr_pointee_ty, 0);
                 let write_span = self.expr_span(expr);
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
@@ -3519,6 +3954,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         {
                             state.invalidate_layout(dep.node, expr);
                             state.bump_interior_generation(dep.node, expr);
+                            state.bump_rebind_generation(dep.node, expr);
+                        } else if write_owns_drop {
+                            // Issue 0089 Defect A: overwriting a `Drop`-owning container via
+                            // pointer (`bp.* = Box.new(...)`, `vp.* = Vec.new()`, `ap.* = Arena.new()`)
+                            // drops and frees the old heap buffer; bump `interior_generation` &
+                            // `rebind_generation` identically to `ExprView::AssignLocal` so active
+                            // views and runtime-env handles fail E7302!
+                            state.bump_interior_generation(dep.node, expr);
+                            state.bump_rebind_generation(dep.node, expr);
                         }
                         if target_is_external {
                             let dst_desc = self.describe_resource(origin);
@@ -3853,26 +4297,194 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 for dep in &recv_deps {
                     self.check_dep_valid(state, dep, expr);
                 }
+                // Also validate any carried deps on the receiver local (e.g. `d.ref` where `d`
+                // holds a by-value `dyn Trait` stack slot or borrowed view).
+                let recv_carried_local = if receiver.is_some()
+                    && receiver.index() < self.body.node_count()
+                    && let ExprView::AddressOf(inner) = self.body.expr_view(receiver)
+                {
+                    self.resolve_root_local(inner).map(|(l, _)| l)
+                } else {
+                    None
+                };
+                let mut recv_all_deps = recv_deps.clone();
+                if let Some(loc) = recv_carried_local
+                    && let Some(carried) = state.local_deps.get(loc.index()).cloned()
+                {
+                    for cdep in &carried {
+                        self.check_dep_valid(state, cdep, expr);
+                        insert_dep(&mut recv_all_deps, cdep.clone());
+                    }
+                }
+                let mut arg_deps: SmallVec<[DepSet; 6]> = SmallVec::new();
+                let mut arg_exprs: SmallVec<[ExprId; 6]> = SmallVec::new();
                 for arg in arguments.iter() {
+                    arg_exprs.push(arg.value);
                     let adeps = self.eval_expr(state, arg.value);
                     for dep in &adeps {
                         self.check_dep_valid(state, dep, expr);
                     }
+                    arg_deps.push(adeps);
                 }
+                let member_meta = self.provider.resolve_meta(self.pt.fcu, member);
+                let member_sig = self.provider.resolve_decl_sig(self.pt, member);
+                let member_is_pure = member_meta
+                    .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_PURE))
+                    || member_sig.is_some_and(|s| {
+                        s.attrs
+                            .declared_purity_tier()
+                            .is_some_and(|t| (t as u8) >= (PurityTier::P4 as u8))
+                    });
                 self.output.has_dynamic_call = true;
                 self.output.clears_terminates = true;
                 self.output.callee_stack_bound = StackBoundKind::Unbounded;
-                self.output.memory_effect = MemoryEffect::Unknown;
-                self.output.purity_tier = PurityTier::P0;
-                if self.impure_call_site.is_none() {
-                    self.impure_call_site = Some((expr, None));
+                if member_is_pure {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P4);
+                } else {
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.purity_tier = PurityTier::P0;
+                    if self.impure_call_site.is_none() {
+                        self.impure_call_site = Some((expr, Some(member)));
+                    }
+                    // Issue 0100: conservatively invalidate receiver, mutable pointer arguments,
+                    // unseparated aliasing parameters, and global statics on impure `DynCall`
+                    // (matching unannotated indirect calls so `d.grow(v.ref)` kills `v.as_slice()`).
+                    let mut nodes_to_inval: SmallVec<[ResourceNodeId; 8]> = SmallVec::new();
+                    for rdep in &recv_all_deps {
+                        if !nodes_to_inval.contains(&rdep.node) {
+                            nodes_to_inval.push(rdep.node);
+                        }
+                    }
+                    for (ai, deps) in arg_deps.iter().enumerate() {
+                        let arg_ty = arg_exprs
+                            .get(ai)
+                            .and_then(|&ae| {
+                                (ae.is_some() && ae.index() < self.body.node_count())
+                                    .then(|| self.body.ty(ae).core)
+                            })
+                            .unwrap_or(TermId::ANY_TYPE);
+                        if !type_may_mutate_via_arg(
+                            self.pt.fcu,
+                            arg_ty,
+                            0,
+                            &self.view_protocol_traits,
+                        ) {
+                            continue;
+                        }
+                        for adep in deps {
+                            if !nodes_to_inval.contains(&adep.node) {
+                                nodes_to_inval.push(adep.node);
+                            }
+                            if let Some(ResourceOrigin::Param(p_slot)) =
+                                state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                            {
+                                let p_ty = self
+                                    .body
+                                    .locals
+                                    .get(p_slot as usize)
+                                    .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                for (ni, other_node) in state.nodes.iter().enumerate() {
+                                    let ResourceOrigin::Param(q_slot) = other_node.origin else {
+                                        continue;
+                                    };
+                                    if q_slot == p_slot {
+                                        continue;
+                                    }
+                                    let is_sep =
+                                        SeparatedPair::canonical(p_slot as u16, q_slot as u16)
+                                            .is_some_and(|pair| {
+                                                self.assumed_separated.contains(&pair)
+                                                    || self.output.separated_pairs.contains(&pair)
+                                            });
+                                    if is_sep {
+                                        continue;
+                                    }
+                                    let q_ty = self
+                                        .body
+                                        .locals
+                                        .get(q_slot as usize)
+                                        .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                    if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
+                                        let q_nid = ResourceNodeId(ni as u32);
+                                        if !nodes_to_inval.contains(&q_nid) {
+                                            nodes_to_inval.push(q_nid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (ni, node) in state.nodes.iter().enumerate() {
+                        if matches!(node.origin, ResourceOrigin::GlobalStatic(_)) {
+                            let nid = ResourceNodeId(ni as u32);
+                            if !nodes_to_inval.contains(&nid) {
+                                nodes_to_inval.push(nid);
+                            }
+                        }
+                    }
+                    for nid in nodes_to_inval {
+                        state.bump_interior_generation(nid, expr);
+                        state.invalidate_layout(nid, expr);
+                    }
                 }
                 self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
                     expr_id: expr.0,
                     flags: CallsiteBehaviorFlags::INDIRECT_OR_DYN,
                     target_id: member.0,
                 });
-                DepSet::new()
+                // Issue 0100: propagate return reachability from the trait method's declared
+                // `&...` guarantees (or conservatively from receiver + arguments) when the return
+                // type may carry a view or closure, preventing stack/heap UAF on `d.get_ptr()`
+                // and `d.get_slice()`.
+                let call_ret_ty = self.body.ty(expr).core;
+                if type_may_carry_view(self.pt.fcu, call_ret_ty, &self.view_protocol_traits)
+                    || type_may_contain_closure(self.pt.fcu, call_ret_ty, 0)
+                {
+                    let mut ret_deps = DepSet::new();
+                    let mut relocated_declared = false;
+                    if let Some(sig) = member_sig
+                        && !sig.result_guarantees.is_empty()
+                    {
+                        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+                        for g in SignatureGuarantee::decode(words) {
+                            let slot_opt = match g {
+                                SignatureGuarantee::Reach(s, _)
+                                | SignatureGuarantee::ReachDeref(s, _) => Some(s),
+                                _ => None,
+                            };
+                            if let Some(slot) = slot_opt {
+                                relocated_declared = true;
+                                if slot == 0 {
+                                    union_deps(&mut ret_deps, &recv_all_deps);
+                                } else if let Some(adeps) = arg_deps.get((slot - 1) as usize) {
+                                    union_deps(&mut ret_deps, adeps);
+                                }
+                            }
+                        }
+                    }
+                    if !relocated_declared {
+                        union_deps(&mut ret_deps, &recv_all_deps);
+                        for deps in &arg_deps {
+                            union_deps(&mut ret_deps, deps);
+                        }
+                    }
+                    for dep in &mut ret_deps {
+                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && node.alive == AliveState::Alive
+                        {
+                            dep.generation = node.generation;
+                            dep.interior_generation = Some(node.interior_generation);
+                            dep.layout_epoch = node.layout_epoch;
+                        }
+                        dep.indirect_deref = true;
+                    }
+                    ret_deps
+                } else {
+                    DepSet::new()
+                }
             }
 
             ExprView::Intrinsic {
@@ -4227,6 +4839,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: heap_id,
                             generation: 0,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -4569,6 +5182,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         node: nid,
                                         generation: node.generation,
                                         interior_generation: None,
+                                        rebind_generation: None,
                                         layout_epoch: node.layout_epoch,
                                         field: FootprintEntry::WHOLE_SLOT,
                                         strength: DepStrength::Alive,
@@ -4986,6 +5600,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
                 let mut deps = self.eval_expr(state, value);
+                // Reading a view-free scalar field (e.g. `self.raw: usize` in `Ptr<U>.cast`,
+                // `iter.index: usize`) delivers an independent value carrying no memory view
+                // (`docs/resource-management/reachability.md:7`).
+                let field_ty = if expr.is_some() && expr.index() < self.body.node_count() {
+                    self.body.ty(expr).core
+                } else {
+                    TermId::ANY_TYPE
+                };
+                if !type_may_carry_view(self.pt.fcu, field_ty, &self.view_protocol_traits)
+                    && !type_may_contain_closure(self.pt.fcu, field_ty, 0)
+                {
+                    return DepSet::new();
+                }
                 for d in &mut deps {
                     d.field = d.field.project(&Projection::Field(index));
                 }
@@ -5003,19 +5630,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut closure_state = state.clone();
                 closure_state.push_scope();
                 let mut closure_inner_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+                let mut closure_cap_nodes: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
                 for cap in captures.iter() {
                     let d = self.eval_expr(state, cap.initializer);
                     union_deps(&mut cap_deps, &d);
                     // Bind the captured variable inside the closure body so deref writes
                     // through captured pointers (`st.* = p`) resolve to the outer storage
-                    // they alias (Issue 0022 E22-C).
+                    // they alias (Issue 0022 E22-C). Also record `cap.binding`'s own node
+                    // so returning `cap.binding.ref` (`|| -> *i32 { x.ref }`) is rejected
+                    // with E7306 (Issue 0101 Defect A)!
                     if let Some(slot_deps) = closure_state.local_deps.get_mut(cap.binding.index()) {
                         *slot_deps = d;
+                    }
+                    if let Some(&nid) = closure_state.local_nodes.get(cap.binding.index()) {
+                        closure_cap_nodes.push(nid);
                     }
                     closure_inner_locals.push(cap.binding);
                 }
                 let mut closure_param_nodes: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
-                for ploc in parameters.iter() {
+                let mut closure_param_nodes_indexed: SmallVec<[(u32, ResourceNodeId); 4]> =
+                    SmallVec::new();
+                for (pi, ploc) in parameters.iter().enumerate() {
                     closure_state.declare_local(ploc, expr);
                     closure_inner_locals.push(ploc);
                     let pty = self
@@ -5033,6 +5668,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: nid,
                                 generation: node.generation,
                                 interior_generation: None,
+                                rebind_generation: None,
                                 layout_epoch: node.layout_epoch,
                                 field: FootprintEntry::WHOLE_SLOT,
                                 strength: DepStrength::Alive,
@@ -5045,27 +5681,76 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 insert_dep(slot_deps, pdep);
                             }
                             closure_param_nodes.push(nid);
+                            closure_param_nodes_indexed.push((pi as u32, nid));
                         }
                     }
                 }
                 let closure_pre_node_count = closure_state.nodes.len() as u32;
+                let prev_sink = self.closure_return_sink.replace(DepSet::new());
+                let prev_param_nodes = std::mem::replace(
+                    &mut self.active_closure_param_nodes,
+                    closure_param_nodes.iter().copied().collect(),
+                );
                 let clos_ret_deps = self.eval_expr(&mut closure_state, body);
+                self.active_closure_param_nodes = prev_param_nodes;
+                let early_ret_deps = self.closure_return_sink.take().unwrap_or_default();
+                self.closure_return_sink = prev_sink;
+                let mut all_clos_ret_deps = if !closure_state.diverged {
+                    clos_ret_deps
+                } else {
+                    DepSet::new()
+                };
+                union_deps(&mut all_clos_ret_deps, &early_ret_deps);
+
+                // Record which closure parameter indices are borrowed into the closure's return
+                // value (Option (a) non-borrowing callable contract, Issue 0103).
+                let mut borrowed_cb_params: SmallVec<[u32; 4]> = SmallVec::new();
+                let clos_sig_ret_ty = extract_callable_ret_ty(
+                    self.pt.fcu,
+                    if expr.is_some() && expr.index() < self.body.tys.cores.len() {
+                        self.body.tys.cores[expr.index()]
+                    } else {
+                        TermId::ANY_TYPE
+                    },
+                )
+                .unwrap_or_else(|| {
+                    if body.is_some() && body.index() < self.body.tys.cores.len() {
+                        self.body.tys.cores[body.index()]
+                    } else {
+                        TermId::VOID
+                    }
+                });
+                if type_may_carry_view(self.pt.fcu, clos_sig_ret_ty, &self.view_protocol_traits)
+                    || type_may_contain_closure(self.pt.fcu, clos_sig_ret_ty, 0)
+                {
+                    for &(pi, pnid) in &closure_param_nodes_indexed {
+                        let borrows_param = all_clos_ret_deps.iter().any(|dep| {
+                            dep.node == pnid
+                                && (!dep.indirect_deref || dep.interior_generation.is_some())
+                        });
+                        if borrows_param && !borrowed_cb_params.contains(&pi) {
+                            borrowed_cb_params.push(pi);
+                        }
+                    }
+                }
+                if !borrowed_cb_params.is_empty() {
+                    self.expr_callable_borrows.insert(expr, borrowed_cb_params);
+                }
+
                 // Issue 0049 Defect B (and general closure soundness): reject returning a pointer
                 // or view to a local variable declared inside the closure / async task thunk,
                 // since its stack frame is destroyed upon returning.
-                if !closure_state.diverged
-                    && body.is_some()
-                    && body.index() < self.body.tys.cores.len()
-                {
-                    let body_ret_ty = self.body.tys.cores[body.index()];
+                if body.is_some() && body.index() < self.body.tys.cores.len() {
+                    let body_ret_ty = clos_sig_ret_ty;
                     if type_may_carry_view(self.pt.fcu, body_ret_ty, &self.view_protocol_traits)
                         || type_may_contain_closure(self.pt.fcu, body_ret_ty, 0)
                     {
-                        for dep in &clos_ret_deps {
+                        for dep in &all_clos_ret_deps {
                             if closure_param_nodes.contains(&dep.node) {
                                 continue;
                             }
                             let is_clos_local = dep.node.0 >= closure_pre_node_count
+                                || closure_cap_nodes.contains(&dep.node)
                                 || closure_state
                                     .nodes
                                     .get(dep.node.0 as usize)
@@ -5191,6 +5876,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: 0,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -5613,7 +6299,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
                 for cdep in &callee_deps {
-                    if !nodes_to_inval.contains(&cdep.node) {
+                    // Issue 0103: calling an opaque closure parameter (`f: %c fn(usize) -> T` in
+                    // `Array.from_fn`) or a closure moved out of an owned by-value adapter struct
+                    // (`TakeWhileIterator`, `FilterIterator`, `MapIterator`, `SuccessorsIter`, etc.)
+                    // does not reallocate or kill that non-mutable `Param`'s own storage; skip
+                    // bumping `interior_generation` on a callable or non-mutably-aliasing `Param`
+                    // node while still invalidating any captured `Local` or mutable pointer `Param`.
+                    let skip_param_inval = state
+                        .nodes
+                        .get(cdep.node.0 as usize)
+                        .and_then(|n| match n.origin {
+                            ResourceOrigin::Param(p_slot) => {
+                                self.body.locals.get(p_slot as usize).map(|m| {
+                                    is_callable_param_ty(self.pt.fcu, m.ty.core)
+                                        || !type_may_mutate_via_arg(
+                                            self.pt.fcu,
+                                            m.ty.core,
+                                            0,
+                                            &self.view_protocol_traits,
+                                        )
+                                })
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if !skip_param_inval && !nodes_to_inval.contains(&cdep.node) {
                         nodes_to_inval.push(cdep.node);
                     }
                 }
@@ -5622,19 +6332,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let should_inval = match node.origin {
                         ResourceOrigin::GlobalStatic(_) => true,
                         ResourceOrigin::Param(p_slot) if may_have_env => {
-                            // Any pointer parameter or by-value struct/aggregate holding a pointer
-                            // can be aliased by an opaque closure's captured environment.
+                            // Any non-callable pointer parameter or by-value struct/aggregate
+                            // holding a pointer can be aliased by an opaque closure's captured
+                            // environment. Callable parameters (`%c fn(...)`) are not reallocatable
+                            // containers of themselves.
                             let p_ty = self
                                 .body
                                 .locals
                                 .get(p_slot as usize)
                                 .map_or(TermId::ANY_TYPE, |m| m.ty.core);
-                            type_may_mutate_via_arg(
-                                self.pt.fcu,
-                                p_ty,
-                                0,
-                                &self.view_protocol_traits,
-                            )
+                            !is_callable_param_ty(self.pt.fcu, p_ty)
+                                && type_may_mutate_via_arg(
+                                    self.pt.fcu,
+                                    p_ty,
+                                    0,
+                                    &self.view_protocol_traits,
+                                )
                         }
                         _ => false,
                     };
@@ -5664,16 +6377,64 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             if type_may_carry_view(self.pt.fcu, call_ret_ty, &self.view_protocol_traits)
                 || type_may_contain_closure(self.pt.fcu, call_ret_ty, 0)
             {
+                let callee_known_borrows = self.callable_borrows_of_expr(state, callee_expr);
+                let callee_param_tys = extract_callable_param_tys(self.pt.fcu, callee_ty);
+                let ret_is_concrete_view = type_can_hold_concrete_pointer_or_view(
+                    self.pt.fcu,
+                    call_ret_ty,
+                    0,
+                    &self.view_protocol_traits,
+                );
                 let mut ret_deps = callee_deps;
-                for deps in arg_deps {
-                    union_deps(&mut ret_deps, deps);
+                let mut ptr_arg_nodes: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+                for (ai, deps) in arg_deps.iter().enumerate() {
+                    let arg_ty = arg_exprs
+                        .get(ai)
+                        .and_then(|&ae| {
+                            (ae.is_some() && ae.index() < self.body.node_count())
+                                .then(|| self.body.ty(ae).core)
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let declared_param_ty = callee_param_tys
+                        .as_ref()
+                        .and_then(|ps| ps.get(ai).copied())
+                        .unwrap_or(arg_ty);
+                    // Option (a) non-borrowing callable contract (Issue 0103):
+                    // An unannotated opaque callable parameter `f: %c fn(*T) -> R` promises NOT to
+                    // return a view derived from its pointer parameter (enforced at every call site
+                    // passing a closure/fn-ptr to such a callback!). Only omit `arg_deps[ai]` when
+                    // the callable is opaque (not a known local borrowing closure), the parameter
+                    // is a borrowed pointer (`*T`), and the return type is generic (`R` / `?R` /
+                    // `!E R`) rather than a concrete pointer/view (`0101` Defect B).
+                    let callee_borrows_this_arg = callee_known_borrows.contains(&(ai as u32));
+                    let is_unannotated_scoped_ptr_param = !callee_borrows_this_arg
+                        && type_is_pointer(self.pt.fcu, declared_param_ty)
+                        && !ret_is_concrete_view;
+                    if !is_unannotated_scoped_ptr_param {
+                        if type_is_pointer(self.pt.fcu, arg_ty) {
+                            for d in deps {
+                                if !ptr_arg_nodes.contains(&d.node) {
+                                    ptr_arg_nodes.push(d.node);
+                                }
+                            }
+                        }
+                        union_deps(&mut ret_deps, deps);
+                    }
                 }
                 for dep in &mut ret_deps {
                     if let Some(node) = state.nodes.get(dep.node.0 as usize)
                         && node.alive == AliveState::Alive
                     {
                         dep.generation = node.generation;
-                        if dep.interior_generation.is_some() {
+                        // Issue 0101 Defect B: anchor `interior_generation` on returned views
+                        // derived from pointer arguments (`let f: fn(*Vec<i32>) -> Slice<i32> = ...;
+                        // let sl = f(v.ref)`), concrete view returns, or already-interior-anchored
+                        // captures (`call_thunk(|| sl0)`), without fabricating a spurious buffer
+                        // epoch onto by-value extracted elements (`Atomic.fetch_update`'s `f(prev)`).
+                        if ret_is_concrete_view
+                            || dep.interior_generation.is_some()
+                            || ptr_arg_nodes.contains(&dep.node)
+                        {
                             dep.interior_generation = Some(node.interior_generation);
                         }
                         dep.layout_epoch = node.layout_epoch;
@@ -5715,6 +6476,71 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return DepSet::new();
             }
         };
+
+        // Option (a) non-borrowing callable contract enforcement (Issue 0103 & 0121):
+        // When passing a closure or function pointer to a callback parameter whose signature
+        // takes a borrowed pointer/view (`*T`, `*u8`, `*ThreadScope`, `Slice<T>`, `ArcRef<T>`, ...)
+        // and the callee does NOT declare explicit `&...` return reachability (e.g. `with_inner`,
+        // `pass_through`, `with_cstr`, `thread.scope`, `task.scoped`, `Peekable.peek_with`,
+        // `Vec.with_ref`, `SuccessorsIter`), reject any callable whose return value borrows that
+        // pointer/view parameter (`E7304`).
+        if let Some(sig_data) = self.pt.fcu.decls.sigs.get(callee_decl.0) {
+            let callee_declares_explicit_reach = !sig_data.result_guarantees.is_empty()
+                && SignatureGuarantee::decode(
+                    self.pt.fcu.pool.extra_slice(sig_data.result_guarantees),
+                )
+                .any(|g| {
+                    matches!(
+                        g,
+                        SignatureGuarantee::Reach(_, _) | SignatureGuarantee::ReachDeref(_, _)
+                    )
+                });
+            if !callee_declares_explicit_reach
+                && let Some(callee_param_tys) =
+                    extract_callable_param_tys(self.pt.fcu, sig_data.sig)
+            {
+                for (ai, &arg_expr) in arg_exprs.iter().enumerate() {
+                    let Some(&callee_param_ty) = callee_param_tys.get(ai) else {
+                        continue;
+                    };
+                    let Some(cb_param_tys) =
+                        extract_callable_param_tys(self.pt.fcu, callee_param_ty)
+                    else {
+                        continue;
+                    };
+                    let borrowed_cb_params = self.callable_borrows_of_expr(state, arg_expr);
+                    if borrowed_cb_params.is_empty() {
+                        continue;
+                    }
+                    for cb_pi in borrowed_cb_params {
+                        let Some(&cb_pty) = cb_param_tys.get(cb_pi as usize) else {
+                            continue;
+                        };
+                        if type_can_hold_concrete_pointer_or_view(
+                            self.pt.fcu,
+                            cb_pty,
+                            0,
+                            &self.view_protocol_traits,
+                        ) && self.try_mark_reported(
+                            diag_code::UNDECLARED_RETURN_REACHABILITY,
+                            arg_expr,
+                            cb_pi,
+                        ) {
+                            self.emit_error_with_notes(
+                                arg_expr,
+                                None,
+                                diag_code::UNDECLARED_RETURN_REACHABILITY,
+                                format!(
+                                    "cannot pass closure or function returning a view borrowed from parameter #{cb_pi} to `{}`: callback signature does not permit returning borrowed parameter views",
+                                    self.decl_short_name(callee_decl)
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // Propagate callee flags, purity, stack bound, and text provenance.
         // Direct self-recursion termination is adjudicated by `flow_behavior`'s well-founded
@@ -6295,19 +7121,74 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             state.invalidate_layout(nid, call_expr);
         }
 
-        // Container write provenance propagation (`values.ref.push(local.ref)` -> `E7306` on return):
-        // when a mutating call writes to a local container argument (`dst_slot`) whose type can
-        // structurally store a pointer or view (e.g. `Vec<*i32>`, `Box<*i32>`, struct with `*T`),
-        // any non-mutated pointer/view argument's provenance flows into that container local.
+        // Container write provenance propagation (`values.ref.push(local.ref)` -> `E7306`/`E7302`,
+        // Issue 0102): when a mutating call writes to ANY container argument (`dst_slot`) that can
+        // structurally store `other_idx`'s pointer/view argument (either via shared generic type
+        // parameter instantiation like `Vec<T>.push` / `HashMap<K, V>.insert` / `raw.write`, or
+        // concrete container/field type compatibility like `push_second` / `Holder { p: *i32 }`),
+        // propagate provenance to ALL reachable targets (`Local`, `Param`, `GlobalStatic`, `RootRegion`).
         for &dst_slot in &written_param_slots {
-            if dst_slot != 0 {
+            let Some(dst_deps) = arg_deps.get(dst_slot as usize) else {
+                continue;
+            };
+            if dst_deps.is_empty() {
                 continue;
             }
-            let mut local_targets: SmallVec<[LocalIdx; 4]> = SmallVec::new();
-            if let Some(dst_deps) = arg_deps.get(dst_slot as usize) {
-                for adep in dst_deps {
-                    if let Some(node) = state.nodes.get(adep.node.0 as usize) {
-                        if let ResourceOrigin::Local(loc) = node.origin {
+            let dst_arg_pointee_ty = arg_exprs
+                .get(dst_slot as usize)
+                .and_then(|&ae| {
+                    (ae.is_some() && ae.index() < self.body.node_count()).then(|| {
+                        let t = self.body.ty(ae).core;
+                        match self.pt.fcu.pool.view(t) {
+                            semantic_pool::TermData::Pointer(inner) => inner,
+                            _ => t,
+                        }
+                    })
+                })
+                .unwrap_or(TermId::ANY_TYPE);
+            if !type_can_hold_pointer_or_view(
+                self.pt.fcu,
+                dst_arg_pointee_ty,
+                0,
+                &self.view_protocol_traits,
+            ) {
+                continue;
+            }
+            let expanded_targets = self.expand_transitive_connect_targets(state, dst_deps);
+            if expanded_targets.is_empty() {
+                continue;
+            }
+            for (other_idx, other_deps) in arg_deps.iter().enumerate() {
+                if other_idx as u32 == dst_slot || other_deps.is_empty() {
+                    continue;
+                }
+                let other_arg_ty = arg_exprs
+                    .get(other_idx)
+                    .and_then(|&ae| {
+                        (ae.is_some() && ae.index() < self.body.node_count())
+                            .then(|| self.body.ty(ae).core)
+                    })
+                    .unwrap_or(TermId::ANY_TYPE);
+                let store_kind = classify_container_store(
+                    self.pt.fcu,
+                    callee_decl,
+                    dst_slot,
+                    other_idx as u32,
+                    dst_arg_pointee_ty,
+                    other_arg_ty,
+                    &self.view_protocol_traits,
+                );
+                if store_kind == ContainerStoreKind::None {
+                    continue;
+                }
+                let emit_param_connect = store_kind == ContainerStoreKind::ConcreteView;
+                for &dst_nid in &expanded_targets {
+                    let Some(dnode_origin) = state.nodes.get(dst_nid.0 as usize).map(|n| n.origin)
+                    else {
+                        continue;
+                    };
+                    match dnode_origin {
+                        ResourceOrigin::Local(loc) => {
                             let loc_ty = self
                                 .body
                                 .locals
@@ -6319,26 +7200,169 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 0,
                                 &self.view_protocol_traits,
                             ) {
-                                local_targets.push(loc);
+                                let dst_depth = Self::local_scope_depth(state, loc);
+                                let dst_desc = self.describe_resource(ResourceOrigin::Local(loc));
+                                self.check_scoped_stack_escape(
+                                    state, other_deps, dst_depth, call_expr, &dst_desc,
+                                );
+                                if let Some(slot_deps) = state.local_deps.get_mut(loc.index()) {
+                                    for od in other_deps {
+                                        insert_dep(slot_deps, od.clone());
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-            }
-            if !local_targets.is_empty() {
-                for (other_idx, other_deps) in arg_deps.iter().enumerate() {
-                    if other_idx as u32 == dst_slot
-                        || other_deps.is_empty()
-                        || written_param_slots.contains(&(other_idx as u32))
-                    {
-                        continue;
-                    }
-                    for &loc in &local_targets {
-                        if let Some(slot_deps) = state.local_deps.get_mut(loc.index()) {
-                            for od in other_deps {
-                                insert_dep(slot_deps, od.clone());
+                        ResourceOrigin::Param(caller_dst) => {
+                            for sdep in other_deps {
+                                let Some(snode) = state.nodes.get(sdep.node.0 as usize) else {
+                                    continue;
+                                };
+                                match snode.origin {
+                                    ResourceOrigin::Local(l) => {
+                                        if self.try_mark_reported(
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            call_expr,
+                                            sdep.node.0,
+                                        ) {
+                                            let local_desc =
+                                                self.describe_resource(ResourceOrigin::Local(l));
+                                            let dst_desc = self.describe_resource(
+                                                ResourceOrigin::Param(caller_dst),
+                                            );
+                                            self.emit_error_with_notes(
+                                                call_expr,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot store pointer or view referencing {local_desc} into external storage ({dst_desc}) via call to `{}`: local address escapes scope",
+                                                    self.decl_short_name(callee_decl)
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
+                                    ResourceOrigin::Temporary(_) => {
+                                        if self.try_mark_reported(
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            call_expr,
+                                            sdep.node.0,
+                                        ) {
+                                            let dst_desc = self.describe_resource(
+                                                ResourceOrigin::Param(caller_dst),
+                                            );
+                                            self.emit_error_with_notes(
+                                                call_expr,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot store temporary pointer or view into external storage ({dst_desc}) via call to `{}`: temporary address escapes scope",
+                                                    self.decl_short_name(callee_decl)
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
+                                    ResourceOrigin::Param(caller_src)
+                                        if emit_param_connect && caller_src != caller_dst =>
+                                    {
+                                        if let Some(cap) =
+                                            self.param_captured.get_mut(caller_src as usize)
+                                        {
+                                            *cap = true;
+                                        }
+                                        self.record_footprint_guarded(
+                                            FootprintEntry {
+                                                kind: FootprintKind::Connect,
+                                                root_kind: FootprintRootKind::Param,
+                                                slot: caller_src,
+                                                field_or_target: Projection::ConnectTarget(
+                                                    caller_dst,
+                                                ),
+                                            },
+                                            &state.path_facts,
+                                            FootprintSite {
+                                                expr: call_expr,
+                                                callee: Some(callee_decl),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
+                        ResourceOrigin::GlobalStatic(_) | ResourceOrigin::RootRegion(_) => {
+                            for sdep in other_deps {
+                                let Some(snode) = state.nodes.get(sdep.node.0 as usize) else {
+                                    continue;
+                                };
+                                match snode.origin {
+                                    ResourceOrigin::Local(l) => {
+                                        if self.try_mark_reported(
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            call_expr,
+                                            sdep.node.0,
+                                        ) {
+                                            let local_desc =
+                                                self.describe_resource(ResourceOrigin::Local(l));
+                                            let dst_desc = self.describe_resource(dnode_origin);
+                                            self.emit_error_with_notes(
+                                                call_expr,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot store pointer or view referencing {local_desc} into {dst_desc} via call to `{}`: local address escapes scope",
+                                                    self.decl_short_name(callee_decl)
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
+                                    ResourceOrigin::Temporary(_) => {
+                                        if self.try_mark_reported(
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            call_expr,
+                                            sdep.node.0,
+                                        ) {
+                                            let dst_desc = self.describe_resource(dnode_origin);
+                                            self.emit_error_with_notes(
+                                                call_expr,
+                                                None,
+                                                diag_code::LOCAL_ADDRESS_ESCAPE,
+                                                format!(
+                                                    "cannot store temporary pointer or view into {dst_desc} via call to `{}`: temporary address escapes scope",
+                                                    self.decl_short_name(callee_decl)
+                                                ),
+                                                Vec::new(),
+                                            );
+                                        }
+                                    }
+                                    ResourceOrigin::Param(caller_src) if emit_param_connect => {
+                                        if let Some(cap) =
+                                            self.param_captured.get_mut(caller_src as usize)
+                                        {
+                                            *cap = true;
+                                        }
+                                        self.record_footprint_guarded(
+                                            FootprintEntry {
+                                                kind: FootprintKind::Connect,
+                                                root_kind: FootprintRootKind::Param,
+                                                slot: caller_src,
+                                                field_or_target: FootprintEntry::WHOLE_SLOT,
+                                            },
+                                            &state.path_facts,
+                                            FootprintSite {
+                                                expr: call_expr,
+                                                callee: Some(callee_decl),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -6515,7 +7539,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     insert_dep(&mut ret_deps, c_prop);
                                 }
                             }
+                            // Per `docs/resource-management/reachability.md:40`:
+                            // `PARAMETRIC_ELEM_PROVENANCE_FIELD` transfers the element's external
+                            // view provenance without binding the container's own buffer epoch
+                            // (so `Atomic.load`, `raw.replace`, `Vec.get` extracted elements are
+                            // not invalidated when a closure/mutation touches `*self`!).
                             if (arg_is_ptr || edge.field_index.is_deref_value())
+                                && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
                                 && propagated.interior_generation.is_none()
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                             {
@@ -6548,6 +7578,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: state.constant_node,
                             generation: 0,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -6565,6 +7596,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: Some(node.interior_generation),
+                            rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: edge.field_index.clone(),
                             strength: edge.strength,
@@ -6581,6 +7613,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: hid,
                             generation: 0,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: 0,
                             field: edge.field_index.clone(),
                             strength: edge.strength,
@@ -6848,7 +7881,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         match self.body.pat_view(pat) {
             PatView::Observe { local, inner } | PatView::Binding { local, inner } => {
-                state.declare_local(local, site);
+                let is_observe = matches!(self.body.pat_view(pat), PatView::Observe { .. });
+                // Issue 0093 Part B: top-level `PatView::Observe` (`!inside_variant`) binds a
+                // non-owning synthetic observer (`s_loc`) aliasing the scrutinee in-place (e.g.
+                // `[_, ...rest]` calling `list_pattern_view_rest(s_loc.ref, ...)` on `Vec`/
+                // `VecDeque`). Alias `local_nodes[s_loc]` directly to `scrutinee_node` without
+                // pushing `s_loc` into `state.scopes` (so exiting the arm never kills the
+                // scrutinee), ensuring views borrowed from `s_loc.ref` inherit `scrutinee_node`'s
+                // `interior_generation`!
+                if is_observe
+                    && !inside_variant
+                    && !scrutinee_is_ptr
+                    && let Some(nid) = scrutinee_node
+                    && let Some(slot) = state.local_nodes.get_mut(local.index())
+                {
+                    *slot = nid;
+                } else {
+                    state.declare_local(local, site);
+                }
                 let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
                 let mut slot_layout_deps = DepSet::new();
                 // Any pattern binding inside an enum variant has an in-place address tied to the
@@ -6874,6 +7924,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::LayoutStable,
@@ -7912,7 +8963,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
             }
-        } else if self.boundary != ContractBoundary::Private {
+        } else if self.boundary != ContractBoundary::Private
+            && self.body.header.safety() != Some(body_ir::SafetyLevel::Unsafe)
+        {
             // Unannotated `pub fn` / interface boundary (`memory-effects.md`):
             // the mechanical default upper bound does NOT grant `connect(src, dst)` between
             // parameters or into global storage because signature-only callers cannot infer it
@@ -8026,11 +9079,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.output.reachability.push(edge);
                 }
             }
-            if declared.is_empty() && !declared_any_external {
+            if !declared_any_external {
                 if let Some(sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0) {
-                    let mut param_edges = Vec::new();
+                    let mut param_edges: Vec<ReachabilityEdge> = declared
+                        .iter()
+                        .map(|(slot, path)| ReachabilityEdge {
+                            source_kind: ReachSourceKind::Param,
+                            param_slot: *slot,
+                            field_index: path.clone(),
+                            strength: DepStrength::Alive,
+                        })
+                        .collect();
+                    let before_len = param_edges.len();
                     append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
-                    for pe in param_edges {
+                    for pe in param_edges.into_iter().skip(before_len) {
                         if pe.source_kind == ReachSourceKind::Param {
                             declared.push((pe.param_slot, Projection::Whole));
                             if !self.output.reachability.contains(&pe) {
@@ -8296,6 +9358,7 @@ pub fn verify_memory_effects(
         impure_call_site: None,
         impure_drop_site: affine.impure_drop_site,
         reported_diags: FxHashSet::default(),
+        reported_diag_spans: FxHashSet::default(),
         active_handler_kills: FxHashMap::default(),
         effect_comp_borrowed: Vec::new(),
         effect_comp_dep_sets: Vec::new(),
@@ -8303,6 +9366,9 @@ pub fn verify_memory_effects(
         active_handler_arms: Vec::new(),
         unsafe_depth: 0,
         suppress_loop_diags: false,
+        expr_callable_borrows: FxHashMap::default(),
+        closure_return_sink: None,
+        active_closure_param_nodes: SmallVec::new(),
     };
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
@@ -8546,7 +9612,7 @@ fn error_result_errors_may_carry_dep(
     let mut visited = SmallVec::<[TermId; 16]>::new();
     match fcu.pool.view(scrutinee_ty) {
         TermData::ErrorResult { errors, .. } => errors.iter().any(|&e| {
-            type_may_carry_view_inner(fcu, e, 0, &mut visited, view_traits)
+            type_may_carry_view_inner(fcu, e, 0, &mut visited, view_traits, None)
                 || type_may_contain_closure_inner(fcu, e, 0, &mut visited)
                 || is_opaque_type_param(fcu, e)
         }),
@@ -8576,7 +9642,7 @@ fn deferred_error_row_may_carry_view(
         TermData::ValUnit => false,
         TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
             .iter()
-            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits)),
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits, None)),
         TermData::ValListConcat { parts, .. } => parts
             .iter()
             .any(|&p| deferred_error_row_may_carry_view(fcu, p, depth + 1, visited, view_traits)),
@@ -8588,18 +9654,18 @@ fn deferred_error_row_may_carry_view(
         | TermData::AssociatedTypeCall { .. }
         | TermData::FieldType { .. }
         | TermData::VariantFieldType { .. } => true,
-        _ => type_may_carry_view_inner(fcu, errors, depth + 1, visited, view_traits),
+        _ => type_may_carry_view_inner(fcu, errors, depth + 1, visited, view_traits, None),
     }
 }
 
 /// Returns `true` iff a value of type `ty` can carry a memory view (pointer, `str`, `MemoryView`,
-/// concrete view-capturing closure, trait object, `AsCell`/`MemoryView`-implementing nominal type,
-/// or aggregate/error-result containing one). Plain scalar primitives (`bool`, `char`, `i8..i128`,
-/// `u8..u128`, `isize`, `usize`, `f16..f64`, `BitVec`, `Symbol`, `void`, `Never`, `Type`) NEVER
-/// carry memory views.
+/// concrete or polymorphic view-capturing closure, trait object, `AsCell`/`MemoryView`-implementing
+/// nominal type, unconstrained generic type parameter `T`/`R`, or aggregate/error-result containing
+/// one). Plain scalar primitives (`bool`, `char`, `i8..i128`, `u8..u128`, `isize`, `usize`,
+/// `f16..f64`, `BitVec`, `Symbol`, `void`, `Never`, `Type`) NEVER carry memory views.
 fn type_may_carry_view(fcu: &fcu::Fcu, ty: TermId, view_traits: &[DeclId]) -> bool {
     let mut visited = SmallVec::<[TermId; 16]>::new();
-    type_may_carry_view_inner(fcu, ty, 0, &mut visited, view_traits)
+    type_may_carry_view_inner(fcu, ty, 0, &mut visited, view_traits, None)
 }
 
 fn type_may_carry_view_inner(
@@ -8608,15 +9674,18 @@ fn type_may_carry_view_inner(
     depth: u32,
     visited: &mut SmallVec<[TermId; 16]>,
     view_traits: &[DeclId],
+    env_args: Option<&[TermId]>,
 ) -> bool {
-    use semantic_pool::{Primitive, TermData};
+    use semantic_pool::{Primitive, Sort, TermData};
     if depth > 16 {
         return true;
     }
-    if visited.contains(&ty) {
-        return false;
+    if env_args.is_none() {
+        if visited.contains(&ty) {
+            return false;
+        }
+        visited.push(ty);
     }
-    visited.push(ty);
     let res = match fcu.pool.view(ty) {
         TermData::Primitive(
             Primitive::Bool
@@ -8659,38 +9728,38 @@ fn type_may_carry_view_inner(
         | TermData::Computation { result: inner, .. }
         | TermData::TypeCore { body: inner, .. }
         | TermData::RefinedTrait { base: inner, .. } => {
-            type_may_carry_view_inner(fcu, inner, depth + 1, visited, view_traits)
+            type_may_carry_view_inner(fcu, inner, depth + 1, visited, view_traits, env_args)
         }
         TermData::ErrorResult { errors, result } => {
-            type_may_carry_view_inner(fcu, result, depth + 1, visited, view_traits)
-                || errors
-                    .iter()
-                    .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits))
+            type_may_carry_view_inner(fcu, result, depth + 1, visited, view_traits, env_args)
+                || errors.iter().any(|&e| {
+                    type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits, env_args)
+                })
         }
         TermData::DeferredErrorResult { errors, result } => {
-            type_may_carry_view_inner(fcu, result, depth + 1, visited, view_traits)
+            type_may_carry_view_inner(fcu, result, depth + 1, visited, view_traits, env_args)
                 || deferred_error_row_may_carry_view(fcu, errors, depth + 1, visited, view_traits)
         }
         TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .iter()
-            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits)),
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits, env_args)),
         TermData::ValListConcat { parts, .. } => parts
             .iter()
-            .any(|&p| type_may_carry_view_inner(fcu, p, depth + 1, visited, view_traits)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields
-            .iter()
-            .any(|&(_, fty)| type_may_carry_view_inner(fcu, fty, depth + 1, visited, view_traits)),
+            .any(|&p| type_may_carry_view_inner(fcu, p, depth + 1, visited, view_traits, env_args)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, fty)| {
+            type_may_carry_view_inner(fcu, fty, depth + 1, visited, view_traits, env_args)
+        }),
         TermData::Pointer(_)
         | TermData::Primitive(
             Primitive::Str | Primitive::MemoryView | Primitive::Object | Primitive::Continuation,
         )
         | TermData::TraitObject { .. } => true,
         // Concrete closures carry a view iff any captured environment type can carry a view.
-        // Polymorphic closure context variables (`%c fn() -> T` in `OnceWithIter<T, c>`,
-        // `SuccessorsIter`, etc.) remain `false` (analogous to `Bound`/`Rigid` type parameters).
+        // Polymorphic closure context variables (`%c fn() -> R`) may capture views/pointers
+        // at instantiation (Issue 0103).
         TermData::Closure { environment, .. } => environment
             .iter()
-            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits)),
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits, env_args)),
         TermData::ContextualClosure { signature, context } => {
             if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
                 true
@@ -8699,13 +9768,21 @@ fn type_may_carry_view_inner(
                     TermData::ClosureContextValue(elems)
                     | TermData::Tuple(elems)
                     | TermData::ValTuple(elems) => elems.iter().any(|&e| {
-                        type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits)
+                        type_may_carry_view_inner(fcu, e, depth + 1, visited, view_traits, env_args)
                     }),
                     TermData::Record(fields) | TermData::ValRecord(fields) => {
                         fields.iter().any(|&(_, fty)| {
-                            type_may_carry_view_inner(fcu, fty, depth + 1, visited, view_traits)
+                            type_may_carry_view_inner(
+                                fcu,
+                                fty,
+                                depth + 1,
+                                visited,
+                                view_traits,
+                                env_args,
+                            )
                         })
                     }
+                    TermData::Rigid { .. } | TermData::Bound { .. } => true,
                     _ => false,
                 }
             }
@@ -8716,13 +9793,34 @@ fn type_may_carry_view_inner(
             {
                 true
             } else if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let resolved_args: SmallVec<[TermId; 8]> = args
+                    .iter()
+                    .map(|&a| match (fcu.pool.view(a), env_args) {
+                        (TermData::Bound { index, .. }, Some(ea)) => {
+                            ea.get(index as usize).copied().unwrap_or(a)
+                        }
+                        _ => a,
+                    })
+                    .collect();
+                let field_env = if resolved_args.is_empty() {
+                    None
+                } else {
+                    Some(resolved_args.as_slice())
+                };
                 let mut carries = false;
                 if !hdr.fields.is_empty() {
                     let words = fcu.pool.extra_slice(hdr.fields);
                     // Encoded as flat `[(name_sym, ty_term)*]` pairs (see `encode_synth_fields`).
                     for pair in words.chunks_exact(2) {
                         let fty = TermId(pair[1]);
-                        if type_may_carry_view_inner(fcu, fty, depth + 1, visited, view_traits) {
+                        if type_may_carry_view_inner(
+                            fcu,
+                            fty,
+                            depth + 1,
+                            visited,
+                            view_traits,
+                            field_env,
+                        ) {
                             carries = true;
                             break;
                         }
@@ -8744,6 +9842,7 @@ fn type_may_carry_view_inner(
                                     depth + 1,
                                     visited,
                                     view_traits,
+                                    field_env,
                                 ) {
                                     carries = true;
                                     break 'variants;
@@ -8754,8 +9853,8 @@ fn type_may_carry_view_inner(
                     }
                 }
                 carries
-                    || args.iter().any(|&a| {
-                        type_may_carry_view_inner(fcu, a, depth + 1, visited, view_traits)
+                    || resolved_args.iter().any(|&a| {
+                        type_may_carry_view_inner(fcu, a, depth + 1, visited, view_traits, None)
                     })
             } else {
                 // Conservatively true if nominal header isn't loaded yet.
@@ -8766,15 +9865,27 @@ fn type_may_carry_view_inner(
         // the head implements a memory-view protocol or any type argument can carry a view.
         TermData::NormalForm { head, args, .. } => {
             nominal_implements_memory_view_protocol(fcu, head, view_traits)
-                || args
-                    .iter()
-                    .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1, visited, view_traits))
+                || args.iter().any(|&a| {
+                    type_may_carry_view_inner(fcu, a, depth + 1, visited, view_traits, env_args)
+                })
         }
-        // Owned generic type parameters (`T`) and comptime value arguments (`4` in `Array<u8, 4>`)
-        // never carry a runtime borrowed memory view.
-        TermData::Rigid { .. }
-        | TermData::Bound { .. }
-        | TermData::RuntimeGlobal(_)
+        // Issue 0103: unconstrained generic type parameters (`R`, `T` with `Sort::Type`) may be
+        // instantiated with `*T`, `str`, `Slice<T>`, `ArcRef<T>`, etc. Comptime value arguments
+        // (`4` in `Array<u8, 4>`, `N: usize`) and runtime env values (`.allocator`) are NOT
+        // generic view-carrying types.
+        TermData::Rigid { sort, .. } => sort == Sort::Type,
+        TermData::Bound { index, sort, .. } => {
+            if sort != Sort::Type {
+                false
+            } else if let Some(ea) = env_args
+                && let Some(&resolved) = ea.get(index as usize)
+            {
+                type_may_carry_view_inner(fcu, resolved, depth + 1, visited, view_traits, None)
+            } else {
+                true
+            }
+        }
+        TermData::RuntimeGlobal(_)
         | TermData::DomainMarker(_)
         | TermData::ValUnit
         | TermData::ValBool(_)
@@ -8790,7 +9901,9 @@ fn type_may_carry_view_inner(
         | TermData::ValSymbol(_) => false,
         _ => true,
     };
-    visited.pop();
+    if env_args.is_none() {
+        visited.pop();
+    }
     res
 }
 
@@ -9219,10 +10332,12 @@ fn type_may_mutate_via_arg_inner(
     }
     visited.push(ty);
     let res = match fcu.pool.view(ty) {
-        TermData::Pointer(_)
-        | TermData::TraitObject { .. }
-        | TermData::Bound { .. }
-        | TermData::Rigid { .. } => true,
+        TermData::Pointer(_) | TermData::TraitObject { .. } => true,
+        // Owned by-value opaque generic parameters (`self: Self`, `self: Array<T, N>`, `elem: T`)
+        // are not themselves mutable pointer handles that an opaque closure can alias/reallocate
+        // (`Array.map`, `Iterator.foreach`/`fold`); pointer parameters (`*T`, `*Self`), trait
+        // objects, and concrete memory views still return `true` above/below.
+        TermData::Bound { .. } | TermData::Rigid { .. } => false,
         TermData::Optional(inner)
         | TermData::Lift(inner)
         | TermData::Computation { result: inner, .. }
@@ -9419,9 +10534,8 @@ fn type_may_own_drop_resource_inner(
             .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited)),
         TermData::Nominal { decl, args } => {
             let mut owns = fcu.protocols.drop_trait.is_some_and(|drop_trait| {
-                !fcu.impl_index
-                    .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl))
-                    .is_empty()
+                fcu.find_matching_trait_impl(drop_trait, ty, &[], &[])
+                    .is_some()
             }) || args
                 .iter()
                 .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited));
@@ -9484,7 +10598,495 @@ fn type_can_hold_pointer_or_view(
     view_traits: &[DeclId],
 ) -> bool {
     let mut visited = SmallVec::<[TermId; 16]>::new();
-    type_can_hold_pointer_or_view_inner(fcu, ty, depth, &mut visited, view_traits)
+    type_can_hold_pointer_or_view_inner(fcu, ty, depth, &mut visited, view_traits, None, true)
+}
+
+fn type_can_hold_concrete_pointer_or_view(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    view_traits: &[DeclId],
+) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_can_hold_pointer_or_view_inner(fcu, ty, depth, &mut visited, view_traits, None, false)
+}
+
+/// Returns `true` iff `ty` is a function or closure value type (`fn(...)`, `%c fn(...)`, closure),
+/// excluding `dyn Trait` / `%c dyn Trait` objects whose underlying erased storage can be mutated.
+fn is_callable_param_ty(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    use semantic_pool::TermData;
+    match fcu.pool.view(ty) {
+        TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::NormalFormFunction { .. }
+        | TermData::Closure { .. } => true,
+        TermData::ContextualClosure { signature, .. } => {
+            !matches!(fcu.pool.view(signature), TermData::TraitObject { .. })
+        }
+        TermData::Lift(inner) | TermData::Computation { result: inner, .. } => {
+            is_callable_param_ty(fcu, inner)
+        }
+        _ => false,
+    }
+}
+
+fn extract_callable_param_tys(fcu: &fcu::Fcu, ty: TermId) -> Option<SmallVec<[TermId; 8]>> {
+    use semantic_pool::TermData;
+    let mut cur = ty;
+    for _ in 0..12 {
+        match fcu.pool.view(cur) {
+            TermData::Function { params, .. } => {
+                return Some(params.into_iter().map(|p| p.ty).collect());
+            }
+            TermData::ContextualClosure { signature, .. } | TermData::Closure { signature, .. } => {
+                cur = signature;
+            }
+            TermData::Lift(inner)
+            | TermData::Optional(inner)
+            | TermData::Computation { result: inner, .. }
+            | TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => {
+                cur = inner;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn extract_callable_ret_ty(fcu: &fcu::Fcu, ty: TermId) -> Option<TermId> {
+    use semantic_pool::TermData;
+    let mut cur = ty;
+    for _ in 0..12 {
+        match fcu.pool.view(cur) {
+            TermData::Function { result, .. } => return Some(result),
+            TermData::ContextualClosure { signature, .. } | TermData::Closure { signature, .. } => {
+                cur = signature;
+            }
+            TermData::Lift(inner)
+            | TermData::Optional(inner)
+            | TermData::Computation { result: inner, .. }
+            | TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => {
+                cur = inner;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContainerStoreKind {
+    None,
+    GenericParametric,
+    ConcreteView,
+}
+
+fn collect_all_type_params(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    use semantic_pool::{Sort, TermData};
+    if depth > 8 {
+        return;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Bound { sort, .. } | TermData::Rigid { sort, .. } => {
+            if sort == Sort::Type && !out.contains(&ty) {
+                out.push(ty);
+            }
+        }
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            collect_all_type_params(fcu, inner, depth + 1, out);
+        }
+        TermData::ErrorResult { errors, result } => {
+            collect_all_type_params(fcu, result, depth + 1, out);
+            for e in errors {
+                collect_all_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            collect_all_type_params(fcu, result, depth + 1, out);
+            collect_all_type_params(fcu, errors, depth + 1, out);
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => {
+            for e in elems {
+                collect_all_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::Record(fields) | TermData::ValRecord(fields) => {
+            for (_, fty) in fields {
+                collect_all_type_params(fcu, fty, depth + 1, out);
+            }
+        }
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+            for a in args {
+                collect_all_type_params(fcu, a, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_tparam_subst(
+    fcu: &fcu::Fcu,
+    pattern: TermId,
+    concrete: TermId,
+    subst: &mut SmallVec<[(TermId, TermId); 4]>,
+    depth: u32,
+) {
+    use semantic_pool::{Sort, TermData};
+    if depth > 8 {
+        return;
+    }
+    match fcu.pool.view(pattern) {
+        TermData::Bound { sort, .. } | TermData::Rigid { sort, .. } => {
+            if sort == Sort::Type && !subst.iter().any(|(k, _)| *k == pattern) {
+                subst.push((pattern, concrete));
+            }
+        }
+        TermData::Pointer(pi) => {
+            if let TermData::Pointer(ci) = fcu.pool.view(concrete) {
+                match_tparam_subst(fcu, pi, ci, subst, depth + 1);
+            }
+        }
+        TermData::Optional(pi) => {
+            if let TermData::Optional(ci) = fcu.pool.view(concrete) {
+                match_tparam_subst(fcu, pi, ci, subst, depth + 1);
+            }
+        }
+        TermData::Lift(pi) => {
+            if let TermData::Lift(ci) = fcu.pool.view(concrete) {
+                match_tparam_subst(fcu, pi, ci, subst, depth + 1);
+            }
+        }
+        TermData::Nominal {
+            decl: pd,
+            args: pargs,
+        } => {
+            if let TermData::Nominal {
+                decl: cd,
+                args: cargs,
+            } = fcu.pool.view(concrete)
+                && pd == cd
+            {
+                for (&pa, &ca) in pargs.iter().zip(cargs.iter()) {
+                    match_tparam_subst(fcu, pa, ca, subst, depth + 1);
+                }
+            }
+        }
+        TermData::NormalForm {
+            head: ph,
+            args: pargs,
+            ..
+        } => {
+            if let TermData::NormalForm {
+                head: ch,
+                args: cargs,
+                ..
+            } = fcu.pool.view(concrete)
+                && ph == ch
+            {
+                for (&pa, &ca) in pargs.iter().zip(cargs.iter()) {
+                    match_tparam_subst(fcu, pa, ca, subst, depth + 1);
+                }
+            }
+        }
+        TermData::Tuple(pe) => {
+            if let TermData::Tuple(ce) = fcu.pool.view(concrete) {
+                for (&pa, &ca) in pe.iter().zip(ce.iter()) {
+                    match_tparam_subst(fcu, pa, ca, subst, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn container_can_contain_value_type_inner(
+    fcu: &fcu::Fcu,
+    container_ty: TermId,
+    value_ty: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+    env_args: Option<&[TermId]>,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 10 {
+        return false;
+    }
+    if container_ty == value_ty {
+        return true;
+    }
+    if env_args.is_none() {
+        if visited.contains(&container_ty) {
+            return false;
+        }
+        visited.push(container_ty);
+    }
+    let res = match fcu.pool.view(container_ty) {
+        TermData::TraitObject { .. } => true,
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::Computation { result: inner, .. }
+        | TermData::TypeCore { body: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => container_can_contain_value_type_inner(
+            fcu,
+            inner,
+            value_ty,
+            depth + 1,
+            visited,
+            env_args,
+        ),
+        TermData::ErrorResult { errors, result } => {
+            container_can_contain_value_type_inner(
+                fcu,
+                result,
+                value_ty,
+                depth + 1,
+                visited,
+                env_args,
+            ) || errors.iter().any(|&e| {
+                container_can_contain_value_type_inner(
+                    fcu,
+                    e,
+                    value_ty,
+                    depth + 1,
+                    visited,
+                    env_args,
+                )
+            })
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems.iter().any(|&e| {
+            container_can_contain_value_type_inner(fcu, e, value_ty, depth + 1, visited, env_args)
+        }),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, fty)| {
+            container_can_contain_value_type_inner(fcu, fty, value_ty, depth + 1, visited, env_args)
+        }),
+        TermData::Nominal { decl, args } => {
+            let resolved_args: SmallVec<[TermId; 8]> = args
+                .iter()
+                .map(|&a| match (fcu.pool.view(a), env_args) {
+                    (TermData::Bound { index, .. }, Some(ea)) => {
+                        ea.get(index as usize).copied().unwrap_or(a)
+                    }
+                    _ => a,
+                })
+                .collect();
+            let field_env = if resolved_args.is_empty() {
+                None
+            } else {
+                Some(resolved_args.as_slice())
+            };
+            let mut found = resolved_args.iter().any(|&a| {
+                container_can_contain_value_type_inner(fcu, a, value_ty, depth + 1, visited, None)
+            });
+            if !found && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if container_can_contain_value_type_inner(
+                            fcu,
+                            fty,
+                            value_ty,
+                            depth + 1,
+                            visited,
+                            field_env,
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                let fty = TermId(words[i + 1]);
+                                if container_can_contain_value_type_inner(
+                                    fcu,
+                                    fty,
+                                    value_ty,
+                                    depth + 1,
+                                    visited,
+                                    field_env,
+                                ) {
+                                    found = true;
+                                    break 'variants;
+                                }
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+            }
+            found
+        }
+        TermData::NormalForm { args, .. } => args.iter().any(|&a| {
+            container_can_contain_value_type_inner(fcu, a, value_ty, depth + 1, visited, env_args)
+        }),
+        TermData::Bound { index, .. } => {
+            if let Some(ea) = env_args
+                && let Some(&resolved) = ea.get(index as usize)
+            {
+                container_can_contain_value_type_inner(
+                    fcu,
+                    resolved,
+                    value_ty,
+                    depth + 1,
+                    visited,
+                    None,
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if env_args.is_none() {
+        visited.pop();
+    }
+    res
+}
+
+fn container_can_contain_value_type(
+    fcu: &fcu::Fcu,
+    container_ty: TermId,
+    value_ty: TermId,
+    view_traits: &[DeclId],
+) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    if container_can_contain_value_type_inner(fcu, container_ty, value_ty, 0, &mut visited, None) {
+        return true;
+    }
+    // Also check one layer unwrapped if `value_ty` is `?V` or `*V` where `V` itself is a
+    // concrete pointer/view stored inside `container_ty` (e.g. `push_opt(x: ?Slice<i32>, out: *Vec<Slice<i32>>)`).
+    match fcu.pool.view(value_ty) {
+        semantic_pool::TermData::Optional(inner) | semantic_pool::TermData::Pointer(inner)
+            if type_can_hold_concrete_pointer_or_view(fcu, inner, 0, view_traits) =>
+        {
+            visited.clear();
+            container_can_contain_value_type_inner(fcu, container_ty, inner, 0, &mut visited, None)
+        }
+        _ => false,
+    }
+}
+
+fn classify_container_store(
+    fcu: &fcu::Fcu,
+    callee_decl: DeclId,
+    dst_slot: u32,
+    other_idx: u32,
+    dst_pointee_ty: TermId,
+    other_arg_ty: TermId,
+    view_traits: &[DeclId],
+) -> ContainerStoreKind {
+    use semantic_pool::TermData;
+    if !type_can_hold_pointer_or_view(fcu, other_arg_ty, 0, view_traits) {
+        return ContainerStoreKind::None;
+    }
+    // Rule A: Check callee's generic signature for shared type parameter(s) between `dst_slot`
+    // and `other_idx` (e.g. `Vec<T>.push(*Vec<T>, T)`, `HashMap<K, V>.insert(*HashMap<K, V>, K, V)`,
+    // `VecDeque<T>.push_back`, `MpscSender<T>.send`, `VariadicArrayBuffer<T, N>.write_slot`, `raw.write`).
+    if let Some(sig_data) = fcu.decls.sigs.get(callee_decl.0) {
+        let mut cur = sig_data.sig;
+        let callee_params = loop {
+            match fcu.pool.view(cur) {
+                TermData::Function { params, .. } => break Some(params),
+                TermData::PureFunction(inner)
+                | TermData::UnsafeFunction(inner)
+                | TermData::ComptimeFunction(inner)
+                | TermData::AbiFunction { inner, .. }
+                | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                _ => break None,
+            }
+        };
+        if let Some(params) = callee_params {
+            let pvec: SmallVec<[semantic_pool::ParamSpec; 8]> = params.into_iter().collect();
+            if let (Some(dp), Some(op)) =
+                (pvec.get(dst_slot as usize), pvec.get(other_idx as usize))
+            {
+                let callee_dst_ty = match fcu.pool.view(dp.ty) {
+                    TermData::Pointer(inner) => inner,
+                    _ => dp.ty,
+                };
+                let callee_other_ty = op.ty;
+                let mut dst_tps: SmallVec<[TermId; 4]> = SmallVec::new();
+                let mut other_tps: SmallVec<[TermId; 4]> = SmallVec::new();
+                collect_all_type_params(fcu, callee_dst_ty, 0, &mut dst_tps);
+                // Only collect value-position type parameters of `callee_other_ty` (excluding
+                // targets of `TermData::Pointer(_)`): comparison/swap methods like
+                // `Ord.cmp(*Self, *Self)` / `Eq.eq(*Self, *Self)` cannot store `*T` inside a `T`
+                // slot (finite-type occurs check). Generic containers taking `T` or `Slice<T>`
+                // (`Vec.push`, `HashMap.insert`, `VecDeque.push_back`, `raw.write`, `extend_from_slice`)
+                // still have `T` in value position and match cleanly.
+                collect_value_type_params(fcu, callee_other_ty, 0, &mut other_tps);
+                let shared: SmallVec<[TermId; 4]> = dst_tps
+                    .iter()
+                    .copied()
+                    .filter(|tp| other_tps.contains(tp))
+                    .collect();
+                if !shared.is_empty() {
+                    let mut subst: SmallVec<[(TermId, TermId); 4]> = SmallVec::new();
+                    match_tparam_subst(fcu, callee_dst_ty, dst_pointee_ty, &mut subst, 0);
+                    match_tparam_subst(fcu, callee_other_ty, other_arg_ty, &mut subst, 0);
+                    let mut has_concrete_view = false;
+                    let mut has_generic_view = false;
+                    for tp in shared {
+                        if let Some(&(_, inst_ty)) = subst.iter().find(|(k, _)| *k == tp) {
+                            if type_can_hold_concrete_pointer_or_view(fcu, inst_ty, 0, view_traits)
+                            {
+                                has_concrete_view = true;
+                            } else if type_can_hold_pointer_or_view(fcu, inst_ty, 0, view_traits) {
+                                has_generic_view = true;
+                            }
+                        }
+                    }
+                    if has_concrete_view {
+                        return ContainerStoreKind::ConcreteView;
+                    }
+                    if has_generic_view {
+                        return ContainerStoreKind::GenericParametric;
+                    }
+                    // All shared type parameters instantiated to concrete view-free types
+                    // (e.g. `Vec<u8>.extend_from_slice(Slice<u8>)` copies `u8` bytes, never stores `Slice<u8>`).
+                    return ContainerStoreKind::None;
+                }
+            }
+        }
+    }
+    // Rule B: Monomorphic/concrete container store (e.g. `fn push_second(s: Slice<i32>, out: *Vec<Slice<i32>>)`
+    // or `fn store_ptr(dst: *Holder, p: *i32)` where `Holder { p: *i32 }`).
+    if type_can_hold_concrete_pointer_or_view(fcu, dst_pointee_ty, 0, view_traits)
+        && type_can_hold_concrete_pointer_or_view(fcu, other_arg_ty, 0, view_traits)
+        && container_can_contain_value_type(fcu, dst_pointee_ty, other_arg_ty, view_traits)
+    {
+        return ContainerStoreKind::ConcreteView;
+    }
+    ContainerStoreKind::None
 }
 
 /// Returns `true` iff `ty` is or structurally contains `builtin.Continuation` (Issue 0043C).
@@ -9608,15 +11210,19 @@ fn type_can_hold_pointer_or_view_inner(
     depth: u32,
     visited: &mut SmallVec<[TermId; 16]>,
     view_traits: &[DeclId],
+    env_args: Option<&[TermId]>,
+    allow_generic_tparams: bool,
 ) -> bool {
-    use semantic_pool::{Primitive, TermData};
+    use semantic_pool::{Primitive, Sort, TermData};
     if depth > 16 {
         return true;
     }
-    if visited.contains(&ty) {
-        return false;
+    if env_args.is_none() {
+        if visited.contains(&ty) {
+            return false;
+        }
+        visited.push(ty);
     }
-    visited.push(ty);
     let res = match fcu.pool.view(ty) {
         TermData::Pointer(_)
         | TermData::Primitive(
@@ -9627,48 +11233,126 @@ fn type_can_hold_pointer_or_view_inner(
         | TermData::Lift(inner)
         | TermData::Computation { result: inner, .. }
         | TermData::TypeCore { body: inner, .. }
-        | TermData::RefinedTrait { base: inner, .. } => {
-            type_can_hold_pointer_or_view_inner(fcu, inner, depth + 1, visited, view_traits)
-        }
+        | TermData::RefinedTrait { base: inner, .. } => type_can_hold_pointer_or_view_inner(
+            fcu,
+            inner,
+            depth + 1,
+            visited,
+            view_traits,
+            env_args,
+            allow_generic_tparams,
+        ),
         TermData::ErrorResult { errors, result } => {
-            type_can_hold_pointer_or_view_inner(fcu, result, depth + 1, visited, view_traits)
-                || errors.iter().any(|&e| {
-                    type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited, view_traits)
-                })
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                result,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            ) || errors.iter().any(|&e| {
+                type_can_hold_pointer_or_view_inner(
+                    fcu,
+                    e,
+                    depth + 1,
+                    visited,
+                    view_traits,
+                    env_args,
+                    allow_generic_tparams,
+                )
+            })
         }
         TermData::DeferredErrorResult { errors, result } => {
-            type_can_hold_pointer_or_view_inner(fcu, result, depth + 1, visited, view_traits)
-                || match fcu.pool.view(errors) {
-                    TermData::ValUnit => false,
-                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems.iter().any(|&e| {
-                        type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited, view_traits)
-                    }),
-                    TermData::ValListConcat { parts, .. } => parts.iter().any(|&p| {
-                        type_can_hold_pointer_or_view_inner(fcu, p, depth + 1, visited, view_traits)
-                    }),
-                    _ => type_can_hold_pointer_or_view_inner(
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                result,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            ) || match fcu.pool.view(errors) {
+                TermData::ValUnit => false,
+                TermData::ValTuple(elems) | TermData::Tuple(elems) => elems.iter().any(|&e| {
+                    type_can_hold_pointer_or_view_inner(
                         fcu,
-                        errors,
+                        e,
                         depth + 1,
                         visited,
                         view_traits,
-                    ),
-                }
+                        env_args,
+                        allow_generic_tparams,
+                    )
+                }),
+                TermData::ValListConcat { parts, .. } => parts.iter().any(|&p| {
+                    type_can_hold_pointer_or_view_inner(
+                        fcu,
+                        p,
+                        depth + 1,
+                        visited,
+                        view_traits,
+                        env_args,
+                        allow_generic_tparams,
+                    )
+                }),
+                _ => type_can_hold_pointer_or_view_inner(
+                    fcu,
+                    errors,
+                    depth + 1,
+                    visited,
+                    view_traits,
+                    env_args,
+                    allow_generic_tparams,
+                ),
+            }
         }
         TermData::Tuple(elems)
         | TermData::ValTuple(elems)
-        | TermData::ClosureContextValue(elems) => elems
-            .iter()
-            .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited, view_traits)),
-        TermData::ValListConcat { parts, .. } => parts
-            .iter()
-            .any(|&p| type_can_hold_pointer_or_view_inner(fcu, p, depth + 1, visited, view_traits)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, fty)| {
-            type_can_hold_pointer_or_view_inner(fcu, fty, depth + 1, visited, view_traits)
+        | TermData::ClosureContextValue(elems) => elems.iter().any(|&e| {
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                e,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            )
         }),
-        TermData::Closure { environment, .. } => environment
-            .iter()
-            .any(|&e| type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited, view_traits)),
+        TermData::ValListConcat { parts, .. } => parts.iter().any(|&p| {
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                p,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            )
+        }),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.iter().any(|&(_, fty)| {
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                fty,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            )
+        }),
+        TermData::Closure { environment, .. } => environment.iter().any(|&e| {
+            type_can_hold_pointer_or_view_inner(
+                fcu,
+                e,
+                depth + 1,
+                visited,
+                view_traits,
+                env_args,
+                allow_generic_tparams,
+            )
+        }),
         TermData::ContextualClosure { signature, context } => {
             if matches!(fcu.pool.view(signature), TermData::TraitObject { .. }) {
                 true
@@ -9677,7 +11361,15 @@ fn type_can_hold_pointer_or_view_inner(
                     TermData::ClosureContextValue(elems)
                     | TermData::Tuple(elems)
                     | TermData::ValTuple(elems) => elems.iter().any(|&e| {
-                        type_can_hold_pointer_or_view_inner(fcu, e, depth + 1, visited, view_traits)
+                        type_can_hold_pointer_or_view_inner(
+                            fcu,
+                            e,
+                            depth + 1,
+                            visited,
+                            view_traits,
+                            env_args,
+                            allow_generic_tparams,
+                        )
                     }),
                     TermData::Record(fields) | TermData::ValRecord(fields) => {
                         fields.iter().any(|&(_, fty)| {
@@ -9687,18 +11379,43 @@ fn type_can_hold_pointer_or_view_inner(
                                 depth + 1,
                                 visited,
                                 view_traits,
+                                env_args,
+                                allow_generic_tparams,
                             )
                         })
                     }
+                    TermData::Rigid { .. } | TermData::Bound { .. } => allow_generic_tparams,
                     _ => false,
                 }
             }
         }
         TermData::Nominal { decl, args } => {
+            let resolved_args: SmallVec<[TermId; 8]> = args
+                .iter()
+                .map(|&a| match (fcu.pool.view(a), env_args) {
+                    (TermData::Bound { index, .. }, Some(ea)) => {
+                        ea.get(index as usize).copied().unwrap_or(a)
+                    }
+                    _ => a,
+                })
+                .collect();
+            let field_env = if resolved_args.is_empty() {
+                None
+            } else {
+                Some(resolved_args.as_slice())
+            };
             let mut holds = fcu.protocols.async_handle_type == Some(decl)
                 || nominal_implements_memory_view_protocol(fcu, decl, view_traits)
-                || args.iter().any(|&a| {
-                    type_can_hold_pointer_or_view_inner(fcu, a, depth + 1, visited, view_traits)
+                || resolved_args.iter().any(|&a| {
+                    type_can_hold_pointer_or_view_inner(
+                        fcu,
+                        a,
+                        depth + 1,
+                        visited,
+                        view_traits,
+                        None,
+                        allow_generic_tparams,
+                    )
                 });
             if !holds && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
                 if !hdr.fields.is_empty() {
@@ -9711,6 +11428,8 @@ fn type_can_hold_pointer_or_view_inner(
                             depth + 1,
                             visited,
                             view_traits,
+                            field_env,
+                            allow_generic_tparams,
                         ) {
                             holds = true;
                             break;
@@ -9732,6 +11451,8 @@ fn type_can_hold_pointer_or_view_inner(
                                     depth + 1,
                                     visited,
                                     view_traits,
+                                    field_env,
+                                    allow_generic_tparams,
                                 ) {
                                     holds = true;
                                     break 'variants;
@@ -9747,12 +11468,42 @@ fn type_can_hold_pointer_or_view_inner(
         TermData::NormalForm { head, args, .. } => {
             nominal_implements_memory_view_protocol(fcu, head, view_traits)
                 || args.iter().any(|&a| {
-                    type_can_hold_pointer_or_view_inner(fcu, a, depth + 1, visited, view_traits)
+                    type_can_hold_pointer_or_view_inner(
+                        fcu,
+                        a,
+                        depth + 1,
+                        visited,
+                        view_traits,
+                        env_args,
+                        allow_generic_tparams,
+                    )
                 })
+        }
+        TermData::Rigid { sort, .. } => allow_generic_tparams && sort == Sort::Type,
+        TermData::Bound { index, sort, .. } => {
+            if sort != Sort::Type {
+                false
+            } else if let Some(ea) = env_args
+                && let Some(&resolved) = ea.get(index as usize)
+            {
+                type_can_hold_pointer_or_view_inner(
+                    fcu,
+                    resolved,
+                    depth + 1,
+                    visited,
+                    view_traits,
+                    None,
+                    allow_generic_tparams,
+                )
+            } else {
+                allow_generic_tparams
+            }
         }
         _ => false,
     };
-    visited.pop();
+    if env_args.is_none() {
+        visited.pop();
+    }
     res
 }
 

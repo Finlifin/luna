@@ -122,7 +122,7 @@ where
         self.data
     }
 
-    pub fn unlock_raw(*self) {
+    pub unsafe fn unlock_raw(*self) {
         if self.state.swap(0, AtomicOrdering.release) == 2 {
             futex_wake_one(self.state);
         }
@@ -134,12 +134,12 @@ where
     T: Type,
     requires T :- Send,
 {
-    pub fn as_ptr(*self) -> &self.lock.* *T {
+    pub fn as_ptr(*self) -> &self *T {
         let lock_ptr = self.lock.*;
         lock_ptr.data
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> R
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self R
     where
         R: Type,
         c: Type.vars.Closure,
@@ -156,7 +156,7 @@ where
 {
     fn drop(*self) {
         let lock_ptr = self.lock.*;
-        lock_ptr.unlock_raw();
+        unsafe { lock_ptr.unlock_raw(); }
     }
 }
 
@@ -318,7 +318,7 @@ where
     T: Type,
     requires T :- Send + Sync,
 {
-    pub fn as_ptr(*self) -> &self.lock.* *T {
+    pub fn as_ptr(*self) -> &self *T {
         let lock_ptr = self.lock.*;
         lock_ptr.data
     }
@@ -343,12 +343,12 @@ where
     T: Type,
     requires T :- Send + Sync,
 {
-    pub fn as_ptr(*self) -> &self.lock.* *T {
+    pub fn as_ptr(*self) -> &self *T {
         let lock_ptr = self.lock.*;
         lock_ptr.data
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> R
+    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self R
     where
         R: Type,
         c: Type.vars.Closure,
@@ -420,7 +420,7 @@ impl Condvar {
     {
         let m = guard.lock;
         let seen_seq = self.seq.load(AtomicOrdering.relaxed);
-        m.unlock_raw();
+        unsafe { m.unlock_raw(); }
         futex_wait(self.seq, seen_seq);
         let res = m.lock();
         builtin.mem.forget(guard);
@@ -455,7 +455,7 @@ impl Condvar {
     {
         let m = guard.lock;
         let seen_seq = self.seq.load(AtomicOrdering.relaxed);
-        m.unlock_raw();
+        unsafe { m.unlock_raw(); }
         let timed_out = futex_wait_timeout(self.seq, seen_seq, dur);
         let wr = WaitTimeoutResult.new(timed_out);
         let g = m.lock();
@@ -790,7 +790,7 @@ where
         }
     }
 
-    pub fn with_ref(*self, f: %u fn(*T) -> R) -> R
+    pub fn with_ref(*self, f: %u fn(*T) -> R) -> &self.once R
     where
         R: Type,
         u: Type.vars.Closure,
@@ -817,18 +817,18 @@ where
     }
 }
 
--- TODO(auto-traits): enforce `Send` on captured closure environment `c` once
--- compiler auto-trait derivation supports `Type.vars.Closure` captures.
 impl Send for LazyLock<T, c>
 where
     T :- Send,
     c: Type.vars.Closure,
+    requires (%c fn() -> T) :- Send,
 {}
 
 impl Sync for LazyLock<T, c>
 where
     T :- Send + Sync,
     c: Type.vars.Closure,
+    requires (%c fn() -> T) :- Send,
 {}
 
 -- ── Barrier & BarrierWaitResult ──────────────────────────────────────────────

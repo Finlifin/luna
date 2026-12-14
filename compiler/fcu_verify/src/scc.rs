@@ -189,6 +189,83 @@ pub fn discover_private_scc(
     })
 }
 
+/// Collect direct callee declarations referenced by `decl` from its `BodyIr` (if still live)
+/// or from its published `FnSummary.callsite_behaviors` (if `BodyIr` was dropped in `check_mode`).
+fn direct_callees_for_cycle_check(
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    provider: &dyn VerifyBodyProvider,
+) -> Vec<DeclId> {
+    if let Ok(Some(body)) = provider.body_for(pt, VerifyKey::Decl(decl)) {
+        return collect_direct_callees((*body).as_ref());
+    }
+    if let Some(&sid) = pt.fcu.decls.verify_summaries.get(decl.0)
+        && !sid.is_none()
+        && let Some(sum) = pt.fcu.summaries.get(sid)
+    {
+        return crate::codec::decode_callsite_behaviors(
+            pt.fcu.summaries.extra_slice(sum.callsite_behaviors),
+        )
+        .into_iter()
+        .filter(|e| e.target_id != u32::MAX)
+        .map(|e| DeclId(e.target_id))
+        .collect();
+    }
+    Vec::new()
+}
+
+/// Issue 0086: discover whether `root` participates in ANY same-package mutual recursion cycle
+/// (`root -> w -> ... -> root` with `w != root`), regardless of `Public`/`Private` visibility
+/// or sibling module boundaries within the same package.
+///
+/// Cross-package dependencies form a strict DAG, so mutual recursion can ONLY exist within a
+/// single package. Keeping `Public` / cross-module memory/contract summaries isolated while
+/// enforcing same-package call-graph acyclicity prevents circular `^attrs.purity.p5` /
+/// `TERMINATES` / `StackBoundKind::Bounded` certification across `pub` ↔ `pub` and
+/// `pub` ↔ `private` cycles.
+pub fn discover_same_pkg_mutual_cycle(
+    pt: &mut PerThread<'_>,
+    root: DeclId,
+    provider: &dyn VerifyBodyProvider,
+) -> bool {
+    let Some(root_meta) = provider.resolve_meta(pt.fcu, root) else {
+        return false;
+    };
+    let root_pkg = root_meta.pkg;
+
+    let mut stack: Vec<DeclId> = Vec::new();
+    let mut visited: FxHashSet<DeclId> = FxHashSet::default();
+    for callee in direct_callees_for_cycle_check(pt, root, provider) {
+        if callee == root {
+            // Direct self-recursion is handled separately by `flow_behavior`'s `decreases` prover.
+            continue;
+        }
+        if provider
+            .resolve_meta(pt.fcu, callee)
+            .is_some_and(|m| m.pkg == root_pkg)
+            && visited.insert(callee)
+        {
+            stack.push(callee);
+        }
+    }
+
+    while let Some(u) = stack.pop() {
+        for callee in direct_callees_for_cycle_check(pt, u, provider) {
+            if callee == root {
+                return true;
+            }
+            if provider
+                .resolve_meta(pt.fcu, callee)
+                .is_some_and(|m| m.pkg == root_pkg)
+                && visited.insert(callee)
+            {
+                stack.push(callee);
+            }
+        }
+    }
+    false
+}
+
 /// Oracle used during Kleene fixed-point iteration and final diagnostic pass over a cyclic SCC.
 struct SccOracle<'a> {
     scc_table: &'a FxHashMap<DeclId, SummaryDraft>,
@@ -217,9 +294,16 @@ impl CalleeOracle for SccOracle<'_> {
             // Public / CaseDef / TraitMethod / cross-module: strictly interface signature ONLY!
             let sig = self.provider.resolve_decl_sig(pt, callee);
             let contract = self.provider.resolve_contract(pt, callee);
-            return Ok(CalleeContractView::from_interface_signature(
-                pt.fcu, meta, sig, contract,
-            ));
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+            // Issue 0086: never trust a cyclic same-package `pub` callee's declared P5 termination.
+            if view.flags.contains(VerifyFlags::TERMINATES)
+                && discover_same_pkg_mutual_cycle(pt, callee, self.provider)
+            {
+                view.flags = VerifyFlags(view.flags.0 & !VerifyFlags::TERMINATES);
+                view.stack_bound_kind = StackBoundKind::Unbounded;
+            }
+            return Ok(view);
         }
 
         // 3. Same-module private callee outside this SCC (strictly lower in SCC DAG):
@@ -280,7 +364,11 @@ pub fn run_scc_kleene_fixpoint(
 ) -> Result<FnSummaryId, DiagId> {
     let options = provider.options();
     let max_rounds = options.max_scc_rounds.max(1);
-    let is_mutual = scc.members.len() > 1;
+    let is_mutual = scc.members.len() > 1
+        || scc
+            .members
+            .iter()
+            .any(|&m| discover_same_pkg_mutual_cycle(pt, m, provider));
 
     // 1. Pin all SCC member bodies (`Arc<BodyIr>`) and initialize every member to lattice bottom `⊥`.
     let mut bodies: FxHashMap<DeclId, Arc<BodyIr>> = FxHashMap::default();

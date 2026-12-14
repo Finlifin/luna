@@ -6174,11 +6174,36 @@ pub fn elaborate_impl_header(
             let drop_tr = pt.fcu.protocols.drop_trait;
             let linear_tr = pt.fcu.protocols.linear_trait;
             let head = fcu::TypeHeadKey::nominal(subj_decl);
-            let has_impl = |opt_tr: Option<DeclId>| {
-                opt_tr.is_some_and(|tr| !pt.fcu.impl_index.lookup_bucket(tr, head).is_empty())
+            let has_overlapping_impl = |pt: &mut PerThread<'_>, opt_tr: Option<DeclId>| {
+                let Some(tr) = opt_tr else {
+                    return false;
+                };
+                let bucket = pt.fcu.impl_index.lookup_bucket(tr, head);
+                for other_decl in bucket {
+                    if other_decl == decl {
+                        continue;
+                    }
+                    if pt.fcu.decls.impls.get(other_decl.0).is_none()
+                        && pt.fcu.decls.meta(other_decl).is_some()
+                    {
+                        let _ = pt.ensure_impl_header(other_decl, exec);
+                    }
+                    if let Some(other_hdr) = pt.fcu.decls.impls.get(other_decl.0) {
+                        if other_hdr.named_impl.is_some()
+                            || other_hdr.phase == fcu::ImplPhase::Comptime
+                        {
+                            continue;
+                        }
+                        if subjects_can_overlap(&pt.fcu.pool, subject, other_hdr.subject, 0) {
+                            return true;
+                        }
+                    }
+                }
+                false
             };
-            let conflicts_copy_drop = (copy_tr == Some(trait_decl) && has_impl(drop_tr))
-                || (drop_tr == Some(trait_decl) && has_impl(copy_tr));
+            let conflicts_copy_drop = (copy_tr == Some(trait_decl)
+                && has_overlapping_impl(pt, drop_tr))
+                || (drop_tr == Some(trait_decl) && has_overlapping_impl(pt, copy_tr));
             if conflicts_copy_drop {
                 return Err(sig_error(
                     pt.fcu,
@@ -6189,19 +6214,19 @@ pub fn elaborate_impl_header(
                 ));
             }
             let is_subj_linear = linear_tr == Some(trait_decl)
-                || has_impl(linear_tr)
+                || has_overlapping_impl(pt, linear_tr)
                 || is_nominal_structurally_linear(pt.fcu, subj_decl, 0);
             if is_subj_linear {
                 let forbidden_with_linear = if copy_tr == Some(trait_decl)
-                    || (linear_tr == Some(trait_decl) && has_impl(copy_tr))
+                    || (linear_tr == Some(trait_decl) && has_overlapping_impl(pt, copy_tr))
                 {
                     Some("Copy")
                 } else if clone_tr == Some(trait_decl)
-                    || (linear_tr == Some(trait_decl) && has_impl(clone_tr))
+                    || (linear_tr == Some(trait_decl) && has_overlapping_impl(pt, clone_tr))
                 {
                     Some("Clone")
                 } else if drop_tr == Some(trait_decl)
-                    || (linear_tr == Some(trait_decl) && has_impl(drop_tr))
+                    || (linear_tr == Some(trait_decl) && has_overlapping_impl(pt, drop_tr))
                 {
                     Some("Drop")
                 } else {
@@ -8118,20 +8143,55 @@ fn impl_method_inherits_trait_system_outcome(
     false
 }
 
-/// Check whether a nominal declaration directly implements `Linear` or structurally
-/// contains a `Linear` field / variant payload.
+/// Structural overlap check for two impl subject patterns (used for `Copy`/`Drop`/`Linear`
+/// mutual-exclusion checks so disjoint concrete impls like `Wrap<i32>` vs `Wrap<String>` do not
+/// falsely conflict, while `Wrap<T>` and `Wrap<i32>` do).
+fn subjects_can_overlap(
+    pool: &semantic_pool::SemanticPool,
+    a: TermId,
+    b: TermId,
+    depth: u32,
+) -> bool {
+    if depth > 12 || a == b {
+        return true;
+    }
+    match (pool.view(a), pool.view(b)) {
+        (TermData::Bound { .. } | TermData::Rigid { .. }, _)
+        | (_, TermData::Bound { .. } | TermData::Rigid { .. }) => true,
+        (TermData::Nominal { decl: d1, args: a1 }, TermData::Nominal { decl: d2, args: a2 }) => {
+            if d1 != d2 {
+                return false;
+            }
+            let v1: SmallVec<[TermId; 4]> = a1.into_iter().collect();
+            let v2: SmallVec<[TermId; 4]> = a2.into_iter().collect();
+            v1.len() == v2.len()
+                && v1
+                    .iter()
+                    .zip(v2.iter())
+                    .all(|(&x, &y)| subjects_can_overlap(pool, x, y, depth + 1))
+        }
+        (TermData::Pointer(x), TermData::Pointer(y))
+        | (TermData::Optional(x), TermData::Optional(y)) => {
+            subjects_can_overlap(pool, x, y, depth + 1)
+        }
+        (TermData::Tuple(x), TermData::Tuple(y)) => {
+            let v1: SmallVec<[TermId; 4]> = x.into_iter().collect();
+            let v2: SmallVec<[TermId; 4]> = y.into_iter().collect();
+            v1.len() == v2.len()
+                && v1
+                    .iter()
+                    .zip(v2.iter())
+                    .all(|(&p, &q)| subjects_can_overlap(pool, p, q, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Check whether a nominal declaration structurally contains an unconditionally `Linear`
+/// field / variant payload.
 pub fn is_nominal_structurally_linear(fcu: &Fcu, decl: DeclId, depth: u32) -> bool {
     if depth > 24 {
         return false;
-    }
-    if let Some(linear_tr) = fcu.protocols.linear_trait {
-        if !fcu
-            .impl_index
-            .lookup_bucket(linear_tr, fcu::TypeHeadKey::nominal(decl))
-            .is_empty()
-        {
-            return true;
-        }
     }
     let Some(nh) = fcu.decls.nominals.get(decl.0) else {
         return false;
@@ -8183,6 +8243,7 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         return false;
     }
     match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => true,
         TermData::Primitive(_) | TermData::Pointer(_) => false,
         TermData::Optional(inner) => is_type_linear(fcu, inner, depth + 1),
         TermData::Tuple(elems) => elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1)),
@@ -8194,14 +8255,10 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                 || errors.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
         }
         TermData::Nominal { decl, args } => {
-            if let Some(linear_tr) = fcu.protocols.linear_trait {
-                if !fcu
-                    .impl_index
-                    .lookup_bucket(linear_tr, fcu::TypeHeadKey::nominal(decl))
-                    .is_empty()
-                {
-                    return true;
-                }
+            if let Some(linear_tr) = fcu.protocols.linear_trait
+                && fcu.type_satisfies_trait_impl(linear_tr, ty)
+            {
+                return true;
             }
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
                 let resolve_field_ty = |fty: TermId| -> TermId {
@@ -8432,6 +8489,9 @@ fn is_ffi_nullable_pointer_inner(
         _ => None,
     };
     if let Some((decl, args)) = nom_info {
+        if let Some(opt_tr) = pt.fcu.protocols.option_case_trait {
+            pt.ensure_trait_impl_headers_for_term(opt_tr, inner, exec);
+        }
         if !pt.fcu.has_option_case_impl(inner) {
             return false;
         }

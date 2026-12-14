@@ -1227,13 +1227,528 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
+        fn fn_sig_safety_and_purity(
+            pool: &semantic_pool::SemanticPool,
+            meta: Option<&fcu::DeclMeta>,
+            sig: &fcu::DeclSigData,
+        ) -> (bool, bool, Option<fcu::PurityTier>) {
+            let mut is_unsafe = sig.safety_level == fcu::SafetyLevel::Unsafe
+                || meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_UNSAFE));
+            let declared_tier = sig.attrs.declared_purity_tier();
+            let mut is_pure = meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_PURE))
+                || sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME)
+                || declared_tier.is_some_and(|t| (t as u8) >= (fcu::PurityTier::P4 as u8));
+            let mut cur = sig.sig;
+            for _ in 0..8 {
+                match pool.view(cur) {
+                    TermData::UnsafeFunction(inner) => {
+                        is_unsafe = true;
+                        cur = inner;
+                    }
+                    TermData::PureFunction(inner) => {
+                        is_pure = true;
+                        cur = inner;
+                    }
+                    TermData::ComptimeFunction(inner)
+                    | TermData::NormalFormFunction { inner, .. }
+                    | TermData::AbiFunction { inner, .. } => {
+                        cur = inner;
+                    }
+                    _ => break,
+                }
+            }
+            (is_unsafe, is_pure, declared_tier)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn subst_tm_clause_term(
+            fcu: &Fcu,
+            tid: ThreadId,
+            term: TermId,
+            trait_decl: DeclId,
+            subject: TermId,
+            assoc_map: &HashMap<fcu::SymId, TermId>,
+            trait_args: &[TermId],
+            trait_tp_count: u32,
+            impl_tp_count: u32,
+            binder_depth: u32,
+            depth: u32,
+        ) -> TermId {
+            if depth > 16 {
+                return term;
+            }
+            let rec = |t: TermId, bd: u32| {
+                subst_tm_clause_term(
+                    fcu,
+                    tid,
+                    t,
+                    trait_decl,
+                    subject,
+                    assoc_map,
+                    trait_args,
+                    trait_tp_count,
+                    impl_tp_count,
+                    bd,
+                    depth + 1,
+                )
+            };
+            match fcu.pool.view(term) {
+                TermData::Rigid { decl, .. } if decl == trait_decl => subject,
+                TermData::Bound {
+                    depth: bdepth,
+                    index,
+                    sort,
+                } if bdepth == binder_depth => {
+                    if index < trait_tp_count {
+                        trait_args
+                            .get(index as usize)
+                            .copied()
+                            .filter(|&t| t != TermId::ANY_TYPE)
+                            .unwrap_or(term)
+                    } else {
+                        let shifted = index - trait_tp_count + impl_tp_count;
+                        fcu.pool.intern_term(
+                            tid,
+                            &TermKey::Bound {
+                                depth: bdepth,
+                                index: shifted,
+                                sort,
+                            },
+                        )
+                    }
+                }
+                TermData::FieldType { subject: fs, field } => {
+                    let s2 = rec(fs, binder_depth);
+                    let f2 = rec(field, binder_depth);
+                    if s2 == subject
+                        && let TermData::ValSymbol(sym) = fcu.pool.view(f2)
+                        && let Some(&bound_ty) = assoc_map.get(&sym)
+                    {
+                        return bound_ty;
+                    }
+                    if s2 == fs && f2 == field {
+                        term
+                    } else {
+                        fcu.pool.intern_term(
+                            tid,
+                            &TermKey::FieldType {
+                                subject: s2,
+                                field: f2,
+                            },
+                        )
+                    }
+                }
+                TermData::AssociatedType {
+                    interface,
+                    member,
+                    subject: asubj,
+                    args,
+                } => {
+                    let s2 = rec(asubj, binder_depth);
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    if s2 == subject
+                        && interface == trait_decl
+                        && let Some(mmeta) = fcu.decls.meta(member)
+                        && let Some(&bound_ty) = assoc_map.get(&mmeta.name)
+                    {
+                        return bound_ty;
+                    }
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::AssociatedType {
+                            interface,
+                            member,
+                            subject: s2,
+                            args: &na,
+                        },
+                    )
+                }
+                TermData::AssociatedValue {
+                    interface,
+                    member,
+                    subject: asubj,
+                    args,
+                } => {
+                    let s2 = rec(asubj, binder_depth);
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::AssociatedValue {
+                            interface,
+                            member,
+                            subject: s2,
+                            args: &na,
+                        },
+                    )
+                }
+                TermData::Nominal { decl, args } => {
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool
+                        .intern_term(tid, &TermKey::Nominal { decl, args: &na })
+                }
+                TermData::TraitObject { interface, args } => {
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::TraitObject {
+                            interface,
+                            args: &na,
+                        },
+                    )
+                }
+                TermData::RefinedTrait {
+                    base,
+                    interface,
+                    args,
+                } => {
+                    let b2 = rec(base, binder_depth);
+                    let na: smallvec::SmallVec<[TermId; 2]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::RefinedTrait {
+                            base: b2,
+                            interface,
+                            args: &na,
+                        },
+                    )
+                }
+                TermData::NormalForm { head, sort, args } => {
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head,
+                            sort,
+                            args: &na,
+                        },
+                    )
+                }
+                TermData::Pointer(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::Pointer(i2))
+                }
+                TermData::Optional(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::Optional(i2))
+                }
+                TermData::Lift(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::Lift(i2))
+                }
+                TermData::PureFunction(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::PureFunction(i2))
+                }
+                TermData::UnsafeFunction(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::UnsafeFunction(i2))
+                }
+                TermData::ComptimeFunction(inner) => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(tid, &TermKey::ComptimeFunction(i2))
+                }
+                TermData::AbiFunction {
+                    abi,
+                    variadic,
+                    inner,
+                } => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::AbiFunction {
+                            abi,
+                            variadic,
+                            inner: i2,
+                        },
+                    )
+                }
+                TermData::NormalFormFunction {
+                    inner,
+                    collector_index,
+                } => {
+                    let i2 = rec(inner, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::NormalFormFunction {
+                            inner: i2,
+                            collector_index,
+                        },
+                    )
+                }
+                TermData::Function { params, result } => {
+                    let np: smallvec::SmallVec<[semantic_pool::ParamSpec; 4]> = params
+                        .into_iter()
+                        .map(|p| semantic_pool::ParamSpec {
+                            ty: rec(p.ty, binder_depth + 1),
+                            sort: p.sort,
+                        })
+                        .collect();
+                    let r2 = rec(result, binder_depth + 1);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::Function {
+                            params: &np,
+                            result: r2,
+                        },
+                    )
+                }
+                TermData::ErrorResult { errors, result } => {
+                    let ne: smallvec::SmallVec<[TermId; 4]> =
+                        errors.into_iter().map(|e| rec(e, binder_depth)).collect();
+                    let r2 = rec(result, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::ErrorResult {
+                            errors: &ne,
+                            result: r2,
+                        },
+                    )
+                }
+                TermData::DeferredErrorResult { errors, result } => {
+                    let e2 = rec(errors, binder_depth);
+                    let r2 = rec(result, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::DeferredErrorResult {
+                            errors: e2,
+                            result: r2,
+                        },
+                    )
+                }
+                TermData::ContextualClosure { context, signature } => {
+                    let c2 = rec(context, binder_depth);
+                    let s2 = rec(signature, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::ContextualClosure {
+                            context: c2,
+                            signature: s2,
+                        },
+                    )
+                }
+                TermData::Closure {
+                    environment,
+                    signature,
+                } => {
+                    let ne: smallvec::SmallVec<[TermId; 4]> = environment
+                        .into_iter()
+                        .map(|e| rec(e, binder_depth))
+                        .collect();
+                    let s2 = rec(signature, binder_depth);
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::Closure {
+                            environment: &ne,
+                            signature: s2,
+                        },
+                    )
+                }
+                TermData::Tuple(es) => {
+                    let ne: smallvec::SmallVec<[TermId; 4]> =
+                        es.into_iter().map(|e| rec(e, binder_depth)).collect();
+                    fcu.pool.intern_term(tid, &TermKey::Tuple(&ne))
+                }
+                TermData::Record(fields) => {
+                    let nf: smallvec::SmallVec<[(fcu::SymId, TermId); 4]> = fields
+                        .into_iter()
+                        .map(|(k, v)| (k, rec(v, binder_depth)))
+                        .collect();
+                    fcu.pool.intern_term(tid, &TermKey::Record(&nf))
+                }
+                TermData::ComptimeCall {
+                    decl,
+                    ty,
+                    type_args,
+                    args,
+                } => {
+                    let ty2 = rec(ty, binder_depth);
+                    let nta: smallvec::SmallVec<[TermId; 2]> = type_args
+                        .into_iter()
+                        .map(|a| rec(a, binder_depth))
+                        .collect();
+                    let na: smallvec::SmallVec<[TermId; 4]> =
+                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::ComptimeCall {
+                            decl,
+                            ty: ty2,
+                            type_args: &nta,
+                            args: &na,
+                        },
+                    )
+                }
+                _ => term,
+            }
+        }
+
+        fn terms_equiv_for_clause(fcu: &Fcu, a: TermId, b: TermId) -> bool {
+            if a == b {
+                return true;
+            }
+            match (fcu.pool.view(a), fcu.pool.view(b)) {
+                (
+                    TermData::FieldType {
+                        subject: sa,
+                        field: fa,
+                    },
+                    TermData::AssociatedType {
+                        member: mb,
+                        subject: sb,
+                        ..
+                    },
+                ) => {
+                    terms_equiv_for_clause(fcu, sa, sb)
+                        && matches!(fcu.pool.view(fa), TermData::ValSymbol(sym)
+                            if fcu.decls.meta(mb).is_some_and(|m| m.name == sym))
+                }
+                (
+                    TermData::AssociatedType {
+                        member: ma,
+                        subject: sa,
+                        ..
+                    },
+                    TermData::FieldType {
+                        subject: sb,
+                        field: fb,
+                    },
+                ) => {
+                    terms_equiv_for_clause(fcu, sa, sb)
+                        && matches!(fcu.pool.view(fb), TermData::ValSymbol(sym)
+                            if fcu.decls.meta(ma).is_some_and(|m| m.name == sym))
+                }
+                _ => false,
+            }
+        }
+
+        fn clause_equiv(fcu: &Fcu, a: &fcu_tyres::ClauseItem, b: &fcu_tyres::ClauseItem) -> bool {
+            if a == b {
+                return true;
+            }
+            match (a, b) {
+                (
+                    fcu_tyres::ClauseItem::TypeEq {
+                        left: l1,
+                        right: r1,
+                    },
+                    fcu_tyres::ClauseItem::TypeEq {
+                        left: l2,
+                        right: r2,
+                    },
+                )
+                | (
+                    fcu_tyres::ClauseItem::TypeNeq {
+                        left: l1,
+                        right: r1,
+                    },
+                    fcu_tyres::ClauseItem::TypeNeq {
+                        left: l2,
+                        right: r2,
+                    },
+                ) => {
+                    (terms_equiv_for_clause(fcu, *l1, *l2) && terms_equiv_for_clause(fcu, *r1, *r2))
+                        || (terms_equiv_for_clause(fcu, *l1, *r2)
+                            && terms_equiv_for_clause(fcu, *r1, *l2))
+                }
+                (
+                    fcu_tyres::ClauseItem::TraitBound {
+                        subject: s1,
+                        trait_id: t1,
+                        trait_args: a1,
+                    },
+                    fcu_tyres::ClauseItem::TraitBound {
+                        subject: s2,
+                        trait_id: t2,
+                        trait_args: a2,
+                    },
+                )
+                | (
+                    fcu_tyres::ClauseItem::NotTraitBound {
+                        subject: s1,
+                        trait_id: t1,
+                        trait_args: a1,
+                    },
+                    fcu_tyres::ClauseItem::NotTraitBound {
+                        subject: s2,
+                        trait_id: t2,
+                        trait_args: a2,
+                    },
+                ) => {
+                    t1 == t2
+                        && terms_equiv_for_clause(fcu, *s1, *s2)
+                        && a1.len() == a2.len()
+                        && a1
+                            .iter()
+                            .zip(a2.iter())
+                            .all(|(&x, &y)| terms_equiv_for_clause(fcu, x, y))
+                }
+                (
+                    fcu_tyres::ClauseItem::Subtype { sub: s1, sup: p1 },
+                    fcu_tyres::ClauseItem::Subtype { sub: s2, sup: p2 },
+                ) => terms_equiv_for_clause(fcu, *s1, *s2) && terms_equiv_for_clause(fcu, *p1, *p2),
+                _ => false,
+            }
+        }
+
+        let trait_tparams = fcu_tyres::decode_param_decls(&fcu.pool, trait_hdr.type_params);
+        let trait_tp_count = trait_tparams.len() as u32;
+        let impl_tp_count =
+            fcu_tyres::decode_param_decls(&fcu.pool, impl_hdr.type_params).len() as u32;
+        let decoded_impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
+        let mut effective_trait_args: smallvec::SmallVec<[TermId; 4]> =
+            smallvec::SmallVec::with_capacity(trait_tparams.len());
+        for (i, pd) in trait_tparams.iter().enumerate() {
+            if let Some(&arg) = decoded_impl_clauses.trait_args.get(i)
+                && arg != TermId::ANY_TYPE
+            {
+                let arg = subst_trait_self_and_assoc(
+                    fcu, pt.tid, arg, trait_decl, subject, &assoc_map, 0,
+                );
+                effective_trait_args.push(arg);
+            } else if pd.default_val != TermId::ANY_TYPE {
+                let mut def = subst_trait_self_and_assoc(
+                    fcu,
+                    pt.tid,
+                    pd.default_val,
+                    trait_decl,
+                    subject,
+                    &assoc_map,
+                    0,
+                );
+                if !effective_trait_args.is_empty() {
+                    def =
+                        semantic_pool::subst_term(&fcu.pool, pt.tid, def, 0, &effective_trait_args);
+                }
+                effective_trait_args.push(def);
+            } else {
+                effective_trait_args.push(TermId::ANY_TYPE);
+            }
+        }
+
         for &im in &impl_methods {
             let Some(im_meta) = fcu.decls.meta(im) else {
                 continue;
             };
+            let im_is_comptime = im_meta.flags.contains(fcu::DeclFlags::IS_COMPTIME);
             let Some(&tm) = trait_members
                 .iter()
-                .find(|&&tm| fcu.decls.meta(tm).is_some_and(|m| m.name == im_meta.name))
+                .find(|&&tm| {
+                    fcu.decls.meta(tm).is_some_and(|m| {
+                        m.name == im_meta.name
+                            && m.flags.contains(fcu::DeclFlags::IS_COMPTIME) == im_is_comptime
+                    })
+                })
+                .or_else(|| {
+                    trait_members
+                        .iter()
+                        .find(|&&tm| fcu.decls.meta(tm).is_some_and(|m| m.name == im_meta.name))
+                })
             else {
                 continue;
             };
@@ -1241,6 +1756,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             else {
                 continue;
             };
+            let tm_meta = fcu.decls.meta(tm);
             let (Some((im_params, im_ret)), Some((tm_params, tm_ret))) = (
                 unwrap_fn_sig(&fcu.pool, im_sig.sig),
                 unwrap_fn_sig(&fcu.pool, tm_sig.sig),
@@ -1251,6 +1767,168 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             let mspan = exec
                 .load_decl_hir(fcu, im)
                 .map_or(impl_span, |(_, it)| it.span);
+
+            // 1. Safety & purity conformance (`Issue 0099`):
+            //    - `unsafe fn` cannot implement a safe trait method (would let safe / `dyn Trait`
+            //      callers invoke `unsafe` code without an `unsafe` block).
+            //    - Non-`pure` `fn` cannot implement a `pure fn` trait method (would let generic
+            //      `pure fn` callers perform side effects / static mutation).
+            let (im_is_unsafe, im_is_pure, im_tier) =
+                fn_sig_safety_and_purity(&fcu.pool, Some(im_meta), im_sig);
+            let (tm_is_unsafe, tm_is_pure, tm_tier) =
+                fn_sig_safety_and_purity(&fcu.pool, tm_meta, tm_sig);
+            if im_is_unsafe && !tm_is_unsafe {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2262),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` is declared `unsafe`, but trait `{trait_name}` declares it as safe"
+                    ),
+                );
+            }
+            if tm_is_pure && !im_is_pure {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` must be declared `pure` to satisfy trait `{trait_name}`"
+                    ),
+                );
+            } else if let (Some(req_t), Some(got_t)) = (tm_tier, im_tier)
+                && (got_t as u8) < (req_t as u8)
+            {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` has lower purity tier than required by trait `{trait_name}`"
+                    ),
+                );
+            }
+
+            // 2. Extra `requires` / `where` bounds conformance (`Issue 0099`):
+            //    An impl method may NOT impose extra constraints beyond those already declared
+            //    on the `impl` header or the trait method itself (unless globally satisfied).
+            if !im_sig.capabilities.is_empty() {
+                let im_reqs: smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]> =
+                    fcu_tyres::decode_clauses(&fcu.pool, im_sig.capabilities)
+                        .into_iter()
+                        .filter(|c| !matches!(c, fcu_tyres::ClauseItem::TraitArg(_)))
+                        .collect();
+                if !im_reqs.is_empty() {
+                    let subst_t = |t: TermId| {
+                        subst_tm_clause_term(
+                            fcu,
+                            pt.tid,
+                            t,
+                            trait_decl,
+                            subject,
+                            &assoc_map,
+                            &effective_trait_args,
+                            trait_tp_count,
+                            impl_tp_count,
+                            0,
+                            0,
+                        )
+                    };
+                    let tm_reqs_subst: smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]> =
+                        fcu_tyres::decode_clauses(&fcu.pool, tm_sig.capabilities)
+                            .into_iter()
+                            .filter_map(|c| match c {
+                                fcu_tyres::ClauseItem::TraitArg(_) => None,
+                                fcu_tyres::ClauseItem::TraitBound {
+                                    subject: s,
+                                    trait_id,
+                                    trait_args,
+                                } => Some(fcu_tyres::ClauseItem::TraitBound {
+                                    subject: subst_t(s),
+                                    trait_id,
+                                    trait_args: trait_args.into_iter().map(&subst_t).collect(),
+                                }),
+                                fcu_tyres::ClauseItem::NotTraitBound {
+                                    subject: s,
+                                    trait_id,
+                                    trait_args,
+                                } => Some(fcu_tyres::ClauseItem::NotTraitBound {
+                                    subject: subst_t(s),
+                                    trait_id,
+                                    trait_args: trait_args.into_iter().map(&subst_t).collect(),
+                                }),
+                                fcu_tyres::ClauseItem::TypeEq { left, right } => {
+                                    Some(fcu_tyres::ClauseItem::TypeEq {
+                                        left: subst_t(left),
+                                        right: subst_t(right),
+                                    })
+                                }
+                                fcu_tyres::ClauseItem::TypeNeq { left, right } => {
+                                    Some(fcu_tyres::ClauseItem::TypeNeq {
+                                        left: subst_t(left),
+                                        right: subst_t(right),
+                                    })
+                                }
+                                fcu_tyres::ClauseItem::Subtype { sub, sup } => {
+                                    Some(fcu_tyres::ClauseItem::Subtype {
+                                        sub: subst_t(sub),
+                                        sup: subst_t(sup),
+                                    })
+                                }
+                                fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                                    Some(fcu_tyres::ClauseItem::ComptimePred {
+                                        expr: subst_t(expr),
+                                        expected,
+                                    })
+                                }
+                            })
+                            .collect();
+                    for req in &im_reqs {
+                        if decoded_impl_clauses
+                            .requirements
+                            .iter()
+                            .any(|r| clause_equiv(fcu, req, r))
+                            || tm_reqs_subst.iter().any(|r| clause_equiv(fcu, req, r))
+                        {
+                            continue;
+                        }
+                        let trivially_satisfied = match req {
+                            fcu_tyres::ClauseItem::TraitBound {
+                                subject: b_subj,
+                                trait_id: b_tr,
+                                trait_args: b_args,
+                            } if b_args.is_empty() => {
+                                pt.ensure_trait_impl_headers_for_term(*b_tr, *b_subj, exec);
+                                fcu.type_satisfies_trait_impl(*b_tr, *b_subj)
+                            }
+                            fcu_tyres::ClauseItem::TypeEq { left, right } => {
+                                terms_equiv_for_clause(fcu, *left, *right)
+                            }
+                            _ => false,
+                        };
+                        if !trivially_satisfied {
+                            fcu.diags.emit(
+                                unit,
+                                im_meta.file,
+                                mspan,
+                                Severity::Error,
+                                Some(2202),
+                                format!(
+                                    "method `{mname}` in `impl {trait_name}` has stricter `where`/`requires` constraints than declared in trait `{trait_name}`"
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
             if im_params.len() != tm_params.len() {
                 fcu.diags.emit(
                     unit,

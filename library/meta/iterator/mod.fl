@@ -2046,7 +2046,7 @@ where
 pub struct ComptimeEmptyIterator where T {}
 
 comptime impl ComptimeClone for ComptimeEmptyIterator<T> where T {
-    comptime fn clone(self) -> Self { ComptimeEmptyIterator<T> {} }
+    pure comptime fn clone(self) -> Self { ComptimeEmptyIterator<T> {} }
 }
 
 comptime impl ComptimeIterator for ComptimeEmptyIterator<T> where T {
@@ -2392,7 +2392,7 @@ pub struct ComptimeListIterator where T {
 }
 
 comptime impl ComptimeClone for ComptimeListIterator<T> where T {
-    comptime fn clone(self) -> Self {
+    pure comptime fn clone(self) -> Self {
         ComptimeListIterator<T> { items: self.items, index: self.index }
     }
 }

@@ -49,7 +49,7 @@ impl Allocator for CursorAllocator {
         let next = aligned.wrapping_add(size);
         return error AllocErr.OutOfMemory while next < aligned or next > self.end.*;
         self.pos.* = next;
-        RawBlock.from_raw_parts(aligned, layout)
+        unsafe { RawBlock.from_raw_parts(aligned, layout) }
     }
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {

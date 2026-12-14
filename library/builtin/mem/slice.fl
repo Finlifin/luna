@@ -1215,10 +1215,13 @@ impl ListPatternView for Slice<T> where T :- Copy {
     }
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+        if index >= self.raw_len.* {
+            control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
+        }
         unsafe { raw_read(T, slot_address(T, self.raw_addr.*, index)) }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &self.* Slice<T> {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if start >= len {

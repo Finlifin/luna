@@ -369,7 +369,8 @@ impl UnitExecutor for FcuElabExecutor {
     }
 
     fn normalize_term(&self, pt: &mut PerThread<'_>, term: TermId) -> TermId {
-        crate::sigs::normalize_deferred_error_result(self, pt, term)
+        let ne = crate::sigs::normalize_assoc_field_type(self, pt, term);
+        crate::sigs::normalize_deferred_error_result(self, pt, ne)
     }
 
     fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
@@ -3103,8 +3104,40 @@ impl FcuElabExecutor {
         decl: DeclId,
         body: &BodyIr,
     ) -> fcu::FnSummaryId {
+        ensure_body_protocol_impl_headers(pt, self, body);
         let provider = ElabVerifyProvider { exec: self };
         fcu_verify::verify_specialized_body_summary(pt, decl, body.as_ref(), &provider)
+    }
+}
+
+/// Ensure `Copy`/`Linear`/`Drop`/`OptionCase` (and their `where` constraint traits) have
+/// published `ImplHeaderData` for all nominal types appearing in `body` so `fcu_verify` and
+/// `fcu_iir` always evaluate conditional impls against their true `hdr.clauses`.
+fn ensure_body_protocol_impl_headers(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    body: &BodyIr,
+) {
+    let mut seen = rustc_hash::FxHashSet::<TermId>::default();
+    for local in &body.locals {
+        if seen.insert(local.ty.core) {
+            pt.ensure_protocol_impl_headers_for_term(local.ty.core, exec);
+        }
+    }
+    for e_idx in 0..body.ops.len() {
+        let ty = body.tys.get(body_ir::ExprId(e_idx as u32)).core;
+        if seen.insert(ty)
+            && matches!(
+                pt.fcu.pool.view(ty),
+                semantic_pool::TermData::Nominal { .. }
+                    | semantic_pool::TermData::Pointer(_)
+                    | semantic_pool::TermData::Optional(_)
+                    | semantic_pool::TermData::Tuple(_)
+                    | semantic_pool::TermData::ErrorResult { .. }
+            )
+        {
+            pt.ensure_protocol_impl_headers_for_term(ty, exec);
+        }
     }
 }
 
@@ -3202,7 +3235,11 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
             }
             VerifyKey::DropGlue(_) => return Ok(None),
         };
-        Ok(pt.fcu.body_store.get(handle))
+        let body_opt = pt.fcu.body_store.get(handle);
+        if let Some(body) = &body_opt {
+            ensure_body_protocol_impl_headers(pt, self.exec, body);
+        }
+        Ok(body_opt)
     }
 
     fn body_handle(&self, fcu: &Fcu, key: VerifyKey) -> Option<BodyIrHandle> {

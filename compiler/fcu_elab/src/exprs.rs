@@ -20290,7 +20290,18 @@ fn commit_assign_place(
             target_ty,
         } => {
             check_local_mutable(elab, root, &root_name, lhs_span)?;
-            elab.mark_local_written(root);
+            if elab
+                .captures
+                .iter()
+                .any(|c| root.index() < c.outer_local_cutoff)
+            {
+                // Mutating an outer local from inside a closure body aliases that local across
+                // calls to the closure, so mark it `ADDRESS_TAKEN` to invalidate occurrence
+                // refinements whenever the closure (or any runtime call) is invoked.
+                elab.mark_local_address_taken(root);
+            } else {
+                elab.mark_local_written(root);
+            }
             if fields.is_empty() {
                 if !elab.undo.in_speculative_probe() {
                     elab.uninit_locals.remove(&root);
@@ -20335,7 +20346,18 @@ fn commit_assign_place(
             elem_ty,
         } => {
             check_local_mutable(elab, root, &root_name, lhs_span)?;
-            elab.mark_local_written(root);
+            if elab
+                .captures
+                .iter()
+                .any(|c| root.index() < c.outer_local_cutoff)
+            {
+                // Mutating an outer local from inside a closure body aliases that local across
+                // calls to the closure, so mark it `ADDRESS_TAKEN` to invalidate occurrence
+                // refinements whenever the closure (or any runtime call) is invoked.
+                elab.mark_local_address_taken(root);
+            } else {
+                elab.mark_local_written(root);
+            }
             let (coerced_rhs, _) =
                 coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, Some(elem_ty), range);
             let e = elab.body.emit_bit_assign(

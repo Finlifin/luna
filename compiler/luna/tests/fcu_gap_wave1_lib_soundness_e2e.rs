@@ -228,8 +228,8 @@ fn require_sync(v: *T) where T :- Sync {
 pub fn main() -> i32 {
     var backing = Array<u64, 32>.from_repeat(0u64);
     let layout = Layout.new(256, 8).unwrap();
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };
+    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };
     require_sync(fba.ref);
     0
 }
@@ -511,7 +511,7 @@ use builtin.mem.{Slice, SliceBounds};
 pub fn main() -> i32 {
     var arr = [10i32, 20i32, 30i32, 40i32];
     let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };
-    let sub = sl.space_apply(SliceBounds { start: 1usize, end: 3usize });
+    let sub = sl.space_apply(SliceBounds.new(1usize, 3usize));
     if sub.len() != 2usize {
         return 1;
     }
@@ -536,7 +536,7 @@ use builtin.mem.{Slice, SliceBounds};
 pub fn main() -> i32 {
     var arr = [10i32, 20i32, 30i32, 40i32];
     let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };
-    let sub = sl.space_apply(SliceBounds { start: 1usize, end: 10usize });
+    let sub = sl.space_apply(SliceBounds.new(1usize, 10usize));
     sub.len().as(i32)
 }
 "#;
@@ -555,7 +555,7 @@ use builtin.mem.{Slice, SliceBounds};
 pub fn main() -> i32 {
     var arr = [10i32, 20i32, 30i32, 40i32];
     let sl = unsafe { Slice<i32>.from_raw_parts(builtin.mem.ptr_addr(arr.ref), 4usize) };
-    let sub = sl.space_apply(SliceBounds { start: 3usize, end: 1usize });
+    let sub = sl.space_apply(SliceBounds.new(3usize, 1usize));
     sub.len().as(i32)
 }
 "#;
@@ -682,8 +682,8 @@ use std.string.String;
 pub fn main() -> i32 {
     var backing = Array<u64, 16>.from_repeat(0u64);
     let layout = Layout.new(128, 8).unwrap();
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };
+    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };
     let s: String<.A = FixedBufferAllocator, .allocator = fba.ref> =
         fmt.format<.A = FixedBufferAllocator, .allocator = fba.ref>("x={}", 1u32);
     let _ = s;
@@ -730,8 +730,8 @@ pub fn main() -> i32 {
     -- Custom allocator: retains `!AllocErr`, succeeds in budget and surfaces OutOfMemory when exhausted.
     var backing = Array<u64, 32>.from_repeat(0u64);
     let layout = Layout.new(256, 8).unwrap();
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };
+    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };
     var cs = fmt.format<.A = FixedBufferAllocator, .allocator = fba.ref>("ok={}", 7u32)! {
         _ => return 4,
     };
@@ -745,8 +745,8 @@ pub fn main() -> i32 {
     -- Tiny custom buffer triggers recoverable AllocErr.OutOfMemory.
     var tiny_buf = Array<u8, 4>.from_repeat(0u8);
     let tiny_layout = Layout.new(4, 1).unwrap();
-    let tiny_block = RawBlock.from_raw_parts(unsafe { tiny_buf.as_ptr().addr() }, tiny_layout);
-    var tiny_fba = FixedBufferAllocator.from_raw_block(tiny_block);
+    let tiny_block = unsafe { RawBlock.from_raw_parts(tiny_buf.as_ptr().addr(), tiny_layout) };
+    var tiny_fba = unsafe { FixedBufferAllocator.from_raw_block(tiny_block) };
     let oom_res = fmt.format<.A = FixedBufferAllocator, .allocator = tiny_fba.ref>(
         "this string definitely exceeds four bytes {}",
         123456u32,

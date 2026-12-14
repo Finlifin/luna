@@ -1333,6 +1333,10 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
     }
 
     fn has_option_case_impl(&mut self, ty: TermId) -> bool {
+        if let Some(opt_tr) = self.pt.fcu.protocols.option_case_trait {
+            self.pt
+                .ensure_trait_impl_headers_for_term(opt_tr, ty, self.exec);
+        }
         self.pt.fcu.has_option_case_impl(ty)
     }
 
@@ -1348,14 +1352,12 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
         let Some(drop_tr) = self.pt.fcu.protocols.drop_trait else {
             return Ok(Some(false));
         };
-        let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) else {
+        let TermData::Nominal { .. } = self.pt.fcu.pool.view(ty) else {
             return Ok(Some(false));
         };
-        let bucket = self
-            .pt
-            .ensure_impl_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl), self.exec)
-            .unwrap_or_default();
-        Ok(Some(!bucket.is_empty()))
+        self.pt
+            .ensure_trait_impl_headers_for_term(drop_tr, ty, self.exec);
+        Ok(Some(self.pt.fcu.type_satisfies_trait_impl(drop_tr, ty)))
     }
 
     fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {

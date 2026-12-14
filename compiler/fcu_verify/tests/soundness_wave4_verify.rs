@@ -192,7 +192,7 @@ fn alloc_trait(fcu: &Fcu, name: &str) -> DeclId {
     )
 }
 
-fn register_trait_impl(fcu: &Fcu, trait_decl: DeclId, target_decl: DeclId, _target_ty: TermId) {
+fn register_trait_impl(fcu: &Fcu, trait_decl: DeclId, target_decl: DeclId, target_ty: TermId) {
     let imp_decl = alloc_decl(
         fcu,
         DeclKind::Impl,
@@ -200,6 +200,19 @@ fn register_trait_impl(fcu: &Fcu, trait_decl: DeclId, target_decl: DeclId, _targ
         "impl",
         ContractBoundary::Public,
         DeclFlags::IS_PUBLIC,
+    );
+    fcu.decls.impls.publish(
+        imp_decl.0,
+        fcu::ImplHeaderData {
+            trait_decl,
+            subject: target_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: fcu::ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
     );
     fcu.impl_index.publish_bucket(
         trait_decl,
