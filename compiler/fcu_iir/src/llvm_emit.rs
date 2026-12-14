@@ -70,6 +70,10 @@ pub enum LlvmTypeDesc {
         elem: LlvmTypeId,
         len: u64,
     },
+    Vector {
+        elem: LlvmTypeId,
+        len: u32,
+    },
     FnPtr,
 }
 
@@ -710,6 +714,10 @@ pub enum PhysicalLlvmType {
         elem: Box<PhysicalLlvmType>,
         len: u64,
     },
+    Vector {
+        elem: Box<PhysicalLlvmType>,
+        len: u32,
+    },
 }
 
 /// Unwrap transparent value-preserving semantic wrappers (`Computation`, `Lift`,
@@ -731,21 +739,43 @@ pub fn unwrap_value_term(fcu: &Fcu, mut term: TermId) -> TermId {
 
 #[inline]
 pub fn is_unsigned_term(fcu: &Fcu, term: TermId) -> bool {
-    matches!(
-        fcu.pool.view(unwrap_value_term(fcu, term)),
+    match fcu.pool.view(unwrap_value_term(fcu, term)) {
         TermData::Primitive(
             Primitive::Bool
-                | Primitive::Char
-                | Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::U128
-                | Primitive::SizedInt { signed: false, .. }
-                | Primitive::Usize
-                | Primitive::BitVec(_)
-        )
-    )
+            | Primitive::Char
+            | Primitive::U8
+            | Primitive::U16
+            | Primitive::U32
+            | Primitive::U64
+            | Primitive::U128
+            | Primitive::SizedInt { signed: false, .. }
+            | Primitive::Usize
+            | Primitive::BitVec(_),
+        ) => true,
+        TermData::NormalForm { head, args, .. } => {
+            let is_simd = fcu
+                .decls
+                .meta(head)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "SimdStorage");
+            if is_simd && let Some(&elem) = args.first() {
+                is_unsigned_term(fcu, elem)
+            } else {
+                false
+            }
+        }
+        TermData::Nominal { decl, args, .. } => {
+            let is_simd = fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Simd");
+            if is_simd && let Some(&elem) = args.first() {
+                is_unsigned_term(fcu, elem)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -1305,6 +1335,24 @@ fn lower_term_with_subst(
                             fields: Vec::new(),
                             packed: false,
                         }),
+                    "SimdStorage" => {
+                        let elem = resolved_args
+                            .first()
+                            .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                            .unwrap_or(PhysicalLlvmType::Int(8));
+                        let len = resolved_args
+                            .get(1)
+                            .and_then(|st| match fcu.pool.view(st.term) {
+                                TermData::ValInt(bi) => bi.to_u64(),
+                                _ => None,
+                            })
+                            .unwrap_or(1)
+                            .max(1) as u32;
+                        PhysicalLlvmType::Vector {
+                            elem: Box::new(elem),
+                            len,
+                        }
+                    }
                     _ => PhysicalLlvmType::Struct {
                         fields: Vec::new(),
                         packed: false,
@@ -1567,6 +1615,20 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
             let (es, ea) = physical_type_size_align(elem, ptr_bits);
             let stride = if ea > 0 { es.div_ceil(ea) * ea } else { es };
             (stride.saturating_mul(*len), ea.max(1))
+        }
+        PhysicalLlvmType::Vector { elem, len } => {
+            let (es, ea) = physical_type_size_align(elem, ptr_bits);
+            let total = es.saturating_mul(*len as u64);
+            let align = if total == 0 {
+                ea.max(1)
+            } else {
+                total
+                    .checked_next_power_of_two()
+                    .unwrap_or(64)
+                    .clamp(ea.max(1), 64)
+            };
+            let size = total.div_ceil(align) * align;
+            (size, align)
         }
         PhysicalLlvmType::Struct { fields, packed } => {
             if fields.is_empty() {
@@ -3888,6 +3950,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             PhysicalLlvmType::Array { elem, len } => {
                 let eid = self.intern_physical_type(elem);
                 LlvmTypeDesc::Array {
+                    elem: eid,
+                    len: *len,
+                }
+            }
+            PhysicalLlvmType::Vector { elem, len } => {
+                let eid = self.intern_physical_type(elem);
+                LlvmTypeDesc::Vector {
                     elem: eid,
                     len: *len,
                 }

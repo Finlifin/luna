@@ -45,6 +45,7 @@ pub trait PtcQueryWorld: PtcWorld {
                     | NormalFormRole::Array
                     | NormalFormRole::MaybeUninitStorage
                     | NormalFormRole::ManuallyDropStorage
+                    | NormalFormRole::SimdVector
             )
         )
     }
@@ -182,6 +183,7 @@ impl<'fcu> FcuPtcWorld<'fcu> {
                 | NormalFormRole::Array
                 | NormalFormRole::MaybeUninitStorage
                 | NormalFormRole::ManuallyDropStorage
+                | NormalFormRole::SimdVector
         ) {
             self.injective_normal_forms.insert(decl);
         }
@@ -461,6 +463,7 @@ impl PtcQueryWorld for FcuPtcWorld<'_> {
                     | NormalFormRole::Array
                     | NormalFormRole::MaybeUninitStorage
                     | NormalFormRole::ManuallyDropStorage
+                    | NormalFormRole::SimdVector
             )
         )
     }

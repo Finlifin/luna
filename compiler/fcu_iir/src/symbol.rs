@@ -141,6 +141,7 @@ fn layout(ty: &Phys) -> Digest {
             &fields.iter().map(layout).collect::<Vec<_>>(),
         ),
         Phys::Array { elem, len } => node("array", &[atom(len.to_string()), layout(elem)]),
+        Phys::Vector { elem, len } => node("vec", &[atom(len.to_string()), layout(elem)]),
     }
 }
 

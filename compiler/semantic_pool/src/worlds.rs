@@ -82,7 +82,8 @@ pub enum NormalFormRole {
     Array = 2,
     MaybeUninitStorage = 3,
     ManuallyDropStorage = 4,
-    Other = 5,
+    SimdVector = 5,
+    Other = 6,
 }
 
 /// Struct packing mode (`attrs.packed.byte` / `attrs.packed.bit`).

@@ -321,6 +321,7 @@ fn eval_has_field<W: PtcQueryWorld + ?Sized>(
                     | NormalFormRole::Array
                     | NormalFormRole::MaybeUninitStorage
                     | NormalFormRole::ManuallyDropStorage
+                    | NormalFormRole::SimdVector
             )
         ) =>
         {
@@ -396,9 +397,7 @@ pub fn eval_not_sized<W: PtcQueryWorld + ?Sized>(
         }
         TermData::UnsafeFunction(inner)
         | TermData::PureFunction(inner)
-        | TermData::AbiFunction { inner, .. } => {
-            eval_not_sized(world, inner, depth + 1)
-        }
+        | TermData::AbiFunction { inner, .. } => eval_not_sized(world, inner, depth + 1),
         TermData::Pointer(_) | TermData::TraitObject { .. } => NotSizedEval::Known(false),
         TermData::Optional(inner) => eval_not_sized(world, inner, depth + 1),
         TermData::ErrorResult { result, .. } | TermData::Computation { result, .. } => {
@@ -436,7 +435,8 @@ pub fn eval_not_sized<W: PtcQueryWorld + ?Sized>(
             Some(
                 NormalFormRole::Array
                 | NormalFormRole::MaybeUninitStorage
-                | NormalFormRole::ManuallyDropStorage,
+                | NormalFormRole::ManuallyDropStorage
+                | NormalFormRole::SimdVector,
             ) => {
                 if let Some(&elem) = args.first() {
                     eval_not_sized(world, elem, depth + 1)

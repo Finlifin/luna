@@ -1301,6 +1301,9 @@ fn prepare_fcu_session_once(
                 decl_id,
                 semantic_pool::NormalFormRole::ManuallyDropStorage,
             ),
+            "SimdStorage" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::SimdVector)
+            }
             _ => {}
         }
     }
@@ -3975,7 +3978,7 @@ fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                 .unwrap_or("");
             let arg_vec: Vec<TermId> = args.into_iter().collect();
             match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" => false,
+                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
                 "Array" => {
                     let len = arg_vec
                         .get(1)

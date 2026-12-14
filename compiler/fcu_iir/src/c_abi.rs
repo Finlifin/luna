@@ -151,12 +151,35 @@ fn flatten_physical_type(
             let mut unaligned = false;
             if *len <= 32 {
                 for i in 0..*len {
-                    let (_, _, u) =
-                        flatten_physical_type(elem, base_offset + i * elem_stride, out);
+                    let (_, _, u) = flatten_physical_type(elem, base_offset + i * elem_stride, out);
                     unaligned |= u;
                 }
             }
             (elem_stride * len, elem_al.max(1), unaligned)
+        }
+        PhysicalLlvmType::Vector { elem, len } => {
+            let (elem_sz, elem_al) = physical_type_size_align(elem, 64);
+            let total = elem_sz.saturating_mul(*len as u64);
+            let align = if total == 0 {
+                elem_al.max(1)
+            } else {
+                total
+                    .checked_next_power_of_two()
+                    .unwrap_or(64)
+                    .clamp(elem_al.max(1), 64)
+            };
+            let size = align_up(total, align);
+            if total <= 16 {
+                let n8 = total.div_ceil(8);
+                for i in 0..n8 {
+                    out.push(LeafAtom {
+                        offset: base_offset + i * 8,
+                        size: 8.min(total - i * 8),
+                        class: EightbyteClass::Sse,
+                    });
+                }
+            }
+            (size, align, base_offset % align != 0)
         }
         PhysicalLlvmType::Struct { fields, packed } => {
             let mut offset = 0u64;
