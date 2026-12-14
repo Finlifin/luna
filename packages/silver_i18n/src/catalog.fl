@@ -58,18 +58,8 @@ impl FormatArg {
     pub fn write_into(self, out: *String) -> !I18nErr void {
         self match {
             .text(s) => push_text(out, s)!,
-            .int(
-                v,
-            ) =>
-                std.fmt.format_into(out, "{}", v)! {
-                    _ => return error I18nErr.OutOfMemory,
-                },
-            .uint(
-                v,
-            ) =>
-                std.fmt.format_into(out, "{}", v)! {
-                    _ => return error I18nErr.OutOfMemory,
-                },
+            .int(v) => std.fmt.format_into(out, "{}", v),
+            .uint(v) => std.fmt.format_into(out, "{}", v),
         }
     }
 

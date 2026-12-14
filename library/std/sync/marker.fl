@@ -13,6 +13,7 @@ use mem.allocator.{AllocErr, Allocator, RawBlock, SystemAllocator}
 use mem.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem.boxed.Box;
 use mem.layout.Layout;
+use process.command.{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio}
 use process.process.ExitCode;
 use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
 use string.string.{String, Utf8Err}
@@ -162,6 +163,38 @@ impl Sync for Duration {}
 
 impl Send for ExitCode {}
 impl Sync for ExitCode {}
+
+impl Send for ExitStatus {}
+impl Sync for ExitStatus {}
+
+impl Send for Stdio {}
+impl Sync for Stdio {}
+
+impl Send for ChildStdin {}
+impl Send for ChildStdout {}
+impl Send for ChildStderr {}
+impl Send for Child {}
+
+impl Send for Output<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Sync for Output<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Send for Command<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
 
 impl Send for CallerLocation {}
 impl Sync for CallerLocation {}

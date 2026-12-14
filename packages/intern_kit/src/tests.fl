@@ -229,15 +229,17 @@ test synchronized_names {
 }
 
 fn concurrent_writes(pool: *ConcurrentInterner<usize>) -> Idx<usize> {
-    let worker = thread
-        .spawn(
+    -- SAFETY: `ConcurrentInterner` is internally synchronized and `worker.join()` completes before return.
+    let worker = unsafe {
+        thread.spawn_unchecked(
             || -> Idx<usize> {
                 for i in 0usize..256usize {
                     let _ = pool.intern(i);
                 }
                 pool.intern(23usize)
             },
-        )! {
+        )
+    }! {
         _ => std.process.abort(),
     }
     for i in 0usize..256usize {
@@ -293,7 +295,8 @@ test frozen_name_lookup_from_worker {
     let name = pool.intern("query");
     let frozen = pool.freeze();
     let terms = frozen.ref;
-    let worker = thread.spawn(|| -> Idx<str> { terms.lookup("query").unwrap() })! {
+    -- SAFETY: `frozen` is read-only and outlives the joined worker thread.
+    let worker = unsafe { thread.spawn_unchecked(|| -> Idx<str> { terms.lookup("query").unwrap() }) }! {
         _ => std.process.abort(),
     }
     let id = worker.join()! {

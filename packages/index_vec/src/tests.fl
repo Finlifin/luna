@@ -175,7 +175,7 @@ test projected_iteration {
 
 test worker_returns_typed_index {
     let range = IndexRange<Nodes>.new(42usize, 66usize).unwrap();
-    let handle = thread.spawn(|| -> Idx<Nodes> { range.at(1usize).unwrap() })! {
+    let handle = thread.spawn_with(range, |r: IndexRange<Nodes>| -> Idx<Nodes> { r.at(1usize).unwrap() })! {
         _ => std.process.abort(),
     }
     let id = handle.join()! {

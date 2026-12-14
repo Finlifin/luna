@@ -1,6 +1,6 @@
 # 程序效应 runtime (`std.runtime`)
 
-已实现公开模块树（实现位于 `runtime_impl/`，经 `std.lib` 导出为 `std.runtime`）：
+已实现公开模块树（实现位于 [`runtime/`](mod.fl)，经 `std.lib` 导出为 `std.runtime`）：
 
 - `TypedContinuation<Y, B>`：基于 `builtin.Continuation` 的仿射 `Once` 类型化包装（禁止 `Copy`/`Clone`/`Send`/`Sync`）。
 - 栈池协议（`OQ-08-03` 地址稳定池化栈）：`StackPoolErr`、`StackSlot`（`Once`）、`StackPool` trait、`BoundedStackPool<slot_bytes, .A, .allocator>`（连续大页 Slab 分级固定槽池，已通过 Zero-TLS `.use(pool)` 验证 100 万并发协程 VMA `< 128`）与 `GuardedStackPool<.A, .allocator>`。

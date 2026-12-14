@@ -5,7 +5,7 @@ use fast_num.write_num_ptr;
 use luts.ESC_CHAR_LUT;
 use simd;
 use simd_json;
-use std.asm.X86;
+use std.simd.{Mask, Simd, u8x16, u8x32, u8x64}
 use std.mem.{
     AllocErr,
     Allocator,
@@ -338,116 +338,45 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
     dp.padding_add(1).byte_diff(dst)
 }
 
+^inline_always
+pure fn escape_mask(v: Simd<u8, N>) -> Mask<N> where N: usize {
+    v.lt(Simd<u8, N>.splat(0x20u8))
+        .bit_or(v.eq(Simd<u8, N>.splat(0x22u8)))
+        .bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8)))
+}
+
 {-
     Writes `"` + escaped `src[0..len]` + `"` directly into `dst` (for `len < 64`)
-    using zero-overread overlapping head+tail AVX2 32B / SSE2 16B / SWAR 8B/4B
+    using zero-overread overlapping head+tail portable SIMD (32B / 16B) / SWAR (8B/4B)
     store-then-check with zero loops on clean strings.
     Caller MUST ensure `dst` has `len * 6 + 16` spare bytes.
 -}
 pub unsafe fn write_quoted_escaped_short_unchecked(dst: *u8, src: *u8, len: usize) -> usize {
     if len >= 16 {
         if len >= 32 {
-            inline when {
-                simd.x86.has_avx2() => {
-                    let tail_off = len.wrapping_sub(32);
-                    let v0 = X86.avx2.loadu_256'intrinsic(src.addr()).as(Array<u8, 32>);
-                    let v1 = X86.avx2.loadu_256'intrinsic(src.padding_add(tail_off).addr()).as(Array<u8, 32>);
-                    dst.* = 34;
-                    X86.avx2.storeu_256'intrinsic(dst.padding_add(1).addr(), v0);
-                    X86.avx2.storeu_256'intrinsic(dst.padding_add(1usize.wrapping_add(tail_off)).addr(), v1);
-                    let v_ctrl = X86.avx2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 32>);
-                    let v_quote = X86.avx2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 32>);
-                    let v_bslash = X86.avx2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 32>);
-                    let b0 =
-                        X86
-                            .avx2
-                            .vpor'intrinsic(
-                                X86
-                                    .avx2
-                                    .vpor'intrinsic(
-                                        X86.avx2.vpcmpltu8'intrinsic(v0, v_ctrl).as(Array<u8, 32>),
-                                        X86.avx2.vpcmpeqb'intrinsic(v0, v_quote).as(Array<u8, 32>),
-                                    )
-                                    .as(Array<u8, 32>),
-                                X86.avx2.vpcmpeqb'intrinsic(v0, v_bslash).as(Array<u8, 32>),
-                            )
-                            .as(Array<u8, 32>);
-                    let b1 =
-                        X86
-                            .avx2
-                            .vpor'intrinsic(
-                                X86
-                                    .avx2
-                                    .vpor'intrinsic(
-                                        X86.avx2.vpcmpltu8'intrinsic(v1, v_ctrl).as(Array<u8, 32>),
-                                        X86.avx2.vpcmpeqb'intrinsic(v1, v_quote).as(Array<u8, 32>),
-                                    )
-                                    .as(Array<u8, 32>),
-                                X86.avx2.vpcmpeqb'intrinsic(v1, v_bslash).as(Array<u8, 32>),
-                            )
-                            .as(Array<u8, 32>);
-                    let m = X86.avx2.vpmovmskb'intrinsic(X86.avx2.vpor'intrinsic(b0, b1).as(Array<u8, 32>)).as(u32);
-                    if m == 0 {
-                        dst.padding_add(1usize.wrapping_add(len)).* = 34;
-                        return len.wrapping_add(2);
-                    }
-                    return write_quoted_escaped_scalar_slow(dst, src, len);
-                },
-                else => {
-                    return write_quoted_escaped_scalar_slow(dst, src, len);
-                },
+            let tail_off = len.wrapping_sub(32);
+            let v0 = u8x32.load_unaligned_addr(src.addr());
+            let v1 = u8x32.load_unaligned_addr(src.padding_add(tail_off).addr());
+            dst.* = 34;
+            v0.store_unaligned_addr(dst.padding_add(1).addr());
+            v1.store_unaligned_addr(dst.padding_add(1usize.wrapping_add(tail_off)).addr());
+            if escape_mask(v0).bit_or(escape_mask(v1)).none() {
+                dst.padding_add(1usize.wrapping_add(len)).* = 34;
+                return len.wrapping_add(2);
             }
+            return write_quoted_escaped_scalar_slow(dst, src, len);
         }
-        inline when {
-            simd.x86.has_sse2() => {
-                let tail_off = len.wrapping_sub(16);
-                let v0 = X86.sse2.loadu_128'intrinsic(src.addr()).as(Array<u8, 16>);
-                let v1 = X86.sse2.loadu_128'intrinsic(src.padding_add(tail_off).addr()).as(Array<u8, 16>);
-                dst.* = 34;
-                X86.sse2.storeu_128'intrinsic(dst.padding_add(1).addr(), v0);
-                X86.sse2.storeu_128'intrinsic(dst.padding_add(1usize.wrapping_add(tail_off)).addr(), v1);
-                let v_ctrl = X86.sse2.splat_epi8'intrinsic(0x20u8).as(Array<u8, 16>);
-                let v_quote = X86.sse2.splat_epi8'intrinsic(0x22u8).as(Array<u8, 16>);
-                let v_bslash = X86.sse2.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 16>);
-                let b0 =
-                    X86
-                        .sse2
-                        .por'intrinsic(
-                            X86
-                                .sse2
-                                .por'intrinsic(
-                                    X86.sse2.pcmpltu8'intrinsic(v0, v_ctrl).as(Array<u8, 16>),
-                                    X86.sse2.pcmpeqb'intrinsic(v0, v_quote).as(Array<u8, 16>),
-                                )
-                                .as(Array<u8, 16>),
-                            X86.sse2.pcmpeqb'intrinsic(v0, v_bslash).as(Array<u8, 16>),
-                        )
-                        .as(Array<u8, 16>);
-                let b1 =
-                    X86
-                        .sse2
-                        .por'intrinsic(
-                            X86
-                                .sse2
-                                .por'intrinsic(
-                                    X86.sse2.pcmpltu8'intrinsic(v1, v_ctrl).as(Array<u8, 16>),
-                                    X86.sse2.pcmpeqb'intrinsic(v1, v_quote).as(Array<u8, 16>),
-                                )
-                                .as(Array<u8, 16>),
-                            X86.sse2.pcmpeqb'intrinsic(v1, v_bslash).as(Array<u8, 16>),
-                        )
-                        .as(Array<u8, 16>);
-                let m = X86.sse2.pmovmskb'intrinsic(X86.sse2.por'intrinsic(b0, b1).as(Array<u8, 16>)).as(u32);
-                if m == 0 {
-                    dst.padding_add(1usize.wrapping_add(len)).* = 34;
-                    return len.wrapping_add(2);
-                }
-                return write_quoted_escaped_scalar_slow(dst, src, len);
-            },
-            else => {
-                return write_quoted_escaped_scalar_slow(dst, src, len);
-            },
+        let tail_off = len.wrapping_sub(16);
+        let v0 = u8x16.load_unaligned_addr(src.addr());
+        let v1 = u8x16.load_unaligned_addr(src.padding_add(tail_off).addr());
+        dst.* = 34;
+        v0.store_unaligned_addr(dst.padding_add(1).addr());
+        v1.store_unaligned_addr(dst.padding_add(1usize.wrapping_add(tail_off)).addr());
+        if escape_mask(v0).bit_or(escape_mask(v1)).none() {
+            dst.padding_add(1usize.wrapping_add(len)).* = 34;
+            return len.wrapping_add(2);
         }
+        return write_quoted_escaped_scalar_slow(dst, src, len);
     }
     if len >= 8 {
         let tail_off = len.wrapping_sub(8);
@@ -762,17 +691,10 @@ impl JsonRawSink {
             let cur = self.cur.*;
             let spare = self.end.*.byte_diff(cur);
             if spare >= 66 and (src.addr()'bitvec and 4095usize'bitvec).as(usize) <= 4032 {
-                let v = X86.avx512.loadu_512'intrinsic(src.addr()).as(Array<u8, 64>);
+                let v = u8x64.load_unaligned_addr(src.addr());
                 cur.* = 34;
-                X86.avx512.storeu_512'intrinsic(cur.padding_add(1).addr(), v);
-                let v_ctrl = X86.avx512.splat_epi8'intrinsic(0x20u8).as(Array<u8, 64>);
-                let v_quote = X86.avx512.splat_epi8'intrinsic(0x22u8).as(Array<u8, 64>);
-                let v_bslash = X86.avx512.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 64>);
-                let m =
-                    (X86.avx512.vpcmpeqb_mask'intrinsic(v, v_quote).as(u64)'bitvec
-                        or X86.avx512.vpcmpeqb_mask'intrinsic(v, v_bslash).as(u64)'bitvec
-                        or X86.avx512.vpcmpltu8_mask'intrinsic(v, v_ctrl).as(u64)'bitvec)
-                        .as(u64);
+                v.store_unaligned_addr(cur.padding_add(1).addr());
+                let m = escape_mask(v).to_bitmask();
                 let mask = 1u64.wrapping_shl(len.as(u64)'bitvec[0..32].as(u32)).wrapping_sub(1);
                 let active = (m'bitvec and mask'bitvec).as(u64);
                 if active == 0 {

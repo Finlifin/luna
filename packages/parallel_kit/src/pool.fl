@@ -47,14 +47,18 @@ where
         -- worker before freeing the scheduler, including after spawn failure.
         for worker in 0usize..workers {
             let channel = pool.shared.as_ptr();
+            -- SAFETY: `channel` points into `Box<Shared<T>>` at a stable heap address and
+            -- `ThreadPool.drop` joins every started worker before releasing `shared`.
             let handle =
-                ThreadBuilder<.A = A, .allocator = alloc>
-                    .new()
-                    .spawn(
-                        || {
-                            channel.serve(worker);
-                        },
-                    )!;
+                unsafe {
+                    ThreadBuilder<.A = A, .allocator = alloc>
+                        .new()
+                        .spawn_unchecked(
+                            || {
+                                channel.serve(worker);
+                            },
+                        )
+                }!;
             pool.threads.try_push(handle)!;
         }
         pool

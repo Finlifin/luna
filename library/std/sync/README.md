@@ -1,6 +1,6 @@
 # 同步 (`std.sync`)
 
-已实现公开模块树（实现位于 `sync_impl/`，经 `std.lib` 导出为 `std.sync`）：
+已实现公开模块树（实现位于 [`sync/`](mod.fl)，经 `std.lib` 导出为 `std.sync`）：
 
 - `std.sync.{Send, Sync}`：线程安全标记 trait，已为原语类型与 `std` 核心/集合/并发类型提供显式实现（`builtin.Continuation`、`TypedContinuation`、`MutexGuard`、`RwLock*Guard` 等显式不实现 `Send`/`Sync`）。
 - `std.sync.atomics`（同时直接重导出至 `std.sync.*`；注：`atomic` 为词法关键字）：`AtomicOrdering`（含内存序合法性校验与 `0..4` LLVM 标签映射）、`CompareExchangeErr<T>`、`AtomicScalar`、`Atomic<T>`、`AtomicPtr<T>`、`fence`、`compiler_fence`，以及 `AtomicBool`/`AtomicI8`..`AtomicUsize` 别名。

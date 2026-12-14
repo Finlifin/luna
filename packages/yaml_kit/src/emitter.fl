@@ -319,7 +319,7 @@ where
     }
 }
 
-impl YamlDoc<.A = A, .allocator = alloc>
+impl:yaml_doc_emit YamlDoc<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -368,7 +368,7 @@ impl HandleError<SerializeErr, void> for IgnoreSerializeErrAdaptor {
 
 const ignore_serialize_err: IgnoreSerializeErrAdaptor = IgnoreSerializeErrAdaptor {}
 
-impl Display for YamlDoc<.A = A, .allocator = alloc>
+impl:yaml_doc_display Display for YamlDoc<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,

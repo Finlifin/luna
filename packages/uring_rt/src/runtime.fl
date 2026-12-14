@@ -9,7 +9,7 @@ use builtin.mem.{align_of, ptr_addr, raw_ptr, raw_read, raw_write, size_of}
 use builtin.{AsyncRuntime, AsyncRuntimeOps, Slice}
 use reactor.{CoreWakeHandle, IoBackendKind, IoOpKind, IoReactor, IoWaitGuard, IoWaitNode}
 use std.io.IoSlice;
-use std.mem.{Allocator, Layout, RawBlock, SystemAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, is_default_allocator}
 use std.os.linux;
 use std.prelude.*;
 use sys.{LinuxErrno, UringErr}
@@ -20,15 +20,17 @@ pub effect enum UringContextOps {
 }
 
 -- ── Low-Level Reactor Box Allocation & Poller Callback ───────────────────────
-fn alloc_reactor_box(ring_entries: u32, force_epoll: bool) -> !UringErr usize {
+fn try_alloc_reactor_box(ring_entries: u32, force_epoll: bool) -> ![AllocErr, UringErr] usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     let r = IoReactor.new(ring_entries, force_epoll)!;
-    let layout = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) match {
-        l? => l,
-        null => builtin.control.runtime_abort(),
+    let layout? = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) else {
+        return error AllocErr.InvalidLayout;
     }
-    let block = SystemAllocator.default.allocate(layout)! {
-        _ => builtin.control.runtime_abort(),
-    }
+    let block = alloc.allocate(layout)!;
     let addr = block.address();
     unsafe {
         raw_write(addr, r);
@@ -36,17 +38,19 @@ fn alloc_reactor_box(ring_entries: u32, force_epoll: bool) -> !UringErr usize {
     addr
 }
 
-fn free_reactor_box(addr: usize) {
+fn free_reactor_box(addr: usize)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     if addr == 0 {
         return;
     }
     let _ = unsafe { raw_read(IoReactor, addr) }
-    let layout = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) match {
-        l? => l,
-        null => return,
-    }
+    let layout? = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) else { return; }
     unsafe {
-        SystemAllocator.default.deallocate(RawBlock.from_raw_parts(addr, layout));
+        alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
     }
 }
 
@@ -59,24 +63,57 @@ fn reactor_poll_callback(reactor_addr: usize, max_wait_ns: u64) -> bool {
 }
 
 -- ── UringRuntime (GuardedStackPool + IoReactor) ──────────────────────────────
-pub struct UringRuntime {
-    inner: LocalRuntime,
+pub struct UringRuntime
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inner: LocalRuntime<.A = A, .allocator = allocator>,
     reactor_addr: usize,
 }
 
-impl UringRuntime {
-    pub fn with_config(ring_entries: u32, force_epoll: bool) -> !UringErr Self {
-        let r_addr = alloc_reactor_box(ring_entries, force_epoll)!;
-        var rt = LocalRuntime.new();
+impl UringRuntime<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_with_config(ring_entries: u32, force_epoll: bool) -> ![AllocErr, UringErr] Self {
+        let r_addr = try_alloc_reactor_box<A, alloc>(ring_entries, force_epoll)!;
+        var rt = LocalRuntime<.A = A, .allocator = alloc>.try_new()! {
+            err => {
+                free_reactor_box<A, alloc>(r_addr);
+                return error err;
+            },
+        }
         rt.set_io_poller(r_addr, reactor_poll_callback);
-        UringRuntime { inner: rt, reactor_addr: r_addr }
+        UringRuntime<.A = A, .allocator = alloc> { inner: rt, reactor_addr: r_addr }
     }
 
-    pub fn new() -> !UringErr Self {
+    pub fn with_config(ring_entries: u32, force_epoll: bool) -> !DecideAllocErr(alloc) !UringErr Self {
+        inline if is_default_allocator(alloc) {
+            Self.try_with_config(ring_entries, force_epoll)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            Self.try_with_config(ring_entries, force_epoll)
+        }
+    }
+
+    pub fn try_new() -> ![AllocErr, UringErr] Self {
+        Self.try_with_config(256u32, false)
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) !UringErr Self {
         Self.with_config(256u32, false)
     }
 
-    pub fn new_epoll() -> !UringErr Self {
+    pub fn try_new_epoll() -> ![AllocErr, UringErr] Self {
+        Self.try_with_config(256u32, true)
+    }
+
+    pub fn new_epoll() -> !DecideAllocErr(alloc) !UringErr Self {
         Self.with_config(256u32, true)
     }
 
@@ -142,44 +179,93 @@ impl UringRuntime {
     }
 }
 
-impl AsyncRuntime for UringRuntime {
+impl AsyncRuntime for UringRuntime<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
     }
 }
 
-impl Drop for UringRuntime {
+impl Drop for UringRuntime<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn drop(*self) {
         self.inner.set_io_poller(0, reactor_poll_callback);
         let addr = self.reactor_addr.*;
         self.reactor_addr.* = 0;
-        free_reactor_box(addr);
+        free_reactor_box<A, alloc>(addr);
     }
 }
 
 -- ── UringBoundedRuntime<slot_bytes> (1M Concurrency Slab Pool + IoReactor) ───
-pub struct UringBoundedRuntime where slot_bytes: usize {
-    inner: BoundedRuntime<slot_bytes>,
+pub struct UringBoundedRuntime
+where
+    slot_bytes: usize,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inner: BoundedRuntime<slot_bytes, .A = A, .allocator = allocator>,
     reactor_addr: usize,
 }
 
-impl UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
-    pub fn with_config(ring_entries: u32, slots_per_slab: usize, force_epoll: bool) -> !UringErr Self {
-        let r_addr = alloc_reactor_box(ring_entries, force_epoll)!;
-        var rt = BoundedRuntime<slot_bytes>.with_slots_per_slab(slots_per_slab, false);
+impl UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
+where
+    slot_bytes: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_with_config(ring_entries: u32, slots_per_slab: usize, force_epoll: bool) -> ![AllocErr, UringErr] Self {
+        let r_addr = try_alloc_reactor_box<A, alloc>(ring_entries, force_epoll)!;
+        var rt = BoundedRuntime<slot_bytes, .A = A, .allocator = alloc>.try_with_slots_per_slab(slots_per_slab, false)! {
+            err => {
+                free_reactor_box<A, alloc>(r_addr);
+                return error err;
+            },
+        }
         rt.set_io_poller(r_addr, reactor_poll_callback);
-        UringBoundedRuntime<slot_bytes> { inner: rt, reactor_addr: r_addr }
+        UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc> { inner: rt, reactor_addr: r_addr }
+    }
+
+    pub fn with_config(ring_entries: u32, slots_per_slab: usize, force_epoll: bool) -> !DecideAllocErr(alloc) !UringErr Self {
+        inline if is_default_allocator(alloc) {
+            Self.try_with_config(ring_entries, slots_per_slab, force_epoll)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            Self.try_with_config(ring_entries, slots_per_slab, force_epoll)
+        }
     }
 
     const DEFAULT_BOUNDED_POOL_BYTES: usize = 16usize * 1024usize * 1024usize;
 
-    pub fn new() -> !UringErr Self {
+    pub fn try_new() -> ![AllocErr, UringErr] Self {
+        let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
+        Self.try_with_config(256u32, slots, false)
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) !UringErr Self {
         let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
         let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
         Self.with_config(256u32, slots, false)
     }
 
-    pub fn new_epoll() -> !UringErr Self {
+    pub fn try_new_epoll() -> ![AllocErr, UringErr] Self {
+        let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
+        let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
+        Self.try_with_config(256u32, slots, true)
+    }
+
+    pub fn new_epoll() -> !DecideAllocErr(alloc) !UringErr Self {
         let raw_slots = DEFAULT_BOUNDED_POOL_BYTES / slot_bytes;
         let slots = if raw_slots < 64usize { 64usize } else { raw_slots }
         Self.with_config(256u32, slots, true)
@@ -226,18 +312,30 @@ impl UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
     }
 }
 
-impl AsyncRuntime for UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
+impl AsyncRuntime for UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
+where
+    slot_bytes: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure {
         self.inner.block_on(body)
     }
 }
 
-impl Drop for UringBoundedRuntime<slot_bytes> where slot_bytes: usize {
+impl Drop for UringBoundedRuntime<slot_bytes, .A = A, .allocator = alloc>
+where
+    slot_bytes: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn drop(*self) {
         self.inner.set_io_poller(0, reactor_poll_callback);
         let addr = self.reactor_addr.*;
         self.reactor_addr.* = 0;
-        free_reactor_box(addr);
+        free_reactor_box<A, alloc>(addr);
     }
 }
 

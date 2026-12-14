@@ -21,7 +21,6 @@ pub enum NumParseErr {
 derive Clone, Copy, Eq for NumParseErr;
 
 use simd;
-use std.asm.X86;
 use std.prelude.*;
 
 {-
@@ -249,12 +248,12 @@ pure fn is_float_trigger(b: u8) -> bool {
 
 ^inline_always
 unsafe fn ctz64(x: u64) -> u64 {
-    inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(x).as(u64) } else { x.trailing_zeros().as(u64) }
+    simd.ctz64_usize(x).as(u64)
 }
 
 ^inline_always
 unsafe fn blsr64(x: u64) -> u64 {
-    inline if simd.x86.has_bmi1() { X86.bmi1.blsr64'intrinsic(x).as(u64) } else { (x'bitvec and x.wrapping_sub(1u64)'bitvec).as(u64) }
+    simd.blsr64_fast(x)
 }
 
 ^inline_always
@@ -284,7 +283,7 @@ pure fn swar_fold_4digits(aligned: u32) -> u64 {
 unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
     inline if simd.x86.has_bmi2() {
         let keep = (not 0xFFu64.wrapping_shl(dot_sh)'bitvec).as(u64);
-        X86.bmi2.pext64'intrinsic(sub, keep).as(u64).wrapping_shl(8u32)
+        simd.x86.pext64(sub, keep).wrapping_shl(8u32)
     } else {
         let lo = (sub'bitvec and 1u64.wrapping_shl(dot_sh).wrapping_sub(1u64)'bitvec).as(u64).wrapping_shl(8u32);
         let hi = (sub'bitvec and 0xFFFFFFFFFFFFFF00u64.wrapping_shl(dot_sh)'bitvec).as(u64);

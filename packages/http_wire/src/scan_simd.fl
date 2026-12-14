@@ -3,9 +3,10 @@
     RFC 3986 URI, HTTP/1.1 head parsing, and RFC 9112 chunked transfer coding.
 -}
 use builtin.math;
-use simd;
-use std.asm.X86;
 use std.prelude.*;
+use std.simd.{Simd, bytes as simd_bytes, native_lanes}
+
+const SIMD_BYTES: usize = native_lanes(u8);
 
 pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
     let spread = byte.as(u64).wrapping_mul(0x0101_0101_0101_0101u64);
@@ -15,79 +16,31 @@ pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
     math.bit_and(math.bit_and(lo, inv), 0x8080_8080_8080_8080u64)
 }
 
-fn tz64_usize(m: u64) -> usize {
-    inline if simd.x86.has_bmi1() {
-        unsafe { X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize) }
-    } else {
-        m.trailing_zeros().as(usize)
-    }
-}
-
 -- SIMD `memchr` on `base[start..end]`, returning offset relative to `base` or `end`.
 pub unsafe fn find_byte_range_raw(base: *u8, start: usize, end: usize, needle: u8) -> usize {
     if start >= end {
         return end;
     }
     let rem = end - start;
-    let rel = simd.bytes.find_byte_raw(base.padding_add(start), rem, needle).unwrap_or(rem);
+    let rel = simd_bytes.find_byte_raw(base.padding_add(start), rem, needle).unwrap_or(rem);
     start + rel
 }
 
--- Scans `base[start..end]` for first `'\r' (13)` or `'\n' (10)` using
--- AVX-512BW (64B) / AVX2 (32B) / SSE2 (16B) / SWAR (8B) + scalar tail.
+-- Scans `base[start..end]` for first `'\r' (13)` or `'\n' (10)` using portable
+-- `std.simd.Simd<u8, N>` (adapting to AVX-512BW / AVX2 / SSE2 / NEON) + SWAR + scalar tail.
 pub unsafe fn find_cr_or_lf(base: *u8, start: usize, end: usize) -> usize {
     var i = start;
 
-    inline if simd.x86.has_avx512bw() {
-        if i + 64usize <= end {
-            let v_cr = X86.avx512.splat_epi8'intrinsic(13u8).as(Array<u8, 64>);
-            let v_lf = X86.avx512.splat_epi8'intrinsic(10u8).as(Array<u8, 64>);
-            while i + 64usize <= end {
-                let chunk = X86.avx512.loadu_512'intrinsic(base.padding_add(i).addr()).as(Array<u8, 64>);
-                let m0 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_cr).as(u64);
-                let m1 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_lf).as(u64);
-                let m = math.bit_or(m0, m1);
-                if m != 0u64 {
-                    return i + tz64_usize(m);
-                }
-                i += 64usize;
+    if i + SIMD_BYTES <= end {
+        let v_cr = Simd<u8, SIMD_BYTES>.splat(13u8);
+        let v_lf = Simd<u8, SIMD_BYTES>.splat(10u8);
+        while i + SIMD_BYTES <= end {
+            let chunk = Simd<u8, SIMD_BYTES>.load_unaligned_addr(base.padding_add(i).addr());
+            chunk.eq(v_cr).bit_or(chunk.eq(v_lf)).first_set() match {
+                idx? => return i + idx,
+                null => {},
             }
-        }
-    }
-
-    inline if simd.x86.has_avx2() {
-        if i + 32usize <= end {
-            let v_cr = X86.avx2.splat_epi8'intrinsic(13u8).as(Array<u8, 32>);
-            let v_lf = X86.avx2.splat_epi8'intrinsic(10u8).as(Array<u8, 32>);
-            while i + 32usize <= end {
-                let chunk = X86.avx2.loadu_256'intrinsic(base.padding_add(i).addr()).as(Array<u8, 32>);
-                let e0 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_cr).as(Array<u8, 32>);
-                let e1 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 32>);
-                let hit = X86.avx2.vpor'intrinsic(e0, e1).as(Array<u8, 32>);
-                let m = X86.avx2.vpmovmskb'intrinsic(hit).as(u32);
-                if m != 0u32 {
-                    return i + m.trailing_zeros().as(usize);
-                }
-                i += 32usize;
-            }
-        }
-    }
-
-    inline if simd.x86.has_sse2() {
-        if i + 16usize <= end {
-            let v_cr = X86.sse2.splat_epi8'intrinsic(13u8).as(Array<u8, 16>);
-            let v_lf = X86.sse2.splat_epi8'intrinsic(10u8).as(Array<u8, 16>);
-            while i + 16usize <= end {
-                let chunk = X86.sse2.loadu_128'intrinsic(base.padding_add(i).addr()).as(Array<u8, 16>);
-                let e0 = X86.sse2.pcmpeqb'intrinsic(chunk, v_cr).as(Array<u8, 16>);
-                let e1 = X86.sse2.pcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 16>);
-                let hit = X86.sse2.por'intrinsic(e0, e1).as(Array<u8, 16>);
-                let m = X86.sse2.pmovmskb'intrinsic(hit).as(u32);
-                if m != 0u32 {
-                    return i + m.trailing_zeros().as(usize);
-                }
-                i += 16usize;
-            }
+            i += SIMD_BYTES;
         }
     }
 

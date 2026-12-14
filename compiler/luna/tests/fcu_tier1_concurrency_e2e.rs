@@ -24,10 +24,8 @@ impl TempFcuProject {
     fn new(tag: &str, main_source: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "luna-fcu-tier1-{tag}-{}-{id}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("luna-fcu-tier1-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("main.fl"), main_source).unwrap();
@@ -102,15 +100,20 @@ pub fn main() -> i32 {
     var shared = AtomicU64.new(0u64);
     let shared_ptr = shared.ref;
 
-    let h1 = thread.spawn(|| -> i64 {
-        let _ = shared_ptr.fetch_add(10u64, AtomicOrdering.acq_rel);
-        linux.gettid()
-    })! { _ => abort() };
+    -- SAFETY: `shared` is an `AtomicU64` outliving both joined worker threads.
+    let h1 = unsafe {
+        thread.spawn_unchecked(|| -> i64 {
+            let _ = shared_ptr.fetch_add(10u64, AtomicOrdering.acq_rel);
+            linux.gettid()
+        })
+    }! { _ => abort() };
 
-    let h2 = thread.spawn(|| -> i64 {
-        let _ = shared_ptr.fetch_add(20u64, AtomicOrdering.acq_rel);
-        linux.gettid()
-    })! { _ => abort() };
+    let h2 = unsafe {
+        thread.spawn_unchecked(|| -> i64 {
+            let _ = shared_ptr.fetch_add(20u64, AtomicOrdering.acq_rel);
+            linux.gettid()
+        })
+    }! { _ => abort() };
 
     let tid1 = h1.join()! { _ => abort() };
     let tid2 = h2.join()! { _ => abort() };
@@ -125,14 +128,19 @@ pub fn main() -> i32 {
     var scoped_sum = AtomicU64.new(0u64);
     let scoped_ptr = scoped_sum.ref;
     thread.scope(|s: *thread.ThreadScope| -> void {
-        let joined = s.spawn(|| -> u64 {
-            let _ = scoped_ptr.fetch_add(100u64, AtomicOrdering.acq_rel);
-            7u64
-        })! { _ => abort() };
-        let _unjoined = s.spawn(|| -> u64 {
-            let _ = scoped_ptr.fetch_add(200u64, AtomicOrdering.acq_rel);
-            9u64
-        })! { _ => abort() };
+        -- SAFETY: `scoped_sum` is an `AtomicU64` outliving `thread.scope`.
+        let joined = unsafe {
+            s.spawn_unchecked(|| -> u64 {
+                let _ = scoped_ptr.fetch_add(100u64, AtomicOrdering.acq_rel);
+                7u64
+            })
+        }! { _ => abort() };
+        let _unjoined = unsafe {
+            s.spawn_unchecked(|| -> u64 {
+                let _ = scoped_ptr.fetch_add(200u64, AtomicOrdering.acq_rel);
+                9u64
+            })
+        }! { _ => abort() };
         let v = joined.join()! { _ => abort() };
         if v != 7u64 {
             abort();
@@ -289,8 +297,8 @@ pub fn main() -> i32 {
     };
 
     -- Spawn client thread to connect & send 4 bytes; accept on whichever reuseport listener wins.
-    let client_h = thread.spawn(|| -> i32 {
-        var stream = TcpStream.connect(actual_addr)! { _ => abort() };
+    let client_h = thread.spawn_with(actual_addr, |target_addr: SocketAddr| -> i32 {
+        var stream = TcpStream.connect(target_addr)! { _ => abort() };
         stream.set_nodelay(true)! { _ => abort() };
         var msg = [70u8, 76u8, 85u8, 82u8];
         let s = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(msg.ref), 4usize) };
@@ -376,5 +384,8 @@ pub fn main() -> i32 {
 "#;
     let proj = TempFcuProject::new("net-pools", src);
     let out = proj.build_and_run("net_pools_bin", OptimizationLevel::O2);
-    assert_exit_zero(&out, "tcp_reuseport_nonblocking_and_guarded_pool_multithread_e2e");
+    assert_exit_zero(
+        &out,
+        "tcp_reuseport_nonblocking_and_guarded_pool_multithread_e2e",
+    );
 }

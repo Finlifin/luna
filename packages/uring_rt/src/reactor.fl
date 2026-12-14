@@ -16,6 +16,7 @@ use builtin.mem.{ptr_addr, raw_ptr, size_of}
 use std.collections.Vec;
 use std.os.linux;
 use std.prelude.*;
+use std.sync.{Send, Sync}
 use std.sync.atomics.{AtomicOrdering, AtomicU16, AtomicU32}
 use sys.{
     IoSqeFlags,
@@ -1179,6 +1180,9 @@ pub struct CoreWakeHandle {
 }
 
 derive Clone, Copy, Eq, Debug for CoreWakeHandle;
+
+impl Send for CoreWakeHandle {}
+impl Sync for CoreWakeHandle {}
 
 impl CoreWakeHandle {
     pub fn from_raw_fd(fd: i32) -> Self {

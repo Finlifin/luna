@@ -1,9 +1,9 @@
 # 拥有型容器 (`std.collections`)
 
-已实现 `std.collections.{Vec, VecIter}`（定义于 [`collections_impl/vec.fl`](collections_impl/vec.fl)）：
+已实现 `std.collections` 全系列拥有型容器与切片（定义于 [`collections/`](collections/mod.fl)）：
 
-- 基于 `std.mem.{Allocator, SystemAllocator, RawBlock, Layout}` 与 `builtin.mem` 的几何扩容拥有型连续数组，`Once` 仿射语义，析构与局部退出按顺序 drop 所有已初始化元素后再释放缓冲。
-- 零大小元素（ZST）不分配 OS 堆内存，仍准确维护长度并执行元素的 `Drop` 与所有权转移。
-- 已提供：`new`、`with_capacity`、`len`、`capacity`、`is_empty`、`as_addr`、`reserve`、`shrink_to_fit`、`push`、`pop`、`insert`、`remove`、`swap_remove`、`swap`、`replace`、`set`、`truncate`、`clear`、`reverse`、`append`、`with_ref`、`for_each_ref`、`try_for_each_ref`、面向 `Copy` 元素的 `get`/`first`/`last`/`contains`、面向 `Clone` 元素的 `try_clone`、`IntoIterator`/`Iterator`（`VecIter<T>`）、`Eq for Vec<T>` 与 `ByteWriter for Vec<u8>`。
-
-`map`/`set`、索引切片视图等尚未实现。
+- **`Slice<T>`**（[`collections/slice.fl`](collections/slice.fl)）：借用连续切片视图，支持 `AsCell` 视图溯源、安全索引、子切片与迭代。
+- **`Vec<T, .A, .allocator>` 与 `VecIter<T, .A, .allocator>`**（[`collections/vec.fl`](collections/vec.fl)）：基于运行时依赖 allocator 范式（`.A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default`）与 `!DecideAllocErr(alloc)` / `try_*` 的几何扩容连续数组；支持 ZST 无堆分配、`Once`/`Drop`、`Clone`/`Eq`/`Debug`/`IntoIterator`/`Iterator` 与 `ByteWriter for Vec<u8>`。
+- **`VecDeque<T, .A, .allocator>` 与 `VecDequeIter<T, .A, .allocator>`**（[`collections/vec_deque.fl`](collections/vec_deque.fl)）：2 的幂环形双端队列，支持首尾推弹、线性化扩容、ZST、`Drop`、`Clone`/`Eq`/`Iterator`。
+- **`BinaryHeap<T, .A, .allocator>`**（[`collections/binary_heap.fl`](collections/binary_heap.fl)）：二叉最大堆优先队列，支持 `push`/`pop`/`peek`/`into_sorted_vec` 与自定义 allocator。
+- **`HashMap<K, V, .S, .A, .allocator>` 与 `HashSet<T, .S, .A, .allocator>`**（[`collections/hash_map.fl`](collections/hash_map.fl)、[`collections/hash_set.fl`](collections/hash_set.fl)、[`collections/swiss_group.fl`](collections/swiss_group.fl)）：SwissTable 开放寻址散列表与集合，配合 `std.hash.{RandomState, DefaultHasher}`，支持 `Once` 值、ZST、跨 allocator 集合运算与迭代器。

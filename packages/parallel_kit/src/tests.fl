@@ -21,22 +21,23 @@ impl Send for Add {}
 
 impl Task for Add {
     fn run(self, worker: usize) -> Control {
-        let _ = self.target.as_ptr().fetch_add(self.value, AtomicOrdering.relaxed);
+        -- SAFETY: `AtomicUsize` provides interior-mutable atomic synchronization across workers.
+        let _ = unsafe { self.target.as_ptr() }.fetch_add(self.value, AtomicOrdering.relaxed);
         Control.proceed
     }
 }
 
 test run_range {
+    let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let output = target.ref;
     var pool = ThreadPool<Add>.new(3usize)! {
         _ => std.process.abort(),
     }
-    let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
-    let output = target.ref;
     for i in 0usize..5usize {
         let stats = pool.parallel_for(0usize, 100usize, |j| Add { target: replicate(output), value: j }).unwrap();
         check(stats.completed() == 100usize);
         check(stats.skipped() == 0usize);
-        check(target.as_ptr().load(AtomicOrdering.acquire) == (i + 1usize) * 4950usize);
+        check(unsafe { target.as_ptr() }.load(AtomicOrdering.acquire) == (i + 1usize) * 4950usize);
         check(target.strong_count() == 1usize);
     }
     check(pool.parallel_for(10usize, 1usize, |j| Add { target: replicate(output), value: j }) matches error PoolErr.InvalidRange);
@@ -45,16 +46,16 @@ test run_range {
 
 test close_and_empty {
     check(ThreadPool<Add>.new(0usize) matches error PoolErr.NoWorkers);
+    let counter = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let output = counter.ref;
     var pool = ThreadPool<Add>.new(2usize)! {
         _ => std.process.abort(),
     }
     check(pool.run(TaskGroup<Add>.new()).unwrap().completed() == 0usize);
     pool.close().unwrap();
     check(pool.run(TaskGroup<Add>.new()) matches error PoolErr.Closed);
-    let counter = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
-    let output = counter.ref;
     check(pool.parallel_for(1usize, 5usize, |i| Add { target: replicate(output), value: i }) matches error PoolErr.Closed);
-    check(counter.as_ptr().load(AtomicOrdering.acquire) == 0usize);
+    check(unsafe { counter.as_ptr() }.load(AtomicOrdering.acquire) == 0usize);
     check(counter.strong_count() == 1usize);
     pool.close().unwrap();
 }
@@ -69,7 +70,8 @@ impl Send for Rendezvous {}
 impl Task for Rendezvous {
     fn run(self, worker: usize) -> Control {
         if self.wait {
-            let _ = self.gate.as_ptr().wait();
+            -- SAFETY: `Barrier` synchronizes concurrent threads internally.
+            let _ = unsafe { self.gate.as_ptr() }.wait();
         }
         Control.proceed
     }
@@ -99,7 +101,8 @@ impl Send for Stop {}
 
 impl Drop for Stop {
     fn drop(*self) {
-        let _ = self.retired.as_ptr().fetch_add(1usize, AtomicOrdering.relaxed);
+        -- SAFETY: `AtomicUsize` provides synchronized atomic increments on drop.
+        let _ = unsafe { self.retired.as_ptr() }.fetch_add(1usize, AtomicOrdering.relaxed);
     }
 }
 
@@ -123,7 +126,7 @@ test cancellation_and_drop {
         let result = pool.run(group).unwrap();
         check(result.cancelled());
         check(result.completed() == round and result.skipped() == 20usize - round);
-        check(counter.as_ptr().load(AtomicOrdering.acquire) == (round + 1usize) * 20usize);
+        check(unsafe { counter.as_ptr() }.load(AtomicOrdering.acquire) == (round + 1usize) * 20usize);
         check(counter.strong_count() == 1usize);
     }
 }
@@ -161,7 +164,7 @@ test distinct_allocator {
         _ => std.process.abort(),
     }
     check(stats.completed() == 8usize);
-    check(sum.as_ptr().load(AtomicOrdering.acquire) == 28usize);
+    check(unsafe { sum.as_ptr() }.load(AtomicOrdering.acquire) == 28usize);
     pool.close().unwrap();
 }
 
@@ -267,5 +270,5 @@ test separate_submission_arena {
     }
     check(pool.run(group).unwrap().completed() == 5usize);
     check(arena.live_allocations() == 0usize);
-    check(target.as_ptr().load(AtomicOrdering.acquire) == 15usize);
+    check(unsafe { target.as_ptr() }.load(AtomicOrdering.acquire) == 15usize);
 }

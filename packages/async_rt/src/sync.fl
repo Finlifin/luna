@@ -15,7 +15,7 @@ use builtin.{
     async_slot_complete,
 }
 use std.collections.VecDeque;
-use std.mem.{Allocator, Layout, RawBlock, SystemAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, deliver_alloc, is_default_allocator}
 use std.prelude.*;
 
 const ORDER_ACQUIRE: u8 = 1u8;
@@ -195,18 +195,19 @@ fn park_on_queue(q: *IntrusiveWaitQueue, payload: usize) -> #AsyncRuntimeOps voi
 }
 
 -- ── Low-Level Box Helpers ────────────────────────────────────────────────────
-fn alloc_box(val: T) -> NonNull<T> where T {
+fn try_alloc_box(val: T) -> !AllocErr NonNull<T>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     let sz = size_of(T);
     let al = align_of(T);
     let eff_sz = if sz == 0 { 1usize } else { sz }
     let eff_al = if al == 0 { 1usize } else { al }
-    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
-        l? => l,
-        null => builtin.control.runtime_abort(),
-    }
-    let block = SystemAllocator.default.allocate(layout)! {
-        _ => builtin.control.runtime_abort(),
-    }
+    let layout? = Layout.new(eff_sz.as(u64), eff_al.as(u64)) else { return error AllocErr.InvalidLayout; }
+    let block = alloc.allocate(layout)!;
     let ptr = unsafe { block.ptr().cast_ptr(T) }
     unsafe {
         ptr.write_ptr(val);
@@ -214,7 +215,13 @@ fn alloc_box(val: T) -> NonNull<T> where T {
     }
 }
 
-fn free_box(ptr: NonNull<T>) where T {
+fn free_box(ptr: NonNull<T>)
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     let raw = unsafe { ptr.as_ptr() }
     let val = unsafe { raw.read_ptr() }
     let _ = val;
@@ -222,12 +229,9 @@ fn free_box(ptr: NonNull<T>) where T {
     let al = align_of(T);
     let eff_sz = if sz == 0 { 1usize } else { sz }
     let eff_al = if al == 0 { 1usize } else { al }
-    let layout = Layout.new(eff_sz.as(u64), eff_al.as(u64)) match {
-        l? => l,
-        null => return,
-    }
+    let layout? = Layout.new(eff_sz.as(u64), eff_al.as(u64)) else { return; }
     unsafe {
-        SystemAllocator.default.deallocate(RawBlock.from_ptr(raw.cast_ptr(u8), layout));
+        alloc.deallocate(RawBlock.from_ptr(raw.cast_ptr(u8), layout));
     }
 }
 
@@ -403,8 +407,14 @@ impl Drop for RendezvousRecvGuard<T> where T {
     }
 }
 
-struct ChannelState where T {
-    buf: VecDeque<T>,
+struct ChannelState
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buf: VecDeque<T, .A = A, .allocator = allocator>,
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
@@ -412,47 +422,94 @@ struct ChannelState where T {
     recv_waiters: IntrusiveWaitQueue,
 }
 
-pub struct Sender where T {
+pub struct Sender
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
     state: ?NonNull<u8>,
 }
 
-pub struct Receiver where T {
+pub struct Receiver
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
     state: ?NonNull<u8>,
 }
 
 {-
-    Creates a cooperative MPSC/bounded channel.
+    Creates a cooperative MPSC/bounded channel backed by `allocator`, returning
+    `!AllocErr` on allocation failure.
     - `capacity > 0`: bounded FIFO ring with zero-busy-wait backpressure.
     - `capacity == 0`: unbuffered rendezvous channel with direct stack-to-stack
       handoff and zero heap allocation per transfer.
 -}
-pub fn channel(capacity: usize) -> Tuple<Sender<T>, Receiver<T>> where T {
-    let st = ChannelState<T> {
-        buf: VecDeque<T>.new(),
+pub fn try_channel(
+    capacity: usize,
+) -> !AllocErr Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let st = ChannelState<T, .A = A, .allocator = allocator> {
+        buf: VecDeque<T, .A = A, .allocator = allocator>.new(),
         capacity: capacity,
         senders: 1,
         receiver_alive: true,
         send_waiters: IntrusiveWaitQueue.new(),
         recv_waiters: IntrusiveWaitQueue.new(),
     }
-    let state_nn = alloc_box<ChannelState<T>>(st).cast<u8>();
-    (Sender<T> { state: state_nn }, Receiver<T> { state: state_nn })
+    let state_nn = try_alloc_box<ChannelState<T, .A = A, .allocator = allocator>, A, allocator>(st)!.cast<u8>();
+    (
+        Sender<T, .A = A, .allocator = allocator> { state: state_nn },
+        Receiver<T, .A = A, .allocator = allocator> { state: state_nn },
+    )
 }
 
-impl Sender<T> where T {
+{-
+    Creates a cooperative MPSC/bounded channel.
+    - Default allocator: returns `Tuple<Sender<T>, Receiver<T>>` with zero `AllocErr`.
+    - Custom allocator: returns `!AllocErr Tuple<Sender<...>, Receiver<...>>`.
+-}
+pub fn channel(
+    capacity: usize,
+) -> !DecideAllocErr(allocator) Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_channel<T, .A = A, .allocator = allocator>(capacity))
+}
+
+impl Sender<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     pub fn clone_sender(*self) -> Self {
-        let state_nn? = self.state.* else { return Sender<T> { state: null } }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let state_nn? = self.state.* else { return Sender<T, .A = A, .allocator = alloc> { state: null } }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         st.senders.* += 1;
-        Sender<T> { state: state_nn }
+        Sender<T, .A = A, .allocator = alloc> { state: state_nn }
     }
 
-    pub fn try_send(*self, value: T) -> !ChannelErr void {
+    pub fn try_send(*self, value: T) -> !DecideAllocErr(alloc) !ChannelErr void {
         let state_nn? = self.state.* else {
             let _ = value;
             return error ChannelErr.Closed;
         }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if not st.receiver_alive.* {
             let _ = value;
             return error ChannelErr.Closed;
@@ -476,18 +533,22 @@ impl Sender<T> where T {
             let _ = value;
             return error ChannelErr.Full;
         }
-        st.buf.push_back(value)! {
-            _ => builtin.control.runtime_abort(),
+        inline if is_default_allocator(alloc) {
+            st.buf.try_push_back(value)! {
+                _ => builtin.control.runtime_abort(),
+            }
+        } else {
+            st.buf.try_push_back(value)!;
         }
         let _ = st.recv_waiters.wake_one();
     }
 
-    pub fn send(*self, value: T) -> #AsyncRuntimeOps !ChannelErr void {
+    pub fn send(*self, value: T) -> #AsyncRuntimeOps !DecideAllocErr(alloc) !ChannelErr void {
         let state_nn? = self.state.* else {
             let _ = value;
             return error ChannelErr.Closed;
         }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             if not st.receiver_alive.* {
                 let _ = value;
@@ -532,34 +593,50 @@ impl Sender<T> where T {
             let _ = value;
             return error ChannelErr.Closed;
         }
-        st.buf.push_back(value)! {
-            _ => builtin.control.runtime_abort(),
+        inline if is_default_allocator(alloc) {
+            st.buf.try_push_back(value)! {
+                _ => builtin.control.runtime_abort(),
+            }
+        } else {
+            st.buf.try_push_back(value)!;
         }
         let _ = st.recv_waiters.wake_one();
     }
 }
 
-impl Drop for Sender<T> where T {
+impl Drop for Sender<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn drop(*self) {
         let state_nn? = self.state.* else { return; }
         self.state.* = null;
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.senders.* > 0 {
             st.senders.* -= 1;
         }
         if st.senders.* == 0 {
             st.recv_waiters.wake_all();
             if not st.receiver_alive.* {
-                free_box<ChannelState<T>>(state_nn.cast<ChannelState<T>>());
+                free_box<ChannelState<T, .A = A, .allocator = alloc>, A, alloc>(state_nn.cast<ChannelState<T, .A = A, .allocator = alloc>>());
             }
         }
     }
 }
 
-impl Receiver<T> where T {
+impl Receiver<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     pub fn try_recv(*self) -> !ChannelErr T {
         let state_nn? = self.state.* else { return error ChannelErr.Closed; }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             while true {
                 let s_nn? = st.send_waiters.pop_front() else {
@@ -588,7 +665,7 @@ impl Receiver<T> where T {
 
     pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T {
         let state_nn? = self.state.* else { return error ChannelErr.Closed; }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             -- Try immediate handoff from a waiting sender.
             while true {
@@ -636,15 +713,21 @@ impl Receiver<T> where T {
     }
 }
 
-impl Drop for Receiver<T> where T {
+impl Drop for Receiver<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn drop(*self) {
         let state_nn? = self.state.* else { return; }
         self.state.* = null;
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T>) }
+        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         st.receiver_alive.* = false;
         st.send_waiters.wake_all();
         if st.senders.* == 0 {
-            free_box<ChannelState<T>>(state_nn.cast<ChannelState<T>>());
+            free_box<ChannelState<T, .A = A, .allocator = alloc>, A, alloc>(state_nn.cast<ChannelState<T, .A = A, .allocator = alloc>>());
         }
     }
 }

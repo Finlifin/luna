@@ -13,7 +13,7 @@
 | `std.path` | `Path`、`PathBuf`、`main_separator`、`is_separator` |
 | `std.env` | `var`/`var_alloc`、`current_dir`/`set_current_dir`、`temp_dir`、`EnvErr` |
 | `std.time` | `Duration`、`Instant`、`SystemTime`、`Clock` 代数效应与 `with_system_clock` |
-| `std.process` | `id()`、`ExitCode`、`CallerLocation`、`PanicStrategy`、`PanicInfo`、`set_panic_hook`、`panic`、`abort` |
+| `std.process` | `id()`、`ExitCode`、`ExitStatus`、`Stdio`、`Command<.A, .allocator>`、`Child`、`ChildStdin`/`ChildStdout`/`ChildStderr`、`Output<.A, .allocator>`、`CallerLocation`、`PanicStrategy`、`PanicInfo`、`set_panic_hook`、`panic`、`abort`、`exit` |
 | `std.rc` | 单线程引用计数智能指针 `Rc<T, .A, .allocator>` |
 | `std.sync` | `Send`/`Sync`、`Arc<T, .A, .allocator>`、`atomics`、无投毒锁与同步原语（`TryLockErr`、`Mutex`/`MutexGuard`、`RwLock`/guards、`Condvar`/`WaitTimeoutResult`、`OnceLock`/`OnceInitErr`、`LazyLock`、`Barrier`/`BarrierWaitResult`、`Semaphore`/`SemaphorePermit`）、allocator 参数化通道（`mpsc`/`mpmc`/`oneshot`/`broadcast`）与 `thread` |
 | `std.task` | 任务与结构化并发（`TaskId`、`CancelErr`、`TaskErr`、`RuntimeErr`、`FutureState`、`TaskContext`、`CancelToken`、`Future`/`JoinHandle`/`TaskScope`/`AsyncCore`/`Select2`、`scoped`/`yield_now`/`sleep`/`join_pair`/`select_pair`/`race_pair`/`timeout`） |
@@ -33,7 +33,7 @@ fn greet() -> !std.io.IoErr void {
 }
 ```
 
-公开入口为 `fn println(comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.io.IoErr void`、`fn format(comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.mem.AllocErr String<.A = A, .allocator = a>`（可选子句 `.A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default`）、`fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.mem.AllocErr void`、泛型 `fn write_fmt(output: *W, comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !W.as(ByteWriter).Err void where W :- ByteWriter` 与编译期 `comptime fn comptime_format(comptime format: str, ...varargs: defer std.fmt.ComptimeParse(format)) -> str`。
+公开入口为 `fn println(comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.io.IoErr void`、`fn format(comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.mem.DecideAllocErr(allocator) String<.A = A, .allocator = allocator>`（可选子句 `.A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default`，另有可恢复 `try_format`）、`fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !std.mem.DecideAllocErr(a) void`（另有可恢复 `try_format_into`）、泛型 `fn write_fmt(output: *W, comptime format: str, ...varargs: defer std.fmt.Parse(format)) -> !W.as(ByteWriter).Err void where W :- ByteWriter` 与编译期 `comptime fn comptime_format(comptime format: str, ...varargs: defer std.fmt.ComptimeParse(format)) -> str`（支持 `meta.ComptimeDisplay` 与 `meta.ComptimeDebug`）。
 `{}` 与 `{key: value, ...}` 顺序借用消费一个实现 `Display` 的值（`{format: .debug, ...}` 选择 `Debug`），`{{` 和 `}}` 分别输出单个花括号。
 参数数量、类型和格式选项在编译期检查。runtime `Display` 来自 `builtin.fmt`，`fmt(*self, output: *W, comptime .format: str = "")` 接收 `*W`，其中
 `W :- builtin.fmt.ByteWriter`，返回 `!W.as(ByteWriter).Err void`；comptime `meta.ComptimeDisplay` 提供同名 `comptime fn fmt(self, .format: str = "") -> str` 用于 `std.fmt.comptime_format`。
@@ -44,11 +44,11 @@ IEEE 浮点支持 runtime 的最短往返十进制与固定 `precision`/`sign`/�
 `std.fmt.FormatPlan.parse` 已提供 comptime 格式扫描，支持 `{}`、`{key: value, ...}`、`{format: .debug, ...}`、`{{`、`}}`，
 保留原文 UTF-8 字节区间并报告错误偏移。`std.fmt.Parse(format)` 使用扫描结果构造逐项带 `Display` 或 `Debug` 约束的变参类型描述，
 `Display` 选项字符串原样传给具体类型的实现自行解析。详见
-[`fmt_impl/README.md`](fmt_impl/README.md)。
+[`fmt/README.md`](fmt/README.md)。
 
-静态文本字面量仍为 `str`；`std.fs.File.open`/`create`/`write_all` 的路径与字面量参数使用 comptime `str` 子句，而 `Writer`/`File` 的 `write_bytes`/`write_string`、`std.os.unix.write_raw`/`read_raw` 与 `std.string.String` 已支持运行时字节序列与拥有型文本。其它 Unix 平台实现（macOS/Windows）、OS 线程/socket/futex 系统调用后端与 `async` handler 降码仍待后续分支集成。`Layout` 不执行分配。
+静态文本字面量仍为 `str`；`std.fs.File` 已同时支持运行时 `str` 路径（`open_str`/`create_str`/`open_with_flags`）与编译期路径参数，`String.as_str`、`std.path.{Path, PathBuf}`、`std.env`、`std.process.{Command, Child, Output}`、`std.simd`、`std.sync.{Send, Sync, Arc, Mutex, RwLock, Condvar, channel, thread}` 与 `std.net` 均已落地；`std.sync.stm` 暂缓待定稿。`Layout` 不执行分配。
 
-公开模块在 `lib.fl` 组织；实现分别放在 `collections_impl`、`fmt_impl`、`fs_impl`、`hash_impl`、`io_impl`、`mem_impl`、`net_impl`、`platform`、`process_impl`、`runtime_impl`、`string_impl`、`sync_impl` 与 `time_impl`。这避免把包内实现模块误当成公开路径，也避免内联模块与同名自动目录模块冲突。
+公开模块在 `lib.fl` 组织，各子模块直接位于对应目录模块 `asm/`、`cmp/`、`collections/`、`env/`、`ffi/`、`fmt/`、`fs/`、`hash/`、`hint/`、`io/`、`mem/`、`net/`、`path/`、`platform/`、`process/`、`runtime/`、`simd/`、`string/`、`sync/`、`sys/`、`text/` 与 `time/` 下。
 
 演示入口：在仓库根目录执行 `python3 -B development/demo_println.py`。
 此入口编译并运行 Linux 原生的异构变参演示。源码见

@@ -1,7 +1,7 @@
 use async_rt.{sleep_ns, with_timeout};
 use builtin.atomics.{atomic_fetch_add, atomic_load, atomic_store};
 use builtin.mem.{ptr_addr, raw_read};
-use reactor.IoBackendKind;
+use reactor.{CoreWakeHandle, IoBackendKind}
 use runtime.{
     AsyncTcpListener,
     AsyncTcpStream,
@@ -13,6 +13,7 @@ use std.net.{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std.os.linux;
 use std.prelude.*;
 use std.sync.thread.ThreadBuilder;
+use std.sync.Send;
 use std.thread;
 use std.time.Duration;
 
@@ -211,6 +212,28 @@ test in_flight_async_recv_cancelled_by_with_timeout_via_osdc {
     assert_true(rt.snapshot().active_tasks() == 0);
 }
 
+struct WakeWorkerArgs {
+    flag_addr: usize,
+    wake_h: CoreWakeHandle,
+}
+
+impl Send for WakeWorkerArgs {}
+
+struct PingClientArgs {
+    port: u16,
+    ok_addr: usize,
+}
+
+impl Send for PingClientArgs {}
+
+struct ReuseportWorkerArgs {
+    port: u16,
+    served_addr: usize,
+    stop_addr: usize,
+}
+
+impl Send for ReuseportWorkerArgs {}
+
 test cross_core_eventfd_wakes_sleeping_uring_runtime {
     var rt = UringRuntime.new()! {
         _ => {
@@ -223,12 +246,15 @@ test cross_core_eventfd_wakes_sleeping_uring_runtime {
     let flag_addr = unsafe { ptr_addr(woke_flag.ref) };
 
     -- Spawn a second OS thread that wakes our eventfd after 15ms.
-    let th = ThreadBuilder.new().spawn(|| {
-        thread.sleep(Duration.from_millis(15u64));
-        let ptr = unsafe { builtin.mem.raw_ptr(u64, flag_addr) };
-        unsafe { atomic_store(ptr, 1u64, 2u8); }
-        let _ = wake_h.wake();
-    })! {
+    let th = ThreadBuilder.new().spawn_with(
+        WakeWorkerArgs { flag_addr: flag_addr, wake_h: wake_h },
+        |args: WakeWorkerArgs| -> void {
+            thread.sleep(Duration.from_millis(15u64));
+            let ptr = unsafe { builtin.mem.raw_ptr(u64, args.flag_addr) };
+            unsafe { atomic_store(ptr, 1u64, 2u8); }
+            let _ = args.wake_h.wake();
+        },
+    )! {
         _ => {
             assert_true(false);
             return;
@@ -265,26 +291,29 @@ test bounded_uring_runtime_and_concurrent_connections {
     -- Spawn a client OS thread sending 16 sequential/parallel requests to our bounded server.
     var client_ok: u64 = 0u64;
     let ok_addr = unsafe { ptr_addr(client_ok.ref) };
-    let cli_th = ThreadBuilder.new().spawn(|| {
-        var i: usize = 0;
-        let addr = SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), port));
-        while i < 16usize {
-            var s = TcpStream.connect(addr)! {
-                _ => break,
-            };
-            let req: Array<u8, 4> = [80u8, 73u8, 78u8, 71u8]; -- "PING"
-            let req_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(req.ref), 4usize) };
-            let _ = s.write(req_slice);
-            var rep = unsafe { builtin.mem.zeroed(Array<u8, 4>) };
-            let rep_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(rep.ref), 4usize) };
-            let n = s.read(rep_slice)! { _ => 0usize };
-            if n == 4usize and rep[0].* == 80u8 and rep[1].* == 79u8 and rep[2].* == 78u8 and rep[3].* == 71u8 {
-                let p = unsafe { builtin.mem.raw_ptr(u64, ok_addr) };
-                let _ = unsafe { atomic_fetch_add(p, 1u64, 3u8) };
+    let cli_th = ThreadBuilder.new().spawn_with(
+        PingClientArgs { port: port, ok_addr: ok_addr },
+        |args: PingClientArgs| -> void {
+            var i: usize = 0;
+            let addr = SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), args.port));
+            while i < 16usize {
+                var s = TcpStream.connect(addr)! {
+                    _ => break,
+                };
+                let req: Array<u8, 4> = [80u8, 73u8, 78u8, 71u8]; -- "PING"
+                let req_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(req.ref), 4usize) };
+                let _ = s.write(req_slice);
+                var rep = unsafe { builtin.mem.zeroed(Array<u8, 4>) };
+                let rep_slice = unsafe { builtin.Slice<u8>.from_raw_parts(ptr_addr(rep.ref), 4usize) };
+                let n = s.read(rep_slice)! { _ => 0usize };
+                if n == 4usize and rep[0].* == 80u8 and rep[1].* == 79u8 and rep[2].* == 78u8 and rep[3].* == 71u8 {
+                    let p = unsafe { builtin.mem.raw_ptr(u64, args.ok_addr) };
+                    let _ = unsafe { atomic_fetch_add(p, 1u64, 3u8) };
+                }
+                i += 1;
             }
-            i += 1;
-        }
-    })! {
+        },
+    )! {
         _ => {
             assert_true(false);
             return;
@@ -383,17 +412,23 @@ test multi_core_reuseport_thread_per_core_server {
     let served_addr = unsafe { ptr_addr(served_total.ref) };
     let stop_addr = unsafe { ptr_addr(stop_flag.ref) };
 
-    let w1 = ThreadBuilder.new().spawn(|| {
-        run_reuseport_worker(port, served_addr, stop_addr);
-    })! {
+    let w1 = ThreadBuilder.new().spawn_with(
+        ReuseportWorkerArgs { port: port, served_addr: served_addr, stop_addr: stop_addr },
+        |args: ReuseportWorkerArgs| -> void {
+            run_reuseport_worker(args.port, args.served_addr, args.stop_addr);
+        },
+    )! {
         _ => {
             assert_true(false);
             return;
         },
     };
-    let w2 = ThreadBuilder.new().spawn(|| {
-        run_reuseport_worker(port, served_addr, stop_addr);
-    })! {
+    let w2 = ThreadBuilder.new().spawn_with(
+        ReuseportWorkerArgs { port: port, served_addr: served_addr, stop_addr: stop_addr },
+        |args: ReuseportWorkerArgs| -> void {
+            run_reuseport_worker(args.port, args.served_addr, args.stop_addr);
+        },
+    )! {
         _ => {
             assert_true(false);
             return;

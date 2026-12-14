@@ -32,6 +32,8 @@ where
     roots: Vec<YamlNodeId, .A = A, .allocator = allocator>,
 }
 
+impl use emitter.{yaml_doc_emit, yaml_doc_display}
+
 pure fn parse_path_index(seg: str) -> ?usize {
     let len = seg.byte_length();
     return null while len == 0u64;
